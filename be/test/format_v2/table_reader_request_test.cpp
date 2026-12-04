@@ -17,6 +17,10 @@
 
 #include <gtest/gtest.h>
 
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_struct.h"
+#include "format_v2/schema_projection.h"
 #include "format_v2/table_reader.h"
 
 namespace doris::format {
@@ -183,6 +187,48 @@ TEST(FileScanRequestBuilderTest, CountCarriersKeepOriginalDeferredAndResidualPre
     EXPECT_FALSE(promoted.project_all_children);
     ASSERT_EQ(promoted.children.size(), 1);
     EXPECT_EQ(promoted.children[0].local_id(), 2);
+}
+
+void expect_merged_presence_projection(const LocalColumnIndex& merged) {
+    EXPECT_FALSE(merged.read_null_only);
+    EXPECT_FALSE(merged.project_all_children);
+    ASSERT_EQ(merged.children.size(), 1);
+    EXPECT_FALSE(merged.children.front().read_null_only);
+    ASSERT_EQ(merged.children.front().children.size(), 1);
+    EXPECT_EQ(merged.children.front().children.front().local_id(), 2);
+}
+
+TEST(FileScanRequestBuilderTest, ValueProjectionDominatesOnlyTheSameNullabilityTerminal) {
+    for (const bool presence_first : {false, true}) {
+        auto presence = LocalColumnIndex::nullability_only(0);
+        auto nested = LocalColumnIndex::partial_local(0);
+        nested.children.push_back(LocalColumnIndex::nullability_only(1));
+        auto stored = LocalColumnIndex::partial_local(0);
+        stored.children.push_back(LocalColumnIndex::partial_local(1));
+        stored.children.front().children.push_back(LocalColumnIndex::local(2));
+        auto merged = presence_first ? presence : stored;
+        ASSERT_TRUE(merge_local_column_index(&merged, nested).ok());
+        ASSERT_TRUE(merge_local_column_index(&merged, presence_first ? stored : presence).ok());
+        ASSERT_NO_FATAL_FAILURE(expect_merged_presence_projection(merged));
+    }
+}
+
+TEST(TableReaderRequestTest, NullabilityProjectionUsesAnOpaqueNullableScalarAndDistinctLayout) {
+    ColumnDefinition field;
+    field.name = "payload";
+    field.type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"unused"}));
+    ColumnDefinition projected;
+    const auto presence = LocalColumnIndex::nullability_only(0);
+    ASSERT_TRUE(project_column_definition(field, presence, &projected).ok());
+    EXPECT_TRUE(projected.children.empty());
+    EXPECT_TRUE(projected.type->is_nullable());
+    EXPECT_EQ(remove_nullable(projected.type)->get_primitive_type(), TYPE_BOOLEAN);
+    // Empty partial projections predate presence reads and still request the original subtree.
+    EXPECT_FALSE(same_local_column_index(presence, LocalColumnIndex::partial_local(0)));
+    ASSERT_TRUE(
+            project_column_definition(field, LocalColumnIndex::partial_local(0), &projected).ok());
+    EXPECT_EQ(remove_nullable(projected.type)->get_primitive_type(), TYPE_STRUCT);
 }
 
 } // namespace

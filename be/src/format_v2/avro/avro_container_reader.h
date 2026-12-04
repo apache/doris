@@ -52,7 +52,7 @@ public:
     ~AvroContainerReader();
     const ::avro::ValidSchema& dataSchema() const;
     std::optional<std::string> metadata(const std::string& key) const;
-    void validate_read_schema(const std::string& schema, bool match_record_names,
+    void validate_read_schema(const std::string& schema,
                               const std::string& projected_schema = {}) const;
     size_t scratchBytes() const;
     size_t position() const;

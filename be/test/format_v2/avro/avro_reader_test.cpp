@@ -63,6 +63,17 @@ namespace {
 constexpr const char* ID_SCHEMA =
         R"({"type":"record","name":"r","fields":[{"name":"old_name","type":"long","field-id":11}]})";
 
+class AvroProjectionTableReader final : public TableReader {
+public:
+    explicit AvroProjectionTableReader(bool iceberg) : _iceberg(iceberg) {}
+
+protected:
+    bool use_iceberg_avro_semantics() const override { return _iceberg; }
+
+private:
+    bool _iceberg;
+};
+
 class AvroReaderTest : public testing::Test {
 protected:
     test::ScopedTempDirectory temp {"avro_reader"};
@@ -230,11 +241,12 @@ protected:
         return table.get_block(block, &eof);
     }
 
-    Status scan_projection(const std::vector<ColumnDefinition>& projected, Block* block) {
+    Status scan_projection(const std::vector<ColumnDefinition>& projected, Block* block,
+                           bool iceberg_compatible = false) {
         TFileScanRangeParams params;
         params.__set_file_type(TFileType::FILE_LOCAL);
         params.__set_format_type(TFileFormatType::FORMAT_AVRO);
-        TableReader table;
+        AvroProjectionTableReader table(iceberg_compatible);
         RETURN_IF_ERROR(table.init({.projected_columns = projected,
                                     .conjuncts = {},
                                     .format = FileFormat::AVRO,
@@ -255,6 +267,31 @@ protected:
         }
         bool eof = false;
         return table.get_block(block, &eof);
+    }
+
+    void check_hive_char_count_values(const std::string& reader_schema,
+                                      std::optional<std::vector<GlobalIndex>> count_columns,
+                                      bool all_runtime_filters_applied = true,
+                                      bool with_row_ids = false) {
+        Block block;
+        const auto status = scan_hive(std::make_shared<DataTypeString>(), reader_schema, false,
+                                      &block, "v", TPushAggOp::COUNT, std::move(count_columns),
+                                      all_runtime_filters_applied, with_row_ids);
+        if (!reader_schema.empty()) {
+            EXPECT_FALSE(status.ok());
+            return;
+        }
+        // Only the reader annotation requests coercion; the writer preserves these values.
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(block.rows(), with_row_ids ? 1 : 3);
+        if (with_row_ids) {
+            // COUNT(*) selects positions without requiring the synthetic output carrier's value.
+            return;
+        }
+        const std::vector<std::string> expected {"abcd", "efgh", "ijkl"};
+        for (size_t row = 0; row < block.rows(); ++row) {
+            EXPECT_EQ(block.get_by_position(0).column->get_data_at(row).to_string(), expected[row]);
+        }
     }
 
     static ColumnDefinition projection_column(const std::string& name, DataTypePtr type) {
@@ -528,6 +565,95 @@ protected:
         }
     }
 
+    void register_iceberg_logical_types() {
+        write_ids(::avro::NULL_CODEC);
+        auto iceberg = reader(0, -1, false, false, std::nullopt, false, true);
+        ASSERT_TRUE(initialize(iceberg.get()).ok());
+        ASSERT_TRUE(iceberg->close().ok());
+    }
+
+    static void expect_single_key_value_array(const Block& block) {
+        const auto values = (*block.get_by_position(0).column)[0].get<TYPE_ARRAY>();
+        ASSERT_EQ(values.size(), 1);
+        const auto entry = values[0].get<TYPE_STRUCT>();
+        ASSERT_EQ(entry.size(), 2);
+        EXPECT_EQ(entry[0].get<TYPE_BIGINT>(), 42);
+        EXPECT_EQ(entry[1].get<TYPE_STRING>(), "x");
+    }
+
+    void check_ordinary_key_value_array(bool iceberg_first, bool error_record = false) {
+        if (iceberg_first) {
+            ASSERT_NO_FATAL_FAILURE(register_iceberg_logical_types());
+        }
+        std::string json = R"({"type":"record","name":"r","fields":[{"name":"v",
+          "type":{"type":"array","logicalType":"map","items":{"type":"record",
+            "name":"entry","fields":[{"name":"key","type":"long"},
+              {"name":"value","type":"string"}]}}}]})";
+        if (error_record) {
+            json.replace(json.find("record"), 6, "error");
+        }
+        write_header_json(json, std::vector<uint8_t> {2, 84, 2, 'x', 0});
+        auto input = reader();
+        ASSERT_TRUE(initialize(input.get()).ok());
+        ASSERT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_ARRAY);
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({0}, request.get());
+        ASSERT_TRUE(input->open(request).ok());
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(input->get_block(&block, &rows, &eof).ok());
+        ASSERT_EQ(rows, 1);
+        expect_single_key_value_array(block);
+        EXPECT_TRUE(input->close().ok());
+    }
+
+    void check_hive_writer_only_annotation(bool text, const std::string& logical) {
+        const auto* physical = text ? "string" : "long";
+        const auto json = std::string(R"({"type":"record","name":"r","fields":[{"name":"v",
+          "type":{"type":")") +
+                          physical + R"(","logicalType":")" + logical + R"(","maxLength":2}}]})";
+        write_header_json(json, text ? std::vector<uint8_t> {8, 'a', 'b', 'c', 'd'}
+                                     : std::vector<uint8_t> {14});
+        const DataTypePtr type = text ? DataTypePtr(std::make_shared<DataTypeString>())
+                                      : DataTypePtr(std::make_shared<DataTypeInt64>());
+        Block output;
+        const auto status = scan_hive(type, "", false, &output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        EXPECT_EQ(output.get_by_position(0).type->to_string(*output.get_by_position(0).column, 0),
+                  text ? "abcd" : "7");
+    }
+
+    void check_hive_string_coercion_projection(const char* logical, bool explicit_reader) {
+        const std::string type = std::string(R"({"type":"string","logicalType":")") + logical +
+                                 R"(","maxLength":3})";
+        const auto writer =
+                std::string(
+                        R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"},{"name":"v","type":)") +
+                type + "}]}";
+        const auto literal =
+                std::string(
+                        R"({"type":"record","name":"r","fields":[{"name":"id","type":["null","int"],"default":null},{"name":"v","type":["null",)") +
+                type + R"(],"default":null}]})";
+        write_header_json(writer, std::vector<uint8_t> {2, 8, 'a', 'b', 'c', 'd'});
+        const auto reader_schema = explicit_reader ? literal : std::string();
+        Block id;
+        ASSERT_TRUE(
+                scan_hive(std::make_shared<DataTypeInt32>(), reader_schema, false, &id, "id").ok());
+        ASSERT_EQ(id.rows(), 1);
+        EXPECT_EQ(id.get_by_position(0).type->to_string(*id.get_by_position(0).column, 0), "1");
+        Block required;
+        const auto status =
+                scan_hive(std::make_shared<DataTypeString>(), reader_schema, false, &required);
+        if (reader_schema.empty()) {
+            // The writer annotation does not impose coercion on an implicit HMS STRING.
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ((*required.get_by_position(0).column)[0].get<TYPE_STRING>(), "abcd");
+        } else {
+            EXPECT_FALSE(status.ok());
+        }
+    }
+
     void check_hive_timestamp_policy(const std::string& policy) {
         const std::string policy_key = "hive.avro.timestamp.skip.conversion";
         properties->properties.erase(policy_key);
@@ -746,7 +872,7 @@ TEST_F(AvroReaderTest, ReadsAllSupportedCodecsAndAbsolutePositions) {
     for (const auto codec :
          {::avro::NULL_CODEC, ::avro::DEFLATE_CODEC, ::avro::SNAPPY_CODEC, ::avro::ZSTD_CODEC}) {
         write_ids(codec);
-        auto input = reader();
+        auto input = reader(0, -1, false, false, std::nullopt, false, true);
         ASSERT_TRUE(initialize(input.get()).ok());
         ASSERT_EQ(schema.size(), 1);
         EXPECT_EQ(schema[0].get_identifier_field_id(), 11);
@@ -1323,7 +1449,7 @@ TEST_F(AvroReaderTest, NullableNestedValuesAndFieldIdentifiers) {
         writer.write(datum);
         writer.close();
     }
-    auto input = reader();
+    auto input = reader(0, -1, false, false, std::nullopt, false, true);
     ASSERT_TRUE(initialize(input.get()).ok());
     EXPECT_EQ(schema[1].children[0].get_identifier_field_id(), 3);
     EXPECT_EQ(schema[2].children[0].get_identifier_field_id(), 5);
@@ -1795,18 +1921,12 @@ TEST_F(AvroReaderTest, HiveCountStarDoesNotInterpretItsCharCarrier) {
         for (const auto& args : {std::optional<std::vector<GlobalIndex>> {},
                                  std::optional<std::vector<GlobalIndex>> {
                                          std::vector<GlobalIndex> {GlobalIndex(0)}}}) {
-            Block required;
-            EXPECT_FALSE(scan_hive(std::make_shared<DataTypeString>(), reader_schema, false,
-                                   &required, "v", TPushAggOp::COUNT, args)
-                                 .ok());
+            ASSERT_NO_FATAL_FAILURE(check_hive_char_count_values(reader_schema, args));
         }
-        Block pending, selected;
-        EXPECT_FALSE(scan_hive(std::make_shared<DataTypeString>(), reader_schema, false, &pending,
-                               "v", TPushAggOp::COUNT, std::vector<GlobalIndex> {}, false)
-                             .ok());
-        EXPECT_FALSE(scan_hive(std::make_shared<DataTypeString>(), reader_schema, false, &selected,
-                               "v", TPushAggOp::COUNT, std::vector<GlobalIndex> {}, true, true)
-                             .ok());
+        ASSERT_NO_FATAL_FAILURE(
+                check_hive_char_count_values(reader_schema, std::vector<GlobalIndex> {}, false));
+        ASSERT_NO_FATAL_FAILURE(check_hive_char_count_values(
+                reader_schema, std::vector<GlobalIndex> {}, true, true));
     }
 }
 
@@ -1924,28 +2044,9 @@ TEST_F(AvroReaderTest, HiveNestedFixedDecimalsPreserveBinaryAndNullCarriers) {
 
 TEST_F(AvroReaderTest, HiveIgnoresStringCoercionsOnlyInUnprojectedFields) {
     for (const auto* logical : {"char", "varchar", "ChAr", "VaRcHaR"}) {
-        const std::string type = std::string(R"({"type":"string","logicalType":")") + logical +
-                                 R"(","maxLength":3})";
-        const auto writer =
-                std::string(
-                        R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"},{"name":"v","type":)") +
-                type + "}]}";
-        const auto literal =
-                std::string(
-                        R"({"type":"record","name":"r","fields":[{"name":"id","type":["null","int"],"default":null},{"name":"v","type":["null",)") +
-                type + R"(],"default":null}]})";
-        write_header_json(writer, std::vector<uint8_t> {2, 8, 'a', 'b', 'c', 'd'});
-        for (const auto& reader_schema : {std::string(), literal}) {
-            Block id;
-            ASSERT_TRUE(
-                    scan_hive(std::make_shared<DataTypeInt32>(), reader_schema, false, &id, "id")
-                            .ok());
-            ASSERT_EQ(id.rows(), 1);
-            EXPECT_EQ(id.get_by_position(0).type->to_string(*id.get_by_position(0).column, 0), "1");
-            Block required;
-            EXPECT_FALSE(
-                    scan_hive(std::make_shared<DataTypeString>(), reader_schema, false, &required)
-                            .ok());
+        for (const bool explicit_reader : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(
+                    check_hive_string_coercion_projection(logical, explicit_reader));
         }
     }
 }
@@ -2027,7 +2128,9 @@ TEST_F(AvroReaderTest, HiveValidatesImplicitAndTransportedReaderSchemasBeforeMap
                 "\"null\"," +
                 value_type + "],\"default\":null}]}";
         Block implicit_block, explicit_block;
-        EXPECT_FALSE(scan(std::make_shared<DataTypeString>(), "", false, &implicit_block).ok());
+        ASSERT_TRUE(scan(std::make_shared<DataTypeString>(), "", false, &implicit_block).ok());
+        ASSERT_EQ(implicit_block.rows(), 1);
+        EXPECT_EQ(implicit_block.get_by_position(0).column->get_data_at(0).to_string(), "abcd");
         EXPECT_FALSE(
                 scan(std::make_shared<DataTypeString>(), literal, false, &explicit_block).ok());
     }
@@ -2073,8 +2176,7 @@ TEST_F(AvroReaderTest, ValidatesPhysicalReaderSchemaBeforeSqlCasts) {
         write_header_json(record(writer));
         auto input = reader();
         ASSERT_TRUE(initialize(input.get()).ok());
-        EXPECT_FALSE(input->validate_read_schema(record(read), true).ok());
-        EXPECT_FALSE(input->validate_read_schema(record(read), false).ok());
+        EXPECT_FALSE(input->validate_read_schema(record(read)).ok());
     }
     for (const auto& [writer, read] :
          std::vector<std::pair<std::string, std::string>> {{date, date},
@@ -2085,15 +2187,14 @@ TEST_F(AvroReaderTest, ValidatesPhysicalReaderSchemaBeforeSqlCasts) {
         write_header_json(record(writer));
         auto input = reader();
         ASSERT_TRUE(initialize(input.get()).ok());
-        EXPECT_TRUE(input->validate_read_schema(record(read), true).ok());
+        EXPECT_TRUE(input->validate_read_schema(record(read)).ok());
     }
     write_header_json(record(R"("long")", "Value"));
     auto input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
-    EXPECT_FALSE(input->validate_read_schema(record(R"("long")", "value"), true).ok());
-    EXPECT_TRUE(input->validate_read_schema(record(R"("long")", "added"), true).ok());
-    EXPECT_FALSE(input->validate_read_schema(record(R"("long")", "Value", "other"), true).ok());
-    EXPECT_TRUE(input->validate_read_schema(record(R"("long")", "Value", "other"), false).ok());
+    EXPECT_FALSE(input->validate_read_schema(record(R"("long")", "value")).ok());
+    EXPECT_TRUE(input->validate_read_schema(record(R"("long")", "added")).ok());
+    EXPECT_TRUE(input->validate_read_schema(record(R"("long")", "Value", "other")).ok());
 }
 
 TEST_F(AvroReaderTest, RejectsHiveAnnotationCaseVariantsBeforeCompilerErasure) {
@@ -2118,12 +2219,12 @@ TEST_F(AvroReaderTest, RejectsHiveAnnotationCaseVariantsBeforeCompilerErasure) {
             write_header_json(schema(annotated));
             auto writer_annotation = reader();
             ASSERT_TRUE(initialize(writer_annotation.get()).ok());
-            EXPECT_FALSE(writer_annotation->validate_read_schema(schema(annotated), false).ok());
+            EXPECT_FALSE(writer_annotation->validate_read_schema(schema(annotated)).ok());
             EXPECT_TRUE(writer_annotation->close().ok());
             write_header_json(schema(physical));
             auto reader_annotation = reader();
             ASSERT_TRUE(initialize(reader_annotation.get()).ok());
-            EXPECT_FALSE(reader_annotation->validate_read_schema(schema(annotated), false).ok());
+            EXPECT_FALSE(reader_annotation->validate_read_schema(schema(annotated)).ok());
         }
     }
 }
@@ -2145,8 +2246,7 @@ TEST_F(AvroReaderTest, RejectsDuplicateSchemaKeysBeforeDefaultConstruction) {
     ASSERT_TRUE(initialize(input.get()).ok());
     EXPECT_FALSE(
             input->validate_read_schema(
-                         R"({"type":"record","name":"r","fields":[{"name":"v","type":["null","long"],"default":null,"default":null}]})",
-                         true)
+                         R"({"type":"record","name":"r","fields":[{"name":"v","type":["null","long"],"default":null,"default":null}]})")
                     .ok());
 }
 
@@ -2542,7 +2642,7 @@ TEST_F(AvroReaderTest, LogicalUuidsAndWideFixedDecimals) {
 TEST_F(AvroReaderTest, IcebergLogicalMapPreservesNonStringKeysAndNullValues) {
     // Register logicalType=map through the production reader before compiling the writer schema.
     write_ids(::avro::NULL_CODEC);
-    auto registration = reader();
+    auto registration = reader(0, -1, false, false, std::nullopt, false, true);
     ASSERT_TRUE(initialize(registration.get()).ok());
     ASSERT_TRUE(registration->close().ok());
     const auto avro_schema =
@@ -2569,7 +2669,7 @@ TEST_F(AvroReaderTest, IcebergLogicalMapPreservesNonStringKeysAndNullValues) {
         writer.write(datum);
         writer.close();
     }
-    auto input = reader();
+    auto input = reader(0, -1, false, false, std::nullopt, false, true);
     ASSERT_TRUE(initialize(input.get()).ok());
     EXPECT_EQ(schema[0].children[0].get_identifier_field_id(), 2);
     EXPECT_EQ(schema[0].children[1].get_identifier_field_id(), 3);
@@ -3481,7 +3581,8 @@ TEST_F(AvroReaderTest, LogicalMapProjectionRetainsCompleteComplexKeys) {
             make_nullable(std::make_shared<DataTypeStruct>(DataTypes {integer}, Strings {"keep"}));
     Block block;
     const auto status = scan_projection(
-            {projection_column("entries", std::make_shared<DataTypeMap>(key, value))}, &block);
+            {projection_column("entries", std::make_shared<DataTypeMap>(key, value))}, &block,
+            true);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(block.rows(), 1);
     const auto& map = assert_cast<const ColumnMap&>(
@@ -3529,6 +3630,113 @@ TEST_F(AvroReaderTest, ArrayAndMapValueProjectionSkipPayloadsAndRetainEmptyAndNu
             assert_cast<const ColumnNullable&>(map.get_values()).get_nested_column());
     EXPECT_EQ(values.get_column(0)[0].get<TYPE_INT>(), 20);
     EXPECT_EQ(values.get_column(0)[1].get<TYPE_INT>(), 21);
+}
+
+TEST_F(AvroReaderTest, HiveExplicitReaderResolvesFieldsAcrossRecordNames) {
+    write_header_json(R"({"type":"record","name":"before","fields":[{"name":"id","type":"int"}]})",
+                      std::vector<uint8_t> {14});
+    const std::string literal =
+            R"({"type":"record","name":"after","fields":[{"name":"id","type":["null","int"],"default":null}]})";
+    Block output;
+    const auto status = scan_hive(std::make_shared<DataTypeInt32>(), literal, false, &output, "id");
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_EQ((*output.get_by_position(0).column)[0].get<TYPE_INT>(), 7);
+}
+
+TEST_F(AvroReaderTest, OrdinaryLogicalMapStaysArrayAfterAnIcebergRead) {
+    ASSERT_NO_FATAL_FAILURE(register_iceberg_logical_types());
+    // Keep the unknown annotation in the OCF header even when the SDK registry changes.
+    write_header_json(R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":{"type":"array","items":"int","logicalType":"map"}}]})",
+                      std::vector<uint8_t> {4, 2, 4, 0});
+    auto input = reader();
+    const auto status = initialize(input.get());
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_ARRAY);
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(input->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    const auto values = (*block.get_by_position(0).column)[0].get<TYPE_ARRAY>();
+    ASSERT_EQ(values.size(), 2);
+    EXPECT_EQ(values[0].get<TYPE_INT>(), 1);
+    EXPECT_EQ(values[1].get<TYPE_INT>(), 2);
+}
+
+TEST_F(AvroReaderTest, HiveIgnoresUnknownLogicalMapOnPrimitiveValues) {
+    ASSERT_NO_FATAL_FAILURE(register_iceberg_logical_types());
+    write_header_json(R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":{"type":"long","logicalType":"map"}}]})",
+                      std::vector<uint8_t> {14});
+    Block output;
+    const auto status = scan_hive(std::make_shared<DataTypeInt64>(), "", false, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_EQ((*output.get_by_position(0).column)[0].get<TYPE_BIGINT>(), 7);
+}
+
+TEST_F(AvroReaderTest, OrdinaryAvroIgnoresIcebergFieldIdCustomProperties) {
+    write_header_json(R"({"type":"record","name":"r","fields":[{"name":"v",
+      "field-id":"application-label","type":"int"}]})",
+                      std::vector<uint8_t> {14});
+    auto input = reader();
+    const auto status = initialize(input.get());
+    ASSERT_TRUE(status.ok()) << status;
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    EXPECT_EQ(read_all(input.get(), block), (std::vector<std::vector<std::string>> {{"7"}}));
+}
+
+TEST_F(AvroReaderTest, HiveIgnoresSchemaShapedApplicationMetadata) {
+    const std::string json = R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":{"type":"long","items":{"type":"string","logicalType":"varchar",
+        "maxLength":2}}}]})";
+    const std::string literal = R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":["null",{"type":"long","items":{"type":"string","logicalType":"varchar",
+        "maxLength":2}}],"default":null}]})";
+    write_header_json(json, std::vector<uint8_t> {14});
+    for (const auto& reader_schema : {std::string(), literal}) {
+        Block output;
+        const auto status =
+                scan_hive(std::make_shared<DataTypeInt64>(), reader_schema, false, &output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        EXPECT_EQ((*output.get_by_position(0).column)[0].get<TYPE_BIGINT>(), 7);
+    }
+}
+
+TEST_F(AvroReaderTest, OrdinaryKeyValueArraysStayArraysInBothInitializationOrders) {
+    for (const bool iceberg_first : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(check_ordinary_key_value_array(iceberg_first));
+    }
+}
+
+TEST_F(AvroReaderTest, HiveWriterAnnotationsDoNotRequestReaderCoercion) {
+    for (const auto* logical : {"char", "varchar"}) {
+        ASSERT_NO_FATAL_FAILURE(check_hive_writer_only_annotation(false, logical));
+        ASSERT_NO_FATAL_FAILURE(check_hive_writer_only_annotation(true, logical));
+    }
+}
+
+TEST_F(AvroReaderTest, ErrorRecordsUseTheSameLogicalTypeContext) {
+    ASSERT_NO_FATAL_FAILURE(check_ordinary_key_value_array(true, true));
+}
+
+TEST_F(AvroReaderTest, ErrorRecordWriterDefaultsNeverConstructUnusedValues) {
+    write_header_json(R"({"type":"error","name":"r","fields":[{"name":"v",
+      "type":["long","null"],"default":null}]})",
+                      std::vector<uint8_t> {0, 14});
+    auto input = reader();
+    ASSERT_TRUE(initialize(input.get()).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    EXPECT_EQ(read_all(input.get(), block), (std::vector<std::vector<std::string>> {{"7"}}));
 }
 
 } // namespace

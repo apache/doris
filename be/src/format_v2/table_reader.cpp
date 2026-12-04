@@ -57,6 +57,7 @@
 #include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/schema_history_util.h" // get_field_ptr
+#include "io/file_factory.h"
 #include "runtime/file_scan_profile.h"
 #include "storage/segment/condition_cache.h"
 #include "util/debug_points.h"
@@ -1709,6 +1710,10 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
     if (options.current_range.__isset.file_type) {
         system_type = options.current_range.file_type;
     }
+    auto physical_file = create_file_description(options.current_range);
+    // A default ViewFS URI such as viewfs:/warehouse/data.avro needs viewfs:/// for libhdfs.
+    // Keep the raw range as table metadata identity; normalize only transport/cache resources.
+    FileFactory::resolve_file_location(physical_file->path, system_type, physical_file->fs_name);
     if (_system_properties->system_type != system_type) {
         // A table may mix storage backends. Keep properties held by earlier readers immutable,
         // and derive legacy fallback from the scan rather than the preceding split's transport.
@@ -1717,7 +1722,7 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         _system_properties = std::move(split_properties);
     }
     _current_task = std::make_unique<ScanTask>();
-    _current_task->data_file = create_file_description(options.current_range);
+    _current_task->data_file = std::move(physical_file);
     _current_task->file_context = options.file_context;
     _current_task->format_split_id = options.format_split_id;
     _current_task->format_split_id_end = options.format_split_id_end;

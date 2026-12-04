@@ -62,6 +62,9 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
     properties->hdfs_params = params.hdfs_params;
     properties->broker_addresses = params.broker_addresses;
     auto file = make_schema_file_description(range);
+    // Schema RPCs precede TableReader scans. Resolve their own physical URI too, so a default
+    // ViewFS path or a file:// resource cannot inherit an unrelated backend/namespace.
+    FileFactory::resolve_file_location(file->path, properties->system_type, file->fs_name);
     const bool timestamp_tz =
             params.__isset.enable_mapping_timestamp_tz && params.enable_mapping_timestamp_tz;
     RuntimeState state {TQueryOptions(), TQueryGlobals()};

@@ -476,18 +476,17 @@ Status HiveReader::validate_avro_reader_schema() const {
     if (_scan_params->__isset.properties) {
         const auto literal = _scan_params->properties.find("avro.schema.literal");
         if (literal != _scan_params->properties.end()) {
-            return _data_reader.reader->validate_read_schema(literal->second, true,
-                                                             implicit_schema);
+            return _data_reader.reader->validate_read_schema(literal->second, implicit_schema);
         }
     }
     if (_scan_params->__isset.hdfs_params) {
         for (const auto& conf : _scan_params->hdfs_params.hdfs_conf) {
             if (conf.key == "avro.schema.literal") {
-                return _data_reader.reader->validate_read_schema(conf.value, true, implicit_schema);
+                return _data_reader.reader->validate_read_schema(conf.value, implicit_schema);
             }
         }
     }
-    return _data_reader.reader->validate_read_schema(implicit_schema, false);
+    return _data_reader.reader->validate_read_schema(implicit_schema);
 }
 
 Status HiveReader::annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {

@@ -63,53 +63,73 @@ std::string folded_name(std::string name) {
     return name;
 }
 
-// Writer defaults never appear on the wire. Avro C++ eagerly builds their GenericDatum values
-// and assumes union branch zero, rejecting legal null defaults on later branches. Strip only
-// record-field defaults before compiling a physical schema; retain all types and logical metadata.
-void strip_field_defaults(rapidjson::Value& value, bool hive_validation,
+void validate_hive_logical_annotation(const rapidjson::Value& schema, bool check_string_coercion) {
+    const auto annotation = schema.FindMember("logicalType");
+    if (annotation == schema.MemberEnd() || !annotation->value.IsString()) {
+        return;
+    }
+    const std::string_view logical(annotation->value.GetString(),
+                                   annotation->value.GetStringLength());
+    // Hive compares decimal/char/varchar with Java equalsIgnoreCase. Reject non-ASCII
+    // spellings too, whose Unicode case equivalence the native compiler does not share.
+    require(std::ranges::all_of(logical, [](unsigned char c) { return c < 128; }),
+            "Non-ASCII Hive Avro logical annotation is unsupported");
+    const auto folded = folded_name(std::string(logical));
+    // Unread roots never materialize Hive's truncation or padding semantics.
+    require(!check_string_coercion || (folded != "char" && folded != "varchar"),
+            "Hive Avro char/varchar coercion is unsupported");
+    require(folded != "decimal" || logical == "decimal",
+            "Noncanonical Hive Avro decimal annotation is unsupported");
+}
+
+// Writer defaults never appear on the wire. Strip actual record-field defaults before the SDK
+// eagerly constructs them, but never interpret application metadata as schema. For example,
+// LONG.items may contain a varchar-shaped metadata object without requesting Hive coercion.
+// Avro error schemas are records too and have the same real fields/defaults.
+void strip_field_defaults(rapidjson::Value& schema, bool hive_validation,
                           bool check_string_coercion = true,
                           const std::unordered_set<std::string>* required_fields = nullptr) {
-    if (value.IsArray()) {
-        for (auto& child : value.GetArray()) {
-            strip_field_defaults(child, hive_validation, check_string_coercion);
+    if (schema.IsArray()) {
+        for (auto& branch : schema.GetArray()) {
+            strip_field_defaults(branch, hive_validation, check_string_coercion);
         }
-    } else if (value.IsObject()) {
-        if (hive_validation && value.HasMember("logicalType") && value["logicalType"].IsString()) {
-            const std::string_view logical(value["logicalType"].GetString(),
-                                           value["logicalType"].GetStringLength());
-            // Hive compares decimal/char/varchar with Java equalsIgnoreCase. Reject non-ASCII
-            // spellings too, whose Unicode case equivalence the native compiler does not share.
-            require(std::ranges::all_of(logical, [](unsigned char c) { return c < 128; }),
-                    "Non-ASCII Hive Avro logical annotation is unsupported");
-            const auto folded = folded_name(std::string(logical));
-            // Skipped columns never materialize Hive's truncation/padding semantics. Preserve
-            // full-schema structural validation while checking coercion only on required roots.
-            require(!check_string_coercion || (folded != "char" && folded != "varchar"),
-                    "Hive Avro char/varchar coercion is unsupported");
-            require(folded != "decimal" || logical == "decimal",
-                    "Noncanonical Hive Avro decimal annotation is unsupported");
-        }
-        if (value.HasMember("fields") && value["fields"].IsArray()) {
-            for (auto& field : value["fields"].GetArray()) {
-                if (field.IsObject()) {
+        return;
+    }
+    if (!schema.IsObject()) {
+        return;
+    }
+    if (hive_validation) {
+        validate_hive_logical_annotation(schema, check_string_coercion);
+    }
+    const auto type = schema.FindMember("type");
+    if (type == schema.MemberEnd()) {
+        return;
+    }
+    if (!type->value.IsString()) {
+        strip_field_defaults(type->value, hive_validation, check_string_coercion, required_fields);
+        return;
+    }
+    const std::string_view physical_type(type->value.GetString(), type->value.GetStringLength());
+    if ((physical_type == "record" || physical_type == "error")) {
+        const auto fields = schema.FindMember("fields");
+        if (fields != schema.MemberEnd() && fields->value.IsArray()) {
+            for (auto& field : fields->value.GetArray()) {
+                if (field.IsObject() && field.HasMember("type")) {
                     field.RemoveMember("default");
-                    if (field.HasMember("type")) {
-                        const bool required =
-                                check_string_coercion &&
-                                (required_fields == nullptr ||
-                                 (field.HasMember("name") && field["name"].IsString() &&
-                                  required_fields->contains(folded_name(
-                                          std::string(field["name"].GetString(),
-                                                      field["name"].GetStringLength())))));
-                        strip_field_defaults(field["type"], hive_validation, required);
-                    }
+                    const bool required = check_string_coercion &&
+                                          (required_fields == nullptr ||
+                                           (field.HasMember("name") && field["name"].IsString() &&
+                                            required_fields->contains(folded_name(std::string(
+                                                    field["name"].GetString(),
+                                                    field["name"].GetStringLength())))));
+                    strip_field_defaults(field["type"], hive_validation, required);
                 }
             }
         }
-        for (const auto* key : {"type", "items", "values"}) {
-            if (value.HasMember(key)) {
-                strip_field_defaults(value[key], hive_validation, check_string_coercion);
-            }
+    } else if (physical_type == "array" || physical_type == "map") {
+        const auto child = schema.FindMember(physical_type == "array" ? "items" : "values");
+        if (child != schema.MemberEnd()) {
+            strip_field_defaults(child->value, hive_validation, check_string_coercion);
         }
     }
 }
@@ -205,28 +225,37 @@ rapidjson::Document physical_schema_document(
     return document;
 }
 
-void normalize_iceberg_timestamps(rapidjson::Value& schema) {
+void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compatible) {
     // Visit schema positions only: a union/field/item/value may define a timestamp, whereas
     // defaults and custom metadata objects are not schemas and must retain their own contents.
     if (schema.IsArray()) {
         for (auto& branch : schema.GetArray()) {
-            normalize_iceberg_timestamps(branch);
+            normalize_format_logical_types(branch, iceberg_compatible);
         }
         return;
     }
     if (!schema.IsObject()) {
         return;
     }
+    const auto map_annotation = schema.FindMember("logicalType");
+    // The SDK registry is process-wide. A plain Avro ARRAY<int> annotated with Iceberg's map
+    // extension must remain ARRAY even after another reader has registered that extension.
+    if (!iceberg_compatible && map_annotation != schema.MemberEnd() &&
+        map_annotation->value.IsString() &&
+        std::string_view(map_annotation->value.GetString(),
+                         map_annotation->value.GetStringLength()) == "map") {
+        schema.RemoveMember(map_annotation);
+    }
     auto type = schema.FindMember("type");
     if (type == schema.MemberEnd()) {
         return;
     }
     if (!type->value.IsString()) {
-        normalize_iceberg_timestamps(type->value);
+        normalize_format_logical_types(type->value, iceberg_compatible);
         return;
     }
     const std::string_view physical_type(type->value.GetString(), type->value.GetStringLength());
-    if (physical_type == "long") {
+    if (iceberg_compatible && physical_type == "long") {
         const auto adjusted = schema.FindMember("adjust-to-utc");
         auto logical = schema.FindMember("logicalType");
         // Iceberg 1.12 writes civil timestamps as timestamp-* plus Boolean false. Avro C++
@@ -243,7 +272,7 @@ void normalize_iceberg_timestamps(rapidjson::Value& schema) {
                 logical->value.SetString(rapidjson::StringRef("local-timestamp-nanos"));
             }
         }
-    } else if (physical_type == "record") {
+    } else if ((physical_type == "record" || physical_type == "error")) {
         const auto fields = schema.FindMember("fields");
         if (fields != schema.MemberEnd() && fields->value.IsArray()) {
             for (auto& field : fields->value.GetArray()) {
@@ -251,7 +280,7 @@ void normalize_iceberg_timestamps(rapidjson::Value& schema) {
                 if (field.IsObject()) {
                     auto field_type = field.FindMember("type");
                     if (field_type != field.MemberEnd()) {
-                        normalize_iceberg_timestamps(field_type->value);
+                        normalize_format_logical_types(field_type->value, iceberg_compatible);
                     }
                 }
             }
@@ -259,7 +288,7 @@ void normalize_iceberg_timestamps(rapidjson::Value& schema) {
     } else if (physical_type == "array" || physical_type == "map") {
         const auto child = schema.FindMember(physical_type == "array" ? "items" : "values");
         if (child != schema.MemberEnd()) {
-            normalize_iceberg_timestamps(child->value);
+            normalize_format_logical_types(child->value, iceberg_compatible);
         }
     }
 }
@@ -268,10 +297,7 @@ void normalize_iceberg_timestamps(rapidjson::Value& schema) {
         const std::string& json, bool hive_validation = false, bool iceberg_compatible = false,
         const std::unordered_set<std::string>* required_fields = nullptr) {
     auto document = physical_schema_document(json, hive_validation, required_fields);
-    // The Iceberg extension must not change ordinary Avro or Hive instant semantics.
-    if (iceberg_compatible) {
-        normalize_iceberg_timestamps(document);
-    }
+    normalize_format_logical_types(document, iceberg_compatible);
     rapidjson::StringBuffer output;
     rapidjson::Writer<rapidjson::StringBuffer> writer(output);
     require(document.Accept(writer), "Cannot serialize Avro physical schema");
@@ -302,14 +328,13 @@ void normalize_iceberg_timestamps(rapidjson::Value& schema) {
 }
 
 void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& reader,
-                          bool match_record_names, size_t depth = 0, bool exact_value_types = false,
+                          size_t depth = 0, bool exact_value_types = false,
                           bool normalized_projection = false);
 
-void validate_record_pair(const ::avro::NodePtr& from, const ::avro::NodePtr& to,
-                          bool match_record_names, size_t depth, bool exact_value_types,
-                          bool normalized_projection) {
-    require(!match_record_names || from->name() == to->name(),
-            "Avro reader record name resolution is unsupported");
+void validate_record_pair(const ::avro::NodePtr& from, const ::avro::NodePtr& to, size_t depth,
+                          bool exact_value_types, bool normalized_projection) {
+    // Hive resolves record fields by exact name even for before -> after record renames.
+    // FIXED and ENUM retain their separate named-type checks in validate_schema_pair().
     std::unordered_set<std::string> reader_names;
     std::unordered_map<std::string, size_t> writer_names;
     bool indexed_writer_names = false;
@@ -339,8 +364,8 @@ void validate_record_pair(const ::avro::NodePtr& from, const ::avro::NodePtr& to
             }
         }
         if (found) {
-            validate_schema_pair(from->leafAt(writer_index), to->leafAt(i), match_record_names,
-                                 depth + 1, exact_value_types, normalized_projection);
+            validate_schema_pair(from->leafAt(writer_index), to->leafAt(i), depth + 1,
+                                 exact_value_types, normalized_projection);
             continue;
         }
         require(!exact_value_types, "Projected field is absent from Avro reader schema");
@@ -351,8 +376,7 @@ void validate_record_pair(const ::avro::NodePtr& from, const ::avro::NodePtr& to
 }
 
 void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& reader,
-                          bool match_record_names, size_t depth, bool exact_value_types,
-                          bool normalized_projection) {
+                          size_t depth, bool exact_value_types, bool normalized_projection) {
     require(depth < 64, "Avro reader schema nesting is unsupported");
     bool writer_null = false, reader_null = false;
     const auto from = non_null_branch(writer, &writer_null);
@@ -406,12 +430,11 @@ void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& 
                                  from_logical.type() == ::avro::LogicalType::NONE),
             "Incompatible Avro reader physical type");
     if (source == ::avro::AVRO_RECORD) {
-        validate_record_pair(from, to, match_record_names, depth, exact_value_types,
-                             normalized_projection);
+        validate_record_pair(from, to, depth, exact_value_types, normalized_projection);
     } else if (source == ::avro::AVRO_ARRAY || source == ::avro::AVRO_MAP) {
         validate_schema_pair(from->leafAt(source == ::avro::AVRO_MAP ? 1 : 0),
-                             to->leafAt(target == ::avro::AVRO_MAP ? 1 : 0), match_record_names,
-                             depth + 1, exact_value_types, normalized_projection);
+                             to->leafAt(target == ::avro::AVRO_MAP ? 1 : 0), depth + 1,
+                             exact_value_types, normalized_projection);
     } else if (source == ::avro::AVRO_FIXED) {
         require(from->name() == to->name() && from->fixedSize() == to->fixedSize(),
                 "Incompatible Avro fixed reader schema");
@@ -1152,7 +1175,7 @@ const ::avro::ValidSchema& AvroContainerReader::dataSchema() const {
     return _impl->schema;
 }
 
-void AvroContainerReader::validate_read_schema(const std::string& json, bool match_record_names,
+void AvroContainerReader::validate_read_schema(const std::string& json,
                                                const std::string& projected_schema) const {
     const auto limit = (std::numeric_limits<size_t>::max() - _impl->schema_charge) / 32;
     require(json.size() <= limit && projected_schema.size() <= limit - json.size(),
@@ -1170,20 +1193,18 @@ void AvroContainerReader::validate_read_schema(const std::string& json, bool mat
         // Annotation admission follows normalized slot selection; Avro resolution stays exact.
         required_fields.insert(folded_name(projected.root()->nameAt(i)));
     }
-    // Inspect writer annotations before the compiler erases them, using the same required roots
-    // as the HMS output. Unread CHAR/VARCHAR fields must not reject unrelated projections.
-    (void)physical_schema_document(_impl->metadata.at("avro.schema"), true, &required_fields);
+    // Coercion belongs to the effective reader. Writer-only CHAR annotations do not truncate
+    // an HMS STRING ("abcd" remains "abcd"); physical/logical compatibility is checked below.
     const auto reader_schema =
             projected_schema.empty() ? projected
                                      : compile_physical_schema(json, true, false, &required_fields);
     // An implicit Hive foo has a NULL default when the writer only has Foo. Folding this
     // boundary would bind the writer value before the normalized slot mapper can see it.
-    validate_schema_pair(_impl->schema.root(), reader_schema.root(), match_record_names, 0, false,
-                         false);
+    validate_schema_pair(_impl->schema.root(), reader_schema.root(), 0, false, false);
     if (!projected_schema.empty()) {
         // Skipping a reader INT->FLOAT promotion before a DOUBLE output would skip rounding.
         // Every projected field must exist with the same value interpretation in the reader.
-        validate_schema_pair(reader_schema.root(), projected.root(), false, 0, true, true);
+        validate_schema_pair(reader_schema.root(), projected.root(), 0, true, true);
     }
 }
 

@@ -4868,11 +4868,14 @@ TEST(IcebergV2ReaderTest, MissingNestedEqualityKeyOpensStructTraversal) {
     filter.key_types = {make_nullable(std::make_shared<DataTypeInt32>())};
     filter.delete_key_types = {key_type};
     FileScanRequest request;
+    ASSERT_TRUE(FileScanRequestBuilder(&request)
+                        .add_predicate_column(LocalColumnIndex::local(payload.file_local_id()))
+                        .ok());
     VExprSPtr expr;
     DataTypePtr comparison_type;
     ASSERT_TRUE(reader._build_missing_equality_delete_key_expr(
-                              filter, 0, {&payload, &payload.children.front()}, &request, &expr,
-                              &comparison_type)
+                              filter, 0, {&payload, &payload.children.front()}, {payload}, &request,
+                              &expr, &comparison_type)
                         .ok());
     ASSERT_EQ(expr->children().size(), 2);
     ASSERT_EQ(expr->children()[0]->children().size(), 1);
@@ -10781,6 +10784,325 @@ TEST(IcebergV2ReaderTest, AvroCountCarrierDoesNotMaterializeUnusedFixedEqualityS
         SCOPED_TRACE(mode);
         ASSERT_NO_FATAL_FAILURE(check_avro_count_padding(data, deletes, mode));
     }
+}
+
+TEST(IcebergV2ReaderTest, AvroMissingNestedEqualityKeyReadsOnlyParentNullability) {
+    test::ScopedTempDirectory temp("avro_missing_key_parent");
+    const auto data = (temp.path() / "data.avro").string();
+    const auto deletes = (temp.path() / "delete.parquet").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"id","field-id":10,"type":"int"},
+        {"name":"payload","field-id":1,"type":["null",{"type":"record","name":"p",
+          "fields":[{"name":"unused","field-id":2,
+            "type":{"type":"long","logicalType":"timestamp-nanos"}}]}]}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(data.c_str(), schema);
+        for (int id = 1; id <= 3; ++id) {
+            ::avro::GenericDatum datum(schema);
+            auto& root = datum.value<::avro::GenericRecord>();
+            root.fieldAt(0).value<int32_t>() = id;
+            root.fieldAt(1).selectBranch(id == 2 ? 0 : 1);
+            writer.write(datum);
+        }
+        writer.close();
+    }
+    write_nested_equality_parquet_file(deletes, {}, {7}, {false}, true, "k", 3);
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 10),
+                  external_struct_schema_field(
+                          "payload", 1,
+                          {external_schema_field("unused", 2, {}, std::nullopt,
+                                                 external_primitive_type(TPrimitiveType::STRING)),
+                           external_schema_field("k", 3, {}, "7",
+                                                 external_primitive_type(TPrimitiveType::INT),
+                                                 false, true)},
+                          true)})});
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(10, "id", std::make_shared<DataTypeInt32>())};
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("avro_missing_key_parent");
+    ShardedKVCache cache(1);
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, std::make_shared<io::IOContext>(), &state,
+                        &profile, FileFormat::AVRO);
+    auto split = build_split_options(data);
+    split.current_split_format = FileFormat::AVRO;
+    split.cache = &cache;
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(
+            data,
+            {make_iceberg_equality_delete_file(deletes, {3}, TFileFormatType::FORMAT_PARQUET)}, 3));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    Block output = build_table_block(columns);
+    bool eof = false;
+    const auto status = reader.get_block(&output, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    expect_int32_column_values(*output.get_by_position(0).column, {2});
+    EXPECT_TRUE(reader.close().ok());
+}
+
+namespace {
+
+struct MissingKeyAvroCase {
+    bool split_filters = false;
+    bool reverse = false;
+    bool visible = false;
+    bool full_output = false;
+    bool null_default = false;
+    bool stored_key = true;
+};
+
+void write_missing_key_matrix_data(const std::string& path) {
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"id","field-id":10,"type":"int"},
+        {"name":"payload","field-id":1,"type":["null",{"type":"record","name":"p","fields":[
+          {"name":"unused","field-id":2,"type":{"type":"long","logicalType":"timestamp-nanos"}},
+          {"name":"inner","field-id":4,"type":["null",{"type":"record","name":"n","fields":[
+            {"name":"unused","field-id":5,"type":{"type":"long","logicalType":"timestamp-nanos"}},
+            {"name":"existing","field-id":6,"type":"int"}]}]},
+          {"name":"visible","field-id":7,"type":"int"}]}]}]})");
+    ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+    for (int id = 1; id <= 5; ++id) {
+        ::avro::GenericDatum datum(schema);
+        auto& root = datum.value<::avro::GenericRecord>();
+        root.fieldAt(0).value<int32_t>() = id;
+        root.fieldAt(1).selectBranch(id == 2 ? 0 : 1);
+        if (id != 2) {
+            auto& payload = root.fieldAt(1).value<::avro::GenericRecord>();
+            payload.fieldAt(1).selectBranch(id == 3 ? 0 : 1);
+            if (id != 3) {
+                payload.fieldAt(1).value<::avro::GenericRecord>().fieldAt(1).value<int32_t>() =
+                        id * 11;
+            }
+            payload.fieldAt(2).value<int32_t>() = 100 + id;
+        }
+        writer.write(datum);
+    }
+    writer.close();
+}
+
+void write_missing_key_matrix_delete(const std::string& path, const std::vector<int>& keys,
+                                     int existing = 11, bool null_key = false) {
+    std::string json = R"({"type":"record","name":"r","fields":[)";
+    for (const auto id : keys) {
+        if (json.back() != '[') {
+            json += ',';
+        }
+        json += R"({"name":"key_)" + std::to_string(id) + R"(","field-id":)" + std::to_string(id) +
+                R"(,"type":["null","int"]})";
+    }
+    const auto schema = ::avro::compileJsonSchemaFromString(json + "]}");
+    ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+    ::avro::GenericDatum datum(schema);
+    auto& root = datum.value<::avro::GenericRecord>();
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto& key = root.fieldAt(i);
+        key.selectBranch(null_key ? 0 : 1);
+        if (!null_key) {
+            int value = existing;
+            if (keys[i] == 3) {
+                value = 7;
+            } else if (keys[i] == 8) {
+                value = 9;
+            }
+            key.value<int32_t>() = value;
+        }
+    }
+    writer.write(datum);
+    writer.close();
+}
+
+TFileScanRangeParams missing_key_matrix_params(bool null_default) {
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    params.__set_current_schema_id(100);
+    auto inner = external_struct_schema_field(
+            "inner", 4,
+            {external_schema_field("unused", 5, {}, std::nullopt,
+                                   external_primitive_type(TPrimitiveType::STRING)),
+             external_schema_field("existing", 6, {}, std::nullopt,
+                                   external_primitive_type(TPrimitiveType::INT)),
+             external_schema_field("k", 8, {}, "9", external_primitive_type(TPrimitiveType::INT),
+                                   false, true)},
+            true);
+    auto payload = external_struct_schema_field(
+            "payload", 1,
+            {external_schema_field("unused", 2, {}, std::nullopt,
+                                   external_primitive_type(TPrimitiveType::STRING)),
+             inner,
+             external_schema_field("visible", 7, {}, std::nullopt,
+                                   external_primitive_type(TPrimitiveType::INT)),
+             external_schema_field("k", 3, {},
+                                   null_default ? std::nullopt : std::optional<std::string>("7"),
+                                   external_primitive_type(TPrimitiveType::INT), false, true)},
+            true);
+    params.__set_history_schema_info(
+            {external_schema(100, {external_schema_field("id", 10), payload})});
+    return params;
+}
+
+std::vector<ColumnDefinition> missing_key_matrix_columns(const MissingKeyAvroCase& test_case) {
+    std::vector<ColumnDefinition> columns {
+            make_table_column(10, "id", std::make_shared<DataTypeInt32>())};
+    if (test_case.visible || test_case.full_output) {
+        auto visible = make_table_column(7, "visible", std::make_shared<DataTypeInt32>());
+        std::vector<ColumnDefinition> children {visible};
+        if (test_case.full_output) {
+            auto unused = make_table_column(2, "unused", std::make_shared<DataTypeString>());
+            auto inner_unused = make_table_column(5, "unused", std::make_shared<DataTypeString>());
+            auto existing = make_table_column(6, "existing", std::make_shared<DataTypeInt32>());
+            auto inner_key = make_table_column(8, "k", std::make_shared<DataTypeInt32>());
+            inner_key.initial_default_value = "9";
+            auto inner = make_table_column(
+                    4, "inner",
+                    std::make_shared<DataTypeStruct>(
+                            DataTypes {inner_unused.type, existing.type, inner_key.type},
+                            Strings {"unused", "existing", "k"}));
+            inner.children = {inner_unused, existing, inner_key};
+            auto key = make_table_column(3, "k", std::make_shared<DataTypeInt32>());
+            key.initial_default_value = "7";
+            children = {unused, inner, visible, key};
+        }
+        DataTypes types;
+        Strings names;
+        for (const auto& child : children) {
+            types.push_back(child.type);
+            names.push_back(child.name);
+        }
+        auto payload =
+                make_table_column(1, "payload", std::make_shared<DataTypeStruct>(types, names));
+        payload.children = std::move(children);
+        // Full-value reads prepare nested defaults before reaching physical type validation.
+        EXPECT_TRUE(iceberg::prepare_iceberg_initial_default_exprs(&payload).ok());
+        columns.push_back(std::move(payload));
+    }
+    return columns;
+}
+
+void expect_missing_key_matrix_output(const Block& output, const Status& status,
+                                      const MissingKeyAvroCase& test_case) {
+    if (test_case.full_output) {
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("timestamp-nanos"), std::string::npos) << status;
+        return;
+    }
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<int32_t> expected;
+    if (!test_case.null_default) {
+        if (!test_case.stored_key) {
+            expected = {2, 3};
+        } else {
+            expected = test_case.split_filters ? std::vector<int32_t> {2, 3, 5}
+                                               : std::vector<int32_t> {2, 3, 4, 5};
+        }
+    }
+    expect_int32_column_values(*output.get_by_position(0).column, expected);
+    if (test_case.visible) {
+        ASSERT_GE(output.rows(), 2);
+        EXPECT_TRUE(output.get_by_position(1).column->is_null_at(0));
+        const auto fields = (*output.get_by_position(1).column)[1].get<TYPE_STRUCT>();
+        ASSERT_EQ(fields.size(), 1);
+        EXPECT_EQ(fields[0].get<TYPE_INT>(), 103);
+    }
+}
+
+void check_missing_key_matrix(const MissingKeyAvroCase& test_case) {
+    test::ScopedTempDirectory temp("avro_missing_key_matrix");
+    const auto data = (temp.path() / "data.avro").string();
+    const auto deletes = (temp.path() / "delete.avro").string();
+    const auto more_deletes = (temp.path() / "more_delete.avro").string();
+    write_missing_key_matrix_data(data);
+    std::vector<int> keys {3, 8};
+    if (test_case.null_default) {
+        keys = {3};
+    } else if (test_case.stored_key) {
+        keys.push_back(6);
+    }
+    if (test_case.reverse) {
+        std::ranges::reverse(keys);
+    }
+    write_missing_key_matrix_delete(deletes, keys, 11, test_case.null_default);
+    std::vector<int32_t> key_ids(keys.begin(), keys.end());
+    std::vector<TIcebergDeleteFileDesc> files {
+            make_iceberg_equality_delete_file(deletes, key_ids, TFileFormatType::FORMAT_AVRO)};
+    if (test_case.split_filters) {
+        write_missing_key_matrix_delete(more_deletes, {8, 6}, 44);
+        files.push_back(make_iceberg_equality_delete_file(more_deletes, {8, 6},
+                                                          TFileFormatType::FORMAT_AVRO));
+        if (test_case.reverse) {
+            std::ranges::reverse(files);
+        }
+    }
+    auto params = missing_key_matrix_params(test_case.null_default);
+    const auto columns = missing_key_matrix_columns(test_case);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("avro_missing_key_matrix");
+    ShardedKVCache cache(1);
+    iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, columns, &params,
+                                                std::make_shared<io::IOContext>(), &state, &profile,
+                                                FileFormat::AVRO));
+    auto split = build_split_options(data);
+    split.current_split_format = FileFormat::AVRO;
+    split.cache = &cache;
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(data, files, 3));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    Block output = build_table_block(columns);
+    bool eof = false;
+    const auto status = reader.get_block(&output, &eof);
+    ASSERT_NO_FATAL_FAILURE(expect_missing_key_matrix_output(output, status, test_case));
+    EXPECT_TRUE(reader.close().ok());
+}
+
+} // namespace
+
+TEST(IcebergV2ReaderTest, AvroMissingKeysMergeDifferentAncestorDepthsAndStoredKeysInEitherOrder) {
+    for (const bool reverse : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(check_missing_key_matrix({.reverse = reverse}));
+        ASSERT_NO_FATAL_FAILURE(
+                check_missing_key_matrix({.reverse = reverse, .stored_key = false}));
+        ASSERT_NO_FATAL_FAILURE(
+                check_missing_key_matrix({.split_filters = true, .reverse = reverse}));
+    }
+}
+
+TEST(IcebergV2ReaderTest, AvroMissingKeyPresencePreservesVisibleSiblingAndFullValueRequirements) {
+    ASSERT_NO_FATAL_FAILURE(check_missing_key_matrix({.visible = true}));
+    ASSERT_NO_FATAL_FAILURE(check_missing_key_matrix({.full_output = true}));
+}
+
+TEST(IcebergV2ReaderTest, AvroNullDefaultEqualityKeyDoesNotReadAnAncestor) {
+    ASSERT_NO_FATAL_FAILURE(check_missing_key_matrix({.null_default = true}));
+}
+
+TEST(IcebergV2ReaderTest, CanonicalPhysicalLocationKeepsRawManifestFallbackIdentity) {
+    auto params = make_local_parquet_scan_params();
+    params.__set_file_type(TFileType::FILE_HDFS);
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("manifest_file_identity");
+    iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, {}, &params,
+                                                std::make_shared<io::IOContext>(), &state, &profile,
+                                                FileFormat::AVRO));
+    SplitReadOptions split;
+    split.current_split_format = FileFormat::AVRO;
+    split.current_range.__set_path("viewfs:/warehouse/data.avro");
+    split.current_range.__set_fs_name("viewfs://");
+    split.current_range.__set_file_type(TFileType::FILE_HDFS);
+    auto table = make_iceberg_table_format_desc(split.current_range.path, {});
+    table.iceberg_params.__isset.original_file_path = false;
+    split.current_range.__set_table_format_params(table);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    EXPECT_EQ(reader._current_task->data_file->path, "viewfs:///warehouse/data.avro");
+    EXPECT_EQ(reader._data_file_path(), "viewfs:/warehouse/data.avro");
+    reader._iceberg_params->__set_original_file_path("manifest-original.avro");
+    EXPECT_EQ(reader._data_file_path(), "manifest-original.avro");
+    EXPECT_TRUE(reader.close().ok());
 }
 
 } // namespace doris::format
