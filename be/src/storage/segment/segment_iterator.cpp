@@ -3224,7 +3224,16 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
     }
 
     if (_opts.read_limit > 0 && _rows_returned >= _opts.read_limit) {
-        return _process_eof(block);
+        // This exit runs before _init_current_block() moves the caller's non-predicate columns
+        // into _current_columns (which are nullptr here after being moved back at the end of the
+        // previous batch). Calling _process_eof() here would overwrite block's non-predicate
+        // columns with nullptr and crash when a multi-segment iterator (e.g. VUnionIterator)
+        // reuses the same Block on the next segment. Clear column data in place instead, matching
+        // _emit_count_shortcut_batch().
+        block->clear_column_data();
+        _column_iterators.clear();
+        _index_iterators.clear();
+        return Status::EndOfFile("no more data in segment");
     }
 
     // If the row bitmap size is smaller than nrows_read_limit, there's no need to reserve that many column rows.
@@ -3429,6 +3438,7 @@ Status SegmentIterator::_process_eof(Block* block) {
     }
     for (size_t i = 0; i < block->columns(); i++) {
         if (!_column_states[i].has_predicate()) {
+            DCHECK(_current_columns[i].get() != nullptr);
             block->replace_by_position(i, std::move(_current_columns[i]));
         }
     }
