@@ -25,6 +25,7 @@ import org.apache.doris.filesystem.spi.RequestBody;
 
 import com.aliyun.oss.ClientBuilderConfiguration;
 import com.aliyun.oss.OSS;
+import com.aliyun.oss.OSSClient;
 import com.aliyun.oss.common.comm.RequestMessage;
 import com.aliyun.oss.common.utils.HttpHeaders;
 import com.aliyun.oss.internal.OSSHeaders;
@@ -171,6 +172,16 @@ class OssObjStorageTest {
         OssObjStorage storage = new TestableOssObjStorage(buildBasicProps(), mockOss);
 
         Assertions.assertSame(mockOss, storage.getClient());
+    }
+
+    @Test
+    void buildOssClient_defaultsBareEndpointToHttps() throws Exception {
+        Map<String, String> props = buildBasicProps();
+        props.put("OSS_ENDPOINT", "oss-cn-hangzhou.aliyuncs.com");
+        try (OssObjStorage storage = new OssObjStorage(props)) {
+            OSSClient client = (OSSClient) storage.getClient();
+            Assertions.assertEquals("https://oss-cn-hangzhou.aliyuncs.com", client.getEndpoint().toString());
+        }
     }
 
     @Test

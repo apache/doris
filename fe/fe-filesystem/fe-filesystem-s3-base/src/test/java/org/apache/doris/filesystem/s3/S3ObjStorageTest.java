@@ -17,8 +17,12 @@
 
 package org.apache.doris.filesystem.s3;
 
+import org.apache.doris.filesystem.spi.ObjectStorageEndpoint;
+
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 
@@ -44,6 +48,24 @@ class S3ObjStorageTest {
         IllegalArgumentException exception = Assertions.assertThrows(
                 IllegalArgumentException.class, () -> new S3ObjStorage(props));
         Assertions.assertTrue(exception.getMessage().startsWith("Region is not set"));
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void getClient_usesConfiguredSchemeForBareEndpoint() throws Exception {
+        String previous = System.setProperty(ObjectStorageEndpoint.DEFAULT_SCHEME_PROPERTY, "http");
+        try (S3ObjStorage storage = new S3ObjStorage(Map.of(
+                "AWS_ENDPOINT", "minio.local", "AWS_REGION", "us-east-1",
+                "AWS_ACCESS_KEY", "ak", "AWS_SECRET_KEY", "sk"))) {
+            Assertions.assertEquals("http://minio.local",
+                    storage.getClient().serviceClientConfiguration().endpointOverride().orElseThrow().toString());
+        } finally {
+            if (previous == null) {
+                System.clearProperty(ObjectStorageEndpoint.DEFAULT_SCHEME_PROPERTY);
+            } else {
+                System.setProperty(ObjectStorageEndpoint.DEFAULT_SCHEME_PROPERTY, previous);
+            }
+        }
     }
 
     @Test
