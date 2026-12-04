@@ -627,6 +627,18 @@ private:
 
     // keys for async remove
     RecycleFileCacheKeys _recycle_keys;
+    // Tracks (hash, offset) entries currently queued or in-flight in _recycle_keys until
+    // run_background_gc() finishes _storage->remove(key). While present, split_range_into_cells()
+    // degrades admission to SKIP_CACHE so a refill cannot finalize to the same v3 path before the
+    // older queued unlink executes, and lazy restore skips the still-present metadata.
+    // Lock order: _mutex -> _pending_async_remove_mtx (run_background_gc() never acquires _mutex
+    // while holding _pending_async_remove_mtx).
+    mutable std::mutex _pending_async_remove_mtx;
+    std::unordered_map<AccessKeyAndOffset, size_t, KeyAndOffsetHash> _pending_async_removes;
+    std::atomic<size_t> _pending_async_remove_count {0};
+    void mark_pending_async_remove(const UInt128Wrapper& hash, size_t offset);
+    void finish_pending_async_remove(const UInt128Wrapper& hash, size_t offset);
+    [[nodiscard]] bool has_pending_async_remove(const UInt128Wrapper& hash, size_t offset) const;
 
     // Blocks that were busy when something asked to delete them. They keep sitting in _files
     // until their last reference goes away. Only FileBlocksHolder and FileBlocksProbeResult
@@ -643,12 +655,14 @@ private:
     // Tracks (hash, offset) of DOWNLOADED blocks removed while _async_open_state is IN_PROGRESS,
     // so neither lazy load_file_blocks_directly_unlocked() nor the background loader's snapshot
     // can resurrect a removed block as a zombie DOWNLOADED cell whose file is being or was
-    // unlinked. Released atomically under _mutex when mark_async_open_done() or
-    // mark_async_open_failed() transitions _async_open_state to a terminal state (which also
-    // disables lazy restore and stops further tombstone collection).
+    // unlinked. Swapped out under _mutex and freed outside _mutex when mark_async_open_done() or
+    // mark_async_open_failed() transitions _async_open_state to a terminal state (stopping further
+    // tombstone collection; FAILED still allows lazy recovery of intact on-disk blocks while
+    // fencing removed blocks via _pending_async_removes and on-disk file existence).
     std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash> _removed_during_async_open;
     [[nodiscard]] bool is_removed_during_async_open(const UInt128Wrapper& hash, size_t offset,
                                                     std::lock_guard<std::mutex>& cache_lock) const;
+    void finish_async_open(AsyncOpenState terminal_state);
     void mark_async_open_done();
     void mark_async_open_failed();
 

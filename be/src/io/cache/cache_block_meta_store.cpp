@@ -32,6 +32,7 @@
 #include <string_view>
 
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "exec/common/hex.h"
 #include "storage/key_coder.h"
 #include "storage/olap_common.h"
@@ -66,7 +67,7 @@ bvar::Adder<uint64_t> g_rocksdb_write_failed_num("file_cache_meta_rocksdb_write_
 bvar::Adder<uint64_t> g_rocksdb_delete_failed_num("file_cache_meta_rocksdb_delete_failed_num");
 
 CacheBlockMetaStore::CacheBlockMetaStore(const std::string& db_path, size_t queue_size)
-        : _db_path(db_path), _write_queue(queue_size) {
+        : _db_path(db_path), _write_queue(queue_size), _producer_token(_write_queue) {
     auto status = init();
     if (!status.ok()) {
         LOG(ERROR) << "Failed to initialize CacheBlockMetaStore: " << status.to_string();
@@ -147,15 +148,13 @@ Status CacheBlockMetaStore::init() {
 }
 
 void CacheBlockMetaStore::put(const BlockMetaKey& key, const BlockMeta& meta) {
-    std::string key_str = serialize_key(key);
-    std::string value_str = serialize_value(meta);
-
     // Put write task into queue for asynchronous processing
     WriteOperation op;
     op.type = OperationType::PUT;
-    op.key = key_str;
-    op.value = value_str;
-    _write_queue.enqueue(op);
+    op.key = serialize_key(key);
+    op.value = serialize_value(meta);
+    std::lock_guard<std::mutex> lock(_queue_mutex);
+    _write_queue.enqueue(_producer_token, std::move(op));
 }
 
 std::optional<BlockMeta> CacheBlockMetaStore::get(const BlockMetaKey& key) {
@@ -382,13 +381,12 @@ size_t CacheBlockMetaStore::approximate_entry_count() const {
 }
 
 void CacheBlockMetaStore::delete_key(const BlockMetaKey& key) {
-    std::string key_str = serialize_key(key);
-
     // Put delete task into queue for asynchronous processing
     WriteOperation op;
     op.type = OperationType::DELETE;
-    op.key = key_str;
-    _write_queue.enqueue(op);
+    op.key = serialize_key(key);
+    std::lock_guard<std::mutex> lock(_queue_mutex);
+    _write_queue.enqueue(_producer_token, std::move(op));
 }
 
 void CacheBlockMetaStore::clear() {
@@ -399,9 +397,12 @@ void CacheBlockMetaStore::clear() {
     }
 
     // Clear the write queue to remove any pending operations
-    WriteOperation op;
-    while (_write_queue.try_dequeue(op)) {
-        // Just discard all pending operations
+    {
+        std::lock_guard<std::mutex> lock(_queue_mutex);
+        WriteOperation op;
+        while (_write_queue.try_dequeue_from_producer(_producer_token, op)) {
+            // Just discard all pending operations
+        }
     }
 
     // Delete all records from rocksdb
@@ -425,9 +426,10 @@ void CacheBlockMetaStore::clear() {
 void CacheBlockMetaStore::async_write_worker() {
     Thread::set_self_name("cache_block_meta_store_async_write_worker");
     while (!_stop_worker.load(std::memory_order_acquire)) {
+        TEST_SYNC_POINT("CacheBlockMetaStore::async_write_worker:before_dequeue");
         WriteOperation op;
 
-        if (_write_queue.try_dequeue(op)) {
+        if (_write_queue.try_dequeue_from_producer(_producer_token, op)) {
             rocksdb::Status status;
 
             if (!_db) {
@@ -460,7 +462,7 @@ void CacheBlockMetaStore::async_write_worker() {
 
     // Process remaining tasks in the queue
     WriteOperation op;
-    while (_write_queue.try_dequeue(op)) {
+    while (_write_queue.try_dequeue_from_producer(_producer_token, op)) {
         rocksdb::Status status;
 
         if (!_db) {

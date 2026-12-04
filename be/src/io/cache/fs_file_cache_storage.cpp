@@ -1193,8 +1193,32 @@ void FSFileCacheStorage::load_file_blocks_directly_unlocked(
                          << ", value_error=" << iterator->get_last_value_error().to_string();
             continue;
         }
-        if (mgr->is_removed_during_async_open(hash, meta_key.offset, cache_lock)) {
+        if (mgr->is_removed_during_async_open(hash, meta_key.offset, cache_lock) ||
+            mgr->has_pending_async_remove(hash, meta_key.offset)) {
             continue;
+        }
+        if (mgr->is_async_open_failed()) {
+            // After bulk restore fails, tombstones are cleared to stay bounded while lazy recovery
+            // stays available for intact persisted blocks. FSFileCacheStorage::remove() unlinks
+            // the backing file synchronously before enqueuing the async RocksDB delete, so verify
+            // the file still exists on disk before restoring.
+            bool block_exists = false;
+            const std::string v3_dir = get_path_in_local_cache_v3(hash);
+            const std::string v3_file = get_path_in_local_cache_v3(v3_dir, meta_key.offset);
+            if (!fs->exists(v3_file, &block_exists).ok()) {
+                block_exists = false;
+            }
+            if (!block_exists) {
+                const std::string v2_dir = get_path_in_local_cache_v2(hash, block_meta.ttl);
+                const std::string v2_file =
+                        get_path_in_local_cache_v2(v2_dir, meta_key.offset, block_meta.type);
+                if (!fs->exists(v2_file, &block_exists).ok()) {
+                    block_exists = false;
+                }
+            }
+            if (!block_exists) {
+                continue;
+            }
         }
 
         CacheContext context_original;

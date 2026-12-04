@@ -705,7 +705,7 @@ FileBlocks BlockFileCache::get_impl(const UInt128Wrapper& hash, const CacheConte
     /// find list [block1, ..., blockN] of blocks which intersect with given range.
     auto it = _files.find(hash);
     if (it == _files.end()) {
-        if (!is_async_open_in_progress()) {
+        if (get_async_open_success()) {
             return {};
         }
         _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
@@ -835,7 +835,7 @@ Status BlockFileCache::get_downloaded_blocks_if_fully_covered(const UInt128Wrapp
     std::lock_guard cache_lock(_mutex);
     auto it = _files.find(hash);
     if (it == _files.end()) {
-        if (!is_async_open_in_progress()) {
+        if (get_async_open_success()) {
             return Status::OK();
         }
         _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
@@ -943,7 +943,7 @@ bool BlockFileCache::is_range_downloaded_or_downloading(const UInt128Wrapper& ha
     DORIS_CHECK(end > offset);
     SCOPED_CACHE_LOCK(_mutex, this);
     auto file = _files.find(hash);
-    if (file == _files.end() && is_async_open_in_progress()) {
+    if (file == _files.end() && !get_async_open_success()) {
         _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
         file = _files.find(hash);
     }
@@ -991,7 +991,7 @@ FileBlocksProbeResult BlockFileCache::probe(const UInt128Wrapper& hash, size_t o
     SCOPED_CACHE_LOCK(_mutex, this);
 
     auto file_iterator = _files.find(hash);
-    if (file_iterator == _files.end() && is_async_open_in_progress()) {
+    if (file_iterator == _files.end() && !get_async_open_success()) {
         _storage->load_file_blocks_directly_unlocked(this, hash, context.tablet_id, cache_lock);
         file_iterator = _files.find(hash);
     }
@@ -1228,6 +1228,10 @@ FileBlocks BlockFileCache::split_range_into_cells(const UInt128Wrapper& hash,
         current_size = std::min(remaining_size, _max_file_block_size);
         remaining_size -= current_size;
         auto block_state = state;
+        if (block_state != FileBlock::State::SKIP_CACHE &&
+            has_pending_async_remove(hash, current_pos)) {
+            block_state = FileBlock::State::SKIP_CACHE;
+        }
         if (block_state != FileBlock::State::SKIP_CACHE &&
             context.admit_cache_write_by_remote_scan_limiter) {
             auto* limiter = context.remote_scan_cache_write_limiter;
@@ -2031,6 +2035,7 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
             // the file will be deleted in the bottom half
             // so there will be a window that the file is not in the cache but still in the storage
             // but it's ok, because the rowset is stale already
+            mark_pending_async_remove(hash, offset);
             bool ret = _recycle_keys.enqueue(key);
             if (ret) [[likely]] {
                 *_recycle_keys_length_recorder << _recycle_keys.size_approx();
@@ -2042,6 +2047,7 @@ void BlockFileCache::remove(FileBlockSPtr file_block, T& cache_lock, U& block_lo
                     SCOPED_RAW_TIMER(&duration_ns);
                     st = _storage->remove(key);
                 }
+                finish_pending_async_remove(hash, offset);
                 *_storage_retry_sync_remove_latency_us << (duration_ns / 1000);
                 if (!st.ok()) {
                     LOG_WARNING("").error(st);
@@ -2646,6 +2652,7 @@ void BlockFileCache::run_background_gc() {
                 SCOPED_RAW_TIMER(&duration_ns);
                 st = _storage->remove(key);
             }
+            finish_pending_async_remove(key.hash, key.offset);
             *_storage_async_remove_latency_us << (duration_ns / 1000);
 
             if (!st.ok()) {
@@ -2658,22 +2665,52 @@ void BlockFileCache::run_background_gc() {
     }
 }
 
+void BlockFileCache::mark_pending_async_remove(const UInt128Wrapper& hash, size_t offset) {
+    std::lock_guard lock(_pending_async_remove_mtx);
+    ++_pending_async_removes[AccessKeyAndOffset(hash, offset)];
+    _pending_async_remove_count.fetch_add(1, std::memory_order_release);
+}
+
+void BlockFileCache::finish_pending_async_remove(const UInt128Wrapper& hash, size_t offset) {
+    std::lock_guard lock(_pending_async_remove_mtx);
+    auto it = _pending_async_removes.find(AccessKeyAndOffset(hash, offset));
+    DORIS_CHECK(it != _pending_async_removes.end());
+    DORIS_CHECK(it->second > 0);
+    if (--it->second == 0) {
+        _pending_async_removes.erase(it);
+    }
+    _pending_async_remove_count.fetch_sub(1, std::memory_order_release);
+}
+
+bool BlockFileCache::has_pending_async_remove(const UInt128Wrapper& hash, size_t offset) const {
+    if (_pending_async_remove_count.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    std::lock_guard lock(_pending_async_remove_mtx);
+    return _pending_async_removes.contains(AccessKeyAndOffset(hash, offset));
+}
+
 bool BlockFileCache::is_removed_during_async_open(
         const UInt128Wrapper& hash, size_t offset,
         std::lock_guard<std::mutex>& /*cache_lock*/) const {
     return _removed_during_async_open.contains(AccessKeyAndOffset(hash, offset));
 }
 
+void BlockFileCache::finish_async_open(AsyncOpenState terminal_state) {
+    std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash> removed_to_free;
+    {
+        SCOPED_CACHE_LOCK(_mutex, this);
+        removed_to_free.swap(_removed_during_async_open);
+        _async_open_state.store(terminal_state, std::memory_order_release);
+    }
+}
+
 void BlockFileCache::mark_async_open_done() {
-    SCOPED_CACHE_LOCK(_mutex, this);
-    std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash>().swap(_removed_during_async_open);
-    _async_open_state.store(AsyncOpenState::SUCCEEDED, std::memory_order_release);
+    finish_async_open(AsyncOpenState::SUCCEEDED);
 }
 
 void BlockFileCache::mark_async_open_failed() {
-    SCOPED_CACHE_LOCK(_mutex, this);
-    std::unordered_set<AccessKeyAndOffset, KeyAndOffsetHash>().swap(_removed_during_async_open);
-    _async_open_state.store(AsyncOpenState::FAILED, std::memory_order_release);
+    finish_async_open(AsyncOpenState::FAILED);
 }
 
 void BlockFileCache::run_background_evict_in_advance() {
