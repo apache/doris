@@ -65,7 +65,7 @@ public class HttpsSniHostCheckTest {
     private static String keyStorePassword;
     private static SSLContext clientSslContext;
 
-    private final boolean originalSniHostCheck = Config.enable_https_sni_host_check;
+    private final String originalSniHostCheck = Config.https_sni_host_check;
     private ServletWebServerApplicationContext applicationContext;
 
     @BeforeAll
@@ -76,16 +76,22 @@ public class HttpsSniHostCheckTest {
         keyStorePath = tempDir.resolve("server.p12");
 
         Path keytool = Paths.get(System.getProperty("java.home"), "bin", "keytool");
+        // Output goes to a file so that waitFor's timeout starts right away; reading the pipe to EOF first
+        // would block forever on a stuck keytool.
+        Path keytoolLog = tempDir.resolve("keytool.log");
         Process process = new ProcessBuilder(keytool.toString(), "-genkeypair", "-noprompt",
                 "-alias", KEY_ALIAS, "-keyalg", "RSA", "-keysize", "2048", "-validity", "2",
                 "-dname", "CN=" + CERT_HOST, "-ext", "SAN=dns:" + CERT_HOST,
                 "-storetype", "PKCS12", "-keystore", keyStorePath.toString(),
                 "-storepass", keyStorePassword, "-keypass", keyStorePassword)
                 .redirectErrorStream(true)
+                .redirectOutput(keytoolLog.toFile())
                 .start();
-        String keytoolOutput = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        Assertions.assertTrue(process.waitFor(60, TimeUnit.SECONDS), "keytool timed out");
-        Assertions.assertEquals(0, process.exitValue(), keytoolOutput);
+        if (!process.waitFor(60, TimeUnit.SECONDS)) {
+            process.destroyForcibly().waitFor();
+            Assertions.fail("keytool timed out");
+        }
+        Assertions.assertEquals(0, process.exitValue(), Files.readString(keytoolLog, StandardCharsets.UTF_8));
 
         // The client trusts only the generated certificate.
         KeyStore serverKeyStore = KeyStore.getInstance("PKCS12");
@@ -107,12 +113,12 @@ public class HttpsSniHostCheckTest {
         if (applicationContext != null) {
             applicationContext.close();
         }
-        Config.enable_https_sni_host_check = originalSniHostCheck;
+        Config.https_sni_host_check = originalSniHostCheck;
     }
 
     @Test
     void rejectsHostNotInCertificateByDefault() throws Exception {
-        Assertions.assertTrue(Config.enable_https_sni_host_check);
+        Assertions.assertEquals("default", Config.https_sni_host_check);
         int port = startHttpsServer();
         Assertions.assertEquals(400, requestStatus(port, "127.0.0.1:" + port));
         // The same connection by IP passes when the Host names the certificate's host, so the 400 above
@@ -122,9 +128,17 @@ public class HttpsSniHostCheckTest {
 
     @Test
     void acceptsHostNotInCertificateWhenCheckDisabled() throws Exception {
-        Config.enable_https_sni_host_check = false;
+        Config.https_sni_host_check = "false";
         int port = startHttpsServer();
         Assertions.assertEquals(200, requestStatus(port, "127.0.0.1:" + port));
+        Assertions.assertEquals(200, requestStatus(port, CERT_HOST + ":" + port));
+    }
+
+    @Test
+    void rejectsHostNotInCertificateWhenCheckExplicitlyEnabled() throws Exception {
+        Config.https_sni_host_check = "true";
+        int port = startHttpsServer();
+        Assertions.assertEquals(400, requestStatus(port, "127.0.0.1:" + port));
         Assertions.assertEquals(200, requestStatus(port, CERT_HOST + ":" + port));
     }
 
