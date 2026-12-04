@@ -737,9 +737,9 @@ public class IcebergTransaction implements Transaction {
         }
         TableOperations operations = ((HasTableOperations) writeTable).operations();
         FileIO fileIO = operations.io();
-        if (fileIO instanceof HadoopFileIO) {
-            // SDK manifest writers use a shared pool outside the caller's doAs. Capture the retained
-            // generation's authenticator at the FileIO boundary, leaving cached tables and custom IO intact.
+        if (fileIO.getClass() == HadoopFileIO.class && writableAuthenticator() != ExecutionAuthenticator.NO_OP) {
+            // SDK workers escape the caller's doAs. Only adapt stock Hadoop IO: wrapping subclasses
+            // bypasses plugin overrides, while no-op authentication needlessly duplicates manifest caches.
             FileIO authenticatedIO = IcebergAuthenticatedFileIO.withAuthentication(
                     (HadoopFileIO) fileIO, writableAuthenticator());
             operations = new IcebergAuthenticatedTableOperations(operations, authenticatedIO);

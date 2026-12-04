@@ -51,9 +51,6 @@ import java.util.Map;
  */
 public abstract class AbstractIcebergProperties extends MetastoreProperties {
 
-    // FileIO bindings may outlive a catalog; the default authenticator must not capture its properties.
-    private static final ExecutionAuthenticator NO_OP_AUTHENTICATOR = new ExecutionAuthenticator() {};
-
     @Getter
     @ConnectorProperty(
             names = {CatalogProperties.WAREHOUSE_LOCATION},
@@ -125,7 +122,7 @@ public abstract class AbstractIcebergProperties extends MetastoreProperties {
     private String gcsDecryptionKey;
 
     @Getter
-    protected ExecutionAuthenticator executionAuthenticator = NO_OP_AUTHENTICATOR;
+    protected ExecutionAuthenticator executionAuthenticator = ExecutionAuthenticator.NO_OP;
 
     public abstract String getIcebergCatalogType();
 
