@@ -712,20 +712,20 @@ Status RuntimeState::register_consumer_runtime_filter(
     bool need_merge = desc.has_remote_targets || need_local_merge ||
                       (desc.__isset.force_local_merge && desc.force_local_merge);
     RuntimeFilterMgr* mgr = need_merge ? global_runtime_filter_mgr() : local_runtime_filter_mgr();
-    RETURN_IF_ERROR(mgr->register_consumer_filter(this, desc, node_id, consumer_filter));
-    // Stamp the consumer with the current recursive CTE stage so that incoming publish RPCs
-    // from old rounds are detected and discarded.
+    // Initialize the consumer's stage before publishing it in the manager so that
+    // diagnostics and incoming publish RPCs always see the correct recursive CTE round.
     // PFC must still be alive: this runs inside a pipeline task, so the execution context
     // cannot have expired yet.
     // In unit-test scenarios the task execution context is never set (no PipelineFragmentContext
     // exists), so skip the stage stamping — the default stage (0) is correct.
+    uint32_t stage = 0;
     if (task_execution_context_inited()) {
         auto pfc = std::static_pointer_cast<PipelineFragmentContext>(
                 get_task_execution_context().lock());
         DORIS_CHECK(pfc);
-        (*consumer_filter)->set_stage(pfc->rec_cte_stage());
+        stage = pfc->rec_cte_stage();
     }
-    return Status::OK();
+    return mgr->register_consumer_filter(this, desc, node_id, consumer_filter, stage);
 }
 
 bool RuntimeState::is_nereids() const {

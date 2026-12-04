@@ -32,14 +32,17 @@
 #include "common/thread_safety_annotations.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/pipeline/thrift_builder.h"
+#include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_merger.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
+#include "exec/runtime_filter/runtime_filter_producer.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/index_policy/index_policy_mgr.h"
 #include "runtime/query_context.h"
+#include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
@@ -394,6 +397,73 @@ TEST_F(FragmentMgrCrossClusterCancelTest, DumpPipelineTasksWithGlobalRfReset) {
     EXPECT_EQ(fragment_mgr->dump_pipeline_tasks(0).find(query_heading), std::string::npos);
 }
 
+TEST_F(FragmentMgrCrossClusterCancelTest, LocalRuntimeFiltersKeepTheirRecursiveStage) {
+    TUniqueId query_id;
+    query_id.__set_hi(1111);
+    query_id.__set_lo(1212);
+    TNetworkAddress coord;
+    coord.hostname = "127.0.0.1";
+    coord.port = 9030;
+    auto options = _make_min_query_options(789);
+    auto query_ctx = QueryContext::create(query_id, &_exec_env, options, coord, true, coord,
+                                          QuerySource::INTERNAL_FRONTEND);
+    auto* mgr = query_ctx->runtime_filter_mgr();
+    constexpr int filter_id = 7;
+    auto desc = TRuntimeFilterDescBuilder(filter_id)
+                        .set_mode(true)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    std::shared_ptr<LocalMergeContext> previous_context;
+    for (uint32_t stage : {0U, 7U, 8U}) {
+        SCOPED_TRACE(stage);
+        TPipelineFragmentParams params;
+        params.__set_fragment_id(1);
+        params.__set_need_notify_close(false);
+        auto pfc = std::make_shared<PipelineFragmentContext>(
+                query_id, params, query_ctx, &_exec_env, FragmentMgr::FinishCallback());
+        pfc->set_rec_cte_stage(stage);
+        std::shared_ptr<LocalMergeContext> context;
+        for (int instance = 0; instance < 2; ++instance) {
+            RuntimeFilterMgr local_mgr(false);
+            auto state = RuntimeState::create_unique(query_id, 1, options, query_ctx->query_globals,
+                                                     &_exec_env, query_ctx.get());
+            state->set_runtime_filter_mgr(&local_mgr);
+            state->set_task_execution_context(pfc);
+            std::shared_ptr<RuntimeFilterProducer> producer;
+            ASSERT_TRUE(state->register_producer_runtime_filter(desc, &producer).ok());
+            EXPECT_EQ(producer->stage(), stage);
+            std::shared_ptr<LocalMergeContext> published;
+            ASSERT_TRUE(mgr->get_local_merge_context(filter_id, stage, &published).ok());
+            ASSERT_NE(published, nullptr);
+            EXPECT_EQ(published->stage, stage);
+            EXPECT_EQ(published->merger->stage(), stage);
+            EXPECT_EQ(published->merger->get_expected_producer_num(), instance + 1);
+            if (instance == 0) {
+                EXPECT_NE(published, previous_context);
+                context = published;
+            } else {
+                EXPECT_EQ(published, context);
+            }
+            for (bool need_local_merge : {false, true}) {
+                std::shared_ptr<RuntimeFilterConsumer> consumer;
+                ASSERT_TRUE(state->register_consumer_runtime_filter(desc, need_local_merge, 0,
+                                                                    &consumer)
+                                    .ok());
+                auto* consumer_mgr = need_local_merge ? mgr : &local_mgr;
+                auto consumers = consumer_mgr->get_consume_filters(filter_id);
+                ASSERT_FALSE(consumers.empty());
+                EXPECT_EQ(consumers.back(), consumer);
+                EXPECT_EQ(consumers.back()->stage(), stage);
+                EXPECT_NE(consumer->debug_string().find("stage: " + std::to_string(stage)),
+                          std::string::npos);
+            }
+        }
+        EXPECT_NE(context->merger->debug_string().find("stage: " + std::to_string(stage)),
+                  std::string::npos);
+        previous_context = context;
+    }
+}
+
 TEST_F(FragmentMgrCrossClusterCancelTest, DumpPipelineTasksReleasesLocalMergerUnderQueryTracker) {
     class TrackerCheckingMerger final : public RuntimeFilterMerger {
     public:
@@ -432,12 +502,12 @@ TEST_F(FragmentMgrCrossClusterCancelTest, DumpPipelineTasksReleasesLocalMergerUn
     TNetworkAddress coord;
     coord.hostname = "127.0.0.1";
     coord.port = 9030;
+    bool destroyed = false;
     auto query_ctx = QueryContext::create(query_id, &_exec_env, _make_min_query_options(789), coord,
                                           true, coord, QuerySource::INTERNAL_FRONTEND);
     constexpr int filter_id = 7;
     auto desc = TRuntimeFilterDescBuilder(filter_id).build();
     auto* mgr = query_ctx->runtime_filter_mgr();
-    bool destroyed = false;
     auto context = std::make_shared<LocalMergeContext>();
     context->merger = std::make_shared<TrackerCheckingMerger>(
             &desc, mgr, query_ctx->query_mem_tracker().get(), &destroyed);

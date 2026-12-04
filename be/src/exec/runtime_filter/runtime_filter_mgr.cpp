@@ -252,14 +252,16 @@ std::vector<std::shared_ptr<RuntimeFilterConsumer>> RuntimeFilterMgr::get_consum
     return iter->second;
 }
 
-Status RuntimeFilterMgr::register_consumer_filter(
-        const RuntimeState* state, const TRuntimeFilterDesc& desc, int node_id,
-        std::shared_ptr<RuntimeFilterConsumer>* consumer) {
+Status RuntimeFilterMgr::register_consumer_filter(const RuntimeState* state,
+                                                  const TRuntimeFilterDesc& desc, int node_id,
+                                                  std::shared_ptr<RuntimeFilterConsumer>* consumer,
+                                                  uint32_t stage) {
     SCOPED_CONSUME_MEM_TRACKER(_tracker.get());
     int32_t key = desc.filter_id;
 
     std::shared_ptr<RuntimeFilterConsumer> new_consumer;
     RETURN_IF_ERROR(RuntimeFilterConsumer::create(state, &desc, node_id, &new_consumer));
+    new_consumer->set_stage(stage);
     {
         LockGuard l(_lock);
         _consumer_map[key].push_back(new_consumer);
@@ -296,6 +298,8 @@ Status RuntimeFilterMgr::register_local_merge_producer_filter(
             auto new_context = std::make_shared<LocalMergeContext>();
             RETURN_IF_ERROR(RuntimeFilterMerger::create(query_ctx, &desc, &new_context->merger));
             new_context->stage = producer_stage;
+            // Initialize the stage before diagnostics or RPC handlers can see this merger.
+            new_context->merger->set_stage(producer_stage);
             _local_merge_map.insert_or_assign(key, new_context);
             context = new_context;
         } else {
@@ -308,9 +312,6 @@ Status RuntimeFilterMgr::register_local_merge_producer_filter(
     }
 
     merger->increase_expected_producer_num(expected_producer_num);
-    // Sync the local merger's stage from the producer so that outgoing merge RPCs
-    // (via _push_to_remote) carry the correct recursive CTE round number.
-    merger->set_stage(producer_stage);
     return Status::OK();
 }
 
