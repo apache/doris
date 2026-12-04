@@ -3123,18 +3123,6 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_peer_race_respects_workload_group_remote_
     auto workload_group = create_peer_test_workload_group(20);
     auto remote_scan_io_throttle = workload_group->get_remote_scan_io_throttle();
     ASSERT_NE(remote_scan_io_throttle, nullptr);
-    // IOThrottle gates reads in two phases:
-    //   1. acquire() runs before the read and waits until now > next_io_time.
-    //   2. update_next_io_time(bytes) runs after the read and pushes next_io_time forward by
-    //      bytes / remote_read_bytes_per_second.
-    //
-    // Timeline with remote_read_bytes_per_second = 20 B/s:
-    //   t0: next_io_time = 0, so a first read would pass acquire() immediately.
-    //   t1: seed update_next_io_time(10), which records 10 / 20 s = 0.5 s of throttle debt.
-    //       next_io_time becomes about t1 + 500 ms.
-    //   t2: this test's peer read starts right after t1, so acquire() waits until next_io_time,
-    //       i.e. about 500 ms, before issuing the RPC.
-    remote_scan_io_throttle->update_next_io_time(10);
 
     MockPeerCacheService service(content);
     brpc::Server server;
@@ -3171,6 +3159,9 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_peer_race_respects_workload_group_remote_
 
         IOContext io_ctx;
         io_ctx.file_cache_stats = &cache_stats;
+        // At 20 B/s, 10 bytes puts the read 500 ms behind the throttle. Seed it after
+        // server and reader setup, since a cold server can take longer than that to start.
+        remote_scan_io_throttle->update_next_io_time(10);
         const auto start = std::chrono::steady_clock::now();
         read_status = reader->read_at(1, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx);
         elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3206,7 +3197,6 @@ TEST_F(CrossCGWinnerRaceTest,
     auto workload_group = create_peer_test_workload_group(20);
     auto remote_scan_io_throttle = workload_group->get_remote_scan_io_throttle();
     ASSERT_NE(remote_scan_io_throttle, nullptr);
-    remote_scan_io_throttle->update_next_io_time(10);
 
     MockPeerCacheServiceOptions fail_opts;
     fail_opts.fail_status = true;
@@ -3250,6 +3240,8 @@ TEST_F(CrossCGWinnerRaceTest,
 
         IOContext io_ctx;
         io_ctx.file_cache_stats = &cache_stats;
+        // Seed the debt after starting the server so that it is still due at the read.
+        remote_scan_io_throttle->update_next_io_time(10);
         const auto start = std::chrono::steady_clock::now();
         read_status = reader->read_at(1, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx);
         elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
