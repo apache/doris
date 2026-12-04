@@ -270,7 +270,7 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
                 "table" = "no_such_table",
                 "offset" = '${offset}')
             """
-            exception "Table does not exist: no_such_table"
+            exception "Source table does not exist or is inaccessible: no_such_table"
         }
 
         // --- Wrong credentials ---
@@ -285,7 +285,7 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
                 "table" = "${table1}",
                 "offset" = '${offset}')
             """
-            exception "can not connect to jdbc"
+            exception "SQL state 28000"
         }
 
         // --- Unreachable JDBC URL (closed port) ---
@@ -293,14 +293,14 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
         test {
             sql """select * from cdc_stream(
                 "type" = "mysql",
-                "jdbc_url" = "jdbc:mysql://10.0.0.1:19999",
+                "jdbc_url" = "jdbc:mysql://10.0.0.1:19999?connectTimeout=1000&socketTimeout=1000",
                 "user" = "root",
                 "password" = "123456",
                 "database" = "${mysqlDb}",
                 "table" = "${table1}",
                 "offset" = '${offset}')
             """
-            exception "can not connect to jdbc"
+            exception "Failed to inspect source schema"
         }
     }
 }

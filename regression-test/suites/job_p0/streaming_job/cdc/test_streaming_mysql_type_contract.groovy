@@ -53,7 +53,7 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                 u37=9999999999999999999999999999999.999999,
                 u38=99999999999999999999999999999999.999999,
                 time_default='2026-01-02 03:04:05',c85=REPEAT('中',85),c86=REPEAT('文',86),
-                v21844=REPEAT('x',21844),CAST(v21845=REPEAT('y',21845) AS INT) WHERE id=1"""
+                v21844=REPEAT('x',21844),v21845=REPEAT('y',21845) WHERE id=1"""
     }
     def waitFor = { Closure predicate ->
         Awaitility.await().atMost(300, SECONDS).pollInterval(2, SECONDS).until(predicate)
@@ -67,17 +67,18 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
         qt_initial_types """SELECT column_name, lower(column_type) FROM information_schema.columns
                 WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_mysql'
                 ORDER BY ordinal_position"""
+        // Compare decimals as text because the regression framework uses numeric tolerance.
         qt_snapshot_values """SELECT id, json_extract_int(doc,'\$.v'), CAST(amount AS STRING),
-                CAST(event_time AS STRING), CAST(unsigned_value AS STRING)
+                CAST(event_time AS STRING), unsigned_value
                 FROM cdc_type_contract_mysql ORDER BY id"""
 
         qt_snapshot_boundaries """SELECT
-                CAST(p38=CAST('99999999999999999999999999999999.999999' AS DECIMAL(38,6)) AS INT),
-                CAST(p39='999999999999999999999999999999999.999999' AS INT),
-                CAST(u37=CAST('9999999999999999999999999999999.999999' AS DECIMAL(38,6)) AS INT),
-                CAST(u38='99999999999999999999999999999999.999999' AS INT),CAST(time_default AS STRING),
+                p38=CAST('99999999999999999999999999999999.999999' AS DECIMAL(38,6)),
+                p39='999999999999999999999999999999999.999999',
+                u37=CAST('9999999999999999999999999999999.999999' AS DECIMAL(38,6)),
+                u38='99999999999999999999999999999999.999999',CAST(time_default AS STRING),
                 char_length(c85),length(c85),char_length(c86),length(c86),
-                char_length(v21844),CAST(v21845=REPEAT('y',21845) AS INT)
+                char_length(v21844),v21845=REPEAT('y',21845)
                 FROM cdc_type_contract_mysql WHERE id=1"""
 
         // Analyze TVF types with CTAS; job-driven TVF supplies the snapshot split metadata.
@@ -90,13 +91,29 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                     "user"="root", "password"="123456", "database"="test_cdc_db",
                     "table"=" cdc_type_contract_mysql ", "offset"="initial")"""
         waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_mysql_tvf")[0][0] == 1 }
-        sql "DROP JOB WHERE jobname='mysql_type_contract_tvf_job'"
         qt_tvf_types """SELECT column_name, lower(column_type) FROM information_schema.columns
                 WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_mysql_tvf'
                 ORDER BY ordinal_position"""
         qt_tvf_values """SELECT id, json_extract_int(doc,'\$.v'), CAST(amount AS STRING),
-                CAST(event_time AS STRING), CAST(unsigned_value AS STRING)
+                CAST(event_time AS STRING), unsigned_value
                 FROM cdc_type_contract_mysql_tvf ORDER BY id"""
+        waitFor {
+            def offset = (sql """SELECT currentOffset FROM jobs("type"="insert")
+                    WHERE Name='mysql_type_contract_tvf_job'""")[0][0]
+            offset != null && offset.toString().contains("binlog-split")
+        }
+        connect("root", "123456", jdbcUrl) {
+            sql """INSERT INTO test_cdc_db.cdc_type_contract_mysql
+                    (id,doc,amount,event_time,unsigned_value,p39,time_default) VALUES
+                    (10,'{"v":10}',-2.500000,'2026-02-03 04:05:06.654321',18446744073709551614,
+                     -999999999999999999999999999999999.999999,'2026-02-03 04:05:06')"""
+        }
+        waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_mysql_tvf WHERE id=10")[0][0] == 1 }
+        qt_tvf_incremental_values """SELECT id,json_extract_int(doc,'\$.v'),CAST(amount AS STRING),
+                CAST(event_time AS STRING),unsigned_value,
+                p39='-999999999999999999999999999999999.999999',CAST(time_default AS STRING)
+                FROM cdc_type_contract_mysql_tvf WHERE id=10 ORDER BY id"""
+        sql "DROP JOB WHERE jobname='mysql_type_contract_tvf_job'"
 
         connect("root", "123456", jdbcUrl) {
             sql """ALTER TABLE test_cdc_db.cdc_type_contract_mysql
@@ -117,13 +134,13 @@ suite("test_streaming_mysql_type_contract", "p0,external,mysql,external_docker,e
                 WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_mysql'
                   AND column_name LIKE 'added_%' ORDER BY column_name"""
         qt_incremental_values """SELECT id, json_extract_int(doc,'\$.v'), CAST(amount AS STRING),
-                CAST(event_time AS STRING), CAST(unsigned_value AS STRING),
+                CAST(event_time AS STRING), unsigned_value,
                 json_extract_int(added_doc,'\$.v'), CAST(added_amount AS STRING),
-                CAST(added_event_time AS STRING), CAST(added_unsigned_value AS STRING)
-                FROM cdc_type_contract_mysql ORDER BY id"""
+                CAST(added_event_time AS STRING), added_unsigned_value
+                FROM cdc_type_contract_mysql WHERE id IN (1,2) ORDER BY id"""
         qt_incremental_boundaries """SELECT
-                CAST(added_p38=CAST('-99999999999999999999999999999999.999999' AS DECIMAL(38,6)) AS INT),
-                CAST(added_p39='-999999999999999999999999999999999.999999' AS INT),CAST(added_time_default AS STRING)
+                added_p38=CAST('-99999999999999999999999999999999.999999' AS DECIMAL(38,6)),
+                added_p39='-999999999999999999999999999999999.999999',CAST(added_time_default AS STRING)
                 FROM cdc_type_contract_mysql WHERE id=2"""
     } finally {
         sql "DROP JOB IF EXISTS WHERE jobname='mysql_type_contract_tvf_job'"

@@ -217,6 +217,31 @@ class DebeziumJsonDeserializeRecordTest {
     }
 
     @Test
+    void negativeScaleDecimalsEmitPlainJsonWithoutChangingFractionalScale() throws Exception {
+        Schema decimal = Decimal.builder(-2).optional().build();
+        Schema decimalRow = SchemaBuilder.struct()
+                .name("numeric_boundary.Value")
+                .field("amount", decimal)
+                .field("fraction", Decimal.builder(4).build())
+                .field("values", SchemaBuilder.array(decimal).build())
+                .optional()
+                .build();
+        Struct after = new Struct(decimalRow)
+                .put("amount", new BigDecimal("1.24E+4"))
+                .put("fraction", new BigDecimal("12.3450"))
+                .put("values", java.util.Arrays.asList(
+                        new BigDecimal("1.24E+4"), new BigDecimal("-1.24E+4"),
+                        new BigDecimal("0E+2"), null));
+
+        for (Envelope.Operation operation : List.of(Envelope.Operation.READ, Envelope.Operation.CREATE)) {
+            String json = deserializeJson(operation, after);
+            assertEquals("12400", MAPPER.readTree(json).get("amount").asText());
+            assertTrue(json.contains("\"fraction\":12.3450"), json);
+            assertTrue(json.contains("\"values\":[12400,-12400,0,null]"), json);
+        }
+    }
+
+    @Test
     void mysqlMaximumDecimalsRemainExact() throws Exception {
         String[] columns = {"d37", "d38", "d65", "u37", "u38", "u65"};
         SchemaBuilder builder = SchemaBuilder.struct().name("mysql_boundary.Value");
@@ -282,6 +307,10 @@ class DebeziumJsonDeserializeRecordTest {
     }
 
     private JsonNode deserializeRow(Envelope.Operation operation, Struct after) throws Exception {
+        return MAPPER.readTree(deserializeJson(operation, after));
+    }
+
+    private String deserializeJson(Envelope.Operation operation, Struct after) throws Exception {
         Envelope rowEnvelope =
                 Envelope.defineSchema()
                         .withName("t1.Envelope")
@@ -297,7 +326,7 @@ class DebeziumJsonDeserializeRecordTest {
                 newDeserializer(new HashMap<>()).deserialize(Map.of(), record(value));
         assertEquals(DeserializeResult.Type.DML, result.getType());
         assertEquals(1, result.getRecords().size());
-        return MAPPER.readTree(result.getRecords().get(0));
+        return result.getRecords().get(0);
     }
 
     private Struct envelopeValue(Envelope.Operation op, Struct before, Struct after) {

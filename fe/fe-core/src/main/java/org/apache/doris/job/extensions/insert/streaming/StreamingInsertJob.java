@@ -397,7 +397,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     // returns the validated compute_group value, or null when the property is absent.
     // throws if the key is present but blank, non-cloud mode, or the user lacks USAGE on the cluster.
-    private String validateComputeGroupProperty(Map<String, String> props) throws AnalysisException {
+    public static String validateComputeGroupProperty(Map<String, String> props) throws AnalysisException {
         if (props == null || !props.containsKey(StreamingJobProperties.COMPUTE_GROUP_PROPERTY)) {
             return null;
         }

@@ -64,19 +64,20 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
         waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_pg")[0][0] == 4 }
         qt_initial_types """SELECT column_name, lower(column_type) FROM information_schema.columns
                 WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_pg' ORDER BY ordinal_position"""
+        // Compare decimals as text because the regression framework uses numeric tolerance.
         qt_snapshot_values """SELECT id,identifier,json_extract_int(doc,'\$.v'),CAST(amount AS STRING),`unbounded`,
-                size(numbers),numbers[1],CAST(numbers[2] IS NULL AS INT),CAST(numbers[3] IS NULL AS INT),numbers[4],
+                size(numbers),numbers[1],numbers[2] IS NULL,numbers[3] IS NULL,numbers[4],
                 CAST(event_time AS STRING) FROM cdc_type_contract_pg ORDER BY id"""
         qt_numeric_nullability """SELECT column_name,is_nullable FROM information_schema.columns
                 WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_pg'
                   AND column_name IN ('amount','unbounded') ORDER BY column_name"""
         qt_snapshot_boundaries """SELECT
-                CAST(p38=CAST('99999999999999999999999999999999.999999' AS DECIMAL(38,6)) AS INT),
-                CAST(p39='999999999999999999999999999999999.999999' AS INT),CAST(time_default AS STRING)
+                p38=CAST('99999999999999999999999999999999.999999' AS DECIMAL(38,6)),
+                p39='999999999999999999999999999999999.999999',CAST(time_default AS STRING)
                 FROM cdc_type_contract_pg WHERE id=1"""
         qt_snapshot_array_boundaries """SELECT id,size(json_items),
-                CAST(json_items[1] IS NULL AS INT),CAST(json_items[2]='null' AS INT),
-                CAST(json_items[3] IS NULL AS INT) FROM cdc_type_contract_pg ORDER BY id"""
+                json_items[1] IS NULL,json_items[2]='null',
+                json_items[3] IS NULL FROM cdc_type_contract_pg ORDER BY id"""
         sql """CREATE TABLE cdc_type_contract_pg_tvf PROPERTIES ("replication_num"="1") AS
                 SELECT * FROM cdc_stream("type"="postgres", "jdbc_url"="${jdbcUrl}",
                     "user"="postgres", "password"="123456", "database"="postgres", "schema"="cdc_test",
@@ -86,12 +87,27 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
                     "user"="postgres", "password"="123456", "database"="postgres", "schema"="cdc_test",
                     "table"=" cdc_type_contract_pg ", "offset"="initial")"""
         waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_pg_tvf")[0][0] == 4 }
-        sql "DROP JOB WHERE jobname='pg_type_contract_tvf_job'"
         qt_tvf_types """SELECT column_name, lower(column_type) FROM information_schema.columns
                 WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_pg_tvf' ORDER BY ordinal_position"""
         qt_tvf_values """SELECT id,identifier,json_extract_int(doc,'\$.v'),CAST(amount AS STRING),`unbounded`,
-                size(numbers),numbers[1],CAST(numbers[2] IS NULL AS INT),CAST(numbers[3] IS NULL AS INT),numbers[4],
+                size(numbers),numbers[1],numbers[2] IS NULL,numbers[3] IS NULL,numbers[4],
                 CAST(event_time AS STRING) FROM cdc_type_contract_pg_tvf ORDER BY id"""
+        waitFor {
+            def offset = (sql """SELECT currentOffset FROM jobs("type"="insert")
+                    WHERE Name='pg_type_contract_tvf_job'""")[0][0]
+            offset != null && offset.toString().contains("binlog-split")
+        }
+        connect("postgres", "123456", jdbcUrl) {
+            sql """INSERT INTO cdc_test.cdc_type_contract_pg(id,identifier,doc,amount,unbounded,numbers,event_time) VALUES
+                    (10,'11111111-2222-3333-4444-555555555555','{"v":10}',9.125000,
+                     12345678901234567890.123456789,ARRAY[9.125,NULL]::numeric[],'2026-02-03 04:05:06.654321'),
+                    (11,NULL,NULL,'NaN','Infinity',ARRAY['-Infinity',NULL]::numeric[],NULL)"""
+        }
+        waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_pg_tvf WHERE id IN (10,11)")[0][0] == 2 }
+        qt_tvf_incremental_values """SELECT id,identifier,json_extract_int(doc,'\$.v'),CAST(amount AS STRING),`unbounded`,
+                size(numbers),numbers[1],numbers[2] IS NULL,CAST(event_time AS STRING)
+                FROM cdc_type_contract_pg_tvf WHERE id IN (10,11) ORDER BY id"""
+        sql "DROP JOB WHERE jobname='pg_type_contract_tvf_job'"
         connect("postgres", "123456", jdbcUrl) {
             sql """ALTER TABLE cdc_test.cdc_type_contract_pg ADD COLUMN added_identifier UUID,
                     ADD COLUMN added_doc JSONB, ADD COLUMN added_amount NUMERIC(20,6),
@@ -107,29 +123,29 @@ suite("test_streaming_postgres_type_contract", "p0,external,pg,external_docker,e
                            -p38,-p39,time_default,json_items,-p38,-p39,time_default
                     FROM cdc_test.cdc_type_contract_pg WHERE id<=4"""
         }
-        waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_pg WHERE id>=5")[0][0] == 4 }
+        waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_pg WHERE id BETWEEN 5 AND 8")[0][0] == 4 }
         qt_added_types """SELECT column_name, lower(column_type) FROM information_schema.columns
                 WHERE table_schema='${currentDb}' AND table_name='cdc_type_contract_pg'
                   AND column_name LIKE 'added_%' ORDER BY column_name"""
         qt_incremental_values """SELECT id,added_identifier,json_extract_int(added_doc,'\$.v'),
                 CAST(added_amount AS STRING),added_unbounded,size(added_numbers),added_numbers[1],
-                CAST(added_numbers[2] IS NULL AS INT),CAST(added_numbers[3] IS NULL AS INT),added_numbers[4],
-                CAST(added_event_time AS STRING) FROM cdc_type_contract_pg WHERE id>=5 ORDER BY id"""
+                added_numbers[2] IS NULL,added_numbers[3] IS NULL,added_numbers[4],
+                CAST(added_event_time AS STRING) FROM cdc_type_contract_pg WHERE id BETWEEN 5 AND 8 ORDER BY id"""
         qt_incremental_boundaries """SELECT
-                CAST(added_p38=CAST('-99999999999999999999999999999999.999999' AS DECIMAL(38,6)) AS INT),
-                CAST(added_p39='-999999999999999999999999999999999.999999' AS INT),CAST(added_time_default AS STRING)
+                added_p38=CAST('-99999999999999999999999999999999.999999' AS DECIMAL(38,6)),
+                added_p39='-999999999999999999999999999999999.999999',CAST(added_time_default AS STRING)
                 FROM cdc_type_contract_pg WHERE id=5"""
         qt_incremental_array_boundaries """SELECT id,size(json_items),
-                CAST(json_items[1] IS NULL AS INT),CAST(json_items[2]='null' AS INT),
-                CAST(json_items[3] IS NULL AS INT) FROM cdc_type_contract_pg WHERE id BETWEEN 5 AND 8 ORDER BY id"""
+                json_items[1] IS NULL,json_items[2]='null',
+                json_items[3] IS NULL FROM cdc_type_contract_pg WHERE id BETWEEN 5 AND 8 ORDER BY id"""
         // A finite row after special values must not be blocked by an earlier decoding failure.
         connect("postgres", "123456", jdbcUrl) {
             sql """INSERT INTO cdc_test.cdc_type_contract_pg(id,amount,unbounded,numbers,added_unbounded,added_numbers)
                     VALUES(9,9.125,9.125,ARRAY[9.125,NULL]::numeric[],9.125,ARRAY[9.125,NULL]::numeric[])"""
         }
         waitFor { (sql "SELECT COUNT(*) FROM cdc_type_contract_pg WHERE id=9")[0][0] == 1 }
-        qt_after_special_values """SELECT id,`unbounded`,numbers[1],CAST(numbers[2] IS NULL AS INT),
-                added_unbounded,added_numbers[1],CAST(added_numbers[2] IS NULL AS INT)
+        qt_after_special_values """SELECT id,`unbounded`,numbers[1],numbers[2] IS NULL,
+                added_unbounded,added_numbers[1],added_numbers[2] IS NULL
                 FROM cdc_type_contract_pg WHERE id=9"""
     } finally {
         sql "DROP JOB IF EXISTS WHERE jobname='pg_type_contract_tvf_job'"

@@ -212,7 +212,7 @@ class TableSchemaServiceTest {
             Mockito.when(tables.getString("TABLE_NAME")).thenReturn(" real table ");
             assertEquals(
                     List.of(" real table "),
-                    TableSchemaService.discoverTables(connection, DataSource.MYSQL, "db_%"));
+                    TableSchemaService.discoverTables(connection, DataSource.MYSQL, "db_%", null));
             Mockito.verify(tables).close();
 
             ResultSet columns = Mockito.mock(ResultSet.class);
@@ -227,6 +227,31 @@ class TableSchemaServiceTest {
             assertEquals(1, result.size());
             assertEquals("actual_column", result.get(0).getName());
             Mockito.verify(columns).close();
+        }
+    }
+
+    @Test
+    void singleTableDiscoveryEscapesPatternsAndFiltersExactNames() throws Exception {
+        for (DataSource source : DataSource.values()) {
+            boolean postgres = source == DataSource.POSTGRES;
+            Connection connection = Mockito.mock(Connection.class);
+            DatabaseMetaData metadata = Mockito.mock(DatabaseMetaData.class);
+            ResultSet rows = Mockito.mock(ResultSet.class);
+            Mockito.when(connection.getMetaData()).thenReturn(metadata);
+            Mockito.when(connection.getCatalog()).thenReturn("db");
+            Mockito.when(metadata.getSearchStringEscape()).thenReturn("\\");
+            String[] types =
+                    postgres ? new String[] {"TABLE", "PARTITIONED TABLE"} : new String[] {"TABLE"};
+            Mockito.when(metadata.getTables("db", "db", "t\\_\\%\\\\name", types))
+                    .thenReturn(rows);
+            Mockito.when(rows.next()).thenReturn(true, true, true, false);
+            Mockito.when(rows.getString("TABLE_SCHEM")).thenReturn("other", "db");
+            Mockito.when(rows.getString("TABLE_NAME")).thenReturn("t_other", "t_%\\name");
+            assertEquals(
+                    List.of("t_%\\name"),
+                    TableSchemaService.discoverTables(connection, source, "db", "t_%\\name"));
+            Mockito.verify(metadata).getTables("db", "db", "t\\_\\%\\\\name", types);
+            Mockito.verify(rows).close();
         }
     }
 
@@ -474,7 +499,7 @@ class TableSchemaServiceTest {
         Mockito.when(tables.getString("TABLE_NAME")).thenReturn("z", "a");
         assertEquals(
                 List.of("z", "a"),
-                TableSchemaService.discoverTables(connection, DataSource.POSTGRES, "schema_%"));
+                TableSchemaService.discoverTables(connection, DataSource.POSTGRES, "schema_%", null));
         Mockito.verify(tables).close();
 
         Mockito.when(columns.next()).thenReturn(true, true, true, false);
@@ -520,7 +545,7 @@ class TableSchemaServiceTest {
         Mockito.when(tables.getString("TABLE_NAME")).thenReturn("table\\name");
         assertEquals(
                 List.of("table\\name"),
-                TableSchemaService.discoverTables(connection, DataSource.POSTGRES, "schema\\name"));
+                TableSchemaService.discoverTables(connection, DataSource.POSTGRES, "schema\\name", null));
     }
 
     @Test

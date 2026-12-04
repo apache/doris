@@ -29,6 +29,8 @@ import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.GetTableSchemasRequest;
 import org.apache.doris.job.cdc.response.GetTableSchemasResult;
 
+import org.apache.commons.lang3.StringUtils;
+
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
@@ -49,7 +51,6 @@ import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import com.mysql.cj.conf.ConnectionUrl;
-import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 /** Stateless source inspection and table-change preparation, without reader registration. */
@@ -86,7 +87,14 @@ public class TableSchemaService {
             if (source == DataSource.OCEANBASE) {
                 validateOceanBase(connection);
             }
-            List<String> tables = selectTables(discoverTables(connection, source, schema), config);
+            List<String> tables =
+                    selectTables(
+                            discoverTables(
+                                    connection,
+                                    source,
+                                    schema,
+                                    config.get(DataSourceConfigKeys.TABLE)),
+                            config);
             if (source == DataSource.POSTGRES && !request.isAlterTables()) {
                 PostgresSourceValidator.validate(
                         connection,
@@ -174,7 +182,8 @@ public class TableSchemaService {
                         .collect(Collectors.toList());
     }
 
-    static List<String> discoverTables(Connection connection, DataSource source, String schema)
+    static List<String> discoverTables(
+            Connection connection, DataSource source, String schema, String table)
             throws SQLException {
         boolean postgres = source == DataSource.POSTGRES;
         String catalog = postgres ? connection.getCatalog() : schema;
@@ -186,13 +195,24 @@ public class TableSchemaService {
             String escape = metadata.getSearchStringEscape();
             schemaPattern = schema.replace(escape, escape + escape);
         }
+        String tablePattern = table;
+        if (table != null) {
+            String escape = metadata.getSearchStringEscape();
+            tablePattern =
+                    table.replace(escape, escape + escape)
+                            .replace("%", escape + "%")
+                            .replace("_", escape + "_");
+        }
         List<String> tables = new ArrayList<>();
         // Connector/J uses either catalog or schema according to databaseTerm.
-        try (ResultSet rs = metadata.getTables(catalog, schemaPattern, null, tableTypes)) {
+        try (ResultSet rs = metadata.getTables(catalog, schemaPattern, tablePattern, tableTypes)) {
             while (rs.next()) {
                 if (schema.equals(rs.getString("TABLE_SCHEM"))
                         || (!postgres && schema.equals(rs.getString("TABLE_CAT")))) {
-                    tables.add(rs.getString("TABLE_NAME"));
+                    String name = rs.getString("TABLE_NAME");
+                    if (table == null || table.equals(name)) {
+                        tables.add(name);
+                    }
                 }
             }
         }

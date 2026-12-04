@@ -416,6 +416,10 @@ public class DebeziumJsonDeserializer
                 bigDecimal = new BigDecimal(dbzObj.toString());
             }
         }
+        // STRING targets must receive plain decimal text rather than exponent notation.
+        if (bigDecimal != null && bigDecimal.scale() < 0) {
+            return bigDecimal.setScale(0);
+        }
         return bigDecimal;
     }
 
