@@ -54,6 +54,7 @@ namespace doris {
 #ifdef __linux__
 namespace {
 
+#if defined(USE_UNWIND) && USE_UNWIND && defined(__x86_64__)
 class ParkedMarkerThread {
 public:
     void start() {
@@ -151,6 +152,8 @@ private:
     std::condition_variable _ready_cv;
 };
 
+#endif
+
 EvHttpServer* s_server = nullptr;
 BeThreadStackAction* s_action = nullptr;
 int s_real_port = 0;
@@ -166,6 +169,7 @@ Status do_get(const std::string& path, long* http_status, std::string* body) {
     return Status::OK();
 }
 
+#if defined(USE_UNWIND) && USE_UNWIND && defined(__x86_64__)
 std::string thread_header(pid_t tid) {
     return "----- thread " + std::to_string(tid) + " (";
 }
@@ -210,6 +214,8 @@ bool wait_until_syscall(pid_t tid, long expected_syscall) {
     return false;
 }
 
+#endif
+
 } // namespace
 
 class BeThreadStackActionTest : public testing::Test {
@@ -234,6 +240,7 @@ protected:
     }
 };
 
+#if defined(USE_UNWIND) && USE_UNWIND && defined(__x86_64__)
 // Covers explicit thread_id filtering and back-to-back remote signal captures: multiple TIDs must
 // be sampled exactly once, without falling back to full-process enumeration or timing out the next
 // capture because the previous handler has not fully released its latch yet.
@@ -354,6 +361,8 @@ TEST_F(BeThreadStackActionTest, BlockingReadSyscallCanBeSkippedExplicitly) {
     reader.stop();
 }
 
+#endif
+
 // Covers the dynamic-library refresh hook used by UDF loading. Doris-controlled dlopen/dlclose
 // paths must refresh both PHDR and SymbolIndex snapshots before later diagnostic stack requests
 // depend on newly loaded or unloaded libraries.
@@ -381,6 +390,7 @@ TEST_F(BeThreadStackActionTest, DynamicOpenRefreshesPhdrCache) {
 #endif
 }
 
+#if defined(USE_UNWIND) && USE_UNWIND
 // Covers request validation for thread filters, timeout, symbolization mode, and the syscall-skip
 // flag, so invalid knobs fail before any thread is signaled.
 TEST_F(BeThreadStackActionTest, InvalidParamsReturnBadRequest) {
@@ -415,6 +425,9 @@ TEST_F(BeThreadStackActionTest, InvalidParamsReturnBadRequest) {
     }
 }
 
+#endif
+
+#if defined(USE_UNWIND) && USE_UNWIND && defined(__x86_64__)
 // Covers best-effort symbolization in FAST mode by repeatedly sampling a stable marker thread until
 // a test frame is visible in the rendered stack.
 TEST_F(BeThreadStackActionTest, BestEffortSymbolizedFrameObserved) {
@@ -441,6 +454,24 @@ TEST_F(BeThreadStackActionTest, BestEffortSymbolizedFrameObserved) {
 
     marker.stop();
 }
+
+#else
+
+TEST_F(BeThreadStackActionTest, SignalContextUnwindingUnavailable) {
+    long http_status = 0;
+    std::string body;
+    ASSERT_TRUE(do_get("/api/stack_trace?mode=disabled", &http_status, &body).ok());
+#if !defined(USE_UNWIND) || !USE_UNWIND
+    EXPECT_EQ(501, http_status);
+    EXPECT_THAT(body, testing::HasSubstr("BE thread stack trace requires libunwind"));
+#else
+    EXPECT_EQ(500, http_status);
+    EXPECT_THAT(body,
+                testing::HasSubstr("signal-context libunwind is unsupported on this architecture"));
+#endif
+}
+
+#endif
 
 // Covers StackTrace cache isolation by DWARF mode. The same PCs must not reuse a cached
 // DISABLED rendering for FAST, or leak FAST file/line output back into DISABLED.

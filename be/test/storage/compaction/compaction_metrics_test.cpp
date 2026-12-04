@@ -50,7 +50,7 @@ using namespace config;
 class CompactionMetricsTest : public testing::Test {
 public:
     void SetUp() override {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/compaction_metrics_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);

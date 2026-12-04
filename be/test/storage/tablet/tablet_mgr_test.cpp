@@ -63,7 +63,7 @@ namespace doris {
 class TabletMgrTest : public testing::Test {
 public:
     virtual void SetUp() {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/tablet_mgr_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);
@@ -768,7 +768,7 @@ TEST_F(TabletMgrTest, GenerateCompactionTasksAggregatesScoreWhenNoSlot) {
 }
 
 TEST_F(TabletMgrTest, GenerateCompactionTasksDoesNotLowerPolicyScoreWhenDirFull) {
-    std::string full_dir_path = "./be/test/storage/test_data/converter_test_data/tmp_full";
+    std::string full_dir_path = "./ut_dir/tablet_mgr_test_full";
     ASSERT_TRUE(io::global_local_filesystem()->delete_directory(full_dir_path).ok());
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(full_dir_path).ok());
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(full_dir_path + "/meta").ok());

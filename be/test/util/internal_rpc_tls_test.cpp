@@ -121,9 +121,17 @@ protected:
         config::tls_certificate_path = path("be.pem");
         config::tls_private_key_path = path("be.key");
         config::tls_ca_certificate_path = path("ca.pem");
+
+        // TLS rejection can close the peer before Thrift sends its alert. Match the initialized
+        // BE's SIGPIPE policy so the transport reports the rejection to the test.
+        struct sigaction ignored_pipe_action {};
+        ignored_pipe_action.sa_handler = SIG_IGN;
+        sigemptyset(&ignored_pipe_action.sa_mask);
+        ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, &_previous_pipe_action), 0);
     }
 
     void TearDown() override {
+        EXPECT_EQ(sigaction(SIGPIPE, &_previous_pipe_action, nullptr), 0);
         config::enable_tls = _enabled;
         config::tls_excluded_protocols = _excluded;
         config::tls_verify_mode = _mode;
@@ -242,6 +250,7 @@ private:
     std::string _certificate;
     std::string _key;
     std::string _ca;
+    struct sigaction _previous_pipe_action {};
 };
 
 class TlsEchoService final : public PBackendService {
@@ -702,14 +711,6 @@ TEST_F(InternalRpcTlsTest, FrontendCacheKeepsDnsIdentityAcrossResolvedConnection
 // Gtest assertion/exception macros inflate the complexity of this acquire/reopen fault matrix.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(InternalRpcTlsTest, ClientCacheReturnsStatusForTlsConstructionFailuresAndRecovers) {
-    // Match the initialized BE/BRPC signal policy when exercising Thrift in isolation.
-    struct sigaction previous_pipe_action {};
-    ASSERT_EQ(sigaction(SIGPIPE, nullptr, &previous_pipe_action), 0);
-    struct sigaction ignored_pipe_action {};
-    ignored_pipe_action.sa_handler = SIG_IGN;
-    sigemptyset(&ignored_pipe_action.sa_mask);
-    ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, nullptr), 0);
-    Defer restore_pipe_action {[&] { sigaction(SIGPIPE, &previous_pipe_action, nullptr); }};
     auto processor =
             std::make_shared<FrontendServiceProcessor>(std::make_shared<TlsSplitService>());
     ThriftServer server("private-tls-construction-test", processor, 0);
