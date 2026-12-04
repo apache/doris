@@ -97,6 +97,54 @@ class DeltaLakeCtasRollbackTest {
         }
     }
 
+    static final class GuardedFileIO extends DeltaLakeFileIO {
+        boolean armed;
+        int calls;
+
+        GuardedFileIO() {
+            super(new Configuration(), new RecordingConnectorContext());
+        }
+
+        @Override
+        org.apache.hadoop.fs.FileSystem fileSystem(org.apache.hadoop.fs.Path path) throws IOException {
+            calls++;
+            if (armed) {
+                throw new AssertionError("Rollback touched storage: " + path);
+            }
+            return super.fileSystem(path);
+        }
+    }
+
+    static void publishRival(Path table, Path prepared) throws IOException {
+        Path destination = table.resolve("other.parquet");
+        Files.move(prepared, destination, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        var add = Map.of("add", Map.of("path", "other.parquet", "partitionValues", Map.of(),
+                "size", Files.size(destination), "modificationTime", System.currentTimeMillis(),
+                "dataChange", true, "stats", "{\"numRecords\":1}"));
+        Files.writeString(table.resolve("_delta_log/00000000000000000001.json"),
+                new com.fasterxml.jackson.databind.ObjectMapper().writeValueAsString(add) + "\n");
+    }
+
+    static org.apache.doris.connector.cache.CatalogMetaCache cache(Connector connector) throws Exception {
+        var field = connector.getClass().getDeclaredField("metaCache");
+        field.setAccessible(true);
+        return (org.apache.doris.connector.cache.CatalogMetaCache) field.get(connector);
+    }
+
+    static Path prepareRivalData(Path path) throws Exception {
+        try (var fileIO = new DeltaLakeFileIO(new Configuration(), new RecordingConnectorContext())) {
+            var type = io.delta.kernel.types.IntegerType.INTEGER;
+            var schema = new io.delta.kernel.types.StructType().add("ID", type);
+            var values = io.delta.kernel.internal.util.VectorUtils.buildColumnVector(List.of(17), type);
+            var batch = new io.delta.kernel.data.FilteredColumnarBatch(
+                    new io.delta.kernel.defaults.internal.data.DefaultColumnarBatch(1, schema,
+                            new io.delta.kernel.data.ColumnVector[] {values}), Optional.empty());
+            DeltaLakeEngine.create(fileIO).getParquetHandler().writeParquetFileAtomically(path.toString(),
+                    io.delta.kernel.internal.util.Utils.singletonCloseableIterator(batch));
+        }
+        return path;
+    }
+
     @Test
     void removesOnlyItsPristineV0() throws Exception {
         var original = create("a");

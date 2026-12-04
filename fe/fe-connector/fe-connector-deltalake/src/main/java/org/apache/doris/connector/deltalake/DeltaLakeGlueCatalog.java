@@ -70,8 +70,6 @@ import java.util.function.Supplier;
 /** Glue resolves registrations. Delta Kernel reads the transaction log using the catalog's storage configuration. */
 final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
     private static final Logger LOG = LogManager.getLogger(DeltaLakeGlueCatalog.class);
-    private static final Set<String> CREATE_REJECTIONS = Set.of("AlreadyExistsException", "EntityNotFoundException",
-            "InvalidInputException", "AccessDeniedException");
     private static final Set<String> PROVIDER_KEYS =
             Set.of("table_type", "spark.sql.sources.provider", "classification");
     private static final String SYMLINK_INPUT_FORMAT = "org.apache.hadoop.hive.ql.io.SymlinkTextInputFormat";
@@ -263,31 +261,13 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
         Snapshot snapshot = TableManager.loadSnapshot(path).atVersion(0).build(engine);
         var input = DeltaLakeGlueTableMetadata.create(table, path, request.getComment(), parameters, snapshot);
         try {
-            glue.createTable(r -> r.catalogId(catalogId).databaseName(db).tableInput(input));
-        } catch (GlueException failure) {
-            RuntimeException safe = sanitizedFailure("CreateTable", failure);
-            if (isLocal(path) && failure.statusCode() >= 400 && failure.statusCode() < 500
-                    && CREATE_REJECTIONS.contains(errorCode(failure))) {
-                rollbackRejectedCreate(engine, creation, safe);
-            }
-            throw safe;
-        } catch (SdkException failure) {
-            throw sanitizedFailure("CreateTable", failure);
+            call("CreateTable", () -> glue.createTable(r -> r.catalogId(catalogId).databaseName(db).tableInput(input)));
+        } catch (RuntimeException failure) {
+            throw new DorisConnectorException(failure.getMessage() + ". CREATE wrote v0 at " + path
+                    + "; automatic cleanup was skipped. Inspect registrations and storage before manual cleanup.",
+                    failure);
         }
         return Optional.of(creation);
-    }
-
-    private void rollbackRejectedCreate(Engine engine, DeltaLakeCreatedTable created, RuntimeException failure) {
-        try {
-            Optional<Table> existing = getTable(created.database(), created.table());
-            // Even a non-Delta registration can point at the same storage.
-            if (existing.isEmpty() || findLocation(existing.get().storageDescriptor())
-                    .map(location -> !samePath(location, created.path())).orElse(false)) {
-                created.rollback(engine, true);
-            }
-        } catch (IOException | RuntimeException cleanup) {
-            failure.addSuppressed(cleanup);
-        }
     }
 
     @Override
@@ -306,30 +286,11 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
     }
 
     @Override
-    public void rollbackCreate(Engine engine, DeltaLakeCreation receipt) throws IOException {
-        DeltaLakeCreatedTable created = (DeltaLakeCreatedTable) receipt;
-        Optional<Table> current = getTable(receipt.database(), receipt.table());
-        if (current.isEmpty()) {
-            return;
-        }
-        if (!isDelta(current.get()) || !samePath(created.path(), tableRoot(current.get().storageDescriptor(),
-                registeredTableName(receipt.database(), receipt.table())))) {
-            throw new DorisConnectorException("Retaining the replacement Glue table");
-        }
-        Snapshot snapshot = TableManager.loadSnapshot(created.path()).build(engine);
-        if (!created.id().equals(DeltaKernelCompat.tableId(snapshot)) || snapshot.getVersion() != 0) {
-            throw new DorisConnectorException("Retaining Glue CTAS table whose pristine v0 cannot be proved");
-        }
-        Path path = new Path(created.path());
-        for (var child : fileIO.fileSystem(path).listStatus(path)) {
-            if (!"_delta_log".equals(child.getPath().getName()) || !child.isDirectory()) {
-                throw new DorisConnectorException("Retaining Glue CTAS table containing other files");
-            }
-        }
-        deleteRegistration(receipt.database(), receipt.table());
-        if (isLocal(created.path())) {
-            created.rollback(engine, true);
-        }
+    public void rollbackCreate(Engine engine, DeltaLakeCreation receipt) {
+        throw new DorisConnectorException("Automatic cleanup of failed CTAS " + receipt.database() + "."
+                + receipt.table() + " at " + receipt.reference().path + " was skipped because AWS Glue"
+                + " does not support atomic conditional table deletion. Inspect the current table identity and"
+                + " storage before manually executing DROP TABLE.");
     }
 
     @Override
@@ -413,9 +374,14 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
             String code = errorCode(glueFailure);
             var safe = GlueException.builder().statusCode(glueFailure.statusCode())
                     .message("Glue " + operation + " failed with HTTP " + glueFailure.statusCode());
-            if (CREATE_REJECTIONS.contains(code)) {
-                safe.awsErrorDetails(AwsErrorDetails.builder().errorCode(code).build());
-                safe.message("Glue " + operation + " failed: " + code + " (HTTP " + glueFailure.statusCode() + ")");
+            switch (code) {
+                case "AlreadyExistsException", "EntityNotFoundException",
+                        "InvalidInputException", "AccessDeniedException":
+                    safe.awsErrorDetails(AwsErrorDetails.builder().errorCode(code).build());
+                    safe.message("Glue " + operation + " failed: " + code + " (HTTP " + glueFailure.statusCode() + ")");
+                    break;
+                default:
+                    break;
             }
             return safe.build();
         }

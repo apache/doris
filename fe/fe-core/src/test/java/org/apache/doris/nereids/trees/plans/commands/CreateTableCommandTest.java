@@ -101,6 +101,11 @@ class CreateTableCommandTest {
             Assertions.assertSame(insertFailure, failure.getCause());
             Assertions.assertEquals("Failed to execute CTAS Reason: INSERT planning failed"
                     + ". CTAS cleanup: retaining target table", failure.getMessage());
+            Mockito.verify(env).createTable(info);
+            Mockito.verify(env, Mockito.never()).dropTable(Mockito.anyString(), Mockito.anyString(), Mockito.anyString(),
+                    Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyBoolean(), Mockito.anyBoolean(),
+                    Mockito.anyBoolean(), Mockito.anyBoolean());
+            Mockito.verifyNoMoreInteractions(env);
         } finally {
             FeConstants.runningUnitTest = runningUnitTest;
         }

@@ -69,7 +69,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.UnaryOperator;
-import java.util.stream.Stream;
 
 /** UC resolves names and authorizes reads. The Delta catalog endpoint owns the managed commit window. */
 final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
@@ -271,27 +270,11 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
             JsonNode result = request("tables", body, false);
             return new Creation(db, table, new DeltaLakeTableReference(path, required(result, "table_id"), false),
                     created.id(), created.writeFingerprint());
-        } catch (UcHttpException failure) {
-            // A timeout or an ambiguous server/registration response may have registered v0.
-            // Restore only a local pristine log after a definitive denial.
-            if (isLocal(path) && Set.of(400, 403, 404, 409).contains(failure.status)) {
-                try {
-                    // A concurrent registration of this location may already point to our v0.
-                    if (failure.status != 409 || !registrationUsesLocation(db, table, path)) {
-                        new DeltaLakeCreatedTable(db, table, DeltaLakeTableReference.filesystem(path),
-                                created.id(), created.writeFingerprint()).rollback(engine, true);
-                    }
-                } catch (IOException | RuntimeException cleanup) {
-                    failure.addSuppressed(cleanup);
-                }
-            }
-            throw failure;
+        } catch (IOException | RuntimeException failure) {
+            throw new DorisConnectorException(failure.getMessage() + ". CREATE wrote v0 at " + path
+                    + "; automatic cleanup was skipped. Inspect registrations and storage before manual cleanup.",
+                    failure);
         }
-    }
-
-    private boolean registrationUsesLocation(String database, String table, String path) throws IOException {
-        JsonNode entry = request("tables/" + encode(registeredTableName(database, table)), null, true);
-        return entry != null && new Path(required(entry, "storage_location")).equals(new Path(path));
     }
 
     private record Creation(String database, String table, DeltaLakeTableReference reference,
@@ -306,28 +289,11 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
     }
 
     @Override
-    public void rollbackCreate(Engine engine, DeltaLakeCreation receipt) throws IOException {
-        Creation created = (Creation) receipt;
-        var current = tableLocation(receipt.database(), receipt.table());
-        if (current.isEmpty()) {
-            return;
-        }
-        DeltaLakeTableReference reference = current.get();
-        if (!created.reference().registrationId.equals(reference.registrationId)) {
-            throw new DorisConnectorException("Retaining the replacement Unity Catalog table");
-        }
-        Snapshot snapshot = reference.load(engine(reference, engine), this, receipt.database(), receipt.table(),
-                Optional.empty());
-        if (!created.id().equals(DeltaKernelCompat.tableId(snapshot)) || snapshot.getVersion() != 0
-                || !isLocal(reference.path)) {
-            throw new DorisConnectorException("Retaining Unity Catalog CTAS table whose pristine v0 cannot be proved");
-        }
-        try (Stream<java.nio.file.Path> paths = Files.list(java.nio.file.Path.of(URI.create(reference.path)))) {
-            if (paths.anyMatch(path -> !"_delta_log".equals(path.getFileName().toString()))) {
-                throw new DorisConnectorException("Retaining Unity Catalog CTAS table containing other files");
-            }
-        }
-        deleteRegistration(receipt.database(), receipt.table());
+    public void rollbackCreate(Engine engine, DeltaLakeCreation receipt) {
+        throw new DorisConnectorException("Automatic cleanup of failed CTAS " + receipt.database() + "."
+                + receipt.table() + " at " + receipt.reference().path + " was skipped because Unity Catalog"
+                + " does not support atomic conditional table deletion. Inspect the current table identity and"
+                + " storage before manually executing DROP TABLE.");
     }
 
     private void deleteRegistration(String db, String table) throws IOException {
@@ -621,11 +587,8 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
     }
 
     private static final class UcHttpException extends DorisConnectorException {
-        private final int status;
-
         UcHttpException(String operation, int status) {
             super("Unity Catalog " + operation + " returned HTTP " + status);
-            this.status = status;
         }
     }
 

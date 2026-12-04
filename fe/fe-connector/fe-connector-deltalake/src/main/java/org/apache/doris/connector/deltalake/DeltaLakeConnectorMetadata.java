@@ -152,10 +152,21 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
         if (handle instanceof DeltaLakeCreation receipt) {
+            Throwable failure = null;
             try {
                 ddl("roll back CREATE TABLE AS SELECT", () -> runtime.resolver.rollbackCreate(runtime.engine, receipt));
+            } catch (RuntimeException | Error original) {
+                failure = original;
+                throw original;
             } finally {
-                metaCache.invalidateTable(receipt.database(), receipt.table());
+                try {
+                    metaCache.invalidateTable(receipt.database(), receipt.table());
+                } catch (RuntimeException invalidation) {
+                    if (failure == null) {
+                        throw invalidation;
+                    }
+                    failure.addSuppressed(invalidation);
+                }
             }
             return;
         }

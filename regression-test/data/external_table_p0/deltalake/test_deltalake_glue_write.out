@@ -20,6 +20,10 @@
 6	whole
 
 -- !failed_copy --
+failed_copy
+
+-- !failed_copy_rows --
+0
 
 -- !external --
 7

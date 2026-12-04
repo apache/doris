@@ -48,6 +48,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -71,6 +72,21 @@ class DeltaLakeGlueWriteTest {
     private final Map<String, ObjectNode> databases = new ConcurrentHashMap<>();
     private final Map<String, ObjectNode> tables = new ConcurrentHashMap<>();
     private final List<Call> calls = new CopyOnWriteArrayList<>();
+
+    @FunctionalInterface
+    private interface DeleteCheckpoint {
+        void run() throws IOException;
+    }
+
+    private DeleteCheckpoint beforeDelete = () -> { };
+
+    @FunctionalInterface
+    private interface RegistrationCheckpoint {
+        void run(ObjectNode input) throws IOException;
+    }
+
+    private RegistrationCheckpoint beforeRegistration = input -> { };
+
     private volatile String createError;
     private volatile boolean denyUpdate;
 
@@ -160,6 +176,9 @@ class DeltaLakeGlueWriteTest {
                 case "CreateTable" -> {
                     ObjectNode input = (ObjectNode) request.get("TableInput").deepCopy();
                     String table = input.path("Name").asText();
+                    RegistrationCheckpoint callback = beforeRegistration;
+                    beforeRegistration = ignored -> { };
+                    callback.run(input);
                     switch (createError == null ? "" : createError) {
                         case "AlreadyExistsException" -> {
                             ((ObjectNode) input.get("Parameters")).removeAll().put("table_type", "ICEBERG");
@@ -183,7 +202,12 @@ class DeltaLakeGlueWriteTest {
                         tables.put(input.path("Name").asText(), input.put("VersionId", "2"));
                     }
                 }
-                case "DeleteTable" -> tables.remove(name);
+                case "DeleteTable" -> {
+                    DeleteCheckpoint callback = beforeDelete;
+                    beforeDelete = () -> { };
+                    callback.run();
+                    tables.remove(name);
+                }
                 default -> error = "InvalidInputException";
             }
             if (error != null) {
@@ -305,14 +329,14 @@ class DeltaLakeGlueWriteTest {
     }
 
     @Test
-    void cleansDefinitiveCreateFailureAndRetainsSameLocationAndAmbiguousCommits() throws Exception {
+    void retainsV0AfterDefinitiveOrAmbiguousRegistrationFailure() throws Exception {
         try (var connector = connect(); var metadata = connector.getMetadata(null)) {
             createError = "InvalidInputException";
             var rejection = Assertions.assertThrows(DorisConnectorException.class,
                     () -> metadata.createTable(null, DeltaLakeDdlTest.table("rejected").build()));
             Assertions.assertTrue(rejection.getMessage().contains("InvalidInputException"));
             assertRedacted(rejection);
-            Assertions.assertFalse(Files.exists(warehouse.resolve("db/rejected").resolve(V0)));
+            Assertions.assertTrue(Files.isRegularFile(warehouse.resolve("db/rejected").resolve(V0)));
 
             createError = "AlreadyExistsException";
             Assertions.assertThrows(DorisConnectorException.class,
@@ -399,15 +423,49 @@ class DeltaLakeGlueWriteTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"replacement", "append"})
+    void rollbackCannotUnregisterACompetitorAfterItsFinalCheck(String change) throws Exception {
+        try (var connector = connect(); var metadata = connector.getMetadata(null)) {
+            metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
+            var receipt = metadata.getTableHandleForDdl(null, "db", "t").orElseThrow();
+            Path prepared = DeltaLakeCtasRollbackTest.prepareRivalData(warehouse.resolve("prepared.parquet"));
+            var callbacks = new java.util.concurrent.atomic.AtomicInteger();
+            beforeDelete = () -> {
+                callbacks.incrementAndGet();
+                if ("replacement".equals(change)) {
+                    ObjectNode replacement = tables.get("t").deepCopy();
+                    replacement.put("VersionId", "replacement-registration");
+                    tables.put("t", replacement);
+                } else {
+                    Path root = warehouse.resolve("db/t");
+                    Files.move(prepared, root.resolve("other.parquet"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+                    var add = Map.of("add", Map.of("path", "other.parquet", "partitionValues", Map.of(),
+                            "size", Files.size(root.resolve("other.parquet")), "modificationTime", 1L,
+                            "dataChange", true, "stats", "{\"numRecords\":1}"));
+                    Files.writeString(root.resolve("_delta_log/00000000000000000001.json"),
+                            JSON.writeValueAsString(add) + "\n");
+                }
+            };
+            int before = calls.size();
+            var failure = Assertions.assertThrows(DorisConnectorException.class, () -> metadata.dropTable(null, receipt));
+            Assertions.assertTrue(failure.getMessage().contains("skipped"));
+            Assertions.assertTrue(failure.getMessage().contains("DROP TABLE"));
+            Assertions.assertEquals(0, callbacks.get(), "Rollback issued an unconditional DeleteTable");
+            Assertions.assertEquals(before, calls.size());
+            Assertions.assertTrue(tables.containsKey("t"));
+        }
+    }
+
     @Test
-    void rollsBackOnlyThePristineCtasRegistrationAndRejectsCatalogManagedWrites() throws Exception {
+    void retainsCtasRegistrationAndRejectsCatalogManagedWrites() throws Exception {
         try (var connector = connect(); var metadata = connector.getMetadata(null)) {
             metadata.createTable(null, DeltaLakeDdlTest.table("pristine").build());
             var receipt = metadata.getTableHandleForDdl(null, "db", "pristine").orElseThrow();
             Assertions.assertInstanceOf(DeltaLakeCreation.class, receipt);
-            metadata.dropTable(null, receipt);
-            Assertions.assertFalse(tables.containsKey("pristine"));
-            Assertions.assertFalse(Files.exists(warehouse.resolve("db/pristine").resolve(V0)));
+            Assertions.assertThrows(DorisConnectorException.class, () -> metadata.dropTable(null, receipt));
+            Assertions.assertTrue(tables.containsKey("pristine"));
+            Assertions.assertTrue(Files.isRegularFile(warehouse.resolve("db/pristine").resolve(V0)));
 
             metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
             var written = metadata.getTableHandleForDdl(null, "db", "t").orElseThrow();
@@ -469,6 +527,105 @@ class DeltaLakeGlueWriteTest {
             if ("append".equals(change)) {
                 Assertions.assertTrue(Files.isRegularFile(root.resolve("part-00000-a-b-c-d-1.c000.snappy.parquet")));
             }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"pristine", "replacement", "append", "missing"})
+    void rollbackSkipsAllCatalogAndStorageAccess(String state) throws Exception {
+        var raw = new HashMap<String, String>();
+        raw.put("deltalake.catalog.type", "glue");
+        raw.put("glue.endpoint", "http://127.0.0.1:" + server.getAddress().getPort());
+        raw.put("glue.region", "us-west-2");
+        raw.put("glue.catalog_id", CATALOG);
+        raw.put("glue.access_key", ACCESS_KEY);
+        raw.put("glue.secret_key", SECRET_KEY);
+        raw.put("glue.session_token", SESSION_TOKEN);
+        var properties = (org.apache.doris.connector.metastore.deltalake.glue.GlueCatalogProperties)
+                DeltaLakeCatalogProperties.of(raw).getMetastore();
+        try (var fileIO = new DeltaLakeCtasRollbackTest.GuardedFileIO();
+                var glue = new DeltaLakeGlueCatalog(properties, fileIO)) {
+            var engine = DeltaLakeEngine.create(fileIO);
+            var receipt = glue.createTable(engine, DeltaLakeDdlTest.table("t").build()).orElseThrow();
+            Path root = warehouse.resolve("db/t");
+            if ("replacement".equals(state)) {
+                tables.put("t", tables.get("t").deepCopy().put("VersionId", "replacement-registration"));
+            } else if ("missing".equals(state)) {
+                tables.remove("t");
+            } else if ("append".equals(state)) {
+                DeltaLakeCtasRollbackTest.publishRival(root,
+                        DeltaLakeCtasRollbackTest.prepareRivalData(warehouse.resolve("rival.parquet")));
+                Assertions.assertEquals(1, io.delta.kernel.TableManager.loadSnapshot(root.toString())
+                        .build(engine).getVersion());
+            }
+            byte[] v0 = Files.readAllBytes(root.resolve(V0));
+            fileIO.getFileStatus(root.resolve(V0).toString());
+            Assertions.assertTrue(fileIO.calls > 0);
+            int storageBefore = fileIO.calls;
+            int requestsBefore = calls.size();
+            fileIO.armed = true;
+            var failure = Assertions.assertThrows(DorisConnectorException.class, () -> glue.rollbackCreate(engine, receipt));
+            Assertions.assertTrue(failure.getMessage().contains("atomic conditional table deletion"));
+            Assertions.assertTrue(failure.getMessage().contains("DROP TABLE"));
+            Assertions.assertEquals(storageBefore, fileIO.calls);
+            Assertions.assertEquals(requestsBefore, calls.size());
+            Assertions.assertArrayEquals(v0, Files.readAllBytes(root.resolve(V0)));
+            Assertions.assertEquals(!"missing".equals(state), tables.containsKey("t"));
+        }
+    }
+
+    @Test
+    void skippedRollbackStillInvalidatesAnOpenSnapshotCache() throws Exception {
+        try (var connector = connect(); var metadata = connector.getMetadata(null)) {
+            metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
+            var receipt = metadata.getTableHandleForDdl(null, "db", "t").orElseThrow();
+            var warm = metadata.getTableHandle(new TestingConnectorSession("warm"), "db", "t").orElseThrow();
+            Assertions.assertEquals(0, ((DeltaLakeTableHandle) warm).getVersion());
+            DeltaLakeCtasRollbackTest.publishRival(warehouse.resolve("db/t"),
+                    DeltaLakeCtasRollbackTest.prepareRivalData(warehouse.resolve("external.parquet")));
+            int before = calls.size();
+            Assertions.assertThrows(DorisConnectorException.class, () -> metadata.dropTable(null, receipt));
+            Assertions.assertEquals(before, calls.size());
+            var fresh = metadata.getTableHandle(new TestingConnectorSession("fresh"), "db", "t").orElseThrow();
+            Assertions.assertEquals(1, ((DeltaLakeTableHandle) fresh).getVersion());
+        }
+    }
+
+    @Test
+    void failedRegistrationCannotDeleteV0AdoptedUnderAnotherName() throws Exception {
+        var captured = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+        var callbacks = new java.util.concurrent.atomic.AtomicInteger();
+        createError = "InvalidInputException";
+        beforeRegistration = input -> {
+            callbacks.incrementAndGet();
+            captured.set(Files.readAllBytes(warehouse.resolve("db/t").resolve(V0)));
+            tables.put("adopter", input.deepCopy().put("Name", "adopter").put("VersionId", "winner"));
+        };
+        try (var connector = connect(); var metadata = connector.getMetadata(null)) {
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> metadata.createTable(null, DeltaLakeDdlTest.table("t").build()));
+            assertRedacted(failure);
+            Assertions.assertTrue(failure.getMessage().contains("InvalidInputException"));
+            Assertions.assertTrue(failure.getMessage().contains("automatic cleanup was skipped"));
+            Assertions.assertEquals(1, callbacks.get());
+            Assertions.assertTrue(tables.containsKey("adopter"));
+            Assertions.assertFalse(tables.containsKey("t"));
+            Assertions.assertArrayEquals(captured.get(), Files.readAllBytes(warehouse.resolve("db/t").resolve(V0)));
+            Assertions.assertTrue(requests("DeleteTable").isEmpty());
+        }
+    }
+
+    @Test
+    void unknownServiceErrorCodesCannotEscapeSanitizedDiagnostics() throws Exception {
+        createError = "UNTRUSTED_ERROR_CODE_SENTINEL";
+        try (var connector = connect(); var metadata = connector.getMetadata(null)) {
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> metadata.createTable(null, DeltaLakeDdlTest.table("t").build()));
+            assertRedacted(failure);
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                Assertions.assertFalse(cause.toString().contains(createError));
+            }
+            Assertions.assertTrue(Files.isRegularFile(warehouse.resolve("db/t").resolve(V0)));
         }
     }
 

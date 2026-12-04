@@ -46,14 +46,17 @@ suite("test_deltalake_glue_write", "p0,external,deltalake") {
         's3.access_key'='admin', 's3.secret_key'='password', 'use_path_style'='true'"""
     String database
     String external
+    String failedDatabase
     if (local) {
         Path root = Files.createTempDirectory(Files.createDirectories(Path.of(warehouseUri)), "glue-write-")
         database = Files.createDirectory(root.resolve("db")).toUri().toString()
         external = root.resolve("external").toUri().toString()
+        failedDatabase = Files.createDirectory(root.resolve("failed-db")).toUri().toString()
     } else {
         String root = warehouse.replaceAll('/+$', '') + "/glue-write-" + UUID.randomUUID()
         database = root + "/db"
         external = root + "/external"
+        failedDatabase = root + "/failed-db"
     }
     String account = "123456789012"
     String access = "GLUE_WRITE_FIXTURE_ACCESS"
@@ -169,6 +172,7 @@ suite("test_deltalake_glue_write", "p0,external,deltalake") {
                 'glue.secret_key'='${secret}', 'glue.session_token'='${token}'${storage})""")
         }
         sql "create database delta_glue_write.writes properties ('location'='${database}')"
+        sql "create database delta_glue_write.writes_failed properties ('location'='${failedDatabase}')"
         sql "use delta_glue_write.writes"
         sql """create table events (id int not null, note string, p int)
                partition by list(p) () properties ('delta.columnMapping.mode'='name', 'fixture'='initial')"""
@@ -202,18 +206,15 @@ suite("test_deltalake_glue_write", "p0,external,deltalake") {
         sql "create table copied as select id,label from events"
         order_qt_ctas "select id,label from copied"
         test {
-            sql """create table failed_copy as
+            sql """create table delta_glue_write.writes_failed.failed_copy as
                    select id, assert_true(id < 0, 'Glue CTAS failure') as checked from events"""
             exception "Glue CTAS failure"
         }
-        order_qt_failed_copy "show tables like 'failed_copy'"
-        String failedRoot = database.replaceAll('/+$', '') + "/failed_copy"
-        def failedFiles = physicalFiles(failedRoot)
-        if (local) {
-            assertTrue(failedFiles.isEmpty())
-        } else {
-            assertTrue(failedFiles.contains("_delta_log/00000000000000000000.json"))
-        }
+        sql "refresh catalog delta_glue_write"
+        order_qt_failed_copy "show tables from delta_glue_write.writes_failed like 'failed_copy'"
+        qt_failed_copy_rows "select count(*) from delta_glue_write.writes_failed.failed_copy"
+        String failedRoot = failedDatabase.replaceAll('/+$', '') + "/failed_copy"
+        assertTrue(physicalFiles(failedRoot).contains("_delta_log/00000000000000000000.json"))
 
         sql """create table external_rows (id int) properties ('location'='${external}')"""
         sql "insert into external_rows values (7), (8)"
