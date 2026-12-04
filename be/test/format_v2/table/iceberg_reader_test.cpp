@@ -10853,6 +10853,9 @@ struct MissingKeyAvroCase {
     bool full_output = false;
     bool null_default = false;
     bool stored_key = true;
+    bool default_output = false;
+    bool nested_default_output = false;
+    bool no_deletes = false;
 };
 
 void write_missing_key_matrix_data(const std::string& path) {
@@ -10945,9 +10948,30 @@ TFileScanRangeParams missing_key_matrix_params(bool null_default) {
     return params;
 }
 
+ColumnDefinition missing_key_matrix_default_output(bool nested) {
+    auto key = make_table_column(nested ? 8 : 3, "k", std::make_shared<DataTypeInt32>());
+    key.initial_default_value = nested ? "9" : "7";
+    if (nested) {
+        auto inner = make_table_column(
+                4, "inner", std::make_shared<DataTypeStruct>(DataTypes {key.type}, Strings {"k"}));
+        inner.children = {key};
+        key = std::move(inner);
+    }
+    auto payload = make_table_column(
+            1, "payload",
+            std::make_shared<DataTypeStruct>(DataTypes {key.type}, Strings {key.name}));
+    payload.children = {key};
+    EXPECT_TRUE(iceberg::prepare_iceberg_initial_default_exprs(&payload).ok());
+    return payload;
+}
+
 std::vector<ColumnDefinition> missing_key_matrix_columns(const MissingKeyAvroCase& test_case) {
     std::vector<ColumnDefinition> columns {
             make_table_column(10, "id", std::make_shared<DataTypeInt32>())};
+    if (test_case.default_output || test_case.nested_default_output) {
+        columns.push_back(missing_key_matrix_default_output(test_case.nested_default_output));
+        return columns;
+    }
     if (test_case.visible || test_case.full_output) {
         auto visible = make_table_column(7, "visible", std::make_shared<DataTypeInt32>());
         std::vector<ColumnDefinition> children {visible};
@@ -10983,39 +11007,88 @@ std::vector<ColumnDefinition> missing_key_matrix_columns(const MissingKeyAvroCas
     return columns;
 }
 
-void expect_missing_key_matrix_output(const Block& output, const Status& status,
-                                      const MissingKeyAvroCase& test_case) {
-    if (test_case.full_output) {
-        EXPECT_FALSE(status.ok());
-        EXPECT_NE(status.to_string().find("timestamp-nanos"), std::string::npos) << status;
+void expect_missing_key_matrix_default_value(const Field& value, int32_t id, bool nested) {
+    if (id == 2) {
+        EXPECT_TRUE(value.is_null());
         return;
     }
-    ASSERT_TRUE(status.ok()) << status;
-    std::vector<int32_t> expected;
-    if (!test_case.null_default) {
-        if (!test_case.stored_key) {
-            expected = {2, 3};
-        } else {
-            expected = test_case.split_filters ? std::vector<int32_t> {2, 3, 5}
-                                               : std::vector<int32_t> {2, 3, 4, 5};
-        }
+    ASSERT_FALSE(value.is_null());
+    const auto& fields = value.get<TYPE_STRUCT>();
+    ASSERT_EQ(fields.size(), 1);
+    if (!nested) {
+        EXPECT_EQ(fields[0].get<TYPE_INT>(), 7);
+        return;
     }
-    expect_int32_column_values(*output.get_by_position(0).column, expected);
-    if (test_case.visible) {
-        ASSERT_GE(output.rows(), 2);
-        EXPECT_TRUE(output.get_by_position(1).column->is_null_at(0));
-        const auto fields = (*output.get_by_position(1).column)[1].get<TYPE_STRUCT>();
-        ASSERT_EQ(fields.size(), 1);
-        EXPECT_EQ(fields[0].get<TYPE_INT>(), 103);
+    if (id == 3) {
+        EXPECT_TRUE(fields[0].is_null());
+        return;
+    }
+    ASSERT_FALSE(fields[0].is_null());
+    const auto& inner = fields[0].get<TYPE_STRUCT>();
+    ASSERT_EQ(inner.size(), 1);
+    EXPECT_EQ(inner[0].get<TYPE_INT>(), 9);
+}
+
+void expect_missing_key_matrix_defaults(const Block& output, const std::vector<int32_t>& ids,
+                                        bool nested) {
+    ASSERT_EQ(output.rows(), ids.size());
+    for (size_t row = 0; row < ids.size(); ++row) {
+        ASSERT_NO_FATAL_FAILURE(expect_missing_key_matrix_default_value(
+                (*output.get_by_position(1).column)[row], ids[row], nested));
     }
 }
 
-void check_missing_key_matrix(const MissingKeyAvroCase& test_case) {
-    test::ScopedTempDirectory temp("avro_missing_key_matrix");
-    const auto data = (temp.path() / "data.avro").string();
-    const auto deletes = (temp.path() / "delete.avro").string();
-    const auto more_deletes = (temp.path() / "more_delete.avro").string();
-    write_missing_key_matrix_data(data);
+std::vector<int32_t> missing_key_matrix_expected_ids(const MissingKeyAvroCase& test_case) {
+    if (test_case.no_deletes) {
+        return {1, 2, 3, 4, 5};
+    }
+    if (test_case.null_default) {
+        return {};
+    }
+    if (!test_case.stored_key) {
+        return {2, 3};
+    }
+    return test_case.split_filters ? std::vector<int32_t> {2, 3, 5}
+                                   : std::vector<int32_t> {2, 3, 4, 5};
+}
+
+void expect_missing_key_matrix_visible_output(const Block& output) {
+    ASSERT_GE(output.rows(), 2);
+    EXPECT_TRUE(output.get_by_position(1).column->is_null_at(0));
+    const auto fields = (*output.get_by_position(1).column)[1].get<TYPE_STRUCT>();
+    ASSERT_EQ(fields.size(), 1);
+    EXPECT_EQ(fields[0].get<TYPE_INT>(), 103);
+}
+
+void expect_avro_timestamp_nanos_error(const Status& status) {
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("timestamp-nanos"), std::string::npos) << status;
+}
+
+void expect_missing_key_matrix_output(const Block& output, const Status& status,
+                                      const MissingKeyAvroCase& test_case) {
+    if (test_case.full_output) {
+        expect_avro_timestamp_nanos_error(status);
+        return;
+    }
+    ASSERT_TRUE(status.ok()) << status;
+    const auto expected = missing_key_matrix_expected_ids(test_case);
+    expect_int32_column_values(*output.get_by_position(0).column, expected);
+    if (test_case.default_output || test_case.nested_default_output) {
+        ASSERT_NO_FATAL_FAILURE(expect_missing_key_matrix_defaults(
+                output, expected, test_case.nested_default_output));
+    }
+    if (test_case.visible) {
+        ASSERT_NO_FATAL_FAILURE(expect_missing_key_matrix_visible_output(output));
+    }
+}
+
+std::vector<TIcebergDeleteFileDesc> missing_key_matrix_delete_files(
+        const std::string& deletes, const std::string& more_deletes,
+        const MissingKeyAvroCase& test_case) {
+    if (test_case.no_deletes) {
+        return {};
+    }
     std::vector<int> keys {3, 8};
     if (test_case.null_default) {
         keys = {3};
@@ -11037,6 +11110,16 @@ void check_missing_key_matrix(const MissingKeyAvroCase& test_case) {
             std::ranges::reverse(files);
         }
     }
+    return files;
+}
+
+void check_missing_key_matrix(const MissingKeyAvroCase& test_case) {
+    test::ScopedTempDirectory temp("avro_missing_key_matrix");
+    const auto data = (temp.path() / "data.avro").string();
+    const auto deletes = (temp.path() / "delete.avro").string();
+    const auto more_deletes = (temp.path() / "more_delete.avro").string();
+    write_missing_key_matrix_data(data);
+    const auto files = missing_key_matrix_delete_files(deletes, more_deletes, test_case);
     auto params = missing_key_matrix_params(test_case.null_default);
     const auto columns = missing_key_matrix_columns(test_case);
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -11079,6 +11162,20 @@ TEST(IcebergV2ReaderTest, AvroNullDefaultEqualityKeyDoesNotReadAnAncestor) {
     ASSERT_NO_FATAL_FAILURE(check_missing_key_matrix({.null_default = true}));
 }
 
+TEST(IcebergV2ReaderTest, AvroDefaultOnlyOutputsRebindWhenStoredEqualityKeysWidenTheirParent) {
+    for (const bool reverse : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(
+                check_missing_key_matrix({.reverse = reverse, .default_output = true}));
+        ASSERT_NO_FATAL_FAILURE(
+                check_missing_key_matrix({.reverse = reverse, .nested_default_output = true}));
+    }
+}
+
+TEST(IcebergV2ReaderTest, AvroOrdinaryNestedDefaultOnlyStructPreservesBothAncestorNullMaps) {
+    ASSERT_NO_FATAL_FAILURE(
+            check_missing_key_matrix({.nested_default_output = true, .no_deletes = true}));
+}
+
 TEST(IcebergV2ReaderTest, CanonicalPhysicalLocationKeepsRawManifestFallbackIdentity) {
     auto params = make_local_parquet_scan_params();
     params.__set_file_type(TFileType::FILE_HDFS);
@@ -11103,6 +11200,212 @@ TEST(IcebergV2ReaderTest, CanonicalPhysicalLocationKeepsRawManifestFallbackIdent
     reader._iceberg_params->__set_original_file_path("manifest-original.avro");
     EXPECT_EQ(reader._data_file_path(), "manifest-original.avro");
     EXPECT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergV2ReaderTest, AvroDefaultOnlyStructReadsParentPresenceWithoutDroppedValues) {
+    test::ScopedTempDirectory temp("avro_default_only_struct");
+    const auto path = (temp.path() / "old.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"payload","field-id":1,"type":["null",{"type":"record","name":"p",
+        "fields":[{"name":"clock","field-id":2,
+          "type":{"type":"long","logicalType":"timestamp-nanos"}}]}]}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        for (const bool present : {true, false, true}) {
+            ::avro::GenericDatum datum(schema);
+            datum.value<::avro::GenericRecord>().fieldAt(0).selectBranch(present ? 1 : 0);
+            writer.write(datum);
+        }
+        writer.close();
+    }
+    auto key = make_table_column(3, "k", std::make_shared<DataTypeInt32>());
+    key.initial_default_value = "7";
+    auto payload = make_table_column(
+            1, "payload", std::make_shared<DataTypeStruct>(DataTypes {key.type}, Strings {"k"}));
+    payload.children = {key};
+    ASSERT_TRUE(iceberg::prepare_iceberg_initial_default_exprs(&payload).ok());
+    const std::vector<ColumnDefinition> columns {payload};
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_struct_schema_field(
+                         "payload", 1,
+                         {external_schema_field("k", 3, {}, "7",
+                                                external_primitive_type(TPrimitiveType::INT), false,
+                                                true)},
+                         true)})});
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("avro_default_only_struct");
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, std::make_shared<io::IOContext>(), &state,
+                        &profile, FileFormat::AVRO);
+    auto split = build_split_options(path);
+    split.current_split_format = FileFormat::AVRO;
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    Block output = build_table_block(columns);
+    bool eof = false;
+    const auto status = reader.get_block(&output, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 3);
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(1));
+    for (const size_t row : {0, 2}) {
+        const auto value = (*output.get_by_position(0).column)[row].get<TYPE_STRUCT>();
+        ASSERT_EQ(value.size(), 1);
+        EXPECT_EQ(value[0].get<TYPE_INT>(), 7);
+    }
+    EXPECT_TRUE(reader.close().ok());
+}
+
+namespace {
+
+void write_avro_default_struct_collection(const std::string& path, bool is_map) {
+    const std::string element = R"(["null",{"type":"record","name":"p","fields":[
+      {"name":"clock","field-id":3,"type":{"type":"long","logicalType":"timestamp-nanos"}}]}])";
+    const std::string collection =
+            is_map ? R"({"type":"map","key-id":5,"value-id":2,"values":)" + element + "}"
+                   : R"({"type":"array","element-id":2,"items":)" + element + "}";
+    const auto schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"items","field-id":1,"type":["null",)" +
+            collection + "]}]}");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        for (int row = 0; row < 3; ++row) {
+            ::avro::GenericDatum datum(schema);
+            auto& container = datum.value<::avro::GenericRecord>().fieldAt(0);
+            container.selectBranch(row == 2 ? 0 : 1);
+            if (row == 0) {
+                const auto element_schema =
+                        schema.root()->leafAt(0)->leafAt(1)->leafAt(is_map ? 1 : 0);
+                for (int i = 0; i < 3; ++i) {
+                    ::avro::GenericDatum value(element_schema);
+                    value.selectBranch(i == 1 ? 0 : 1);
+                    if (is_map) {
+                        container.value<::avro::GenericMap>().value().emplace_back(
+                                std::to_string(i), std::move(value));
+                    } else {
+                        container.value<::avro::GenericArray>().value().push_back(std::move(value));
+                    }
+                }
+            }
+            writer.write(datum);
+        }
+        writer.close();
+    }
+}
+
+ColumnDefinition avro_default_struct_collection_column(bool is_map, bool null_default) {
+    auto key = make_table_column(4, "k", std::make_shared<DataTypeInt32>());
+    // Scalar NULL defaults have no wire value; the text "null" would be an invalid INT default.
+    if (!null_default) {
+        key.initial_default_value = "7";
+    }
+    auto value = make_table_column(
+            2, is_map ? "value" : "element",
+            std::make_shared<DataTypeStruct>(DataTypes {key.type}, Strings {"k"}));
+    value.children = {key};
+    auto column =
+            make_table_column(1, "items",
+                              is_map ? DataTypePtr(std::make_shared<DataTypeMap>(
+                                               std::make_shared<DataTypeString>(), value.type))
+                                     : DataTypePtr(std::make_shared<DataTypeArray>(value.type)));
+    column.children =
+            is_map ? std::vector<ColumnDefinition> {make_table_column(
+                                                            5, "key",
+                                                            std::make_shared<DataTypeString>()),
+                                                    value}
+                   : std::vector<ColumnDefinition> {value};
+    return column;
+}
+
+void expect_avro_default_struct_collection(const Block& output, bool is_map, bool null_default) {
+    ASSERT_EQ(output.rows(), 3);
+    const auto& result = output.get_by_position(0).column;
+    EXPECT_TRUE(result->is_null_at(2));
+    const auto first = (*result)[0];
+    const auto second = (*result)[1];
+    const auto values =
+            is_map ? first.get<TYPE_MAP>()[1].get<TYPE_ARRAY>() : first.get<TYPE_ARRAY>();
+    const auto empty =
+            is_map ? second.get<TYPE_MAP>()[1].get<TYPE_ARRAY>() : second.get<TYPE_ARRAY>();
+    EXPECT_TRUE(empty.empty());
+    ASSERT_EQ(values.size(), 3);
+    EXPECT_TRUE(values[1].is_null());
+    for (const size_t row : {0, 2}) {
+        const auto fields = values[row].get<TYPE_STRUCT>();
+        ASSERT_EQ(fields.size(), 1);
+        if (null_default) {
+            EXPECT_TRUE(fields[0].is_null());
+        } else {
+            EXPECT_EQ(fields[0].get<TYPE_INT>(), 7);
+        }
+    }
+}
+
+void expect_avro_default_collection_shape(const Block& output, bool is_map) {
+    const auto& nested = assert_cast<const ColumnNullable&>(*output.get_by_position(0).column)
+                                 .get_nested_column();
+    const auto& offsets = is_map ? assert_cast<const ColumnMap&>(nested).get_offsets()
+                                 : assert_cast<const ColumnArray&>(nested).get_offsets();
+    ASSERT_EQ(offsets.size(), 3);
+    for (size_t row = 0; row < 3; ++row) {
+        EXPECT_EQ(offsets[row], 3);
+    }
+    if (is_map) {
+        const auto& keys = assert_cast<const ColumnMap&>(nested).get_keys();
+        ASSERT_EQ(keys.size(), 3);
+        for (size_t row = 0; row < 3; ++row) {
+            EXPECT_EQ(keys.get_data_at(row).to_string(), std::to_string(row));
+        }
+    }
+}
+
+void expect_avro_default_struct_collection_result(const Block& output, bool is_map,
+                                                  bool null_default) {
+    ASSERT_NO_FATAL_FAILURE(expect_avro_default_collection_shape(output, is_map));
+    ASSERT_NO_FATAL_FAILURE(expect_avro_default_struct_collection(output, is_map, null_default));
+}
+
+void check_avro_default_struct_collection(bool is_map, bool null_default) {
+    test::ScopedTempDirectory temp("avro_default_collection");
+    const auto path = (temp.path() / "old.avro").string();
+    write_avro_default_struct_collection(path, is_map);
+    auto column = avro_default_struct_collection_column(is_map, null_default);
+    ASSERT_TRUE(iceberg::prepare_iceberg_initial_default_exprs(&column).ok());
+    const std::vector<ColumnDefinition> columns {column};
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("avro_default_collection");
+    iceberg::IcebergTableReader reader;
+    ASSERT_NO_FATAL_FAILURE(init_iceberg_reader(&reader, columns, &params,
+                                                std::make_shared<io::IOContext>(), &state, &profile,
+                                                FileFormat::AVRO));
+    auto split = build_split_options(path);
+    split.current_split_format = FileFormat::AVRO;
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    Block output = build_table_block(columns);
+    bool eof = false;
+    const auto status = reader.get_block(&output, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NO_FATAL_FAILURE(
+            expect_avro_default_struct_collection_result(output, is_map, null_default));
+    EXPECT_TRUE(reader.close().ok());
+}
+
+} // namespace
+
+TEST(IcebergV2ReaderTest, AvroDefaultOnlyStructsPreserveCollectionShapeAndNullElements) {
+    for (const bool is_map : {false, true}) {
+        for (const bool null_default : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "map=" << is_map << " null_default=" << null_default);
+            ASSERT_NO_FATAL_FAILURE(check_avro_default_struct_collection(is_map, null_default));
+        }
+    }
 }
 
 } // namespace doris::format

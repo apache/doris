@@ -332,6 +332,26 @@ public class HiveAvroSchemaPolicyTest {
     }
 
     @Test
+    public void ignoresReaderAnnotationsThatDoNotApplyToTheirPhysicalCarrier() {
+        List<Map.Entry<String, String>> cases = List.of(
+                Map.entry("{\"type\":\"long\",\"logicalType\":\"varchar\",\"maxLength\":2}", "BIGINT"),
+                Map.entry("{\"type\":\"long\",\"logicalType\":\"char\",\"maxLength\":2}", "BIGINT"),
+                Map.entry("{\"type\":\"long\",\"logicalType\":\"DECIMAL\"}", "BIGINT"),
+                Map.entry("{\"type\":\"long\",\"logicalType\":\"application-\\u00e9\"}", "BIGINT"),
+                Map.entry("{\"type\":\"string\",\"logicalType\":\"DECIMAL\"}", "STRING"),
+                Map.entry("{\"type\":\"string\",\"logicalType\":\"application-\\u00e9\"}", "STRING"),
+                Map.entry("{\"type\":\"fixed\",\"name\":\"blob\",\"size\":2,"
+                        + "\"logicalType\":\"DECIMAL\",\"precision\":4,\"scale\":0}", "BINARY"));
+        for (Map.Entry<String, String> entry : cases) {
+            String schema = GENERATED.replace("\"int\"", entry.getKey());
+            // Hive's primitive type, rather than the tag spelling, determines any coercion.
+            Assertions.assertDoesNotThrow(() -> provider.getScanNodeProperties(
+                    session, handle(Map.of(LITERAL, schema), Map.of()),
+                    List.of(new HiveColumnHandle("v", entry.getValue(), false)), Optional.empty()));
+        }
+    }
+
+    @Test
     public void validatesEffectivePartitionOverridesWithoutChangingLiteralPrecedence() {
         HiveTableHandle table = handle(Map.of(LITERAL, GENERATED), Map.of());
         for (Map<String, String> serde : List.of(Map.<String, String>of(), Map.of(LITERAL, GENERATED),

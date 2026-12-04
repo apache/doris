@@ -20,6 +20,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <avro/Compiler.hh>
 #include <avro/DataFile.hh>
@@ -44,12 +45,15 @@
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_varbinary.h"
 #include "exec/operator/file_scan_operator.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exec/scan/file_scan_io_context.h"
@@ -142,8 +146,11 @@ TEST(FileScannerV2Test, AdaptiveBatchSizeRunsForCountFallbackOnly) {
 
 class AvroLoadSourceTest : public testing::Test {
 protected:
+    static constexpr std::array<const char*, 3> LOAD_COLUMN_NAMES {"instant", "payload", "raw"};
+
     Status configure_load(TFileScanRangeParams* params,
-                          std::unique_ptr<format::TableReader>* reader) {
+                          std::unique_ptr<format::TableReader>* reader,
+                          const DataTypes& destination_types = {}) {
         TDescriptorTable descriptors;
         for (int tuple_id = 0; tuple_id < 2; ++tuple_id) {
             TTupleDescriptor tuple;
@@ -151,18 +158,24 @@ protected:
             tuple.__set_byteSize(0);
             tuple.__set_numNullBytes(1);
             descriptors.tupleDescriptors.push_back(tuple);
-            for (int i = 0; i < 2; ++i) {
+            const int slots = tuple_id == 1 && !destination_types.empty()
+                                      ? cast_set<int>(destination_types.size())
+                                      : 2;
+            for (int i = 0; i < slots; ++i) {
                 TSlotDescriptor slot;
                 slot.__set_id(tuple_id * 2 + i);
                 slot.__set_parent(tuple_id);
-                slot.__set_slotType(make_nullable(std::make_shared<DataTypeString>())->to_thrift());
+                const auto type = tuple_id == 1 && !destination_types.empty()
+                                          ? destination_types[i]
+                                          : make_nullable(std::make_shared<DataTypeString>());
+                slot.__set_slotType(type->to_thrift());
                 slot.__set_columnPos(i);
                 slot.__set_slotIdx(i);
                 slot.__set_byteOffset(0);
                 slot.__set_nullIndicatorByte(0);
                 slot.__set_nullIndicatorBit(i);
                 slot.__set_isMaterialized(true);
-                slot.__set_colName(i == 0 ? "instant" : "payload");
+                slot.__set_colName(LOAD_COLUMN_NAMES[i]);
                 descriptors.slotDescriptors.push_back(slot);
                 if (tuple_id == 0) {
                     TFileScanSlotInfo required;
@@ -180,7 +193,16 @@ protected:
                     node.__set_slot_ref(ref);
                     TExpr expr;
                     expr.__set_nodes({node});
+                    if (!destination_types.empty()) {
+                        TExprNode cast;
+                        cast.__set_node_type(TExprNodeType::CAST_EXPR);
+                        cast.__set_type(destination_types[i]->to_thrift());
+                        cast.__set_is_nullable(true);
+                        cast.__set_num_children(1);
+                        expr.nodes.insert(expr.nodes.begin(), std::move(cast));
+                    }
                     params->expr_of_dest_slot.emplace(i + 2, std::move(expr));
+                    params->dest_sid_to_src_sid_without_trans.emplace(i + 2, i);
                 }
             }
         }
@@ -191,6 +213,173 @@ protected:
         *reader = std::make_unique<format::LoadTableReader>(table->get_tuple_descriptor(0),
                                                             table->get_tuple_descriptor(1));
         return Status::OK();
+    }
+
+    static void expect_string_map(
+            const Field& value, const std::vector<std::pair<std::string, std::string>>& expected) {
+        const auto& map = value.get<TYPE_MAP>();
+        ASSERT_EQ(map.size(), 2);
+        const auto& keys = map[0].get<TYPE_ARRAY>();
+        const auto& mapped = map[1].get<TYPE_ARRAY>();
+        ASSERT_EQ(keys.size(), expected.size());
+        ASSERT_EQ(mapped.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_EQ(keys[i].get<TYPE_STRING>(), expected[i].first);
+            EXPECT_EQ(mapped[i].get<TYPE_STRING>(), expected[i].second);
+        }
+    }
+
+    static void expect_nested_binary_load(const Block& output, bool varbinary,
+                                          const std::string& bytes, const std::string& text) {
+        ASSERT_EQ(output.rows(), 1);
+        for (size_t column = 0; column < 2; ++column) {
+            const auto fields = (*output.get_by_position(column).column)[0].get<TYPE_STRUCT>();
+            ASSERT_EQ(fields.size(), 2);
+            if (varbinary) {
+                const auto& value = fields[0].get<TYPE_VARBINARY>();
+                EXPECT_EQ(std::string(value.data(), value.size()), bytes);
+            } else {
+                EXPECT_EQ(fields[0].get<TYPE_STRING>(), bytes);
+            }
+            const auto parts = fields[1].get<TYPE_ARRAY>();
+            ASSERT_EQ(parts.size(), 1);
+            EXPECT_EQ(parts[0].get<TYPE_STRING>(), text);
+        }
+    }
+
+    static void expect_nullable_string_array(
+            const Field& value, const std::vector<std::optional<std::string>>& expected) {
+        ASSERT_FALSE(value.is_null());
+        const auto& array = value.get<TYPE_ARRAY>();
+        ASSERT_EQ(array.size(), expected.size());
+        for (size_t row = 0; row < expected.size(); ++row) {
+            if (!expected[row].has_value()) {
+                EXPECT_TRUE(array[row].is_null());
+                continue;
+            }
+            ASSERT_FALSE(array[row].is_null());
+            EXPECT_EQ(array[row].get<TYPE_STRING>(), *expected[row]);
+        }
+    }
+
+    static void expect_shared_array_load(const Block& output, int raw_position,
+                                         const std::vector<std::optional<std::string>>& expected) {
+        ASSERT_EQ(output.rows(), 1);
+        const std::string transport =
+                R"(["a\",\"b", "a\\b", "\'quoted\'", "", "null", "NULL", null])";
+        const auto raw = output.get_by_position(raw_position).column->get_data_at(0);
+        EXPECT_EQ(raw.size, transport.size());
+        EXPECT_EQ(raw.to_string(), transport);
+        for (int column = 0; column < 3; ++column) {
+            if (column != raw_position) {
+                ASSERT_NO_FATAL_FAILURE(expect_nullable_string_array(
+                        (*output.get_by_position(column).column)[0], expected));
+            }
+        }
+    }
+
+    Status read_array_load(const std::vector<std::string>& values, bool repeat_source,
+                           Block* output) {
+        const auto path = (temp.path() / "strings.avro").string();
+        const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+          "fields":[{"name":"instant","type":{"type":"array","items":"string"}},
+            {"name":"payload","type":"string"}]})");
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+            ::avro::GenericDatum datum(schema);
+            auto& record = datum.value<::avro::GenericRecord>();
+            auto& array = record.fieldAt(0).value<::avro::GenericArray>().value();
+            for (const auto& value : values) {
+                ::avro::GenericDatum item(value);
+                array.push_back(std::move(item));
+            }
+            record.fieldAt(1).value<std::string>() = R"(scalar\"value)";
+            writer.write(datum);
+            writer.close();
+        }
+        const auto array_type = make_nullable(
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeString>())));
+        return read_load_file(path, array_type, repeat_source, output);
+    }
+
+    struct LoadDestinationOptions {
+        bool repeat_source = false;
+        bool varbinary = false;
+        bool strict = true;
+        int raw_source_position = -1;
+    };
+
+    static void share_load_source(TFileScanRangeParams* params, const DataTypes& types,
+                                  int raw_position) {
+        auto source = params->expr_of_dest_slot.at(2);
+        source.nodes.erase(source.nodes.begin());
+        for (size_t i = 0; i < types.size(); ++i) {
+            auto expr = source;
+            if (cast_set<int>(i) != raw_position) {
+                TExprNode cast;
+                cast.__set_node_type(TExprNodeType::CAST_EXPR);
+                cast.__set_type(types[i]->to_thrift());
+                cast.__set_is_nullable(true);
+                cast.__set_num_children(1);
+                expr.nodes.insert(expr.nodes.begin(), std::move(cast));
+            }
+            params->expr_of_dest_slot[cast_set<int>(i) + 2] = std::move(expr);
+            params->dest_sid_to_src_sid_without_trans[cast_set<int>(i) + 2] = 0;
+        }
+    }
+
+    Status read_load_file(const std::string& path, const DataTypePtr& complex_type,
+                          bool repeat_source, Block* output, bool varbinary = false) {
+        const DataTypes destination_types {
+                complex_type,
+                repeat_source ? complex_type : make_nullable(std::make_shared<DataTypeString>())};
+        return read_load_destinations(path, destination_types,
+                                      {.repeat_source = repeat_source, .varbinary = varbinary},
+                                      output);
+    }
+
+    Status read_load_destinations(const std::string& path, const DataTypes& destination_types,
+                                  const LoadDestinationOptions& options, Block* output) {
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        params.__set_enable_mapping_timestamp_tz(true);
+        params.__set_enable_mapping_varbinary(options.varbinary);
+        params.__set_strict_mode(options.strict);
+        std::unique_ptr<format::TableReader> table;
+        RETURN_IF_ERROR(configure_load(&params, &table, destination_types));
+        if (options.raw_source_position >= 0) {
+            share_load_source(&params, destination_types, options.raw_source_position);
+        } else if (options.repeat_source) {
+            // Multiple destination expressions share the FE's same immutable VARCHAR source.
+            params.expr_of_dest_slot[3] = params.expr_of_dest_slot.at(2);
+            params.dest_sid_to_src_sid_without_trans[3] = 0;
+        }
+        FileScannerV2 scanner(&state, &profile, std::move(table));
+        scanner._params = &params;
+        scanner._is_load = true;
+        scanner._io_ctx = std::make_shared<io::IOContext>();
+        for (size_t i = 0; i < destination_types.size(); ++i) {
+            format::ColumnDefinition column;
+            column.name = LOAD_COLUMN_NAMES[i];
+            column.identifier = Field::create_field<TYPE_STRING>(column.name);
+            column.type = destination_types[i];
+            scanner._projected_columns.push_back(column);
+            output->insert({column.type->create_column(), column.type, column.name});
+        }
+        auto range = range_with_format("", TFileFormatType::FORMAT_AVRO);
+        range.__set_file_type(TFileType::FILE_LOCAL);
+        range.__set_path(path);
+        range.__set_start_offset(0);
+        range.__set_size(-1);
+        range.__set_file_size(std::filesystem::file_size(path));
+        RETURN_IF_ERROR(scanner._init_table_reader(range));
+        format::SplitReadOptions split;
+        split.current_range = range;
+        split.current_split_format = format::FileFormat::AVRO;
+        RETURN_IF_ERROR(scanner._table_reader->prepare_split(split));
+        bool eof = false;
+        return scanner._table_reader->get_block(output, &eof);
     }
 
     Status read_source(const std::string& zone, const std::vector<int64_t>& micros,
@@ -309,6 +498,147 @@ TEST_F(AvroLoadSourceTest, ZonedDestinationsRetainBothInstantsAcrossTheDstFold) 
     expect_zoned_destinations(source, expected);
 }
 
+TEST_F(AvroLoadSourceTest, NestedStringElementsRemainExactThroughStrictLoadDestinations) {
+    Block output;
+    const std::string value = R"(a","b)";
+    const auto status = read_array_load({value}, false, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    const auto array = (*output.get_by_position(0).column)[0].get<TYPE_ARRAY>();
+    ASSERT_EQ(array.size(), 1);
+    EXPECT_EQ(array[0].get<TYPE_STRING>(), value);
+    EXPECT_EQ(output.get_by_position(1).column->get_data_at(0).to_string(), R"(scalar\"value)");
+}
+
+TEST_F(AvroLoadSourceTest, RepeatedDestinationCastsDoNotMutateTheSharedSource) {
+    Block output;
+    const std::vector<std::string> values {
+            R"(a\b)", R"(a","b)", "'quoted'", "",  "NULL",         "\n\r\t", std::string("a\0b", 3),
+            "中文",   "\\",       "\"",       "'", " { [ ] } , : "};
+    const auto status = read_array_load(values, true, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    for (size_t column = 0; column < 2; ++column) {
+        const auto array = (*output.get_by_position(column).column)[0].get<TYPE_ARRAY>();
+        ASSERT_EQ(array.size(), values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            EXPECT_EQ(array[i].get<TYPE_STRING>(), values[i]);
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, EscapedMapKeysRemainDistinctThroughRepeatedStrictLoadCasts) {
+    const auto path = (temp.path() / "map.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"map","values":"string"}},
+        {"name":"payload","type":"string"}]})");
+    const std::vector<std::pair<std::string, std::string>> values {{R"(a\b)", R"(a","b)"},
+                                                                   {"ab", "'quoted'"},
+                                                                   {"", std::string("a\0b", 3)},
+                                                                   {"'", "\n\t"},
+                                                                   {"中文", "NULL"}};
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& map =
+                datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericMap>().value();
+        for (const auto& [key, value] : values) {
+            map.emplace_back(key, ::avro::GenericDatum(value));
+        }
+        writer.write(datum);
+        writer.close();
+    }
+    // SQL MAP casts use nullable key storage even though Avro's wire keys cannot be NULL.
+    const auto map_type = make_nullable(
+            std::make_shared<DataTypeMap>(make_nullable(std::make_shared<DataTypeString>()),
+                                          make_nullable(std::make_shared<DataTypeString>())));
+    Block output;
+    const auto status = read_load_file(path, map_type, true, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    for (size_t column = 0; column < 2; ++column) {
+        ASSERT_NO_FATAL_FAILURE(
+                expect_string_map((*output.get_by_position(column).column)[0], values));
+    }
+}
+
+TEST_F(AvroLoadSourceTest, NestedStructBytesAndArraysSurviveStringAndVarbinaryLoadMappings) {
+    const auto path = (temp.path() / "nested.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"record","name":"p","fields":[
+        {"name":"bytes","type":"bytes"},{"name":"parts","type":{"type":"array","items":"string"}}]}},
+        {"name":"payload","type":"string"}]})");
+    const std::string bytes("\xff\0\\\"'", 5);
+    const std::string text = R"(a","b\c)";
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& record =
+                datum.value<::avro::GenericRecord>().fieldAt(0).value<::avro::GenericRecord>();
+        record.fieldAt(0).value<std::vector<uint8_t>>().assign(bytes.begin(), bytes.end());
+        record.fieldAt(1).value<::avro::GenericArray>().value().emplace_back(text);
+        writer.write(datum);
+        writer.close();
+    }
+    for (const bool varbinary : {false, true}) {
+        const DataTypePtr binary_type = varbinary
+                                                ? DataTypePtr(std::make_shared<DataTypeVarbinary>())
+                                                : DataTypePtr(std::make_shared<DataTypeString>());
+        const auto type = make_nullable(std::make_shared<DataTypeStruct>(
+                DataTypes {make_nullable(binary_type),
+                           make_nullable(std::make_shared<DataTypeArray>(
+                                   make_nullable(std::make_shared<DataTypeString>())))},
+                Strings {"bytes", "parts"}));
+        Block output;
+        const auto status = read_load_file(path, type, true, &output, varbinary);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_NO_FATAL_FAILURE(expect_nested_binary_load(output, varbinary, bytes, text));
+    }
+}
+
+TEST_F(AvroLoadSourceTest, SharedRawAndTypedAliasesPreserveNullsAndBytesInEitherOrder) {
+    const auto path = (temp.path() / "nullable_strings.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":{"type":"array","items":["null","string"]}},
+        {"name":"payload","type":"string"}]})");
+    const std::vector<std::optional<std::string>> values {R"(a","b)", R"(a\b)", "'quoted'",  "",
+                                                          "null",     "NULL",   std::nullopt};
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        auto& array = datum.value<::avro::GenericRecord>()
+                              .fieldAt(0)
+                              .value<::avro::GenericArray>()
+                              .value();
+        for (const auto& text : values) {
+            ::avro::GenericDatum value(schema.root()->leafAt(0)->leafAt(0));
+            value.selectBranch(text.has_value() ? 1 : 0);
+            if (text.has_value()) {
+                value.value<std::string>() = *text;
+            }
+            array.push_back(std::move(value));
+        }
+        writer.write(datum);
+        writer.close();
+    }
+    const auto string_type = make_nullable(std::make_shared<DataTypeString>());
+    const auto array_type = make_nullable(std::make_shared<DataTypeArray>(string_type));
+    for (const bool strict : {false, true}) {
+        for (const bool raw_first : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "strict=" << strict << " raw_first=" << raw_first);
+            const DataTypes types = raw_first ? DataTypes {string_type, array_type, array_type}
+                                              : DataTypes {array_type, array_type, string_type};
+            const int raw_position = raw_first ? 0 : 2;
+            Block output;
+            const auto status = read_load_destinations(
+                    path, types, {.strict = strict, .raw_source_position = raw_position}, &output);
+            ASSERT_TRUE(status.ok()) << status;
+            // A raw alias evaluated before either CAST still shares its source bytes afterward.
+            ASSERT_NO_FATAL_FAILURE(expect_shared_array_load(output, raw_position, values));
+        }
+    }
+}
+
 TEST_F(AvroLoadSourceTest, CivilDestinationsKeepHistoricalOffsetsWithoutParsingThemAsInputOffsets) {
     for (const auto& [zone, expected] : std::vector<std::pair<std::string, std::string>> {
                  {"America/New_York", "1879-12-31 19:03:58.000000"},
@@ -358,7 +688,7 @@ TEST_F(AvroLoadSourceTest, SourceTransportKeepsTheOtherFileFormatsRenderingPolic
         scanner._is_load = true;
         scanner._io_ctx = std::make_shared<io::IOContext>();
         ASSERT_TRUE(scanner._init_table_reader(range_with_format("", format)).ok());
-        EXPECT_EQ(scanner._table_reader->_mapper_options.serialize_timestamptz_in_utc,
+        EXPECT_EQ(scanner._table_reader->_mapper_options.serialize_for_file_load,
                   format == TFileFormatType::FORMAT_AVRO);
     }
 }

@@ -27,11 +27,11 @@ class EvolutionCast final : public Cast {
 
 public:
     explicit EvolutionCast(const DataTypePtr& type, bool truncate_datetimev2_precision = false,
-                           bool strict = false, bool serialize_timestamptz_in_utc = false)
+                           bool strict = false, bool serialize_for_file_load = false)
             : Cast(type),
               _truncate_datetimev2_precision(truncate_datetimev2_precision),
               _strict(strict),
-              _serialize_timestamptz_in_utc(serialize_timestamptz_in_utc) {}
+              _serialize_for_file_load(serialize_for_file_load) {}
 
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override;
@@ -39,7 +39,7 @@ public:
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
         *cloned_expr = EvolutionCast::create_shared(_data_type, _truncate_datetimev2_precision,
-                                                    _strict, _serialize_timestamptz_in_utc);
+                                                    _strict, _serialize_for_file_load);
         return Status::OK();
     }
 
@@ -53,7 +53,7 @@ private:
     // would turn a key into NULL and match NULL tombstones: a data key TIMESTAMP 1600-01-01 cast
     // to TIMESTAMP_NS would become NULL and be deleted by a NULL tombstone.
     bool _strict = false;
-    bool _serialize_timestamptz_in_utc = false;
+    bool _serialize_for_file_load = false;
 };
 
 } // namespace doris::format

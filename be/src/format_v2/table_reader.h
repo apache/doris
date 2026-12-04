@@ -478,6 +478,10 @@ protected:
         _data_reader.file_schema = file_schema;
         _mapper_options.mode = mapping_mode();
         configure_mapper_options(&_mapper_options);
+        // Ordinary default-only STRUCT outputs need the same parent-presence capability as
+        // missing delete keys. Derive it per reader so the next split cannot inherit it.
+        _mapper_options.enable_nullability_only_projection =
+                _data_reader.reader->supports_nullability_only_projection();
 
         {
             SCOPED_TIMER(_profile.file_reader_total_timer);
@@ -1905,7 +1909,11 @@ protected:
         const NullMap* parent_null_map = nullptr;
         const auto* nested_file_column =
                 _nested_column_if_nullable(full_file_column, &parent_null_map);
-        const auto* file_struct = assert_cast<const ColumnStruct*>(nested_file_column);
+        // A default-only STRUCT carries its parent's NULL map without historical child values.
+        // Reconciliation restores a real STRUCT if another dependency needs those values.
+        const auto* file_struct = mapping.reads_nullability_only()
+                                          ? nullptr
+                                          : assert_cast<const ColumnStruct*>(nested_file_column);
         DORIS_CHECK(table_type->get_elements().size() == mapping.child_mappings.size());
 
         NullMap combined_parent_null_map;
@@ -1953,6 +1961,7 @@ protected:
             }
             const auto file_child_idx =
                     _file_child_ordinal_for_mapping(mapping, *child_mapping, file_ordered_children);
+            DCHECK(file_struct != nullptr);
             DORIS_CHECK(file_child_idx < file_struct->get_columns().size());
             ColumnPtr child_column = file_struct->get_column_ptr(file_child_idx);
             RETURN_IF_ERROR(_materialize_present_child_mapping_column(
