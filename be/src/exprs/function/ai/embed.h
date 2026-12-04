@@ -222,8 +222,12 @@ private:
             MultimodalType media_type;
             RETURN_IF_ERROR(_infer_media_type(file_input, content_type, media_type));
 
-            std::string media_url;
-            RETURN_IF_ERROR(_resolve_media_url(file_input, ttl_seconds, media_url));
+            std::string media_input;
+            if (media_type == MultimodalType::TEXT) {
+                RETURN_IF_ERROR(_get_required_string_field(file_input, "text", media_input));
+            } else {
+                RETURN_IF_ERROR(_resolve_media_url(file_input, ttl_seconds, media_input));
+            }
 
             if (!batch_media_urls.empty() &&
                 batch_media_urls.size() >= static_cast<size_t>(max_batch_size)) {
@@ -234,7 +238,7 @@ private:
 
             batch_media_types.emplace_back(media_type);
             batch_media_content_types.emplace_back(std::move(content_type));
-            batch_media_urls.emplace_back(std::move(media_url));
+            batch_media_urls.emplace_back(std::move(media_input));
         }
 
         RETURN_IF_ERROR(_flush_multimodal_embedding_batch(
@@ -401,6 +405,9 @@ private:
             return Status::OK();
         } else if (_starts_with_ignore_case(content_type, "audio/")) {
             media_type = MultimodalType::AUDIO;
+            return Status::OK();
+        } else if (iequal(content_type, "text")) {
+            media_type = MultimodalType::TEXT;
             return Status::OK();
         }
 

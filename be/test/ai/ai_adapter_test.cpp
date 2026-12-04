@@ -1264,6 +1264,93 @@ TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_batch_request) {
     ASSERT_STREQ(contents[1]["video"].GetString(), "https://a/b/c.mp4");
 }
 
+TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_text_and_mixed) {
+    QwenAdapter adapter;
+    TAIResource config;
+    config.model_name = "tongyi-embedding-vision-plus";
+    config.dimensions = 1024;
+    adapter.init(config);
+
+    std::vector<MultimodalType> media_types = {MultimodalType::TEXT, MultimodalType::IMAGE,
+                                               MultimodalType::VIDEO};
+    std::vector<std::string> media_inputs = {"multimodal embedding text", "https://a/b/c.png",
+                                             "https://a/b/c.mp4"};
+    std::string request_body;
+    Status st =
+            adapter.build_multimodal_embedding_request(media_types, media_inputs, {}, request_body);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    rapidjson::Document doc;
+    doc.Parse(request_body.c_str());
+    ASSERT_FALSE(doc.HasParseError()) << request_body;
+    ASSERT_TRUE(doc.IsObject());
+    const auto& contents = doc["input"]["contents"];
+    ASSERT_TRUE(contents.IsArray());
+    ASSERT_EQ(contents.Size(), 3);
+    ASSERT_TRUE(contents[0].HasMember("text"));
+    ASSERT_STREQ(contents[0]["text"].GetString(), "multimodal embedding text");
+    ASSERT_TRUE(contents[1].HasMember("image"));
+    ASSERT_STREQ(contents[1]["image"].GetString(), "https://a/b/c.png");
+    ASSERT_TRUE(contents[2].HasMember("video"));
+    ASSERT_STREQ(contents[2]["video"].GetString(), "https://a/b/c.mp4");
+}
+
+TEST(AI_ADAPTER_TEST, voyage_jina_gemini_multimodal_embedding_request_text) {
+    {
+        VoyageAIAdapter adapter;
+        TAIResource config;
+        config.model_name = "voyage-multimodal-3.5";
+        adapter.init(config);
+
+        std::string request_body;
+        Status st = adapter.build_multimodal_embedding_request(
+                {MultimodalType::TEXT}, {"voyage text"}, {"text"}, request_body);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        rapidjson::Document doc;
+        doc.Parse(request_body.c_str());
+        ASSERT_FALSE(doc.HasParseError()) << request_body;
+        ASSERT_STREQ(doc["inputs"][0]["content"][0]["type"].GetString(), "text");
+        ASSERT_STREQ(doc["inputs"][0]["content"][0]["text"].GetString(), "voyage text");
+    }
+    {
+        JinaAdapter adapter;
+        TAIResource config;
+        config.model_name = "jina-embeddings-v4";
+        adapter.init(config);
+
+        std::string request_body;
+        Status st = adapter.build_multimodal_embedding_request(
+                {MultimodalType::TEXT}, {"jina text"}, {"text"}, request_body);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        rapidjson::Document doc;
+        doc.Parse(request_body.c_str());
+        ASSERT_FALSE(doc.HasParseError()) << request_body;
+        ASSERT_STREQ(doc["input"][0]["text"].GetString(), "jina text");
+    }
+    {
+        GeminiAdapter adapter;
+        TAIResource config;
+        config.model_name = "gemini-embedding-2-preview";
+        config.dimensions = 768;
+        adapter.init(config);
+
+        std::string request_body;
+        Status st = adapter.build_multimodal_embedding_request(
+                {MultimodalType::TEXT}, {"gemini text"}, {"text/plain"}, request_body);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        rapidjson::Document doc;
+        doc.Parse(request_body.c_str());
+        ASSERT_FALSE(doc.HasParseError()) << request_body;
+        const auto& part = doc["requests"][0]["content"]["parts"][0];
+        ASSERT_TRUE(part.HasMember("text"));
+        ASSERT_STREQ(part["text"].GetString(), "gemini text");
+        ASSERT_FALSE(part.HasMember("file_data"));
+    }
+}
+
 TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_audio_not_supported) {
     QwenAdapter adapter;
     TAIResource config;
@@ -1275,7 +1362,7 @@ TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_audio_not_supported) {
                                                            {"https://a/b/c.mp3"}, {}, request_body);
     ASSERT_FALSE(st.ok());
     ASSERT_THAT(st.to_string(),
-                ::testing::HasSubstr("QWEN only supports image/video multimodal embed"));
+                ::testing::HasSubstr("QWEN only supports image/video/text multimodal embed"));
     ASSERT_THAT(st.to_string(), ::testing::HasSubstr("audio"));
 }
 

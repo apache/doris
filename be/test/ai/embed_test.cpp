@@ -1798,4 +1798,101 @@ TEST(EMBED_TEST, minimax_adapter_embedding_request) {
     ASSERT_STREQ(doc["texts"][0].GetString(), "embed with minimax");
 }
 
+TEST(EMBED_TEST, embed_function_multimodal_text_input) {
+    auto runtime_state = std::make_unique<MockRuntimeState>();
+    auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
+
+    std::vector<std::string> resources = {"mock_resource", "mock_resource", "mock_resource"};
+    std::vector<std::string> file_json_rows = {
+            R"({"content_type":"text","text":"hello multimodal"})",
+            R"({"content_type":"TEXT","text":"plain text input"})",
+            R"({"content_type":"image/png","uri":"https://example.com/a.png"})"};
+
+    auto col_resource = ColumnHelper::create_column<DataTypeString>(resources);
+    auto col_file = create_jsonb_column(file_json_rows);
+
+    Block block;
+    block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+    block.insert({std::move(col_file), std::make_shared<DataTypeJsonb>(), "file"});
+    block.insert(
+            {nullptr,
+             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>())),
+             "result"});
+
+    class CapturingMultimodalMockAdapter : public MockAdapter {
+    public:
+        Status build_multimodal_embedding_request(
+                const std::vector<MultimodalType>& media_types,
+                const std::vector<std::string>& media_urls,
+                const std::vector<std::string>& media_content_types,
+                std::string& request_body) const override {
+            captured_types = media_types;
+            captured_inputs = media_urls;
+            captured_content_types = media_content_types;
+            request_body = "{}";
+            return Status::OK();
+        }
+
+        mutable std::vector<MultimodalType> captured_types;
+        mutable std::vector<std::string> captured_inputs;
+        mutable std::vector<std::string> captured_content_types;
+    };
+
+    TAIResource config;
+    config.provider_type = "MOCK";
+    auto capturing_adapter = std::make_shared<CapturingMultimodalMockAdapter>();
+    std::shared_ptr<AIAdapter> adapter = capturing_adapter;
+    adapter->init(config);
+
+    FunctionEmbed embed_func;
+    Status exec_status =
+            embed_func.execute(ctx.get(), block, {0, 1}, 2, file_json_rows.size(), config, adapter);
+
+    ASSERT_TRUE(exec_status.ok()) << exec_status.to_string();
+    EXPECT_THAT(capturing_adapter->captured_types,
+                ::testing::ElementsAre(MultimodalType::TEXT, MultimodalType::TEXT,
+                                       MultimodalType::IMAGE));
+    EXPECT_THAT(capturing_adapter->captured_inputs,
+                ::testing::ElementsAre("hello multimodal", "plain text input",
+                                       "https://example.com/a.png"));
+    EXPECT_THAT(capturing_adapter->captured_content_types,
+                ::testing::ElementsAre("text", "TEXT", "image/png"));
+
+    const auto& col_array = assert_cast<const ColumnArray&>(*block.get_by_position(2).column);
+    assert_mock_embedding_column(col_array, file_json_rows.size());
+}
+
+TEST(EMBED_TEST, embed_function_multimodal_text_missing_or_empty) {
+    auto runtime_state = std::make_unique<MockRuntimeState>();
+    auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
+
+    for (const std::string& json_row : {std::string(R"({"content_type":"text"})"),
+                                        std::string(R"({"content_type":"text","text":""})")}) {
+        auto col_resource = ColumnHelper::create_column<DataTypeString>(
+                std::vector<std::string> {"mock_resource"});
+        auto col_file = create_jsonb_column({json_row});
+
+        Block block;
+        block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+        block.insert({std::move(col_file), std::make_shared<DataTypeJsonb>(), "file"});
+        block.insert({nullptr,
+                      std::make_shared<DataTypeArray>(
+                              make_nullable(std::make_shared<DataTypeFloat32>())),
+                      "result"});
+
+        TAIResource config;
+        config.provider_type = "MOCK";
+        auto adapter = std::make_shared<CountingMultimodalMockAdapter>();
+        std::shared_ptr<AIAdapter> base_adapter = adapter;
+        base_adapter->init(config);
+
+        FunctionEmbed embed_func;
+        Status exec_status =
+                embed_func.execute(ctx.get(), block, {0, 1}, 2, 1, config, base_adapter);
+        ASSERT_FALSE(exec_status.ok()) << json_row;
+        ASSERT_NE(exec_status.to_string().find("field 'text'"), std::string::npos)
+                << exec_status.to_string();
+    }
+}
+
 } // namespace doris
