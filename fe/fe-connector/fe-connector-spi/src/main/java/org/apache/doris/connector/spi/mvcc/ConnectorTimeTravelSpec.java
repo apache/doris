@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
@@ -56,6 +57,12 @@ import java.util.OptionalLong;
  *       {@code stringValue} is {@code null} and {@code incrementalParams}
  *       carries the raw key/value source-native scan options.</li>
  * </ul>
+ *
+ * <p>A {@link Kind#SNAPSHOT_ID}, {@link Kind#VERSION_REF} or {@link Kind#TIMESTAMP} spec may be qualified with
+ * the branch an {@code @branch('name')} on the same relation names ({@link #withinBranch}), for
+ * {@code t@branch('dev') FOR VERSION AS OF 2}. fe-core qualifies a spec only for a connector that declares
+ * {@code ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL}, which then resolves the version or the time on that
+ * branch.</p>
  */
 public final class ConnectorTimeTravelSpec {
 
@@ -93,9 +100,15 @@ public final class ConnectorTimeTravelSpec {
     private final boolean digital;
     private final Map<String, String> incrementalParams;
     private final Long latestSnapshotFence;
+    private final String branch;
 
     private ConnectorTimeTravelSpec(Kind kind, String stringValue, boolean digital,
             Map<String, String> incrementalParams, Long latestSnapshotFence) {
+        this(kind, stringValue, digital, incrementalParams, latestSnapshotFence, null);
+    }
+
+    private ConnectorTimeTravelSpec(Kind kind, String stringValue, boolean digital,
+            Map<String, String> incrementalParams, Long latestSnapshotFence, String branch) {
         this.kind = kind;
         this.stringValue = stringValue;
         this.digital = digital;
@@ -103,6 +116,7 @@ public final class ConnectorTimeTravelSpec {
                 ? Collections.emptyMap()
                 : Collections.unmodifiableMap(new HashMap<>(incrementalParams));
         this.latestSnapshotFence = latestSnapshotFence;
+        this.branch = branch;
     }
 
     /**
@@ -235,6 +249,34 @@ public final class ConnectorTimeTravelSpec {
                 : OptionalLong.of(latestSnapshotFence);
     }
 
+    /**
+     * This {@link Kind#SNAPSHOT_ID}, {@link Kind#VERSION_REF} or {@link Kind#TIMESTAMP} spec, resolved inside
+     * {@code branchName}: {@code @branch('branchName') FOR VERSION AS OF ...} / {@code FOR TIME AS OF ...}.
+     *
+     * @param branchName the branch name of the relation's {@code @branch}
+     * @throws IllegalStateException for any other kind, or a spec already qualified with a branch
+     */
+    public ConnectorTimeTravelSpec withinBranch(String branchName) {
+        Objects.requireNonNull(branchName, "branchName");
+        if (kind != Kind.SNAPSHOT_ID && kind != Kind.VERSION_REF && kind != Kind.TIMESTAMP) {
+            throw new IllegalStateException("A " + kind + " time-travel spec cannot be qualified with a branch");
+        }
+        if (branch != null) {
+            throw new IllegalStateException("The time-travel spec is already qualified with branch " + branch);
+        }
+        return new ConnectorTimeTravelSpec(kind, stringValue, digital, incrementalParams, latestSnapshotFence,
+                branchName);
+    }
+
+    /**
+     * The branch a {@link Kind#SNAPSHOT_ID}, {@link Kind#VERSION_REF} or {@link Kind#TIMESTAMP} spec is resolved
+     * in ({@link #withinBranch}); empty when it selects on the table's main chain, and always for the other kinds,
+     * a {@link Kind#BRANCH} spec included, which carries its branch in {@link #getStringValue()}.
+     */
+    public Optional<String> getBranch() {
+        return Optional.ofNullable(branch);
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -248,12 +290,13 @@ public final class ConnectorTimeTravelSpec {
                 && kind == that.kind
                 && Objects.equals(stringValue, that.stringValue)
                 && incrementalParams.equals(that.incrementalParams)
-                && Objects.equals(latestSnapshotFence, that.latestSnapshotFence);
+                && Objects.equals(latestSnapshotFence, that.latestSnapshotFence)
+                && Objects.equals(branch, that.branch);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(kind, stringValue, digital, incrementalParams, latestSnapshotFence);
+        return Objects.hash(kind, stringValue, digital, incrementalParams, latestSnapshotFence, branch);
     }
 
     @Override
@@ -264,6 +307,7 @@ public final class ConnectorTimeTravelSpec {
                 + ", digital=" + digital
                 + ", incrementalParams=" + incrementalParams
                 + ", latestSnapshotFence=" + latestSnapshotFence
+                + ", branch=" + branch
                 + '}';
     }
 }

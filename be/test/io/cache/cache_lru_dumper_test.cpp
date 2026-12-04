@@ -47,16 +47,15 @@ public:
     FileBlockCell* add_cell(const UInt128Wrapper& hash, const CacheContext& ctx, size_t offset,
                             size_t size, FileBlock::State state,
                             std::lock_guard<std::mutex>& lock) {
-        static std::unordered_set<std::string> added_entries;
         std::string key = hash.to_string() + ":" + std::to_string(offset);
 
-        if (added_entries.find(key) != added_entries.end()) {
+        if (_added_entries.find(key) != _added_entries.end()) {
             std::cerr << "Error: Duplicate entry detected for hash: " << key << std::endl;
             EXPECT_TRUE(false);
             return nullptr;
         }
 
-        added_entries.insert(key);
+        _added_entries.insert(key);
         dst_queue->add(hash, offset, size, lock);
         return nullptr;
     }
@@ -65,6 +64,9 @@ public:
 
 private:
     std::mutex _mutex;
+    // The entries restored into this cache, to catch a restore that adds one twice. Each test
+    // restores into a cache of its own, so a test that runs again starts empty.
+    std::unordered_set<std::string> _added_entries;
     struct {
         std::string _cache_base_path;
     } _mgr;

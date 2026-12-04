@@ -68,6 +68,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
 
@@ -78,6 +79,9 @@ static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* engine_ref = nullptr;
 
 class TestRowIdConversion : public testing::TestWithParam<std::tuple<KeysType, bool, bool, bool>> {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         char buffer[MAX_PATH_LEN];
@@ -96,7 +100,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(tmp_paths);
         st = tmp_file_dirs->init();
         ASSERT_TRUE(st.ok()) << st;
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         doris::EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -105,7 +109,7 @@ protected:
     }
 
     void TearDown() override {
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(absolute_dir).ok());
         engine_ref = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
@@ -398,8 +402,7 @@ protected:
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         RowsetReaderSharedPtr output_rs_reader;
         create_and_init_rowset_reader(out_rowset.get(), reader_context, &output_rs_reader);
@@ -1019,8 +1022,7 @@ TEST_F(TestRowIdConversion, SingleRowsetGroupedCompactionRowIdConversionIsComple
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         RowsetReaderSharedPtr output_reader;
         create_and_init_rowset_reader(output_rowset.get(), reader_context, &output_reader);
@@ -1222,8 +1224,7 @@ TEST_F(TestRowIdConversion, SingleRowsetGroupedCompactionRowIdConversionIsComple
             second_reader_context.read_schema = read_schema;
             EXPECT_TRUE(read_schema
                                 ->init_from_tablet_schema(*tablet_schema,
-                                                          /*merge_by_sequence_mapping=*/false,
-                                                          /*map_changelog_columns=*/false)
+                                                          /*merge_by_sequence_mapping=*/false)
                                 .ok());
             RowsetReaderSharedPtr second_output_reader;
             create_and_init_rowset_reader(second_output_rowset.get(), second_reader_context,

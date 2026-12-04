@@ -130,7 +130,7 @@ class ReviewCheckoutWorkflowTest(unittest.TestCase):
         self.assertEqual(".github/scripts/review_github_api.py", self.inputs["sparse-checkout"])
 
     def test_closed_pr_still_reaches_aggregate_and_releases_shared_head_context(self):
-        sync = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        sync = (WORKFLOWS / "lfs-warning.yml").read_text()
         relay = (WORKFLOWS / "pull-request-events.yml").read_text()
         triggers = relay.split("  pull_request:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertIn("closed", triggers)
@@ -138,7 +138,7 @@ class ReviewCheckoutWorkflowTest(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/code-review-aggregate-status.yml", caller)
         self.assertIn("needs: resolve-event", caller)
         self.assertIn("fromJSON(needs.resolve-event.outputs.head_shas)", caller)
-        self.assertIn("workflows: [Pull Request Events, Code Review Dismissal]", sync)
+        self.assertIn("workflows: [Pull Request Events]", sync)
         github = self.pr_event()
         self.assert_trusted_default_checkout(github)
         head = github["event"]["pull_request"]["head"]["sha"]
