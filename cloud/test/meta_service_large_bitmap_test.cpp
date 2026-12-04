@@ -17,11 +17,13 @@
 
 #include <brpc/controller.h>
 #include <butil/guid.h>
+#include <fmt/format.h>
 #include <gen_cpp/cloud.pb.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "common/config.h"
@@ -526,6 +528,82 @@ TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockProtocolSwitchConflict) {
         ASSERT_EQ(granted,
                   switch_first ? DeleteBitmapUpdateLockPB::V1 : DeleteBitmapUpdateLockPB::V2);
         ASSERT_EQ(loser->commit(), TxnErrorCode::TXN_OK);
+    }
+}
+
+TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockV2JoinAndReleaseConflictRanges) {
+    int64_t table_id = 1000;
+    for (bool target_changed : {false, true}) {
+        for (bool release_first : {false, true}) {
+            SCOPED_TRACE(fmt::format("target_changed={}, release_first={}", target_changed,
+                                     release_first));
+            const auto target =
+                    target_changed ? DeleteBitmapUpdateLockPB::V1 : DeleteBitmapUpdateLockPB::V2;
+            const auto compaction = COMPACTION_DELETE_BITMAP_LOCK_ID;
+            GetDeleteBitmapUpdateLockRequest request;
+            request.set_table_id(++table_id);
+            request.set_lock_id(compaction);
+            request.set_initiator(1);
+            request.set_expiration(120);
+
+            DeleteBitmapLockProtocol granted;
+            bool new_group = false;
+            std::string msg;
+            std::unique_ptr<Transaction> setup;
+            ASSERT_EQ(kv_->create_txn(&setup), TxnErrorCode::TXN_OK);
+            ASSERT_EQ(acquire_delete_bitmap_lock(*setup, instance_id_, request,
+                                                 DeleteBitmapUpdateLockPB::V2, granted, new_group,
+                                                 msg),
+                      MetaServiceCode::OK)
+                    << msg;
+            ASSERT_EQ(setup->commit(), TxnErrorCode::TXN_OK);
+
+            request.set_initiator(2);
+            std::unique_ptr<Transaction> join;
+            std::unique_ptr<Transaction> release;
+            ASSERT_EQ(kv_->create_txn(&join), TxnErrorCode::TXN_OK);
+            ASSERT_EQ(kv_->create_txn(&release), TxnErrorCode::TXN_OK);
+            ASSERT_EQ(acquire_delete_bitmap_lock(*join, instance_id_, request, target, granted,
+                                                 new_group, msg),
+                      MetaServiceCode::OK)
+                    << msg;
+            EXPECT_EQ(granted, DeleteBitmapUpdateLockPB::V2);
+            EXPECT_FALSE(new_group);
+            EXPECT_EQ(join->num_put_keys(), 1);
+            ASSERT_EQ(release_delete_bitmap_lock(*release, instance_id_, table_id, compaction, 1,
+                                                 msg),
+                      MetaServiceCode::OK)
+                    << msg;
+
+            if (release_first) {
+                ASSERT_EQ(release->commit(), TxnErrorCode::TXN_OK);
+                if (target_changed) {
+                    // The probe read job 1. Its deletion invalidates this grant.
+                    ASSERT_EQ(join->commit(), TxnErrorCode::TXN_CONFLICT);
+                    ASSERT_EQ(kv_->create_txn(&join), TxnErrorCode::TXN_OK);
+                    ASSERT_EQ(acquire_delete_bitmap_lock(*join, instance_id_, request, target,
+                                                         granted, new_group, msg),
+                              MetaServiceCode::OK)
+                            << msg;
+                    EXPECT_EQ(granted, DeleteBitmapUpdateLockPB::V1);
+                }
+                ASSERT_EQ(join->commit(), TxnErrorCode::TXN_OK);
+            } else {
+                ASSERT_EQ(join->commit(), TxnErrorCode::TXN_OK);
+                ASSERT_EQ(release->commit(), TxnErrorCode::TXN_OK);
+            }
+
+            std::unique_ptr<Transaction> check;
+            ASSERT_EQ(kv_->create_txn(&check), TxnErrorCode::TXN_OK);
+            EXPECT_EQ(check_delete_bitmap_lock(*check, instance_id_, table_id, compaction, 1, msg,
+                                               nullptr),
+                      MetaServiceCode::LOCK_EXPIRED);
+            std::optional<DeleteBitmapLockProtocol> protocol = granted;
+            EXPECT_EQ(check_delete_bitmap_lock(*check, instance_id_, table_id, compaction, 2, msg,
+                                               &protocol),
+                      MetaServiceCode::OK)
+                    << msg;
+        }
     }
 }
 
