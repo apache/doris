@@ -71,6 +71,7 @@ public class PhysicalTVFRelation extends PhysicalRelation implements TVFRelation
                 statistics, ImmutableList.of());
     }
 
+    /** Create a physical TVF relation with native search prefilters and their required slots. */
     public PhysicalTVFRelation(RelationId id, TableValuedFunction function, Collection<Slot> operativeSlots,
             Optional<GroupExpression> groupExpression, LogicalProperties logicalProperties,
             PhysicalProperties physicalProperties, Statistics statistics, List<Expression> searchPrefilter) {

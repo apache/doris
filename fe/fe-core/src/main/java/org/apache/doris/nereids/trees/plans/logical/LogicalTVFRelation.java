@@ -72,6 +72,7 @@ public class LogicalTVFRelation extends LogicalRelation implements TVFRelation, 
         this(id, function, operativeSlots, cachedOutputs, groupExpression, logicalProperties, ImmutableList.of());
     }
 
+    /** Create a TVF relation that retains native search prefilters in the plan. */
     public LogicalTVFRelation(RelationId id, TableValuedFunction function,
             ImmutableList<Slot> operativeSlots, Optional<List<Slot>> cachedOutputs,
             Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties,
@@ -184,6 +185,7 @@ public class LogicalTVFRelation extends LogicalRelation implements TVFRelation, 
         return function;
     }
 
+    /** Replace output slots and remap search prefilters and operative slots to those outputs. */
     public LogicalTVFRelation withCachedOutputs(List<Slot> replaceSlots) {
         Map<Slot, Slot> replacements = new HashMap<>();
         List<Slot> output = getOutput();

@@ -45,7 +45,7 @@ public class ConnectorBackendCapabilitiesTest {
     }
 
     @Test
-    public void aSelectedOldBackendStillPreventsAdmission() {
+    public void selectedOldBackendStillPreventsAdmission() {
         Backend current = Mockito.mock(Backend.class);
         Backend old = Mockito.mock(Backend.class);
         Mockito.when(current.getConnectorCapabilities()).thenReturn(Set.of("paimon-rust-reader"));

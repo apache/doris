@@ -1165,7 +1165,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             PlanTranslatorContext context) {
         if (!relation.getSearchPrefilter().isEmpty()) {
             ((PluginDrivenScanNode) node).setVectorPrefilter(relation.getSearchPrefilter().stream()
-                    .map(expression -> ExpressionTranslator.translate(expression, context)).collect(Collectors.toList()));
+                    .map(expression -> ExpressionTranslator.translate(expression, context))
+                    .collect(Collectors.toList()));
         }
     }
 
