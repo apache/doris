@@ -94,7 +94,7 @@ public class ConnectorPluginSurfaceTest {
             version.load(in);
         }
         // Major 42 adds endpoint default ports after API 41 index listing and metadata table functions.
-        Assertions.assertEquals("42.0", version.getProperty("api.version"));
+        Assertions.assertEquals("43.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -133,6 +133,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorScanRequest.Builder.class,
             org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,
+            org.apache.doris.connector.spi.handle.ConnectorTransaction.class,
             ConnectorChangelogMode.class,
             ConnectorRowLevelDmlRequest.class,
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,
