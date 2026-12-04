@@ -20,6 +20,7 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MysqlColType;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlCommand;
@@ -103,6 +104,33 @@ public class MysqlPreparedStatementForwardingTest {
                 Assertions.assertEquals(wideInteger ? "1099511627776" : "4294967295", integer.getStringValue());
                 Assertions.assertEquals(!wideInteger, proxyPrepared.command.getPlaceholders().get(1).isUnsigned());
             }
+        }
+    }
+
+    @Test
+    public void testForwardedAuditOwnershipPreservesSessionSetting() throws Exception {
+        ConnectContext follower = new ConnectContext();
+        follower.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        follower.setCurrentUserIdentity(UserIdentity.ROOT);
+        follower.getSessionVariable().enablePreparedStmtAuditLog = true;
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getSelfNode()).thenReturn(new SystemInfoService.HostInfo("127.0.0.1", 9010));
+        boolean previous = Config.query_audit_always_on;
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            Config.query_audit_always_on = false;
+            FEOpExecutor forwarder = new FEOpExecutor(new TNetworkAddress("127.0.0.1", 9010),
+                    new OriginStatement("SELECT 1", 0), follower, true);
+            Assertions.assertFalse(forwarder.buildStmtForwardParams().getSessionVariables()
+                    .containsKey(QueryAuditPolicy.PREPARED_AUDIT_BY_RECEIVER));
+            Config.query_audit_always_on = true;
+            TMasterOpRequest forwarded = forwarder.buildStmtForwardParams();
+            Assertions.assertEquals("true", forwarded.getSessionVariables()
+                    .get(QueryAuditPolicy.PREPARED_AUDIT_BY_RECEIVER));
+            Assertions.assertEquals("true", forwarded.getSessionVariables()
+                    .get(SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG));
+        } finally {
+            Config.query_audit_always_on = previous;
         }
     }
 
