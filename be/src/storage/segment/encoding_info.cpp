@@ -608,9 +608,8 @@ EncodingTypePB EncodingInfo::get_index_column_encoding(FieldType type) {
 EncodingTypePB EncodingInfo::resolve_default_encoding(TabletStorageFormatPB storage_format,
                                                       const TabletColumn& column,
                                                       bool first_sort_column) {
-    if (first_sort_column && config::enable_sort_key_block_for &&
-        (storage_format == TABLET_STORAGE_FORMAT_V2 ||
-         storage_format == TABLET_STORAGE_FORMAT_V3)) {
+    const bool is_v3 = storage_format == TABLET_STORAGE_FORMAT_V3;
+    if (is_v3 && first_sort_column && config::enable_sort_key_block_for) {
         switch (column.type()) {
 #define BLOCK_FOR_CASE(ft) case FieldType::ft:
             DORIS_APPLY_FOR_FIXED_WIDTH_STORAGE_LAYOUT_TYPES(BLOCK_FOR_CASE)
@@ -620,8 +619,6 @@ EncodingTypePB EncodingInfo::resolve_default_encoding(TabletStorageFormatPB stor
             break;
         }
     }
-    const bool is_v3 = (storage_format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
-
     // Row store data is already serialized as a single blob. Keep it on plain pages to
     // avoid introducing dictionary pages for the hidden row store column; V3 segments use
     // the V3 binary plain layout.

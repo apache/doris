@@ -239,7 +239,8 @@ TEST(BlockForPageTest, FormatAndSortKeySelection) {
         EXPECT_EQ(BIT_SHUFFLE, EncodingInfo::resolve_default_encoding(format, column, true));
         config::enable_sort_key_block_for = true;
         EXPECT_EQ(BIT_SHUFFLE, EncodingInfo::resolve_default_encoding(format, column));
-        EXPECT_EQ(BLOCK_FOR_ENCODING, EncodingInfo::resolve_default_encoding(format, column, true));
+        const auto expected = format == TABLET_STORAGE_FORMAT_V3 ? BLOCK_FOR_ENCODING : BIT_SHUFFLE;
+        EXPECT_EQ(expected, EncodingInfo::resolve_default_encoding(format, column, true));
         column.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
         EXPECT_EQ(DICT_ENCODING, EncodingInfo::resolve_default_encoding(format, column, true));
     }

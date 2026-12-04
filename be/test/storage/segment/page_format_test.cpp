@@ -745,8 +745,10 @@ std::vector<PageFormatCase> page_format_cases(const TypeSpec& spec, FieldType ty
             continue;
         }
         if (encoding != DICT_ENCODING) {
-            cases.push_back({fmt::format("{}_{}", spec.name, encoding_name(encoding)), encoding,
-                             TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2});
+            const auto format = encoding == BLOCK_FOR_ENCODING ? TABLET_STORAGE_FORMAT_V3
+                                                               : TABLET_STORAGE_FORMAT_V2;
+            cases.push_back(
+                    {fmt::format("{}_{}", spec.name, encoding_name(encoding)), encoding, format});
             continue;
         }
         cases.push_back({fmt::format("{}_dict_plain_words", spec.name), encoding,

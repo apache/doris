@@ -165,21 +165,28 @@ TEST_F(VerticalSegmentWriterMowCheckTest, BlockForFollowsPhysicalKeyAcrossColumn
     const bool saved = config::enable_sort_key_block_for;
     Defer restore([&] { config::enable_sort_key_block_for = saved; });
     config::enable_sort_key_block_for = true;
-    for (bool clustered : {false, true}) {
+    size_t segment_id = 0;
+    auto check = [&](TabletStorageFormatPB format, bool clustered, EncodingTypePB value_encoding,
+                     EncodingTypePB key_encoding) {
         auto schema =
                 clustered ? create_unique_key_schema_with_cluster_key() : create_dup_key_schema();
+        schema->set_storage_format(format);
         VerticalSegmentWriterOptions opts;
         opts.enable_unique_key_merge_on_write = clustered;
         opts.compression_type = NO_COMPRESSION;
-        auto file = create_file_writer(clustered);
+        auto file = create_file_writer(segment_id++);
         VerticalSegmentWriter writer(file.get(), 0, schema, nullptr, nullptr, opts, nullptr);
         // Group position zero is schema column one.
         auto st = writer.init({1, 0}, false);
         ASSERT_TRUE(st.ok()) << st;
         ASSERT_EQ(2, writer._footer.columns_size());
-        EXPECT_EQ(clustered, writer._footer.columns(0).encoding() == BLOCK_FOR_ENCODING);
-        EXPECT_EQ(!clustered, writer._footer.columns(1).encoding() == BLOCK_FOR_ENCODING);
-    }
+        EXPECT_EQ(value_encoding, writer._footer.columns(0).encoding());
+        EXPECT_EQ(key_encoding, writer._footer.columns(1).encoding());
+    };
+    check(TABLET_STORAGE_FORMAT_V2, false, BIT_SHUFFLE, BIT_SHUFFLE);
+    check(TABLET_STORAGE_FORMAT_V2, true, BIT_SHUFFLE, BIT_SHUFFLE);
+    check(TABLET_STORAGE_FORMAT_V3, false, PLAIN_ENCODING, BLOCK_FOR_ENCODING);
+    check(TABLET_STORAGE_FORMAT_V3, true, BLOCK_FOR_ENCODING, PLAIN_ENCODING);
 }
 
 } // namespace doris::segment_v2
