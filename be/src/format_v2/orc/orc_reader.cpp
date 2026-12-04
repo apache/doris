@@ -978,6 +978,7 @@ public:
 
     bool empty() const { return _columns.empty(); }
     bool has_matches() const { return !_stripe_matches.empty(); }
+    void reset() { _stripe_matches.clear(); }
 
     void fillDictFilterColumnNames(std::unique_ptr<::orc::StripeInformation>,
                                    std::list<std::string>& names) const override {
@@ -2080,9 +2081,6 @@ std::set<uint64_t> find_unsafe_orc_date_stripes(::orc::Reader& reader,
     auto builder = ::orc::SearchArgumentFactory::newBuilder();
     builder->startOr();
     for (const auto column_id : dates) {
-        // SDK range predicates short-circuit zero/missing counts to all-NULL before checking
-        // DATE bounds. Retain that branch too, so -719469 cannot vanish behind a missing count.
-        builder->isNull(column_id, date_type);
         builder->lessThan(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_MIN));
         builder->startNot();
         builder->lessThanEquals(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_MAX));
@@ -2098,8 +2096,27 @@ std::set<uint64_t> find_unsafe_orc_date_stripes(::orc::Reader& reader,
                                       split_stripes.back() - split_stripes.front() + 1);
     // The SDK caches a borrowed evaluator. Consume it while these options remain alive.
     consume_cached_orc_sarg(reader, validation_options, readers_created);
+
+    // The SDK maps zero/missing counts with hasNull to all-NULL, ignoring DATE bounds.
+    // A separate non-NULL probe preserves those unknown stripes, while 199 valid dates
+    // plus one NULL remain safe; OR-ing IS NULL into the range probe loses that distinction.
+    auto non_null_builder = ::orc::SearchArgumentFactory::newBuilder();
+    non_null_builder->startAnd();
+    for (const auto column_id : dates) {
+        non_null_builder->startNot();
+        non_null_builder->isNull(column_id, date_type);
+        non_null_builder->end();
+    }
+    non_null_builder->end();
+    ::orc::RowReaderOptions non_null_options(options);
+    non_null_options.searchArgument(non_null_builder->build());
+    const auto may_have_non_null =
+            reader.getNeedReadStripes(non_null_options, split_stripes.front(),
+                                      split_stripes.back() - split_stripes.front() + 1);
+    consume_cached_orc_sarg(reader, non_null_options, readers_created);
     for (const auto stripe_index : split_stripes) {
-        if (needs_validation[stripe_index - split_stripes.front()] != 0) {
+        const auto index = stripe_index - split_stripes.front();
+        if (needs_validation[index] != 0 || may_have_non_null[index] == 0) {
             unsafe_date_stripes.insert(stripe_index);
         }
     }
@@ -2532,9 +2549,14 @@ Status OrcReader::_create_row_reader() {
             _state->selected_stripe_ranges[_state->current_stripe_range].disable_sarg) {
             options.searchArgument(nullptr);
         }
+        // Dictionary rejection can hide eager DATE errors and lazy DATE predicate errors.
+        // For example, s='mm' must not skip an invalid DATE merely because its dictionary is aa/zz.
+        _string_dict_filter->reset();
+        const bool use_dictionary =
+                !_string_dict_filter->empty() && !_date_values_need_validation();
         _state->row_reader = _state->reader->createRowReader(
                 options, _state->orc_lazy_read_enabled ? _orc_filter.get() : nullptr,
-                _string_dict_filter->empty() ? nullptr : _string_dict_filter.get());
+                use_dictionary ? _string_dict_filter.get() : nullptr);
         if (_profile != nullptr) {
             COUNTER_UPDATE(_orc_profile.row_readers_created, 1);
         }
@@ -2588,6 +2610,13 @@ Status OrcReader::_create_row_reader() {
     return Status::OK();
 }
 
+bool OrcReader::_date_values_need_validation() const {
+    return !_state->decoded_date_column_ids.empty() &&
+           (!_state->date_statistics_validated ||
+            (_state->stripe_ranges_applied &&
+             _state->selected_stripe_ranges[_state->current_stripe_range].disable_sarg));
+}
+
 void OrcReader::_skip_condition_cache_false_granules(size_t* rows, bool* eof) {
     DORIS_CHECK(rows != nullptr);
     DORIS_CHECK(eof != nullptr);
@@ -2597,10 +2626,7 @@ void OrcReader::_skip_condition_cache_false_granules(size_t* rows, bool* eof) {
     // A lazy scan can cache an empty granule without decoding projected DATE values.
     // Eager scans must retain their errors; unknown DATE statistics (including SARG off)
     // and explicitly unsafe ranges therefore cannot be skipped using those cached bits.
-    if (!_state->decoded_date_column_ids.empty() &&
-        (!_state->date_statistics_validated ||
-         (_state->stripe_ranges_applied &&
-          _state->selected_stripe_ranges[_state->current_stripe_range].disable_sarg))) {
+    if (_date_values_need_validation()) {
         return;
     }
     DORIS_CHECK(_state->condition_cache_ctx->filter_result != nullptr);

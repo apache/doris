@@ -4780,9 +4780,19 @@ class NewOrcReaderTest : public testing::Test {
 protected:
     doris::test::ScopedTempDirectory scoped_temp_dir_ {"new_orc_reader"};
 
+    void check_date_cache_error_case(const std::string& path, bool pruning, bool lazy,
+                                     const std::shared_ptr<ConditionCacheContext>& cache);
+    void check_nested_orc_date_count(const std::string& path, size_t case_id, int column_id);
+    void check_large_date_ordinal(const std::string& path, bool project_date);
+    void check_dictionary_date_errors(const std::string& path, bool lazy, bool pruning,
+                                      const std::string& match, bool date_predicate = false);
+    void check_dictionary_date_filters(const std::string& path, bool lazy, bool date_predicate);
+
     void check_date_aggregate_counts(const std::string& layout, const std::string& count,
                                      int column_id);
     void check_alternating_date_ranges(int stripe_count);
+    void check_nullable_date_stripe_pruning(const std::string& path, bool lazy, bool warm,
+                                            const std::shared_ptr<ConditionCacheContext>& cache);
 
     static void SetUpTestSuite() { TimezoneUtils::load_timezones_to_cache(); }
 
@@ -13605,6 +13615,44 @@ TEST_F(NewOrcReaderTest, DateInteriorLeapDayDisablesAggregateAndSarg) {
                         .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
 }
 
+void NewOrcReaderTest::check_date_cache_error_case(
+        const std::string& path, bool pruning, bool lazy,
+        const std::shared_ptr<ConditionCacheContext>& cache) {
+    SCOPED_TRACE(::testing::Message() << pruning << " " << lazy);
+    auto io_context = std::make_shared<io::IOContext>();
+    auto reader = create_reader_for_path(path, nullptr, io_context);
+    TQueryOptions options;
+    options.__set_enable_orc_lazy_mat(lazy);
+    options.__set_enable_orc_filter_by_min_max(pruning);
+    RuntimeState state {options, TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->predicate_columns = {field_projection(0)};
+    request->non_predicate_columns = {field_projection(1)};
+    request->local_positions = {{format::LocalColumnId(0), format::LocalIndex(0)},
+                                {format::LocalColumnId(1), format::LocalIndex(1)}};
+    request->conjuncts = {
+            VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+    ASSERT_TRUE(reader->open(request).ok());
+    cache->is_hit = !lazy;
+    reader->set_condition_cache_context(cache);
+    auto block = build_file_block(schema);
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = reader->get_block(&block, &rows, &eof);
+    if (lazy) {
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_FALSE(cache->filter_result->empty());
+        EXPECT_FALSE((*cache->filter_result)[0]);
+    } else {
+        EXPECT_FALSE(status.ok()) << "pruning=" << pruning;
+        EXPECT_NE(status.to_string().find("-719469"), std::string::npos);
+        EXPECT_EQ(io_context->condition_cache_filtered_rows, 0);
+    }
+}
+
 TEST_F(NewOrcReaderTest, DateConditionCacheCannotHideEagerConversionErrors) {
     const auto path = (_test_dir / "date_condition_cache.orc").string();
     write_date_orc_file(path, {-719469});
@@ -13612,40 +13660,102 @@ TEST_F(NewOrcReaderTest, DateConditionCacheCannotHideEagerConversionErrors) {
         auto cache = std::make_shared<ConditionCacheContext>();
         cache->filter_result = std::make_shared<std::vector<bool>>();
         for (const bool lazy : {true, false}) {
-            auto io_context = std::make_shared<io::IOContext>();
-            auto reader = create_reader_for_path(path, nullptr, io_context);
-            TQueryOptions options;
-            options.__set_enable_orc_lazy_mat(lazy);
-            options.__set_enable_orc_filter_by_min_max(pruning);
-            RuntimeState state {options, TQueryGlobals()};
-            ASSERT_TRUE(reader->init(&state).ok());
-            std::vector<format::ColumnDefinition> schema;
-            ASSERT_TRUE(reader->get_schema(&schema).ok());
-            auto request = std::make_shared<format::FileScanRequest>();
-            request->predicate_columns = {field_projection(0)};
-            request->non_predicate_columns = {field_projection(1)};
-            request->local_positions = {{format::LocalColumnId(0), format::LocalIndex(0)},
-                                        {format::LocalColumnId(1), format::LocalIndex(1)}};
-            request->conjuncts = {VExprContext::create_shared(
-                    std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
-            ASSERT_TRUE(reader->open(request).ok());
-            cache->is_hit = !lazy;
-            reader->set_condition_cache_context(cache);
-            auto block = build_file_block(schema);
-            size_t rows = 0;
-            bool eof = false;
-            const auto status = reader->get_block(&block, &rows, &eof);
-            if (lazy) {
-                ASSERT_TRUE(status.ok()) << status;
-                ASSERT_FALSE(cache->filter_result->empty());
-                EXPECT_FALSE((*cache->filter_result)[0]);
-            } else {
-                EXPECT_FALSE(status.ok()) << "pruning=" << pruning;
-                EXPECT_NE(status.to_string().find("-719469"), std::string::npos);
-                EXPECT_EQ(io_context->condition_cache_filtered_rows, 0);
-            }
+            ASSERT_NO_FATAL_FAILURE(check_date_cache_error_case(path, pruning, lazy, cache));
         }
     }
+}
+
+void expect_orc_date_count_result(const Status& status, const format::FileAggregateResult& result,
+                                  bool fallback) {
+    if (fallback) {
+        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+    } else {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(result.count, 3);
+    }
+}
+
+void write_nested_date_orc_file(const std::string& path,
+                                const std::vector<std::optional<int64_t>>& days) {
+    auto type = std::unique_ptr<::orc::Type>(::orc::Type::buildTypeFromString(
+            "struct<d:date,a:array<date>,s:struct<d:date>,m:map<int,date>>"));
+    MemoryOutputStream stream(1024 * 1024);
+    auto writer = ::orc::createWriter(*type, &stream, ::orc::WriterOptions());
+    auto batch = writer->createRowBatch(days.size());
+    auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+    auto fill = [&](auto&& self, ::orc::ColumnVectorBatch& column) -> void {
+        column.numElements = days.size();
+        if (auto* record = dynamic_cast<::orc::StructVectorBatch*>(&column)) {
+            for (auto* field : record->fields) {
+                self(self, *field);
+            }
+        } else if (auto* list = dynamic_cast<::orc::ListVectorBatch*>(&column)) {
+            for (size_t i = 0; i <= days.size(); ++i) {
+                list->offsets[i] = i;
+            }
+            self(self, *list->elements);
+        } else if (auto* map = dynamic_cast<::orc::MapVectorBatch*>(&column)) {
+            for (size_t i = 0; i <= days.size(); ++i) {
+                map->offsets[i] = i;
+            }
+            auto& keys = dynamic_cast<::orc::LongVectorBatch&>(*map->keys);
+            keys.numElements = days.size();
+            for (size_t i = 0; i < days.size(); ++i) {
+                keys.data[i] = i;
+            }
+            self(self, *map->elements);
+        } else {
+            auto& dates = dynamic_cast<::orc::LongVectorBatch&>(column);
+            dates.hasNulls = true;
+            for (size_t i = 0; i < days.size(); ++i) {
+                dates.notNull[i] = days[i].has_value();
+                dates.data[i] = days[i].value_or(0);
+            }
+        }
+    };
+    fill(fill, root);
+    writer->add(*batch);
+    writer->close();
+    std::ofstream out(path, std::ios::binary);
+    out.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+    out.close();
+}
+
+void expect_nested_orc_date_scan(const Status& status, bool invalid, size_t rows) {
+    if (invalid) {
+        EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+        EXPECT_NE(status.to_string().find("outside the Doris DATE range"), std::string::npos);
+    } else {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(rows, 3);
+    }
+}
+
+void NewOrcReaderTest::check_nested_orc_date_count(const std::string& path, size_t case_id,
+                                                   int column_id) {
+    SCOPED_TRACE(column_id);
+    auto reader = create_reader_for_path(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(column_id)};
+    ASSERT_TRUE(reader->open(request).ok());
+    format::FileAggregateRequest aggregate;
+    aggregate.agg_type = TPushAggOp::type::COUNT;
+    format::FileAggregateResult result;
+    ASSERT_TRUE(reader->get_aggregate_result(aggregate, &result).ok());
+    EXPECT_EQ(result.count, 3);
+    aggregate.columns.push_back({.projection = field_projection(column_id)});
+    const auto status = reader->get_aggregate_result(aggregate, &result);
+    const bool invalid = case_id < 3;
+    ASSERT_NO_FATAL_FAILURE(expect_orc_date_count_result(status, result, invalid || case_id == 5));
+    auto block = build_file_block({schema[column_id]});
+    size_t rows = 0;
+    bool eof = false;
+    const auto scan_status = reader->get_block(&block, &rows, &eof);
+    ASSERT_NO_FATAL_FAILURE(expect_nested_orc_date_scan(scan_status, invalid, rows));
 }
 
 TEST_F(NewOrcReaderTest, DateCountValidatesScalarAndNestedValues) {
@@ -13658,87 +13768,10 @@ TEST_F(NewOrcReaderTest, DateCountValidatesScalarAndNestedValues) {
             {std::nullopt, std::nullopt, std::nullopt}};
     for (size_t case_id = 0; case_id < cases.size(); ++case_id) {
         SCOPED_TRACE(case_id);
-        const auto& days = cases[case_id];
         const auto path = (_test_dir / "count_nested_dates.orc").string();
-        auto type = std::unique_ptr<::orc::Type>(::orc::Type::buildTypeFromString(
-                "struct<d:date,a:array<date>,s:struct<d:date>,m:map<int,date>>"));
-        MemoryOutputStream stream(1024 * 1024);
-        auto writer = ::orc::createWriter(*type, &stream, ::orc::WriterOptions());
-        auto batch = writer->createRowBatch(days.size());
-        auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
-        auto fill = [&](auto&& self, ::orc::ColumnVectorBatch& column) -> void {
-            column.numElements = days.size();
-            if (auto* record = dynamic_cast<::orc::StructVectorBatch*>(&column)) {
-                for (auto* field : record->fields) {
-                    self(self, *field);
-                }
-            } else if (auto* list = dynamic_cast<::orc::ListVectorBatch*>(&column)) {
-                for (size_t i = 0; i <= days.size(); ++i) {
-                    list->offsets[i] = i;
-                }
-                self(self, *list->elements);
-            } else if (auto* map = dynamic_cast<::orc::MapVectorBatch*>(&column)) {
-                for (size_t i = 0; i <= days.size(); ++i) {
-                    map->offsets[i] = i;
-                }
-                auto& keys = dynamic_cast<::orc::LongVectorBatch&>(*map->keys);
-                keys.numElements = days.size();
-                for (size_t i = 0; i < days.size(); ++i) {
-                    keys.data[i] = i;
-                }
-                self(self, *map->elements);
-            } else {
-                auto& dates = dynamic_cast<::orc::LongVectorBatch&>(column);
-                dates.hasNulls = true;
-                for (size_t i = 0; i < days.size(); ++i) {
-                    dates.notNull[i] = days[i].has_value();
-                    dates.data[i] = days[i].value_or(0);
-                }
-            }
-        };
-        fill(fill, root);
-        writer->add(*batch);
-        writer->close();
-        std::ofstream out(path, std::ios::binary);
-        out.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
-        out.close();
-
+        ASSERT_NO_FATAL_FAILURE(write_nested_date_orc_file(path, cases[case_id]));
         for (int column_id = 0; column_id < 4; ++column_id) {
-            SCOPED_TRACE(column_id);
-            auto reader = create_reader_for_path(path);
-            RuntimeState state {TQueryOptions(), TQueryGlobals()};
-            ASSERT_TRUE(reader->init(&state).ok());
-            std::vector<format::ColumnDefinition> schema;
-            ASSERT_TRUE(reader->get_schema(&schema).ok());
-            auto request = std::make_shared<format::FileScanRequest>();
-            request->non_predicate_columns = {field_projection(column_id)};
-            ASSERT_TRUE(reader->open(request).ok());
-            format::FileAggregateRequest aggregate;
-            aggregate.agg_type = TPushAggOp::type::COUNT;
-            format::FileAggregateResult result;
-            ASSERT_TRUE(reader->get_aggregate_result(aggregate, &result).ok());
-            EXPECT_EQ(result.count, 3);
-            aggregate.columns.push_back({.projection = field_projection(column_id)});
-            const auto status = reader->get_aggregate_result(aggregate, &result);
-            const bool invalid = case_id < 3;
-            if (invalid || case_id == 5) {
-                EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
-            } else {
-                ASSERT_TRUE(status.ok()) << status;
-                EXPECT_EQ(result.count, 3);
-            }
-            auto block = build_file_block({schema[column_id]});
-            size_t rows = 0;
-            bool eof = false;
-            const auto scan_status = reader->get_block(&block, &rows, &eof);
-            if (invalid) {
-                EXPECT_TRUE(scan_status.is<ErrorCode::DATA_QUALITY_ERROR>()) << scan_status;
-                EXPECT_NE(scan_status.to_string().find("outside the Doris DATE range"),
-                          std::string::npos);
-            } else {
-                ASSERT_TRUE(scan_status.ok()) << scan_status;
-                EXPECT_EQ(rows, 3);
-            }
+            ASSERT_NO_FATAL_FAILURE(check_nested_orc_date_count(path, case_id, column_id));
         }
     }
 }
@@ -13860,37 +13893,40 @@ TEST_F(NewOrcReaderTest, DateSargRetainsUnsafeStripeWithoutDisablingSafeStripePr
     }
 }
 
+void NewOrcReaderTest::check_large_date_ordinal(const std::string& path, bool project_date) {
+    SCOPED_TRACE(project_date);
+    auto reader = create_reader_for_path(path);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    ASSERT_EQ(schema.size(), 9);
+    ASSERT_EQ(remove_nullable(schema[3].type)->get_primitive_type(), TYPE_DATEV2);
+    const int column_id = project_date ? 3 : 0;
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {field_projection(column_id)};
+    ASSERT_TRUE(reader->open(request).ok());
+    auto block = build_file_block({schema[column_id]});
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = reader->get_block(&block, &rows, &eof);
+    if (project_date) {
+        EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+        EXPECT_NE(status.to_string().find("DATE value 20191111 is outside the Doris DATE range"),
+                  std::string::npos);
+    } else {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(rows, 10);
+    }
+}
+
 TEST_F(NewOrcReaderTest, ReadExternalDateRejectsLargeOrdinal) {
     // This external file encoded YYYYMMDD as an ORC day ordinal; the old dictionary hid it
     // by substituting 1900-01-01. Reading other columns must remain possible.
     const auto path = find_repo_file("be/test/exec/test_data/orc_scanner/date_large_ordinal.orc");
     ASSERT_TRUE(std::filesystem::exists(path));
     for (bool project_date : {false, true}) {
-        SCOPED_TRACE(project_date);
-        auto reader = create_reader_for_path(path.string());
-        RuntimeState state {TQueryOptions(), TQueryGlobals()};
-        ASSERT_TRUE(reader->init(&state).ok());
-        std::vector<format::ColumnDefinition> schema;
-        ASSERT_TRUE(reader->get_schema(&schema).ok());
-        ASSERT_EQ(schema.size(), 9);
-        ASSERT_EQ(remove_nullable(schema[3].type)->get_primitive_type(), TYPE_DATEV2);
-        const int column_id = project_date ? 3 : 0;
-        auto request = std::make_shared<format::FileScanRequest>();
-        request->non_predicate_columns = {field_projection(column_id)};
-        ASSERT_TRUE(reader->open(request).ok());
-        auto block = build_file_block({schema[column_id]});
-        size_t rows = 0;
-        bool eof = false;
-        const auto status = reader->get_block(&block, &rows, &eof);
-        if (project_date) {
-            EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
-            EXPECT_NE(
-                    status.to_string().find("DATE value 20191111 is outside the Doris DATE range"),
-                    std::string::npos);
-        } else {
-            ASSERT_TRUE(status.ok()) << status;
-            EXPECT_EQ(rows, 10);
-        }
+        ASSERT_NO_FATAL_FAILURE(check_large_date_ordinal(path.string(), project_date));
     }
 }
 
@@ -14063,13 +14099,17 @@ TEST_F(NewOrcReaderTest, DateSargRetainsZeroOrMissingCountStripes) {
     }
 }
 
-void write_alternating_date_stripes(const std::string& path, int stripe_count) {
+void write_alternating_date_stripes(const std::string& path, int stripe_count,
+                                    bool nullable_safe_stripes = false) {
     auto type = ::orc::Type::buildTypeFromString("struct<id:int,d:date,payload:string>");
     MemoryOutputStream stream(16 * 1024 * 1024);
     ::orc::WriterOptions writer_options;
     writer_options.setStripeSize(1);
     writer_options.setCompression(::orc::CompressionKind_NONE);
     writer_options.setDictionaryKeySizeThreshold(0);
+    if (nullable_safe_stripes) {
+        writer_options.setRowIndexStride(1000);
+    }
     auto writer = ::orc::createWriter(*type, &stream, writer_options);
     for (int stripe = 0; stripe < stripe_count; ++stripe) {
         auto batch = writer->createRowBatch(200);
@@ -14080,10 +14120,16 @@ void write_alternating_date_stripes(const std::string& path, int stripe_count) {
         std::vector<std::string> strings;
         strings.reserve(200);
         root.numElements = ids.numElements = dates.numElements = payload.numElements = 200;
+        dates.hasNulls = nullable_safe_stripes && stripe > 0;
         for (int row = 0; row < 200; ++row) {
             ids.data[row] = 0;
             const std::array<int64_t, 2> year_zero_days {-719470, -719468};
             dates.data[row] = stripe % 2 == 0 ? year_zero_days[row % 2] : row;
+            dates.notNull[row] = !dates.hasNulls || row != 199;
+            // Positive-count modern stripes contain one real NULL; that is not an all-NULL proof.
+            if (dates.hasNulls) {
+                dates.data[row] = 19723;
+            }
             strings.emplace_back(2048, static_cast<char>('a' + row % 26));
             set_string_value(payload, row, strings.back());
         }
@@ -14124,14 +14170,194 @@ void NewOrcReaderTest::check_alternating_date_ranges(int stripe_count) {
     EXPECT_EQ(total_rows, stripe_count * 200);
     ASSERT_TRUE(reader->close().ok());
     EXPECT_EQ(profile.get_counter("OrcStripeDirectoryEntries")->value(), stripe_count);
-    // Two cached-SARG cleanup readers visit the whole range once each; disjoint scan
+    // Three cached-SARG cleanup readers visit the whole range once each; disjoint scan
     // ranges visit each stripe only once more, even when every stripe changes safety.
-    EXPECT_LE(profile.get_counter("OrcRowReaderStripeVisits")->value(), 3 * stripe_count);
+    EXPECT_LE(profile.get_counter("OrcRowReaderStripeVisits")->value(), 4 * stripe_count);
 }
 
 TEST_F(NewOrcReaderTest, AlternatingDateRangesKeepStripeVisitsLinear) {
     for (const int stripe_count : {8, 16}) {
         check_alternating_date_ranges(stripe_count);
+    }
+}
+
+void NewOrcReaderTest::check_nullable_date_stripe_pruning(
+        const std::string& path, bool lazy, bool warm,
+        const std::shared_ptr<ConditionCacheContext>& cache) {
+    SCOPED_TRACE(::testing::Message() << "lazy=" << lazy << " warm=" << warm);
+    TQueryOptions options;
+    options.__set_enable_orc_filter_by_min_max(true);
+    options.__set_enable_orc_lazy_mat(lazy);
+    RuntimeState state {options, TQueryGlobals()};
+    RuntimeProfile profile("nullable_date_stripe_pruning");
+    io::FileReaderStats stats;
+    auto io_ctx = std::make_shared<io::IOContext>();
+    io_ctx->file_reader_stats = &stats;
+    auto reader = create_reader_for_path(path, &profile, io_ctx);
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->predicate_columns = {field_projection(0)};
+    request->non_predicate_columns = {field_projection(1), field_projection(2)};
+    request->local_positions = {{format::LocalColumnId(0), format::LocalIndex(0)},
+                                {format::LocalColumnId(1), format::LocalIndex(1)},
+                                {format::LocalColumnId(2), format::LocalIndex(2)}};
+    request->conjuncts = {
+            VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+    ASSERT_TRUE(reader->open(request).ok());
+    cache->is_hit = warm;
+    reader->set_condition_cache_context(cache);
+    EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max, 7);
+    EXPECT_EQ(reader->reader_statistics().read_row_groups, 1);
+    auto block = build_file_block(schema);
+    bool eof = false;
+    size_t total_rows = 0;
+    while (!eof) {
+        block.clear_column_data();
+        size_t rows = 0;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        total_rows += rows;
+    }
+    EXPECT_EQ(total_rows, 0);
+    EXPECT_FALSE(cache->filter_result->empty());
+    ASSERT_TRUE(reader->close().ok());
+    std::cout << "nullable_date_stripes lazy=" << lazy << " warm=" << warm
+              << " filtered=" << reader->reader_statistics().filtered_row_groups_by_min_max
+              << " read=" << reader->reader_statistics().read_row_groups
+              << " bytes=" << stats.read_bytes << std::endl;
+}
+
+void write_dictionary_date_file(const std::string& path, bool dictionary) {
+    auto type = ::orc::Type::buildTypeFromString("struct<s:string,d:date,p:int>");
+    MemoryOutputStream stream(1024 * 1024);
+    ::orc::WriterOptions options;
+    options.setCompression(::orc::CompressionKind_NONE);
+    options.setStripeSize(1);
+    options.setRowIndexStride(1000);
+    options.setDictionaryKeySizeThreshold(dictionary ? 1.0 : 0.0);
+    auto writer = ::orc::createWriter(*type, &stream, options);
+    const std::array<std::string, 2> strings {"aa", "zz"};
+    for (int stripe = 0; stripe < 3; ++stripe) {
+        auto batch = writer->createRowBatch(200);
+        auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+        auto& values = dynamic_cast<::orc::StringVectorBatch&>(*root.fields[0]);
+        auto& dates = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[1]);
+        auto& payload = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[2]);
+        root.numElements = values.numElements = dates.numElements = payload.numElements = 200;
+        for (int row = 0; row < 200; ++row) {
+            set_string_value(values, row, strings[row % 2]);
+            payload.data[row] = row;
+            // Only rows rejected by both predicates carry the invalid DATE in the middle stripe.
+            dates.data[row] = stripe == 1 && row % 2 == 1 ? -719469 : 19723;
+        }
+        writer->add(*batch);
+    }
+    writer->close();
+    std::ofstream out(path, std::ios::binary);
+    out.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+}
+
+std::shared_ptr<format::FileScanRequest> dictionary_date_request(
+        const std::vector<format::ColumnDefinition>& schema, const std::string& match,
+        bool date_predicate) {
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->predicate_columns = {field_projection(0)};
+    request->non_predicate_columns = {field_projection(1), field_projection(2)};
+    request->local_positions = {{format::LocalColumnId(0), format::LocalIndex(0)},
+                                {format::LocalColumnId(1), format::LocalIndex(1)},
+                                {format::LocalColumnId(2), format::LocalIndex(2)}};
+    request->conjuncts = {VExprContext::create_shared(std::make_shared<NullableStringEqualsExpr>(
+            0, remove_nullable(schema[0].type), match, "s"))};
+    if (date_predicate) {
+        request->predicate_columns.insert(request->predicate_columns.begin(), field_projection(1));
+        request->non_predicate_columns = {field_projection(2)};
+        const auto cutoff =
+                DateV2Value<DateV2ValueType>::create_from_olap_date((1970U << 9U) | 33U);
+        const auto legacy_cutoff = VecDateTimeValue::create_from_olap_date((1970U << 9U) | 33U);
+        request->conjuncts.insert(request->conjuncts.begin(),
+                                  VExprContext::create_shared(
+                                          std::make_shared<NullableDateV2CastToDateGreaterThanExpr>(
+                                                  1, cutoff, legacy_cutoff)));
+    }
+    return request;
+}
+
+void NewOrcReaderTest::check_dictionary_date_errors(const std::string& path, bool lazy,
+                                                    bool pruning, const std::string& match,
+                                                    bool date_predicate) {
+    SCOPED_TRACE(::testing::Message() << "lazy=" << lazy << " pruning=" << pruning << " match="
+                                      << match << " date_predicate=" << date_predicate);
+    auto reader = create_reader_for_path(path);
+    TQueryOptions options;
+    options.__set_enable_orc_lazy_mat(lazy);
+    options.__set_enable_orc_filter_by_min_max(pruning);
+    RuntimeState state {options, TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    const auto request = dictionary_date_request(schema, match, date_predicate);
+    ASSERT_TRUE(reader->open(request).ok());
+    auto block = build_file_block(schema);
+    size_t total_rows = 0;
+    bool eof = false;
+    Status status;
+    while (!eof && status.ok()) {
+        block.clear_column_data();
+        size_t rows = 0;
+        status = reader->get_block(&block, &rows, &eof);
+        total_rows += rows;
+    }
+    if (lazy && !date_predicate) {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(total_rows, match == "aa" ? 300 : 0);
+    } else {
+        EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+        EXPECT_NE(status.to_string().find("-719469"), std::string::npos);
+    }
+}
+
+void NewOrcReaderTest::check_dictionary_date_filters(const std::string& path, bool lazy,
+                                                     bool date_predicate) {
+    for (const bool pruning : {false, true}) {
+        for (const std::string match : {"mm", "aa"}) {
+            ASSERT_NO_FATAL_FAILURE(
+                    check_dictionary_date_errors(path, lazy, pruning, match, date_predicate));
+        }
+    }
+}
+
+TEST_F(NewOrcReaderTest, DictionaryPruningPreservesEagerDateErrorsAcrossRanges) {
+    for (const bool dictionary : {false, true}) {
+        SCOPED_TRACE(dictionary);
+        const auto path = (_test_dir / "dictionary_dates.orc").string();
+        ASSERT_NO_FATAL_FAILURE(write_dictionary_date_file(path, dictionary));
+        ASSERT_EQ(get_orc_stripe_count(path), 3);
+        for (const bool lazy : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(check_dictionary_date_filters(path, lazy, false));
+        }
+    }
+}
+
+TEST_F(NewOrcReaderTest, DictionaryPruningPreservesLazyDatePredicateErrors) {
+    for (const bool dictionary : {false, true}) {
+        SCOPED_TRACE(dictionary);
+        const auto path = (_test_dir / "dictionary_date_predicate.orc").string();
+        ASSERT_NO_FATAL_FAILURE(write_dictionary_date_file(path, dictionary));
+        ASSERT_NO_FATAL_FAILURE(check_dictionary_date_filters(path, true, true));
+    }
+}
+
+TEST_F(NewOrcReaderTest, NullableDateStripesKeepPruningForColdAndWarmReaders) {
+    const auto path = (_test_dir / "nullable_safe_date_stripes.orc").string();
+    write_alternating_date_stripes(path, 8, true);
+    ASSERT_EQ(get_orc_stripe_count(path), 8);
+    for (const bool lazy : {false, true}) {
+        auto cache = std::make_shared<ConditionCacheContext>();
+        cache->filter_result = std::make_shared<std::vector<bool>>();
+        for (const bool warm : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(check_nullable_date_stripe_pruning(path, lazy, warm, cache));
+        }
     }
 }
 
