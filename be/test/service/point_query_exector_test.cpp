@@ -809,7 +809,7 @@ protected:
                 !_tablet->tablet_schema()->row_columns_uids().empty());
         executor->_tablet = _tablet;
         executor->_reusable = std::make_shared<Reusable>();
-        RETURN_IF_ERROR(executor->_reusable->init(descriptor, output_exprs, options,
+        RETURN_IF_ERROR(executor->_reusable->init(descriptor, output_exprs, options, "+08:00", "",
                                                   *_tablet->tablet_schema(), 1));
         PTabletKeyLookupRequest request;
         ThriftSerializer serializer(false, 128);
