@@ -17,12 +17,17 @@
 
 package org.apache.doris.datasource.iceberg;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.metacache.ExternalMetaCache;
+import org.apache.doris.datasource.metacache.ExternalMetaCacheRegistry;
 import org.apache.doris.datasource.metacache.MetaCacheEntry;
 
 import org.apache.commons.lang3.reflect.FieldUtils;
@@ -49,6 +54,7 @@ import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -59,7 +65,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -79,14 +84,17 @@ public class IcebergManifestCacheInvalidationTest {
             int firstRead = opens(generation.manifest);
             Assert.assertTrue(firstRead > 0);
 
-            fixture.cache.invalidateCatalog(generation.id);
+            fixture.manager.invalidateCatalog(generation.id);
+            Assert.assertFalse(fixture.cache.isCatalogInitialized(generation.id));
             read(generation.manifest, writeIO);
             Assert.assertTrue("Catalog refresh must discover write IO even without read entries",
                     opens(generation.manifest) > firstRead);
             int repopulated = opens(generation.manifest);
 
             // Retained writers can refill an SDK cache, so a later refresh must discover the same IO again.
-            fixture.cache.invalidateCatalog(generation.id);
+            fixture.manager.invalidateCatalog(generation.id);
+            Assert.assertFalse("Refresh must not recreate the retired catalog group",
+                    fixture.cache.isCatalogInitialized(generation.id));
             read(generation.manifest, writeIO);
             Assert.assertTrue(opens(generation.manifest) > repopulated);
             fixture.cache.initCatalog(generation.id, Collections.emptyMap());
@@ -103,9 +111,15 @@ public class IcebergManifestCacheInvalidationTest {
             fixture.assertNoReadEntry(generation);
             int firstRead = opens(generation.manifest);
             Assert.assertTrue(firstRead > 0);
-            fixture.cache.invalidateCatalog(generation.id);
+            fixture.manager.invalidateCatalog(generation.id);
+            Assert.assertFalse(fixture.cache.isCatalogInitialized(generation.id));
             read(generation.manifest, writeIO);
             Assert.assertTrue(opens(generation.manifest) > firstRead);
+            int repopulated = opens(generation.manifest);
+            fixture.manager.invalidateCatalog(generation.id);
+            Assert.assertFalse(fixture.cache.isCatalogInitialized(generation.id));
+            read(generation.manifest, writeIO);
+            Assert.assertTrue(opens(generation.manifest) > repopulated);
         }
     }
 
@@ -121,7 +135,7 @@ public class IcebergManifestCacheInvalidationTest {
             int firstReads = opens(first.manifest);
             int otherReads = opens(other.manifest);
 
-            fixture.cache.invalidateCatalog(first.id);
+            fixture.manager.invalidateCatalog(first.id);
             read(first.manifest, firstIO);
             read(other.manifest, otherIO);
             Assert.assertTrue(opens(first.manifest) > firstReads);
@@ -136,10 +150,13 @@ public class IcebergManifestCacheInvalidationTest {
             Table readTable = fixture.tables(generation.id).get(generation.mapping).getIcebergTable();
             read(generation.manifest, readTable.io());
             int firstReads = opens(generation.manifest);
-            fixture.cache.invalidateTable(generation.id, "db", "events");
+            fixture.manager.invalidateTable(generation.id, "db", "events");
             fixture.assertNoReadEntry(generation);
+            read(generation.manifest, generation.table.io());
+            // Row checks can warm the SDK cache even after REFRESH TABLE; only catalog refresh drops its bytes.
+            Assert.assertEquals(firstReads, opens(generation.manifest));
 
-            fixture.cache.invalidateCatalog(generation.id);
+            fixture.manager.invalidateCatalog(generation.id);
             read(generation.manifest, generation.table.io());
             Assert.assertTrue("Evicting table entries must not hide a catalog-owned raw FileIO",
                     opens(generation.manifest) > firstReads);
@@ -158,7 +175,7 @@ public class IcebergManifestCacheInvalidationTest {
             read(replacement.manifest, replacementIO);
             int replacementReads = opens(replacement.manifest);
 
-            fixture.cache.invalidateCatalog(retained.id);
+            fixture.manager.invalidateCatalog(retained.id);
             read(retained.manifest, retainedIO);
             read(replacement.manifest, replacementIO);
             Assert.assertTrue(opens(retained.manifest) > retainedReads);
@@ -166,17 +183,48 @@ public class IcebergManifestCacheInvalidationTest {
         }
     }
 
+    @Test
+    public void testScopedInvalidationsAfterCatalogRefreshDoNotRecreateGroup() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            Generation generation = fixture.generation(1L, new ExecutionAuthenticator() { });
+            FileIO writeIO = fixture.writeIO(generation);
+            read(generation.manifest, writeIO);
+            fixture.manager.invalidateCatalog(generation.id);
+            Assert.assertFalse(fixture.cache.isCatalogInitialized(generation.id));
+            read(generation.manifest, writeIO);
+            int repopulated = opens(generation.manifest);
+
+            fixture.manager.invalidateDb(generation.id, 2L, "db");
+            fixture.manager.invalidateTable(generation.id, "db", "events");
+            fixture.manager.invalidatePartitions(generation.id, "db", "events", Collections.singletonList("id=1"));
+            Assert.assertFalse(fixture.cache.isCatalogInitialized(generation.id));
+            read(generation.manifest, writeIO);
+            Assert.assertEquals("Scoped invalidation must preserve its absent-group no-op behavior",
+                    repopulated, opens(generation.manifest));
+        }
+    }
+
     private final class Fixture implements AutoCloseable {
         private final Map<Long, CatalogIf<?>> catalogs = new HashMap<>();
         private final List<Generation> generations = new ArrayList<>();
         private final List<IcebergExternalMetaCache.WritableTableLease> leases = new ArrayList<>();
-        private final ExecutorService executor = Executors.newSingleThreadExecutor();
-        private final IcebergExternalMetaCache cache = new IcebergExternalMetaCache(executor) {
-            @Override
-            protected CatalogIf<?> getCatalog(long catalogId) {
-                return catalogs.get(catalogId);
-            }
-        };
+        private final ExternalMetaCacheMgr manager;
+        private final ExternalMetaCacheRegistry registry;
+        private final IcebergExternalMetaCache cache;
+        private final MockedStatic<Env> currentEnv;
+
+        private Fixture() throws IllegalAccessException {
+            Env env = Mockito.mock(Env.class);
+            CatalogMgr catalogManager = Mockito.mock(CatalogMgr.class);
+            Mockito.when(env.getCatalogMgr()).thenReturn(catalogManager);
+            Mockito.doAnswer(invocation -> catalogs.get(invocation.getArgument(0)))
+                    .when(catalogManager).getCatalog(Mockito.anyLong());
+            currentEnv = Mockito.mockStatic(Env.class);
+            currentEnv.when(Env::getCurrentEnv).thenReturn(env);
+            manager = new ExternalMetaCacheMgr(true);
+            registry = (ExternalMetaCacheRegistry) FieldUtils.readField(manager, "cacheRegistry", true);
+            cache = (IcebergExternalMetaCache) registry.resolve(IcebergExternalMetaCache.ENGINE);
+        }
 
         private Generation generation(long catalogId, ExecutionAuthenticator authenticator) throws Exception {
             return generation(catalogId, authenticator, false);
@@ -214,7 +262,7 @@ public class IcebergManifestCacheInvalidationTest {
         public void close() throws Exception {
             try {
                 leases.forEach(IcebergExternalMetaCache.WritableTableLease::close);
-                cache.close();
+                registry.allCaches().forEach(ExternalMetaCache::close);
             } finally {
                 try {
                     for (Generation generation : generations) {
@@ -224,8 +272,21 @@ public class IcebergManifestCacheInvalidationTest {
                         MANIFEST_OPENS.remove(new Path(generation.manifest.path()).toString());
                     }
                 } finally {
-                    executor.shutdownNow();
-                    Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+                    try {
+                        manager.getScanTaskExecutor(false).close();
+                        manager.getScanTaskExecutor(true).close();
+                        List<ExecutorService> executors = new ArrayList<>();
+                        for (String field : new String[] {"rowCountRefreshExecutor", "commonRefreshExecutor",
+                                "fileListingExecutor", "scheduleExecutor"}) {
+                            executors.add((ExecutorService) FieldUtils.readField(manager, field, true));
+                        }
+                        executors.forEach(ExecutorService::shutdownNow);
+                        for (ExecutorService executor : executors) {
+                            Assert.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+                        }
+                    } finally {
+                        currentEnv.close();
+                    }
                 }
             }
         }
@@ -292,6 +353,8 @@ public class IcebergManifestCacheInvalidationTest {
                 Mockito.when(context.promote()).thenReturn(resourceLease);
             }
             Mockito.when(externalCatalog.getExecutionAuthenticator()).thenReturn(authenticator);
+            Mockito.when(externalCatalog.getId()).thenReturn(id);
+            Mockito.when(externalCatalog.getName()).thenReturn("catalog_" + id);
         }
     }
 

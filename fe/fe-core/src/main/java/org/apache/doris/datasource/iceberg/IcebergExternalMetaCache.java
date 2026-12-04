@@ -637,6 +637,12 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
     }
 
     @Override
+    public boolean supportsInvalidationWithoutCatalogEntries() {
+        // Retained writers can refill SDK caches after refresh retires the Doris entry group.
+        return true;
+    }
+
+    @Override
     public void invalidateCatalog(long catalogId) {
         // Collect while the entries are still enumerable, drop only after the entries are
         // detached: a load racing a pre-detach drop could repopulate the SDK content cache
