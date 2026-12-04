@@ -93,8 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 43 adds partition row estimates after API 42 endpoint default ports.
-        Assertions.assertEquals("43.0", version.getProperty("api.version"));
+        // Major 44 adds partition row estimates after API 43 adds transaction and context hooks.
+        Assertions.assertEquals("44.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -134,6 +134,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorScanRequest.Builder.class,
             org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,
+            org.apache.doris.connector.spi.handle.ConnectorTransaction.class,
             ConnectorChangelogMode.class,
             ConnectorRowLevelDmlRequest.class,
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,

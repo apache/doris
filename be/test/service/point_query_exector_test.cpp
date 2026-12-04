@@ -55,6 +55,7 @@
 #include "storage/segment/segment_loader.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/utils.h"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -297,8 +298,50 @@ std::shared_ptr<TabletSchema> ReusableTestHelper::tablet_schema = []() {
         schema->append_column(TabletColumn(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                                            FieldType::OLAP_FIELD_TYPE_BIGINT));
     }
+    // Point queries only run on unique key tables, which always have the hidden delete sign
+    // column; Reusable::init() looks it up.
+    TabletColumn delete_sign(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE,
+                             FieldType::OLAP_FIELD_TYPE_TINYINT);
+    delete_sign.set_name(DELETE_SIGN);
+    schema->append_column(delete_sign);
     return schema;
 }();
+
+// Point queries only run on merge-on-write unique key tables, whose tablet schema always has the
+// hidden delete sign column. Reusable::init() looks that column up: for the block layout when the
+// tuple has the delete sign slot, and for the columns to read. A tablet schema without it must
+// fail the check rather than index the schema's columns with -1.
+TEST(ReusableTest, InitChecksTheTabletSchemaHasADeleteSignColumn) {
+    TabletSchema schema;
+    schema.append_column(TabletColumn(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                      FieldType::OLAP_FIELD_TYPE_BIGINT));
+    ASSERT_EQ(schema.delete_sign_idx(), -1);
+
+    auto init = [&schema](bool with_delete_sign_slot) {
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("k1").column_pos(0).build());
+        if (with_delete_sign_slot) {
+            tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                           .type(TYPE_TINYINT)
+                                           .column_name(DELETE_SIGN)
+                                           .column_pos(1)
+                                           .build());
+        }
+        tuple_builder.build(&dtb);
+        Reusable reusable;
+        static_cast<void>(
+                reusable.init(dtb.desc_tbl(), {}, TQueryOptions(), "+08:00", "", schema, 1));
+    };
+#ifndef NDEBUG
+    EXPECT_DEATH(init(false), "Check failed: schema.delete_sign_idx\\(\\) >= 0");
+    EXPECT_DEATH(init(true), "Check failed: schema.delete_sign_idx\\(\\) >= 0");
+#else
+    EXPECT_THROW(init(false), Exception);
+    EXPECT_THROW(init(true), Exception);
+#endif
+}
 
 // RowCache test class
 class RowCacheTest : public testing::Test {

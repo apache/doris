@@ -30,10 +30,9 @@ import java.util.Set;
 
 /**
  * The security-sensitive property surface a connector exposes to the engine's CREATE / ALTER CATALOG
- * security gates and to the masking of catalog properties. It lets both stay connector-agnostic: the engine
- * applies its own policies — SSRF endpoint checking, the jdbc driver-url operator gate, and hiding secret
- * values — to the property keys declared here, instead of branching on the catalog type. A connector that
- * names no such property returns {@link #EMPTY}.
+ * security gates and to the masking of catalog properties. The engine uses these declarations to keep its
+ * policies connector-agnostic. Each declaration defines its own scope. A connector that names no such
+ * property returns {@link #EMPTY}.
  *
  * <p>The keys are the connector's wire-stable, user-facing property names (documented aliases included).
  * They are declared here, on the provider, rather than read by the engine, because the engine must not
@@ -44,7 +43,7 @@ public final class ConnectorSecuritySurface {
     /** For connectors that name no security-sensitive property. */
     public static final ConnectorSecuritySurface EMPTY = new ConnectorSecuritySurface(
             Collections.emptyList(), Collections.emptyList(), null, Collections.emptyList(),
-            Collections.emptyList(), Collections.emptyMap());
+            Collections.emptyList(), Collections.emptyMap(), Collections.emptyList());
 
     private final List<String> ssrfEndpointKeys;
     private final Map<String, Integer> ssrfEndpointDefaultPorts;
@@ -52,16 +51,19 @@ public final class ConnectorSecuritySurface {
     private final String jdbcDriverUrlFlavorKey;
     private final List<String> sensitiveKeys;
     private final List<SensitiveKeyPrefix> sensitiveKeyPrefixes;
+    private final List<String> mysqlJdbcUrlKeys;
 
     private ConnectorSecuritySurface(List<String> ssrfEndpointKeys, List<String> jdbcDriverUrlKeys,
             String jdbcDriverUrlFlavorKey, List<String> sensitiveKeys,
-            List<SensitiveKeyPrefix> sensitiveKeyPrefixes, Map<String, Integer> ssrfEndpointDefaultPorts) {
+            List<SensitiveKeyPrefix> sensitiveKeyPrefixes, Map<String, Integer> ssrfEndpointDefaultPorts,
+            List<String> mysqlJdbcUrlKeys) {
         this.ssrfEndpointKeys = ssrfEndpointKeys;
         this.ssrfEndpointDefaultPorts = ssrfEndpointDefaultPorts;
         this.jdbcDriverUrlKeys = jdbcDriverUrlKeys;
         this.jdbcDriverUrlFlavorKey = jdbcDriverUrlFlavorKey;
         this.sensitiveKeys = sensitiveKeys;
         this.sensitiveKeyPrefixes = sensitiveKeyPrefixes;
+        this.mysqlJdbcUrlKeys = mysqlJdbcUrlKeys;
     }
 
     /**
@@ -76,7 +78,7 @@ public final class ConnectorSecuritySurface {
      */
     public static ConnectorSecuritySurface ofSsrfEndpoints(String... keys) {
         return new ConnectorSecuritySurface(Arrays.asList(keys), Collections.emptyList(), null,
-                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap());
+                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), Collections.emptyList());
     }
 
     /**
@@ -89,7 +91,7 @@ public final class ConnectorSecuritySurface {
      */
     public static ConnectorSecuritySurface ofJdbcDriverUrls(String flavorKey, String... keys) {
         return new ConnectorSecuritySurface(Collections.emptyList(), Arrays.asList(keys), flavorKey,
-                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap());
+                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), Collections.emptyList());
     }
 
     /**
@@ -131,7 +133,8 @@ public final class ConnectorSecuritySurface {
         List<String> merged = new ArrayList<>(sensitiveKeys);
         merged.addAll(keys);
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                Collections.unmodifiableList(merged), sensitiveKeyPrefixes, ssrfEndpointDefaultPorts);
+                Collections.unmodifiableList(merged), sensitiveKeyPrefixes, ssrfEndpointDefaultPorts,
+                mysqlJdbcUrlKeys);
     }
 
     /**
@@ -150,16 +153,16 @@ public final class ConnectorSecuritySurface {
         merged.add(new SensitiveKeyPrefix(prefix,
                 Collections.unmodifiableList(new ArrayList<>(Arrays.asList(markers)))));
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                sensitiveKeys, Collections.unmodifiableList(merged), ssrfEndpointDefaultPorts);
+                sensitiveKeys, Collections.unmodifiableList(merged), ssrfEndpointDefaultPorts, mysqlJdbcUrlKeys);
     }
 
-    /** Adds endpoint checks without dropping existing driver-url or secret-masking declarations. */
+    /** Adds endpoint checks while retaining the existing declarations. */
     public ConnectorSecuritySurface withSsrfEndpoints(String... keys) {
         Set<String> endpoints = new LinkedHashSet<>(ssrfEndpointKeys);
         endpoints.addAll(Arrays.asList(keys));
         return new ConnectorSecuritySurface(Collections.unmodifiableList(new ArrayList<>(endpoints)),
                 jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey, sensitiveKeys, sensitiveKeyPrefixes,
-                ssrfEndpointDefaultPorts);
+                ssrfEndpointDefaultPorts, mysqlJdbcUrlKeys);
     }
 
     /**
@@ -176,7 +179,17 @@ public final class ConnectorSecuritySurface {
             ports.put(key, defaultPort);
         }
         return new ConnectorSecuritySurface(merged.ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                sensitiveKeys, sensitiveKeyPrefixes, Collections.unmodifiableMap(ports));
+                sensitiveKeys, sensitiveKeyPrefixes, Collections.unmodifiableMap(ports), mysqlJdbcUrlKeys);
+    }
+
+    /**
+     * Declares the connection URL keys in lookup order for the MySQL URL policy on CREATE and ALTER CATALOG.
+     * The first present key is the effective key. When a statement supplies that key, the engine checks
+     * and prepares its value before persisting it. On ALTER, key precedence includes the stored properties.
+     */
+    public ConnectorSecuritySurface withMysqlJdbcUrlKeys(String... keys) {
+        return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
+                sensitiveKeys, sensitiveKeyPrefixes, ssrfEndpointDefaultPorts, List.of(keys));
     }
 
     /** Client default ports for scheme-less endpoint keys; absent keys require an explicit port. */
@@ -192,6 +205,11 @@ public final class ConnectorSecuritySurface {
     /** The jdbc driver_url property keys to check against the operator gate; empty when none. */
     public List<String> jdbcDriverUrlKeys() {
         return jdbcDriverUrlKeys;
+    }
+
+    /** The MySQL policy's connection URL keys in precedence order, empty when not declared. */
+    public List<String> mysqlJdbcUrlKeys() {
+        return mysqlJdbcUrlKeys;
     }
 
     /**

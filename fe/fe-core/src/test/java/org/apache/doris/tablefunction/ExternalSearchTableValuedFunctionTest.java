@@ -295,12 +295,12 @@ public class ExternalSearchTableValuedFunctionTest {
 
     @Test
     public void testATableArgumentCannotSelectAVersionTagOrBranch() {
-        // A search reads the latest version: the selector, not the name, is what the message points at.
+        // Snapshot arguments are connector-specific; selectors cannot be appended to the table name.
         for (String table : new String[] {"ctl.db.t@tag(v1)", "ctl.db.t@branch(dev)", "ctl.db.t FOR VERSION AS OF 2",
                 "ctl.db.t for time as of '2026-09-19 13:06:10'"}) {
             assertRejected(ImmutableMap.of("table", table), ImmutableSet.of(),
-                    "'table' of a search function cannot select a version, tag or branch; it always searches the"
-                            + " latest version");
+                    "'table' must be a fully qualified name without a selector suffix; use the snapshot selector"
+                            + " properties supported by the search function");
         }
         assertRejected(ImmutableMap.of("table", "ctl.db.t extra"), ImmutableSet.of(),
                 "'table' must be a fully qualified catalog.database.table name");

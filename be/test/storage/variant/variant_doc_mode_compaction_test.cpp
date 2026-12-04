@@ -61,6 +61,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 
 #ifndef NDEBUG
@@ -72,6 +73,9 @@ static StorageEngine* engine_ref = nullptr;
 static constexpr int32_t kRowsPerSegment = 400000;
 
 class VariantDocModeCompactionTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         char buffer[MAX_PATH_LEN];
@@ -97,7 +101,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         st = tmp_file_dirs->init();
         ASSERT_TRUE(st.ok()) << st.to_json();
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);

@@ -21,8 +21,10 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
+#include <thread>
 
 #include "common/status.h"
 #include "cpp/sync_point.h"
@@ -124,10 +126,22 @@ TEST_F(CompactionTaskTest, TestSubmitCompactionTask) {
         EXPECT_TRUE(st.ok());
     }
 
-    int executing_task_num =
-            _storage_engine->_compaction_submit_registry.count_executing_cumu_and_base(
-                    _data_dir.get());
-    EXPECT_EQ(executing_task_num, 2);
+    // A pool thread marks its task EXECUTING only after it has picked the task up, which can be
+    // later than the last submit returns (on a busy machine the count right after the loop was
+    // 0), so wait until both threads have started one. Each started task then blocks for 10s in
+    // the sync point above, so the count stays at the pool size, 2, during this wait. Count on a
+    // snapshot, as the compaction scheduler does: the registry's counters do not take its lock.
+    uint32_t executing_task_num = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (true) {
+        executing_task_num = _storage_engine->_compaction_submit_registry.create_snapshot()
+                                     .count_executing_cumu_and_base(_data_dir.get());
+        if (executing_task_num >= 2 || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(executing_task_num, 2U);
 }
 
 TEST_F(CompactionTaskTest, ChangelogCompactionProducerIgnoresCcrSwitch) {

@@ -97,6 +97,9 @@ static void get_missing_and_include_cids(const TabletSchema& schema,
         missing_cids.insert(slot->col_unique_id());
     }
     // insert delete sign column id
+    // Point queries only run on merge-on-write unique key tables, whose tablet schema always has
+    // the hidden delete sign column.
+    DORIS_CHECK_GE(schema.delete_sign_idx(), 0);
     missing_cids.insert(schema.columns()[schema.delete_sign_idx()]->unique_id());
     if (target_rs_column_id == -1) {
         // no row store columns
@@ -188,6 +191,7 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
 
     // get the delete sign idx in block
     if (has_delete_sign) {
+        DORIS_CHECK_GE(schema.delete_sign_idx(), 0);
         _delete_sign_idx = _col_uid_to_idx[schema.columns()[schema.delete_sign_idx()]->unique_id()];
     }
 

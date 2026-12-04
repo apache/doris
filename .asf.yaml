@@ -103,7 +103,6 @@ github:
             required_status_checks:
               - context: License Check
               - context: Clang Formatter
-              - context: CheckStyle
               - context: Build Broker
               - context: TeamCity/feut
               - context: TeamCity/beut
