@@ -89,8 +89,8 @@ public class AddLocalExchange {
     public void addLocalExchange(FragmentIdMapping<DistributedPlan> distributedPlans,
             PlanTranslatorContext context) {
         // Most queries never need this check. Inspect assignments only for a candidate scan fragment.
-        Supplier<Boolean> oneCapableBackend = Suppliers.memoize(() -> allJobsUseOneCapableBackend(distributedPlans,
-                context.getConnectContext()));
+        Supplier<PlanFragment.AdaptiveDecimalBackend> oneCapableBackend = Suppliers.memoize(
+                () -> getAdaptiveDecimalBackend(distributedPlans, context.getConnectContext()));
         for (DistributedPlan plan : distributedPlans.values()) {
             PipelineDistributedPlan pipePlan = (PipelineDistributedPlan) plan;
             List<AssignedJob> jobs = pipePlan.getInstanceJobs();
@@ -101,39 +101,44 @@ public class AddLocalExchange {
                 continue;
             }
             PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
-            context.setBlockAggregationEligible(fragment.getPlanRoot() instanceof AggregationNode
+            PlanNode root = fragment.getPlanRoot();
+            context.setBlockAggregationEligible(root instanceof AggregationNode
                     && jobs.size() == AggregationNode.BLOCK_AGGREGATION_TASKS
-                    && oneCapableBackend.get());
+                    && oneCapableBackend.get() != null);
             context.setCurrentFragmentBucketUpgradeEligible(
                     isBucketUpgradeEligible(pipePlan, maxPerBeInstances, context));
             addLocalExchangeForFragment(fragment, context);
+            if (context.isBlockAggregationEligible() && ((AggregationNode) root).usesAdaptiveDecimalStates()) {
+                fragment.setAdaptiveDecimalBackend(oneCapableBackend.get());
+            }
         }
     }
 
-    private static boolean allJobsUseOneCapableBackend(FragmentIdMapping<DistributedPlan> plans,
-            ConnectContext connect) {
+    private static PlanFragment.AdaptiveDecimalBackend getAdaptiveDecimalBackend(
+            FragmentIdMapping<DistributedPlan> plans, ConnectContext connect) {
         if (connect == null || connect.getEnv() == null || !connect.getEnv().isMaster()) {
-            return false;
+            return null;
         }
         Backend assigned = null;
         for (DistributedPlan plan : plans.values()) {
             for (AssignedJob job : ((PipelineDistributedPlan) plan).getInstanceJobs()) {
                 DistributedPlanWorker worker = job.getAssignedWorker();
                 if (!(worker instanceof BackendWorker)) {
-                    return false;
+                    return null;
                 }
                 if (assigned == null) {
                     assigned = ((BackendWorker) worker).getBackend();
-                    if (assigned.getPipelineExecutorSize() < AggregationNode.BLOCK_AGGREGATION_TASKS
-                            || !assigned.isAdaptiveDecimalAggV1Supported()) {
-                        return false;
-                    }
                 } else if (worker.id() != assigned.getId()) {
-                    return false;
+                    return null;
                 }
             }
         }
-        return assigned != null;
+        if (assigned == null || assigned.getPipelineExecutorSize() < AggregationNode.BLOCK_AGGREGATION_TASKS) {
+            return null;
+        }
+        long epoch = assigned.getProcessEpoch();
+        return assigned.isAdaptiveDecimalAggV1Supported() ? new PlanFragment.AdaptiveDecimalBackend(assigned.getId(),
+                epoch) : null;
     }
 
     /**

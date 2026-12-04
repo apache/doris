@@ -735,7 +735,8 @@ public class StmtExecutor {
                 return;
             } catch (UserException e) {
                 profile.getSummaryProfile().recordFailedAttempt(context.queryId());
-                if (!SystemInfoService.needRetryWithReplan(e.getMessage()) || i == retryTime) {
+                if (i == retryTime || (!(e instanceof Coordinator.AdaptiveDecimalReplanException)
+                        && !SystemInfoService.needRetryWithReplan(e.getMessage()))) {
                     // We have retried internally(in handleQueryWithRetry()) for other kinds of exceptions.
                     // And for error in SystemInfoService.NEED_REPLAN_ERRORS, they are not handled internally but here
                     // so we just handle these errors, and throw exception for other errors.
@@ -1387,9 +1388,9 @@ public class StmtExecutor {
                 break;
             } catch (RpcException | UserException e) {
                 profile.getSummaryProfile().recordFailedAttempt(context.queryId());
-                if (Config.isCloudMode() && SystemInfoService.needRetryWithReplan(e.getMessage())) {
-                    // For errors in SystemInfoService.NEED_REPLAN_ERRORS,
-                    // throw exception directly to trigger a replan retry outside(in StmtExecutor.queryRetry())
+                if (e instanceof Coordinator.AdaptiveDecimalReplanException
+                        || (Config.isCloudMode() && SystemInfoService.needRetryWithReplan(e.getMessage()))) {
+                    // Reusing this plan would dispatch the same incompatible state again.
                     letQueryRetryFinishProfile = isInQueryRetry && e instanceof UserException;
                     throw e;
                 }

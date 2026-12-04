@@ -911,7 +911,7 @@ public class StmtExecutorTest extends TestWithFeService {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"SUCCESS", "EXHAUSTED", "PLANNING_FAILURE", "RPC", "DIRECT",
+    @ValueSource(strings = {"SUCCESS", "EXHAUSTED", "PLANNING_FAILURE", "RPC", "DIRECT", "ADAPTIVE_DECIMAL",
             "FLIGHT_SUCCESS", "FLIGHT_DEFERRED", "FETCH_FAILURE_SAME_ID", "FETCH_FAILURE_NEW_ID", "FETCH_FAILURE_PLANNING"})
     @ResourceLock("global")
     public void testCloudReplanDispatchProfileLifecycle(String outcome) throws Exception {
@@ -950,6 +950,7 @@ public class StmtExecutorTest extends TestWithFeService {
         profile.getSummaryProfile().setQueryBeginTime(context.getStartTime());
         ProfileManager manager = ProfileManager.getInstance();
         boolean fetchFailure = outcome.startsWith("FETCH_FAILURE_");
+        boolean adaptiveDecimal = "ADAPTIVE_DECIMAL".equals(outcome);
         Planner planner = fetchFailure ? Mockito.mock(NereidsPlanner.class) : Mockito.mock(Planner.class);
         SlotReference failedColumn = new SlotReference("abandoned-plan-column-statistics", IntegerType.INSTANCE);
         SlotReference successfulColumn = new SlotReference("successful-plan-column-statistics", IntegerType.INSTANCE);
@@ -1072,6 +1073,9 @@ public class StmtExecutorTest extends TestWithFeService {
                     if (fetchFailure) {
                         return null;
                     }
+                    if (adaptiveDecimal) {
+                        throw new Coordinator.AdaptiveDecimalReplanException(7);
+                    }
                     if ("RPC".equals(outcome)) {
                         throw new RpcException("test-be", SystemInfoService.NO_SCAN_NODE_BACKEND_AVAILABLE_MSG);
                     }
@@ -1095,10 +1099,10 @@ public class StmtExecutorTest extends TestWithFeService {
 
         try (MockedStatic<EnvFactory> factories = Mockito.mockStatic(EnvFactory.class)) {
             factories.when(EnvFactory::getInstance).thenReturn(factory);
-            Config.cloud_unique_id = "profile-replan-test";
+            Config.cloud_unique_id = adaptiveDecimal ? "" : "profile-replan-test";
             Config.max_query_retry_time = "EXHAUSTED".equals(outcome) ? 0 : 1;
             context.setThreadLocalInfo();
-            if ("SUCCESS".equals(outcome) || flight
+            if ("SUCCESS".equals(outcome) || adaptiveDecimal || flight
                     || (fetchFailure && !"FETCH_FAILURE_PLANNING".equals(outcome))) {
                 executor.queryRetry(firstQueryId);
                 Assertions.assertEquals(2, attempts.get());

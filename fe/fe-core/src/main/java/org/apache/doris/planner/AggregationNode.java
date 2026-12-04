@@ -291,6 +291,11 @@ public class AggregationNode extends PlanNode {
         return isColocate;
     }
 
+    boolean usesAdaptiveDecimalStates() {
+        return adaptiveDecimalStates && aggInfo.getMaterializedAggregateExprs().stream()
+                .anyMatch(AggregationNode::usesDecimal128Accumulator);
+    }
+
     public void setPartialAggEstimates(double groups, double inputRows) {
         estimatedGroupsForLocalExchange = groups;
         estimatedInputRowsForLocalExchange = inputRows;

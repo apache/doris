@@ -102,6 +102,19 @@ public class PlanFragment extends TreeNode<PlanFragment> {
 
     // root of plan tree executed by this fragment
     private PlanNode planRoot;
+    private AdaptiveDecimalBackend adaptiveDecimalBackend;
+
+    // Only a fragment that actually emits adaptive Decimal states needs a dispatch-time capability check.
+    public record AdaptiveDecimalBackend(long id, long processEpoch) {
+    }
+
+    void setAdaptiveDecimalBackend(AdaptiveDecimalBackend backend) {
+        adaptiveDecimalBackend = backend;
+    }
+
+    public AdaptiveDecimalBackend getAdaptiveDecimalBackend() {
+        return adaptiveDecimalBackend;
+    }
 
     // exchange node which this fragment sends its output to
     private ExchangeNode destNode;
