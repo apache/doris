@@ -19,6 +19,7 @@ package org.apache.doris.planner;
 
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.UserException;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -30,9 +31,11 @@ import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertCommandContext;
 import org.apache.doris.nereids.trees.plans.commands.insert.PluginDrivenInsertCommandContext;
+import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TFileFormatType;
@@ -271,6 +274,15 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
         @Override
         public boolean isWritesDataFiles() {
             return writesDataFiles;
+        }
+
+        @Override
+        public Set<String> getBackendCapabilities() {
+            try {
+                return Backend.commonConnectorCapabilities(FederationBackendPolicy.getQueryAvailableBackends());
+            } catch (UserException e) {
+                throw new IllegalStateException("Cannot resolve write backend capabilities", e);
+            }
         }
 
         @Override

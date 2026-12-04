@@ -33,7 +33,6 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
 
 /** Portable table metadata pinned by FE for Paimon readers and writers. */
@@ -66,7 +65,7 @@ public final class PaimonTableDescriptor {
         result.setDatabaseName(database);
         result.setTableName(name);
         result.setBranch(CoreOptions.branch(schema.options()));
-        result.setStorageOptions(normalizeStorage(location, storageOptions));
+        result.setStorageOptions(new HashMap<>(storageOptions));
         return result;
     }
 
@@ -106,44 +105,4 @@ public final class PaimonTableDescriptor {
         return result;
     }
 
-    static Map<String, String> normalizeStorage(String location, Map<String, String> original) {
-        Map<String, String> result = new HashMap<>(original);
-        int separator = location.indexOf("://");
-        String scheme = separator < 0 ? "" : location.substring(0, separator).toLowerCase(Locale.ROOT);
-        if (scheme.equals("oss")) {
-            copyIfMissing(result, "AWS_ENDPOINT", "fs.oss.endpoint");
-            copyIfMissing(result, "AWS_ACCESS_KEY", "fs.oss.accessKeyId");
-            copyIfMissing(result, "AWS_SECRET_KEY", "fs.oss.accessKeySecret");
-            copyIfMissing(result, "AWS_TOKEN", "fs.oss.securityToken");
-            return result;
-        }
-        if (!scheme.equals("s3") && !scheme.equals("s3a")) {
-            return result;
-        }
-        String[][] aliases = {
-                {"AWS_ACCESS_KEY", "s3.access-key"}, {"AWS_SECRET_KEY", "s3.secret-key"},
-                {"AWS_TOKEN", "s3.session.token"}, {"AWS_ENDPOINT", "s3.endpoint"},
-                {"AWS_REGION", "s3.region"}, {"use_path_style", "s3.path-style-access"},
-                {"fs.s3a.access.key", "s3.access-key"}, {"fs.s3a.secret.key", "s3.secret-key"},
-                {"fs.s3a.endpoint.region", "s3.region"},
-                {"AWS_ROLE_ARN", "s3.assumed.role.arn"}, {"AWS_EXTERNAL_ID", "s3.assumed.role.externalId"},
-                {"fs.oss.accessKeyId", "s3.access-key"}, {"fs.oss.accessKeySecret", "s3.secret-key"},
-                {"fs.oss.sessionToken", "s3.session.token"}, {"fs.oss.endpoint", "s3.endpoint"},
-                {"fs.oss.region", "s3.region"}
-        };
-        for (String[] alias : aliases) {
-            copyIfMissing(result, alias[0], alias[1]);
-        }
-        if ("ANONYMOUS".equals(original.get("AWS_CREDENTIALS_PROVIDER_TYPE"))) {
-            result.put("s3.anonymous", "true");
-        }
-        return result;
-    }
-
-    private static void copyIfMissing(Map<String, String> options, String source, String target) {
-        String value = options.get(source);
-        if (value != null && !value.isEmpty()) {
-            options.putIfAbsent(target, value);
-        }
-    }
 }

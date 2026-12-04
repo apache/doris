@@ -22,10 +22,13 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorWriteDistribution;
+import org.apache.doris.thrift.TPaimonTableSink;
+import org.apache.doris.thrift.TPaimonWriteBackendType;
 import org.apache.doris.thrift.TPaimonWriteMode;
 
 import org.apache.paimon.CoreOptions;
@@ -39,6 +42,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -46,6 +50,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class PaimonWritePlanProviderTest {
@@ -84,6 +89,59 @@ public class PaimonWritePlanProviderTest {
                 new PropertySession(Collections.singletonMap("enable_paimon_write_char_padding", "false"))));
         Assertions.assertTrue(PaimonWritePlanProvider.charPaddingEnabled(
                 new PropertySession(Collections.emptyMap())));
+    }
+
+    @Test
+    public void planChoosesJniBeforeInputWhenWriterCapabilityIsUnknown(@TempDir java.nio.file.Path warehouse) {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new Path(warehouse.toUri()), new TableSchema(0,
+                        Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT())),
+                        0, Collections.emptyList(), Collections.emptyList(),
+                        Collections.singletonMap("bucket", "-1"), null));
+        PaimonTableHandle tableHandle = new PaimonTableHandle("db", "t",
+                Collections.emptyList(), Collections.emptyList());
+        tableHandle.setPaimonTable(table);
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        PaimonWritePlanProvider provider = new PaimonWritePlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps(), context);
+        for (boolean supported : new boolean[] {false, true}) {
+            PropertySession session = new PropertySession(Collections.emptyMap());
+            session.transaction = new PaimonConnectorTransaction(12345, context);
+            ConnectorWriteHandle handle = new ConnectorWriteHandle() {
+                @Override
+                public ConnectorTableHandle getTableHandle() {
+                    return tableHandle;
+                }
+
+                @Override
+                public List<ConnectorColumn> getColumns() {
+                    return columns("id");
+                }
+
+                @Override
+                public boolean isOverwrite() {
+                    return false;
+                }
+
+                @Override
+                public Map<String, String> getStaticPartitionSpec() {
+                    return Collections.emptyMap();
+                }
+
+                @Override
+                public Set<String> getBackendCapabilities() {
+                    return supported ? Collections.singleton(PaimonWritePlanProvider.BACKEND_CAPABILITY)
+                            : Collections.emptySet();
+                }
+            };
+            TPaimonTableSink sink = provider.planWrite(session, handle).getDataSink().getPaimonTableSink();
+            Assertions.assertEquals(supported ? TPaimonWriteBackendType.FFI : TPaimonWriteBackendType.JNI,
+                    sink.getBackendType());
+            Assertions.assertEquals(supported ? "supported_append" : "backend_capability",
+                    sink.getBackendSelectionReason());
+            Assertions.assertEquals(table.location().toString(), sink.getTableDesc().getTablePath());
+            Assertions.assertFalse(table.latestSnapshot().isPresent(), "planning must not consume or publish input");
+        }
     }
 
     @Test
@@ -450,9 +508,15 @@ public class PaimonWritePlanProviderTest {
     /** A session holding boolean session variables, read as ConnectorSessionImpl reads them. */
     private static final class PropertySession implements ConnectorSession {
         private final Map<String, String> properties;
+        private ConnectorTransaction transaction;
 
         PropertySession(Map<String, String> properties) {
             this.properties = properties;
+        }
+
+        @Override
+        public Optional<ConnectorTransaction> getCurrentTransaction() {
+            return Optional.ofNullable(transaction);
         }
 
         @Override

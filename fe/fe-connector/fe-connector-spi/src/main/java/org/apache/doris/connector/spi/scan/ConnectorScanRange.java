@@ -18,6 +18,7 @@
 package org.apache.doris.connector.spi.scan;
 
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import java.io.Serializable;
@@ -209,6 +210,12 @@ public interface ConnectorScanRange extends Serializable {
      */
     default boolean isSingleUse() {
         return false;
+    }
+
+    /** Populates range data and any shared scan parameters required by this range. */
+    default void populateRangeParams(TTableFormatFileDesc formatDesc,
+            TFileRangeDesc rangeDesc, TFileScanRangeParams scanParams) {
+        populateRangeParams(formatDesc, rangeDesc);
     }
 
     /**
