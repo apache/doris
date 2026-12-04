@@ -3386,7 +3386,8 @@ void testCompactionJobWithMoWTest(int lock_version) {
         std::unique_ptr<Transaction> txn;
         ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
         std::string key1 = meta_rowset_key({instance_id, tablet_id, 1});
-        std::string key2 = meta_rowset_key({instance_id, tablet_id, 10001});
+        // The generated rowsets can extend past the random start-version range.
+        std::string key2 = meta_rowset_key({instance_id, tablet_id, INT64_MAX});
         txn->remove(key1, key2);
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
     };
