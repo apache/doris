@@ -29,6 +29,15 @@
 
 namespace doris {
 
+TEST(JniConnectorTest, PartialOpenDoesNotRunJavaFinalization) {
+    JniConnector connector("unused", {});
+    EXPECT_FALSE(connector._scanner_opened);
+    // No Java object or JVM: any attempted finalization would fail.
+    EXPECT_TRUE(connector.close().ok());
+    EXPECT_TRUE(connector._closed);
+    EXPECT_TRUE(connector.close().ok());
+}
+
 TEST(JniConnectorTest, TimestampNsPreservesSignedValuesAndBatchOffsets) {
     auto type = make_nullable(std::make_shared<DataTypeTimeStampNs>());
     EXPECT_EQ(JniConnector::get_jni_type(type), "timestamp_ns");
