@@ -625,6 +625,7 @@ public class MTMVTest {
         Assertions.assertEquals(expected, follower.getIvmRefreshMetricValues());
 
         MTMV promoted = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(follower), MTMV.class);
+        Assertions.assertEquals(expected, promoted.getIvmRefreshMetricValues());
         MTMVTask next = endedTask(promoted, TaskStatus.FAILED, IvmRefreshMethod.NONE, null, null);
         withMockedEditLog(Lists.newArrayList(),
                 () -> Assertions.assertTrue(promoted.addTaskResult(taskResult(promoted, next), false)));

@@ -68,7 +68,7 @@ final class IvmRefreshSnapshotMetrics {
                     values.rebuildDurationMs() / 1000.0);
         }
         for (ChangelogMonitorSnapshot.IvmRefresh refresh : refreshes) {
-            visit(visitor, baseLabels(refresh), "ivm_refresh_rows_total", MetricType.COUNTER, MetricUnit.NOUNIT,
+            visit(visitor, baseLabels(refresh), "ivm_refresh_rows_total", MetricType.COUNTER, MetricUnit.ROWS,
                     "Total committed loaded rows written across accepted refresh results of this IVM "
                             + "materialized view",
                     refresh.values().refreshRows());

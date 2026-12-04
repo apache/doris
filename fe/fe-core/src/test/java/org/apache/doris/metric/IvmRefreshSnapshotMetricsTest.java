@@ -71,5 +71,7 @@ class IvmRefreshSnapshotMetricsTest {
         Assertions.assertEquals(20, samples.size());
         Assertions.assertEquals(mvName,
                 samples.get(0).getAsJsonObject().getAsJsonObject("tags").get("mv_name").getAsString());
+        Assertions.assertEquals("rows",
+                samples.get(samples.size() - 1).getAsJsonObject().get("unit").getAsString());
     }
 }
