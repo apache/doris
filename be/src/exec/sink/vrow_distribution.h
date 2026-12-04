@@ -133,11 +133,14 @@ public:
 
     Status open(RowDescriptor* output_row_desc) {
         if (_vpartition->is_auto_partition()) {
-            const bool use_utc = _use_utc_partition_boundaries();
+            _use_utc_boundaries = _use_utc_partition_boundaries();
             auto [part_ctxs, part_funcs] = _get_partition_function();
+            _is_timestamptz_auto_range =
+                    part_funcs.front()->data_type()->get_primitive_type() == TYPE_TIMESTAMPTZ &&
+                    part_funcs.front()->fn().name.function_name == "date_trunc";
             for (auto part_ctx : part_ctxs) {
                 RETURN_IF_ERROR(part_ctx->prepare(_state, *output_row_desc));
-                part_ctx->set_auto_partition_boundary_context(use_utc);
+                part_ctx->set_auto_partition_boundary_context(_use_utc_boundaries);
                 RETURN_IF_ERROR(part_ctx->open(_state));
             }
         }
@@ -233,6 +236,9 @@ private:
     int _batch_size = 0;
 
     // for auto partitions
+    // Expression evaluation and request formatting must use the same mode for the whole load.
+    bool _use_utc_boundaries = false;
+    bool _is_timestamptz_auto_range = false;
     std::vector<std::vector<TNullableStringLiteral>> _partitions_need_create;
     size_t _batching_rows = 0, _batching_bytes = 0;
     std::unordered_set<std::vector<TNullableStringLiteral>, NullableStringListHash> _deduper;

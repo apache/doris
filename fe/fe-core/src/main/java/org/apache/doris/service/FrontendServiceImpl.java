@@ -150,6 +150,7 @@ import org.apache.doris.statistics.query.QueryStats;
 import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
+import org.apache.doris.system.HeartbeatFlags;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.tablefunction.MetadataGenerator;
 import org.apache.doris.thrift.FrontendService;
@@ -392,6 +393,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     private MasterImpl masterImpl;
     private ExecuteEnv exeEnv;
+    private final HeartbeatFlags heartbeatFlags = new HeartbeatFlags();
     // key is txn id,value is index of plan fragment instance, it's used by multi
     // table request plan
     private ConcurrentHashMap<Long, AtomicInteger> multiTableFragmentInstanceIdIndexMap =
@@ -2612,6 +2614,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             result.setMasterAddress(new TNetworkAddress(Env.getCurrentEnv().getMasterHost(),
                     Env.getCurrentEnv().getMasterRpcPort()));
+            // An upgraded Follower can redirect to an old Master. Only the successful
+            // Master response can establish the destination's partition boundary mode.
+            if (status.getStatusCode() == TStatusCode.OK) {
+                result.setHeartbeatFlags(heartbeatFlags.getHeartbeatFlags());
+            }
         } catch (AuthenticationException e) {
             status.setStatusCode(TStatusCode.NOT_AUTHORIZED);
             status.addToErrorMsgs(e.getMessage());

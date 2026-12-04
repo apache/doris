@@ -1997,6 +1997,8 @@ struct TMasterAddressRequest {
 struct TMasterAddressResult {
     1: optional Status.TStatus status
     2: optional Types.TNetworkAddress master_address
+    // Capabilities of the responding Master, present only on a successful Master response.
+    3: optional i64 heartbeat_flags = 0
 }
 
 struct TSyncCloudTabletStatsRequest {

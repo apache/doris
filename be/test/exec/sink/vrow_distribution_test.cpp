@@ -268,7 +268,37 @@ TEST(VRowDistributionTest, TimestampTzRangeRequestsFollowMasterBoundaryMode) {
         ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
         EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
                   flags == 0 ? "2024-01-05 00:00:00.000000+08:00"
-                             : "2024-01-04 08:00:00.000000+08:00");
+                             : "2024-01-04 00:00:00.000000+00:00");
+    }
+}
+
+TEST(VRowDistributionTest, TimestampTzRangeSerializesYearZeroBoundary) {
+    for (int64_t flags :
+         {int64_t {0}, g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT}) {
+        OperatorContext ctx;
+        ctx.state.set_timezone("-08:00");
+        TOlapTableSchemaParam schema;
+        TTupleId tuple_id = 0;
+        int64_t index_id = 0;
+        _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+        auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                     schema.slot_descs[0].id);
+        partition.partitions.clear();
+        partition.__set_partition_function_exprs(
+                {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+        auto h = _build_vrow_distribution_harness(
+                ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1,
+                &_noop_create_partition_callback, nullptr, flags);
+        auto input = _timestamp_tz_block({make_timestamptz(0, 1, 1, 12, 0, 0, 0)});
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
+        EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
+                  flags == 0 ? "0000-01-01 00:00:00.000000-08:00"
+                             : "0000-01-01 00:00:00.000000+00:00");
     }
 }
 
@@ -328,6 +358,64 @@ TEST(VRowDistributionTest, RemoteMasterDoesNotUseLocalHeartbeatFlags) {
             &_noop_create_partition_callback, nullptr,
             g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT);
     EXPECT_FALSE(h->row_distribution._use_utc_partition_boundaries());
+}
+
+TEST(VRowDistributionTest, RemoteMasterUtcBoundaryContainsDstFallbackRow) {
+    OperatorContext ctx;
+    ctx.state.set_timezone("America/New_York");
+    TOlapTableSchemaParam schema;
+    TTupleId tuple_id = 0;
+    int64_t index_id = 0;
+    _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+    auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                 schema.slot_descs[0].id);
+    auto created = partition.partitions[0];
+    created.__set_start_keys({_timestamp_tz_literal("2024-11-04 00:00:00+00:00")});
+    created.__set_end_keys({_timestamp_tz_literal("2024-11-05 00:00:00+00:00")});
+    partition.partitions.clear();
+    partition.__set_partition_function_exprs(
+            {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+    TNetworkAddress remote;
+    remote.__set_hostname("remote-master");
+    remote.__set_port(9020);
+    partition.__set_master_address(remote);
+    partition.__set_master_heartbeat_flags(
+            g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT);
+    // The local Master is still old; only the destination's capability selects UTC.
+    auto h = _build_vrow_distribution_harness(ctx, schema, partition,
+                                              sink_test_utils::build_location_param(), tuple_id, 1);
+    EXPECT_TRUE(h->row_distribution._use_utc_partition_boundaries());
+    // Nov 3 23:30 EST is Nov 4 04:30 UTC. The legacy local floor plus one UTC day
+    // ends at Nov 4 04:00 UTC, so it cannot contain this row after the fall-back.
+    auto input = _timestamp_tz_block({make_timestamptz(2024, 11, 4, 4, 30, 0, 0)});
+    std::shared_ptr<Block> converted;
+    std::vector<RowPartTabletIds> rows;
+    int64_t count = input.rows();
+    auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
+    EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
+              "2024-11-04 00:00:00.000000+00:00");
+    config::enable_debug_points = true;
+    DebugPoints::instance()->clear();
+    std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
+            [&](TCreatePartitionRequest*, TCreatePartitionResult* result) {
+                result->status.__set_status_code(TStatusCode::OK);
+                result->__set_partitions({created});
+            };
+    DebugPoints::instance()->add_with_callback(
+            "VRowDistribution.automatic_create_partition.inject_result", create);
+    status = h->row_distribution.automatic_create_partition();
+    EXPECT_TRUE(status.ok()) << status;
+    DebugPoints::instance()->clear();
+    config::enable_debug_points = false;
+    h->row_distribution._deal_batched = true;
+    count = input.rows();
+    status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows.size(), 1);
+    ASSERT_EQ(rows[0].partition_ids.size(), 1);
+    EXPECT_EQ(rows[0].partition_ids[0], created.id);
 }
 
 TEST(VRowDistributionTest, GenerateRowsDistributionNonAutoPartitionBasic) {
@@ -654,6 +742,64 @@ TEST(VRowDistributionTest, ReusedPartitionsStillRequireOverwriteReplacement) {
     EXPECT_TRUE(h->vpartition->find_partition(&block, 0, partition));
     EXPECT_EQ(partition->id, replacement.id);
     EXPECT_FALSE(h->row_distribution._new_partition_ids.contains(original.id));
+    DebugPoints::instance()->clear();
+    config::enable_debug_points = false;
+}
+
+TEST(VRowDistributionTest, SuccessiveResponsesDoNotAddTheSamePartitionTwice) {
+    OperatorContext ctx;
+    TOlapTableSchemaParam schema;
+    TTupleId tuple_id = 0;
+    int64_t index_id = 0;
+    sink_test_utils::build_desc_tbl_and_schema(ctx, schema, tuple_id, index_id, false);
+    auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                 schema.slot_descs[0].id);
+    std::vector<TOlapTablePartition> returned;
+    for (int i = 0; i < 3; ++i) {
+        auto part = partition.partitions[0];
+        part.id = i + 1;
+        part.__set_start_keys({sink_test_utils::make_int_literal(i * 10)});
+        part.__set_end_keys({sink_test_utils::make_int_literal((i + 1) * 10)});
+        part.indexes[0].tablets = {(i + 1) * 100};
+        returned.push_back(part);
+    }
+    partition.partitions.clear();
+    int callbacks = 0;
+    std::function<Status(TCreatePartitionResult*)> callback = [&](TCreatePartitionResult* result) {
+        std::vector<int64_t> ids;
+        for (const auto& part : result->partitions) {
+            ids.push_back(part.id);
+        }
+        EXPECT_EQ(ids,
+                  callbacks++ == 0 ? (std::vector<int64_t> {1, 2}) : (std::vector<int64_t> {3}));
+        return Status::OK();
+    };
+    auto h = _build_vrow_distribution_harness(ctx, schema, partition,
+                                              sink_test_utils::build_location_param(), tuple_id, 1,
+                                              &_delegated_create_partition_callback, &callback);
+    config::enable_debug_points = true;
+    DebugPoints::instance()->clear();
+    int requests = 0;
+    std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
+            [&](TCreatePartitionRequest*, TCreatePartitionResult* result) {
+                result->status.__set_status_code(TStatusCode::OK);
+                result->__set_partitions(
+                        requests++ == 0
+                                ? std::vector<TOlapTablePartition> {returned[0], returned[1]}
+                                : std::vector<TOlapTablePartition> {returned[1], returned[2]});
+            };
+    DebugPoints::instance()->add_with_callback(
+            "VRowDistribution.automatic_create_partition.inject_result", create);
+    auto status = h->row_distribution.automatic_create_partition();
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(h->vpartition->get_partitions().size(), 2);
+    const auto first_key_rows = h->vpartition->_partition_block.rows();
+    status = h->row_distribution.automatic_create_partition();
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(callbacks, 2);
+    EXPECT_EQ(h->vpartition->get_partitions().size(), 3);
+    // Each new RANGE adds two endpoint rows; the reused middle range adds none.
+    EXPECT_EQ(h->vpartition->_partition_block.rows(), first_key_rows + 2);
     DebugPoints::instance()->clear();
     config::enable_debug_points = false;
 }
