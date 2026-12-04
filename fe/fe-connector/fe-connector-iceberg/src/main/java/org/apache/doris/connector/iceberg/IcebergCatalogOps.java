@@ -41,11 +41,14 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.catalog.ViewCatalog;
+import org.apache.iceberg.exceptions.ForbiddenException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Term;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.jdbc.JdbcCatalog;
+import org.apache.iceberg.rest.RESTCatalogProperties;
+import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.view.View;
@@ -67,7 +70,6 @@ import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 /**
  * Injection seam over the remote Iceberg {@link Catalog} calls.
@@ -291,6 +293,8 @@ public interface IcebergCatalogOps {
         private final boolean nestedNamespaceEnabled;
         private final boolean viewEnabled;
         private final Optional<String> externalCatalogName;
+        private final String restNamespaceSeparator;
+        private final boolean namespaceListSupported;
         private final Function<Table, Runnable> tableCleanup;
 
         public CatalogBackedIcebergCatalogOps(Catalog catalog) {
@@ -318,12 +322,21 @@ public interface IcebergCatalogOps {
         public CatalogBackedIcebergCatalogOps(Catalog catalog, ViewCatalog viewCatalog, boolean restFlavor,
                 boolean nestedNamespaceEnabled, boolean viewEnabled, Optional<String> externalCatalogName,
                 Function<Table, Runnable> tableCleanup) {
+            this(catalog, viewCatalog, restFlavor, nestedNamespaceEnabled, viewEnabled, externalCatalogName,
+                    RESTCatalogProperties.NAMESPACE_SEPARATOR_DEFAULT, true, tableCleanup);
+        }
+
+        CatalogBackedIcebergCatalogOps(Catalog catalog, ViewCatalog viewCatalog, boolean restFlavor,
+                boolean nestedNamespaceEnabled, boolean viewEnabled, Optional<String> externalCatalogName,
+                String restNamespaceSeparator, boolean namespaceListSupported, Function<Table, Runnable> tableCleanup) {
             this.catalog = catalog;
             this.viewCatalog = viewCatalog;
             this.restFlavor = restFlavor;
             this.nestedNamespaceEnabled = nestedNamespaceEnabled;
             this.viewEnabled = viewEnabled;
             this.externalCatalogName = externalCatalogName;
+            this.restNamespaceSeparator = restNamespaceSeparator;
+            this.namespaceListSupported = namespaceListSupported;
             this.tableCleanup = tableCleanup;
         }
 
@@ -336,12 +349,21 @@ public interface IcebergCatalogOps {
             SupportsNamespaces nsCatalog = (SupportsNamespaces) catalog;
             Namespace root = rootNamespace();
             try {
+                if (!canListNamespaceExactly(root)) {
+                    throw new DorisConnectorException("Iceberg REST LIST cannot address configured root namespace "
+                            + Arrays.toString(root.levels()) + " with namespace-separator=" + restNamespaceSeparator);
+                }
+                List<Namespace> children = nsCatalog.listNamespaces(root);
                 if (!usesNestedNamespaces()) {
-                    return nsCatalog.listNamespaces(root).stream()
+                    return children.stream()
+                            .filter(child -> !restFlavor || root.isEmpty() || isDirectChild(root, child))
                             .map(namespace -> namespace.level(namespace.length() - 1))
                             .collect(Collectors.toList());
                 }
-                return toNestedDatabaseNames(listNestedNamespaces(nsCatalog, nsCatalog.listNamespaces(root)));
+                List<Namespace> namespaces = new ArrayList<>();
+                Set<Namespace> unlisted = new LinkedHashSet<>();
+                collectNestedNamespaces(nsCatalog, root, children, namespaces, unlisted);
+                return toNestedDatabaseNames(nsCatalog, namespaces, unlisted);
             } catch (NoSuchNamespaceException e) {
                 // Hadoop creates the warehouse lazily with the first namespace. Its absent implicit
                 // root is an empty catalog, unlike a missing named or REST root; I/O errors still fail.
@@ -352,13 +374,42 @@ public interface IcebergCatalogOps {
             }
         }
 
-        /** Collects structured namespaces in discovery order: each child followed by its descendants. */
-        private List<Namespace> listNestedNamespaces(SupportsNamespaces nsCatalog, List<Namespace> children) {
-            return children.stream()
-                    .flatMap(child -> listNamespacesIfPresent(nsCatalog, child).stream()
-                            .flatMap(grandchildren -> Stream.concat(
-                                    Stream.of(child), listNestedNamespaces(nsCatalog, grandchildren).stream())))
-                    .collect(Collectors.toList());
+        private void collectNestedNamespaces(SupportsNamespaces nsCatalog, Namespace parent,
+                List<Namespace> children, List<Namespace> namespaces, Set<Namespace> unlisted) {
+            for (Namespace child : children) {
+                if (externalCatalogName.isPresent() && !isDirectChild(parent, child)) {
+                    continue;
+                }
+                if (externalCatalogName.isPresent() && !canListNamespaceExactly(child)) {
+                    // The parent LIST identifies this child, but its own LIST would address a different namespace.
+                    if (namespaceExistsForDiscovery(nsCatalog, child)) {
+                        namespaces.add(child);
+                        unlisted.add(child);
+                    }
+                    continue;
+                }
+                listNamespacesIfPresent(nsCatalog, child).ifPresent(grandchildren -> {
+                    namespaces.add(child);
+                    collectNestedNamespaces(nsCatalog, child, grandchildren, namespaces, unlisted);
+                });
+            }
+        }
+
+        private boolean canListNamespaceExactly(Namespace namespace) {
+            if (!restFlavor || namespace.isEmpty()) {
+                return true;
+            }
+            return namespace.equals(RESTUtil.namespaceFromQueryParam(
+                    RESTUtil.namespaceToQueryParam(namespace, restNamespaceSeparator), restNamespaceSeparator));
+        }
+
+        private boolean namespaceExistsForDiscovery(SupportsNamespaces nsCatalog, Namespace namespace) {
+            try {
+                return nsCatalog.namespaceExists(namespace);
+            } catch (ForbiddenException | UnsupportedOperationException unavailable) {
+                // The parent LIST already reported this child. Exact metadata is optional for discovery.
+                return true;
+            }
         }
 
         private Optional<List<Namespace>> listNamespacesIfPresent(SupportsNamespaces nsCatalog, Namespace namespace) {
@@ -374,9 +425,14 @@ public interface IcebergCatalogOps {
             return restFlavor && nestedNamespaceEnabled;
         }
 
-        private List<String> toNestedDatabaseNames(List<Namespace> namespaces) {
+        private List<String> toNestedDatabaseNames(SupportsNamespaces nsCatalog, List<Namespace> namespaces,
+                Set<Namespace> unlisted) {
             Set<String> unrepresentableNames = new HashSet<>();
             if (externalCatalogName.isPresent()) {
+                for (Namespace namespace : unlisted) {
+                    LOG.warn("Cannot list descendants of Iceberg namespace {} with namespace-separator={}",
+                            Arrays.toString(namespace.levels()), restNamespaceSeparator);
+                }
                 // A dotted child level aliases a different hierarchy, even if that hierarchy also exists.
                 for (Namespace namespace : namespaces) {
                     if (hasDottedChildLevel(namespace)) {
@@ -389,7 +445,25 @@ public interface IcebergCatalogOps {
             return namespaces.stream()
                     .map(Namespace::toString)
                     .filter(name -> !unrepresentableNames.contains(name))
+                    .filter(name -> !hasUnlistedNamespaceAlias(nsCatalog, unlisted, name))
                     .collect(Collectors.toList());
+        }
+
+        private boolean hasUnlistedNamespaceAlias(SupportsNamespaces nsCatalog, Set<Namespace> unlisted, String name) {
+            for (Namespace parent : unlisted) {
+                String prefix = parent + ".";
+                if (name.startsWith(prefix)) {
+                    try {
+                        if (existsNamespaceWithSuffix(nsCatalog, parent, name.substring(prefix.length()))) {
+                            return true;
+                        }
+                    } catch (ForbiddenException | UnsupportedOperationException unavailable) {
+                        // Without an exact lookup, discovery cannot safely publish names under this prefix.
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private static boolean hasDottedChildLevel(Namespace namespace) {
@@ -407,6 +481,11 @@ public interface IcebergCatalogOps {
             // A single child level has no alternative split after the configured root.
             if (!usesNestedNamespaces() || !externalCatalogName.isPresent() || namespace.length() <= 2) {
                 return false;
+            }
+            // A separator inside any canonical level also makes LIST of that prefix lossy.
+            // The SDK returns an empty list without consulting the server if LIST was not advertised.
+            if (!namespaceListSupported || !canListNamespaceExactly(namespace)) {
+                return hasDottedNamespaceAliasByExactPath(nsCatalog, namespace);
             }
             Namespace root = rootNamespace();
             // A missing root cannot contain an alias. The backend can still create the missing parents.
@@ -478,6 +557,11 @@ public interface IcebergCatalogOps {
         }
 
         private boolean existsListedNamespaceWithSuffix(SupportsNamespaces nsCatalog, Namespace parent, String suffix) {
+            if (!canListNamespaceExactly(parent)) {
+                throw new DorisConnectorException("Cannot check Iceberg namespace " + parent + "." + suffix
+                        + " for ambiguity: REST LIST cannot address " + Arrays.toString(parent.levels())
+                        + " with namespace-separator=" + restNamespaceSeparator);
+            }
             for (Namespace child : listNamespacesIfPresent(nsCatalog, parent).orElseGet(Collections::emptyList)) {
                 if (!isDirectChild(parent, child)) {
                     continue;
@@ -486,6 +570,24 @@ public interface IcebergCatalogOps {
                 if (suffix.equals(level) || (suffix.startsWith(level + ".")
                         && existsListedNamespaceWithSuffix(nsCatalog, child, suffix.substring(level.length() + 1)))) {
                     return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean hasDottedNamespaceAliasByExactPath(SupportsNamespaces nsCatalog, Namespace namespace) {
+            String[] levels = namespace.levels();
+            // Choose the first merged level of an alternative spelling. Before it, all levels are canonical.
+            for (int start = 1; start < levels.length - 1; start++) {
+                Namespace parent = Namespace.of(Arrays.copyOf(levels, start));
+                for (int end = start + 2; end <= levels.length; end++) {
+                    Namespace alias = appendNamespaceLevel(parent, String.join(".", Arrays.copyOfRange(levels, start,
+                            end)));
+                    if (nsCatalog.namespaceExists(alias) && (end == levels.length
+                            || existsNamespaceWithSuffix(nsCatalog, alias,
+                                    String.join(".", Arrays.copyOfRange(levels, end, levels.length))))) {
+                        return true;
+                    }
                 }
             }
             return false;
@@ -609,7 +711,15 @@ public interface IcebergCatalogOps {
         public void createDatabase(String dbName, Map<String, String> properties) {
             SupportsNamespaces nsCatalog = requireNamespaces();
             Namespace namespace = toNamespace(dbName);
-            if (hasDottedNamespaceAlias(nsCatalog, namespace, true)) {
+            boolean ambiguous;
+            try {
+                ambiguous = hasDottedNamespaceAlias(nsCatalog, namespace, true);
+            } catch (ForbiddenException forbidden) {
+                // Creating in a child does not require permission to list the configured root on all REST servers.
+                // Probe the possible aliases using exact paths and the same catalog identity before the write.
+                ambiguous = hasDottedNamespaceAliasByExactPath(nsCatalog, namespace);
+            }
+            if (ambiguous) {
                 throw new DorisConnectorException("Iceberg database '" + dbName
                         + "' is ambiguous because a namespace with a literal dot in a child level has the same name");
             }

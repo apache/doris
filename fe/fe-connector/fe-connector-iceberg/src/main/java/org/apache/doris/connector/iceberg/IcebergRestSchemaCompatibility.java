@@ -22,7 +22,10 @@ import com.fasterxml.jackson.annotation.PropertyAccessor;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.JsonFactoryBuilder;
 import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonDeserializer;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.JsonSerializer;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -36,10 +39,13 @@ import org.apache.iceberg.rest.RESTSerializers;
 import org.apache.iceberg.rest.requests.CommitTransactionRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
 import org.apache.iceberg.rest.requests.UpdateTableRequestParser;
+import org.apache.iceberg.rest.responses.ConfigResponse;
+import org.apache.iceberg.rest.responses.ConfigResponseParser;
 import org.apache.iceberg.util.JsonUtil;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.function.Consumer;
 
 /** Preserves the assigned field ID high-water mark for Iceberg 1.6 REST servers. */
 final class IcebergRestSchemaCompatibility {
@@ -47,6 +53,10 @@ final class IcebergRestSchemaCompatibility {
     }
 
     static ObjectMapper objectMapper() {
+        return objectMapper(response -> { });
+    }
+
+    static ObjectMapper objectMapper(Consumer<ConfigResponse> configObserver) {
         // Match the SDK's package-private RESTObjectMapper, including all request/response codecs.
         ObjectMapper mapper = new ObjectMapper(new JsonFactoryBuilder()
                 .configure(JsonFactory.Feature.INTERN_FIELD_NAMES, false)
@@ -59,6 +69,16 @@ final class IcebergRestSchemaCompatibility {
         module.addSerializer(UpdateTableRequest.class, new UpdateTableSerializer());
         // The SDK transaction serializer invokes UpdateTableRequestParser directly, bypassing Jackson codecs.
         module.addSerializer(CommitTransactionRequest.class, new CommitTransactionSerializer());
+        // Keep Iceberg's config parser and expose the response to the caller that owns the REST session.
+        module.addDeserializer(ConfigResponse.class, new JsonDeserializer<ConfigResponse>() {
+            @Override
+            public ConfigResponse deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+                JsonNode json = parser.getCodec().readTree(parser);
+                ConfigResponse response = ConfigResponseParser.fromJson(json);
+                configObserver.accept(response);
+                return response;
+            }
+        });
         mapper.registerModule(module);
         return mapper;
     }
