@@ -20,7 +20,6 @@ suite("test_iceberg_hadoop_catalog_kerberos", "p0,external,kerberos,external_doc
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         return
     }
-    // Exercise SDK HadoopFileIO so asynchronous manifest writes must carry catalog authentication.
     def String catalog_name = "iceberg_hadoop_catalog_kerberos_test"
     def database_name = "test_iceberg_hadoop_db"
     def String test_tbl_name="iceberg_test_table"
@@ -29,12 +28,14 @@ suite("test_iceberg_hadoop_catalog_kerberos", "p0,external,kerberos,external_doc
     sql """
             drop catalog if exists ${catalog_name}
         """
+    // Snapshot expiration also runs maintenance workers outside the write transaction adapter.
     sql """
             CREATE CATALOG IF NOT EXISTS ${catalog_name}
             PROPERTIES ( 
             'type'='iceberg',
             'iceberg.catalog.type' = 'hadoop',
             'warehouse' = 'hdfs://${externalEnvIp}:8520/tmp/iceberg/catalog',
+            "io-impl" = "org.apache.doris.datasource.iceberg.fileio.DelegateFileIO",
             "hadoop.security.authentication" = "kerberos",
             "hadoop.security.auth_to_local" = "RULE:[2:\$1@\$0](.*@LABS.TERADATA.COM)s/@.*//
                                                RULE:[2:\$1@\$0](.*@OTHERLABS.TERADATA.COM)s/@.*//
