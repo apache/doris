@@ -30,6 +30,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
@@ -52,15 +53,19 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -329,7 +334,7 @@ class IvmAggDeltaHandler {
         // With ivm_use_full_keys, the join also matches on identity key columns (null-safe equality) so that
         // a row_id hash collision between distinct groups cannot conflate MV rows with delta rows.
         LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.RIGHT_OUTER_JOIN,
-                buildApplyJoinConjuncts(ctx, rawMvScan, mvRowId, delta),
+                buildApplyJoinConjuncts(ctx, rawMvScan, mvRowId, delta, normalizedAgg, aggMeta, rewriteState),
                 mvPlan, delta.topDeltaProject, JoinReorderContext.EMPTY);
         // The MV-side group count distinguishes "delta row matched no MV row" from "matched a
         // group whose row-id is NULL" (single-key row-ids may be NULL); COUNT(*) is never NULL
@@ -415,8 +420,10 @@ class IvmAggDeltaHandler {
     }
 
     private ImmutableList<Expression> buildApplyJoinConjuncts(IvmIncrRefreshContext ctx,
-            LogicalOlapScan rawMvScan, Slot mvRowId, DeltaPlanParts delta) {
+            LogicalOlapScan rawMvScan, Slot mvRowId, DeltaPlanParts delta,
+            LogicalAggregate<?> normalizedAgg, IvmAggMeta aggMeta, IvmDeltaRewriteState rewriteState) {
         ImmutableList.Builder<Expression> conjuncts = ImmutableList.builder();
+        Set<ExprId> addedMvSlots = new HashSet<>();
         IvmRewriteResult rewriteResult = ctx.getRewriteResult();
         List<Slot> identityKeys = rewriteResult == null ? null : rewriteResult.getIdentityKeySlots();
         if (identityKeys != null) {
@@ -436,13 +443,132 @@ class IvmAggDeltaHandler {
                 if (deltaKey == null) {
                     continue;
                 }
+                addedMvSlots.add(mvKey.getExprId());
+                conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
+            }
+        }
+        // When an aggregate MV defines explicit KEY, PARTITION BY, or HASH distribution columns,
+        // those visible columns precede __DORIS_IVM_ROW_ID_COL__ in the physical schema. Adding
+        // redundant equality conjuncts on any visible key column that directly passes through a
+        // group key unlocks Bucket Shuffle Join, dynamic partition pruning, and prefix/ZoneMap
+        // pruning even without ivm_use_full_keys.
+        Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
+                rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta);
+        if (!directGroupKeyByMvColName.isEmpty()) {
+            for (String keyColName : collectVisibleMvKeyColumnNames(ctx.getMtmv())) {
+                Integer groupKeyIndex = directGroupKeyByMvColName.get(keyColName.toLowerCase(Locale.ROOT));
+                if (groupKeyIndex == null) {
+                    continue;
+                }
+                Slot mvKey = helper.findSlotByNameOrNull(rawMvScan.getOutput(), keyColName);
+                Slot deltaKey = delta.deltaGroupKeySlots.get(groupKeyIndex);
+                if (mvKey == null || !mvKey.getDataType().equals(deltaKey.getDataType())
+                        || !addedMvSlots.add(mvKey.getExprId())) {
+                    continue;
+                }
                 conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
             }
         }
         // Row-id may be NULL (single key used directly as largeint), so match with null-safe
         // equality: a NULL row-id matches the MV row of the NULL-key group.
-        conjuncts.add(new NullSafeEqual(mvRowId, delta.rowIdSlot));
+        if (addedMvSlots.add(mvRowId.getExprId())) {
+            conjuncts.add(new NullSafeEqual(mvRowId, delta.rowIdSlot));
+        }
         return conjuncts.build();
+    }
+
+    private Set<String> collectVisibleMvKeyColumnNames(MTMV mtmv) {
+        Set<String> keyNames = new LinkedHashSet<>();
+        for (Column col : mtmv.getKeyColumnsByIndexId(mtmv.getBaseIndexId())) {
+            if (!IvmUtil.isIvmHiddenColumn(col.getName())) {
+                keyNames.add(col.getName());
+            }
+        }
+        for (Column col : mtmv.getPartitionColumns()) {
+            if (!IvmUtil.isIvmHiddenColumn(col.getName())) {
+                keyNames.add(col.getName());
+            }
+        }
+        for (String colName : mtmv.getDistributionColumnNames()) {
+            if (!IvmUtil.isIvmHiddenColumn(colName)) {
+                keyNames.add(colName);
+            }
+        }
+        return keyNames;
+    }
+
+    /**
+     * Maps each visible MV output column name (lowercased) to its group-key index when the column
+     * is a direct passthrough (or plain rename) of a group key slot of {@code normalizedAgg}.
+     * Columns that apply any expression or cast above the aggregate are omitted so we never pair a
+     * transformed MV value against an untransformed delta group key.
+     */
+    private Map<String, Integer> resolveDirectGroupKeyMapping(Plan rootPlan,
+            LogicalAggregate<?> normalizedAgg, IvmAggMeta aggMeta) {
+        if (rootPlan == null || aggMeta.isScalarAgg()) {
+            return Collections.emptyMap();
+        }
+        List<LogicalProject<?>> projectsAboveAgg = new ArrayList<>();
+        Plan current = rootPlan;
+        while (current != normalizedAgg) {
+            if (current instanceof LogicalProject) {
+                projectsAboveAgg.add((LogicalProject<?>) current);
+                current = current.child(0);
+            } else if (current instanceof LogicalSubQueryAlias || current instanceof LogicalFilter) {
+                current = current.child(0);
+            } else {
+                return Collections.emptyMap();
+            }
+        }
+        Map<String, Integer> result = new HashMap<>();
+        Set<String> ambiguousNames = new HashSet<>();
+        for (Slot rootSlot : rootPlan.getOutput()) {
+            String colName = rootSlot.getName();
+            if (IvmUtil.isIvmHiddenColumn(colName)) {
+                continue;
+            }
+            Slot traced = traceDirectSlotThroughProjects(rootSlot, projectsAboveAgg);
+            if (traced == null) {
+                continue;
+            }
+            int groupKeyIndex = groupKeyIndexIn(traced, aggMeta);
+            if (groupKeyIndex < 0) {
+                continue;
+            }
+            String normalizedName = colName.toLowerCase(Locale.ROOT);
+            if (ambiguousNames.contains(normalizedName)) {
+                continue;
+            }
+            if (result.putIfAbsent(normalizedName, groupKeyIndex) != null) {
+                result.remove(normalizedName);
+                ambiguousNames.add(normalizedName);
+            }
+        }
+        return result;
+    }
+
+    private Slot traceDirectSlotThroughProjects(Slot rootSlot, List<LogicalProject<?>> projectsAboveAgg) {
+        Slot current = rootSlot;
+        for (LogicalProject<?> project : projectsAboveAgg) {
+            NamedExpression defining = null;
+            for (NamedExpression expr : project.getProjects()) {
+                if (expr.getExprId().equals(current.getExprId())) {
+                    defining = expr;
+                    break;
+                }
+            }
+            if (defining == null) {
+                return null;
+            }
+            if (defining instanceof Slot) {
+                current = (Slot) defining;
+            } else if (defining instanceof Alias && defining.child(0) instanceof Slot) {
+                current = (Slot) defining.child(0);
+            } else {
+                return null;
+            }
+        }
+        return current;
     }
 
     /**
