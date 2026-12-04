@@ -45,4 +45,38 @@ void ensure_tmp_file_dirs() {
     ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
 }
 
+ScopedTmpFileDirs::ScopedTmpFileDirs() = default;
+
+ScopedTmpFileDirs::ScopedTmpFileDirs(std::unique_ptr<segment_v2::TmpFileDirs> dirs) {
+    install(std::move(dirs));
+}
+
+ScopedTmpFileDirs::~ScopedTmpFileDirs() {
+    restore();
+}
+
+void ScopedTmpFileDirs::install(std::unique_ptr<segment_v2::TmpFileDirs> dirs) {
+    DORIS_CHECK(dirs != nullptr);
+    // ExecEnv::set_tmp_file_dir() destroys the one it replaces; doris_be_test is built with
+    // -fno-access-control, so take it over through the member instead.
+    auto& installed = ExecEnv::GetInstance()->_tmp_file_dirs;
+    // A second install keeps what the first one saved: saving again would save this guard's own
+    // first TmpFileDirs, and restore() would then leave that installed after the test.
+    if (!_installed) {
+        _previous = std::move(installed);
+        _installed = true;
+    }
+    installed = std::move(dirs);
+}
+
+void ScopedTmpFileDirs::restore() {
+    // Nothing installed yet (SetUp failed before it got there), or already restored in
+    // TearDown: the destructor of that fixture comes here again.
+    if (!_installed) {
+        return;
+    }
+    ExecEnv::GetInstance()->_tmp_file_dirs = std::move(_previous);
+    _installed = false;
+}
+
 } // namespace doris::test

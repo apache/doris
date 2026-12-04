@@ -107,7 +107,8 @@ TEST_F(ProfilerCommandTest, BundledJeprofKeepsLocalProfile) {
                        AgentUtils::shell_quote(jeprof.string()) + " \"$@\"\n");
     write_tool(_home / "bin/curl", "echo 'Unexpected remote profile' >&2\nexit 1\n");
     std::filesystem::create_directories(_home / "lib");
-    std::filesystem::create_symlink("/bin/true", _home / "lib/doris_be");
+    // Any existing program will do; /bin/true is missing on macOS, /bin/sh is everywhere.
+    std::filesystem::create_symlink("/bin/sh", _home / "lib/doris_be");
     const auto profile_dir = _profile_dir / "safe@1";
     std::filesystem::create_directories(profile_dir);
     const std::string profile = (profile_dir / "jeheap_dump.heap").string();

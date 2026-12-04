@@ -38,10 +38,9 @@
 #include "util/bthread_shared_mutex.h"
 
 namespace doris {
-namespace io {
-class FileRangeReadContext;
+namespace changelog {
+struct ResolvedChangelogLayout;
 }
-
 struct RowSetSplits;
 struct RowsetWriterContext;
 class RowsetWriter;
@@ -189,12 +188,10 @@ public:
 
     // Reuse the segment returned by lookup_row_key. The caller must keep the segment and
     // its acquired rowset alive until this method returns.
-    Status lookup_row_data(
-            const Slice& encoded_key, const RowLocation& row_location,
-            const segment_v2::SegmentSharedPtr& segment, RowsetSharedPtr rowset,
-            OlapReaderStatistics& stats, std::string& values, bool write_to_cache = false,
-            const io::IOContext* io_ctx = nullptr,
-            const std::shared_ptr<io::FileRangeReadContext>& read_ahead_context = {});
+    Status lookup_row_data(const Slice& encoded_key, const RowLocation& row_location,
+                           const segment_v2::SegmentSharedPtr& segment, RowsetSharedPtr rowset,
+                           OlapReaderStatistics& stats, std::string& values,
+                           bool write_to_cache = false, const io::IOContext* io_ctx = nullptr);
     // Lookup the row location of `encoded_key`, the function sets `row_location` on success.
     // NOTE: the method only works in unique key model with primary key index, you will got a
     //       not supported error in other data model.
@@ -290,9 +287,10 @@ public:
             const Rowset& rowset, std::shared_ptr<PartialUpdateInfo> partial_update_info,
             int64_t txn_expiration = 0) = 0;
 
-    static Status update_delete_bitmap(const BaseTabletSPtr& self, TabletTxnInfo* txn_info,
-                                       int64_t txn_id, int64_t txn_expiration = 0,
-                                       DeleteBitmapPtr tablet_delete_bitmap = nullptr);
+    static Status update_delete_bitmap(
+            const BaseTabletSPtr& self, TabletTxnInfo* txn_info, int64_t txn_id,
+            int64_t txn_expiration = 0, DeleteBitmapPtr tablet_delete_bitmap = nullptr,
+            std::shared_ptr<const changelog::ResolvedChangelogLayout> changelog_layout = nullptr);
     virtual Status save_delete_bitmap(const TabletTxnInfo* txn_info, int64_t txn_id,
                                       DeleteBitmapPtr delete_bitmap, RowsetWriter* rowset_writer,
                                       const RowsetIdUnorderedSet& cur_rowset_ids,
@@ -385,12 +383,10 @@ public:
                                                                const CaptureRowsetOps& options);
 
 protected:
-    Status _lookup_row_data(
-            const Slice& encoded_key, const RowLocation& row_location,
-            const segment_v2::SegmentSharedPtr* segment, RowsetSharedPtr rowset,
-            OlapReaderStatistics& stats, std::string& values, bool write_to_cache,
-            const io::IOContext* io_ctx,
-            const std::shared_ptr<io::FileRangeReadContext>& read_ahead_context) const;
+    Status _lookup_row_data(const Slice& encoded_key, const RowLocation& row_location,
+                            const segment_v2::SegmentSharedPtr* segment, RowsetSharedPtr rowset,
+                            OlapReaderStatistics& stats, std::string& values, bool write_to_cache,
+                            const io::IOContext* io_ctx) const;
 
     // Protected by the tablet header lock; discovery resumes after this version.
     Version _changelog_ttl_scan_cursor {-1, -1};

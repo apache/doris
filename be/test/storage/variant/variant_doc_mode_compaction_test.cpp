@@ -61,6 +61,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 
 #ifndef NDEBUG
@@ -72,6 +73,9 @@ static StorageEngine* engine_ref = nullptr;
 static constexpr int32_t kRowsPerSegment = 400000;
 
 class VariantDocModeCompactionTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         char buffer[MAX_PATH_LEN];
@@ -97,7 +101,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         st = tmp_file_dirs->init();
         ASSERT_TRUE(st.ok()) << st.to_json();
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -430,8 +434,7 @@ TEST_F(VariantDocModeCompactionTest, variant_doc_mode_compaction_merge_10_segmen
             input_reader_context.read_schema = input_read_schema;
             EXPECT_TRUE(input_read_schema
                                 ->init_from_tablet_schema(*tablet_schema,
-                                                          /*merge_by_sequence_mapping=*/false,
-                                                          /*map_changelog_columns=*/false)
+                                                          /*merge_by_sequence_mapping=*/false)
                                 .ok());
             RowsetReaderSharedPtr input_rs_reader;
             create_and_init_rowset_reader(rowset.get(), input_reader_context, &input_rs_reader);
@@ -483,8 +486,7 @@ TEST_F(VariantDocModeCompactionTest, variant_doc_mode_compaction_merge_10_segmen
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     create_and_init_rowset_reader(out_rowset.get(), reader_context, &output_rs_reader);

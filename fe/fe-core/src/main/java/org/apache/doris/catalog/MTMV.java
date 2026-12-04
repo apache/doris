@@ -56,6 +56,8 @@ import org.apache.doris.mtmv.MTMVSnapshotIf;
 import org.apache.doris.mtmv.MTMVStatus;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmInfo;
+import org.apache.doris.mtmv.ivm.IvmPlanSignature;
+import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmRefreshSummary;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mtmv.ivm.agg.IvmAggStateKey;
@@ -165,17 +167,6 @@ public class MTMV extends OlapTable {
         this.refreshSnapshot = new MTMVRefreshSnapshot();
         this.ivmInfo = new IvmInfo();
         this.ivmInfo.setEnableIvm(params.enableIvm);
-        if (params.enableIvm) {
-            // The unique-key model pins the layout its refresh reads down by a signature, so an MV of that
-            // model without one is a bug in the create path. An append-only detail MV publishes none: its
-            // refresh reads no layout, and it has no sequence column for a signature to order either.
-            if (params.keysType != KeysType.DUP_KEYS) {
-                if (params.ivmPlanSignature == null) {
-                    throw new IllegalArgumentException("IVM materialized view requires a plan signature");
-                }
-                this.ivmInfo.setPlanSignature(params.ivmPlanSignature);
-            }
-        }
         this.envInfo = new EnvInfo(-1L, -1L);
         this.sessionVariables = params.sessionVariables;
         mvRwLock = new ReentrantReadWriteLock(true);
@@ -327,6 +318,15 @@ public class MTMV extends OlapTable {
         return getIvmInfo().isEnableIvm();
     }
 
+    public IvmRefreshSummary.MetricValues getIvmRefreshMetricValues() {
+        readMvLock();
+        try {
+            return ivmRefreshSummary.metricValues();
+        } finally {
+            readMvUnlock();
+        }
+    }
+
     /**
      * Whether a refresh task of this IVM MV has ever succeeded. Until one has, the MV has no baseline for the
      * incremental refresh to keep up, and the refresh that builds it is not the incremental refresh falling back.
@@ -375,6 +375,7 @@ public class MTMV extends OlapTable {
 
     public boolean addTaskResult(AlterMTMV alterMTMV, boolean isReplay) {
         MTMVTask task = alterMTMV.getTask();
+        IvmPlanSignature refreshedIvmPlanSignature = task.takeRefreshedIvmPlanSignature();
         MTMVRelation relation = alterMTMV.getRelation();
         Map<String, MTMVRefreshPartitionSnapshot> partitionSnapshots = alterMTMV.getPartitionSnapshots();
         MTMVCache mtmvCacheWithGuard = null;
@@ -457,20 +458,16 @@ public class MTMV extends OlapTable {
                 this.status.setSchemaChangeDetail(null);
                 this.status.setRefreshState(MTMVRefreshState.SUCCESS);
                 this.relation = relation;
-                if (!isReplay && ivmInfo.isEnableIvm()) {
-                    String refreshedIvmPlanSignature = task.getRefreshedIvmPlanSignature();
-                    if (refreshedIvmPlanSignature != null) {
-                        ivmInfo.setPlanSignature(refreshedIvmPlanSignature);
-                    }
+                if (!isReplay && ivmInfo.isEnableIvm() && refreshedIvmPlanSignature != null) {
+                    updateIvmPlanSignature(refreshedIvmPlanSignature, task.getTaskId(), IvmRefreshMethod.COMPLETE);
                 }
             } else {
                 this.status.setRefreshState(MTMVRefreshState.FAIL);
             }
             this.jobInfo.addHistoryTask(task);
-            if (ivmInfo.isEnableIvm()) {
-                // From the task as the journal carries it, here and in the replay alike, so that the summary does
-                // not depend on how many tasks the history keeps and a follower that takes over has the same one.
-                ivmRefreshSummary.update(task);
+            if (ivmInfo.isEnableIvm() && task.belongsToMtmv(id)) {
+                // Summary sequences belong to one MV. A stale name can now refer to another MV.
+                ivmRefreshSummary.update(task, isReplay);
             }
             compatiblePctSnapshot(partitionSnapshots);
             // What this task wrote is described by the epochs just recorded, so a partition the result
@@ -875,9 +872,9 @@ public class MTMV extends OlapTable {
      * <p>{@code isIvm()} is on the query path, and what it reads is fixed for the MV's lifetime:
      * {@code enableIvm} is decided at CREATE and no ALTER path changes it. The rest of the payload is
      * touched only by the refresh of this MV -- the sequence prefix is read when a refresh plans and
-     * advanced when its transaction commits, and the plan signature is published by the same task's
-     * result -- and one MV's tasks run one at a time, under its job's write lock (see
-     * {@code MTMVTask#runTask}). So no reader here races a writer.
+     * advanced when its transaction commits, and the refresh publishes the layout signature after
+     * writing data. One MV's tasks run one at a time under its job's write lock (see
+     * {@code MTMVTask#runTask}).
      *
      * <p>Never null: the field is created with the MV, and {@link #gsonPostProcess} covers an image
      * that carries it as null.
@@ -1478,6 +1475,33 @@ public class MTMV extends OlapTable {
             return null;
         }
         return null;
+    }
+
+    /**
+     * Pins the layout on the first committed write. Publish it before any subsequent partition batch
+     * or delta attempt, since successful writes survive a later failure in the same refresh task.
+     */
+    public void initializeIvmPlanSignature(IvmPlanSignature signature, long expectedSchemaChangeVersion,
+            long taskId, IvmRefreshMethod method) {
+        EditLogItem editLogItem;
+        writeMvLock();
+        try {
+            if (schemaChangeVersion != expectedSchemaChangeVersion || ivmInfo.getPlanSignature() != null) {
+                return;
+            }
+            updateIvmPlanSignature(signature, taskId, method);
+            editLogItem = submitIvmInfoChange();
+        } finally {
+            writeMvUnlock();
+        }
+        editLogItem.await();
+    }
+
+    private void updateIvmPlanSignature(IvmPlanSignature signature, long taskId, IvmRefreshMethod method) {
+        ivmInfo.setPlanSignature(signature.getSha256());
+        LOG.info("Updated IVM layout signature, mv={}, taskId={}, method={}, plan={}, canonicalString={}, sha256={}",
+                getName(), taskId, method, signature.getPlanTree(), signature.getCanonicalString(),
+                signature.getSha256());
     }
 
     private EditLogItem submitIvmInfoChange() {

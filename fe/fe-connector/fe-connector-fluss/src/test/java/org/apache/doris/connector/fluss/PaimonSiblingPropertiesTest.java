@@ -72,6 +72,36 @@ public class PaimonSiblingPropertiesTest {
     }
 
     @Test
+    public void tableLakeOptionsCannotOverrideTheSiblingFlavor() {
+        Map<String, String> properties = flussTableProperties();
+        properties.put("table.datalake.paimon.paimon.catalog.type", "jdbc");
+
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> PaimonSiblingProperties.synthesize(properties, noOverrides()));
+        Assertions.assertTrue(failure.getMessage().contains("paimon.catalog.type"), failure.getMessage());
+    }
+
+    @Test
+    public void catalogLakeOverridesCannotOverrideTheSiblingFlavor() {
+        Map<String, String> catalog = new HashMap<>();
+        catalog.put("fluss.bootstrap.servers", "fluss.example:9123");
+        catalog.put("fluss.lake.paimon.paimon.catalog.type", "jdbc");
+        FlussCatalogProperties bound = FlussCatalogProperties.of(catalog);
+
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> PaimonSiblingProperties.synthesize(catalog, flussTableProperties(), bound.getLakeOverrides()));
+        Assertions.assertTrue(failure.getMessage().contains("paimon.catalog.type"), failure.getMessage());
+    }
+
+    @Test
+    public void directGatewayFlavorCannotOverrideTheValidatedMetastore() {
+        Map<String, String> catalog = Collections.singletonMap("paimon.catalog.type", "jdbc");
+
+        Assertions.assertEquals("filesystem", PaimonSiblingProperties.synthesize(
+                catalog, flussTableProperties(), noOverrides()).get("paimon.catalog.type"));
+    }
+
+    @Test
     public void nonLakePropertiesAreNotForwarded() {
         Map<String, String> properties = flussTableProperties();
         // The kind of thing a fluss table carries alongside its lake settings. Handing these to the paimon

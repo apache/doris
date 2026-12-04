@@ -37,7 +37,6 @@
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
-#include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/tablet/tablet_meta.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
@@ -453,10 +452,18 @@ class CloudTabletDeleteBitmapPrefillTest
           public testing::WithParamInterface<std::tuple<bool, bool>> {
 public:
     void SetUp() override {
-        CloudTabletWarmUpStateTest::SetUp();
-        // The aggregate cache is global, so rowset IDs must be unique across test instances.
-        _engine._rowset_id_generator =
-                std::make_unique<UniqueRowsetIdGenerator>(UniqueId::gen_uid());
+        // A merge-on-write tablet. Its schema object comes from the process-wide schema cache,
+        // shared by every tablet whose schema has the same content, so the keys type goes into the
+        // TTabletSchema: writing UNIQUE_KEYS into the tablet's schema afterwards turned the
+        // DUP_KEYS tablets that QueryCacheIncrementalTest later built from an identical schema
+        // into unique-key tablets.
+        TTabletSchema schema;
+        schema.__set_keys_type(TKeysType::UNIQUE_KEYS);
+        _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, schema, 6, {{7, 8}},
+                                          UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
+                                          TCompressionType::LZ4F, 0, true));
+        _tablet =
+                std::make_shared<CloudTablet>(_engine, std::make_shared<TabletMeta>(*_tablet_meta));
     }
 };
 
@@ -471,8 +478,6 @@ TEST_P(CloudTabletDeleteBitmapPrefillTest, WaitForSchemaChangeDeleteBitmap) {
     config::enable_prefill_output_dbm_agg_cache_after_compaction = prefill_output;
     config::enable_prefill_all_dbm_agg_cache_after_compaction = prefill_all;
 
-    _tablet->tablet_meta()->set_enable_unique_key_merge_on_write(true);
-    _tablet->tablet_meta()->mutable_tablet_schema()->_keys_type = UNIQUE_KEYS;
     auto output_rowset = create_rowset(Version(2, 3), 2);
     auto other_rowset = create_rowset(Version(4, 4), 2);
     ASSERT_NE(output_rowset, nullptr);
