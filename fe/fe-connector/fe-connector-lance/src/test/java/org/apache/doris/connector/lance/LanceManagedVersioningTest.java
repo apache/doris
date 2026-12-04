@@ -731,6 +731,35 @@ class LanceManagedVersioningTest {
                 "the namespace must not be asked for the versions of an invalid branch: " + requestPaths);
     }
 
+    /**
+     * SHOW INDEX and lance_index_entries() inspect the newest manifest in storage, past the versions a managed
+     * table's namespace records. The engine refuses REST catalogs before that; the client refuses a managed table
+     * as well, as branch-4.2 does, and still inspects a storage-versioned table of the same catalog.
+     */
+    @Test
+    void indexInspectionRefusesNamespaceManagedTables() {
+        TestCatalog catalog = newCatalog(330, "lance_managed_index_inspection");
+        try {
+            String prefix = "Failed to load Lance index metadata for default." + FULL_TABLE + ": ";
+            String reason = "Lance index inspection does not support namespace-managed tables";
+            DorisConnectorException show = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> catalog.client.loadIndexesForShow("default", FULL_TABLE, new LanceMetadataMetrics()));
+            Assertions.assertTrue(show.getMessage().startsWith(prefix) && show.getMessage().contains(reason),
+                    show.getMessage());
+            DorisConnectorException entries = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> catalog.client.loadIndexEntries("default", FULL_TABLE, new LanceMetadataMetrics()));
+            Assertions.assertTrue(entries.getMessage().startsWith(prefix) && entries.getMessage().contains(reason),
+                    entries.getMessage());
+
+            Assertions.assertEquals(Collections.emptyList(),
+                    catalog.client.loadIndexesForShow("default", PLAIN_TABLE, new LanceMetadataMetrics()));
+            Assertions.assertEquals(Collections.emptyList(),
+                    catalog.client.loadIndexEntries("default", PLAIN_TABLE, new LanceMetadataMetrics()));
+        } finally {
+            catalog.onClose();
+        }
+    }
+
     @Test
     void tagOnBranchSelectsTheBranch() {
         TestCatalog catalog = newCatalog(312, "lance_managed_branch_tags");

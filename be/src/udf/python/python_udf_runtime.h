@@ -98,6 +98,7 @@ public:
 
     static bool wait_background_reaped_for_test(pid_t pid, std::chrono::milliseconds timeout);
 
+    // The calling thread's next `count` waits for a child report a timeout without waiting.
     static void force_child_exit_timeouts_for_test(int count);
 #endif
 

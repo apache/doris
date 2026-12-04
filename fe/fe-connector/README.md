@@ -248,7 +248,11 @@ metastore/shade/cache). For a write path, the richest example is
    `ConnectorFileSourceOps` (example: `LanceFileFormatConnector`). The search
    table functions (`vector_search`, `full_text_search`) reach a catalog's
    tables through metadata that implements `ConnectorSearchOps` (example:
-   `LanceConnectorMetadata`).
+   `LanceConnectorMetadata`). `SHOW INDEX` lists a table's indexes through
+   metadata that implements `ConnectorIndexOps`, and a metadata table
+   function over one table is declared in
+   `ConnectorProvider#getMetadataTableFunctions` and served by metadata that
+   implements `ConnectorMetadataTableOps` (example: `lance_index_entries`).
 10. **Write path** (if any). Implement the write Ops and
     `Connector#getWritePlanProvider`; copy from `fe-connector-iceberg`.
 11. **Statement-scoped memos.** Follow the `ConnectorStatementScopes`

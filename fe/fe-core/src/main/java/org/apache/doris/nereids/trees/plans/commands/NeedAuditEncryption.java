@@ -27,6 +27,8 @@ import java.util.TreeMap;
  * NeedAuditEncryption
  */
 public interface NeedAuditEncryption {
+    String AUDIT_SQL_UNAVAILABLE = "/* audit SQL unavailable */";
+
     boolean needAuditEncryption();
 
     /**
@@ -37,6 +39,17 @@ public interface NeedAuditEncryption {
             return sql;
         }
         return maskSql(sql, false);
+    }
+
+    /** Keep the audit event when SQL masking cannot safely recover the statement. */
+    static String maskSqlForAudit(String sql) {
+        try {
+            TreeMap<Pair<Integer, Integer>, String> ranges = new TreeMap<>(new Pair.PairComparator<>());
+            new NereidsParser().parseAuditStatementsForEncryption(sql, ranges);
+            return BaseViewInfo.rewriteSql(ranges, sql);
+        } catch (RuntimeException e) {
+            return AUDIT_SQL_UNAVAILABLE;
+        }
     }
 
     /** Apply audit masking rules, optionally retaining source formatting for FE logs. */

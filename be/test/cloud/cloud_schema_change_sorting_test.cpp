@@ -19,10 +19,12 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "agent/be_exec_version_manager.h"
@@ -32,6 +34,7 @@
 #include "cloud/cloud_tablet.h"
 #include "common/config.h"
 #include "common/object_pool.h"
+#include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/descriptors.h"
@@ -135,6 +138,12 @@ protected:
         settings.max_file_block_size = 1024 * 1024;
         settings.max_query_cache_size = 0;
         ASSERT_TRUE(io::FileCacheFactory::instance()->create_file_cache(_cache_dir, settings).ok());
+        auto* cache = io::FileCacheFactory::instance()->get_by_path(_cache_dir);
+        ASSERT_NE(cache, nullptr);
+        for (int attempt = 0; attempt < 200 && !cache->get_async_open_success(); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_TRUE(cache->get_async_open_success());
 
         EngineOptions options;
         options.backend_uid = UniqueId::gen_uid();
@@ -214,7 +223,7 @@ protected:
     Status run_sorting_schema_change(SchemaChange* sc_procedure, const RowsetSharedPtr& base_rowset,
                                      RowsetSharedPtr* output_rowset) {
         auto read_schema = std::make_shared<ReadSchema>(_base_schema->columns());
-        RETURN_IF_ERROR(read_schema->init_from_tablet_schema(*_base_schema, false, false));
+        RETURN_IF_ERROR(read_schema->init_from_tablet_schema(*_base_schema, false));
         DeleteHandler delete_handler;
         std::vector<TabletColumn> dropped_columns;
         RETURN_IF_ERROR(delete_handler.init({}, 2, read_schema, &dropped_columns));

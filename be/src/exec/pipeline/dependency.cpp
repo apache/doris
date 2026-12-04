@@ -519,7 +519,10 @@ void BucketedAggSharedState::_destroy_agg_status(AggregateDataPtr data) {
     }
 }
 
-LocalExchangeSharedState::~LocalExchangeSharedState() = default;
+LocalExchangeSharedState::~LocalExchangeSharedState() {
+    // Queued blocks can still update the shared state's memory counters during exchanger teardown.
+    exchanger.reset();
+}
 
 Status SetSharedState::update_build_not_ignore_null(const VExprContextSPtrs& ctxs) {
     if (ctxs.size() > build_not_ignore_null.size()) {

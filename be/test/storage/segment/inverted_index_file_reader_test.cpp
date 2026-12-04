@@ -42,6 +42,7 @@
 #include "storage/options.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 
 namespace doris::segment_v2 {
@@ -61,6 +62,9 @@ public:
 };
 
 class InvertedIndexFileReaderTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     const std::string kTestDir = "./ut_dir/inverted_index_file_reader_test";
     constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
@@ -83,7 +87,7 @@ public:
         paths.emplace_back(std::string(tmp_dir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // Initialize InvertedIndexSearcherCache
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
