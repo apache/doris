@@ -31,10 +31,21 @@ suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docke
     String rules = 'RULE:[2:$1@$0](.*@LABS.TERADATA.COM)s/@.*//\n' +
             'RULE:[2:$1@$0](.*@OTHERREALM.COM)s/@.*//\nDEFAULT'
     // The regression runner also needs the fixture credentials to verify HDFS cleanup after SDK purge errors.
-    String clientKeytabDir = context.config.otherConfigs.get("kerberosClientKeytabDir") ?: "/keytabs"
     String clientConfig = context.config.otherConfigs.get("kerberosClientConfig") ?:
             System.getProperty("java.security.krb5.conf") ?: System.getenv("KRB5_CONFIG") ?: "/etc/krb5.conf"
-    assert new File(clientConfig).canRead(): "Configure kerberosClientConfig with a readable fixture krb5.conf"
+    File configFile = new File(clientConfig).absoluteFile
+    assert configFile.isFile() && configFile.canRead():
+            "Configure kerberosClientConfig with a readable fixture krb5.conf"
+    String clientKeytabDir = context.config.otherConfigs.get("kerberosClientKeytabDir")
+    if (!clientKeytabDir) {
+        // Rootless hosts keep generated credentials together; older fixtures still provision /keytabs.
+        File configDirectory = configFile.parentFile
+        boolean adjacentKeytabs = fixtures.every { fixture ->
+            File keytab = new File(configDirectory, fixture.keytab)
+            keytab.isFile() && keytab.canRead()
+        }
+        clientKeytabDir = adjacentKeytabs ? configDirectory.path : "/keytabs"
+    }
     fixtures.each { fixture ->
         fixture.warehouse = "hdfs://${externalEnvIp}:${fixture.hdfsPort}/tmp/iceberg/${database}"
         assert new File(clientKeytabDir, fixture.keytab).canRead():

@@ -34,6 +34,7 @@ import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.io.SupportsBulkOperations;
+import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.Mockito;
@@ -41,7 +42,9 @@ import org.mockito.Mockito;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.security.PrivilegedExceptionAction;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,6 +52,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class IcebergAuthenticatedFileIOTest {
+    // Direct adapter tests need the owner that production table operations and leases normally provide.
+    private final List<HadoopFileIO> delegates = new ArrayList<>();
+
+    @After
+    public void closeDelegates() {
+        delegates.forEach(HadoopFileIO::close);
+        delegates.clear();
+    }
+
+    private IcebergAuthenticatedFileIO authenticatedFileIO(
+            HadoopFileIO delegate, ExecutionAuthenticator authenticator) {
+        delegates.add(delegate);
+        return new IcebergAuthenticatedFileIO(delegate, authenticator);
+    }
+
     @Test
     public void testNativeEncryptionParametersRemainAvailable() {
         InputFile input = Mockito.mock(InputFile.class,
@@ -69,7 +87,7 @@ public class IcebergAuthenticatedFileIOTest {
                 return output;
             }
         };
-        IcebergAuthenticatedFileIO io = new IcebergAuthenticatedFileIO(delegate, authenticator("catalog_writer"));
+        IcebergAuthenticatedFileIO io = authenticatedFileIO(delegate, authenticator("catalog_writer"));
         NativelyEncryptedFile wrappedInput = (NativelyEncryptedFile) io.newInputFile("memory://warehouse/data");
         NativelyEncryptedFile wrappedOutput = (NativelyEncryptedFile) io.newOutputFile("memory://warehouse/data");
         Assert.assertSame(parameters, wrappedInput.nativeCryptoParameters());
@@ -84,7 +102,7 @@ public class IcebergAuthenticatedFileIOTest {
     public void testDeferredFileOperationsUseCatalogIdentity() throws Exception {
         UserGroupInformation caller = UserGroupInformation.getCurrentUser();
         CheckingFileIO delegate = new CheckingFileIO("catalog_writer");
-        IcebergAuthenticatedFileIO io = new IcebergAuthenticatedFileIO(delegate, authenticator("catalog_writer"));
+        IcebergAuthenticatedFileIO io = authenticatedFileIO(delegate, authenticator("catalog_writer"));
         OutputFile output = io.newOutputFile("memory://warehouse/data");
         // HDFS encryption zones can contact KMS when the stream is created, after the FileIO factory returns.
         try (PositionOutputStream stream = output.create()) {
@@ -108,7 +126,7 @@ public class IcebergAuthenticatedFileIOTest {
     @Test
     public void testBulkDeletePreservesRetriesAndPartialFailureCount() throws IOException {
         CheckingFileIO delegate = new CheckingFileIO("catalog_writer");
-        FileIO io = new IcebergAuthenticatedFileIO(delegate, authenticator("catalog_writer"));
+        FileIO io = authenticatedFileIO(delegate, authenticator("catalog_writer"));
         Assert.assertTrue("Transaction cleanup must retain HadoopFileIO bulk retry semantics",
                 io instanceof SupportsBulkOperations);
         for (String path : Arrays.asList("transient", "success", "permanent", "other-success")) {
@@ -141,7 +159,7 @@ public class IcebergAuthenticatedFileIOTest {
                 return healthy.execute(task);
             }
         };
-        IcebergAuthenticatedFileIO io = new IcebergAuthenticatedFileIO(delegate, auth);
+        IcebergAuthenticatedFileIO io = authenticatedFileIO(delegate, auth);
         UncheckedIOException error = Assert.assertThrows(UncheckedIOException.class,
                 () -> io.newOutputFile("memory://warehouse/data"));
         Assert.assertSame(failure, error.getCause());
@@ -154,7 +172,7 @@ public class IcebergAuthenticatedFileIOTest {
     @Test
     public void testBorrowedCloseDoesNotCloseCatalogFileIO() {
         CheckingFileIO delegate = new CheckingFileIO("catalog_writer");
-        IcebergAuthenticatedFileIO io = new IcebergAuthenticatedFileIO(delegate, authenticator("catalog_writer"));
+        IcebergAuthenticatedFileIO io = authenticatedFileIO(delegate, authenticator("catalog_writer"));
         io.close();
         Assert.assertFalse(delegate.closed.get());
         Assert.assertNotNull(io.newOutputFile("memory://warehouse/still-open"));
@@ -171,7 +189,7 @@ public class IcebergAuthenticatedFileIOTest {
                 throw failure;
             }
         };
-        IcebergAuthenticatedFileIO io = new IcebergAuthenticatedFileIO(delegate, authenticator("catalog_writer"));
+        IcebergAuthenticatedFileIO io = authenticatedFileIO(delegate, authenticator("catalog_writer"));
         Assert.assertSame(failure, Assert.assertThrows(RuntimeException.class,
                 () -> io.newOutputFile("memory://warehouse/data")));
     }
@@ -187,7 +205,7 @@ public class IcebergAuthenticatedFileIOTest {
                     throw failure;
                 }
             };
-            IcebergAuthenticatedFileIO io = new IcebergAuthenticatedFileIO(
+            IcebergAuthenticatedFileIO io = authenticatedFileIO(
                     new CheckingFileIO("catalog_writer"), auth);
             Assert.assertSame(failure, Assert.assertThrows(RuntimeException.class,
                     () -> io.newOutputFile("memory://warehouse/data")).getCause());
