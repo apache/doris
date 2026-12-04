@@ -392,7 +392,7 @@ struct FileSlotRewriteInfo {
 
 struct RewriteContext {
     RuntimeState* runtime_state = nullptr;
-    bool serialize_timestamptz_in_utc = false;
+    bool serialize_for_file_load = false;
     std::vector<VExprSPtr> created_exprs {};
 
     void add_created_expr(VExprSPtr expr) { created_exprs.push_back(std::move(expr)); }
@@ -452,6 +452,12 @@ std::string TableColumnMapperOptions::debug_string() const {
         << ", enable_paimon_metadata_virtual_columns=" << enable_paimon_metadata_virtual_columns
         << "}";
     return out.str();
+}
+
+bool ColumnMapping::reads_nullability_only() const {
+    return original_file_type != nullptr && file_type != nullptr &&
+           remove_nullable(original_file_type)->get_primitive_type() == TYPE_STRUCT &&
+           remove_nullable(file_type)->get_primitive_type() == TYPE_BOOLEAN;
 }
 
 std::string ColumnDefinition::debug_string() const {
@@ -1117,7 +1123,7 @@ static VExprSPtr cast_file_expr_to_table_type(const VExprSPtr& file_expr,
     // Localized filters perform the same evolution as projection; SQL non-strict casts must
     // not replace an overflowing retained DATE with NULL and filter it out before materialization.
     auto cast_expr = EvolutionCast::create_shared(table_type, false, false,
-                                                  rewrite_context->serialize_timestamptz_in_utc);
+                                                  rewrite_context->serialize_for_file_load);
     cast_expr->add_child(file_expr);
     rewrite_context->add_created_expr(cast_expr);
     return cast_expr;
@@ -1867,6 +1873,10 @@ static bool has_projected_file_children(const ColumnMapping& mapping) {
 
 static bool needs_nested_file_projection(const ColumnMapping& mapping,
                                          bool include_variant_access_paths = false) {
+    // An all-default STRUCT has no projected children, but still needs its parent NULL state.
+    if (mapping.reads_nullability_only()) {
+        return true;
+    }
     if (has_projected_file_children(mapping)) {
         // Return True if the projected child column is missing / re-ordered
         return true;
@@ -1900,7 +1910,8 @@ static bool needs_full_map_shape_for_null_value(const DataTypePtr& file_type,
 static Status rebuild_projected_file_children_and_type(
         const DataTypePtr& file_type, const std::vector<ColumnDefinition>& original_file_children,
         const std::vector<ColumnMapping>& child_mappings,
-        std::vector<ColumnDefinition>* projected_file_children, DataTypePtr* projected_type) {
+        std::vector<ColumnDefinition>* projected_file_children, DataTypePtr* projected_type,
+        bool enable_nullability_only_projection) {
     DORIS_CHECK(file_type != nullptr);
     DORIS_CHECK(projected_file_children != nullptr);
     DORIS_CHECK(projected_type != nullptr);
@@ -1921,6 +1932,12 @@ static Status rebuild_projected_file_children_and_type(
         projection.children.push_back(std::move(child_projection));
     }
 
+    // SELECT payload can require only new defaulted children. Reading its historical subtree
+    // would interpret dropped/unsupported siblings instead of just the parent NULL state.
+    if (enable_nullability_only_projection && projection.children.empty() &&
+        remove_nullable(file_type)->get_primitive_type() == TYPE_STRUCT) {
+        projection = LocalColumnIndex::nullability_only(-1);
+    }
     ColumnDefinition projected_field;
     RETURN_IF_ERROR(project_column_definition(field, projection, &projected_field));
     *projected_file_children = std::move(projected_field.children);
@@ -1941,6 +1958,11 @@ static Status build_complex_projection(const ColumnMapping& mapping, LocalColumn
         return Status::InvalidArgument("projection is null");
     }
     DORIS_CHECK(mapping.file_local_id.has_value());
+    // The projected carrier already excludes every unrequested historical child.
+    if (mapping.reads_nullability_only()) {
+        *projection = LocalColumnIndex::nullability_only(*mapping.file_local_id);
+        return Status::OK();
+    }
     if (enable_variant_leaf_projection && build_variant_projection(mapping, projection)) {
         return Status::OK();
     }
@@ -2259,7 +2281,7 @@ static Status apply_scan_projection_to_mapping_file_type(const FileScanRequest& 
 }
 
 static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position,
-                               bool serialize_timestamptz_in_utc) {
+                               bool serialize_for_file_load) {
     DORIS_CHECK(mapping->file_local_id.has_value());
     if (mapping->is_trivial || needs_complex_rematerialize(*mapping)) {
         mapping->projection = VExprContext::create_shared(VSlotRef::create_shared(
@@ -2270,7 +2292,7 @@ static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position
 
     auto expr = EvolutionCast::create_shared(mapping->table_type,
                                              mapping->truncate_datetimev2_precision, false,
-                                             serialize_timestamptz_in_utc);
+                                             serialize_for_file_load);
     expr->add_child(VSlotRef::create_shared(cast_set<int>(block_position.value()),
                                             cast_set<int>(block_position.value()), -1,
                                             mapping->file_type, mapping->file_column_name));
@@ -2683,7 +2705,7 @@ Status TableColumnMapper::create_scan_request(
                 << file_request->local_positions.size() << " " << *mapping.file_local_id << " "
                 << mapping.file_column_name;
         rebuild_projection(&mapping, file_request->non_predicate_position(local_id),
-                           _options.serialize_timestamptz_in_utc);
+                           _options.serialize_for_file_load);
     }
     return Status::OK();
 }
@@ -2717,7 +2739,7 @@ Status TableColumnMapper::reconcile_scan_request_after_customization(
                 rebuild_projection(
                         &mapping,
                         file_request->non_predicate_position(LocalColumnId(*mapping.file_local_id)),
-                        _options.serialize_timestamptz_in_utc);
+                        _options.serialize_for_file_load);
             }
         }
     }
@@ -2846,7 +2868,7 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             // whose result is stable across repeated execution may also run as a file-local copy.
             RewriteContext rewrite_context {
                     .runtime_state = runtime_state,
-                    .serialize_timestamptz_in_utc = _options.serialize_timestamptz_in_utc};
+                    .serialize_for_file_load = _options.serialize_for_file_load};
             VExprSPtr rewrite_root;
             Status clone_status;
             try {
@@ -3124,7 +3146,8 @@ Status TableColumnMapper::_create_direct_mapping(const ColumnDefinition& table_c
             // If complex projection prunes some children, we have to rebuild the projected file type to make sure the reader expression can find the correct child types by name.
             RETURN_IF_ERROR(rebuild_projected_file_children_and_type(
                     mapping->file_type, mapping->original_file_children, mapping->child_mappings,
-                    &mapping->projected_file_children, &mapping->file_type));
+                    &mapping->projected_file_children, &mapping->file_type,
+                    _options.enable_nullability_only_projection));
             DCHECK(mapping->table_type != nullptr);
             mapping->is_trivial = mapping_can_use_file_column_directly(*mapping);
             mapping->filter_conversion = projected_filter_conversion(*mapping);

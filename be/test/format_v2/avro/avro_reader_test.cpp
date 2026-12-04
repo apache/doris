@@ -25,6 +25,7 @@
 #include <avro/Compiler.hh>
 #include <avro/DataFile.hh>
 #include <avro/Generic.hh>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <tuple>
@@ -136,7 +137,7 @@ protected:
 
     void write_header_json(const std::string& json,
                            const std::optional<std::vector<uint8_t>>& payload = std::nullopt,
-                           int64_t count = 1) {
+                           int64_t count = 1, size_t metadata_entries = 0) {
         std::ofstream out(path, std::ios::binary);
         out.write("Obj\x01", 4);
         auto write_long = [&](uint64_t value) {
@@ -147,12 +148,20 @@ protected:
             }
             out.put(static_cast<char>(value));
         };
-        write_long(1);
+        write_long(1 + metadata_entries);
         const std::string key = "avro.schema";
         write_long(key.size());
         out.write(key.data(), key.size());
         write_long(json.size());
         out.write(json.data(), json.size());
+        for (size_t i = 0; i < metadata_entries; ++i) {
+            const auto metadata_key = "user-" + std::to_string(i);
+            const std::string metadata_value = "metadata";
+            write_long(metadata_key.size());
+            out.write(metadata_key.data(), metadata_key.size());
+            write_long(metadata_value.size());
+            out.write(metadata_value.data(), metadata_value.size());
+        }
         write_long(0);
         out.write("0123456789abcdef", 16);
         if (payload) {
@@ -161,6 +170,35 @@ protected:
             out.write(reinterpret_cast<const char*>(payload->data()), payload->size());
             out.write("0123456789abcdef", 16);
         }
+    }
+
+    void check_immutable_metadata_count(size_t metadata_entries) {
+        constexpr size_t count = 10000;
+        const std::string json =
+                R"({"type":"record","name":"r","fields":[{"name":"v","type":"int"}]})";
+        write_header_json(json, std::vector<uint8_t>(count, 0), count, metadata_entries);
+        auto input = reader();
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        ASSERT_TRUE(input->open(request).ok());
+        const auto begin = std::chrono::steady_clock::now();
+        const auto rows = read_all(input.get(), Block()).size();
+        const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now() - begin)
+                                   .count();
+        EXPECT_EQ(rows, count);
+        RecordProperty("metadata_" + std::to_string(metadata_entries) + "_count_ns",
+                       std::to_string(nanos));
+        {
+            AvroContainerReader header(
+                    input->_tracing_file_reader, nullptr, [](size_t) {},
+                    [](const ::avro::GenericDatum&, bool) {},
+                    [](size_t) { return std::shared_ptr<void> {}; }, nullptr);
+            EXPECT_EQ(header.metadata("avro.schema"), json);
+            // Cached accounting must retain every user header node, not omit immutable memory.
+            EXPECT_GE(header.scratchBytes(), metadata_entries * 128);
+        }
+        EXPECT_TRUE(input->close().ok());
     }
 
     std::unique_ptr<AvroReader> reader(int64_t start = 0, int64_t size = -1,
@@ -563,6 +601,63 @@ protected:
         } else if (projection == 1) {
             EXPECT_TRUE(block.get_by_position(0).column->is_null_at(0));
         }
+    }
+
+    static void expect_hive_unavailable_writer_zone(const Status& status, const Block& block,
+                                                    size_t rows, bool null_timestamp,
+                                                    int projection, const std::string& zone) {
+        cctz::time_zone available;
+        // Some systems ship Java's SystemV aliases too; only a missing native resource is refused.
+        if (projection == 1 && !null_timestamp && !cctz::load_time_zone(zone, &available)) {
+            EXPECT_FALSE(status.ok());
+            EXPECT_NE(status.to_string().find("unavailable"), std::string::npos) << status;
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(rows, 1);
+            if (projection == 0) {
+                EXPECT_EQ((*block.get_by_position(0).column)[0].get<TYPE_INT>(), 42);
+            } else if (projection == 1 && null_timestamp) {
+                EXPECT_TRUE(block.get_by_position(0).column->is_null_at(0));
+            }
+        }
+    }
+
+    void check_hive_unavailable_writer_zone(bool null_timestamp, int projection,
+                                            const std::string& skip) {
+        const auto avro_schema = ::avro::compileJsonSchemaFromString(
+                R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"},
+                  {"name":"clock","type":["null",{"type":"long","logicalType":"timestamp-millis"}]}]})");
+        const std::string zone = "SystemV/EST5";
+        const ::avro::Metadata metadata {{"writer.time.zone", {zone.begin(), zone.end()}}};
+        {
+            ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema, 32,
+                                                                ::avro::NULL_CODEC, metadata);
+            ::avro::GenericDatum datum(avro_schema);
+            auto& record = datum.value<::avro::GenericRecord>();
+            record.fieldAt(0).value<int32_t>() = 42;
+            record.fieldAt(1).selectBranch(null_timestamp ? 0 : 1);
+            writer.write(datum);
+            writer.close();
+        }
+        const std::string policy_key = "hive.avro.timestamp.skip.conversion";
+        properties->properties.erase(policy_key);
+        if (!skip.empty()) {
+            properties->properties[policy_key] = skip;
+        }
+        auto input = reader(0, -1, false, false, std::nullopt, true);
+        ASSERT_TRUE(initialize(input.get()).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        auto block = block_for({projection == 0 ? 0 : 1}, request.get());
+        if (projection == 2) {
+            request->count_star_placeholder_columns.emplace_back(1);
+        }
+        ASSERT_TRUE(input->open(request).ok());
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = input->get_block(&block, &rows, &eof);
+        ASSERT_NO_FATAL_FAILURE(expect_hive_unavailable_writer_zone(
+                status, block, rows, null_timestamp, projection, zone));
+        EXPECT_TRUE(input->close().ok());
     }
 
     void register_iceberg_logical_types() {
@@ -3737,6 +3832,76 @@ TEST_F(AvroReaderTest, ErrorRecordWriterDefaultsNeverConstructUnusedValues) {
     auto block = block_for({0}, request.get());
     ASSERT_TRUE(input->open(request).ok());
     EXPECT_EQ(read_all(input.get(), block), (std::vector<std::vector<std::string>> {{"7"}}));
+}
+
+TEST_F(AvroReaderTest, ImmutableHeaderMetadataRemainsChargedAcrossPhysicalCountScans) {
+    ASSERT_NO_FATAL_FAILURE(check_immutable_metadata_count(0));
+    ASSERT_NO_FATAL_FAILURE(check_immutable_metadata_count(1000));
+}
+
+TEST_F(AvroReaderTest, HiveReaderAnnotationsRespectThePhysicalCarrier) {
+    const std::vector<std::string> annotations {"char", "varchar", "DECIMAL",
+                                                R"(application-\u00e9)"};
+    write_header_json(R"({"type":"record","name":"r","fields":[{"name":"v","type":"long"}]})",
+                      std::vector<uint8_t> {14});
+    for (const auto& logical : annotations) {
+        const std::string literal =
+                R"({"type":"record","name":"r","fields":[{"name":"v","type":["null",)"
+                R"({"type":"long","logicalType":")" +
+                logical + R"(","maxLength":2}],"default":null}]})";
+        Block output;
+        const auto status = scan_hive(std::make_shared<DataTypeInt64>(), literal, false, &output);
+        ASSERT_TRUE(status.ok()) << logical << ": " << status;
+        ASSERT_EQ(output.rows(), 1);
+        EXPECT_EQ((*output.get_by_position(0).column)[0].get<TYPE_BIGINT>(), 7);
+    }
+}
+
+TEST_F(AvroReaderTest, HiveFixedReaderIgnoresItsNoncanonicalDecimalAnnotation) {
+    write_header_json(R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":{"type":"fixed","name":"blob","size":2}}]})",
+                      std::vector<uint8_t> {1, 2});
+    const std::string literal = R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":["null",{"type":"fixed","name":"blob","size":2,"logicalType":"DECIMAL",
+        "precision":4,"scale":0}],"default":null}]})";
+    Block output;
+    const auto status = scan_hive(std::make_shared<DataTypeVarbinary>(), literal, false, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_EQ(output.get_by_position(0).column->get_data_at(0).to_string(), std::string("\1\2", 2));
+}
+
+TEST_F(AvroReaderTest, HiveIntReadsDoNotRequireTheWriterTimezoneDatabase) {
+    const auto schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"v","type":"int"}]})");
+    const std::string zone = "SystemV/EST5";
+    const ::avro::Metadata metadata {{"writer.time.zone", {zone.begin(), zone.end()}}};
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema, 32,
+                                                            ::avro::NULL_CODEC, metadata);
+        ::avro::GenericDatum datum(schema);
+        datum.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = 7;
+        writer.write(datum);
+        writer.close();
+    }
+    Block output;
+    const auto status = scan_hive(std::make_shared<DataTypeInt32>(), "", false, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 1);
+    EXPECT_EQ((*output.get_by_position(0).column)[0].get<TYPE_INT>(), 7);
+}
+
+TEST_F(AvroReaderTest, HiveUnavailableWriterZonesAreRequiredOnlyForMaterializedInstants) {
+    for (const bool null_timestamp : {false, true}) {
+        for (const int projection : {0, 1, 2}) {
+            for (const std::string skip : {"", "true", "false"}) {
+                SCOPED_TRACE(testing::Message() << "null=" << null_timestamp << " projection="
+                                                << projection << " skip=" << skip);
+                ASSERT_NO_FATAL_FAILURE(
+                        check_hive_unavailable_writer_zone(null_timestamp, projection, skip));
+            }
+        }
+    }
 }
 
 } // namespace

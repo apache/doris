@@ -84,9 +84,12 @@ struct AvroTemporalPolicy {
     bool legacy_timezone = false;
     bool ambiguous_timezone = false;
     bool legacy_conversion = false;
+    bool writer_timezone_unavailable = false;
 };
 
-bool parse_writer_timezone(const std::string& name, cctz::time_zone* zone) {
+enum class WriterTimezoneStatus { AVAILABLE, UNAVAILABLE, INVALID };
+
+WriterTimezoneStatus parse_writer_timezone(const std::string& name, cctz::time_zone* zone) {
     std::string_view offset(name);
     bool prefixed = false;
     if (offset.starts_with("GMT") || offset.starts_with("UTC")) {
@@ -98,14 +101,15 @@ bool parse_writer_timezone(const std::string& name, cctz::time_zone* zone) {
     }
     if ((prefixed && offset.empty()) || name == "Z") {
         *zone = cctz::utc_time_zone();
-        return true;
+        return WriterTimezoneStatus::AVAILABLE;
     }
     if (offset.empty()) {
-        return false;
+        return WriterTimezoneStatus::INVALID;
     }
     if (offset.front() != '+' && offset.front() != '-') {
         // Hive emits normalized Java ZoneIds. Use named TZDB rules without SQL-only aliases.
-        return cctz::load_time_zone(name, zone);
+        return cctz::load_time_zone(name, zone) ? WriterTimezoneStatus::AVAILABLE
+                                                : WriterTimezoneStatus::UNAVAILABLE;
     }
     const bool negative = offset.front() == '-';
     offset.remove_prefix(1);
@@ -120,30 +124,30 @@ bool parse_writer_timezone(const std::string& name, cctz::time_zone* zone) {
     int hours = 0, minutes = 0, seconds = 0;
     const auto colon = offset.find(':');
     if (!parse(offset.substr(0, colon), &hours)) {
-        return false;
+        return WriterTimezoneStatus::INVALID;
     }
     if (colon != std::string_view::npos) {
         offset.remove_prefix(colon + 1);
         const auto second_colon = offset.find(':');
         const auto minute = offset.substr(0, second_colon);
         if (minute.size() != 2 || !parse(minute, &minutes)) {
-            return false;
+            return WriterTimezoneStatus::INVALID;
         }
         if (second_colon != std::string_view::npos) {
             const auto second = offset.substr(second_colon + 1);
             if (second.size() != 2 || !parse(second, &seconds)) {
-                return false;
+                return WriterTimezoneStatus::INVALID;
             }
         }
     }
     // Java ZoneOffset permits +/-18h, unlike the SQL session's -12h/+14h setting.
     if (hours > 18 || minutes > 59 || seconds > 59 ||
         (hours == 18 && (minutes != 0 || seconds != 0))) {
-        return false;
+        return WriterTimezoneStatus::INVALID;
     }
     const int total = (negative ? -1 : 1) * (hours * 3600 + minutes * 60 + seconds);
     *zone = TimezoneUtils::create_fixed_offset_time_zone(total);
-    return true;
+    return WriterTimezoneStatus::AVAILABLE;
 }
 
 constexpr size_t MAX_SCHEMA_BYTES = 64 * 1024 * 1024;
@@ -160,8 +164,14 @@ Status init_hive_temporal_policy(const AvroContainerReader& reader,
                                  const io::FileSystemProperties& system_properties,
                                  AvroTemporalPolicy* temporal) {
     const auto zone = reader.metadata("writer.time.zone");
-    if (zone && !parse_writer_timezone(*zone, &temporal->timezone)) {
-        return Status::InvalidArgument("Invalid Avro writer timezone");
+    if (zone) {
+        const auto status = parse_writer_timezone(*zone, &temporal->timezone);
+        if (status == WriterTimezoneStatus::INVALID) {
+            return Status::InvalidArgument("Invalid Avro writer timezone");
+        }
+        // Hive writes its Java ZoneId even in INT-only files. A valid region such as
+        // SystemV/EST5 can be absent from native tzdata; only a value conversion needs it.
+        temporal->writer_timezone_unavailable = status == WriterTimezoneStatus::UNAVAILABLE;
     }
     const auto& properties = system_properties.properties;
     const auto skip = properties.find("hive.avro.timestamp.skip.conversion");
@@ -777,6 +787,13 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
         }
         const bool adjusted = schema.timestamp_is_adjusted_to_utc.value_or(
                 logical == Logical::TIMESTAMP_MILLIS || logical == Logical::TIMESTAMP_MICROS);
+        // CCTZ resets a failed lookup to UTC. Never use that fallback for an actual civil
+        // conversion, including when Hive's skip policy is true: writer metadata takes precedence.
+        if (temporal.writer_timezone_unavailable && adjusted &&
+            type->get_primitive_type() != TYPE_TIMESTAMPTZ) {
+            return Status::NotSupported(
+                    "Avro writer timezone is unavailable for timestamp conversion");
+        }
         // Unread timestamps, NULLs and COUNT carriers never perform the unsupported conversion.
         if (temporal.legacy_conversion && adjusted) {
             return Status::NotSupported("Legacy Hive Avro timezone conversion is unsupported");

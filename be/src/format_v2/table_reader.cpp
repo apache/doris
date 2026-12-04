@@ -1092,9 +1092,9 @@ Status TableReader::init(TableReadOptions&& options) {
     }
     _system_properties = create_system_properties(_scan_params);
     _mapper_options.mode = TableColumnMappingMode::BY_NAME;
-    // Avro load source strings must preserve instants. Keep the established rendering of other
-    // file formats, and derive load intent from the source tuple rather than the query kind.
-    _mapper_options.serialize_timestamptz_in_utc =
+    // Avro load VARCHAR slots are a transport for typed values, so preserve both nested bytes
+    // and instants. Ordinary display and other formats retain their established representation.
+    _mapper_options.serialize_for_file_load =
             options.is_load_source && options.format == FileFormat::AVRO;
     _conjuncts = std::move(options.conjuncts);
     _predicate_snapshot = options.predicate_snapshot != nullptr

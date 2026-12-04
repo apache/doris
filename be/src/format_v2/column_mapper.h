@@ -165,6 +165,10 @@ struct ColumnMapping {
     TableVirtualColumnType virtual_column_type = TableVirtualColumnType::INVALID;
     VExprContextSPtr default_expr;
 
+    // A projected STRUCT can carry only its NULL state in an opaque UInt8 file column.
+    // Derive this from the current shape so real-value dependencies can widen it later.
+    bool reads_nullability_only() const;
+
     std::string debug_string() const;
 };
 
@@ -180,9 +184,9 @@ struct TableColumnMapperOptions {
     // Paimon schema evolution truncates timestamp precision. This must not reuse the SQL CAST
     // behavior, which rounds when reducing DATETIMEV2 scale.
     bool truncate_datetimev2_precision_for_paimon = false;
-    // Preserve an instant across load VARCHAR slots without exposing historical offset syntax
-    // that the destination DATETIME parser cannot accept (for example, New York -04:56:02).
-    bool serialize_timestamptz_in_utc = false;
+    // Native file-load strings round-trip nested bytes and instants through VARCHAR slots.
+    bool serialize_for_file_load = false;
+    bool enable_nullability_only_projection = false;
 
     std::string debug_string() const;
 };

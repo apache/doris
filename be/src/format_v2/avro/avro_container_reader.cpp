@@ -70,15 +70,24 @@ void validate_hive_logical_annotation(const rapidjson::Value& schema, bool check
     }
     const std::string_view logical(annotation->value.GetString(),
                                    annotation->value.GetStringLength());
-    // Hive compares decimal/char/varchar with Java equalsIgnoreCase. Reject non-ASCII
-    // spellings too, whose Unicode case equivalence the native compiler does not share.
-    require(std::ranges::all_of(logical, [](unsigned char c) { return c < 128; }),
-            "Non-ASCII Hive Avro logical annotation is unsupported");
+    const auto type = schema.FindMember("type");
+    if (type == schema.MemberEnd() || !type->value.IsString()) {
+        return;
+    }
+    const std::string_view physical(type->value.GetString(), type->value.GetStringLength());
     const auto folded = folded_name(std::string(logical));
-    // Unread roots never materialize Hive's truncation or padding semantics.
-    require(!check_string_coercion || (folded != "char" && folded != "varchar"),
+    // Hive applies char/varchar coercion only to STRING; a LONG tagged varchar stays BIGINT.
+    // Unread roots never materialize Hive's truncation or padding semantics either.
+    require(physical != "string" || !check_string_coercion ||
+                    (folded != "char" && folded != "varchar"),
             "Hive Avro char/varchar coercion is unsupported");
-    require(folded != "decimal" || logical == "decimal",
+    // Java equalsIgnoreCase also equates dotted/dotless I with decimal's ASCII i. Only BYTES
+    // uses Hive's decimal conversion; unknown tags and tags on other carriers remain inert.
+    const bool decimal =
+            folded == "decimal" ||
+            (folded.size() == 8 && folded.starts_with("dec") && folded.ends_with("mal") &&
+             (folded.substr(3, 2) == "\xc4\xb0" || folded.substr(3, 2) == "\xc4\xb1"));
+    require(physical != "bytes" || !decimal || logical == "decimal",
             "Noncanonical Hive Avro decimal annotation is unsupported");
 }
 
@@ -575,6 +584,7 @@ struct AvroContainerReader::Impl {
     ::avro::ValidSchema schema;
     ::avro::ValidSchema projected_schema;
     std::unordered_map<std::string, std::string> metadata;
+    size_t metadata_charge = 0;
     std::array<uint8_t, 16> sync;
     std::vector<uint8_t> compressed;
     std::vector<uint8_t> uncompressed;
@@ -667,6 +677,11 @@ struct AvroContainerReader::Impl {
                     "Avro metadata block size mismatch");
         }
         file.read(sync.data(), sync.size());
+        // Header metadata never changes after parsing. Walking it from scratchBytes() after
+        // every COUNT/data row makes retained-memory accounting O(rows * metadata entries).
+        for (const auto& [key, value] : metadata) {
+            metadata_charge += 128 + key.capacity() + value.capacity();
+        }
         header_end = file.position();
         const auto found = metadata.find("avro.schema");
         require(found != metadata.end(), "Avro schema metadata is missing");
@@ -1217,10 +1232,7 @@ size_t AvroContainerReader::scratchBytes() const {
     size_t bytes = sizeof(Impl) + _impl->compressed.capacity() + _impl->uncompressed.capacity() +
                    _impl->schema_charge + _impl->datum_sizes.size() * 64 +
                    _impl->projection_charge + _impl->file.scratch_bytes();
-    for (const auto& [key, value] : _impl->metadata) {
-        bytes += 128 + key.capacity() + value.capacity();
-    }
-    return bytes;
+    return bytes + _impl->metadata_charge;
 }
 
 size_t AvroContainerReader::position() const {

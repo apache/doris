@@ -235,7 +235,9 @@ final class HiveAvroSchemaPolicy {
             return false;
         }
         String logical = schema.path("logicalType").asText();
-        if ("char".equalsIgnoreCase(logical) || "varchar".equalsIgnoreCase(logical)) {
+        // Hive applies character coercion only to STRING, ignoring these tags on other carriers.
+        if ("string".equals(typeName(schema))
+                && ("char".equalsIgnoreCase(logical) || "varchar".equalsIgnoreCase(logical))) {
             return true;
         }
         switch (typeName(schema)) {
@@ -322,9 +324,8 @@ final class HiveAvroSchemaPolicy {
         JsonNode logical = object.get("logicalType");
         if (logical != null && logical.isValueNode() && !logical.isNull()) {
             String name = logical.asText();
-            // Hive recognizes these annotations without case, while the native SDK does not.
-            if (name.chars().anyMatch(value -> value >= 128)
-                    || ("decimal".equalsIgnoreCase(name) && !"decimal".equals(name))) {
+            // Hive recognizes decimal without case only on BYTES; other carriers ignore the tag.
+            if ("bytes".equals(type) && "decimal".equalsIgnoreCase(name) && !"decimal".equals(name)) {
                 return false;
             }
         }
