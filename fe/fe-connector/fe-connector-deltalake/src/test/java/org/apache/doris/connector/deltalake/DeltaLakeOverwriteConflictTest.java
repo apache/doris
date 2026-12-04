@@ -17,7 +17,17 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
+import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
+import org.apache.doris.connector.spi.scan.ConnectorScanRange;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -67,6 +77,173 @@ import java.util.concurrent.atomic.AtomicInteger;
 class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
     private static final String SEED = "e-f";
     private static final String OTHER = "c-e";
+
+    private record OverwriteRequest(ConnectorTableHandle getTableHandle, List<ConnectorColumn> getColumns,
+            String getBoundWriteMetadataIdentity, Map<String, String> getStaticPartitionSpec)
+            implements ConnectorWriteHandle {
+        @Override
+        public boolean isOverwrite() {
+            return true;
+        }
+    }
+
+    private Connector selfOverwriteConnector() {
+        table = warehouse.resolve("db/t");
+        location = new org.apache.hadoop.fs.Path("file", null, table.toAbsolutePath().toString()).toString();
+        return new DeltaLakeConnectorProvider().create(Map.of("warehouse", warehouse.toString()),
+                new RecordingConnectorContext());
+    }
+
+    private TestingConnectorSession writeSession(DeltaLakeConnectorTransaction tx, String mode) {
+        return new TestingConnectorSession(QUERY, Map.of("deltalake_partition_overwrite_mode", mode)) {
+            @Override
+            public Optional<ConnectorTransaction> getCurrentTransaction() {
+                return Optional.of(tx);
+            }
+        };
+    }
+
+    private OverwriteRequest bindOverwrite(Connector connector, ConnectorMetadata metadata,
+            TestingConnectorSession session, Map<String, String> partitions) {
+        var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+        var writes = connector.getWritePlanProvider();
+        return new OverwriteRequest(handle, writes.getWriteColumns(session, handle, Optional.empty()).orElseThrow(),
+                writes.getWriteMetadataIdentity(session, handle), partitions);
+    }
+
+    private List<ConnectorScanRange> scan(Connector connector, ConnectorMetadata metadata,
+            TestingConnectorSession session, ConnectorTableHandle handle, ConnectorMvccSnapshot pin) {
+        var pinned = metadata.applySnapshot(session, handle, pin);
+        Assertions.assertEquals(pin.getSchemaId(), ((DeltaLakeTableHandle) pinned).getVersion());
+        Assertions.assertEquals("id", metadata.getTableSchema(session, handle, pin).getColumns().get(0).getName());
+        return connector.getScanPlanProvider(pinned).planScan(session,
+                ConnectorScanRequest.builder(pinned, List.copyOf(metadata.getColumnHandles(session, pinned).values()))
+                        .build());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void selfOverwritePreservesAppendAfterCachedRead(boolean resetScope) throws Exception {
+        try (Connector connector = selfOverwriteConnector();
+                ConnectorMetadata metadata = connector.getMetadata(null);
+                var tx = new DeltaLakeConnectorTransaction(1, runtime, QUERY)) {
+            Snapshot base = seed();
+            var cached = (DeltaLakeTableHandle) metadata.getTableHandle(new TestingConnectorSession("warm"),
+                    "db", "t").orElseThrow();
+            Assertions.assertEquals(1, cached.getVersion());
+            var external = txn(base, OTHER);
+            file(external, OTHER, 1, "a");
+            external.commit();
+
+            var session = writeSession(tx, "static");
+            var outer = bindOverwrite(connector, metadata, session, Map.of());
+            ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(session, outer.getTableHandle()).orElseThrow();
+            var request = outer;
+            if (resetScope) {
+                // The engine retains its outer MVCC pin while replacing the connector statement scope.
+                session.getStatementScope().closeAll();
+                session = writeSession(tx, "static");
+                request = bindOverwrite(connector, metadata, session, Map.of());
+                Assertions.assertEquals(outer.getBoundWriteMetadataIdentity(), request.getBoundWriteMetadataIdentity());
+            }
+            List<ConnectorScanRange> ranges = scan(connector, metadata, session, request.getTableHandle(), pin);
+            connector.getWritePlanProvider().planWrite(session, request);
+            int sequence = 0;
+            for (ConnectorScanRange range : ranges) {
+                file(tx, QUERY, ++sequence, range.getPartitionValues().get("p"));
+            }
+            tx.commit();
+            Assertions.assertEquals(3, activeNames().size(), "Self-overwrite lost a committed append, read version "
+                    + pin.getSnapshotId() + ", remove count " + actions(3, "remove").size());
+            Assertions.assertEquals(2, pin.getSnapshotId());
+            Assertions.assertEquals(3, ranges.size());
+            Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2), name(OTHER, 1)),
+                    ranges.stream().map(range -> new org.apache.hadoop.fs.Path(range.getPath().orElseThrow()).getName())
+                            .collect(java.util.stream.Collectors.toSet()));
+            Assertions.assertEquals(3, actions(3, "remove").size());
+            Assertions.assertTrue(actions(3, "add").stream()
+                    .allMatch(add -> add.path("stats").asText().contains("\"numRecords\":1")));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"WHOLE_TABLE,a,true", "STATIC_PARTITION,a,true", "DYNAMIC_PARTITION,a,true",
+            "STATIC_PARTITION,b,false", "DYNAMIC_PARTITION,b,false"})
+    void readBeforeWriteKeepsItsBaseAndChecksExternalAppends(String mode, String target, boolean conflict)
+            throws Exception {
+        try (Connector connector = selfOverwriteConnector();
+                ConnectorMetadata metadata = connector.getMetadata(null);
+                var tx = new DeltaLakeConnectorTransaction(1, runtime, QUERY)) {
+            Snapshot base = seed();
+            var session = writeSession(tx, "DYNAMIC_PARTITION".equals(mode) ? "dynamic" : "static");
+            var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+            var pin = metadata.beginQuerySnapshot(session, handle).orElseThrow();
+            var external = txn(base, OTHER);
+            file(external, OTHER, 1, "a");
+            external.commit();
+            var request = bindOverwrite(connector, metadata, session,
+                    "STATIC_PARTITION".equals(mode) ? Map.of("p", target) : Map.of());
+            Assertions.assertTrue(request.getBoundWriteMetadataIdentity().contains(":1:"));
+            connector.getWritePlanProvider().planWrite(session, request);
+            int sequence = 0;
+            for (var range : scan(connector, metadata, session, handle, pin)) {
+                String partition = range.getPartitionValues().get("p");
+                if ("WHOLE_TABLE".equals(mode) || target.equals(partition)) {
+                    file(tx, QUERY, ++sequence, partition);
+                }
+            }
+            if (conflict) {
+                var failure = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
+                Assertions.assertTrue(failure.getMessage().contains("conflicts with OVERWRITE"), failure::getMessage);
+                Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2), name(OTHER, 1)), activeNames());
+                Assertions.assertEquals(2, latest().getVersion());
+            } else {
+                tx.commit();
+                Assertions.assertEquals(Set.of(name(SEED, 1), name(OTHER, 1), name(QUERY, 1)), activeNames());
+                Assertions.assertEquals(3, latest().getVersion());
+            }
+            var refreshed = (DeltaLakeTableHandle) metadata.getTableHandle(new TestingConnectorSession("after"),
+                    "db", "t").orElseThrow();
+            Assertions.assertEquals(latest().getVersion(), refreshed.getVersion());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void explicitHistoricalSelfOverwriteKeepsItsReadVersionSeparate(boolean readFirst) throws Exception {
+        try (Connector connector = selfOverwriteConnector();
+                ConnectorMetadata metadata = connector.getMetadata(null);
+                var tx = new DeltaLakeConnectorTransaction(1, runtime, QUERY)) {
+            Snapshot base = seed();
+            var external = txn(base, OTHER);
+            file(external, OTHER, 1, "a");
+            external.commit();
+            var session = writeSession(tx, "static");
+            var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+            var spec = ConnectorTimeTravelSpec.snapshotId("1");
+            ConnectorMvccSnapshot pin;
+            OverwriteRequest request;
+            if (readFirst) {
+                pin = metadata.resolveTimeTravel(session, handle, spec).orElseThrow();
+                request = bindOverwrite(connector, metadata, session, Map.of());
+            } else {
+                request = bindOverwrite(connector, metadata, session, Map.of());
+                pin = metadata.resolveTimeTravel(session, handle, spec).orElseThrow();
+            }
+            Assertions.assertEquals(1, pin.getSnapshotId());
+            Assertions.assertTrue(request.getBoundWriteMetadataIdentity().contains(":2:"));
+            List<ConnectorScanRange> ranges = scan(connector, metadata, session, handle, pin);
+            Assertions.assertEquals(2, ranges.size());
+            connector.getWritePlanProvider().planWrite(session, request);
+            int sequence = 0;
+            for (var range : ranges) {
+                file(tx, QUERY, ++sequence, range.getPartitionValues().get("p"));
+            }
+            tx.commit();
+            Assertions.assertEquals(2, activeNames().size());
+            Assertions.assertEquals(3, actions(3, "remove").size());
+        }
+    }
 
     private void createTable(StructType schema, List<String> partitions, Map<String, String> properties) {
         DeltaKernelCompat.createTable(runtime.engine, location, schema,

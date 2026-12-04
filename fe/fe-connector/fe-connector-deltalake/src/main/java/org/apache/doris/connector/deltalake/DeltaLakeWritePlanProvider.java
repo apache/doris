@@ -21,7 +21,6 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorSession;
-import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -91,24 +90,40 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return true;
     }
 
-    static Snapshot pinnedSnapshot(ConnectorSession session, DeltaLakeTableHandle table, DeltaLakeRuntime runtime) {
+    static Snapshot pinnedSnapshot(ConnectorSession session, DeltaLakeTableHandle table, DeltaLakeRuntime runtime,
+            CatalogMetaCache cache) {
         if (table.kind() != DeltaLakeTableKind.DATA) {
             throw new DorisConnectorException("Cannot INSERT into a Delta Lake system table");
         }
-        Snapshot snapshot = ConnectorStatementScopes.resolveInStatement(
-                session, DeltaLakeStatementScope.WRITE_NAMESPACE,
-                table.getDatabase(), table.getTable(), () -> runtime.execute(() -> latest(table, runtime)));
-        if (!table.getTableId().equals(DeltaKernelCompat.tableId(snapshot))) {
-            throw new DorisConnectorException("Delta Lake write target was replaced; retry the statement");
+        try {
+            // The shared snapshot may have been chosen by a read, which never validates write registration.
+            runtime.execute(() -> writablePath(table, runtime));
+            Snapshot snapshot = DeltaLakeStatementScope.dataSnapshot(session, table,
+                    () -> runtime.execute(() -> table.reference().load(runtime.engine(table.reference()),
+                            runtime.resolver, table.getDatabase(), table.getTable(), Optional.empty())));
+            if (!table.getTableId().equals(DeltaKernelCompat.tableId(snapshot))) {
+                throw new DorisConnectorException("Delta Lake write target was replaced; retry the statement");
+            }
+            if (snapshot.getVersion() != table.getVersion()) {
+                cache.invalidateTable(table.getDatabase(), table.getTable());
+            }
+            return snapshot;
+        } catch (RuntimeException failure) {
+            cache.invalidateTable(table.getDatabase(), table.getTable());
+            throw failure;
         }
-        return snapshot;
     }
 
-    private static Snapshot latest(DeltaLakeTableHandle table, DeltaLakeRuntime runtime) throws IOException {
+    private static String writablePath(DeltaLakeTableHandle table, DeltaLakeRuntime runtime) throws IOException {
         String path = runtime.resolver.writableTablePath(table);
         if (!new Path(path).equals(new Path(table.getPath()))) {
             throw new DorisConnectorException("Delta Lake write path differs from the resolved table");
         }
+        return path;
+    }
+
+    private static Snapshot latest(DeltaLakeTableHandle table, DeltaLakeRuntime runtime) throws IOException {
+        writablePath(table, runtime);
         return table.reference().load(runtime.engine(table.reference()), runtime.resolver,
                 table.getDatabase(), table.getTable(), Optional.empty());
     }
@@ -123,14 +138,14 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     public Optional<List<ConnectorColumn>> getWriteColumns(ConnectorSession session, ConnectorTableHandle handle,
             Optional<String> branchName) {
         rejectBranch(branchName);
-        Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime);
+        Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime, cache);
         DeltaKernelCompat.validateAppend(snapshot, runtime.properties.getCatalogType());
         return Optional.of(DeltaLakeSchemaBuilder.writeColumns(snapshot));
     }
 
     @Override
     public String getWriteMetadataIdentity(ConnectorSession session, ConnectorTableHandle handle) {
-        Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime);
+        Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime, cache);
         return identity(snapshot, DeltaKernelCompat.writeFingerprint(snapshot));
     }
 
@@ -146,7 +161,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             throw new DorisConnectorException("Unsupported Delta Lake write operation: " + handle.getWriteOperation());
         }
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
-        Snapshot base = pinnedSnapshot(session, table, runtime);
+        Snapshot base = pinnedSnapshot(session, table, runtime, cache);
         DeltaKernelCompat.validateAppend(base, runtime.properties.getCatalogType());
         boolean overwrite = isOverwrite(handle);
         if (overwrite) {
@@ -155,10 +170,19 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         String fingerprint = DeltaKernelCompat.writeFingerprint(base);
         // An append can rebase across data-only commits. It cannot reuse expressions bound
         // before a change to schema, logical/physical column mapping, partitioning or protocol.
-        Snapshot current = runtime.execute(() -> latest(table, runtime));
-        if (!identity(base, fingerprint).equals(handle.getBoundWriteMetadataIdentity())
-                || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(current))) {
-            throw new DorisConnectorException("Delta Lake write metadata changed after binding; retry the statement");
+        try {
+            Snapshot current = runtime.execute(() -> latest(table, runtime));
+            if (current.getVersion() != table.getVersion()) {
+                cache.invalidateTable(table.getDatabase(), table.getTable());
+            }
+            if (!identity(base, fingerprint).equals(handle.getBoundWriteMetadataIdentity())
+                    || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(current))) {
+                throw new DorisConnectorException(
+                        "Delta Lake write metadata changed after binding; retry the statement");
+            }
+        } catch (RuntimeException failure) {
+            cache.invalidateTable(table.getDatabase(), table.getTable());
+            throw failure;
         }
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
@@ -278,7 +302,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     public void appendExplainInfo(StringBuilder output, String prefix, ConnectorSession session,
             ConnectorWriteHandle handle) {
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
-        Snapshot snapshot = pinnedSnapshot(session, table, runtime);
+        Snapshot snapshot = pinnedSnapshot(session, table, runtime, cache);
         String operation = "INSERT";
         if (isOverwrite(handle)) {
             boolean explicit = !handle.getStaticPartitionSpec().isEmpty()

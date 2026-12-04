@@ -106,7 +106,8 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public void validateStaticPartitionColumns(ConnectorSession session, ConnectorTableHandle handle,
             List<String> names) {
-        Snapshot snapshot = DeltaLakeWritePlanProvider.pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime);
+        Snapshot snapshot = DeltaLakeWritePlanProvider.pinnedSnapshot(session, (DeltaLakeTableHandle) handle,
+                runtime, metaCache);
         names.forEach(name -> DeltaLakeWritePlanProvider.partitionColumn(snapshot, name));
     }
 
@@ -470,6 +471,20 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public Optional<ConnectorMvccSnapshot> beginQuerySnapshot(ConnectorSession session, ConnectorTableHandle handle) {
         DeltaLakeTableHandle delta = (DeltaLakeTableHandle) handle;
+        if (delta.kind() == DeltaLakeTableKind.DATA) {
+            Snapshot snapshot = DeltaLakeStatementScope.dataSnapshot(session, delta,
+                    () -> runtime.execute(() -> delta.snapshot(runtime)));
+            DeltaLakeTableHandle aligned = delta.withSnapshot(snapshot);
+            // Register after the shared load has completed: statement-scope loaders cannot nest.
+            DeltaLakeTableHandle pinned = DeltaLakeStatementScope.atVersion(session, aligned,
+                    aligned.getVersion(), () -> aligned);
+            pinned.verifySnapshotTableId(aligned.getSnapshotTableId());
+            return pinSnapshot(pinned);
+        }
+        return pinSnapshot(delta);
+    }
+
+    private static Optional<ConnectorMvccSnapshot> pinSnapshot(DeltaLakeTableHandle delta) {
         return Optional.of(ConnectorMvccSnapshot.builder().snapshotId(delta.getVersion())
                 .schemaId(delta.getVersion()).retainSchema(true)
                 .property(TABLE_ID, delta.getTableId())
@@ -502,7 +517,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         DeltaLakeTableHandle pinned = DeltaLakeStatementScope.atVersion(session, delta, resolved.getVersion(),
                 () -> resolved);
         pinned.verifySnapshotTableId(resolved.getSnapshotTableId());
-        return beginQuerySnapshot(session, pinned);
+        return pinSnapshot(pinned);
     }
 
     private static long parseVersion(String value) {

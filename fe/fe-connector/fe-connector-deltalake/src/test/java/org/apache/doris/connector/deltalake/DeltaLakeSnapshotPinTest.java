@@ -62,6 +62,26 @@ class DeltaLakeSnapshotPinTest {
     private final Engine engine = DefaultEngine.create(new Configuration());
 
     @Test
+    void alignedHandleReusesSnapshotAndReferenceWithoutChangingTheOriginalPin() throws Exception {
+        var schema = new StructType().add("id", LongType.LONG);
+        commit(0, "original", schema);
+        Snapshot first = TableManager.loadSnapshot(table.toString()).build(engine);
+        var original = new DeltaLakeTableHandle("db", "table", first);
+        commit(1, "original", schema);
+        Snapshot latest = TableManager.loadSnapshot(table.toString()).build(engine);
+        var aligned = original.withSnapshot(latest);
+        Assertions.assertSame(original.reference(), aligned.reference());
+        Assertions.assertSame(latest, aligned.snapshot(engine, null));
+        Assertions.assertEquals(1, aligned.getVersion());
+        Assertions.assertEquals(0, original.getVersion());
+        Assertions.assertSame(first, original.snapshot(engine, null));
+        Assertions.assertEquals(1, roundTrip(aligned).snapshot(engine, null).getVersion());
+        commit(2, "replacement", schema);
+        Snapshot replacement = TableManager.loadSnapshot(table.toString()).build(engine);
+        Assertions.assertThrows(DorisConnectorException.class, () -> original.withSnapshot(replacement));
+    }
+
+    @Test
     void retentionUsesLatestMetadataAndIncludesTheCutoffMillisecond() throws Exception {
         long committed = 1_000_000L;
         StructType schema = new StructType().add("id", LongType.LONG);

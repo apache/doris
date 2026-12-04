@@ -209,6 +209,9 @@ class DeltaLakeWritePlanProviderTest {
         var sink = writes.planWrite(session, request).getDataSink().getDeltalakeTableSink();
         Assertions.assertEquals(List.of("P"), sink.getPartitionColumnLogicalNames());
         Assertions.assertEquals(Map.of("P", "x"), sink.getStaticPartitionValues());
+        var refreshed = (DeltaLakeTableHandle) metadata.getTableHandle(new TestingConnectorSession("after-append"),
+                "db", "t").orElseThrow();
+        Assertions.assertEquals(1, refreshed.getVersion());
     }
 
     @Test
@@ -269,14 +272,84 @@ class DeltaLakeWritePlanProviderTest {
                 new TDeltaLakeTableSink(), location, storage, config));
     }
 
-    @Test
-    void preservesBindingButRejectsConcurrentSchemaChange() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"schema,false", "schema,true", "protocol,false", "protocol,true"})
+    void preservesBindingButRejectsConcurrentMetadataChange(String change, boolean readFirst) throws Exception {
         version(0, SCHEMA, LEGACY, Map.of());
+        if (readFirst) {
+            metadata.beginQuerySnapshot(session, metadata.getTableHandle(session, "db", "t").orElseThrow());
+        }
         var request = bind(Map.of());
         var writes = connector.getWritePlanProvider();
-        version(1, SCHEMA.add("new_column", StringType.STRING), LEGACY, Map.of());
+        version(1, "schema".equals(change) ? SCHEMA.add("new_column", StringType.STRING) : SCHEMA,
+                "protocol".equals(change) ? Map.of("minReaderVersion", 1, "minWriterVersion", 3) : LEGACY, Map.of());
         Assertions.assertEquals(request.identity(), writes.getWriteMetadataIdentity(session, request.table()));
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, request));
+        var refreshed = (DeltaLakeTableHandle) metadata.getTableHandle(new TestingConnectorSession("after-change"),
+                "db", "t").orElseThrow();
+        Assertions.assertEquals(1, refreshed.getVersion());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void replacedTableInvalidatesCacheBeforeAndAfterBinding(boolean bound) throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        var cached = metadata.getTableHandle(session, "db", "t").orElseThrow();
+        Request request = bound ? bind(Map.of()) : null;
+        DeltaLakeTestTables.commit(warehouse.resolve("db/t"), 1, "replacement", SCHEMA,
+                List.of("P"), LEGACY, Map.of(), null, null);
+        var writes = connector.getWritePlanProvider();
+        if (bound) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, request));
+        } else {
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> writes.getWriteColumns(session, cached, Optional.empty()));
+        }
+        var refreshed = (DeltaLakeTableHandle) metadata.getTableHandle(new TestingConnectorSession("after-replace"),
+                "db", "t").orElseThrow();
+        Assertions.assertEquals("replacement", refreshed.getTableId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void missingWriteDirectoryInvalidatesCacheBeforeAndAfterBinding(boolean bound) throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        var cached = metadata.getTableHandle(session, "db", "t").orElseThrow();
+        Request request = bound ? bind(Map.of()) : null;
+        // A plain read also fills the shared snapshot without checking write registration.
+        metadata.beginQuerySnapshot(session, cached).orElseThrow();
+        Path moved = warehouse.resolve("moved");
+        Files.move(warehouse.resolve("db/t"), moved);
+        try {
+            var writes = connector.getWritePlanProvider();
+            if (bound) {
+                Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, request));
+            } else {
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> writes.getWriteColumns(session, cached, Optional.empty()));
+            }
+        } finally {
+            Files.move(moved, warehouse.resolve("db/t"));
+        }
+        version(1, SCHEMA, LEGACY, Map.of());
+        var refreshed = (DeltaLakeTableHandle) metadata.getTableHandle(new TestingConnectorSession("after-move"),
+                "db", "t").orElseThrow();
+        Assertions.assertEquals(1, refreshed.getVersion());
+    }
+
+    @Test
+    void readChosenSnapshotStillChecksWritePathAndInvalidatesCache() throws Exception {
+        version(0, SCHEMA, LEGACY, Map.of());
+        var cached = (DeltaLakeTableHandle) metadata.getTableHandle(session, "db", "t").orElseThrow();
+        metadata.beginQuerySnapshot(session, cached).orElseThrow();
+        var wrongPath = new DeltaLakeTableHandle("db", "t",
+                DeltaLakeTableReference.filesystem(warehouse.resolve("elsewhere").toString()),
+                cached.snapshot(null, null));
+        version(1, SCHEMA, LEGACY, Map.of());
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> connector.getWritePlanProvider().getWriteColumns(session, wrongPath, Optional.empty()));
+        Assertions.assertEquals(1, ((DeltaLakeTableHandle) metadata.getTableHandle(
+                new TestingConnectorSession("after-path"), "db", "t").orElseThrow()).getVersion());
     }
 
     @Test
