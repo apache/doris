@@ -1222,6 +1222,11 @@ public class Config extends ConfigBase {
      */
     @ConfField public static boolean enable_metric_calculator = true;
 
+    @ConfField(description = "Comma-separated Kafka property names blocked in Routine Load, without the property. "
+            + "prefix. An explicit nonempty list replaces the defaults. On master promotion, jobs using a blocked "
+            + "property are cancelled before scheduling.")
+    public static String[] routine_load_kafka_property_blacklist = {"sasl.kerberos.kinit.cmd", "plugin.library.paths"};
+
     /**
      * the max routine load job num, including NEED_SCHEDULED, RUNNING, PAUSE
      */

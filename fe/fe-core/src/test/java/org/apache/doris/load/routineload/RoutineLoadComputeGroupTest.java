@@ -26,7 +26,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.InternalErrorCode;
 import org.apache.doris.common.LoadException;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.kafka.KafkaUtil;
@@ -477,15 +476,18 @@ public class RoutineLoadComputeGroupTest {
 
     // What AlterRoutineLoadCommand#validate leaves behind for "kafka_partitions" = "0",
     // "kafka_offsets" = "OFFSET_END", optionally with a compute_group.
-    private AlterRoutineLoadCommand newOffsetAlter(String declaredComputeGroup) {
+    private AlterRoutineLoadCommand newOffsetAlter(String declaredComputeGroup) throws UserException {
         Map<String, String> analyzedJobProperties = Maps.newHashMap();
         if (declaredComputeGroup != null) {
             analyzedJobProperties.put(CreateRoutineLoadInfo.COMPUTE_GROUP, declaredComputeGroup);
         }
-        KafkaDataSourceProperties dataSourceProperties = new KafkaDataSourceProperties(Maps.newHashMap());
-        dataSourceProperties.setKafkaPartitionOffsets(Lists.newArrayList(Pair.of(0, KafkaProgress.OFFSET_END_VAL)));
+        Map<String, String> kafkaProperties = Map.of("kafka_partitions", "0", "kafka_offsets", KafkaProgress.OFFSET_END);
+        KafkaDataSourceProperties dataSourceProperties = new KafkaDataSourceProperties(kafkaProperties);
+        dataSourceProperties.setAlter(true);
+        dataSourceProperties.setTimezone("UTC");
+        dataSourceProperties.analyze();
         AlterRoutineLoadCommand command = new AlterRoutineLoadCommand(new LabelNameInfo("test_db", "test_job"),
-                Maps.newHashMap(), Maps.newHashMap());
+                Maps.newHashMap(), kafkaProperties);
         Deencapsulation.setField(command, "analyzedJobProperties", analyzedJobProperties);
         Deencapsulation.setField(command, "dataSourceProperties", dataSourceProperties);
         return command;
