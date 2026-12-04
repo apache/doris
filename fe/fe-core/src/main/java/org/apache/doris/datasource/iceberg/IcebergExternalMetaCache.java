@@ -80,7 +80,7 @@ import javax.annotation.Nullable;
  *   <li>{@code snapshot}: immutable snapshot projections keyed by a stable metadata generation</li>
  *   <li>{@code view}: loaded Iceberg {@link View} instances</li>
  *   <li>{@code manifest}: parsed manifest payload ({@link ManifestCacheValue}) keyed by
- *   manifest path and content type</li>
+ *   manifest path, content type and inherited first row ID</li>
  *   <li>{@code schema}: schema cache keyed by table identity + schema id</li>
  * </ul>
  *
