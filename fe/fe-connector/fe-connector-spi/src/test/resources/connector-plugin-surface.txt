@@ -106,6 +106,7 @@ org.apache.doris.connector.spi.ConnectorProvider#validateProperties(java.util.Ma
 org.apache.doris.connector.spi.ConnectorProvider#validatePropertiesForUpdate(java.util.Map,java.util.Map):void
 org.apache.doris.connector.spi.ConnectorSecuritySurface#jdbcDriverUrlFlavorKey():java.lang.String
 org.apache.doris.connector.spi.ConnectorSecuritySurface#jdbcDriverUrlKeys():java.util.List
+org.apache.doris.connector.spi.ConnectorSecuritySurface#mysqlJdbcUrlKeys():java.util.List
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ofJdbcDriverUrls(java.lang.String,java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ofSensitiveKeyPrefix(java.lang.String,java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ofSensitiveKeys(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
@@ -114,6 +115,7 @@ org.apache.doris.connector.spi.ConnectorSecuritySurface#sensitiveKeyPrefixes():j
 org.apache.doris.connector.spi.ConnectorSecuritySurface#sensitiveKeys():java.util.List
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointDefaultPorts():java.util.Map
 org.apache.doris.connector.spi.ConnectorSecuritySurface#ssrfEndpointKeys():java.util.List
+org.apache.doris.connector.spi.ConnectorSecuritySurface#withMysqlJdbcUrlKeys(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSensitiveKeyPrefix(java.lang.String,java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSensitiveKeys(java.lang.String[]):org.apache.doris.connector.spi.ConnectorSecuritySurface
 org.apache.doris.connector.spi.ConnectorSecuritySurface#withSensitiveKeys(java.util.Collection):org.apache.doris.connector.spi.ConnectorSecuritySurface
