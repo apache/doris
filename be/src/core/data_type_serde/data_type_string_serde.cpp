@@ -914,7 +914,13 @@ void DataTypeStringSerDeBase<ColumnType>::to_string(const IColumn& column, size_
     const auto& value =
             assert_cast<const ColumnType&, TypeCheckOnRelease::DISABLE>(column).get_data_at(
                     row_num);
-    bw.write(value.data, value.size);
+    // A load source string containing a quote/comma must remain one nested element.
+    // Configured prefix escaping preserves raw control/UTF-8 bytes unlike JSON escaping.
+    if (_nesting_level > 1 && options.escape_char != 0) {
+        write_with_escaped_char_to_hive_text(value, bw, options.escape_char, options.need_escape);
+    } else {
+        bw.write(value.data, value.size);
+    }
     if (_nesting_level > 1) {
         bw.write('"');
     }
@@ -942,7 +948,29 @@ template <typename ColumnType>
 Status DataTypeStringSerDeBase<ColumnType>::from_string(StringRef& str, IColumn& column,
                                                         const FormatOptions& options) const {
     auto slice = str.to_slice();
-    return deserialize_one_cell_from_json(column, slice, options);
+    if constexpr (std::is_same_v<ColumnType, ColumnFixedLengthObject>) {
+        // Opaque fixed-size states have no variable string tail; keep their existing decoder.
+        return deserialize_one_cell_from_json(column, slice, options);
+    } else {
+        if (_nesting_level >= 2) {
+            slice.trim_quote();
+        }
+        auto& target = assert_cast<ColumnType&>(column);
+        const size_t begin = target.get_chars().size();
+        target.insert_data(slice.data, slice.size);
+        // Several load destinations can share one VARCHAR source. Decode only newly owned
+        // output bytes: unescaping the source in place changes the next destination's input.
+        if (options.escape_char != 0 && slice.size != 0) {
+            size_t decoded_size = slice.size;
+            escape_string(reinterpret_cast<char*>(target.get_chars().data() + begin), &decoded_size,
+                          options.escape_char);
+            target.get_chars().resize(begin + decoded_size);
+            // ColumnString64 inherits a UInt32 alias, but its actual offsets buffer is UInt64.
+            auto& offset = target.get_offsets().back();
+            offset = cast_set<std::remove_reference_t<decltype(offset)>>(begin + decoded_size);
+        }
+        return Status::OK();
+    }
 }
 
 // Deserializes a STRING/VARCHAR/CHAR value from its OLAP string representation

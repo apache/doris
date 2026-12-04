@@ -34,6 +34,7 @@ import org.apache.doris.datasource.scan.TableFormatType;
 import org.apache.doris.datasource.split.FileSplit;
 import org.apache.doris.datasource.split.FileSplit.FileSplitCreator;
 import org.apache.doris.datasource.split.FileSplitter;
+import org.apache.doris.foundation.format.AvroFileSplitSize;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.SessionVariable;
@@ -153,12 +154,14 @@ public class TVFScanNode extends FileQueryScanNode {
 
         boolean formatSplittable = isFormatSplittable();
         long targetFileSplitSize = determineTargetFileSplitSize(fileStatuses);
+        boolean avro = getFileFormatType() == TFileFormatType.FORMAT_AVRO;
 
         for (TBrokerFileStatus fileStatus : fileStatuses) {
             try {
                 splits.addAll(fileSplitter.splitFile(
                         LocationPath.of(fileStatus.getPath()),
-                        targetFileSplitSize,
+                        avro ? AvroFileSplitSize.bounded(fileStatus.getSize(), targetFileSplitSize)
+                                : targetFileSplitSize,
                         null,
                         fileStatus.getSize(),
                         fileStatus.getModificationTime(),
@@ -217,8 +220,10 @@ public class TVFScanNode extends FileQueryScanNode {
     }
 
     private long determineTargetFileSplitSize(List<TBrokerFileStatus> fileStatuses) throws UserException {
-        if (sessionVariable.getFileSplitSize() > 0) {
-            return selectFeSplitSizeForBe(sessionVariable.getFileSplitSize(), getFileFormatType(),
+        TFileFormatType format = getFileFormatType();
+        long explicitSize = sessionVariable.getFileSplitSize();
+        if (explicitSize > 0 && format != TFileFormatType.FORMAT_AVRO) {
+            return selectFeSplitSizeForBe(explicitSize, format,
                     !isTableLevelCountStarPushdown());
         }
         long result = sessionVariable.getMaxInitialSplitSize();
@@ -231,8 +236,13 @@ public class TVFScanNode extends FileQueryScanNode {
                 exceedInitialThreshold = true;
             }
         }
-        result = exceedInitialThreshold ? sessionVariable.getMaxSplitSize() : result;
-        result = selectFeSplitSizeForBe(result, getFileFormatType(), !isTableLevelCountStarPushdown());
+        if (explicitSize > 0) {
+            // Avro has no BE refinement: honor the FE request and retain its descriptor cap.
+            result = explicitSize;
+        } else if (exceedInitialThreshold) {
+            result = sessionVariable.getMaxSplitSize();
+        }
+        result = selectFeSplitSizeForBe(result, format, !isTableLevelCountStarPushdown());
         // Coarse sizing must not replace the independent non-batch FE memory bound. For example,
         // max_file_split_num=1 still keeps a 2 GiB file whole with the 512 MiB coarse target.
         return applyMaxFileSplitNumLimit(result, totalFileSize);

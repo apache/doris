@@ -96,7 +96,10 @@ Status LoadTableReader::init(TableReadOptions&& options) {
                               .scanner_profile = options.scanner_profile,
                               .file_slot_descs = &_source_file_slots,
                               .push_down_agg_type = TPushAggOp::NONE,
-                              .condition_cache_digest = 0});
+                              .condition_cache_digest = 0,
+                              // This wrapper owns the VARCHAR source tuple; preserve that fact
+                              // when rebuilding options instead of inheriting query cast rules.
+                              .is_load_source = true});
 }
 
 Status LoadTableReader::_init_source_columns() {

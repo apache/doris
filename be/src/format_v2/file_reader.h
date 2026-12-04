@@ -64,6 +64,7 @@ enum class FileFormat {
     ES_HTTP,
     MONGODB,
     LANCE,
+    AVRO,
 };
 
 // Format-local description of one independently readable part of a file. Scanner scheduling
@@ -99,9 +100,8 @@ struct FileScanRequest {
     std::map<LocalColumnId, LocalIndex> non_predicate_positions;
     // Row-level filters converted to file-local expressions from table-level predicates.
     VExprContextSPtrs conjuncts;
-    // File-local columns still consumed by table-level predicates that could not be localized.
-    // Their values must survive physical reading even when COUNT(*) otherwise permits a synthetic
-    // carrier column.
+    // File-local columns consumed by Scanner's original table predicates, including predicates
+    // also evaluated as local copies. Their values must survive reading and COUNT materialization.
     std::vector<LocalColumnId> residual_predicate_columns;
     // Only this leading subset may participate in footer/page metadata pruning. The boundary is
     // inherited from table-conjunct order so an omitted slotless unsafe expression remains a fence.
@@ -115,9 +115,9 @@ struct FileScanRequest {
     // File-local ids retained only because Nereids keeps a minimum-width output tuple for an
     // explicit COUNT(*). These columns have no semantic value: for example, after pruning a scan
     // may retain an unsupported TIME_MILLIS leaf even though COUNT(*) only needs one row per
-    // surviving input row. A reader may synthesize defaults instead of reading a marked column
-    // while it remains non-predicate. If filters or equality deletes promote the same id to
-    // predicate_columns, the value is semantically required and must still be validated and read.
+    // surviving input row. Mark only roots unused by original predicates after all runtime
+    // filters arrive. A later delete dependency can still require a narrow physical predicate
+    // projection at the same id; the unused table output remains a synthetic row carrier.
     std::vector<LocalColumnId> count_star_placeholder_columns;
 
     // Absolute zero-based file row positions selected by a row-id fetch. A present but empty
@@ -140,9 +140,28 @@ struct FileScanRequest {
                count_star_placeholder_columns.end();
     }
 
+    void mark_count_star_placeholders() {
+        count_star_placeholder_columns.clear();
+        count_star_placeholder_columns.reserve(non_predicate_columns.size());
+        for (const auto& column : non_predicate_columns) {
+            // Run before table-format hooks. A deferred root can still feed an original Scanner
+            // predicate even when its independent eager predicate already ran in the reader.
+            if (!is_residual_predicate_column(column.column_id()) &&
+                !is_predicate_column(column.column_id())) {
+                count_star_placeholder_columns.push_back(column.column_id());
+            }
+        }
+    }
+
     bool is_residual_predicate_column(LocalColumnId column_id) const {
         return std::ranges::find(residual_predicate_columns, column_id) !=
                residual_predicate_columns.end();
+    }
+
+    bool is_predicate_column(LocalColumnId column_id) const {
+        return std::ranges::any_of(predicate_columns, [column_id](const auto& column) {
+            return column.column_id() == column_id;
+        });
     }
 
     bool is_predicate_only(LocalColumnId column_id) const {
@@ -272,13 +291,17 @@ private:
         DORIS_CHECK(scan_columns != nullptr);
         const auto file_column_id = projection.column_id();
         DORIS_CHECK(file_column_id != LocalColumnId::invalid());
-        if (!is_predicate_column &&
-            std::ranges::find_if(_request->predicate_columns,
-                                 [&](const LocalColumnIndex& p) {
-                                     return p.column_id() == file_column_id;
-                                 }) != _request->predicate_columns.end() &&
-            !_request->has_deferred_non_predicate_column(file_column_id)) {
-            return Status::OK();
+        if (!is_predicate_column && !_request->has_deferred_non_predicate_column(file_column_id)) {
+            auto predicate = std::ranges::find_if(
+                    _request->predicate_columns,
+                    [&](const LocalColumnIndex& p) { return p.column_id() == file_column_id; });
+            if (predicate != _request->predicate_columns.end()) {
+                // Eager readers share one shape: a later full STRUCT output must not be lost
+                // merely because a narrow hidden equality key registered this root first.
+                RETURN_IF_ERROR(merge_local_column_index(&*predicate, projection));
+                _sort_projection_children_by_file_id(&*predicate);
+                return Status::OK();
+            }
         }
         if (!_request->local_positions.contains(file_column_id)) {
             _request->local_positions.emplace(file_column_id, _next_block_position(*_request));
@@ -300,6 +323,16 @@ private:
                     _request->non_predicate_columns,
                     [&](const LocalColumnIndex& p) { return p.column_id() == file_column_id; });
             if (it != _request->non_predicate_columns.end()) {
+                // Real output siblings must survive promotion. A marked COUNT(*) carrier has
+                // no value requirement; merging it would decode unrelated large/unsupported leaves.
+                auto predicate = std::ranges::find_if(
+                        _request->predicate_columns,
+                        [&](const LocalColumnIndex& p) { return p.column_id() == file_column_id; });
+                DORIS_CHECK(predicate != _request->predicate_columns.end());
+                if (!_request->is_count_star_placeholder(file_column_id)) {
+                    RETURN_IF_ERROR(merge_local_column_index(&*predicate, *it));
+                    _sort_projection_children_by_file_id(&*predicate);
+                }
                 _request->non_predicate_columns.erase(it);
             }
         }
@@ -432,7 +465,22 @@ public:
     virtual std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const;
 
+    // Validate an optional reader schema in this file format's dialect after init(), before
+    // mapping or filter localization. This checks physical compatibility only; the mapper remains
+    // authoritative for projection, defaults and materialization. The format dialect owns
+    // named-type compatibility rather than a table-layer record-name matching flag.
+    // An optional projected schema, also in the file dialect, requires direct materialization
+    // to preserve the intermediate reader's value types for every projected field.
+    virtual Status validate_read_schema(const std::string& schema,
+                                        const std::string& projected_schema = {}) const {
+        return Status::NotSupported("File reader schema validation is unsupported");
+    }
+
     virtual bool supports_rowid_fetch() const { return false; }
+
+    // A nullability-only STRUCT projection returns an opaque UInt8 plus the real parent null map.
+    // Callers must retain value projections for readers without this physical capability.
+    virtual bool supports_nullability_only_projection() const { return false; }
 
     // Open the file reader with file-local scan request. The file reader should initialize its internal state according to the request, but does not need to interpret table/global schema semantics. For example, all schema change, filter localization, default/generated/partition columns should be handled in table reader layer. This method can only be called after init() successfully.
     virtual Status open(std::shared_ptr<FileScanRequest> request) {

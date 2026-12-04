@@ -175,6 +175,8 @@ struct TableReadOptions {
     // Scanner-owned immutable semantics, shared across executable clones and physical splits.
     // Standalone callers may omit it; only readers opting into adaptive sharing request its key.
     std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr;
+    // A file-load source tuple transports values through VARCHAR before destination expressions.
+    bool is_load_source = false;
 };
 
 struct SplitReadOptions {
@@ -447,6 +449,8 @@ protected:
     // Some table formats expose UUID as raw bytes rather than the native Doris UUID type.
     virtual bool preserve_binary_uuid() const { return false; }
     virtual bool parquet_spatial_annotations_as_bytes() const { return true; }
+    virtual bool use_hive_avro_semantics() const { return false; }
+    virtual bool use_iceberg_avro_semantics() const { return false; }
 
     // The descriptor belongs to the current split. File readers copy it before initialization.
     virtual const TFileEncryptionInfo* file_encryption_info() const { return nullptr; }
@@ -474,6 +478,10 @@ protected:
         _data_reader.file_schema = file_schema;
         _mapper_options.mode = mapping_mode();
         configure_mapper_options(&_mapper_options);
+        // Ordinary default-only STRUCT outputs need the same parent-presence capability as
+        // missing delete keys. Derive it per reader so the next split cannot inherit it.
+        _mapper_options.enable_nullability_only_projection =
+                _data_reader.reader->supports_nullability_only_projection();
 
         {
             SCOPED_TIMER(_profile.file_reader_total_timer);
@@ -516,13 +524,7 @@ protected:
         if (_push_down_agg_type == TPushAggOp::type::COUNT &&
             _push_down_count_columns.has_value() && _push_down_count_columns->empty() &&
             _all_runtime_filters_applied_for_split) {
-            file_request->count_star_placeholder_columns.reserve(
-                    file_request->non_predicate_columns.size());
-            for (const auto& column : file_request->non_predicate_columns) {
-                if (!file_request->is_residual_predicate_column(column.column_id())) {
-                    file_request->count_star_placeholder_columns.push_back(column.column_id());
-                }
-            }
+            file_request->mark_count_star_placeholders();
         }
         RETURN_IF_ERROR(customize_file_scan_request(file_request.get()));
         RETURN_IF_ERROR(_data_reader.column_mapper->reconcile_scan_request_after_customization(
@@ -853,8 +855,19 @@ protected:
         const auto& mappings = _data_reader.column_mapper->mappings();
         for (const auto& mapping : mappings) {
             ColumnPtr column;
-            RETURN_IF_ERROR(_materialize_mapping_column(mapping, &_data_reader.block_template, rows,
-                                                        &column, idx + 1 == mappings.size()));
+            if (_file_scan_request != nullptr && mapping.file_local_id.has_value() &&
+                _file_scan_request->is_count_star_placeholder(
+                        LocalColumnId(*mapping.file_local_id))) {
+                // Delete filtering may read only a key subtree of this physical root. COUNT(*)
+                // needs surviving cardinality, not reconstruction of its full table STRUCT.
+                auto placeholder = mapping.table_type->create_column();
+                placeholder->insert_many_defaults(rows);
+                column = std::move(placeholder);
+            } else {
+                RETURN_IF_ERROR(_materialize_mapping_column(mapping, &_data_reader.block_template,
+                                                            rows, &column,
+                                                            idx + 1 == mappings.size()));
+            }
             block->replace_by_position(idx, IColumn::mutate(std::move(column)));
             idx++;
         }
@@ -1896,7 +1909,11 @@ protected:
         const NullMap* parent_null_map = nullptr;
         const auto* nested_file_column =
                 _nested_column_if_nullable(full_file_column, &parent_null_map);
-        const auto* file_struct = assert_cast<const ColumnStruct*>(nested_file_column);
+        // A default-only STRUCT carries its parent's NULL map without historical child values.
+        // Reconciliation restores a real STRUCT if another dependency needs those values.
+        const auto* file_struct = mapping.reads_nullability_only()
+                                          ? nullptr
+                                          : assert_cast<const ColumnStruct*>(nested_file_column);
         DORIS_CHECK(table_type->get_elements().size() == mapping.child_mappings.size());
 
         NullMap combined_parent_null_map;
@@ -1944,6 +1961,7 @@ protected:
             }
             const auto file_child_idx =
                     _file_child_ordinal_for_mapping(mapping, *child_mapping, file_ordered_children);
+            DCHECK(file_struct != nullptr);
             DORIS_CHECK(file_child_idx < file_struct->get_columns().size());
             ColumnPtr child_column = file_struct->get_column_ptr(file_child_idx);
             RETURN_IF_ERROR(_materialize_present_child_mapping_column(

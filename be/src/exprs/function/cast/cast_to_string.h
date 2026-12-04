@@ -580,15 +580,27 @@ class CastToStringFunction {
 public:
     static Status execute_impl(RuntimeState* state, const ColumnWithTypeAndName& source_column,
                                ColumnWithTypeAndName& target_column, size_t input_rows_count,
-                               const NullMap::value_type* null_map = nullptr) {
+                               const NullMap::value_type* null_map = nullptr,
+                               bool serialize_for_file_load = false) {
         const IDataType& type = *source_column.type;
         const IColumn& col_from = *source_column.column;
 
         auto col_to = ColumnString::create();
 
         DataTypeSerDe::FormatOptions options;
+        // Native complex parsing removes an escape prefix; it does not decode JSON control
+        // escapes. Preserve raw newlines/NULs and protect both quote kinds and backslashes.
+        if (serialize_for_file_load) {
+            options.escape_char = '\\';
+            options.need_escape[static_cast<unsigned char>('\\')] = true;
+            options.need_escape[static_cast<unsigned char>('"')] = true;
+            options.need_escape[static_cast<unsigned char>('\'')] = true;
+        }
         auto time_zone = cctz::utc_time_zone();
-        options.timezone = state != nullptr ? &state->timezone_obj() : &time_zone;
+        // UTC keeps the two DST 01:30 instants distinct and uses an offset every destination
+        // parser accepts, even when the session has a historical offset such as -04:56:02.
+        options.timezone =
+                state != nullptr && !serialize_for_file_load ? &state->timezone_obj() : &time_zone;
         ColumnPtr limited_col;
         const IColumn* col_to_serialize = &col_from;
         if (col_from.size() != input_rows_count) {
@@ -620,12 +632,15 @@ public:
 
 namespace CastWrapper {
 
-inline WrapperType create_string_wrapper(const DataTypePtr& from_type) {
-    return [](RuntimeState* state, const ColumnWithTypeAndName& source_column,
-              ColumnWithTypeAndName& target_column, size_t input_rows_count,
-              const NullMap::value_type* null_map = nullptr) {
+inline WrapperType create_string_wrapper(const DataTypePtr& from_type,
+                                         bool serialize_for_file_load = false) {
+    return [serialize_for_file_load](RuntimeState* state,
+                                     const ColumnWithTypeAndName& source_column,
+                                     ColumnWithTypeAndName& target_column, size_t input_rows_count,
+                                     const NullMap::value_type* null_map = nullptr) {
         return CastToStringFunction::execute_impl(state, source_column, target_column,
-                                                  input_rows_count, null_map);
+                                                  input_rows_count, null_map,
+                                                  serialize_for_file_load);
     };
 }
 

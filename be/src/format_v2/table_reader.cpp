@@ -48,6 +48,7 @@
 #include "format/table/iceberg_delete_file_reader_helper.h"
 #include "format/table/iceberg_scan_semantics.h"
 #include "format/table/paimon_deletion_vector.h"
+#include "format_v2/avro/avro_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/delimited_text/csv_reader.h"
 #include "format_v2/delimited_text/text_reader.h"
@@ -56,6 +57,7 @@
 #include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/schema_history_util.h" // get_field_ptr
+#include "io/file_factory.h"
 #include "runtime/file_scan_profile.h"
 #include "storage/segment/condition_cache.h"
 #include "util/debug_points.h"
@@ -184,6 +186,8 @@ std::string join_table_reader_debug_strings(const std::vector<T>& values, Format
 
 std::string file_format_to_string(FileFormat format) {
     switch (format) {
+    case FileFormat::AVRO:
+        return "AVRO";
     case FileFormat::PARQUET:
         return "PARQUET";
     case FileFormat::ORC:
@@ -1088,6 +1092,10 @@ Status TableReader::init(TableReadOptions&& options) {
     }
     _system_properties = create_system_properties(_scan_params);
     _mapper_options.mode = TableColumnMappingMode::BY_NAME;
+    // Avro load VARCHAR slots are a transport for typed values, so preserve both nested bytes
+    // and instants. Ordinary display and other formats retain their established representation.
+    _mapper_options.serialize_for_file_load =
+            options.is_load_source && options.format == FileFormat::AVRO;
     _conjuncts = std::move(options.conjuncts);
     _predicate_snapshot = options.predicate_snapshot != nullptr
                                   ? options.predicate_snapshot
@@ -1242,11 +1250,7 @@ Status TableReader::refresh_conjuncts(
     // available whenever the split started with pending filters.
     if (_push_down_agg_type == TPushAggOp::type::COUNT && _push_down_count_columns.has_value() &&
         _push_down_count_columns->empty() && _all_runtime_filters_applied_for_split) {
-        for (const auto& column : refreshed_request->non_predicate_columns) {
-            if (!refreshed_request->is_residual_predicate_column(column.column_id())) {
-                refreshed_request->count_star_placeholder_columns.push_back(column.column_id());
-            }
-        }
+        refreshed_request->mark_count_star_placeholders();
     }
     RETURN_IF_ERROR(customize_file_scan_request(refreshed_request.get()));
     RETURN_IF_ERROR(
@@ -1577,6 +1581,17 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
                 _current_task->format_split_id, _current_task->format_split_id_end);
         return Status::OK();
     }
+    if (_format == FileFormat::AVRO) {
+        // Unlike Parquet and ORC, Avro still selects its binary mapping from the scan parameters.
+        const bool enable_mapping_varbinary = _scan_params != nullptr &&
+                                              _scan_params->__isset.enable_mapping_varbinary &&
+                                              _scan_params->enable_mapping_varbinary;
+        *reader = std::make_unique<format::avro::AvroReader>(
+                _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
+                enable_mapping_timestamp_tz, enable_mapping_varbinary, _global_rowid_context,
+                use_hive_avro_semantics(), use_iceberg_avro_semantics());
+        return Status::OK();
+    }
     if (_format == FileFormat::CSV) {
         if (_file_slot_descs == nullptr) {
             return Status::InvalidArgument("CSV reader requires file slot descriptors");
@@ -1688,8 +1703,26 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         COUNTER_UPDATE(_profile.runtime_filter_partition_pruned_range_counter, 1);
         return Status::OK();
     }
+    auto system_type = TFileType::FILE_LOCAL;
+    if (_scan_params != nullptr && _scan_params->__isset.file_type) {
+        system_type = _scan_params->file_type;
+    }
+    if (options.current_range.__isset.file_type) {
+        system_type = options.current_range.file_type;
+    }
+    auto physical_file = create_file_description(options.current_range);
+    // A default ViewFS URI such as viewfs:/warehouse/data.avro needs viewfs:/// for libhdfs.
+    // Keep the raw range as table metadata identity; normalize only transport/cache resources.
+    FileFactory::resolve_file_location(physical_file->path, system_type, physical_file->fs_name);
+    if (_system_properties->system_type != system_type) {
+        // A table may mix storage backends. Keep properties held by earlier readers immutable,
+        // and derive legacy fallback from the scan rather than the preceding split's transport.
+        auto split_properties = std::make_shared<io::FileSystemProperties>(*_system_properties);
+        split_properties->system_type = system_type;
+        _system_properties = std::move(split_properties);
+    }
     _current_task = std::make_unique<ScanTask>();
-    _current_task->data_file = create_file_description(options.current_range);
+    _current_task->data_file = std::move(physical_file);
     _current_task->file_context = options.file_context;
     _current_task->format_split_id = options.format_split_id;
     _current_task->format_split_id_end = options.format_split_id_end;

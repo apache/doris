@@ -55,7 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <connector.plugin.api.version>43.0</connector.plugin.api.version>
+        <!-- API 43 already includes transactions; the count-only scan contract needs a new major. -->
+        <connector.plugin.api.version>44.0</connector.plugin.api.version>
     </properties>
 
     <modules>

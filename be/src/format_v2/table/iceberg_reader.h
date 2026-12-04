@@ -75,6 +75,7 @@ protected:
     // Iceberg UUID uses the same 16-byte STRING/VARBINARY carrier in data, defaults and deletes.
     bool preserve_binary_uuid() const override { return true; }
     bool parquet_spatial_annotations_as_bytes() const override { return false; }
+    bool use_iceberg_avro_semantics() const override { return true; }
 
     const TFileEncryptionInfo* file_encryption_info() const override {
         return _iceberg_params.has_value() && _iceberg_params->__isset.encryption_info
@@ -195,12 +196,24 @@ private:
     // params. DeleteVector and position delete files use the common DeleteRows path in TableReader.
     using EqualityDeleteColumnPath = std::vector<const format::ColumnDefinition*>;
     Status _append_equality_delete_predicates(format::FileScanRequest* request);
-    Status _build_missing_equality_delete_key_expr(const EqualityDeleteFilter& filter,
-                                                   size_t key_idx,
-                                                   const EqualityDeleteColumnPath& data_path,
-                                                   format::FileScanRequest* request,
-                                                   VExprSPtr* key_expr,
-                                                   DataTypePtr* comparison_type);
+    Status _append_equality_delete_predicate(
+            const EqualityDeleteFilter& filter,
+            const std::vector<format::ColumnDefinition>& projected_schema,
+            format::FileScanRequest* request);
+    Status _append_equality_delete_column(const EqualityDeleteFilter& filter, size_t key_idx,
+                                          format::FileScanRequest* request,
+                                          const format::ColumnDefinition** root);
+    Status _collect_equality_delete_columns(
+            format::FileScanRequest* request,
+            std::vector<format::ColumnDefinition>* projected_schema);
+    Status _resolve_missing_equality_delete_path(
+            const EqualityDeleteFilter& filter, size_t key_idx, size_t existing_depth,
+            std::vector<format::ColumnDefinition>* missing_path) const;
+    Status _build_missing_equality_delete_key_expr(
+            const EqualityDeleteFilter& filter, size_t key_idx,
+            const EqualityDeleteColumnPath& data_path,
+            const std::vector<format::ColumnDefinition>& projected_schema,
+            format::FileScanRequest* request, VExprSPtr* key_expr, DataTypePtr* comparison_type);
     // Returns `filter` with its delete keys converted to `comparison_types`, cached per scanner.
     Status _convert_equality_delete_filter(const EqualityDeleteFilter& filter,
                                            const DataTypes& comparison_types,
@@ -228,6 +241,17 @@ private:
     Status _read_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
                                       const TFileScanRangeParams& scan_params,
                                       IcebergDeleteFileIOContext* delete_io_ctx);
+    Status _prepare_equality_delete_read(const std::vector<EqualityDeleteColumnPath>& delete_paths,
+                                         const EqualityDeleteFilter& filter,
+                                         format::FileScanRequest* request,
+                                         Block* file_block_template,
+                                         std::vector<VExprContextSPtr>* key_exprs,
+                                         const RowDescriptor& row_desc);
+    Status _read_equality_delete_keys(format::FileReader& reader,
+                                      const std::vector<EqualityDeleteColumnPath>& delete_paths,
+                                      const Block& file_block_template,
+                                      const std::vector<VExprContextSPtr>& key_exprs,
+                                      EqualityDeleteFilter* result);
     Status _load_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
                                       const TFileScanRangeParams& scan_params,
                                       IcebergDeleteFileIOContext* delete_io_ctx,

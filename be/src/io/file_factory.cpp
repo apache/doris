@@ -22,7 +22,9 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <gen_cpp/Types_types.h>
 
+#include <algorithm>
 #include <mutex>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -72,6 +74,65 @@ static io::FileReaderOptions with_storage_in_cache_key(const io::FileReaderOptio
         return fmt::format("{}:{}:{}", storage, path, mtime);
     };
     return keyed;
+}
+
+void FileFactory::resolve_file_location(std::string& path, TFileType::type& file_type,
+                                        std::string& fs_name) {
+    // A delete resource can use another backend or HDFS authority than its data file/output sink.
+    // Explicit Broker routing still delegates the complete URI to the broker.
+    const auto colon = path.find(':');
+    if (file_type == TFileType::FILE_BROKER || colon == std::string::npos) {
+        return;
+    }
+    const auto equals_ignore_case = [](std::string_view value, std::string_view expected) {
+        return std::ranges::equal(value, expected, [](char left, char right) {
+            return (left >= 'A' && left <= 'Z' ? left + ('a' - 'A') : left) == right;
+        });
+    };
+    std::string_view scheme(path.data(), colon);
+    if (equals_ignore_case(scheme, "file") && path.size() > colon + 1 && path[colon + 1] == '/') {
+        file_type = TFileType::FILE_LOCAL;
+        fs_name.clear();
+        return;
+    }
+    if (equals_ignore_case(scheme, "viewfs") && path.compare(colon, 2, ":/") == 0 &&
+        path.compare(colon, 3, "://") != 0) {
+        // Hadoop Path emits a single slash for the default mount. libhdfs requires ://, and
+        // convert_path must see the same namespace prefix when stripping the resource URI.
+        path.insert(colon + 2, "//");
+        scheme = std::string_view(path.data(), colon);
+    }
+    if (path.compare(colon, 3, "://") != 0) {
+        return;
+    }
+    const auto authority_end = path.find('/', colon + 3);
+    const auto authority = std::string_view(path).substr(colon + 3, authority_end - (colon + 3));
+    const auto ends_with_ignore_case = [&](std::string_view value, std::string_view suffix) {
+        return value.size() >= suffix.size() &&
+               equals_ignore_case(value.substr(value.size() - suffix.size()), suffix);
+    };
+    const auto at = authority.find('@');
+    constexpr std::string_view onelake_suffix = ".dfs.fabric.microsoft.com";
+    const bool onelake =
+            (equals_ignore_case(scheme, "abfs") || equals_ignore_case(scheme, "abfss")) &&
+            at != std::string_view::npos && at > 0 &&
+            authority.size() - at - 1 > onelake_suffix.size() &&
+            ends_with_ignore_case(authority, onelake_suffix);
+    const bool oss_hdfs = equals_ignore_case(scheme, "oss") &&
+                          ends_with_ignore_case(authority, ".oss-dls.aliyuncs.com");
+    // FE preserves these Hadoop-backed URI forms instead of normalizing them to s3://.
+    if (equals_ignore_case(scheme, "hdfs") || equals_ignore_case(scheme, "viewfs") ||
+        equals_ignore_case(scheme, "jfs") || onelake || oss_hdfs) {
+        file_type = TFileType::FILE_HDFS;
+        fs_name = path.substr(0, authority_end);
+        // The default ViewFS mount has no authority; its third slash is part of the namespace.
+        if (authority.empty() && equals_ignore_case(scheme, "viewfs")) {
+            fs_name.push_back('/');
+        }
+    } else if (equals_ignore_case(scheme, "s3")) {
+        file_type = TFileType::FILE_S3;
+        fs_name.clear();
+    }
 }
 
 io::FileReaderOptions FileFactory::get_reader_options(const TQueryOptions& option,

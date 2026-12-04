@@ -51,6 +51,8 @@ namespace doris::format {
 // the complete key stream to build entry shape and offsets. If the semantic projection includes
 // the key child, it is ignored here; key-only MAP projections are rejected because they do not
 // define a value shape.
+// A nullability-only STRUCT projection has no children and uses an opaque UInt8 carrier with the
+// original nullability. It can be consumed only for its null state, never as a table value.
 Status project_column_definition(const ColumnDefinition& field, const LocalColumnIndex& projection,
                                  ColumnDefinition* projected_field);
 

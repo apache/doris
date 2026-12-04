@@ -165,6 +165,10 @@ struct ColumnMapping {
     TableVirtualColumnType virtual_column_type = TableVirtualColumnType::INVALID;
     VExprContextSPtr default_expr;
 
+    // A projected STRUCT can carry only its NULL state in an opaque UInt8 file column.
+    // Derive this from the current shape so real-value dependencies can widen it later.
+    bool reads_nullability_only() const;
+
     std::string debug_string() const;
 };
 
@@ -180,6 +184,9 @@ struct TableColumnMapperOptions {
     // Paimon schema evolution truncates timestamp precision. This must not reuse the SQL CAST
     // behavior, which rounds when reducing DATETIMEV2 scale.
     bool truncate_datetimev2_precision_for_paimon = false;
+    // Native file-load strings round-trip nested bytes and instants through VARCHAR slots.
+    bool serialize_for_file_load = false;
+    bool enable_nullability_only_projection = false;
 
     std::string debug_string() const;
 };
@@ -332,11 +339,19 @@ protected:
 // predicate_columns are not populated.
 class MaterializedColumnMapper final : public TableColumnMapper {
 public:
-    using TableColumnMapper::TableColumnMapper;
+    explicit MaterializedColumnMapper(TableColumnMapperOptions options = {},
+                                      bool force_full_complex_projection = true)
+            : TableColumnMapper(options),
+              _force_full_complex_projection(force_full_complex_projection) {}
 
 protected:
     bool enable_lazy_materialization() const override { return false; }
-    bool force_full_complex_scan_projection() const override { return true; }
+    bool force_full_complex_scan_projection() const override {
+        return _force_full_complex_projection;
+    }
+
+private:
+    bool _force_full_complex_projection;
 };
 
 } // namespace doris::format

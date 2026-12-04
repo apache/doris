@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/iceberg_scan_semantics.h"
@@ -456,6 +457,49 @@ TEST(IcebergPositionDeleteSysTableV2ProfileTest, UsesDistinctProfileForNestedPos
               reader._position_reader_profile);
 }
 
+void check_normalized_delete_resource(TFileFormatType::type format, const std::string& path) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("position_delete_resource_location");
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_HDFS);
+    std::vector<SlotDescriptor*> file_slot_descs;
+    SCOPED_TRACE(path);
+    TIcebergDeleteFileDesc delete_file;
+    delete_file.__set_content(1);
+    delete_file.__set_file_format(format);
+    delete_file.__set_path(path);
+    IcebergPositionDeleteSysTableV2Reader reader;
+    reader._runtime_state = &state;
+    reader._scanner_profile = &profile;
+    reader._scan_params = &params;
+    reader._file_slot_descs = &file_slot_descs;
+    reader._current_range = range_with_delete_file(delete_file);
+    reader._current_range.__set_path(path);
+    reader._current_range.__set_file_type(TFileType::FILE_HDFS);
+    reader._current_range.__set_fs_name("viewfs://");
+    reader._current_range.__set_start_offset(37);
+    reader._current_range.__set_size(64);
+    ASSERT_TRUE(reader._init_split().ok());
+    const auto& file = *reader._position_reader->_current_task->data_file;
+    EXPECT_EQ(file.path, path.starts_with("viewfs:") ? "viewfs:///warehouse/delete.avro" : path);
+    EXPECT_EQ(file.fs_name, path.starts_with("viewfs:") ? "viewfs:///" : "hdfs://namenode");
+    EXPECT_EQ(file.range_start_offset, 37);
+    EXPECT_EQ(file.range_size, 64);
+    // Physical normalization must not rewrite the metadata table's file identity.
+    EXPECT_EQ(reader._delete_file_desc->path, path);
+}
+
+TEST(IcebergPositionDeleteSysTableV2ReaderTest, NormalizesTheNestedDeleteResourceBeforeIo) {
+    for (const auto format : {TFileFormatType::FORMAT_AVRO, TFileFormatType::FORMAT_PARQUET,
+                              TFileFormatType::FORMAT_ORC}) {
+        for (const std::string path :
+             {"viewfs:/warehouse/delete.avro", "viewfs:///warehouse/delete.avro",
+              "hdfs://namenode/warehouse/delete.avro"}) {
+            ASSERT_NO_FATAL_FAILURE(check_normalized_delete_resource(format, path));
+        }
+    }
+}
+
 TEST(IcebergPositionDeleteSysTableV2ProfileTest, ReusesChildCountersAcrossSplitsAndScanners) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("position_delete_system_table_profile");
@@ -718,6 +762,61 @@ TEST(IcebergPositionDeleteSysTableV2ReaderTest, EncryptedParquetRowUsesDeleteFil
 
 TEST(IcebergPositionDeleteSysTableV2ReaderTest, ParquetReadsNestedIdlessWrapper) {
     run_v2_nested_wrapper_position_delete_test();
+}
+
+TEST(IcebergPositionDeleteSysTableV2ReaderTest, IcebergAvroDeletedRowKeepsCivilNanos) {
+    const std::string path =
+            "./be/test/format_v2/avro/test_data/iceberg_timestamps/iceberg_position_deletes.avro";
+    const auto clock_type = make_nullable(std::make_shared<DataTypeTimeStampNs>());
+    const auto row_type = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {clock_type}, Strings {"clock"}));
+    auto row = table_column(2147483544, "row", row_type);
+    row.children = {table_column(2, "clock", clock_type)};
+    for (const bool mapping : {false, true}) {
+        ObjectPool pool;
+        std::vector<SlotDescriptor*> slots {make_slot(&pool, 0, "row", row_type)};
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        state.set_timezone("Asia/Shanghai");
+        RuntimeProfile profile("iceberg_civil_deleted_row");
+        TFileScanRangeParams params;
+        params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_1);
+        params.__set_enable_mapping_timestamp_tz(mapping);
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+        auto io_ctx = std::make_shared<io::IOContext>();
+        IcebergPositionDeleteSysTableV2Reader reader;
+        ASSERT_TRUE(reader.init({.projected_columns = {row},
+                                 .conjuncts = {},
+                                 .format = FileFormat::AVRO,
+                                 .scan_params = &params,
+                                 .io_ctx = io_ctx,
+                                 .runtime_state = &state,
+                                 .scanner_profile = &profile,
+                                 .file_slot_descs = &slots})
+                            .ok());
+        auto range = native_position_delete_range(path, TFileFormatType::FORMAT_AVRO, std::nullopt,
+                                                  false);
+        range.table_format_params.iceberg_params.__set_format_version(3);
+        SplitReadOptions split;
+        split.current_range = std::move(range);
+        split.current_split_format = FileFormat::AVRO;
+        const auto prepared = reader.prepare_split(split);
+        ASSERT_TRUE(prepared.ok()) << prepared;
+        std::vector<std::string> values;
+        bool eos = false;
+        while (!eos) {
+            Block block = make_output_block(slots);
+            const auto status = reader.get_block(&block, &eos);
+            ASSERT_TRUE(status.ok()) << status;
+            const auto& fields = assert_cast<const ColumnStruct&>(nested_column(block, "row"));
+            for (size_t i = 0; i < block.rows(); ++i) {
+                values.push_back(clock_type->to_string(fields.get_column(0), i));
+            }
+        }
+        EXPECT_EQ(values, (std::vector<std::string> {"1970-01-01 00:00:00.000000000",
+                                                     "1969-12-31 23:59:59.999999999"}));
+        EXPECT_TRUE(reader.close().ok());
+    }
 }
 
 } // namespace doris::format::iceberg

@@ -17,6 +17,7 @@
 
 #include "format_v2/schema_reader.h"
 
+#include "format_v2/avro/avro_reader.h"
 #include "format_v2/delimited_text/csv_reader.h"
 #include "format_v2/delimited_text/text_reader.h"
 #include "format_v2/json/json_reader.h"
@@ -26,6 +27,24 @@
 #include "runtime/runtime_state.h"
 
 namespace doris::format {
+
+namespace {
+
+std::unique_ptr<io::FileDescription> make_schema_file_description(const TFileRangeDesc& range) {
+    auto file = std::make_unique<io::FileDescription>();
+    file->path = range.path;
+    file->file_size = range.__isset.file_size ? range.file_size : -1;
+    file->mtime = range.__isset.modification_time ? range.modification_time : 0;
+    file->range_start_offset = range.start_offset;
+    file->range_size = range.__isset.size ? range.size : -1;
+    file->fs_name = range.fs_name;
+    if (range.__isset.file_cache_admission) {
+        file->file_cache_admission = range.file_cache_admission;
+    }
+    return file;
+}
+
+} // namespace
 
 Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDesc& range,
                          const std::shared_ptr<io::IOContext>& io_ctx, RuntimeProfile* profile,
@@ -42,16 +61,10 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
     properties->properties = params.properties;
     properties->hdfs_params = params.hdfs_params;
     properties->broker_addresses = params.broker_addresses;
-    auto file = std::make_unique<io::FileDescription>();
-    file->path = range.path;
-    file->file_size = range.__isset.file_size ? range.file_size : -1;
-    file->mtime = range.__isset.modification_time ? range.modification_time : 0;
-    file->range_start_offset = range.start_offset;
-    file->range_size = range.__isset.size ? range.size : -1;
-    file->fs_name = range.fs_name;
-    if (range.__isset.file_cache_admission) {
-        file->file_cache_admission = range.file_cache_admission;
-    }
+    auto file = make_schema_file_description(range);
+    // Schema RPCs precede TableReader scans. Resolve their own physical URI too, so a default
+    // ViewFS path or a file:// resource cannot inherit an unrelated backend/namespace.
+    FileFactory::resolve_file_location(file->path, properties->system_type, file->fs_name);
     const bool timestamp_tz =
             params.__isset.enable_mapping_timestamp_tz && params.enable_mapping_timestamp_tz;
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -103,6 +116,12 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
     } else if (params.format_type == TFileFormatType::FORMAT_ORC) {
         reader = std::make_unique<orc::OrcReader>(properties, file, io_ctx, profile, std::nullopt,
                                                   timestamp_tz);
+    } else if (params.format_type == TFileFormatType::FORMAT_AVRO) {
+        // Avro retains its mapping flag; Parquet and ORC now expose binary types unconditionally.
+        const bool varbinary =
+                params.__isset.enable_mapping_varbinary && params.enable_mapping_varbinary;
+        reader = std::make_unique<avro::AvroReader>(properties, file, io_ctx, profile, timestamp_tz,
+                                                    varbinary);
     } else {
         return Status::NotSupported("Unsupported format {} for V2 schema inference",
                                     params.format_type);

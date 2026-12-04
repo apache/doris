@@ -50,6 +50,17 @@
 namespace doris::format {
 namespace {
 
+Status init_metadata_reader(hudi::HudiReader* reader, TFileScanRangeParams* scan_params = nullptr) {
+    // Schema and immutability tests prepare real splits, so init must establish filesystem state.
+    return reader->init({.projected_columns = {},
+                         .conjuncts = {},
+                         .format = FileFormat::PARQUET,
+                         .scan_params = scan_params,
+                         .io_ctx = nullptr,
+                         .runtime_state = nullptr,
+                         .scanner_profile = nullptr});
+}
+
 schema::external::TFieldPtr external_schema_field(std::string name, int32_t id,
                                                   std::vector<std::string> aliases = {}) {
     auto field = std::make_shared<schema::external::TField>();
@@ -219,7 +230,7 @@ TEST(HudiReaderTest, AnnotatesFileSchemaFromSplitHistorySchema) {
     });
 
     hudi::HudiReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(hudi_table_format_desc(100));
@@ -257,7 +268,7 @@ TEST(HudiReaderTest, FallsBackToByNameWhenSplitHistorySchemaIsMissing) {
     });
 
     hudi::HudiReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(hudi_table_format_desc(100));
@@ -302,7 +313,7 @@ TEST(HudiReaderTest, ResetsSplitSchemaIdBeforePreparingNextSplit) {
     });
 
     hudi::HudiReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_with_schema_id;
     split_with_schema_id.current_range.__set_table_format_params(hudi_table_format_desc(100));
@@ -318,6 +329,7 @@ TEST(HudiReaderTest, ResetsSplitSchemaIdBeforePreparingNextSplit) {
 
 TEST(HudiReaderTest, NativeBaseFilesAreMarkedImmutableForPageCache) {
     hudi::HudiReader reader;
+    ASSERT_TRUE(init_metadata_reader(&reader).ok());
 
     for (const auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
         SplitReadOptions split_options;

@@ -57,6 +57,9 @@ struct CastOptions {
     bool check_overflow_for_decimal = false;
     bool string_as_jsonb_string = false;
     bool jsonb_string_as_string = false;
+    // File-load VARCHAR transport preserves instants and escapes nested string delimiters.
+    // Ordinary SQL display casts retain their existing timezone and text representation.
+    bool serialize_for_file_load = false;
 };
 
 enum class DatelikeParseMode {

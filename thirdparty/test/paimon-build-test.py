@@ -53,7 +53,12 @@ class PaimonBuildTest(unittest.TestCase):
         return subprocess.run(["bash", "-ec", script], env=self.env,
                               cwd=self.work, text=True, capture_output=True)
 
-    def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False):
+    def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False,
+                      build_be=1, compile_bench=0, expect_reuse=False):
+        # Subtests share the fixture directory; a prior rebuild must not mask a later skipped gate.
+        (self.work / "build.log").unlink(missing_ok=True)
+        if missing is not None:
+            (self.work / "installed" / missing).unlink(missing_ok=True)
         script = (ROOT / "build.sh").read_text()
         gate = script[script.index("# build thirdparty libraries if necessary."):
                       script.index("update_submodule() {")]
@@ -61,6 +66,7 @@ class PaimonBuildTest(unittest.TestCase):
         if system == "Darwin":
             sentinel = "libbrotlienc.a"
         files = ["lib/" + sentinel, "lib64/liblance_c.a", "lib64/libpaimon_c.a",
+                 "lib/libavrocpp_s.a", "include/avro/Generic.hh",
                  "include/paimon_rust/paimon.h"]
         for name in files:
             if name != missing:
@@ -69,20 +75,24 @@ class PaimonBuildTest(unittest.TestCase):
         if not installed_only:
             self.executable("build-thirdparty.sh", 'printf "%s\\n" "$*" > "$BUILD_LOG"\n')
         self.env.update(DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
-                        CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"))
+                        CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"),
+                        BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench))
         result = self.run_bash(gate)
-        if installed_only and (missing is not None or expect_rebuild):
+        rebuild = (missing is not None or expect_rebuild) and not expect_reuse
+        if installed_only and rebuild:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Refresh the compilation image", result.stderr)
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
             return
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.work / "build.log").exists(), missing is not None or expect_rebuild)
-        if missing is not None or expect_rebuild:
+        self.assertEqual((self.work / "build.log").exists(), rebuild)
+        if rebuild:
             args = (self.work / "build.log").read_text().strip()
             self.assertEqual(args, "-j 2" + (" --clean" if clean else ""))
             # A full rebuild also replaces Lance built with the previous Rust version.
             self.assertFalse((self.work / "installed/lib64/liblance_c.a").exists())
+        else:
+            self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
 
     def test_old_linux_install_rebuilds(self):
         self.check_install("Linux", "lib64/libpaimon_c.a")
@@ -101,6 +111,34 @@ class PaimonBuildTest(unittest.TestCase):
 
     def test_complete_install_is_reused(self):
         self.check_install("Linux", None)
+
+    def test_missing_avro_artifacts_rebuilds(self):
+        for system in ("Linux", "Darwin"):
+            for artifact in ("lib/libavrocpp_s.a", "include/avro/Generic.hh"):
+                with self.subTest(system=system, artifact=artifact):
+                    self.check_install(system, artifact)
+
+    def test_empty_avro_artifacts_rebuilds(self):
+        for artifact in ("lib/libavrocpp_s.a", "include/avro/Generic.hh"):
+            with self.subTest(artifact=artifact):
+                self.check_install("Linux", None, empty=artifact, expect_rebuild=True)
+
+    def test_installed_only_missing_avro_preserves_dependencies(self):
+        self.check_install("Linux", "lib/libavrocpp_s.a", installed_only=True)
+
+    def test_fe_only_reuses_install_without_native_avro(self):
+        for installed_only in (False, True):
+            for artifact in ("lib/libavrocpp_s.a", "include/avro/Generic.hh"):
+                with self.subTest(installed_only=installed_only, artifact=artifact):
+                    self.check_install("Linux", artifact, installed_only=installed_only,
+                                       build_be=0, expect_reuse=True)
+
+    def test_fe_only_reuses_install_with_empty_native_avro(self):
+        self.check_install("Linux", None, empty="lib/libavrocpp_s.a", expect_reuse=True,
+                           build_be=0, installed_only=True)
+
+    def test_compile_bench_requires_native_avro(self):
+        self.check_install("Linux", "lib/libavrocpp_s.a", build_be=0, compile_bench=1)
 
     def test_installed_only_image_preserves_dependencies(self):
         self.check_install("Linux", "lib64/libpaimon_c.a", installed_only=True)

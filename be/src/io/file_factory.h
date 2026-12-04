@@ -20,8 +20,8 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
-#include <stdint.h>
 
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <string>
@@ -91,6 +91,11 @@ class FileFactory {
     ENABLE_FACTORY_CREATOR(FileFactory);
 
 public:
+    // Resolve resource URIs on file-owned state, canonicalizing default ViewFS paths for libhdfs.
+    // Broker and ambiguous HTTP/unqualified paths retain the configured transport and namespace.
+    static void resolve_file_location(std::string& path, TFileType::type& file_type,
+                                      std::string& fs_name);
+
     static io::FileReaderOptions get_reader_options(const TQueryOptions& option,
                                                     const io::FileDescription& fd);
 
