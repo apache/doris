@@ -20,6 +20,7 @@ package org.apache.doris.analysis;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.common.AnalysisException;
@@ -101,6 +102,66 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         TCreatePartitionResult result = request(table, "2024-06-17 00:00:00.000000+00:00");
         Assertions.assertEquals(1, table.getPartitionNum());
         Assertions.assertEquals(id, result.getPartitions().get(0).getId());
+    }
+
+    @Test
+    void listAcceptsHistoricalOffsetsAndKeepsDistinctMicroseconds() throws Exception {
+        OlapTable table = create("list_historical", "LIST (ts) (PARTITION old_shanghai "
+                + "VALUES IN ('1890-01-01 08:05:43.123456+08:05:43'))");
+        long oldId = table.getPartition("old_shanghai").getId();
+        TCreatePartitionResult result = request(table, "1890-01-01 08:05:43.123456+08:05:43",
+                "1890-01-01 00:00:00.123456+00:00", "1890-01-01 08:05:43.123457+08:05:43");
+        Assertions.assertEquals(2, table.getPartitionNum());
+        Assertions.assertEquals(2, result.getPartitionsSize());
+        Assertions.assertTrue(result.getPartitions().stream().anyMatch(p -> p.getId() == oldId));
+        TCreatePartitionResult repeat = request(table, "1890-01-01 00:00:00.123457+00:00");
+        Assertions.assertEquals(1, repeat.getPartitionsSize());
+        Assertions.assertNotEquals(oldId, repeat.getPartitions().get(0).getId());
+        Assertions.assertEquals(2, table.getPartitionNum());
+        TCreatePartitionResult negativeOffset = request(table, "1879-12-31 19:03:58.123456-04:56:02",
+                "1880-01-01 00:00:00.123456+00:00");
+        Assertions.assertEquals(1, negativeOffset.getPartitionsSize());
+        Assertions.assertEquals(3, table.getPartitionNum());
+    }
+
+    @Test
+    void listReadsPartitionHistoryOncePerRequest() throws Exception {
+        OlapTable table = create("list_history", "LIST (ts) (PARTITION legacy "
+                + "VALUES IN ('2024-01-01 08:00:00+08:00'))");
+        PartitionInfo info = Mockito.spy(table.getPartitionInfo());
+        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
+        for (int day = 1; day <= 20; day++) {
+            values.add(List.of(new TNullableStringLiteral()
+                    .setValue(String.format("2024-01-%02d 00:00:00+00:00", day))));
+        }
+        PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(table, values, info);
+        Assertions.assertEquals(20, plan.getAddPartitionOps().size());
+        Assertions.assertTrue(plan.getAddPartitionOps().containsKey("legacy"));
+        Mockito.verify(info, Mockito.times(1)).getIdToItem(false);
+    }
+
+    @Test
+    void listIndexKeepsCompositeNullAndFormalKeyIdentity() throws Exception {
+        createTable("CREATE TABLE tz_auto.list_composite (id INT, ts TIMESTAMPTZ(6) NULL) "
+                + "DUPLICATE KEY(id) AUTO PARTITION BY LIST(id, ts) "
+                + "(PARTITION legacy VALUES IN ((1, '2024-01-01 08:00:00+08:00'), (2, NULL))) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto")
+                .getTableOrAnalysisException("list_composite");
+        alterTableSync("ALTER TABLE tz_auto.list_composite ADD TEMPORARY PARTITION temporary_key "
+                + "VALUES IN ((3, '2024-01-01 00:00:00+00:00'))");
+        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
+        values.add(List.of(new TNullableStringLiteral().setValue("1"),
+                new TNullableStringLiteral().setValue("2024-01-01 00:00:00+00:00")));
+        values.add(List.of(new TNullableStringLiteral().setValue("2"),
+                new TNullableStringLiteral().setIsNull(true)));
+        values.add(List.of(new TNullableStringLiteral().setValue("3"),
+                new TNullableStringLiteral().setValue("2024-01-01 00:00:00+00:00")));
+        PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(
+                table, values, table.getPartitionInfo());
+        Assertions.assertEquals(2, plan.getAddPartitionOps().size());
+        Assertions.assertTrue(plan.getAddPartitionOps().containsKey("legacy"));
+        Assertions.assertFalse(plan.getAddPartitionOps().containsKey("temporary_key"));
     }
 
     @Test

@@ -20,8 +20,10 @@ package org.apache.doris.datasource.doris;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.thrift.FrontendService;
+import org.apache.doris.thrift.HeartbeatServiceConstants;
 import org.apache.doris.thrift.TGetBackendMetaRequest;
 import org.apache.doris.thrift.TGetBackendMetaResult;
+import org.apache.doris.thrift.TMasterAddressResult;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
@@ -46,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class FeServiceClientTest {
     @TempDir
@@ -60,6 +63,57 @@ class FeServiceClientTest {
     @Test
     void metadataReadTimeoutUsesSeconds() throws Exception {
         exerciseMetadataRead(false);
+    }
+
+    @Test
+    void masterCapabilitiesComeFromTheSuccessfulResponse() throws Exception {
+        FrontendService.Iface handler = Mockito.mock(FrontendService.Iface.class);
+        try (ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            TServerSocket transport = new TServerSocket(listener);
+            TThreadPoolServer server = new TThreadPoolServer(new TThreadPoolServer.Args(transport)
+                    .processor(new FrontendService.Processor<>(handler)).minWorkerThreads(1).maxWorkerThreads(4));
+            TNetworkAddress address = new TNetworkAddress(listener.getInetAddress().getHostAddress(),
+                    listener.getLocalPort());
+            AtomicInteger requests = new AtomicInteger();
+            Mockito.when(handler.getMasterAddress(Mockito.any())).thenAnswer(invocation ->
+                    new TMasterAddressResult().setMasterAddress(address).setStatus(new TStatus(
+                            requests.getAndIncrement() == 0 ? TStatusCode.NOT_MASTER : TStatusCode.OK)));
+            ExecutorService executor = Executors.newSingleThreadExecutor();
+            Future<?> serving = executor.submit(server::serve);
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!server.isServing() && System.nanoTime() < deadline) {
+                    Thread.sleep(10);
+                }
+                Assertions.assertTrue(server.isServing());
+                FeServiceClient client = new FeServiceClient("remote_catalog", Collections.singletonList(address),
+                        "test_user", "", 2, 10);
+                // A redirect followed by an old Master's successful response has no capability bit.
+                TMasterAddressResult legacy = client.getMasterAddress();
+                Assertions.assertEquals(2, requests.get());
+                Assertions.assertEquals(TStatusCode.OK, legacy.getStatus().getStatusCode());
+                Assertions.assertEquals(address, legacy.getMasterAddress());
+                Assertions.assertFalse(legacy.isSetHeartbeatFlags());
+                Assertions.assertEquals(0, legacy.getHeartbeatFlags());
+
+                long flags = HeartbeatServiceConstants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT;
+                Mockito.when(handler.getMasterAddress(Mockito.any())).thenReturn(new TMasterAddressResult()
+                        .setMasterAddress(address).setStatus(new TStatus(TStatusCode.OK)).setHeartbeatFlags(flags));
+                TMasterAddressResult upgraded = client.getMasterAddress();
+                Assertions.assertEquals(address, upgraded.getMasterAddress());
+                Assertions.assertEquals(flags, upgraded.getHeartbeatFlags());
+            } finally {
+                ClientPool.remoteFrontendPool.clearPool(address);
+                server.stop();
+                transport.close();
+                executor.shutdownNow();
+                try {
+                    serving.get(10, TimeUnit.SECONDS);
+                } finally {
+                    Assertions.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+                }
+            }
+        }
     }
 
     @Test

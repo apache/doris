@@ -181,6 +181,9 @@ public class PartitionExprUtil {
         PartitionType partitionType = partitionInfo.getType();
         List<Column> partitionColumn = partitionInfo.getPartitionColumns();
         boolean hasStringType = partitionColumn.stream().anyMatch(column -> column.getType().isStringType());
+        boolean hasTimestampTz = partitionColumn.stream().anyMatch(column -> column.getType().isTimeStampTz());
+        Map<PartitionKey, String> existingListPartitions = partitionType == PartitionType.LIST && hasTimestampTz
+                ? timestampTzListPartitionNames(olapTable, partitionInfo) : Collections.emptyMap();
         FunctionIntervalInfo intervalInfo = getFunctionIntervalInfo(partitionExprs, partitionType);
         Set<String> filterPartitionValues = new HashSet<String>();
 
@@ -196,12 +199,22 @@ public class PartitionExprUtil {
                     }
                     curPartitionValues.add(null);
                 } else {
-                    Type keyType = partitionColumn.get(i).getType();
-                    // Equivalent instants must produce the same LIST name, including when
-                    // concurrent writers send different session offsets or fractional precision.
-                    curPartitionValues.add(keyType.isTimeStampTz()
-                            ? DateLiteralUtils.createLiteral(tStringLiteral.value, keyType).getStringValue()
-                            : tStringLiteral.value);
+                    curPartitionValues.add(tStringLiteral.value);
+                }
+            }
+            PartitionKey typedKey = null;
+            if (hasTimestampTz) {
+                List<PartitionValue> rawValues = new ArrayList<>();
+                for (String value : curPartitionValues) {
+                    rawValues.add(value == null ? new PartitionValue("", true) : new PartitionValue(value));
+                }
+                // Use the catalog's typed parser: historical offsets such as +08:05:43 are valid.
+                // Equivalent instants and fractional precisions must produce the same LIST name.
+                typedKey = PartitionKey.createListPartitionKey(rawValues, partitionColumn);
+                for (int i = 0; i < curPartitionValues.size(); i++) {
+                    if (curPartitionValues.get(i) != null && partitionColumn.get(i).getType().isTimeStampTz()) {
+                        curPartitionValues.set(i, typedKey.getKeys().get(i).getStringValue());
+                    }
                 }
             }
             // Concatenate each string with its length. X means null
@@ -250,9 +263,8 @@ public class PartitionExprUtil {
                             + "_" + Integer.toHexString(partitionName.hashCode());
                     }
                 }
-                if (partitionColumn.stream().anyMatch(column -> column.getType().isTimeStampTz())) {
-                    partitionName = existingTimestampTzListPartitionName(olapTable, partitionInfo,
-                            PartitionKey.createListPartitionKey(inValues, partitionColumn), partitionName);
+                if (hasTimestampTz) {
+                    partitionName = existingListPartitions.getOrDefault(typedKey, partitionName);
                 }
             } else {
                 throw new AnalysisException("now only support range and list partition");
@@ -318,21 +330,22 @@ public class PartitionExprUtil {
         return addPartitionClause;
     }
 
-    private static String existingTimestampTzListPartitionName(OlapTable table, PartitionInfo partitionInfo,
-            PartitionKey key, String canonicalName) {
+    private static Map<PartitionKey, String> timestampTzListPartitionNames(OlapTable table,
+            PartitionInfo partitionInfo) {
+        Map<PartitionKey, String> names = Maps.newHashMap();
         table.readLock();
         try {
-            if (table.checkPartitionNameExist(canonicalName)) {
-                return canonicalName;
-            }
             // Older writers named partitions with their local offset. Reuse the same key even
             // when that persisted partition's name differs from today's UTC spelling.
+            // Scan formal history once per request, not once per missing key. ADD still checks
+            // uniqueness under the publication write lock if metadata changes after this snapshot.
             for (Map.Entry<Long, PartitionItem> entry : partitionInfo.getIdToItem(false).entrySet()) {
-                if (((ListPartitionItem) entry.getValue()).getItems().contains(key)) {
-                    return table.getPartition(entry.getKey()).getName();
+                String name = table.getPartition(entry.getKey()).getName();
+                for (PartitionKey key : ((ListPartitionItem) entry.getValue()).getItems()) {
+                    names.put(key, name);
                 }
             }
-            return canonicalName;
+            return names;
         } finally {
             table.readUnlock();
         }

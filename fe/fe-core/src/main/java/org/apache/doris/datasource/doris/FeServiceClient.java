@@ -423,7 +423,7 @@ public class FeServiceClient {
         public T call(FrontendService.Client client) throws Exception;
     }
 
-    public TNetworkAddress getMasterAddress() throws RuntimeException {
+    public TMasterAddressResult getMasterAddress() throws RuntimeException {
         TMasterAddressRequest request = new TMasterAddressRequest();
         request.setUser(user);
         request.setPasswd(password);
@@ -442,11 +442,8 @@ public class FeServiceClient {
                     result.getStatus().getErrorMsgs().get(0));
             throw new RuntimeException(result.getStatus().getErrorMsgs().get(0));
         }
-        if (master != null) {
-            return master.get();
-        } else {
-            return null;
-        }
+        // Keep the address and capabilities from the same successful Master response.
+        return result;
     }
 
     public void addPartitions(String catalogName, String dbName, String tableName, List<String> partitionNames,
