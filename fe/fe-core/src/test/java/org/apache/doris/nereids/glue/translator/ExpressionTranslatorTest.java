@@ -258,7 +258,7 @@ public class ExpressionTranslatorTest {
 
         PlanTranslatorContext context = new PlanTranslatorContext();
         context.addExprIdSlotRefPair(arr.getExprId(),
-            new SlotRef(org.apache.doris.catalog.ArrayType.create(Type.INT, true), false));
+                new SlotRef(org.apache.doris.catalog.ArrayType.create(Type.INT, true), false));
 
         ExpressionTranslator.INSTANCE.visitArraySort(arraySort, context);
 
