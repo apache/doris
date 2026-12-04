@@ -237,6 +237,9 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
         }
     }
 
+    // Joins to an existing V2 job group return above after writing their job key.
+    // The remaining grants write the table key to create or replace a lock,
+    // or to update an existing V1 or load lock.
     granted_protocol = protocol;
     new_v2_job_group =
             protocol == DeleteBitmapUpdateLockPB::V2 && is_job_delete_bitmap_lock_id(lock_id);
