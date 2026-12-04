@@ -129,7 +129,13 @@ public class InsertStreamTxnExecutor {
         try {
             Future<InternalService.PExecPlanFragmentResult> future;
             future = BackendServiceProxy.getInstance().execPlanFragmentsAsync(address, pipelineParamsList, false);
-            InternalService.PExecPlanFragmentResult result = future.get(5, TimeUnit.SECONDS);
+            InternalService.PExecPlanFragmentResult result;
+            try {
+                result = future.get(5, TimeUnit.SECONDS);
+            } finally {
+                // Rollback may find no BE context yet; prevent admission from creating it afterward.
+                future.cancel(true);
+            }
             TStatusCode code = TStatusCode.findByValue(result.getStatus().getStatusCode());
             if (code != TStatusCode.OK) {
                 throw new TException("failed to execute plan fragment: " + result.getStatus().getErrorMsgsList());

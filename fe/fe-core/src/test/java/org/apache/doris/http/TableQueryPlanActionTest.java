@@ -18,9 +18,13 @@
 package org.apache.doris.http;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.httpv2.rest.TableQueryPlanAction;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TQueryPlanInfo;
+import org.apache.doris.thrift.TScanRangeLocation;
+import org.apache.doris.thrift.TScanRangeLocations;
 
 import com.google.common.util.concurrent.Futures;
 import okhttp3.Request;
@@ -43,6 +47,8 @@ import java.security.MessageDigest;
 import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
 
 public class TableQueryPlanActionTest extends DorisHttpTestCase {
 
@@ -61,7 +67,7 @@ public class TableQueryPlanActionTest extends DorisHttpTestCase {
         proxies = (BackendServiceProxy[]) field.get(null);
         savedProxies = proxies.clone();
         BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
-        Mockito.when(proxy.awaitExecutionAuthority(Mockito.any(TNetworkAddress.class)))
+        Mockito.when(proxy.awaitExecutionAuthority(Mockito.any(TNetworkAddress.class), Mockito.anyLong()))
                 .thenReturn(Futures.immediateVoidFuture());
         java.util.Arrays.fill(proxies, proxy);
     }
@@ -69,6 +75,70 @@ public class TableQueryPlanActionTest extends DorisHttpTestCase {
     @AfterEach
     void restoreTestWorkers() {
         System.arraycopy(savedProxies, 0, proxies, 0, proxies.length);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    public void scannerKeepsAdmittedReplicasWhenOneBrpcEndpointFails(boolean synchronous) throws Exception {
+        BackendServiceProxy proxy = proxies[0];
+        java.util.Set<TNetworkAddress> unavailable = java.util.concurrent.ConcurrentHashMap.newKeySet();
+        Mockito.when(proxy.awaitExecutionAuthority(Mockito.any(TNetworkAddress.class), Mockito.anyLong())).thenAnswer(invocation -> {
+            TNetworkAddress address = invocation.getArgument(0);
+            if (unavailable.isEmpty() || unavailable.contains(address)) {
+                unavailable.add(address);
+                if (synchronous) {
+                    throw new IllegalStateException("Backend dropped during admission");
+                }
+                return Futures.immediateFailedFuture(new IOException("BRPC unavailable"));
+            }
+            return Futures.immediateVoidFuture();
+        });
+        JSONObject data = exportPlan();
+        Assertions.assertEquals(200L, data.get("status"));
+        JSONObject partitions = (JSONObject) data.get("partitions");
+        Assertions.assertFalse(partitions.isEmpty());
+        for (Object value : partitions.values()) {
+            Assertions.assertEquals(2, ((JSONArray) ((JSONObject) value).get("routings")).size());
+        }
+        Assertions.assertNotNull(data.get("opaqued_query_plan"));
+        Mockito.verify(proxy, Mockito.times(1)).awaitExecutionAuthority(
+                Mockito.eq(unavailable.iterator().next()), Mockito.anyLong());
+    }
+
+    @Test
+    public void scannerAdmissionAttemptsFailedEndpointOnce() throws Exception {
+        var backend = Env.getCurrentSystemInfo().getAllClusterBackendsNoException().values().iterator().next();
+        TNetworkAddress endpoint = new TNetworkAddress(backend.getHost(), backend.getBrpcPort());
+        Mockito.when(proxies[0].awaitExecutionAuthority(endpoint, backend.getId()))
+                .thenThrow(new IllegalStateException("Backend dropped during admission"));
+        TScanRangeLocation location = new TScanRangeLocation().setBackendId(backend.getId())
+                .setServer(new TNetworkAddress(backend.getHost(), backend.getBePort()));
+        TScanRangeLocations range = new TScanRangeLocations().setLocations(List.of(location));
+        // Repeated tablet ranges must not retry a synchronously failed replica.
+        Deencapsulation.invoke(new TableQueryPlanAction(), "admitScannerReplicas",
+                List.of(range, range, range), new HashMap<>());
+        Mockito.verify(proxies[0], Mockito.times(1)).awaitExecutionAuthority(endpoint, backend.getId());
+    }
+
+    @Test
+    public void scannerRejectsExportWhenATabletHasNoAdmittedReplica() throws Exception {
+        Mockito.when(proxies[0].awaitExecutionAuthority(Mockito.any(TNetworkAddress.class), Mockito.anyLong()))
+                .thenReturn(Futures.immediateFailedFuture(new IOException("BRPC unavailable")));
+        JSONObject data = exportPlan();
+        Assertions.assertEquals("1", data.get("status"));
+        Assertions.assertFalse(data.containsKey("partitions"));
+        Assertions.assertFalse(data.containsKey("opaqued_query_plan"));
+        Assertions.assertTrue(data.get("exception").toString().contains("admitted replica"));
+    }
+
+    private JSONObject exportPlan() throws IOException {
+        RequestBody body = RequestBody.create(
+                "{ \"sql\" : \"select k1,k2 from " + DB_NAME + "." + TABLE_NAME + "\" }", JSON);
+        Request request = new Request.Builder().post(body).addHeader("Authorization", rootAuth)
+                .url(URI + PATH_URI).build();
+        try (Response response = networkClient.newCall(request).execute()) {
+            return (JSONObject) ((JSONObject) JSONValue.parse(response.body().string())).get("data");
+        }
     }
 
     @Test

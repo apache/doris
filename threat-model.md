@@ -479,8 +479,14 @@ the issuer's trusted key revokes them; normal tablet snapshot retention still ap
 Enforcing receivers also accept the preceding signed-envelope format during upgrades.
 
 For a BE-first upgrade, explicitly disable enforcement on upgraded BEs until
-all FEs can sign and publish their keys, then restart BEs with enforcement
-restored. Native remote-Doris catalogs keep enforcement enabled by explicitly
+all FEs can sign and publish their keys. Before restoring enforcement, drain
+all reads and checkpoint recoveries that retain legacy unsigned scanner plans,
+or deliberately re-export those plans through an upgraded FE. Re-exporting can
+select a different tablet snapshot; it does not renew the original snapshot.
+Only after those legacy consumers have finished or explicitly migrated should
+operators restart BEs with enforcement restored. Saved unsigned plans are rejected
+once enforcement resumes even when every FE can issue new signed capabilities.
+Native remote-Doris catalogs keep enforcement enabled by explicitly
 configuring receiving BEs' `trusted_remote_frontend_public_keys` with the
 originating FEs' public keys. This is administrator-granted execution trust in
 those FEs, not a per-table grant to an ordinary remote SQL user. Arrow Flight

@@ -35,6 +35,9 @@ class RequestAuthFixture(Fixture):
         config["enable_tls"] = "false"
         if role == "fe":
             config["heartbeat_interval_second"] = 1
+            config["enable_debug_points"] = "true"
+            # The two test replicas share loopback, so placement must allow this topology.
+            config["allow_replica_on_same_host"] = "true"
         else:
             config["enable_java_support"] = "true"
             config["enable_internal_rpc_request_auth"] = "true"
@@ -91,7 +94,7 @@ class RequestAuthFixture(Fixture):
         self.clusters["local"]["public_key"] = public.read_text().strip()
         return self.clusters
 
-    def restart(self, name, component):
+    def stop(self, name, component):
         target = next(((role, node) for cluster, role, node in self.nodes
                        if cluster == name and node.name == component), None)
         if target is None:
@@ -111,6 +114,10 @@ class RequestAuthFixture(Fixture):
                 time.sleep(0.1)
         if self.owned_pid(role, node) is not None:
             raise RuntimeError("Fixture node did not stop")
+        return role, node
+
+    def restart(self, name, component):
+        role, node = self.stop(name, component)
         self.start_node(name, role, node)
         if role == "fe":
             self.sql(self.clusters[name]["ports"]["fe"], "SELECT 1")
@@ -132,6 +139,8 @@ def main():
             command = command.strip()
             if command == "restart-local":
                 fixture.restart("local", "fe")
+            elif command == "stop-remote-backend":
+                fixture.stop("remote", "be")
             else:
                 break
             print(json.dumps({"ok": True}), flush=True)

@@ -101,8 +101,9 @@ class PipelineExecutionTaskBuilderTest {
             receiver.createFuture(null);
             task.removeProxy();
             TNetworkAddress address = backend.getBrpcAddress();
-            Mockito.verify(selected).execPlanFragmentsAsync(address, ByteString.EMPTY, false);
-            Mockito.verify(selected).execPlanFragmentStartAsync(Mockito.eq(address), Mockito.any());
+            Mockito.verify(selected).execPlanFragmentsAsync(address, ByteString.EMPTY, false, backend.getId(), 0);
+            Mockito.verify(selected).execPlanFragmentStartAsync(
+                    Mockito.eq(address), Mockito.any(), Mockito.eq(backend.getId()), Mockito.eq(0));
             Mockito.verify(selected).cancelPipelineXPlanFragmentAsync(address, context.queryId, reason);
             Mockito.verify(selected, Mockito.times(2)).fetchDataAsyncWithCallback(
                     Mockito.eq(address), Mockito.any(), Mockito.isNull());

@@ -57,7 +57,8 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
             "-p", "test_request_auth_fixture.py", "-v").redirectErrorStream(true)
             .redirectOutput(fixtureTestLog).start()
     try {
-        assertTrue(fixtureTests.waitFor(30, TimeUnit.SECONDS), "Fixture unit tests timed out; see ${logs}")
+        // Let both bounded startup-interruption tests finish cleanup before the group deadline.
+        assertTrue(fixtureTests.waitFor(150, TimeUnit.SECONDS), "Fixture unit tests timed out; see ${logs}")
         assertEquals(0, fixtureTests.exitValue(),
                 "Fixture unit tests failed; see ${logs}\n${fixtureTestLog.getText('UTF-8')}")
     } finally { fixtureTests.destroyForcibly() }
@@ -263,12 +264,71 @@ suite("test_internal_rpc_request_auth_lifecycle", "p0,nonConcurrent") {
             assertEquals(2L, rows)
         } finally { allocator.close(); socket.close() }
 
+        withCluster(endpoints.remote.ports.fe) {
+            sql "DROP TABLE IF EXISTS rpc_auth_fixture.rpc_auth_replicated"
+            sql """CREATE TABLE rpc_auth_fixture.rpc_auth_replicated (id INT)
+                   DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                   PROPERTIES ("replication_num"="2")"""
+            sql "INSERT INTO rpc_auth_fixture.rpc_auth_replicated VALUES (1),(2)"
+        }
+        def replicaPlan = {
+            Http.POST("http://127.0.0.1:${endpoints.remote.ports.fe.http_port}/" +
+                    "api/rpc_auth_fixture/rpc_auth_replicated/_query_plan",
+                    [sql: "SELECT id FROM rpc_auth_fixture.rpc_auth_replicated"], true, "root", "")
+        }
+        def bothReplicas = replicaPlan()
+        assertEquals(200, bothReplicas.data.status, bothReplicas.toString())
+        assertTrue(bothReplicas.data.partitions.values().every { it.routings.size() == 2 })
+        def pause = Http.POST("http://127.0.0.1:${endpoints.remote.ports.fe.http_port}/" +
+                "api/debug_point/add/HeartbeatMgr.pause", null, true, "root", "")
+        assertEquals(0, pause.code, pause.toString())
+        // Keep scheduler metadata healthy while one real execution endpoint becomes unavailable.
+        writer.write("stop-remote-backend\n"); writer.flush()
+        assertEquals(true, receive(60).ok)
+        withCluster(endpoints.remote.ports.fe) {
+            assertEquals(2, sql_return_maparray("SHOW BACKENDS").count {
+                it.Alive.toString().equalsIgnoreCase("true")
+            })
+        }
+        def survivingReplica = replicaPlan()
+        assertEquals(200, survivingReplica.data.status, survivingReplica.toString())
+        assertFalse(survivingReplica.data.partitions.isEmpty())
+        assertTrue(survivingReplica.data.partitions.values().every { it.routings.size() == 1 })
+        String survivingRoute = survivingReplica.data.partitions.values().first().routings.first()
+        assertFalse(survivingRoute.endsWith(":" + endpoints.remote.ports.be.be_port))
+        def replicaSocket = new TSocket("127.0.0.1", survivingRoute.substring(survivingRoute.lastIndexOf(":") + 1) as int, 10000)
+        replicaSocket.open()
+        try {
+            def client = new BackendService.Client(new TBinaryProtocol(replicaSocket))
+            def params = new TScanOpenParams().setCluster("default_cluster").setDatabase("rpc_auth_fixture")
+                    .setTable("rpc_auth_replicated")
+                    .setTabletIds(survivingReplica.data.partitions.keySet().collect { it as long })
+                    .setOpaquedQueryPlan(survivingReplica.data.opaqued_query_plan).setUser("root").setPasswd("")
+            def opened = client.openScanner(params)
+            assertEquals(TStatusCode.OK, opened.status.statusCode, opened.toString())
+            try {
+                def batch = client.getNext(new TScanNextBatchParams().setContextId(opened.contextId).setOffset(0))
+                assertEquals(TStatusCode.OK, batch.status.statusCode, batch.toString())
+            } finally { client.closeScanner(new TScanCloseParams().setContextId(opened.contextId)) }
+        } finally { replicaSocket.close() }
+
     } finally {
         try {
             // Stop the origin first so its pooled metadata sockets cannot keep the proxy workers blocked.
             try { writer.close() } catch (IOException ignored) { }
-            try { assertTrue(process.waitFor(60, TimeUnit.SECONDS), "Fixture did not stop; see ${logs}") }
-            finally { process.destroyForcibly(); reader.close() }
+            try {
+                if (!process.waitFor(60, TimeUnit.SECONDS)) {
+                    // Startup has not reached stdin yet; SIGTERM runs Python's owned-daemon cleanup.
+                    process.destroy()
+                    assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Fixture did not stop; see ${logs}")
+                }
+            } finally {
+                if (process.isAlive()) {
+                    process.destroyForcibly()
+                    assertTrue(process.waitFor(10, TimeUnit.SECONDS), "Fixture could not be killed; see ${logs}")
+                }
+                reader.close()
+            }
             assertEquals(0, process.exitValue(), "Fixture cleanup failed; see ${logs}")
         } finally {
             metadataProxy?.stop()

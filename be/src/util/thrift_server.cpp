@@ -452,8 +452,10 @@ Status ThriftServer::start() {
     std::shared_ptr<apache::thrift::protocol::TProtocolFactory> protocol_factory(
             new apache::thrift::protocol::TBinaryProtocolFactory());
     std::shared_ptr<apache::thrift::concurrency::ThreadManager> thread_mgr;
+    // A rejected TLS/scanner client can notify disconnection before its final deleter
+    // accesses the server monitor. Join THREADED workers before destroying that monitor.
     std::shared_ptr<apache::thrift::concurrency::ThreadFactory> thread_factory =
-            std::make_shared<apache::thrift::concurrency::ThreadFactory>();
+            std::make_shared<apache::thrift::concurrency::ThreadFactory>(_server_type != THREADED);
     std::shared_ptr<apache::thrift::transport::TServerTransport> fe_server_transport;
     std::shared_ptr<apache::thrift::transport::TTransportFactory> transport_factory;
     std::shared_ptr<apache::thrift::transport::TNonblockingServerSocket> socket;

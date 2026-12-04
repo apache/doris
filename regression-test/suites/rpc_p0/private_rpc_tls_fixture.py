@@ -89,6 +89,12 @@ def disable_core_dumps():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
+def prepare_launcher():
+    disable_core_dumps()
+    # Only the parent's bookkeeping is protected; engine processes must remain terminable.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+
+
 class Fixture:
     def __init__(self, home, logs):
         self.package = package_root(home)
@@ -97,6 +103,7 @@ class Fixture:
         self.root = Path(tempfile.mkdtemp(prefix="doris-private-rpc-tls-"))
         self.nodes = []
         self.clusters = {}
+        self.launchers = []
 
     def prepare(self):
         certificates = self.root / "certificates"
@@ -171,10 +178,22 @@ class Fixture:
     def start_node(self, name, role, node, arguments=()):
         self.before_start(name, role, node)
         with (self.logs / (name + "-" + node.name + "-start.log")).open("a") as output:
-            subprocess.run(["bash", str(node / "bin" / ("start_" + role + ".sh")),
-                            "--daemon", *arguments], cwd=node, env=engine_environment(), check=True,
-                           timeout=30, stdout=output, stderr=subprocess.STDOUT,
-                           preexec_fn=disable_core_dumps)
+            environment = engine_environment()
+            environment["DORIS_HOME"] = str(node)
+            # Register the launch group before SIGTERM can unwind startup. A daemon can
+            # already exist while its launcher has not yet published the PID file.
+            previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                process = subprocess.Popen(
+                    ["bash", str(node / "bin" / ("start_" + role + ".sh")), "--daemon", *arguments],
+                    cwd=node, env=environment, stdout=output, stderr=subprocess.STDOUT,
+                    start_new_session=True, preexec_fn=prepare_launcher)
+                self.launchers.append((process, node))
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            result = process.wait(timeout=30)
+            if result != 0:
+                raise subprocess.CalledProcessError(result, process.args)
         deadline = time.monotonic() + 30
         while self.owned_pid(role, node) is None:
             if time.monotonic() >= deadline:
@@ -256,6 +275,7 @@ class Fixture:
                     pass
 
     def close(self):
+        self.stop_launch_groups(signal.SIGTERM)
         for _, role, node in reversed(self.nodes):
             pid = self.owned_pid(role, node)
             if pid is not None:
@@ -264,9 +284,10 @@ class Fixture:
                 except ProcessLookupError:
                     pass
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and any(
-                self.owned_pid(role, node) is not None for _, role, node in self.nodes):
+        while time.monotonic() < deadline and (self.owned_launch_groups() or any(
+                self.owned_pid(role, node) is not None for _, role, node in self.nodes)):
             time.sleep(0.1)
+        self.stop_launch_groups(signal.SIGKILL)
         for _, role, node in reversed(self.nodes):
             pid = self.owned_pid(role, node)
             if pid is not None:
@@ -275,18 +296,49 @@ class Fixture:
                 except ProcessLookupError:
                     pass
         deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and any(
-                self.owned_pid(role, node) is not None for _, role, node in self.nodes):
+        while time.monotonic() < deadline and (self.owned_launch_groups() or any(
+                self.owned_pid(role, node) is not None for _, role, node in self.nodes)):
             time.sleep(0.1)
         try:
-            if any(self.owned_pid(role, node) is not None for _, role, node in self.nodes):
+            if self.owned_launch_groups() or any(
+                    self.owned_pid(role, node) is not None for _, role, node in self.nodes):
                 raise RuntimeError("Private RPC fixture engine did not stop")
+            for process, _ in self.launchers:
+                process.wait(timeout=1)
             for name, role, node in self.nodes:
                 if (node / "log").exists():
                     shutil.copytree(node / "log", self.logs / (name + "-" + node.name), dirs_exist_ok=True)
         finally:
             # A full log disk must fail the test without retaining disposable private keys.
             shutil.rmtree(self.root)
+
+    def owned_launch_groups(self):
+        groups = {process.pid: node for process, node in self.launchers}
+        owned = set()
+        if not groups:
+            return owned
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                group = int(fields[2])
+                if group in groups and fields[0] != "Z":
+                    environment = (entry / "environ").read_bytes().split(b"\0")
+                    if ("DORIS_HOME=" + str(groups[group])).encode() in environment:
+                        owned.add(group)
+            except (OSError, ValueError, IndexError):
+                continue
+        return owned
+
+    def stop_launch_groups(self, signum):
+        # Revalidate membership before signaling: an old launch group may have exited
+        # during a restart, so never signal a reused foreign process group identifier.
+        for group in self.owned_launch_groups():
+            try:
+                os.killpg(group, signum)
+            except ProcessLookupError:
+                pass
 
 
 def main():

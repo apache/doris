@@ -149,7 +149,13 @@ public class DefaultConnectorValidationContext implements ConnectorValidationCon
                     .build();
             Future<PJdbcTestConnectionResult> future = BackendServiceProxy.getInstance()
                     .testJdbcConnection(address, request);
-            PJdbcTestConnectionResult result = future.get();
+            PJdbcTestConnectionResult result;
+            try {
+                result = future.get();
+            } finally {
+                // Interruption must also stop dispatch that is still waiting for authority.
+                future.cancel(true);
+            }
             TStatusCode code = TStatusCode.findByValue(result.getStatus().getStatusCode());
             if (code != TStatusCode.OK) {
                 throw new DdlException("BE connectivity test failed: "

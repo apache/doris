@@ -17,6 +17,7 @@
 
 #include <gen_cpp/BackendService.h>
 #include <gtest/gtest.h>
+#include <thrift/server/TThreadedServer.h>
 #include <thrift/transport/TServerSocket.h>
 #include <thrift/transport/TSocket.h>
 
@@ -45,6 +46,11 @@ TEST(ThriftServerMessageSizeTest, ScannerReserveAppliesOnFirstRepeatedAndNewConn
             server.set_max_message_size(original_limit + 4096);
         }
         ASSERT_TRUE(server.start().ok());
+        auto* threaded =
+                dynamic_cast<apache::thrift::server::TThreadedServer*>(server._server.get());
+        ASSERT_NE(nullptr, threaded);
+        // Detached worker joins are no-ops, allowing their client deleters to outlive the server.
+        ASSERT_FALSE(threaded->threadFactory_->isDetached());
         Defer stop([&] {
             server.stop();
             server.join();

@@ -58,9 +58,10 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
         for name in ("request_auth_fixture.py", "private_rpc_tls_fixture.py", "test_request_auth_fixture.py"):
             shutil.copyfile(source / name, suite / name)
         # Regression bundles must not require the repository's Docker bootstrap sources.
+        # Both startup-interruption tests include bounded daemon cleanup, not just assertions.
         result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(suite),
                                  "-p", "test_request_auth_fixture.py", "-v"], cwd=self.root,
-                                capture_output=True, text=True, timeout=30)
+                                capture_output=True, text=True, timeout=120)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertRegex(result.stderr, r"Ran [1-9][0-9]* tests")
         self.assertNotIn("skipped", result.stderr)

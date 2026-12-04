@@ -21,12 +21,20 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.metric.AutoMappedMetric;
+import org.apache.doris.metric.LongCounterMetric;
+import org.apache.doris.metric.Metric.MetricUnit;
+import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.proto.InternalService;
 import org.apache.doris.proto.InternalService.PExecPlanFragmentResult;
+import org.apache.doris.proto.Types;
 import org.apache.doris.qe.CoordinatorContext;
+import org.apache.doris.qe.SimpleScheduler;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.NativeFileEncryptionSupport;
+import org.apache.doris.rpc.RpcException;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.system.SystemInfoService;
@@ -38,24 +46,146 @@ import org.apache.doris.tls.PrivateRpcTls;
 import org.apache.doris.tls.server.FeServerStarterFactory;
 import org.apache.doris.tls.server.TlsProtocolSet.Protocol;
 
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.SettableFuture;
 import com.google.protobuf.ByteString;
+import io.grpc.Deadline;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 class PipelineExecutionTaskTest {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void coordinatorFailureCancelsPendingAdmissionInBothPhases(boolean startPhase) throws Exception {
+        CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
+        Deencapsulation.setField(context, "queryId", new TUniqueId(1, 2));
+        Deencapsulation.setField(context, "queryOptions", new TQueryOptions().setExecutionTimeout(10));
+        Deencapsulation.setField(context, "timeoutDeadline", (Supplier<Long>) () -> System.currentTimeMillis() + 10000);
+        Mockito.when(context.readCloneStatus()).thenReturn(Status.OK);
+        Mockito.when(context.twoPhaseExecution()).thenReturn(startPhase);
+        Mockito.when(context.withLock(ArgumentMatchers.<Callable<Object>>any()))
+                .thenAnswer(invocation -> invocation.<Callable<Object>>getArgument(0).call());
+        var admission = SettableFuture.<Void>create();
+        var sends = new AtomicInteger();
+        var pending = Futures.transform(admission, unused -> {
+            sends.incrementAndGet();
+            return PExecPlanFragmentResult.getDefaultInstance();
+        }, Runnable::run);
+        var ok = Futures.immediateFuture(
+                PExecPlanFragmentResult.getDefaultInstance());
+        var failure = Futures.immediateFuture(PExecPlanFragmentResult.newBuilder()
+                .setStatus(Types.PStatus.newBuilder()
+                        .setStatusCode(TStatusCode.INTERNAL_ERROR.getValue()).addErrorMsgs("worker failed")).build());
+        Map<BackendWorker, MultiFragmentsPipelineTask> tasks = new LinkedHashMap<>();
+        for (long id : new long[] {1, 2}) {
+            Backend backend = new Backend(id, "backend" + id + ".example", 9050);
+            backend.setBrpcPort(8060);
+            var target = Mockito.mock(BackendServiceProxy.BackendRpcTarget.class);
+            Mockito.when(target.prepare(ArgumentMatchers.any(), ArgumentMatchers.eq(startPhase),
+                    ArgumentMatchers.any(Deadline.class)))
+                    .thenReturn(startPhase ? ok : id == 1 ? failure : pending);
+            Mockito.when(target.start(ArgumentMatchers.any(), ArgumentMatchers.any(Deadline.class))).thenReturn(id == 1 ? failure : pending);
+            Mockito.when(target.cancel(ArgumentMatchers.any(), ArgumentMatchers.any()))
+                    .thenReturn(Futures.immediateFuture(
+                            InternalService.PCancelPlanFragmentResult.newBuilder()
+                                    .setStatus(Types.PStatus.newBuilder().setStatusCode(0)).build()));
+            var task = new MultiFragmentsPipelineTask(context, backend, target,
+                    ByteString.copyFromUtf8("fragment"), Map.of());
+            tasks.put(new BackendWorker(0, backend), task);
+        }
+        Mockito.doAnswer(invocation -> {
+            tasks.values().forEach(task -> task.cancelExecute(invocation.getArgument(0)));
+            return null;
+        }).when(context).cancelSchedule(ArgumentMatchers.any());
+        PipelineExecutionTask execution = new PipelineExecutionTask(context, tasks);
+        Assertions.assertThrows(UserException.class, execution::execute);
+        admission.set(null);
+        Assertions.assertTrue(pending.isCancelled(), "Coordinator cancellation must own pending dispatch futures");
+        Assertions.assertEquals(0, sends.get(), "Admission must not dispatch work after cancellation");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"admission", "grpc", "cancelled", "overloaded", "publication",
+            "wait_timeout", "interrupted", "transport"})
+    void failureOriginControlsWorkerHealth(String failure) throws Exception {
+        CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
+        Deencapsulation.setField(context, "queryId", new TUniqueId(1, 2));
+        Deencapsulation.setField(context, "queryOptions", new TQueryOptions().setExecutionTimeout(10));
+        Deencapsulation.setField(context, "timeoutDeadline", (Supplier<Long>) () -> Long.MAX_VALUE);
+        Mockito.when(context.readCloneStatus()).thenReturn(Status.OK);
+        Mockito.when(context.withLock(ArgumentMatchers.<Callable<Object>>any()))
+                .thenAnswer(invocation -> invocation.<Callable<Object>>getArgument(0).call());
+        Backend backend = new Backend(42L, "backend.example", 9050);
+        backend.setBrpcPort(8060);
+        var target = Mockito.mock(BackendServiceProxy.BackendRpcTarget.class);
+        MultiFragmentsPipelineTask task = Mockito.spy(new MultiFragmentsPipelineTask(
+                context, backend, target, ByteString.EMPTY, Map.of()));
+        Throwable expired = failure.equals("grpc") ? io.grpc.Status.DEADLINE_EXCEEDED.asRuntimeException()
+                : failure.equals("overloaded") ? new RejectedExecutionException("Too many authority waiters")
+                : failure.equals("publication") ? new RpcException.AuthorityException(
+                        new IOException("Master FE is unavailable"))
+                : failure.equals("transport") ? io.grpc.Status.UNAVAILABLE.asRuntimeException()
+                : new TimeoutException("Admission deadline expired");
+        Future<PExecPlanFragmentResult> response;
+        if (failure.equals("wait_timeout") || failure.equals("interrupted")) {
+            response = Mockito.mock(Future.class);
+            Mockito.when(response.get(ArgumentMatchers.anyLong(), ArgumentMatchers.eq(TimeUnit.MILLISECONDS)))
+                    .thenThrow(failure.equals("wait_timeout") ? new TimeoutException("Caller wait expired")
+                            : new InterruptedException("Caller interrupted"));
+        } else {
+            response = failure.equals("cancelled") ? Futures.immediateCancelledFuture()
+                    : Futures.immediateFailedFuture(expired);
+        }
+        Mockito.when(target.prepare(ArgumentMatchers.any(), ArgumentMatchers.eq(false),
+                ArgumentMatchers.any(Deadline.class)))
+                .thenReturn(response);
+        var saved = MetricRepo.BE_COUNTER_QUERY_RPC_FAILED;
+        MetricRepo.BE_COUNTER_QUERY_RPC_FAILED = new AutoMappedMetric<>(
+                name -> new LongCounterMetric("rpc_failed",
+                        MetricUnit.REQUESTS, "Failed RPCs"));
+        try (MockedStatic<SimpleScheduler> scheduler =
+                Mockito.mockStatic(SimpleScheduler.class)) {
+            PipelineExecutionTask execution = new PipelineExecutionTask(context,
+                    Map.of(Mockito.mock(BackendWorker.class), task));
+            Class<? extends Exception> expected = failure.equals("cancelled") || failure.equals("overloaded")
+                    || failure.equals("publication")
+                    || failure.equals("interrupted")
+                    ? UserException.class : RpcException.class;
+            Assertions.assertThrows(expected, execution::execute);
+            if (failure.equals("wait_timeout") || failure.equals("interrupted")) {
+                Mockito.verify(response).get(ArgumentMatchers.anyLong(), ArgumentMatchers.eq(TimeUnit.MILLISECONDS));
+                Mockito.verify(response).cancel(true);
+            }
+            Mockito.verify(task, failure.equals("transport") ? Mockito.times(1) : Mockito.never()).removeProxy();
+            Mockito.verify(task).cancelPendingRpcs();
+            scheduler.verify(() -> SimpleScheduler.addToBlacklist(
+                    ArgumentMatchers.anyLong(), ArgumentMatchers.anyString()),
+                    failure.equals("transport") ? Mockito.times(1) : Mockito.never());
+        } finally {
+            MetricRepo.BE_COUNTER_QUERY_RPC_FAILED = saved;
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"unchanged,true", "port,false", "removed,false", "replaced,false", "capability,false"})
     void encryptedFragmentsRequireTheRegisteredBoundDestination(String change, boolean allowed) throws Exception {
@@ -151,7 +281,7 @@ class PipelineExecutionTaskTest {
         Mockito.when(backend.getId()).thenReturn(10001L);
         Mockito.when(fragmentsTask.getBackend()).thenReturn(backend);
         Mockito.when(fragmentsTask.getChildrenTasks()).thenReturn(Collections.emptyMap());
-        Mockito.when(fragmentsTask.sendPhaseOneRpc(false))
+        Mockito.when(fragmentsTask.sendPhaseOneRpc(ArgumentMatchers.eq(false), ArgumentMatchers.any(Deadline.class)))
                 .thenReturn(CompletableFuture.completedFuture(PExecPlanFragmentResult.getDefaultInstance()));
         PipelineExecutionTask executionTask = new PipelineExecutionTask(
                 coordinatorContext,
@@ -161,7 +291,8 @@ class PipelineExecutionTaskTest {
         UserException exception = Assertions.assertThrows(UserException.class, executionTask::execute);
 
         Assertions.assertTrue(exception.getMessage().contains("timeout before waiting send fragments rpc"));
-        Mockito.verify(fragmentsTask).sendPhaseOneRpc(false);
+        Mockito.verify(fragmentsTask).sendPhaseOneRpc(ArgumentMatchers.eq(false),
+                ArgumentMatchers.any(Deadline.class));
         Mockito.verify(coordinatorContext).updateStatusIfOk(ArgumentMatchers.argThat(
                 status -> hasDeadlineTimeoutMessage(status)));
         Mockito.verify(coordinatorContext).cancelSchedule(ArgumentMatchers.argThat(
@@ -180,9 +311,9 @@ class PipelineExecutionTaskTest {
         MultiFragmentsPipelineTask first = mockFragmentTask(10001L);
         MultiFragmentsPipelineTask uncertain = mockFragmentTask(10002L);
         MultiFragmentsPipelineTask neverAttempted = mockFragmentTask(10003L);
-        Mockito.when(first.sendPhaseOneRpc(false))
+        Mockito.when(first.sendPhaseOneRpc(ArgumentMatchers.eq(false), ArgumentMatchers.any(Deadline.class)))
                 .thenReturn(CompletableFuture.completedFuture(PExecPlanFragmentResult.getDefaultInstance()));
-        Mockito.when(uncertain.sendPhaseOneRpc(false)).thenThrow(new IllegalStateException("dispatch failed"));
+        Mockito.when(uncertain.sendPhaseOneRpc(ArgumentMatchers.eq(false), ArgumentMatchers.any(Deadline.class))).thenThrow(new IllegalStateException("dispatch failed"));
         Map<BackendWorker, MultiFragmentsPipelineTask> tasks = new LinkedHashMap<>();
         tasks.put(Mockito.mock(BackendWorker.class), first);
         tasks.put(Mockito.mock(BackendWorker.class), uncertain);
@@ -194,7 +325,8 @@ class PipelineExecutionTaskTest {
 
         Assertions.assertEquals(Set.of(10001L, 10002L),
                 executionTask.getDispatchedBackendIds());
-        Mockito.verify(neverAttempted, Mockito.never()).sendPhaseOneRpc(false);
+        Mockito.verify(neverAttempted, Mockito.never()).sendPhaseOneRpc(ArgumentMatchers.eq(false),
+                ArgumentMatchers.any(Deadline.class));
     }
 
     @Test
@@ -215,7 +347,7 @@ class PipelineExecutionTaskTest {
         UserException exception = Assertions.assertThrows(UserException.class, executionTask::execute);
 
         Assertions.assertTrue(exception.getMessage().contains("timeout before fragment dispatch"));
-        Mockito.verify(fragmentsTask, Mockito.never()).sendPhaseOneRpc(ArgumentMatchers.anyBoolean());
+        Mockito.verify(fragmentsTask, Mockito.never()).sendPhaseOneRpc(ArgumentMatchers.anyBoolean(), ArgumentMatchers.any(Deadline.class));
     }
 
     @Test

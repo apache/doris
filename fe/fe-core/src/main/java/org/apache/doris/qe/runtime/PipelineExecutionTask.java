@@ -38,6 +38,7 @@ import org.apache.doris.thrift.TUniqueId;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+import io.grpc.Deadline;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.joda.time.DateTime;
@@ -48,6 +49,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -106,12 +108,21 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
             if (!status.ok()) {
                 throw new UserException(status.getErrorMsg());
             }
-            dispatchedBackendIds.clear();
-            sendAndWaitPhaseOneRpc();
-            if (coordinatorContext.twoPhaseExecution()) {
-                sendAndWaitPhaseTwoRpc();
+            boolean complete = false;
+            try {
+                dispatchedBackendIds.clear();
+                sendAndWaitPhaseOneRpc();
+                if (coordinatorContext.twoPhaseExecution()) {
+                    sendAndWaitPhaseTwoRpc();
+                }
+                coordinatorContext.getJobProcessor().markFragmentDispatchCompleted();
+                complete = true;
+            } finally {
+                // Also cover partial submission and unexpected exceptions before waitPipelineRpc.
+                if (!complete) {
+                    childrenTasks.allTasks().forEach(MultiFragmentsPipelineTask::cancelPendingRpcs);
+                }
             }
-            coordinatorContext.getJobProcessor().markFragmentDispatchCompleted();
             return null;
         });
     }
@@ -126,6 +137,11 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                 + "\n)";
     }
 
+    private Deadline queryDeadline() {
+        // Admission and its one permitted repair share the query's original remaining budget.
+        return Deadline.after(timeoutDeadline - System.currentTimeMillis(), TimeUnit.MILLISECONDS);
+    }
+
     private void sendAndWaitPhaseOneRpc() throws UserException, RpcException {
         List<RpcInfo> rpcs = Lists.newArrayList();
         for (MultiFragmentsPipelineTask fragmentsTask : childrenTasks.allTasks()) {
@@ -134,7 +150,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
             rpcs.add(new RpcInfo(
                     fragmentsTask,
                     DateTime.now().getMillis(),
-                    fragmentsTask.sendPhaseOneRpc(coordinatorContext.twoPhaseExecution()))
+                    fragmentsTask.sendPhaseOneRpc(coordinatorContext.twoPhaseExecution(), queryDeadline()))
             );
         }
         Map<TNetworkAddress, List<Long>> rpcPhase1Latency = waitPipelineRpc(rpcs,
@@ -155,7 +171,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
             rpcs.add(new RpcInfo(
                     fragmentTask,
                     DateTime.now().getMillis(),
-                    fragmentTask.sendPhaseTwoRpc())
+                    fragmentTask.sendPhaseTwoRpc(queryDeadline()))
             );
         }
 
@@ -230,20 +246,26 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                 }
             } catch (ExecutionException e) {
                 exception = e;
-                code = TStatusCode.THRIFT_RPC_ERROR;
-                rpc.task.removeProxy();
+                code = RpcException.classifyFailure(e);
+                // Only transport failures justify evicting a shared worker channel.
+                if (code == TStatusCode.THRIFT_RPC_ERROR) {
+                    rpc.task.removeProxy();
+                }
+            } catch (CancellationException e) {
+                exception = e;
+                code = TStatusCode.CANCELLED;
             } catch (InterruptedException e) {
+                // Caller interruption can precede dispatch and does not identify a failed BE channel.
                 exception = e;
                 code = TStatusCode.INTERNAL_ERROR;
-                rpc.task.removeProxy();
             } catch (TimeoutException e) {
                 exception = e;
                 errMsg = String.format(
                         "timeout when waiting for %s rpc, query timeout:%d, left timeout for this operation:%d",
                         operation, queryOptions.getExecutionTimeout(), timeoutMs / 1000);
                 LOG.warn("Query {} {}", DebugUtil.printId(queryId), errMsg);
+                // This wait can expire while FE publication is pending, before the BE receives any work.
                 code = TStatusCode.TIMEOUT;
-                rpc.task.removeProxy();
             }
 
             if (code != TStatusCode.OK) {
