@@ -41,6 +41,7 @@
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
@@ -100,6 +101,9 @@ TEST(IndexDiskUsageClassifyTest, BkdFilesMarkBkdStructure) {
 }
 
 class IndexDiskUsageCollectorTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     struct IndexSpec {
         TabletIndex index;
@@ -119,7 +123,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         st = tmp_file_dirs->init();
         ASSERT_TRUE(st.ok()) << st;
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {
@@ -710,10 +714,10 @@ TEST_F(IndexDiskUsageCollectorTest, CollectSniiAttributesSparseNormsToTheIndex) 
     };
     auto collect = [&](bool sparse, const std::string& rowset_id) {
         const bool debug_points_were_enabled = config::enable_debug_points;
-        config::enable_debug_points = true;
+        config::enable_debug_points = !sparse;
         DebugPoints::instance()->clear();
-        if (sparse) {
-            DebugPoints::instance()->add("LogicalIndexWriter::finalize_build.sparse_norms");
+        if (!sparse) {
+            DebugPoints::instance()->add("LogicalIndexWriter::build_norms_section.dense_norms");
         }
         auto schema = create_schema();
         std::vector<IndexSpec> specs {

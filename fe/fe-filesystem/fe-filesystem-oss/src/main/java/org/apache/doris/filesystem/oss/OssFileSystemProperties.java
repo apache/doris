@@ -102,8 +102,9 @@ public final class OssFileSystemProperties
             description = "The secret key of OSS.")
     private String secretKey = "";
 
+    // A DLF region must bind identically for metadata and storage, including the SDK spelling.
     @ConnectorProperty(names = {REGION, "s3.region", "AWS_REGION", "region", "REGION",
-            "dlf.region", "iceberg.rest.signing-region", "OSS_REGION"},
+            "dlf.region", "dlf.catalog.region", "iceberg.rest.signing-region", "OSS_REGION"},
             required = false,
             isRegionField = true,
             description = "The region of OSS.")

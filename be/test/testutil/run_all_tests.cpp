@@ -25,6 +25,7 @@
 #include "cpp/aws_sdk.h"
 #include "format/orc/orc_memory_pool.h"
 #include "gtest/gtest.h"
+#include "io/cache/file_cache_disk_usage.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
 #include "runtime/memory/thread_mem_tracker_mgr.h"
@@ -104,6 +105,11 @@ int main(int argc, char** argv) {
     doris::BackendOptions::init();
     doris::TimezoneUtils::load_timezones_to_cache();
     doris::ExecEnv::GetInstance()->init_fluss_union_tail_cache();
+    // A file cache decides from statfs() of its directory whether the disk is too full to keep
+    // caching, so every test that caches would otherwise follow how full this machine's disk is:
+    // at 90% each cache refuses every block. 50% is clear of all the enter and exit thresholds
+    // (85-90% by default); a test that needs pressure uses io::ScopedSimulatedDiskUsage.
+    doris::io::set_simulated_disk_usage(std::pair {50, 50});
 
     auto service = std::make_unique<doris::HttpService>(doris::ExecEnv::GetInstance(), 0, 1);
     auto status = service->start();

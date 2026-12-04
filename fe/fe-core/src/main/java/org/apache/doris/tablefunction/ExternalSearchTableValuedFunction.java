@@ -63,6 +63,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 
 /**
  * A search table function over a table of a plugin catalog, such as
@@ -85,6 +86,9 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
 
     private static final String FULLY_QUALIFIED_TABLE_NAME_ERROR =
             "'table' must be a fully qualified catalog.database.table name";
+    /** A trailing @tag/@branch/@incr/@options or FOR VERSION/TIME AS OF on the 'table' argument. */
+    private static final Pattern SELECTOR_SUFFIX = Pattern.compile(
+            "(?i)(@\\s*(tag|branch|incr|options)\\b|\\sfor\\s+(version|time)\\b)");
 
     private final ConnectorSearchFunction function;
     private final String sourceTableName;
@@ -196,12 +200,26 @@ public abstract class ExternalSearchTableValuedFunction extends TableValuedFunct
         try {
             expression = new NereidsParser().parseExpression(value);
         } catch (ParseException e) {
-            throw new AnalysisException(FULLY_QUALIFIED_TABLE_NAME_ERROR, e);
+            throw new AnalysisException(tableNameError(value), e);
         }
-        if (!(expression instanceof UnboundSlot) || ((UnboundSlot) expression).getNameParts().size() != 3) {
+        if (!(expression instanceof UnboundSlot)) {
+            throw new AnalysisException(tableNameError(value));
+        }
+        if (((UnboundSlot) expression).getNameParts().size() != 3) {
             throw new AnalysisException(FULLY_QUALIFIED_TABLE_NAME_ERROR);
         }
         return ((UnboundSlot) expression).getNameParts();
+    }
+
+    /**
+     * Snapshot selection belongs to connector search arguments, rather than the table-name grammar.
+     * A backquoted name containing '@' or ' for ' still parses and is never affected.
+     */
+    private static String tableNameError(String value) {
+        return SELECTOR_SUFFIX.matcher(value).find()
+                ? "'table' must be a fully qualified name without a selector suffix; use the snapshot selector"
+                        + " properties supported by the search function"
+                : FULLY_QUALIFIED_TABLE_NAME_ERROR;
     }
 
     /**

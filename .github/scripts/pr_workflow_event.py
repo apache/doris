@@ -87,7 +87,7 @@ def resolve(event, relay, repository, api=get):
                               ([before] if action == "synchronize" and before else [])))
     require(all(isinstance(sha, str) and SHA.fullmatch(sha) for sha in heads), "Invalid PR head SHA.")
     return {"pr_number": str(number), "head_shas": json.dumps(heads),
-            "check_large_files": str(pr["state"] == "open" and
+            "check_large_files": str(pr["base"]["ref"] != "master" and pr["state"] == "open" and
                                      action in {"opened", "synchronize", "reopened"}).lower()}
 
 

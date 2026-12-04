@@ -614,6 +614,9 @@ public class HiveConnector implements Connector {
                     return auth.doAs(callable::call);
                 }
             };
+        } else if (HmsClientConfig.isDlfOnlyMetastore(props.getHmsClientProperties())) {
+            // DLF-only calls must not inherit storage authentication from the catalog context.
+            authAction = Callable::call;
         } else {
             authAction = context::executeAuthenticated;
         }
@@ -706,6 +709,10 @@ public class HiveConnector implements Connector {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
             Thread.currentThread().setContextClassLoader(HiveConnector.class.getClassLoader());
+            // DLF_ONLY signs requests without HMS login; other proxy modes also open a Thrift client.
+            if (HmsClientConfig.isDlfOnlyMetastore(properties)) {
+                return null;
+            }
             AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(
                     HmsClientConfig.METASTORE_TYPE_HMS, properties, Collections.emptyMap());
             Optional<KerberosAuthSpec> spec = hms.kerberos();
