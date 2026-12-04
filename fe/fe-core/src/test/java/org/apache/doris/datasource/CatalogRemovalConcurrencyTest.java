@@ -475,6 +475,66 @@ class CatalogRemovalConcurrencyTest {
         }
     }
 
+    @Test
+    void staleValidationDoesNotWaitForReplacementInitializationBeforeRejectingType() throws Exception {
+        CatalogMgr mgr = new CatalogMgr();
+        Env env = mockEnv(mgr);
+        LatchingCatalog original = new LatchingCatalog(73012L, "revalidated", InitCatalogLog.Type.HMS);
+        LatchingCatalog replacement = new LatchingCatalog(73013L, "revalidated", InitCatalogLog.Type.REMOTE_DORIS);
+        register(mgr, original);
+        CountDownLatch validationStarted = new CountDownLatch(1);
+        CountDownLatch allowValidation = new CountDownLatch(1);
+        CountDownLatch initializationStarted = new CountDownLatch(1);
+        CountDownLatch allowInitialization = new CountDownLatch(1);
+        original.validation = (current, updated) -> {
+            validationStarted.countDown();
+            await(allowValidation);
+        };
+        replacement.initialize = () -> {
+            initializationStarted.countDown();
+            await(allowInitialization);
+            throw new IllegalStateException("stop after the simulated remote health check");
+        };
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<DdlException> update = executor.submit(() -> inEnv(env, () -> {
+                try {
+                    mgr.alterCatalogProps("revalidated", Map.of("type", "hms", "requested", "accepted"));
+                    return null;
+                } catch (DdlException e) {
+                    return e;
+                }
+            }));
+            Assertions.assertTrue(validationStarted.await(10L, TimeUnit.SECONDS));
+            inEnv(env, () -> {
+                mgr.dropCatalog("revalidated", false);
+                register(mgr, replacement);
+                return null;
+            });
+            Future<?> initialization = executor.submit(() -> inEnv(env, () -> {
+                Assertions.assertThrows(RuntimeException.class, replacement::makeSureInitialized);
+                return null;
+            }));
+            Assertions.assertTrue(initializationStarted.await(10L, TimeUnit.SECONDS));
+            allowValidation.countDown();
+            DdlException failure = Assertions.assertDoesNotThrow(() -> update.get(3L, TimeUnit.SECONDS));
+            Assertions.assertNotNull(failure);
+            Assertions.assertTrue(failure.getMessage().contains("Can't modify the type"));
+            Assertions.assertFalse(initialization.isDone());
+            Assertions.assertFalse(original.getProperties().containsKey("requested"));
+            Assertions.assertFalse(replacement.getProperties().containsKey("requested"));
+            Mockito.verify(env.getEditLog(), Mockito.never()).logCatalogLog(
+                    Mockito.eq(OperationType.OP_ALTER_CATALOG_PROPS), Mockito.any(CatalogLog.class));
+            allowInitialization.countDown();
+            initialization.get(5L, TimeUnit.SECONDS);
+        } finally {
+            allowValidation.countDown();
+            allowInitialization.countDown();
+            executor.shutdownNow();
+            Assertions.assertTrue(executor.awaitTermination(10L, TimeUnit.SECONDS));
+        }
+    }
+
     private static Env mockEnv(CatalogMgr mgr) {
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(env.getCatalogMgr()).thenReturn(mgr);
@@ -528,7 +588,11 @@ class CatalogRemovalConcurrencyTest {
         private BiConsumer<Map<String, String>, Map<String, String>> validation;
 
         private LatchingCatalog(long id, String name) {
-            super(id, name, InitCatalogLog.Type.TEST, "");
+            this(id, name, InitCatalogLog.Type.TEST);
+        }
+
+        private LatchingCatalog(long id, String name, InitCatalogLog.Type type) {
+            super(id, name, type, "");
             catalogProperty = new CatalogProperty(null,
                     new HashMap<>(Collections.singletonMap(CatalogMgr.ACCESS_CONTROLLER_CLASS_PROP, "removal-test")));
         }

@@ -506,7 +506,10 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             try (CatalogPropertyUpdate update = new CatalogPropertyUpdate()) {
                 // Initialization holds the catalog monitor during remote IO. Wait without the manager lock,
                 // then recheck the same identity and properties before publishing the validated update.
-                this.<DdlException>withCatalogForMutation(() -> nameToCatalog.get(catalogName), current -> {
+                this.<DdlException>withCatalogForMutation(() -> {
+                    // A replacement needs fresh validation, not a wait for its unrelated initialization.
+                    return nameToCatalog.get(catalogName) == catalog ? catalog : null;
+                }, current -> {
                     if (current != catalog || !oldProperties.equals(current.getProperties())) {
                         return;
                     }

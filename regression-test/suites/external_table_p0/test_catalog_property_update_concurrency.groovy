@@ -40,13 +40,14 @@ suite("test_catalog_property_update_concurrency", "p0,external") {
 
     CountDownLatch ready = new CountDownLatch(2)
     CountDownLatch start = new CountDownLatch(1)
-    def updateBudget = thread("catalog-update-total-budget") {
+    // A single shared action worker cannot run both sides of the dispatch barrier.
+    def updateBudget = extraThread("catalog-update-total-budget") {
         ready.countDown()
         start.await()
         sql """ALTER CATALOG test_property_update_concurrency
             SET PROPERTIES ("meta.cache.max-weight" = "96MB")"""
     }
-    def updateEntry = thread("catalog-update-entry-budget") {
+    def updateEntry = extraThread("catalog-update-entry-budget") {
         ready.countDown()
         start.await()
         sql """ALTER CATALOG test_property_update_concurrency
