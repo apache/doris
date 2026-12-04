@@ -160,6 +160,8 @@ public class Backend implements Writable {
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
     private transient volatile long nativeAvroHeartbeatTimeMs;
+    private transient volatile long paimonRustWriterHeartbeatTimeMs;
+    private transient volatile long paimonRustReaderV2HeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -276,6 +278,15 @@ public class Backend implements Writable {
         return supportsPaimonRustReader;
     }
 
+    public boolean isPaimonRustWriterSupported() {
+        long heartbeatTimeMs = paimonRustWriterHeartbeatTimeMs;
+        if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
+            return false;
+        }
+        return Math.abs(System.currentTimeMillis() - heartbeatTimeMs)
+                <= 3_000L * Config.heartbeat_interval_second;
+    }
+
     public boolean isNativeFileEncryptionSupported() {
         long heartbeatTimeMs = fileEncryptionHeartbeatTimeMs;
         if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
@@ -299,6 +310,15 @@ public class Backend implements Writable {
         Set<String> capabilities = new HashSet<>();
         if (supportsPaimonRustReader) {
             capabilities.add("paimon-rust-reader");
+        }
+        long readerV2Heartbeat = paimonRustReaderV2HeartbeatTimeMs;
+        if (isAlive() && readerV2Heartbeat >= PROCESS_START_TIME_MS
+                && Math.abs(System.currentTimeMillis() - readerV2Heartbeat)
+                        <= 3_000L * Config.heartbeat_interval_second) {
+            capabilities.add("paimon-rust-reader-v2");
+        }
+        if (isPaimonRustWriterSupported()) {
+            capabilities.add("paimon-rust-writer");
         }
         if (isLanceApproxModeSupported()) {
             capabilities.add("lance-approx-mode");
@@ -943,6 +963,16 @@ public class Backend implements Writable {
         nativeAvroHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isNativeAvroReaderSupported() ? hbResponse.getHbTime() : 0;
         isChanged |= previousAvroCapabilityTime != 0 || nativeAvroHeartbeatTimeMs != 0;
+        long previousReaderV2CapabilityTime = paimonRustReaderV2HeartbeatTimeMs;
+        paimonRustReaderV2HeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isPaimonRustReaderSupported() && hbResponse.getPaimonRustReaderVersion() >= 2
+                ? hbResponse.getHbTime() : 0;
+        isChanged |= previousReaderV2CapabilityTime != 0 || paimonRustReaderV2HeartbeatTimeMs != 0;
+        long previousWriterCapabilityTime = paimonRustWriterHeartbeatTimeMs;
+        // A failed/legacy heartbeat revokes FFI selection even during the liveness grace period.
+        paimonRustWriterHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isPaimonRustWriterSupported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousWriterCapabilityTime != 0 || paimonRustWriterHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
@@ -1063,6 +1093,7 @@ public class Backend implements Writable {
                     backendStatus.currentFragmentNum, backendStatus.lastFragmentUpdateTime,
                     backendStatus.isShutdown, arrowFlightSqlPort, beMemory);
             snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
+            snapshot.setPaimonRustWriterSupported(false);
             snapshot.setNativeFileEncryptionSupported(false);
             snapshot.setLanceApproxModeSupported(false);
             return snapshot;

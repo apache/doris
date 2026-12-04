@@ -45,7 +45,14 @@ Status validate_table_descriptor(const TPaimonTableDesc& descriptor) {
     return Status::OK();
 }
 
-paimon_result_get_table open_table_from_descriptor(const TPaimonTableDesc& descriptor) {
+paimon_result_get_table open_table_from_descriptor(const TPaimonTableDesc& descriptor,
+                                                   const paimon_file_io* file_io) {
+    if (file_io != nullptr) {
+        return paimon_table_from_schema_json_with_file_io(
+                file_io, descriptor.table_path.c_str(), descriptor.schema_json.c_str(),
+                descriptor.database_name.c_str(), descriptor.table_name.c_str(),
+                descriptor.branch.c_str());
+    }
     std::vector<paimon_option> options;
     options.reserve(descriptor.storage_options.size());
     for (const auto& [key, value] : descriptor.storage_options) {

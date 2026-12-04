@@ -281,6 +281,16 @@ public interface ConnectorStorageContext {
     }
 
     /**
+     * Paimon/OpenDAL storage options: catalog defaults, then table storage options, then credentials.
+     * Unrelated table options are excluded. Engine implementations rebind overrides through the
+     * registered typed filesystem providers; the default rejects engines without this service.
+     */
+    default Map<String, String> getRustStorageOptions(String location, Map<String, String> tableOptions,
+            Map<String, String> credentials) {
+        throw new UnsupportedOperationException("Rust storage binding is unavailable");
+    }
+
+    /**
      * Returns the engine's {@link FileSystem} for this catalog — a scheme-routing handle backed by the
      * catalog's parsed {@link #getStorageProperties() storage properties} and the registered fe-filesystem
      * providers (hdfs/s3/oss/cos/obs/azure/http/local/broker). A connector uses it to list, read, and write

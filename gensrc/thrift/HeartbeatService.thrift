@@ -77,6 +77,10 @@ struct TBackendInfo {
     14: optional i32 native_file_encryption_version
     // FORMAT_AVRO was reserved before native Avro data/delete reads were implemented.
     15: optional bool supports_native_avro_reader
+    // Explicit Rust writer support; absent on older backends means JNI.
+    16: optional bool supports_paimon_rust_writer
+    // Version 2 supports recursive read types, Variant and current-state audit reads.
+    17: optional i32 paimon_rust_reader_version
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

@@ -36,6 +36,7 @@ org.apache.doris.filesystem.auth.ObjectStorageAuthentication#hmac(java.lang.Stri
 org.apache.doris.filesystem.auth.ObjectStorageAuthentication#isAnonymous():boolean
 org.apache.doris.filesystem.auth.ObjectStorageAuthentication#isNative():boolean
 org.apache.doris.filesystem.auth.ObjectStorageAuthentication#nativeAuthentication(org.apache.doris.filesystem.auth.NativeObjectStorageCredential,org.apache.doris.filesystem.auth.NativeObjectStorageCredential):org.apache.doris.filesystem.auth.ObjectStorageAuthentication
+org.apache.doris.filesystem.properties.RustStorageProperties#toPaimonOptions(java.lang.String,java.util.List):java.util.Map
 org.apache.doris.filesystem.spi.FileSystemProvider#bind(java.util.Map):org.apache.doris.filesystem.properties.FileSystemProperties
 org.apache.doris.filesystem.spi.FileSystemProvider#capabilities(org.apache.doris.filesystem.properties.FileSystemProperties):java.util.Set
 org.apache.doris.filesystem.spi.FileSystemProvider#clearablePropertyKeys():java.util.Set
@@ -98,3 +99,4 @@ org.apache.doris.filesystem.spi.ObjStorage#listObjectsWithPrefix(java.lang.Strin
 org.apache.doris.filesystem.spi.ObjStorage#openInputStreamAt(java.lang.String,long):java.io.InputStream
 org.apache.doris.filesystem.spi.ObjStorage#putObject(java.lang.String,org.apache.doris.filesystem.spi.RequestBody):void
 org.apache.doris.filesystem.spi.ObjStorage#uploadPart(java.lang.String,java.lang.String,int,org.apache.doris.filesystem.spi.RequestBody):org.apache.doris.filesystem.UploadPartResult
+org.apache.doris.filesystem.spi.StoragePropertyLayers#overlay(java.util.Map,java.util.Map,java.util.List):java.util.Map

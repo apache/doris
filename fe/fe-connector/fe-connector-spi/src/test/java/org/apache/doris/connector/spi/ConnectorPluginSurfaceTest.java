@@ -96,7 +96,7 @@ public class ConnectorPluginSurfaceTest {
             version.load(in);
         }
         // Major 53 adds query-wide BLOB resource binding on top of the view dialect write API.
-        Assertions.assertEquals("53.0", version.getProperty("api.version"));
+        Assertions.assertEquals("54.0", version.getProperty("api.version"));
     }
 
     @Test

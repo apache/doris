@@ -21,6 +21,7 @@
 #include "gen_cpp/Descriptors_types.h"
 
 struct paimon_result_get_table;
+struct paimon_file_io;
 
 namespace doris::paimon {
 
@@ -29,6 +30,7 @@ Status validate_table_descriptor(const TPaimonTableDesc& descriptor);
 
 // Caller owns both returned handles and applies its reader/writer error policy.
 // The descriptor must pass validate_table_descriptor before this call.
-paimon_result_get_table open_table_from_descriptor(const TPaimonTableDesc& descriptor);
+paimon_result_get_table open_table_from_descriptor(const TPaimonTableDesc& descriptor,
+                                                   const paimon_file_io* file_io = nullptr);
 
 } // namespace doris::paimon

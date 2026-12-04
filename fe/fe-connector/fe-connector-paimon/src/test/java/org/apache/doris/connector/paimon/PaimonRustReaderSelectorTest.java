@@ -51,6 +51,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class PaimonRustReaderSelectorTest {
     @TempDir
@@ -133,6 +134,36 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
+    public void storageBindingIsLazyAndEffectiveCredentialsControlRouting() throws Exception {
+        FileStoreTable table = table("s3://bucket/table", Collections.emptyMap(), DataTypes.INT());
+        DataSplit split = split(file("data.parquet", table.schema().id(), null));
+        PaimonRustReaderSelector disabled = new PaimonRustReaderSelector(session(false, true), true,
+                table, columns(), false, false, false, () -> {
+                    throw new AssertionError("disabled reader must not bind storage");
+                });
+        Assertions.assertEquals(PaimonRustReaderReason.DISABLED, disabled.rejectionReason(split));
+        PaimonRustReaderSelector unknownBackend = new PaimonRustReaderSelector(enabledSession(), false,
+                table, columns(), false, false, false, () -> {
+                    throw new AssertionError("unsupported backend must not bind storage");
+                });
+        Assertions.assertEquals(PaimonRustReaderReason.BACKEND_CAPABILITY,
+                unknownBackend.rejectionReason(split));
+
+        AtomicInteger calls = new AtomicInteger();
+        PaimonRustReaderSelector effective = new PaimonRustReaderSelector(enabledSession(), true,
+                table, columns(), false, false, false, () -> {
+                    calls.incrementAndGet();
+                    Map<String, String> properties = new HashMap<>();
+                    properties.put("AWS_ACCESS_KEY", "vended-access");
+                    properties.put("AWS_SECRET_KEY", "vended-secret");
+                    properties.put("AWS_TOKEN", "vended-token");
+                    return properties;
+                });
+        Assertions.assertEquals(PaimonRustReaderReason.STORAGE_CREDENTIALS, effective.rejectionReason(split));
+        Assertions.assertEquals(1, calls.get());
+    }
+
+    @Test
     public void hdfsRejectsAuthenticationHaAndUnknownFilesystemOptions() {
         Assertions.assertTrue(PaimonRustReaderSelector.isRustVerifiedHdfsBackend(Collections.emptyMap()));
         Assertions.assertTrue(PaimonRustReaderSelector.isRustVerifiedHdfsBackend(
@@ -158,6 +189,34 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertTrue(selector.canRead(split(file("data.parquet", table.schema().id(), null))));
         Assertions.assertFalse(selector.canRead(split(
                 file("data.parquet", table.schema().id(), "s3://external/data.parquet"))));
+    }
+
+    @Test
+    public void recursiveProjectionRequiresNewBackendAndKnownFieldIds() throws Exception {
+        FileStoreTable table = table(fileLocation("recursive-v2"), Collections.emptyMap(),
+                DataTypes.ROW(DataTypes.FIELD(11, "first", DataTypes.INT()),
+                        DataTypes.FIELD(12, "last", DataTypes.STRING())));
+        ConnectorColumnHandle projected = new PaimonColumnHandle("v", 0)
+                .withProjectedFieldIds(new java.util.HashSet<>(Arrays.asList(0, 12)));
+        DataSplit split = split(file("data.parquet", table.schema().id(), null));
+        Assertions.assertFalse(selector(enabledSession(), true, table, Collections.singletonList(projected),
+                Collections.emptyMap(), false, false, false).canRead(split));
+        Assertions.assertTrue(new PaimonRustReaderSelector(enabledSession(), true, true, table,
+                Collections.singletonList(projected), false, false, false, Collections::emptyMap).canRead(split));
+        Assertions.assertTrue(new PaimonRustReaderSelector(enabledSession(), true, true, table,
+                columns(), false, false, true, Collections::emptyMap).canRead(split));
+    }
+
+    @Test
+    public void streamingSplitsStayOnJniEvenWithoutIncrementalHandleOptions() throws Exception {
+        FileStoreTable table = table(fileLocation("streaming-v2"), Collections.emptyMap(), DataTypes.INT());
+        DataSplit streaming = DataSplit.builder().withSnapshot(1).withPartition(BinaryRow.EMPTY_ROW)
+                .withBucket(0).withBucketPath("bucket-0")
+                .withDataFiles(Collections.singletonList(file("data.parquet", table.schema().id(), null)))
+                .isStreaming(true).build();
+        Assertions.assertEquals(PaimonRustReaderReason.INCREMENTAL_READ, new PaimonRustReaderSelector(
+                enabledSession(), true, true, table, columns(), false, false, false,
+                Collections::emptyMap).rejectionReason(streaming));
     }
 
     @Test

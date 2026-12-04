@@ -101,8 +101,9 @@ public class PaimonGlobalIndexScanTest {
             ConnectorSession session = nativeSession();
             List<ConnectorScanRange> control = provider.planScan(session, request(handle, columns).build());
             Assertions.assertFalse(control.isEmpty());
-            Assertions.assertTrue(control.stream().allMatch(range -> "PAIMON_RUST".equals(
-                    range.getProperties().get("paimon.reader_type"))), "the unindexed control must exercise Rust");
+            // These raw files keep Native priority even when the Rust logical reader is enabled.
+            Assertions.assertTrue(control.stream().allMatch(ConnectorScanRange::isNativeReadRange),
+                    "the unindexed raw-file control must remain on Native");
 
             List<Split> initialSplits = table.newReadBuilder().newScan().plan().splits();
             Assertions.assertEquals(1, initialSplits.size());

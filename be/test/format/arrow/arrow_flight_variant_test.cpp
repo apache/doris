@@ -137,6 +137,39 @@ TEST(ArrowFlightVariantTest, NativeReaderPreservesSlicesAndNulls) {
     EXPECT_EQ(assert_cast<const ColumnVariantV2&>(*sliced).get_value_ref(1).get_int(), 42);
 }
 
+TEST(ArrowFlightVariantTest, PaimonReaderPreservesCarrierOrderSlicesAndSqlNull) {
+    auto type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto nulls = ColumnUInt8::create();
+    nulls->get_data().assign({0, 0, 0, 1});
+    auto source = ColumnNullable::create(documents(std::make_shared<DataTypeVariantV2>()),
+                                         std::move(nulls));
+    auto storage = arrow::struct_({arrow::field("value", arrow::binary(), false),
+                                   arrow::field("metadata", arrow::binary(), false)});
+    // Generic writes to this layout must still use the Paimon encoder, while native Parquet
+    // and Flight extension writes retain metadata/value. The reader accepts both on input.
+    auto builder = arrow::MakeBuilder(storage, arrow::default_memory_pool()).ValueOrDie();
+    ASSERT_TRUE(type->get_serde()
+                        ->write_column_to_arrow(*source, nullptr, builder.get(), 0, source->size(),
+                                                cctz::utc_time_zone())
+                        .ok());
+    auto array = builder->Finish().ValueOrDie();
+    auto decoded = type->create_column();
+    auto slice = array->Slice(1, 3);
+    auto status = type->get_serde()->read_column_from_arrow(*decoded, slice.get(), 0, 3,
+                                                            cctz::utc_time_zone());
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& nullable = assert_cast<const ColumnNullable&>(*decoded);
+    EXPECT_FALSE(nullable.is_null_at(0));
+    EXPECT_TRUE(assert_cast<const ColumnVariantV2&>(nullable.get_nested_column())
+                        .get_value_ref(0)
+                        .is_null());
+    EXPECT_FALSE(nullable.is_null_at(1));
+    EXPECT_TRUE(nullable.is_null_at(2));
+    for (size_t row = 0; row < 3; ++row) {
+        EXPECT_EQ(decoded->compare_at(row, row + 1, *source, 1), 0);
+    }
+}
+
 TEST(ArrowFlightVariantTest, NativeReaderRejectsMalformedBytesWithoutAppending) {
     arrow::BinaryBuilder metadata;
     arrow::BinaryBuilder values;
@@ -199,6 +232,20 @@ TEST(ArrowFlightVariantTest, PaimonPreservesNestedVariantProtocol) {
     EXPECT_EQ(values.type()->field(1)->name(), "metadata");
     EXPECT_EQ(array.value_length(0), 2);
     EXPECT_EQ(array.value_length(1), 2);
+    // The same Paimon value/metadata carrier is returned by Rust. Decode through the
+    // nested ARRAY SerDe, including a sliced parent array, rather than JSON round-tripping.
+    auto decoded = type->create_column();
+    auto status_read = type->get_serde()->read_column_from_arrow(*decoded, batch->column(0).get(),
+                                                                 0, 2, cctz::utc_time_zone());
+    ASSERT_TRUE(status_read.ok()) << status_read;
+    EXPECT_EQ(decoded->compare_at(0, 0, *block.get_by_position(0).column, 1), 0);
+    EXPECT_EQ(decoded->compare_at(1, 1, *block.get_by_position(0).column, 1), 0);
+    auto sliced = type->create_column();
+    auto slice = batch->column(0)->Slice(1, 1);
+    status_read = type->get_serde()->read_column_from_arrow(*sliced, slice.get(), 0, 1,
+                                                            cctz::utc_time_zone());
+    ASSERT_TRUE(status_read.ok()) << status_read;
+    EXPECT_EQ(sliced->compare_at(0, 1, *decoded, 1), 0);
 }
 
 TEST(ArrowFlightVariantTest, SchemaMappingAndConstantScalar) {

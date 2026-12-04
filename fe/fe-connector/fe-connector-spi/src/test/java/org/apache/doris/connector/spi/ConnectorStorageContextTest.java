@@ -22,6 +22,7 @@ import org.apache.doris.filesystem.properties.StorageProperties;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.UnaryOperator;
@@ -42,6 +43,13 @@ public class ConnectorStorageContextTest {
         Assertions.assertNotNull(storage, "getStorageProperties() must never return null");
         Assertions.assertTrue(storage.isEmpty(),
                 "default getStorageProperties() must be empty so connectors without storage are unaffected");
+    }
+
+    @Test
+    public void rustStorageBindingRequiresAnEngineService() {
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> ConnectorStorageContext.NOOP.getRustStorageOptions("s3://bucket/t",
+                        Collections.singletonMap("s3.access-key", "table-access"), Collections.emptyMap()));
     }
 
     @Test

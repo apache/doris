@@ -473,6 +473,10 @@ struct TPaimonFileDesc {
     25: optional list<i32> blob_descriptor_field_ids;
     // Query-scoped BLOB resource selected by FE for this split's cache policy.
     26: optional i32 blob_read_source_id;
+    // ID-preserving recursive projection, gated by reader version 2.
+    27: optional string read_type_json;
+    // Current-state audit only; never an incremental/changelog plan.
+    28: optional bool audit_read;
 }
 
 struct TTrinoConnectorFileDesc {

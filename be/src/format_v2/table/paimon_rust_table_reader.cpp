@@ -43,12 +43,17 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
+#include "format/table/paimon/paimon_file_io.h"
 #include "format/table/paimon/paimon_table_descriptor.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/table/paimon_rust_memory.h"
 #include "format_v2/table/paimon_rust_predicate_converter.h"
 #include "runtime/descriptors.h"
 #include "runtime/file_scan_profile.h"
 #include "runtime/runtime_state.h"
+#include "runtime/workload_management/resource_context.h"
+#include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/string_util.h"
 #include "util/timezone_utils.h"
 #include "util/url_coding.h"
@@ -75,6 +80,7 @@ namespace rust_handles {
     };                                            \
     using type##_ptr = std::unique_ptr<paimon_##type, type##_deleter>
 
+PAIMON_OWNED(file_io, paimon_file_io_free);
 PAIMON_OWNED(table, paimon_table_free);
 PAIMON_OWNED(read_builder, paimon_read_builder_free);
 PAIMON_OWNED(plan, paimon_plan_free);
@@ -89,7 +95,6 @@ PAIMON_OWNED(bucket_vector_search_split, paimon_bucket_vector_search_split_free)
 PAIMON_OWNED(vector_scan, paimon_vector_scan_free);
 PAIMON_OWNED(vector_plan, paimon_vector_plan_free);
 PAIMON_OWNED(vector_read, paimon_vector_read_free);
-PAIMON_OWNED(error, paimon_error_free);
 
 #undef PAIMON_OWNED
 
@@ -127,20 +132,6 @@ private:
     paimon_arrow_batch batch_;
 };
 
-// Render a paimon_error into a string. Takes ownership of `err` via RAII so it
-// is freed on every return path. Safe to call with nullptr.
-std::string consume_error(paimon_error* err) {
-    rust_handles::error_ptr owned(err);
-    if (!owned) {
-        return "unknown error";
-    }
-    std::string msg;
-    if (owned->message.data != nullptr && owned->message.len > 0) {
-        msg.assign(reinterpret_cast<const char*>(owned->message.data), owned->message.len);
-    }
-    return "code=" + std::to_string(owned->code) + ", msg=" + msg;
-}
-
 // Render storage option KEYS for diagnostics. Values are never rendered:
 // credential keys arrive under many spellings and cases (AWS_SECRET_KEY,
 // AWS_TOKEN, fs.oss.accessKeySecret, s3.secret-key, ...), and a key-name
@@ -173,8 +164,7 @@ Status configure_vector_query(paimon_vector_search_builder* builder,
     // 3a. Target vector column.
     if (paimon_error* err =
                 paimon_vector_search_builder_with_vector_column(builder, vector.column.c_str())) {
-        return Status::InternalError("paimon-rust set vector column failed: {}",
-                                     consume_error(err));
+        return paimon_rust_error(err, "set vector column failed");
     }
     // Decode the validated FLOAT32 little-endian wire vector.
     const auto& search_vec = vector.query_vector;
@@ -187,12 +177,12 @@ Status configure_vector_query(paimon_vector_search_builder* builder,
     }
     if (paimon_error* err = paimon_vector_search_builder_with_query_vector(
                 builder, query_vector.data(), query_vector.size())) {
-        return Status::InternalError("paimon-rust set query vector failed: {}", consume_error(err));
+        return paimon_rust_error(err, "set query vector failed");
     }
     // FE has folded the offset into the validated positive retrieval limit.
     if (paimon_error* err = paimon_vector_search_builder_with_limit(
                 builder, static_cast<uintptr_t>(vector.top_k))) {
-        return Status::InternalError("paimon-rust set limit failed: {}", consume_error(err));
+        return paimon_rust_error(err, "set limit failed");
     }
     // 3d. Index/search options (refine_factor, ivf.nprobe, "<algo>.metric", ...).
     if (request.__isset.paimon_options && request.paimon_options.__isset.options &&
@@ -204,8 +194,7 @@ Status configure_vector_query(paimon_vector_search_builder* builder,
         }
         if (paimon_error* err = paimon_vector_search_builder_with_options(
                     builder, c_search_options.data(), c_search_options.size())) {
-            return Status::InternalError("paimon-rust set search options failed: {}",
-                                         consume_error(err));
+            return paimon_rust_error(err, "set search options failed");
         }
     }
     return Status::OK();
@@ -259,8 +248,7 @@ Status apply_vector_filter(paimon_vector_search_builder* builder, paimon_table* 
         if (predicate != nullptr) {
             // with_filter consumes the predicate on every path.
             if (paimon_error* err = paimon_vector_search_builder_with_filter(builder, predicate)) {
-                return Status::InternalError("paimon-rust set vector filter failed: {}",
-                                             consume_error(err));
+                return paimon_rust_error(err, "set vector filter failed");
             }
             LOG(INFO) << "paimon-rust vector search: applied residual filter";
         }
@@ -277,22 +265,19 @@ Status read_vector_bucket(paimon_vector_search_builder* builder, const std::stri
             paimon_bucket_vector_search_split_deserialize(
                     reinterpret_cast<const uint8_t*>(split_bytes.data()), split_bytes.size());
     if (split_result.error != nullptr) {
-        return Status::InternalError("paimon-rust deserialize vector split failed: {}",
-                                     consume_error(split_result.error));
+        return paimon_rust_error(split_result.error, "deserialize vector split failed");
     }
     rust_handles::bucket_vector_search_split_ptr split(split_result.split);
 
     paimon_result_vector_scan scan_result = paimon_vector_search_builder_new_scan(builder);
     if (scan_result.error != nullptr) {
-        return Status::InternalError("paimon-rust new vector scan failed: {}",
-                                     consume_error(scan_result.error));
+        return paimon_rust_error(scan_result.error, "new vector scan failed");
     }
     rust_handles::vector_scan_ptr scan(scan_result.scan);
 
     paimon_result_vector_read read_result = paimon_vector_search_builder_new_read(builder);
     if (read_result.error != nullptr) {
-        return Status::InternalError("paimon-rust new vector read failed: {}",
-                                     consume_error(read_result.error));
+        return paimon_rust_error(read_result.error, "new vector read failed");
     }
     rust_handles::vector_read_ptr read(read_result.read);
 
@@ -303,15 +288,13 @@ Status read_vector_bucket(paimon_vector_search_builder* builder, const std::stri
     paimon_result_vector_plan plan_result =
             paimon_vector_scan_plan_from_bucket_splits(scan.get(), splits, 1);
     if (plan_result.error != nullptr) {
-        return Status::InternalError("paimon-rust build vector plan failed: {}",
-                                     consume_error(plan_result.error));
+        return paimon_rust_error(plan_result.error, "build vector plan failed");
     }
     rust_handles::vector_plan_ptr plan(plan_result.plan);
 
     paimon_result_record_batch_reader rdr_res = paimon_vector_read_read(read.get(), plan.get());
     if (rdr_res.error != nullptr) {
-        return Status::InternalError("paimon-rust vector search read failed: {}",
-                                     consume_error(rdr_res.error));
+        return paimon_rust_error(rdr_res.error, "vector search read failed");
     }
     output->reset(rdr_res.reader);
     return Status::OK();
@@ -324,6 +307,7 @@ Status read_vector_bucket(paimon_vector_search_builder* builder, const std::stri
 // reader depends on the whole pipeline above it. So the table MUST be declared
 // first (destroyed last) and the record batch reader last.
 struct PaimonRustTableReader::PaimonHandles {
+    rust_handles::file_io_ptr file_io;
     rust_handles::table_ptr table;
     rust_handles::read_builder_ptr read_builder;
     rust_handles::plan_ptr plan;
@@ -333,7 +317,10 @@ struct PaimonRustTableReader::PaimonHandles {
 
 PaimonRustTableReader::PaimonRustTableReader() = default;
 
-PaimonRustTableReader::~PaimonRustTableReader() = default;
+PaimonRustTableReader::~PaimonRustTableReader() {
+    _close_split_reader();
+    _close_table();
+}
 
 Status PaimonRustTableReader::init(format::TableReadOptions&& options) {
     RETURN_IF_ERROR(format::TableReaderRuntime::init(std::move(options)));
@@ -383,6 +370,18 @@ Status PaimonRustTableReader::init(format::TableReadOptions&& options) {
 }
 
 Status PaimonRustTableReader::prepare_split(const format::SplitReadOptions& options) {
+    bool prepared = false;
+    Defer cleanup {[&] {
+        if (!prepared) {
+            _close_split_reader();
+        }
+    }};
+    auto status = _prepare_split_impl(options);
+    prepared = status.ok();
+    return status;
+}
+
+Status PaimonRustTableReader::_prepare_split_impl(const format::SplitReadOptions& options) {
     // EOF belongs to the previous split. Keep it set after closing that split so repeated reads
     // are idempotent, and clear it only when a new split is explicitly prepared.
     _close_split_reader();
@@ -393,6 +392,7 @@ Status PaimonRustTableReader::prepare_split(const format::SplitReadOptions& opti
         // No rust pipeline is opened; get_block emits the synthetic count rows.
         return Status::OK();
     }
+    RETURN_IF_CANCELLED(_runtime_state);
     RETURN_IF_ERROR(_validate_rust_split(options.current_range));
     {
         SCOPED_TIMER(_profile.total_timer);
@@ -409,6 +409,20 @@ Status PaimonRustTableReader::get_block(Block* block, bool* eos) {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.exec_timer);
     SCOPED_TIMER(_rust_total_time);
+    bool keep_split = false;
+    // A Status or a thrown Arrow/SerDe allocation/conversion failure must release the imported
+    // batch before the pipeline and its admission credit, in this same call.
+    Defer cleanup {[&] {
+        if (!keep_split) {
+            _close_split_reader();
+        }
+    }};
+    auto status = _get_block_impl(block, eos);
+    keep_split = status.ok() && !*eos;
+    return status;
+}
+
+Status PaimonRustTableReader::_get_block_impl(Block* block, bool* eos) {
     DORIS_CHECK(block != nullptr);
     DORIS_CHECK(eos != nullptr);
     DORIS_CHECK(block->columns() == _projected_columns.size());
@@ -429,6 +443,7 @@ Status PaimonRustTableReader::get_block(Block* block, bool* eos) {
     }
 
     while (true) {
+        RETURN_IF_CANCELLED(_runtime_state);
         // Mirror the base NativeTableReader cancellation contract so a cancelled query does not
         // drain the whole split.
         if (_io_ctx != nullptr && _io_ctx->should_stop) {
@@ -439,57 +454,89 @@ Status PaimonRustTableReader::get_block(Block* block, bool* eos) {
         }
 
         if (!_pending_record_batch) {
-            paimon_result_next_batch next;
-            {
-                SCOPED_TIMER(_rust_read_batch_time);
-                next = paimon_record_batch_reader_next(_handles->reader.get());
-            }
-            if (next.error != nullptr) {
-                return Status::InternalError("paimon-rust read batch failed: {}",
-                                             consume_error(next.error));
-            }
-            // End of stream: both pointers are null.
-            if (next.batch.array == nullptr && next.batch.schema == nullptr) {
-                _split_eof = true;
-                _close_split_reader();
+            RETURN_IF_ERROR(_read_next_batch());
+            if (_split_eof) {
                 *eos = true;
                 return Status::OK();
             }
-
-            // RAII: the batch's Arrow release callbacks + container free run when
-            // `batch` leaves this scope, including on any early return.
-            ArrowBatch batch(next.batch);
-            arrow::Result<std::shared_ptr<arrow::RecordBatch>> import_result =
-                    arrow::ImportRecordBatch(batch.array(), batch.schema());
-            if (!import_result.ok()) {
-                return Status::InternalError("failed to import paimon-rust arrow batch: {}",
-                                             import_result.status().message());
-            }
-            _pending_record_batch = std::move(import_result).ValueUnsafe();
-            _pending_record_batch_offset = 0;
             if (_pending_record_batch->num_rows() == 0) {
-                _pending_record_batch.reset();
+                _release_pending_batch();
                 continue;
             }
         }
 
-        const size_t batch_size = static_cast<size_t>(
-                _batch_size > 0 ? _batch_size : std::max(1, _runtime_state->batch_size()));
-        const size_t remaining = static_cast<size_t>(_pending_record_batch->num_rows()) -
-                                 _pending_record_batch_offset;
-        const size_t rows = std::min(batch_size, remaining);
-        RETURN_IF_ERROR(_fill_block_from_record_batch(_pending_record_batch, block,
-                                                      _pending_record_batch_offset, rows));
-        _pending_record_batch_offset += rows;
-        if (_pending_record_batch_offset ==
-            static_cast<size_t>(_pending_record_batch->num_rows())) {
-            _pending_record_batch.reset();
-            _pending_record_batch_offset = 0;
-        }
-        _record_scan_rows(rows);
+        RETURN_IF_ERROR(_convert_pending_batch(block));
         *eos = false;
         return Status::OK();
     }
+}
+
+Status PaimonRustTableReader::_read_next_batch() {
+    paimon_result_next_batch next;
+    {
+        SCOPED_TIMER(_rust_read_batch_time);
+        next = paimon_record_batch_reader_next(_handles->reader.get());
+    }
+    _memory_budget->sample_sdk();
+    if (next.error != nullptr) {
+        return _memory_budget->sdk_error(next.error, "read batch");
+    }
+    // End of stream: both pointers are null.
+    if (next.batch.array == nullptr && next.batch.schema == nullptr) {
+        _split_eof = true;
+        return Status::OK();
+    }
+
+    // RAII: the batch's Arrow release callbacks + container free run when
+    // `batch` leaves this scope, including on any early return.
+    ArrowBatch batch(next.batch);
+    // Fault-injection boundaries exercise real foreign-buffer ownership before import
+    // and after retention, including a thrown conversion/allocation failure.
+    DBUG_EXECUTE_IF("PaimonRustTableReader.before_arrow_import", {
+        Status injected;
+        DBUG_RUN_CALLBACK(&injected);
+        RETURN_IF_ERROR(injected);
+    });
+    // next is synchronous and has no cancellation handle. Observe cancellation before
+    // importing/converting its output; local Arrow RAII runs before the outer cleanup.
+    RETURN_IF_CANCELLED(_runtime_state);
+    if (_io_ctx != nullptr && _io_ctx->should_stop) {
+        _split_eof = true;
+        return Status::OK();
+    }
+    arrow::Result<std::shared_ptr<arrow::RecordBatch>> import_result =
+            arrow::ImportRecordBatch(batch.array(), batch.schema());
+    if (!import_result.ok()) {
+        return Status::InternalError("failed to import paimon-rust arrow batch: {}",
+                                     import_result.status().message());
+    }
+    auto imported = std::move(import_result).ValueUnsafe();
+    RETURN_IF_ERROR(_memory_budget->retain_pending(*imported));
+    _pending_record_batch = std::move(imported);
+    _pending_record_batch_offset = 0;
+    return Status::OK();
+}
+
+Status PaimonRustTableReader::_convert_pending_batch(Block* block) {
+    const size_t batch_size =
+            _batch_size > 0 ? _batch_size
+                            : static_cast<size_t>(std::max(1, _runtime_state->batch_size()));
+    const size_t remaining =
+            static_cast<size_t>(_pending_record_batch->num_rows()) - _pending_record_batch_offset;
+    const size_t rows = std::min(batch_size, remaining);
+    DBUG_EXECUTE_IF("PaimonRustTableReader.before_arrow_conversion", {
+        Status injected;
+        DBUG_RUN_CALLBACK(&injected);
+        RETURN_IF_ERROR(injected);
+    });
+    RETURN_IF_ERROR(_fill_block_from_record_batch(_pending_record_batch, block,
+                                                  _pending_record_batch_offset, rows));
+    _pending_record_batch_offset += rows;
+    if (std::cmp_equal(_pending_record_batch_offset, _pending_record_batch->num_rows())) {
+        _release_pending_batch();
+    }
+    _record_scan_rows(rows);
+    return Status::OK();
 }
 
 Status PaimonRustTableReader::abort_split() {
@@ -531,6 +578,9 @@ Status PaimonRustTableReader::_validate_rust_split(const TFileRangeDesc& range) 
                 "invalid reader_type for paimon rust reader, possibly caused by FE/BE protocol "
                 "mismatch");
     }
+    if (params.audit_read && !params.__isset.read_type_json) {
+        return Status::InvalidArgument("paimon-rust audit read requires a user-column read type");
+    }
     // Vector (ANN) mode: the payload is the serialized BucketVectorSearchSplit, and
     // paimon_split is deliberately an empty string (FE avoids serializing the same
     // DataSplit twice on the wire). An empty-but-set paimon_split therefore also
@@ -538,6 +588,10 @@ Status PaimonRustTableReader::_validate_rust_split(const TFileRangeDesc& range) 
     // point the reader at the wrong field when the real gap is the vector payload.
     if (params.__isset.vector_payload ||
         (params.__isset.paimon_split && params.paimon_split.empty())) {
+        if (params.audit_read || params.__isset.read_type_json) {
+            return Status::InvalidArgument(
+                    "paimon-rust vector payload cannot carry an audit or recursive read type");
+        }
         if (!params.__isset.vector_payload) {
             return Status::InternalError(
                     "missing vector_payload for paimon rust vector reader, possibly caused by "
@@ -651,20 +705,37 @@ Status PaimonRustTableReader::_open_table() {
     if (!_handles || !_handles->table || _opened_table_key != opened_table_key) {
         _close_table();
         _handles = std::make_unique<PaimonHandles>();
+    }
+    _memory_budget = std::make_unique<PaimonRustMemoryBudget>(_runtime_state->query_mem_tracker(),
+                                                              _scanner_profile);
+    RETURN_IF_ERROR(_memory_budget->acquire());
+    if (!_handles->table) {
         LOG(INFO) << "paimon-rust opening pinned table: db=" << descriptor.database_name
                   << " table=" << descriptor.table_name << " path=" << descriptor.table_path
                   << " branch=" << descriptor.branch << " storage_options=["
                   << format_options(descriptor.storage_options) << "]";
-        auto tbl_res = doris::paimon::open_table_from_descriptor(descriptor);
+        auto resources = ResourceContext::create_shared();
+        resources->memory_context()->set_mem_tracker(_runtime_state->query_mem_tracker());
+        resources->task_controller()->set_task_id(_runtime_state->query_id());
+        // Scoped cache-write limiters belong to QueryContext and cannot be borrowed by
+        // callbacks outliving it. Those queries, and explicit bypasses, retain plain FileIO.
+        const bool use_cache = _io_ctx != nullptr && _io_ctx->read_file_cache &&
+                               !_io_ctx->is_disposable &&
+                               _io_ctx->remote_scan_cache_write_limiter == nullptr;
+        auto io_result = doris::paimon::create_file_io(descriptor, std::move(resources),
+                                                       _runtime_state->query_id(), use_cache);
+        if (io_result.error != nullptr) {
+            return _memory_budget->sdk_error(io_result.error, "create FileIO");
+        }
+        _handles->file_io.reset(io_result.file_io);
+        auto tbl_res =
+                doris::paimon::open_table_from_descriptor(descriptor, _handles->file_io.get());
         if (tbl_res.error != nullptr) {
-            return Status::InternalError(
-                    "paimon-rust table_from_schema_json failed: db={} table={} err={}",
-                    descriptor.database_name, descriptor.table_name, consume_error(tbl_res.error));
+            return _memory_budget->sdk_error(tbl_res.error, "table_from_schema_json");
         }
         _handles->table.reset(tbl_res.table);
         _opened_table_key = std::move(opened_table_key);
     }
-
     return Status::OK();
 }
 
@@ -676,48 +747,58 @@ Status PaimonRustTableReader::_open_split_reader() {
     // filesystem IO) when it is missing or malformed.
     std::string split_bytes;
     RETURN_IF_ERROR(_decode_split_bytes(&split_bytes));
-
     RETURN_IF_ERROR(_open_table());
 
-    // Bound Rust Arrow batches to the scanner's adaptive probe before materializing a block.
+    // Row granularity does not bound bytes. SDK reservations and imported-output estimates
+    // enforce the supported parts of memory admission separately.
     const auto batch_size = std::to_string(
             _batch_size > 0 ? _batch_size : std::max(1, _runtime_state->batch_size()));
     const paimon_option batch_option {"read.batch-size", batch_size.c_str()};
     paimon_result_read_builder rb_res =
             paimon_table_new_read_builder_with_options(_handles->table.get(), &batch_option, 1);
     if (rb_res.error != nullptr) {
-        return Status::InternalError("paimon-rust new read builder failed: {}",
-                                     consume_error(rb_res.error));
+        return _memory_budget->sdk_error(rb_res.error, "new read builder");
     }
     _handles->read_builder.reset(rb_res.read_builder);
+    if (auto* error = paimon_read_builder_with_resources(_handles->read_builder.get(),
+                                                         _memory_budget->sdk_context())) {
+        return _memory_budget->sdk_error(error, "bind resource context");
+    }
 
     // Fold column casing on the Rust side so FE-normalized lowercase names
     // resolve against tables with mixed-case column definitions.
     if (paimon_error* case_err =
                 paimon_read_builder_with_case_sensitive(_handles->read_builder.get(), false)) {
-        return Status::InternalError("paimon-rust set case_sensitive failed: {}",
-                                     consume_error(case_err));
+        return _memory_budget->sdk_error(case_err, "set case_sensitive");
     }
 
-    // Partition keys are excluded: they are materialized from split metadata
-    // (see _fill_non_arrow_columns), and paimon-rust does not emit them.
-    auto read_columns = _build_read_columns();
-    auto projection = c_projection(read_columns);
-    if (paimon_error* proj_err = paimon_read_builder_with_projection(_handles->read_builder.get(),
-                                                                     projection.data())) {
-        return Status::InternalError("paimon-rust set projection failed: {}",
-                                     consume_error(proj_err));
+    const auto& paimon_params = _current_range.table_format_params.paimon_params;
+    if (paimon_params.__isset.read_type_json) {
+        if (auto* error = paimon_read_builder_with_read_type_json(
+                    _handles->read_builder.get(), paimon_params.read_type_json.c_str())) {
+            return _memory_budget->sdk_error(error, "set recursive read type");
+        }
+    } else {
+        // Partition keys are materialized from split metadata outside the Arrow stream.
+        auto read_columns = _build_read_columns();
+        auto projection = c_projection(read_columns);
+        if (auto* error = paimon_read_builder_with_projection(_handles->read_builder.get(),
+                                                              projection.data())) {
+            return _memory_budget->sdk_error(error, "set projection");
+        }
     }
 
-    // Convert the scanner conjuncts into a paimon-rust filter and apply it.
-    RETURN_IF_ERROR(_apply_predicate());
+    // Audit adds system columns ahead of table fields. Doris evaluates all its predicates
+    // locally; treating those slot ordinals as base-table ordinals could filter the wrong field.
+    if (!paimon_params.audit_read) {
+        RETURN_IF_ERROR(_apply_predicate());
+    }
 
     // Read only the FE-planned split, using Paimon's shared DataSplit serialization.
     paimon_result_plan plan_res = paimon_plan_from_split_bytes(
             reinterpret_cast<const uint8_t*>(split_bytes.data()), split_bytes.size());
     if (plan_res.error != nullptr) {
-        return Status::InternalError("paimon-rust build plan failed: {}",
-                                     consume_error(plan_res.error));
+        return _memory_budget->sdk_error(plan_res.error, "build plan");
     }
     _handles->plan.reset(plan_res.plan);
 
@@ -733,17 +814,21 @@ Status PaimonRustTableReader::_open_split_reader() {
 Status PaimonRustTableReader::_open_arrow_reader(size_t num_splits) {
     // 6. Open the arrow stream over the plan.
     paimon_result_new_read read_res = paimon_read_builder_new_read(_handles->read_builder.get());
+    _memory_budget->sample_sdk();
     if (read_res.error != nullptr) {
-        return Status::InternalError("paimon-rust new read failed: {}",
-                                     consume_error(read_res.error));
+        return _memory_budget->sdk_error(read_res.error, "new read");
     }
     _handles->table_read.reset(read_res.read);
 
-    paimon_result_record_batch_reader rdr_res = paimon_table_read_to_arrow(
-            _handles->table_read.get(), _handles->plan.get(), /*offset=*/0, /*length=*/num_splits);
+    const bool audit = _current_range.table_format_params.paimon_params.audit_read;
+    paimon_result_record_batch_reader rdr_res =
+            audit ? paimon_table_read_to_audit_log_arrow(_handles->table_read.get(),
+                                                         _handles->plan.get(), 0, num_splits)
+                  : paimon_table_read_to_arrow(_handles->table_read.get(), _handles->plan.get(), 0,
+                                               num_splits);
+    _memory_budget->sample_sdk();
     if (rdr_res.error != nullptr) {
-        return Status::InternalError("paimon-rust open arrow reader failed: {}",
-                                     consume_error(rdr_res.error));
+        return _memory_budget->sdk_error(rdr_res.error, "open arrow reader");
     }
     _handles->reader.reset(rdr_res.reader);
     return Status::OK();
@@ -783,6 +868,8 @@ Status PaimonRustTableReader::_open_vector_split_reader(const TFileRangeDesc& ra
     // options carry storage credentials to the FileIO.
     RETURN_IF_ERROR(_open_table());
 
+    // The C API has no vector-builder resource-context binding. Admission and imported Arrow
+    // output share the reader budget here; vector-search SDK allocations remain untracked.
     // 3. Build and configure the vector-search builder. No read.batch-size here,
     // unlike the batch path (_open_split_reader): paimon-rust's PK vector readers
     // construct their DataFileReaders without with_batch_size, so a
@@ -794,8 +881,7 @@ Status PaimonRustTableReader::_open_vector_split_reader(const TFileRangeDesc& ra
     paimon_result_vector_search_builder vb_res =
             paimon_table_new_vector_search_builder(_handles->table.get());
     if (vb_res.error != nullptr) {
-        return Status::InternalError("paimon-rust new vector search builder failed: {}",
-                                     consume_error(vb_res.error));
+        return paimon_rust_error(vb_res.error, "new vector search builder failed");
     }
     rust_handles::vector_search_builder_ptr vb(vb_res.builder);
 
@@ -811,8 +897,7 @@ Status PaimonRustTableReader::_open_vector_split_reader(const TFileRangeDesc& ra
               << "' produced by the reader)";
     if (paimon_error* err =
                 paimon_vector_search_builder_with_projection(vb.get(), projection.data())) {
-        return Status::InternalError("paimon-rust set vector projection failed: {}",
-                                     consume_error(err));
+        return paimon_rust_error(err, "set vector projection failed");
     }
 
     // FE admits only supported table modes and complete candidate predicates. A TVF
@@ -982,9 +1067,20 @@ void PaimonRustTableReader::_convert_score_to_distance(Block* block, uint32_t bl
     column_with_type.column = std::move(column);
 }
 
-void PaimonRustTableReader::_close_split_reader() {
+void PaimonRustTableReader::_release_pending_batch() {
     _pending_record_batch.reset();
     _pending_record_batch_offset = 0;
+    if (_memory_budget) {
+        _memory_budget->release_pending();
+        // Credit admission or context creation can fail before a SDK handle exists.
+        if (_memory_budget->sdk_context() != nullptr) {
+            _memory_budget->sample_sdk();
+        }
+    }
+}
+
+void PaimonRustTableReader::_close_split_reader() {
+    _release_pending_batch();
     if (!_handles) {
         return;
     }
@@ -993,6 +1089,7 @@ void PaimonRustTableReader::_close_split_reader() {
     _handles->table_read.reset();
     _handles->plan.reset();
     _handles->read_builder.reset();
+    _memory_budget.reset();
 }
 
 void PaimonRustTableReader::_close_table() {
@@ -1001,6 +1098,7 @@ void PaimonRustTableReader::_close_table() {
     }
     _close_split_reader();
     _handles->table.reset();
+    _handles->file_io.reset();
     _opened_table_key.reset();
 }
 
@@ -1045,7 +1143,7 @@ Status PaimonRustTableReader::_apply_predicate() {
     // the builder) on every path, so we must not free it here.
     if (paimon_error* err =
                 paimon_read_builder_with_filter(_handles->read_builder.get(), predicate)) {
-        return Status::InternalError("paimon-rust apply filter failed: {}", consume_error(err));
+        return _memory_budget->sdk_error(err, "apply filter");
     }
     // Count application only after the C API accepts the filter; reader timers
     // alone cannot distinguish pushdown from Doris residual-only execution.
@@ -1221,7 +1319,7 @@ Status PaimonRustTableReader::_truncate_char_or_varchar_columns(Block* block) {
 Status PaimonRustTableReader::_fill_non_arrow_columns(
         Block* block, size_t rows, const std::unordered_set<size_t>& materialized_indices) {
     for (size_t idx = 0; idx < _projected_columns.size(); ++idx) {
-        if (materialized_indices.count(idx) != 0) {
+        if (materialized_indices.contains(idx)) {
             continue;
         }
         const auto& column = _projected_columns[idx];

@@ -39,6 +39,42 @@ import java.util.List;
 
 class BackendCapabilityWireCompatibilityTest {
     @Test
+    void rustWriterCapabilityUsesIndependentOptionalField() throws Exception {
+        Assertions.assertEquals("supports_paimon_rust_writer", TBackendInfo._Fields.findByThriftId(16).getFieldName());
+        Assertions.assertEquals(TType.BOOL,
+                TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(16)).valueMetaData.type);
+        for (TProtocolFactory factory : protocols()) {
+            for (boolean writer : new boolean[] {false, true}) {
+                TBackendInfo original = new TBackendInfo(1, 2).setSupportsPaimonRustWriter(writer);
+                TBackendInfo decoded = new TBackendInfo();
+                new TDeserializer(factory).deserialize(decoded, new TSerializer(factory).serialize(original));
+                Assertions.assertTrue(decoded.isSetSupportsPaimonRustWriter());
+                Assertions.assertEquals(writer, decoded.isSupportsPaimonRustWriter());
+                Assertions.assertFalse(decoded.isSetSupportsLanceApproxMode());
+                Assertions.assertFalse(decoded.isSetNativeFileEncryptionVersion());
+                Assertions.assertFalse(decoded.isSetSupportsNativeAvroReader());
+            }
+        }
+    }
+
+    @Test
+    void readerV2UsesAnIndependentOptionalIntegerVersion() throws Exception {
+        Assertions.assertEquals("paimon_rust_reader_version", TBackendInfo._Fields.findByThriftId(17).getFieldName());
+        Assertions.assertEquals(TType.I32,
+                TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(17)).valueMetaData.type);
+        for (TProtocolFactory factory : protocols()) {
+            for (int version : new int[] {0, 1, 2, 99}) {
+                TBackendInfo input = new TBackendInfo(1, 2).setPaimonRustReaderVersion(version);
+                TBackendInfo output = new TBackendInfo();
+                new TDeserializer(factory).deserialize(output, new TSerializer(factory).serialize(input));
+                Assertions.assertEquals(version, output.getPaimonRustReaderVersion());
+                Assertions.assertFalse(output.isSetSupportsPaimonRustWriter());
+                Assertions.assertFalse(output.isSetSupportsPaimonRustReader());
+            }
+        }
+    }
+
+    @Test
     void masterCapabilityFieldIdsKeepIndependentMeanings() {
         Assertions.assertEquals("supports_lance_approx_mode", TBackendInfo._Fields.findByThriftId(13).getFieldName());
         Assertions.assertEquals("native_file_encryption_version", TBackendInfo._Fields.findByThriftId(14).getFieldName());
@@ -144,6 +180,7 @@ class BackendCapabilityWireCompatibilityTest {
             new TDeserializer(factory).deserialize(decoded, Arrays.copyOf(bytes.getArray(), bytes.length()));
             Assertions.assertFalse(decoded.isSetNativeFileEncryptionVersion());
             Assertions.assertFalse(decoded.isSetSupportsNativeAvroReader());
+            Assertions.assertFalse(decoded.isSetSupportsPaimonRustWriter());
         }
     }
 

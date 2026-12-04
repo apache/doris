@@ -71,6 +71,7 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
     static final int MIN_BE_EXEC_VERSION = 16;
 
     private static final String LEGACY_BE_REJECTION_MARKER = "Paimon table descriptor required: upgrade the BE";
+    static final String BACKEND_CAPABILITY = "paimon-rust-writer";
     static final String ENABLE_RUST_WRITER = "enable_paimon_rust_writer";
     // Must match paimon-rust's upstream CommitMessage serializer.
     static final int RUST_COMMIT_VERSION = 14;
@@ -166,13 +167,15 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
 
         TPaimonTableSink sink = new TPaimonTableSink();
         List<String> columns = outputColumnNames(handle);
-        Map<String, String> storageOptions = new LinkedHashMap<>(binding.getHadoopConfig());
-        for (StorageProperties storage : context.getStorageContext().getStorageProperties()) {
-            storage.toBackendProperties().ifPresent(properties -> storageOptions.putAll(properties.toMap()));
-        }
-        storageOptions.putAll(table.options());
+        Map<String, String> storageOptions = context.getStorageContext().getRustStorageOptions(
+                table.location().toString(), table.options(),
+                context.getStorageContext().vendStorageCredentials(PaimonScanPlanProvider.extractVendedToken(table)));
         TPaimonWriteMode mode = writeMode(handle);
         Optional<String> fallbackReason = rustWriterFallbackReason(session, table, columns, storageOptions, mode);
+        if (fallbackReason.isEmpty() && !handle.allBackendsSupport(BACKEND_CAPABILITY)) {
+            // A rolling upgrade can contain readers but no Rust writer on one or more eligible BEs.
+            fallbackReason = Optional.of("backend_capability");
+        }
         boolean rust = fallbackReason.isEmpty();
         sink.setSerializedTable(LEGACY_BE_REJECTION_MARKER);
         sink.setTableDesc(binding.getTableDescriptor(storageOptions, rust));

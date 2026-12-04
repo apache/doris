@@ -132,15 +132,14 @@ public final class PaimonRustWriteSupport {
         if (!scheme.equals("s3")) {
             return Optional.of("unsupported_filesystem");
         }
-        Map<String, String> normalized = PaimonTableDescriptor.normalizeStorage(
-                table.location().toString(), storageOptions);
+        // fe-filesystem supplies the effective runtime options after typed binding and layering.
         // Refreshable credentials and ambient SDK provider chains require separate integration.
-        boolean supported = !normalized.containsKey("AWS_ROLE_ARN")
-                && !normalized.containsKey("s3.assumed.role.arn")
-                && !normalized.containsKey("fs.s3a.assumed.role.arn")
-                && StringUtils.isNotBlank(normalized.get("s3.access-key"))
-                && StringUtils.isNotBlank(normalized.get("s3.secret-key"))
-                && StringUtils.isNotBlank(normalized.get("s3.region"));
+        boolean supported = !storageOptions.containsKey("AWS_ROLE_ARN")
+                && !storageOptions.containsKey("s3.assumed.role.arn")
+                && !storageOptions.containsKey("fs.s3a.assumed.role.arn")
+                && StringUtils.isNotBlank(storageOptions.get("s3.access-key"))
+                && StringUtils.isNotBlank(storageOptions.get("s3.secret-key"))
+                && StringUtils.isNotBlank(storageOptions.get("s3.region"));
         return supported ? Optional.empty() : Optional.of("s3_credentials_or_region");
     }
 }

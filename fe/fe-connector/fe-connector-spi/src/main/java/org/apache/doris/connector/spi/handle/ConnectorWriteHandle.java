@@ -149,6 +149,16 @@ public interface ConnectorWriteHandle {
         return true;
     }
 
+    /** Capabilities advertised by every backend eligible to execute this write; unknown defaults to empty. */
+    default Set<String> getBackendCapabilities() {
+        return Collections.emptySet();
+    }
+
+    /** Unknown or mixed fleets cannot use a backend-specific writer. */
+    default boolean allBackendsSupport(String capability) {
+        return getBackendCapabilities().contains(capability);
+    }
+
     /**
      * Query-wide backend execution version selected by the engine for compatibility checks. Offline and
      * third-party handle implementations default to the newest-capability side of any fence.

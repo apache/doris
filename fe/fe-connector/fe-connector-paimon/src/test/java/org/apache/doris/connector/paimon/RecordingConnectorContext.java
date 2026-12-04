@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.filesystem.FileSystem;
+import org.apache.doris.filesystem.properties.RustStorageProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
 import java.util.Collections;
@@ -48,6 +49,15 @@ final class RecordingConnectorContext implements ConnectorContext, ConnectorStor
     @Override
     public ConnectorStorageContext getStorageContext() {
         return this;
+    }
+
+    int rustStorageOptionsCount;
+
+    @Override
+    public Map<String, String> getRustStorageOptions(String location, Map<String, String> tableOptions,
+            Map<String, String> credentials) {
+        rustStorageOptionsCount++;
+        return RustStorageProperties.toPaimonOptions(location, getStorageProperties());
     }
 
     int authCount;

@@ -19,6 +19,8 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 
@@ -33,15 +35,17 @@ public class PaimonColumnHandle implements ConnectorColumnHandle {
     private final String name;
     private final int fieldIndex;
     private final boolean nestedProjection;
+    private final Set<Integer> projectedFieldIds;
 
     public PaimonColumnHandle(String name, int fieldIndex) {
-        this(name, fieldIndex, false);
+        this(name, fieldIndex, false, Collections.emptySet());
     }
 
-    private PaimonColumnHandle(String name, int fieldIndex, boolean nestedProjection) {
+    private PaimonColumnHandle(String name, int fieldIndex, boolean nestedProjection, Set<Integer> fieldIds) {
         this.name = Objects.requireNonNull(name, "name");
         this.fieldIndex = fieldIndex;
         this.nestedProjection = nestedProjection;
+        this.projectedFieldIds = Collections.unmodifiableSet(new HashSet<>(fieldIds));
     }
 
     public String getName() {
@@ -60,9 +64,13 @@ public class PaimonColumnHandle implements ConnectorColumnHandle {
         return nestedProjection;
     }
 
+    public Set<Integer> getProjectedFieldIds() {
+        return projectedFieldIds;
+    }
+
     @Override
     public ConnectorColumnHandle withProjectedFieldIds(Set<Integer> fieldIds) {
-        return new PaimonColumnHandle(name, fieldIndex, true);
+        return new PaimonColumnHandle(name, fieldIndex, true, fieldIds);
     }
 
     @Override

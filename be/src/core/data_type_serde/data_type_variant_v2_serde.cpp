@@ -567,7 +567,15 @@ Status DataTypeVariantV2SerDe::read_column_from_arrow(IColumn& column, const arr
         return Status::InvalidArgument("Invalid native Variant Arrow row range [{}, {})", start,
                                        end);
     }
-    if (!is_native_arrow_type(*array->type())) {
+    // Accept Paimon's value/metadata layout only on input. Native writer dispatch also uses
+    // is_native_arrow_type and must keep selecting its existing metadata-first encoder.
+    const auto& type = *array->type();
+    const bool paimon_layout = type.id() == arrow::Type::STRUCT && type.num_fields() == 2 &&
+                               type.field(0)->name() == "value" &&
+                               type.field(1)->name() == "metadata" &&
+                               type.field(0)->type()->id() == arrow::Type::BINARY &&
+                               type.field(1)->type()->id() == arrow::Type::BINARY;
+    if (!is_native_arrow_type(type) && !paimon_layout) {
         return Status::InvalidArgument("Expected native Variant Arrow storage, got {}",
                                        array->type()->ToString());
     }
@@ -584,8 +592,13 @@ Status DataTypeVariantV2SerDe::read_column_from_arrow(IColumn& column, const arr
                                            validation.ToString());
         }
         const auto& storage = assert_cast<const arrow::StructArray&>(*slice);
-        const auto& metadata = assert_cast<const arrow::BinaryArray&>(*storage.field(0));
-        const auto& values = assert_cast<const arrow::BinaryArray&>(*storage.field(1));
+        // Iceberg emits metadata/value; Paimon emits value/metadata. Bind by the validated
+        // child names so both carriers preserve the same canonical payload, including nested reads.
+        const auto& structure = static_cast<const arrow::StructType&>(*storage.type());
+        const auto& metadata = assert_cast<const arrow::BinaryArray&>(
+                *storage.field(structure.GetFieldIndex("metadata")));
+        const auto& values = assert_cast<const arrow::BinaryArray&>(
+                *storage.field(structure.GetFieldIndex("value")));
         // A driver supplies untrusted bytes. Validate into a temporary batch before mutating
         // the destination, and copy buffers so the column survives Arrow batch release.
         VariantBatchBuilder decoded;

@@ -603,6 +603,5 @@ struct TPaimonTableDesc {
     4: optional string table_name
     5: optional string branch
     6: optional map<string, string> storage_options
-    // Field 7 was commit_message_version; commit protocol belongs to the sink.
     8: optional TPaimonCatalogContext catalog_context
 }
