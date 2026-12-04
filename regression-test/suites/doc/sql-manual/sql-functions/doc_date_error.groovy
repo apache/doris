@@ -19,11 +19,11 @@ suite("doc_date_error") {
     // CURRENT_TIMESTAMP scale out of range
     test {
         sql """select CURRENT_TIMESTAMP(-1);"""
-        exception "Scale of Datetime/Time must between 0 and 6. Scale was set to: -1"
+        exception "Precision of NOW must be between 0 and 6. Precision was set to: -1"
     }
     test {
         sql """select CURRENT_TIMESTAMP(7);"""
-        exception "Scale of Datetime/Time must between 0 and 6. Scale was set to: 7"
+        exception "Precision of NOW must be between 0 and 6. Precision was set to: 7"
     }
 
     // Result not in valid date range [0000,9999]
@@ -188,11 +188,11 @@ suite("doc_date_error") {
     // LOCALTIME scale out of range
     test {
         sql """select LOCALTIME(-1);"""
-        exception "Scale of Datetime/Time must between 0 and 6. Scale was set to: -1"
+        exception "Precision of NOW must be between 0 and 6. Precision was set to: -1"
     }
     test {
         sql """select LOCALTIME(7);"""
-        exception "Scale of Datetime/Time must between 0 and 6. Scale was set to: 7"
+        exception "Precision of NOW must be between 0 and 6. Precision was set to: 7"
     }
 
     // MAKEDATE year out of range
@@ -296,11 +296,11 @@ suite("doc_date_error") {
     // NOW invalid precision
     test {
         sql """SELECT NOW(7) AS result;"""
-        exception "Scale of Datetime/Time must between 0 and 6. Scale was set to: 7"
+        exception "Precision of NOW must be between 0 and 6. Precision was set to: 7"
     }
     test {
         sql """select NOW(-1);"""
-        exception "Scale of Datetime/Time must between 0 and 6. Scale was set to: -1"
+        exception "Precision of NOW must be between 0 and 6. Precision was set to: -1"
     }
 
     // QUARTERS_ADD result out of range
