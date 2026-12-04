@@ -32,7 +32,12 @@ suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docke
             'RULE:[2:$1@$0](.*@OTHERREALM.COM)s/@.*//\nDEFAULT'
     // The regression runner also needs the fixture credentials to verify HDFS cleanup after SDK purge errors.
     String clientConfig = context.config.otherConfigs.get("kerberosClientConfig") ?:
-            System.getProperty("java.security.krb5.conf") ?: System.getenv("KRB5_CONFIG") ?: "/etc/krb5.conf"
+            System.getProperty("java.security.krb5.conf") ?: System.getenv("KRB5_CONFIG")
+    if (!clientConfig) {
+        // The runner does not inherit FE/BE JVM options, but shares the fixture's mounted credentials.
+        File mountedConfig = new File("/keytabs/krb5.conf")
+        clientConfig = mountedConfig.isFile() && mountedConfig.canRead() ? mountedConfig.path : "/etc/krb5.conf"
+    }
     File configFile = new File(clientConfig).absoluteFile
     assert configFile.isFile() && configFile.canRead():
             "Configure kerberosClientConfig with a readable fixture krb5.conf"
@@ -154,6 +159,7 @@ suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docke
         }
         fixtures.each { fixture ->
             // Keep the SDK HadoopFileIO: DelegateFileIO would mask a manifest-worker authentication regression.
+            // HiveCatalog only initializes FileIO properties when an explicit implementation is selected.
             sql """
                 CREATE CATALOG `${fixture.catalog}` PROPERTIES (
                     "type" = "iceberg",
@@ -171,7 +177,9 @@ suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docke
                     "dfs.client.use.datanode.hostname" = "true",
                     "hadoop.security.token.service.use_ip" = "false",
                     "dfs.data.transfer.protection" = "authentication",
-                    "meta.cache.iceberg.manifest.enable" = "true"
+                    "meta.cache.iceberg.manifest.enable" = "true",
+                    "io-impl" = "org.apache.iceberg.hadoop.HadoopFileIO",
+                    "io.manifest.cache-enabled" = "true"
                 )
             """
             sql """CREATE DATABASE `${fixture.catalog}`.`${database}`
