@@ -23,7 +23,7 @@ suite("ann_empty_array_queries", "nonConcurrent") {
         def ports = [:]
         getBackendIpHttpPort(hosts, ports)
         for (def backendId : hosts.keySet()) {
-            for (def cache : ['AnnIndexResultCache', 'SegmentCache', 'AnnIndexIVFListCache']) {
+            for (def cache : ['AnnIndexResultCache', 'SegmentCache', 'DataPageCache']) {
                 httpTest {
                     endpoint "${hosts[backendId]}:${ports[backendId]}"
                     uri "/api/clear_cache/${cache}"

@@ -1,7 +1,7 @@
 # Iceberg encryption reference fixtures
 
 The isolated service uses Iceberg 1.12.0 and Parquet Java from the checksum-pinned
-reference jars prepared by `prepare-jars.sh`. `start.sh` compiles the fixture
+reference jars prepared by the stack's `../prepare-jars.sh`. `start.sh` compiles the fixture
 classes into the container's temporary directory. Production Doris plugins do
 not include these classes.
 

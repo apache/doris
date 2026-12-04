@@ -47,6 +47,8 @@ import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -235,6 +237,50 @@ public class FlightSqlMetadataOrderTest {
                     .listTableStatus(Mockito.any(TGetTablesParams.class), Mockito.eq(false));
             Mockito.verify(services.constructed().get(0), Mockito.never())
                     .describeTables(Mockito.any(TDescribeTablesParams.class), Mockito.eq(false));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void tableSchemasHonorTheMapRepresentation(boolean asList) throws Exception {
+        ConnectContext ctx = context(false);
+        ctx.getSessionVariable().setArrowFlightSqlMapAsList(asList);
+        TColumnDesc map = new TColumnDesc("m", TPrimitiveType.MAP).setIsAllowNull(true);
+        map.setChildren(Arrays.asList(new TColumnDesc("key", TPrimitiveType.STRING).setIsAllowNull(true),
+                new TColumnDesc("value", TPrimitiveType.INT).setIsAllowNull(true)));
+        TColumnDesc array = new TColumnDesc("a", TPrimitiveType.ARRAY).setIsAllowNull(true)
+                .setChildren(Collections.singletonList(map));
+        try (MockedStatic<ExecuteEnv> executeEnv = Mockito.mockStatic(ExecuteEnv.class);
+                MockedConstruction<FrontendServiceImpl> services = Mockito.mockConstruction(FrontendServiceImpl.class,
+                        (service, construction) -> {
+                            Mockito.when(service.getDbNames(Mockito.any(TGetDbsParams.class), Mockito.eq(false)))
+                                    .thenReturn(new TGetDbsResult().setDbs(Collections.singletonList("db"))
+                                            .setCatalogs(Collections.singletonList("internal")));
+                            Mockito.when(service.listTableStatus(Mockito.any(TGetTablesParams.class), Mockito.eq(false)))
+                                    .thenReturn(new TListTableStatusResult().setTables(Collections.singletonList(
+                                            new TTableStatus().setName("maps").setType("BASE TABLE"))));
+                            Mockito.when(service.describeTables(Mockito.any(TDescribeTablesParams.class),
+                                    Mockito.eq(false))).thenReturn(new TDescribeTablesResult()
+                                            .setColumns(Arrays.asList(new TColumnDef(map), new TColumnDef(array)))
+                                            .setTablesOffset(Collections.singletonList(2)));
+                        });
+                RootAllocator allocator = new RootAllocator();
+                VectorSchemaRoot root = VectorSchemaRoot.create(Schemas.GET_TABLES_SCHEMA, allocator)) {
+            FlightSqlSchemaHelper helper = new FlightSqlSchemaHelper(ctx);
+            helper.setParameterForGetTables(CommandGetTables.newBuilder().setIncludeSchema(true).build());
+            root.allocateNew();
+            helper.getTables(root);
+            Assertions.assertEquals(1, root.getRowCount());
+            byte[] bytes = ((VarBinaryVector) root.getVector("table_schema")).get(0);
+            List<Field> fields = MessageSerializer.deserializeSchema(
+                    new ReadChannel(Channels.newChannel(new ByteArrayInputStream(bytes)))).getFields();
+            for (Field field : Arrays.asList(fields.get(0), fields.get(1).getChildren().get(0))) {
+                Assertions.assertEquals(asList ? new ArrowType.List() : new ArrowType.Map(false), field.getType());
+                Field entries = field.getChildren().get(0);
+                Assertions.assertEquals("entries", entries.getName());
+                Assertions.assertFalse(entries.isNullable());
+                Assertions.assertEquals(asList, entries.getChildren().get(0).isNullable());
+            }
         }
     }
 

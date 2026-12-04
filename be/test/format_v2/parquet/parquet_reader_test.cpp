@@ -328,11 +328,11 @@ private:
 
 class VariantInt32PathGreaterThanExpr final : public VariantPathMetadataExpr {
 public:
-    VariantInt32PathGreaterThanExpr(int column_id, std::string key, int32_t value)
+    VariantInt32PathGreaterThanExpr(int column_id, std::vector<std::string> keys, int32_t value)
             : VariantPathMetadataExpr("gt", std::make_shared<DataTypeUInt8>(),
                                       TExprNodeType::BINARY_PRED),
               _column_id(column_id),
-              _key(std::move(key)),
+              _keys(std::move(keys)),
               _value(value) {}
 
     Status execute_column_impl(VExprContext*, const Block* block, const Selector* selector,
@@ -340,8 +340,11 @@ public:
         const auto& nullable =
                 assert_cast<const ColumnNullable&>(*block->get_by_position(_column_id).column);
         const auto& variants = assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
-        const std::array path {VariantShreddedPathSegment {
-                .kind = VariantShreddedPathSegment::Kind::OBJECT_KEY, .key = StringRef(_key)}};
+        std::vector<VariantShreddedPathSegment> path;
+        for (const auto& key : _keys) {
+            path.push_back(
+                    {.kind = VariantShreddedPathSegment::Kind::OBJECT_KEY, .key = StringRef(key)});
+        }
         const auto typed = variants.find_shredded_typed_value(path);
         if (!typed.has_value()) {
             return Status::InternalError("Expected the projected Variant typed leaf");
@@ -363,26 +366,28 @@ public:
 
 private:
     int _column_id;
-    std::string _key;
+    std::vector<std::string> _keys;
     int32_t _value;
 };
 
-VExprContextSPtr create_variant_int32_path_greater_than_conjunct(int column_id, std::string key,
+VExprContextSPtr create_variant_int32_path_greater_than_conjunct(int column_id,
+                                                                 std::vector<std::string> keys,
                                                                  int32_t value) {
-    auto slot = VSlotRef::create_shared(0, column_id, -1,
-                                        make_nullable(std::make_shared<DataTypeVariantV2>()), "v");
-    auto key_literal = VLiteral::create_shared(std::make_shared<DataTypeString>(),
-                                               Field::create_field<TYPE_STRING>(key));
-    auto element_at = std::make_shared<VariantPathMetadataExpr>(
-            "element_at", make_nullable(std::make_shared<DataTypeVariantV2>()));
-    element_at->add_child(slot);
-    element_at->add_child(key_literal);
+    const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    VExprSPtr path = VSlotRef::create_shared(0, column_id, -1, variant_type, "v");
+    for (const auto& key : keys) {
+        auto element_at = std::make_shared<VariantPathMetadataExpr>("element_at", variant_type);
+        element_at->add_child(path);
+        element_at->add_child(VLiteral::create_shared(std::make_shared<DataTypeString>(),
+                                                      Field::create_field<TYPE_STRING>(key)));
+        path = std::move(element_at);
+    }
     auto cast = std::make_shared<VariantPathMetadataExpr>(
             "CAST", make_nullable(std::make_shared<DataTypeInt32>()), TExprNodeType::CAST_EXPR);
-    cast->add_child(element_at);
+    cast->add_child(path);
     auto literal = VLiteral::create_shared(std::make_shared<DataTypeInt32>(),
                                            Field::create_field<TYPE_INT>(value));
-    auto gt = std::make_shared<VariantInt32PathGreaterThanExpr>(column_id, std::move(key), value);
+    auto gt = std::make_shared<VariantInt32PathGreaterThanExpr>(column_id, std::move(keys), value);
     gt->add_child(cast);
     gt->add_child(literal);
     return VExprContext::create_shared(std::move(gt));
@@ -1082,6 +1087,57 @@ void write_mixed_variant_row_groups(const std::string& file_path) {
     writer_properties.disable_dictionary();
     PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, 1,
                                                       writer_properties.build()));
+    ASSERT_TRUE(out->Close().ok());
+    annotate_variant_schema(file_path);
+}
+
+void write_nested_variant_pruning_file(const std::string& file_path) {
+    constexpr int64_t row_count = 128;
+    std::vector<int32_t> ids(row_count);
+    std::iota(ids.begin(), ids.end(), 0);
+    arrow::BinaryBuilder null_builder;
+    ASSERT_TRUE(null_builder.AppendNulls(row_count).ok());
+    const auto nulls = finish_array(&null_builder);
+    auto make_struct = [&](const arrow::FieldVector& fields, const arrow::ArrayVector& arrays) {
+        return std::make_shared<arrow::StructArray>(arrow::struct_(fields), row_count, arrays);
+    };
+
+    // The metadata dictionary contains a, b and extra. a.value encodes {"extra":"x"}.
+    const std::string metadata(
+            "\x11\x03\x00\x01\x02\x07"
+            "abextra",
+            13);
+    const std::string residual("\x02\x01\x02\x00\x02\x05x", 7);
+    auto b = make_struct(
+            {arrow::field("value", arrow::binary()), arrow::field("typed_value", arrow::int32())},
+            {nulls, build_int32_array(ids)});
+    auto a_typed = make_struct({arrow::field("b", b->type(), false)}, {b});
+    auto a = make_struct(
+            {arrow::field("value", arrow::binary()), arrow::field("typed_value", a_typed->type())},
+            {build_binary_array(std::vector<std::string>(row_count, residual)), a_typed});
+    auto root_typed = make_struct({arrow::field("a", a->type(), false)}, {a});
+    auto variant = make_struct(
+            {arrow::field("metadata", arrow::binary(), false),
+             arrow::field("value", arrow::binary()),
+             arrow::field("typed_value", root_typed->type())},
+            {build_binary_array(std::vector<std::string>(row_count, metadata)), nulls, root_typed});
+    auto schema = arrow::schema(
+            {arrow::field("id", arrow::int32(), false), arrow::field("v", variant->type(), false)});
+    auto table = arrow::Table::Make(schema, {build_int32_array(ids), variant});
+
+    auto file_result = arrow::io::FileOutputStream::Open(file_path);
+    ASSERT_TRUE(file_result.ok()) << file_result.status();
+    auto out = *file_result;
+    ::parquet::WriterProperties::Builder properties;
+    properties.version(::parquet::ParquetVersion::PARQUET_2_6);
+    properties.data_page_version(::parquet::ParquetDataPageVersion::V2);
+    properties.compression(::parquet::Compression::UNCOMPRESSED);
+    properties.disable_dictionary();
+    properties.enable_write_page_index();
+    properties.write_batch_size(8);
+    properties.data_pagesize(10);
+    PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, 64,
+                                                      properties.build()));
     ASSERT_TRUE(out->Close().ok());
     annotate_variant_schema(file_path);
 }
@@ -3515,7 +3571,7 @@ TEST_F(NewParquetReaderTest, ShreddedVariantPredicateUsesTypedLeafPageIndexWithR
                                      format::LocalIndex(0));
     request->local_positions.emplace(format::LocalColumnId(schema[1].local_id),
                                      format::LocalIndex(1));
-    request->conjuncts.push_back(create_variant_int32_path_greater_than_conjunct(1, "n", 3000));
+    request->conjuncts.push_back(create_variant_int32_path_greater_than_conjunct(1, {"n"}, 3000));
     ASSERT_TRUE(reader->open(request).ok());
 
     size_t rows = 0;
@@ -3543,6 +3599,123 @@ TEST_F(NewParquetReaderTest, ShreddedVariantPredicateUsesTypedLeafPageIndexWithR
     EXPECT_EQ(profile.get_counter("VariantReconstructedRows")->value(), rows);
     ASSERT_NE(profile.get_counter("VariantReconstructionTime"), nullptr);
     EXPECT_GT(profile.get_counter("VariantReconstructionTime")->value(), 0);
+}
+
+TEST_F(NewParquetReaderTest, PrunesNestedVariantWithNonEmptyAncestorResidual) {
+    _file_path = (_test_dir / "nested_variant_pruning.parquet").string();
+    ASSERT_NO_FATAL_FAILURE(write_nested_variant_pruning_file(_file_path));
+
+    using Row = std::pair<int32_t, std::string>;
+    auto scan = [&](bool narrow, bool pruning, std::vector<Row>* result) {
+        SCOPED_TRACE(pruning);
+        RuntimeProfile profile("nested_variant_pruning");
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        auto reader = create_reader(0, -1, &profile);
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        ASSERT_EQ(schema.size(), 2);
+
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->non_predicate_columns.push_back(
+                format::LocalColumnIndex::top_level(format::LocalColumnId(schema[0].local_id)));
+        auto projection =
+                format::LocalColumnIndex::top_level(format::LocalColumnId(schema[1].local_id));
+        if (narrow) {
+            projection = format::LocalColumnIndex::partial_local(schema[1].local_id);
+            const format::ColumnDefinition* field = &schema[1];
+            auto* projected = &projection;
+            for (std::string_view name : {"typed_value", "a", "typed_value", "b"}) {
+                const auto child =
+                        std::ranges::find(field->children, name, &format::ColumnDefinition::name);
+                ASSERT_NE(child, field->children.end());
+                field = &*child;
+                projected->children.push_back(
+                        format::LocalColumnIndex::partial_local(field->local_id));
+                projected = &projected->children.back();
+            }
+            const auto typed = std::ranges::find(field->children, "typed_value",
+                                                 &format::ColumnDefinition::name);
+            ASSERT_NE(typed, field->children.end());
+            projected->children.push_back(format::LocalColumnIndex::local(typed->local_id));
+        }
+        request->predicate_columns.push_back(std::move(projection));
+        request->local_positions.emplace(format::LocalColumnId(schema[0].local_id),
+                                         format::LocalIndex(0));
+        request->local_positions.emplace(format::LocalColumnId(schema[1].local_id),
+                                         format::LocalIndex(1));
+        request->conjuncts.push_back(
+                create_variant_int32_path_greater_than_conjunct(1, {"a", "b"}, 95));
+        request->metadata_pruning_safe_conjunct_count = pruning ? 1 : 0;
+        ASSERT_TRUE(reader->open(request).ok());
+
+        const std::array path {
+                VariantShreddedPathSegment {.kind = VariantShreddedPathSegment::Kind::OBJECT_KEY,
+                                            .key = StringRef("a")},
+                VariantShreddedPathSegment {.kind = VariantShreddedPathSegment::Kind::OBJECT_KEY,
+                                            .key = StringRef("b")}};
+        const auto serde = schema[1].type->get_serde();
+        auto options = DataTypeSerDe::get_default_format_options();
+        bool eof = false;
+        while (!eof) {
+            Block block = build_file_block(schema);
+            size_t rows = 0;
+            ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+            if (rows == 0) {
+                continue;
+            }
+            const auto ids = remove_nullable(block.get_by_position(0).column);
+            const auto& values = *block.get_by_position(1).column;
+            if (narrow) {
+                const auto& variants = assert_cast<const ColumnVariantV2&>(
+                        assert_cast<const ColumnNullable&>(values).get_nested_column());
+                const auto leaf = variants.find_shredded_typed_value(path);
+                ASSERT_TRUE(leaf.has_value());
+                const auto typed = remove_nullable(leaf->column);
+                for (size_t row = 0; row < rows; ++row) {
+                    ASSERT_FALSE(leaf->column->is_null_at(row));
+                    result->emplace_back(ids->get_int(row), std::to_string(typed->get_int(row)));
+                }
+            } else {
+                auto serialized = ColumnString::create();
+                BufferWritable writer(*serialized);
+                for (size_t row = 0; row < rows; ++row) {
+                    ASSERT_TRUE(
+                            serde->serialize_one_cell_to_json(values, row, writer, options).ok());
+                    writer.commit();
+                    result->emplace_back(ids->get_int(row),
+                                         serialized->get_data_at(row).to_string());
+                }
+            }
+        }
+        const auto* row_groups = profile.get_counter("RowGroupsFilteredByMinMax");
+        const auto* page_rows = profile.get_counter("FilteredRowsByPage");
+        const auto* leaf_groups = profile.get_counter("VariantLeafProjectionRowGroupColumns");
+        ASSERT_NE(row_groups, nullptr);
+        ASSERT_NE(page_rows, nullptr);
+        ASSERT_NE(leaf_groups, nullptr);
+        const int expected_pruned_groups = pruning ? 1 : 0;
+        EXPECT_EQ(row_groups->value(), expected_pruned_groups);
+        EXPECT_EQ(page_rows->value() > 0, pruning);
+        EXPECT_EQ(leaf_groups->value(), narrow ? 2 - expected_pruned_groups : 0);
+    };
+
+    for (bool narrow : {false, true}) {
+        SCOPED_TRACE(narrow);
+        std::vector<Row> baseline;
+        std::vector<Row> pruned;
+        ASSERT_NO_FATAL_FAILURE(scan(narrow, false, &baseline));
+        ASSERT_NO_FATAL_FAILURE(scan(narrow, true, &pruned));
+        EXPECT_EQ(pruned, baseline);
+        ASSERT_EQ(pruned.size(), 32);
+        for (size_t row = 0; row < pruned.size(); ++row) {
+            const auto expected = 96 + cast_set<int32_t>(row);
+            EXPECT_EQ(pruned[row].first, expected);
+            EXPECT_EQ(pruned[row].second,
+                      narrow ? std::to_string(expected)
+                             : fmt::format(R"({{"a":{{"b":{},"extra":"x"}}}})", expected));
+        }
+    }
 }
 
 TEST_F(NewParquetReaderTest, ReadsVariantPredicateLeafBeforeDeferredRootOutput) {
@@ -3592,7 +3765,7 @@ TEST_F(NewParquetReaderTest, ReadsVariantPredicateLeafBeforeDeferredRootOutput) 
                                      format::LocalIndex(0));
     request->non_predicate_positions.emplace(format::LocalColumnId(schema[1].local_id),
                                              format::LocalIndex(1));
-    request->conjuncts.push_back(create_variant_int32_path_greater_than_conjunct(0, "n", 3000));
+    request->conjuncts.push_back(create_variant_int32_path_greater_than_conjunct(0, {"n"}, 3000));
     ASSERT_TRUE(reader->open(request).ok());
 
     size_t rows = 0;

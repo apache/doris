@@ -444,7 +444,7 @@ jobs:
   submit-fc:
     needs: [check-comment-if-need-to-trigger-teamcity, approve-fc]
     # FC can take five minutes per lane. Keep long sequential batches on a full VM.
-    runs-on: ${{ fromJSON(needs.check-comment-if-need-to-trigger-teamcity.outputs.lanes || '[]')[2] && 'ubuntu-latest' || 'ubuntu-slim' }}
+    runs-on: ${{ fromJSON(needs.check-comment-if-need-to-trigger-teamcity.outputs.lanes || '[]')[2] && 'ubuntu-24.04' || 'ubuntu-slim' }}
     permissions:
       contents: read
       id-token: write

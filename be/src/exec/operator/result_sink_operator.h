@@ -154,6 +154,7 @@ private:
 
     const TResultSinkType::type _sink_type;
     const bool _enable_arrow_type_metadata;
+    const bool _arrow_flight_sql_map_as_list;
     std::shared_ptr<const DorisArrowSchemaConvertor> _arrow_schema_convertor;
     const int _result_sink_buffer_size_rows;
 
