@@ -175,72 +175,86 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
         return code;
     }
     msg.clear();
-    bool has_lock = code == MetaServiceCode::OK;
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::system_clock::now().time_since_epoch())
                              .count();
-    const bool was_v2_job_group = has_lock && is_v2_job_lock(lock);
-    const bool force_take =
-            has_lock && request.urgent() && lock.lock_id() != SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID;
-    const bool target_changed = has_lock && lock.protocol_version() != target_protocol;
-    // The V2 table key can outlive all holders. Probe the job prefix for a
-    // protocol change or a lock ID change that needs the old group to drain.
-    bool drained = false;
-    if (was_v2_job_group && (target_changed || (!force_take && lock.lock_id() != lock_id))) {
-        code = check_v2_job_group_drained(txn, mow_tablet_job_key_range(instance_id, table_id), now,
-                                          drained, msg);
-        if (code != MetaServiceCode::OK) {
-            return code;
+    const auto put_job_lock = [&] {
+        MowTabletJobPB job;
+        job.set_expiration(now + request.expiration());
+        txn.put(mow_tablet_job_key({instance_id, table_id, initiator}), job.SerializeAsString());
+    };
+
+    auto protocol = target_protocol;
+    if (code == MetaServiceCode::OK) {
+        const auto current_protocol = lock.protocol_version();
+        const bool same_lock_id = lock.lock_id() == lock_id;
+        const bool can_preempt =
+                request.urgent() && lock.lock_id() != SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID;
+        bool drained = false;
+        if (is_v2_job_lock(lock)) {
+            // A steady-state V2 join only writes the per-initiator key.
+            if (same_lock_id && current_protocol == target_protocol) {
+                put_job_lock();
+                granted_protocol = current_protocol;
+                new_v2_job_group = false;
+                return MetaServiceCode::OK;
+            }
+
+            // Switching protocols requires a drain check even during urgent takeover.
+            if (current_protocol != target_protocol || !can_preempt) {
+                code = check_v2_job_group_drained(
+                        txn, mow_tablet_job_key_range(instance_id, table_id), now, drained, msg);
+                if (code != MetaServiceCode::OK) {
+                    return code;
+                }
+            }
+            if (!drained && same_lock_id) {
+                put_job_lock();
+                granted_protocol = current_protocol;
+                new_v2_job_group = false;
+                return MetaServiceCode::OK;
+            }
+        } else {
+            drained = expired(lock.expiration(), now) || lock.initiators().empty();
         }
-    } else if (has_lock && !was_v2_job_group) {
-        drained = expired(lock.expiration(), now) || lock.initiators().empty();
+
+        if (drained) {
+            lock.clear_initiators();
+        } else {
+            // An active lock keeps its protocol, including during urgent takeover.
+            protocol = current_protocol;
+            if (can_preempt) {
+                lock.clear_initiators();
+            } else if (!same_lock_id) {
+                granted_protocol = current_protocol;
+                msg = fmt::format(
+                        "already locked by lock_id={}, request lock_id={}, table_id={}, "
+                        "initiator={}, use_version={}",
+                        lock.lock_id(), lock_id, table_id, initiator,
+                        delete_bitmap_lock_protocol_name(current_protocol));
+                return MetaServiceCode::LOCK_CONFLICT;
+            }
+        }
     }
 
-    // Urgent takeover can replace holders under the current protocol. The
-    // target takes effect only after the old holders drain.
-    if (target_changed && drained) {
-        has_lock = false;
-    }
-    granted_protocol = has_lock ? lock.protocol_version() : target_protocol;
-    if (has_lock && !force_take && !drained && lock.lock_id() != lock_id) {
-        msg = fmt::format(
-                "already locked by lock_id={}, request lock_id={}, table_id={}, "
-                "initiator={}, use_version={}",
-                lock.lock_id(), lock_id, table_id, initiator,
-                delete_bitmap_lock_protocol_name(granted_protocol));
-        return MetaServiceCode::LOCK_CONFLICT;
-    }
-
-    const bool v2_job = granted_protocol == DeleteBitmapUpdateLockPB::V2 &&
-                        is_job_delete_bitmap_lock_id(lock_id);
-    const bool join_v2_job_group = has_lock && was_v2_job_group && lock.lock_id() == lock_id;
-    new_v2_job_group = v2_job && !join_v2_job_group;
-    if (!join_v2_job_group && (was_v2_job_group || new_v2_job_group)) {
-        // Every old job has expired, has been preempted, or has no table lock.
-        // Revoke its key before granting a new holder under this prefix.
+    granted_protocol = protocol;
+    new_v2_job_group =
+            protocol == DeleteBitmapUpdateLockPB::V2 && is_job_delete_bitmap_lock_id(lock_id);
+    if (is_v2_job_lock(lock) || new_v2_job_group) {
+        // Revoke old or orphaned job keys before publishing this grant.
         const auto [begin, end] = mow_tablet_job_key_range(instance_id, table_id);
         txn.remove(begin, end);
     }
+    if (new_v2_job_group) {
+        put_job_lock();
+    } else if (std::ranges::find(lock.initiators(), initiator) == lock.initiators().end()) {
+        lock.add_initiators(initiator);
+    }
 
-    const auto expiration = now + request.expiration();
-    if (v2_job) {
-        MowTabletJobPB job;
-        job.set_expiration(expiration);
-        txn.put(mow_tablet_job_key({instance_id, table_id, initiator}), job.SerializeAsString());
-    }
-    // Skipping the table write on a V2 join avoids contention on the shared key.
-    if (!join_v2_job_group) {
-        if (!has_lock || force_take || drained) {
-            lock.clear_initiators();
-        }
-        lock.set_lock_id(lock_id);
-        lock.set_expiration(expiration);
-        lock.set_protocol_version(granted_protocol);
-        if (!v2_job && std::ranges::find(lock.initiators(), initiator) == lock.initiators().end()) {
-            lock.add_initiators(initiator);
-        }
-        txn.put(key, lock.SerializeAsString());
-    }
+    lock.set_lock_id(lock_id);
+    lock.set_expiration(now + request.expiration());
+    lock.set_protocol_version(granted_protocol);
+    txn.put(key, lock.SerializeAsString());
     return MetaServiceCode::OK;
 }
 
