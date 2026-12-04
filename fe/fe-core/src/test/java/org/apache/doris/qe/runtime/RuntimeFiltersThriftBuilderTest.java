@@ -35,10 +35,14 @@ import org.apache.doris.planner.RuntimeFilter;
 import org.apache.doris.planner.RuntimeFilterId;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TPipelineFragmentParams;
+import org.apache.doris.thrift.TPipelineInstanceParams;
 import org.apache.doris.thrift.TPlan;
 import org.apache.doris.thrift.TPlanFragment;
 import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TRuntimeFilterDesc;
+import org.apache.doris.thrift.TScanRangeParams;
 import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.collect.ArrayListMultimap;
@@ -52,10 +56,67 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 public class RuntimeFiltersThriftBuilderTest {
+    @Test
+    public void testAdaptiveRuntimeFilterWaitIsScopedToAssignedScans() {
+        RuntimeFilterId rf = RuntimeFilterId.createGenerator().getNextId();
+        int olapScan = 10;
+        int fileScan = 11;
+        int smallScan = 12;
+        int emptyScan = 13;
+        int hugeScan = 14;
+        int exchange = 20;
+        TRuntimeFilterDesc olapRf = newRuntimeFilterDesc(rf, false, true).setWaitTimeMs(100);
+        TRuntimeFilterDesc fileRf = newRuntimeFilterDesc(rf, false, true).setWaitTimeMs(100);
+        TRuntimeFilterDesc smallScanRf = newRuntimeFilterDesc(rf, false, true).setWaitTimeMs(5_000);
+        TRuntimeFilterDesc emptyScanRf = newRuntimeFilterDesc(rf, false, true).setWaitTimeMs(5_000);
+        TRuntimeFilterDesc hugeRf = newRuntimeFilterDesc(rf, false, true).setWaitTimeMs(200);
+        TRuntimeFilterDesc exchangeRf = newRuntimeFilterDesc(rf, false, true).setWaitTimeMs(5_000);
+        TRuntimeFilterDesc nonBlockingRf = newRuntimeFilterDesc(rf, false, true).setWaitTimeMs(0);
+        TScanRangeParams range = new TScanRangeParams();
+        TPipelineFragmentParams fragment = new TPipelineFragmentParams()
+                .setFragment(newPlanFragment(
+                        newPlanNode(olapScan, olapRf, nonBlockingRf).setNodeType(TPlanNodeType.OLAP_SCAN_NODE),
+                        newPlanNode(fileScan, fileRf).setNodeType(TPlanNodeType.FILE_SCAN_NODE),
+                        newPlanNode(smallScan, smallScanRf).setNodeType(TPlanNodeType.OLAP_SCAN_NODE),
+                        newPlanNode(emptyScan, emptyScanRf).setNodeType(TPlanNodeType.FILE_SCAN_NODE),
+                        newPlanNode(hugeScan, hugeRf).setNodeType(TPlanNodeType.FILE_SCAN_NODE),
+                        newPlanNode(exchange, exchangeRf).setNodeType(TPlanNodeType.EXCHANGE_NODE)))
+                .setLocalParams(List.of(
+                        new TPipelineInstanceParams().setPerNodeScanRanges(Map.of(olapScan, List.of(range),
+                                fileScan, List.of(range), smallScan, List.of(range), emptyScan, List.of(),
+                                hugeScan, List.of(range))),
+                        new TPipelineInstanceParams().setPerNodeScanRanges(Map.of(olapScan, List.of(range),
+                                fileScan, List.of(range))),
+                        new TPipelineInstanceParams().setPerNodeScanRanges(Map.of(olapScan, List.of(),
+                                fileScan, List.of()))));
+
+        RuntimeFiltersThriftBuilder.applyAdaptiveScanWaits(List.of(fragment), Map.of(
+                olapScan, Map.of(rf.asInt(), 12_928_000.0), fileScan, Map.of(rf.asInt(), 12_928_000.0),
+                smallScan, Map.of(rf.asInt(), 64_000.0), emptyScan, Map.of(rf.asInt(), 64_000.0),
+                hugeScan, Map.of(rf.asInt(), Double.MAX_VALUE)));
+
+        Assertions.assertEquals(101, olapRf.getWaitTimeMs());
+        Assertions.assertEquals(202, fileRf.getWaitTimeMs());
+        Assertions.assertEquals(5_000, smallScanRf.getWaitTimeMs());
+        Assertions.assertEquals(5_000, emptyScanRf.getWaitTimeMs());
+        Assertions.assertEquals(Integer.MAX_VALUE, hugeRf.getWaitTimeMs());
+        Assertions.assertEquals(5_000, exchangeRf.getWaitTimeMs());
+        Assertions.assertEquals(0, nonBlockingRf.getWaitTimeMs());
+    }
+
+    @Test
+    public void testAdaptiveWaitBudgetRange() {
+        Assertions.assertEquals(10L, RuntimeFiltersThriftBuilder.adaptiveWaitBudgetMs(64_000, 1, false));
+        Assertions.assertEquals(20L, RuntimeFiltersThriftBuilder.adaptiveWaitBudgetMs(64_000, 1, true));
+        Assertions.assertEquals(9_007_199_254_740_991L,
+                RuntimeFiltersThriftBuilder.adaptiveWaitBudgetMs(Double.MAX_VALUE, 1, true));
+    }
+
     @Test
     public void testSelectRuntimeFilterMergeWorkerFromTopMostWorkers() {
         BackendWorker worker1 = newBackendWorker(1);

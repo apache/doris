@@ -25,6 +25,7 @@ import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.processor.post.RuntimeFilterContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -55,6 +56,8 @@ import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.SetOperationNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.thrift.TMinMaxRuntimeFilterType;
 import org.apache.doris.thrift.TRuntimeFilterType;
 
@@ -439,8 +442,18 @@ public class RuntimeFilterTranslator {
                 && scan.getFragmentId().equals(builder.getFragmentId()))
                 && exchangeTargets.keySet().stream().allMatch(exchange ->
                         exchange.getFragmentId().equals(builder.getFragmentId()));
+        SessionVariable sessionVariable = context.getSessionVariable();
+        boolean adaptiveWaitEnabled = sessionVariable.enableAdaptiveRuntimeFilterWaitTime
+                && !sessionVariable.runtimeFilterWaitInfinitely && !isLocal && builder instanceof HashJoinNode;
         for (int i = 0; i < scans.size(); i++) {
-            legacyFilter.addTarget(new RuntimeFilterTarget(scans.get(i), scanExpressions.get(i), true, isLocal));
+            ScanNode scan = scans.get(i);
+            legacyFilter.addTarget(new RuntimeFilterTarget(scan, scanExpressions.get(i), true, isLocal));
+            if (adaptiveWaitEnabled && (scan instanceof OlapScanNode || scan instanceof FileQueryScanNode)) {
+                double estimatedBytes = estimateProbeBytes(filters.get(i).getTargetScan());
+                if (estimatedBytes > 0) {
+                    legacyFilter.setAdaptiveWaitProbeBytes(scan.getId(), estimatedBytes);
+                }
+            }
         }
         exchangeTargets.forEach((exchange, expression) -> legacyFilter.addTarget(
                 new RuntimeFilterTarget(exchange, expression, false, isLocal)));
@@ -451,6 +464,25 @@ public class RuntimeFilterTranslator {
             });
         }
         return isLocal;
+    }
+
+    private static double estimateProbeBytes(PhysicalRelation scan) {
+        Statistics stats = scan.getStats();
+        // Scan estimates can be floored to one row when no row count is available.
+        if (stats == null || !Double.isFinite(stats.getRowCount()) || stats.getRowCount() <= 1) {
+            return 0;
+        }
+        double rowWidth = 0;
+        for (Slot slot : scan.getOutput()) {
+            ColumnStatistic columnStats = stats.findColumnStatistics(slot);
+            double columnWidth = slot.getDataType().width();
+            if (columnStats != null && !columnStats.isUnKnown && Double.isFinite(columnStats.avgSizeByte)
+                    && columnStats.avgSizeByte > 0) {
+                columnWidth = columnStats.avgSizeByte;
+            }
+            rowWidth += Math.max(1, columnWidth);
+        }
+        return stats.getRowCount() * rowWidth;
     }
 
     // Trace a probe through a single input with unchanged values. The final scan and

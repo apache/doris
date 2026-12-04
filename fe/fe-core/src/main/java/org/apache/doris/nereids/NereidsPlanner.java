@@ -388,7 +388,7 @@ public class NereidsPlanner extends Planner {
     }
 
     /**
-     * Configure RF wait time when the session value matches the built-in default.
+     * Configure the legacy RF wait when adaptive waiting is off and the session uses the built-in default.
      * 1. local mode, config according to max table row count
      *     a. olap table:
      *       row < 1G: 1 sec
@@ -402,6 +402,7 @@ public class NereidsPlanner extends Planner {
      */
     private void configRuntimeFilterWaitTime() {
         if (ConnectContext.get() != null && ConnectContext.get().getSessionVariable() != null
+                && !ConnectContext.get().getSessionVariable().enableAdaptiveRuntimeFilterWaitTime
                 && ConnectContext.get().getSessionVariable().getRuntimeFilterWaitTimeMs()
                 == Integer.parseInt(VariableMgr.getDefaultValue(SessionVariable.RUNTIME_FILTER_WAIT_TIME_MS))) {
             SessionVariable sessionVariable = ConnectContext.get().getSessionVariable();

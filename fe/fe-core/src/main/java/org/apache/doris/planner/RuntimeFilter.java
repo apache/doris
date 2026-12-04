@@ -41,6 +41,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -138,6 +139,9 @@ public final class RuntimeFilter {
 
     // Per-filter wait time in ms. -1 means use query-level default. 0 means non-blocking.
     private int waitTimeMs = -1;
+
+    // FE-only estimate of the logical probe input bytes for each eligible scan target.
+    private Map<Integer, Double> adaptiveWaitProbeBytes = Collections.emptyMap();
 
     // Per-target monotonicity for BE-side runtime-filter partition pruning,
     // keyed by the target scan node's plan id. Generated with the Nereids
@@ -449,6 +453,17 @@ public final class RuntimeFilter {
 
     public void setWaitTimeMs(int waitTimeMs) {
         this.waitTimeMs = waitTimeMs;
+    }
+
+    public void setAdaptiveWaitProbeBytes(PlanNodeId scanNodeId, double estimatedBytes) {
+        if (adaptiveWaitProbeBytes.isEmpty()) {
+            adaptiveWaitProbeBytes = new HashMap<>();
+        }
+        adaptiveWaitProbeBytes.put(scanNodeId.asInt(), estimatedBytes);
+    }
+
+    public Map<Integer, Double> getAdaptiveWaitProbeBytes() {
+        return adaptiveWaitProbeBytes;
     }
 
     public Expr getSrcExpr() {

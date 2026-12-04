@@ -26,8 +26,11 @@ import org.apache.doris.planner.RuntimeFilter;
 import org.apache.doris.planner.RuntimeFilterId;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TPipelineFragmentParams;
+import org.apache.doris.thrift.TPipelineInstanceParams;
 import org.apache.doris.thrift.TPlanFragment;
 import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TRuntimeFilterDesc;
 import org.apache.doris.thrift.TRuntimeFilterParams;
 import org.apache.doris.thrift.TRuntimeFilterTargetParamsV2;
@@ -36,7 +39,9 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -47,6 +52,12 @@ import java.util.stream.Collectors;
 
 /** RuntimeFiltersThriftBuilder */
 public class RuntimeFiltersThriftBuilder {
+    private static final int PROBE_BYTES_PER_MS = 64_000;
+    private static final int MIN_ADAPTIVE_WAIT_MS = 10;
+    private static final int EXTERNAL_SCAN_WAIT_MULTIPLIER = 2;
+    // Leave headroom for time scaling to prevent signed 64-bit overflow.
+    private static final long MAX_ADAPTIVE_WAIT_MS = Long.MAX_VALUE >> 10;
+
     public final TNetworkAddress mergeAddress;
 
     private final List<RuntimeFilter> runtimeFilters;
@@ -56,6 +67,7 @@ public class RuntimeFiltersThriftBuilder {
     private final boolean limitBroadcastRuntimeFilterProducers;
     private final Map<Long, List<Integer>> workerIdToBroadcastRuntimeFilterIds;
     private final Map<Integer, Integer> broadcastRuntimeFilterIdToBuilderNodeId;
+    private final Map<Integer, Map<Integer, Double>> adaptiveWaitBytesByScan = new HashMap<>();
 
     private RuntimeFiltersThriftBuilder(
             TNetworkAddress mergeAddress, List<RuntimeFilter> runtimeFilters,
@@ -73,6 +85,66 @@ public class RuntimeFiltersThriftBuilder {
         this.limitBroadcastRuntimeFilterProducers = limitBroadcastRuntimeFilterProducers;
         this.workerIdToBroadcastRuntimeFilterIds = workerIdToBroadcastRuntimeFilterIds;
         this.broadcastRuntimeFilterIdToBuilderNodeId = broadcastRuntimeFilterIdToBuilderNodeId;
+        for (RuntimeFilter rf : runtimeFilters) {
+            if (rf.getWaitTimeMs() > 0) {
+                rf.getAdaptiveWaitProbeBytes().forEach((nodeId, bytes) -> adaptiveWaitBytesByScan
+                        .computeIfAbsent(nodeId, ignored -> new HashMap<>()).put(rf.getFilterId().asInt(), bytes));
+            }
+        }
+    }
+
+    void applyAdaptiveScanWaits(Collection<TPipelineFragmentParams> fragments) {
+        applyAdaptiveScanWaits(fragments, adaptiveWaitBytesByScan);
+    }
+
+    static void applyAdaptiveScanWaits(Collection<TPipelineFragmentParams> fragments,
+            Map<Integer, Map<Integer, Double>> adaptiveWaitBytesByScan) {
+        if (adaptiveWaitBytesByScan.isEmpty()) {
+            return;
+        }
+        // Use instances with actual scan ranges. Local-shuffle receivers and empty bucket
+        // placeholders can make the fragment-wide instance count larger than the scan DOP.
+        Map<Integer, Integer> scanInstances = new HashMap<>();
+        for (TPipelineFragmentParams fragment : fragments) {
+            for (TPipelineInstanceParams instance : fragment.getLocalParams()) {
+                instance.getPerNodeScanRanges().forEach((scanId, ranges) -> {
+                    if (!ranges.isEmpty() && adaptiveWaitBytesByScan.containsKey(scanId)) {
+                        scanInstances.merge(scanId, 1, Integer::sum);
+                    }
+                });
+            }
+        }
+        if (scanInstances.isEmpty()) {
+            return;
+        }
+        for (TPipelineFragmentParams fragment : fragments) {
+            if (!fragment.getFragment().isSetPlan()) {
+                continue;
+            }
+            for (TPlanNode node : fragment.getFragment().getPlan().getNodes()) {
+                Integer instances = scanInstances.get(node.getNodeId());
+                if (instances == null || !node.isSetRuntimeFilters()) {
+                    continue;
+                }
+                Map<Integer, Double> bytesByFilter = adaptiveWaitBytesByScan.get(node.getNodeId());
+                boolean externalScan = node.getNodeType() != TPlanNodeType.OLAP_SCAN_NODE;
+                for (TRuntimeFilterDesc desc : node.getRuntimeFilters()) {
+                    Double bytes = bytesByFilter.get(desc.getFilterId());
+                    if (bytes != null && desc.getWaitTimeMs() > 0) {
+                        long budgetMs = adaptiveWaitBudgetMs(bytes, instances, externalScan);
+                        long waitMs = Math.max(desc.getWaitTimeMs(), budgetMs);
+                        // The wire field is a signed 32-bit millisecond value.
+                        desc.setWaitTimeMs((int) Math.min(waitMs, Integer.MAX_VALUE));
+                    }
+                }
+            }
+        }
+    }
+
+    static long adaptiveWaitBudgetMs(double probeBytes, int scanInstances, boolean externalScan) {
+        long waitMs = (long) Math.ceil(probeBytes / scanInstances / PROBE_BYTES_PER_MS);
+        long budgetMs = Math.max(MIN_ADAPTIVE_WAIT_MS, Math.min(waitMs, MAX_ADAPTIVE_WAIT_MS));
+        return externalScan ? Math.min(budgetMs * EXTERNAL_SCAN_WAIT_MULTIPLIER, MAX_ADAPTIVE_WAIT_MS) : budgetMs;
     }
 
     public void pruneBroadcastRuntimeFilterProducers(

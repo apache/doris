@@ -152,6 +152,7 @@ public class ThriftPlansBuilder {
                         currentFragmentParam, instanceJob, currentInstanceIndex++);
                 currentFragmentParam.getLocalParams().add(instanceParam);
             }
+            runtimeFiltersThriftBuilder.applyAdaptiveScanWaits(workerToCurrentFragment.values());
 
             // arrange fragments by the same worker,
             // so we can merge and send multiple fragment to a backend use one rpc

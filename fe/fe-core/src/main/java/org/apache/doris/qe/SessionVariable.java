@@ -265,6 +265,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String USE_RF_DEFAULT = "use_rf_default";
     // Time in ms to wait until runtime filters are delivered.
     public static final String RUNTIME_FILTER_WAIT_TIME_MS = "runtime_filter_wait_time_ms";
+    public static final String ENABLE_ADAPTIVE_RUNTIME_FILTER_WAIT_TIME = "enable_adaptive_runtime_filter_wait_time";
     public static final String runtime_filter_wait_infinitely = "runtime_filter_wait_infinitely";
 
     // Maximum number of bloom runtime filters allowed per query
@@ -1882,6 +1883,11 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = RUNTIME_FILTER_WAIT_TIME_MS, needForward = true)
     private int runtimeFilterWaitTimeMs = 1000;
+
+    @VarAttrDef.VarAttr(name = ENABLE_ADAPTIVE_RUNTIME_FILTER_WAIT_TIME, needForward = true,
+            description = "Replace legacy runtime filter wait tiers with the larger of runtime_filter_wait_time_ms "
+                    + "and the estimated remote hash join scan budget. Double the estimate on external scans.")
+    public boolean enableAdaptiveRuntimeFilterWaitTime = false;
 
     @VarAttrDef.VarAttr(name = runtime_filter_wait_infinitely, fuzzy = true, needForward = true)
     public boolean runtimeFilterWaitInfinitely = false;

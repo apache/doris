@@ -18,6 +18,9 @@
 package org.apache.doris.nereids.glue.translator;
 
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.datasets.ssb.SSBTestBase;
 import org.apache.doris.nereids.processor.post.PlanPostProcessor;
 import org.apache.doris.nereids.processor.post.PlanPostProcessors;
@@ -96,6 +99,54 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
         Assertions.assertTrue(filter.getBuilderNode().getFragment().getTargetRuntimeFilterIds()
                 .contains(filter.getFilterId()));
         plan.checkExchangeBindings();
+    }
+
+    @Test
+    void testAdaptiveWaitUsesSessionSettingWithoutLegacyTiers() throws Exception {
+        createTable("CREATE TABLE adaptive_wait_probe (id INT, k INT) DISTRIBUTED BY HASH(id) BUCKETS 4 "
+                + "PROPERTIES ('replication_num' = '1')");
+        OlapTable probe = (OlapTable) Env.getCurrentInternalCatalog().getDbOrAnalysisException("test")
+                .getTableOrAnalysisException("adaptive_wait_probe");
+        MaterializedIndex index = probe.getPartitions().iterator().next().getBaseIndex();
+        index.setRowCount(2_000_000_000L);
+        index.setRowCountReported(true);
+
+        String sql = "select k from adaptive_wait_probe join [shuffle] customer on k = c_custkey";
+        SessionVariable session = connectContext.getSessionVariable();
+        int previousWaitMs = session.getRuntimeFilterWaitTimeMs();
+        boolean previousAdaptiveWait = session.enableAdaptiveRuntimeFilterWaitTime;
+        boolean previousExchange = session.enableRuntimeFilterOnExchange;
+        try {
+            for (boolean exchangeEnabled : List.of(false, true)) {
+                session.enableRuntimeFilterOnExchange = exchangeEnabled;
+                session.enableAdaptiveRuntimeFilterWaitTime = false;
+                session.setRuntimeFilterWaitTimeMs(1_000);
+                int expectedTargetCount = exchangeEnabled ? 2 : 1;
+                org.apache.doris.planner.RuntimeFilter legacy = PlanChecker.from(connectContext).plan(sql)
+                        .getRuntimeFilters().get(0);
+                Assertions.assertEquals(5_000, legacy.getWaitTimeMs());
+                Assertions.assertEquals(expectedTargetCount, legacy.toThrift().getPlanIdToTargetExprSize());
+                Assertions.assertTrue(legacy.getAdaptiveWaitProbeBytes().isEmpty());
+
+                session.enableAdaptiveRuntimeFilterWaitTime = true;
+                org.apache.doris.planner.RuntimeFilter adaptive = PlanChecker.from(connectContext).plan(sql)
+                        .getRuntimeFilters().get(0);
+                Assertions.assertEquals(1_000, adaptive.getWaitTimeMs());
+                Assertions.assertEquals(expectedTargetCount, adaptive.toThrift().getPlanIdToTargetExprSize());
+                Assertions.assertEquals(1, adaptive.getAdaptiveWaitProbeBytes().size());
+
+                session.setRuntimeFilterWaitTimeMs(200);
+                org.apache.doris.planner.RuntimeFilter explicit = PlanChecker.from(connectContext).plan(sql)
+                        .getRuntimeFilters().get(0);
+                Assertions.assertEquals(200, explicit.getWaitTimeMs());
+                Assertions.assertEquals(expectedTargetCount, explicit.toThrift().getPlanIdToTargetExprSize());
+                Assertions.assertEquals(1, explicit.getAdaptiveWaitProbeBytes().size());
+            }
+        } finally {
+            session.enableAdaptiveRuntimeFilterWaitTime = previousAdaptiveWait;
+            session.enableRuntimeFilterOnExchange = previousExchange;
+            session.setRuntimeFilterWaitTimeMs(previousWaitMs);
+        }
     }
 
     @Test
