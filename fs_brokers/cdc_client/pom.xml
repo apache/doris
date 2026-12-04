@@ -62,7 +62,6 @@ under the License.
     </mailingLists>
     <properties>
         <spring.version>4.1.1</spring.version>
-        <spring-framework.version>7.0.9</spring-framework.version>
         <jetty.version>12.1.14</jetty.version>
         <jackson.version>2.21.5</jackson.version>
         <slf4j.version>2.0.18</slf4j.version>
@@ -99,13 +98,6 @@ under the License.
                 <groupId>org.eclipse.jetty.ee11</groupId>
                 <artifactId>jetty-ee11-bom</artifactId>
                 <version>${jetty.version}</version>
-                <type>pom</type>
-                <scope>import</scope>
-            </dependency>
-            <dependency>
-                <groupId>org.springframework</groupId>
-                <artifactId>spring-framework-bom</artifactId>
-                <version>${spring-framework.version}</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>
@@ -159,23 +151,11 @@ under the License.
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-jetty</artifactId>
             <version>${spring.version}</version>
-            <exclusions>
-                <exclusion>
-                    <groupId>org.springframework.boot</groupId>
-                    <artifactId>spring-boot-starter-logging</artifactId>
-                </exclusion>
-            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
             <version>${spring.version}</version>
-            <exclusions>
-                <exclusion>
-                    <groupId>org.springframework.boot</groupId>
-                    <artifactId>spring-boot-starter-logging</artifactId>
-                </exclusion>
-            </exclusions>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
