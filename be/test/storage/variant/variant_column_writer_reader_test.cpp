@@ -1628,6 +1628,15 @@ TEST(VariantColumnIndexBindingTest, RenamedRootKeepsStoredSubpathIndexSuffix) {
     }
 }
 
+static void expect_data_and_inline_index_bytes(const ColumnWriter& writer,
+                                               const io::FileWriter& file_writer,
+                                               uint64_t inline_index_bytes) {
+    // Materialized paths write inline indexes alongside their data. The compressed data count
+    // still includes those paths' data pages and excludes their index pages.
+    EXPECT_EQ(writer.get_total_compressed_data_pages_bytes() + inline_index_bytes,
+              file_writer.bytes_appended());
+}
+
 class VariantColumnWriterReaderTest : public testing::Test {
 public:
     // Parent VARIANT column with an extracted VARIANT subcolumn `v.payload`, i.e. the layout
@@ -1727,8 +1736,10 @@ protected:
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
     }
 
-    RowsetSharedPtr create_variant_rowset(const std::vector<std::vector<std::string>>& batches,
-                                          int64_t version, int64_t max_rows_per_segment = 200) {
+    RowsetSharedPtr create_variant_rowset(
+            const std::vector<std::vector<std::string>>& batches, int64_t version,
+            int64_t max_rows_per_segment = 200,
+            ParseConfig::ParseTo v1_parse_target = ParseConfig {}.parse_to) {
         RowsetWriterContext ctx;
         RowsetId rowset_id;
         rowset_id.init(version + 1000);
@@ -1770,6 +1781,7 @@ protected:
                     json_col->insert_data(json.data(), json.size());
                 }
                 ParseConfig config;
+                config.parse_to = v1_parse_target;
                 variant_util::parse_json_to_variant(*variant_col, *json_col, config);
                 columns[0] = std::move(variant_col);
             }
@@ -2069,9 +2081,11 @@ protected:
         rowset_ctx.tablet_path = _tablet->tablet_path();
 
         TabletColumn column = _tablet_schema->column(0);
+        uint64_t inline_index_bytes = 0;
         ColumnWriterOptions opts;
         opts.meta = footer->add_columns();
         opts.index_file_writer = index_file_writer.get();
+        opts.inline_index_bytes = &inline_index_bytes;
         opts.compression_type = CompressionTypePB::LZ4;
         opts.file_writer = file_writer.get();
         opts.footer = footer;
@@ -2107,8 +2121,7 @@ protected:
 
         RETURN_IF_ERROR(writer->finish());
         RETURN_IF_ERROR(writer->write_data());
-        // The file holds only the data pages of this variant so far.
-        EXPECT_EQ(writer->get_total_compressed_data_pages_bytes(), file_writer->bytes_appended());
+        expect_data_and_inline_index_bytes(*writer, *file_writer, inline_index_bytes);
         RETURN_IF_ERROR(writer->write_ordinal_index());
         RETURN_IF_ERROR(writer->write_zone_map());
         if (index_write_policy == VariantIndexWritePolicy::BLOOM_AND_INVERTED) {
@@ -2369,7 +2382,8 @@ protected:
     Status write_storage_parsed_segment(const std::vector<std::string>& jsons,
                                         std::string_view rowset_id, SegmentFooterPB* footer,
                                         std::string* file_path, bool write_inverted_index = false,
-                                        VariantStorageParseWriteResult* result = nullptr) {
+                                        VariantStorageParseWriteResult* result = nullptr,
+                                        uint64_t* inline_index_bytes = nullptr) {
         if (footer == nullptr || file_path == nullptr) {
             return Status::InvalidArgument("footer or file_path is null");
         }
@@ -2398,6 +2412,7 @@ protected:
         opts.compression_type = CompressionTypePB::LZ4;
         opts.file_writer = file_writer.get();
         opts.footer = footer;
+        opts.inline_index_bytes = inline_index_bytes;
         opts.rowset_ctx = &rowset_ctx;
         _init_column_meta(opts.meta, 0, parent_column, opts);
 
@@ -4565,7 +4580,9 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
 
     // 4. create column_writer
     SegmentFooterPB footer;
+    uint64_t inline_index_bytes = 0;
     ColumnWriterOptions opts;
+    opts.inline_index_bytes = &inline_index_bytes;
     opts.meta = footer.add_columns();
     opts.compression_type = CompressionTypePB::LZ4;
     opts.file_writer = file_writer.get();
@@ -4601,8 +4618,7 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
     EXPECT_TRUE(st.ok()) << st.msg();
     st = writer->write_data();
     EXPECT_TRUE(st.ok()) << st.msg();
-    // The root, the subcolumns and the sparse columns all count to the variant.
-    EXPECT_EQ(writer->get_total_compressed_data_pages_bytes(), file_writer->bytes_appended());
+    expect_data_and_inline_index_bytes(*writer, *file_writer, inline_index_bytes);
     EXPECT_GT(writer->get_total_uncompressed_data_pages_bytes(), 0);
     EXPECT_GT(writer->get_raw_data_bytes(), 0);
     st = writer->write_ordinal_index();
@@ -6881,6 +6897,36 @@ TEST_F(VariantColumnWriterReaderTest,
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
 }
 
+TEST_F(VariantColumnWriterReaderTest, test_v1_doc_value_staging_preserves_footer_data_bytes) {
+    init_variant_tablet(33013, 2);
+    _tablet_schema->mutable_column(0).set_variant_is_v2(false);
+
+    const std::vector<std::vector<std::string>> batches {
+            {R"({"a":1000,"b":"first payload"})", R"({"a":2000,"b":"second payload"})"}};
+    auto parse_time_rowset =
+            create_variant_rowset(batches, 1, 200, ParseConfig::ParseTo::OnlySubcolumns);
+    auto staging_rowset =
+            create_variant_rowset(batches, 2, 200, ParseConfig::ParseTo::OnlyDocValueColumn);
+
+    SegmentFooterPB parse_time_footer;
+    SegmentFooterPB staging_footer;
+    ASSERT_TRUE(read_rowset_metas(parse_time_rowset, &parse_time_footer).ok());
+    ASSERT_TRUE(read_rowset_metas(staging_rowset, &staging_footer).ok());
+    ASSERT_GT(parse_time_footer.columns_size(), 0);
+    ASSERT_NE(find_footer_column_meta_by_relative_path(staging_footer, "a"), nullptr);
+    ASSERT_NE(find_footer_column_meta_by_relative_path(staging_footer, "b"), nullptr);
+
+    const auto& expected = parse_time_footer.columns(0);
+    const auto& actual = staging_footer.columns(0);
+    ASSERT_EQ(actual.unique_id(), _tablet_schema->column(0).unique_id());
+    ASSERT_GT(expected.raw_data_bytes(), 0);
+    ASSERT_GT(expected.compressed_data_bytes(), 0);
+    ASSERT_GT(expected.uncompressed_data_bytes(), 0);
+    EXPECT_EQ(actual.raw_data_bytes(), expected.raw_data_bytes());
+    EXPECT_EQ(actual.compressed_data_bytes(), expected.compressed_data_bytes());
+    EXPECT_EQ(actual.uncompressed_data_bytes(), expected.uncompressed_data_bytes());
+}
+
 TEST_F(VariantColumnWriterReaderTest, test_storage_parse_kv_reduces_sparse_parse_write_footprint) {
     constexpr size_t kRows = 2048;
     constexpr size_t kDenseKeys = 2;
@@ -6903,14 +6949,18 @@ TEST_F(VariantColumnWriterReaderTest, test_storage_parse_kv_reduces_sparse_parse
     }
 
     VariantStorageParseWriteResult kv_result;
+    uint64_t inline_index_bytes = 0;
     {
         ScopedVariantStorageParseMode guard(2);
         SegmentFooterPB footer;
         std::string file_path;
         auto st = write_storage_parsed_segment(jsons, "force_doc_value", &footer, &file_path, false,
-                                               &kv_result);
+                                               &kv_result, &inline_index_bytes);
         ASSERT_TRUE(st.ok()) << st.to_string();
     }
+
+    ASSERT_GT(inline_index_bytes, 0);
+    EXPECT_LT(inline_index_bytes, kv_result.segment_file_size);
 
     EXPECT_EQ(parse_time_result.num_rows, kRows);
     EXPECT_EQ(kv_result.num_rows, kRows);
