@@ -50,7 +50,7 @@ SchemaViewDependencyScanner::~SchemaViewDependencyScanner() = default;
 
 Status SchemaViewDependencyScanner::start(RuntimeState* state) {
     _block_rows_limit = state->batch_size();
-    _rpc_timeout = state->execution_timeout() * 1000;
+    _rpc_timeout = get_execution_timeout_ms(state->execution_timeout());
     return Status::OK();
 }
 
