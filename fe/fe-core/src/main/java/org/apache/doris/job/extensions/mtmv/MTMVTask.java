@@ -47,7 +47,6 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
-import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.task.AbstractTask;
@@ -399,6 +398,13 @@ public class MTMVTask extends AbstractTask {
                     queryAnalysis.getOneLevelTables());
             checkNoRowTtlBaseTable();
             beforeMTMVRefresh();
+            // Schema reanalysis and partition alignment must share the execution snapshot generation.
+            StatementContext taskStatement = ctx.getStatementContext();
+            if (taskStatement == null) {
+                taskStatement = new StatementContext(ctx, new OriginStatement(mtmv.getQuerySql(), 0));
+                ctx.setStatementContext(taskStatement);
+            }
+            snapshots.forEach(taskStatement::setSnapshot);
             List<TableIf> tableIfs = Lists.newArrayList(queryAnalysis.getAllLevelTables());
             tableIfs.sort(Comparator.comparing(TableIf::getId));
 
@@ -516,7 +522,11 @@ public class MTMVTask extends AbstractTask {
             if (mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.SELF_MANAGE) {
                 Set<MTMVRelatedTableIf> pctTables = mtmv.getMvPartitionInfo().getPctTables();
                 for (MTMVRelatedTableIf pctTable : pctTables) {
-                    if (!pctTable.isValidRelatedTable()) {
+                    Optional<MvccSnapshot> snapshot = pctTable instanceof MvccTable
+                            ? Optional.ofNullable(snapshots.get(new MvccTableInfo((MvccTable) pctTable)))
+                            : Optional.empty();
+                    // Qualification must describe the same files that partition alignment and execution read.
+                    if (!pctTable.isValidRelatedTable(snapshot)) {
                         throw new PartitionPlanningException("MTMV " + mtmv.getName()
                                 + "'s pct table " + pctTable.getName()
                                 + " is not a valid pct table anymore, stop refreshing."
@@ -1964,6 +1974,14 @@ public class MTMVTask extends AbstractTask {
      * @throws DdlException
      */
     private void beforeMTMVRefresh() throws AnalysisException, DdlException {
+        Set<MTMVRelatedTableIf> pctTables =
+                mtmv.getMvPartitionInfo().getPartitionType() == MTMVPartitionType.SELF_MANAGE
+                ? Collections.emptySet() : mtmv.getMvPartitionInfo().getPctTables();
+        // Schema reanalysis can discover additional PCT candidates through an altered view. Warm those
+        // candidates before table locks too; ordinary refreshes still materialize only persisted PCT inputs.
+        boolean analyzePartitionCandidates =
+                mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.SELF_MANAGE
+                && MTMVState.SCHEMA_CHANGE.equals(mtmv.getStatus().getState());
         for (BaseTableInfo tableInfo : relation.getBaseTablesOneLevelAndFromView()) {
             TableIf tableIf = MTMVUtil.getTable(tableInfo);
             if (tableIf instanceof MTMVBaseTableIf) {
@@ -1973,9 +1991,9 @@ public class MTMVTask extends AbstractTask {
             if (tableIf instanceof MvccTable) {
                 MvccTable mvccTable = (MvccTable) tableIf;
                 MvccSnapshot mvccSnapshot = mvccTable.loadSnapshot(Optional.empty(), Optional.empty());
-                if (mvccTable instanceof PluginDrivenMvccExternalTable) {
-                    mvccSnapshot = ((PluginDrivenMvccExternalTable) mvccTable)
-                            .materializePartitionViewForMtmv(mvccSnapshot);
+                // Non-PCT dependencies need only table freshness; projection can read every manifest.
+                if (pctTables.contains(tableIf) || analyzePartitionCandidates) {
+                    mvccSnapshot = mvccTable.materializePartitionViewForMtmv(mvccSnapshot);
                 }
                 snapshots.put(new MvccTableInfo(mvccTable), mvccSnapshot);
             }

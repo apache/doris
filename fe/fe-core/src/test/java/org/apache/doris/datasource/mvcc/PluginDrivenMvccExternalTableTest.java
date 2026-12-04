@@ -2461,6 +2461,23 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
+    public void testRangeViewMaximumDateUsesMaxValue() {
+        Fixture f = Fixture.rangeView(rangeView(
+                rangePart("pmax", "9999-12-31", "MAXVALUE", FRESH_777)));
+        RangePartitionItem item = (RangePartitionItem) f.table.getNameToPartitionItems(Optional.empty()).get("pmax");
+        Assertions.assertEquals("9999-12-31", item.getItems().lowerEndpoint().getKeys().get(0).getStringValue());
+        Assertions.assertTrue(item.getItems().upperEndpoint().isMaxValue());
+    }
+
+    @Test
+    public void testRangeViewMaxValueStringRemainsLiteral() {
+        Fixture f = Fixture.rangeView(rangeView(rangePart("pstring", "A", "MAXVALUE", FRESH_777)), Type.STRING);
+        RangePartitionItem item = (RangePartitionItem) f.table.getNameToPartitionItems(Optional.empty()).get("pstring");
+        Assertions.assertFalse(item.getItems().upperEndpoint().isMaxValue());
+        Assertions.assertEquals("MAXVALUE", item.getItems().upperEndpoint().getKeys().get(0).getStringValue());
+    }
+
+    @Test
     public void testRangeViewTimestamptzBoundsStayUtcInEverySessionZone() throws AnalysisException {
         // Transform bounds are UTC instants, and the NULL-min sentinel must stay below them: parsing it as a
         // wall-clock date would underflow year zero in a positive-offset session.
@@ -2561,6 +2578,23 @@ public class PluginDrivenMvccExternalTableTest {
                 invalid.table.getPartitionType(Optional.empty()));
         Assertions.assertFalse(invalid.table.isValidRelatedTable(),
                 "an UNPARTITIONED range-view table is NOT a valid related table (stops MTMV refresh)");
+    }
+
+    @Test
+    public void testRelatedTableValidityUsesRefreshPinInsteadOfLaterMetadata() {
+        Fixture valid = Fixture.rangeView(rangeView(
+                rangePart("p20240101", "2024-01-01", "2024-01-02", FRESH_555)));
+        MvccSnapshot validPin = valid.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Mockito.when(valid.metadata.getMvccPartitionView(valid.session, valid.pinnedHandle))
+                .thenReturn(Optional.of(ConnectorMvccPartitionView.unpartitioned()));
+        Assertions.assertTrue(valid.table.isValidRelatedTable(Optional.of(validPin)));
+
+        Fixture invalid = Fixture.rangeView(ConnectorMvccPartitionView.unpartitioned());
+        MvccSnapshot invalidPin = invalid.table.loadSnapshot(Optional.empty(), Optional.empty());
+        Mockito.when(invalid.metadata.getMvccPartitionView(invalid.session, invalid.pinnedHandle))
+                .thenReturn(Optional.of(rangeView(
+                        rangePart("p20240101", "2024-01-01", "2024-01-02", FRESH_555))));
+        Assertions.assertFalse(invalid.table.isValidRelatedTable(Optional.of(invalidPin)));
     }
 
     @Test

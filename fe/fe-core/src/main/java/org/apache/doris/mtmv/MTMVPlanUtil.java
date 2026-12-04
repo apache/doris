@@ -558,6 +558,24 @@ public class MTMVPlanUtil {
 
     public static MTMVAnalyzeQueryInfo analyzeQueryWithSql(MTMV mtmv, ConnectContext ctx,
             Map<String, String> mvProperties, Optional<IvmRewriteContext> ivmRewriteContext) throws UserException {
+        // SQL parsing replaces the context; the caller still owns its captured pins and metadata leases.
+        StatementContext caller = ctx.getStatementContext();
+        try {
+            return analyzeQueryWithSqlInternal(mtmv, ctx, mvProperties, ivmRewriteContext);
+        } finally {
+            StatementContext analysis = ctx.getStatementContext();
+            try {
+                if (analysis != caller) {
+                    analysis.close();
+                }
+            } finally {
+                ctx.setStatementContext(caller);
+            }
+        }
+    }
+
+    private static MTMVAnalyzeQueryInfo analyzeQueryWithSqlInternal(MTMV mtmv, ConnectContext ctx,
+            Map<String, String> mvProperties, Optional<IvmRewriteContext> ivmRewriteContext) throws UserException {
         String querySql = mtmv.getQuerySql();
         MTMVPartitionDefinition mtmvPartitionDefinition =
                 MTMVPartitionDefinition.forReanalysis(mtmv.getMvPartitionInfo());
@@ -565,11 +583,16 @@ public class MTMVPlanUtil {
                 .filter(Column::isKey)
                 .map(Column::getName)
                 .collect(Collectors.toList());
+        StatementContext caller = ctx.getStatementContext();
         List<StatementBase> statements;
         try {
             statements = new NereidsParser().parseSQL(querySql);
         } catch (Exception e) {
             throw new ParseException("Nereids parse failed. " + e.getMessage());
+        }
+        // Binding must use the materialized refresh pins even when metadata caching is disabled.
+        if (caller != null) {
+            ctx.getStatementContext().inheritMvccSnapshots(caller);
         }
         StatementBase parsedStmt = statements.get(0);
         LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();

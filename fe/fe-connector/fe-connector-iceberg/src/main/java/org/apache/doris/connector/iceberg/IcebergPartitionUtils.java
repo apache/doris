@@ -759,8 +759,8 @@ final class IcebergPartitionUtils {
      */
     static ConnectorMvccPartitionView buildMvccPartitionView(Table table, long pinnedSnapshotId,
             TableIdentifier id, IcebergPartitionCache cache) {
-        if (!isValidRelatedTable(table)) {
-            return ConnectorMvccPartitionView.unpartitioned();
+        if (!IcebergMvPartitionSnapshot.supportsAllSpecs(table)) {
+            return buildEvolvedMvccPartitionView(table, pinnedSnapshotId);
         }
         long snapshotId;
         if (pinnedSnapshotId >= 0) {
@@ -792,6 +792,9 @@ final class IcebergPartitionUtils {
         // would make the name self-enclose and be dropped (0 partitions where master keeps 1).
         Map<String, RangeBuild> allByName = new LinkedHashMap<>();
         for (IcebergRawPartition raw : loadRawPartitions(id, table, snapshotId, cache)) {
+            if (!IcebergMvPartitionSnapshot.hasRepresentableRange(raw.values.get(0), raw.transforms.get(0))) {
+                return ConnectorMvccPartitionView.unpartitioned();
+            }
             RangeBuild rb = buildRange(raw.name, raw.values.get(0), raw.transforms.get(0), sourceType,
                     raw.lastUpdateTime, raw.lastSnapshotId);
             allByName.put(rb.name, rb);
@@ -940,38 +943,38 @@ final class IcebergPartitionUtils {
         return partitions;
     }
 
-    /**
-     * Port of master {@code IcebergExternalTable.isValidRelatedTable}: an iceberg table is a valid MTMV related
-     * table iff EVERY partition spec has exactly one field whose transform is {@code year}/{@code month}/{@code
-     * day}/{@code hour}, and the partition source column is stable across partition evolution (a single distinct
-     * source column over all specs). Failure -> the connector reports an UNPARTITIONED view.
-     */
+    /** Validates the current snapshot while retaining the original fast path for time-transform-only tables. */
     static boolean isValidRelatedTable(Table table) {
-        Set<String> allFields = new HashSet<>();
-        for (PartitionSpec spec : table.specs().values()) {
-            if (spec == null) {
-                return false;
-            }
-            List<PartitionField> fields = spec.fields();
-            if (fields.size() != 1) {
-                return false;
-            }
-            PartitionField partitionField = fields.get(0);
-            Type sourceType = spec.schema().findType(partitionField.sourceId());
-            // Historical void partition fields can outlive their dropped source column.
-            if (sourceType == null || sourceType.typeId() == Type.TypeID.TIMESTAMP_NANO) {
-                // Calendar boundaries and the NULL sentinel can exceed TIMESTAMP_NS's domain.
-                // Leave pruning to Iceberg instead of building invalid Doris RANGE boundaries.
-                return false;
-            }
-            String transformName = partitionField.transform().toString();
-            if (!YEAR.equals(transformName) && !MONTH.equals(transformName)
-                    && !DAY.equals(transformName) && !HOUR.equals(transformName)) {
-                return false;
-            }
-            allFields.add(table.schema().findColumnName(partitionField.sourceId()));
+        return IcebergMvPartitionSnapshot.supportsAllSpecs(table)
+                || IcebergMvPartitionSnapshot.qualifies(table, -1);
+    }
+
+    private static ConnectorMvccPartitionView buildEvolvedMvccPartitionView(Table table, long pinnedSnapshotId) {
+        IcebergMvPartitionSnapshot snapshot = IcebergMvPartitionSnapshot.load(table, pinnedSnapshotId);
+        if (!snapshot.isSupported()) {
+            LOG.debug("Iceberg table {} is not eligible for a partitioned MV: {}",
+                    table.name(), snapshot.getUnsupportedReason());
+            return ConnectorMvccPartitionView.unpartitioned();
         }
-        return allFields.size() == 1;
+        Map<String, RangeBuild> ranges = new java.util.TreeMap<>();
+        for (IcebergMvPartitionSnapshot.Partition partition : snapshot.getPartitions()) {
+            ranges.put(partition.getName(), buildRange(partition.getName(), partition.getValue(),
+                    partition.getRangeTransform(), snapshot.getSourceType(), snapshot.getUpdateTimeMicros(),
+                    snapshot.getSnapshotId()));
+        }
+        Set<String> survivors = new LinkedHashSet<>(ranges.keySet());
+        mergeOverlapPartitions(new ArrayList<>(ranges.values()), survivors);
+        List<ConnectorMvccPartition> partitions = new ArrayList<>(survivors.size());
+        for (String name : survivors) {
+            RangeBuild range = ranges.get(name);
+            // A surviving file's update time cannot detect removal of another member of the same range.
+            // Newly compatible layouts therefore use the pinned table snapshot as a conservative equality token.
+            partitions.add(new ConnectorMvccPartition(name, range.lowerBound, range.upperBound,
+                    snapshot.getSnapshotId()));
+        }
+        return new ConnectorMvccPartitionView(ConnectorMvccPartitionView.Style.RANGE,
+                ConnectorMvccPartitionView.Freshness.SNAPSHOT_ID, partitions,
+                snapshot.getUpdateTimeMicros(), snapshot.getUpdateTimeMicros() / 1000);
     }
 
     /**
@@ -1105,7 +1108,10 @@ final class IcebergPartitionUtils {
             long lastUpdateTime, long lastSnapshotId) {
         if (value == null) {
             LocalDateTime nullLower = LocalDateTime.of(0, 1, 1, 0, 0, 0);
-            return new RangeBuild(name, nullLower, nullLower.plusDays(1),
+            // Merge against the same successor that FE emits; a whole day would swallow valid timestamp hours.
+            LocalDateTime nullUpper = sourceType.typeId() == TypeID.DATE
+                    ? nullLower.plusDays(1) : nullLower.plusNanos(1000);
+            return new RangeBuild(name, nullLower, nullUpper,
                     Collections.singletonList("0000-01-01"), Collections.emptyList(),
                     lastUpdateTime, lastSnapshotId);
         }
@@ -1143,9 +1149,11 @@ final class IcebergPartitionUtils {
         // "yyyy-MM-dd", iceberg TIMESTAMP/TIMESTAMPTZ -> "yyyy-MM-dd HH:mm:ss" (HOUR's source is always a
         // timestamp). Equivalent to master's c.getType().isDate()||isDateV2() formatter switch.
         DateTimeFormatter formatter = sourceType.typeId() == TypeID.DATE ? RANGE_DATE_FORMAT : RANGE_DATETIME_FORMAT;
+        // The last valid calendar interval ends in year 10000, outside Doris's literal domain.
+        String upperBound = upper.getYear() > 9999 ? "MAXVALUE" : upper.format(formatter) + rangeOffset(sourceType);
         return new RangeBuild(name, lower, upper,
                 Collections.singletonList(lower.format(formatter) + rangeOffset(sourceType)),
-                Collections.singletonList(upper.format(formatter) + rangeOffset(sourceType)),
+                Collections.singletonList(upperBound),
                 lastUpdateTime, lastSnapshotId);
     }
 

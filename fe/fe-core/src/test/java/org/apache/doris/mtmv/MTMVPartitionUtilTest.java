@@ -194,6 +194,27 @@ public class MTMVPartitionUtilTest {
     }
 
     @Test
+    public void testFreshnessModeTransitionRefreshesEvenWhenVersionTokensAreEqual() throws AnalysisException {
+        String evolvedName = "spec_0/event_date=100#mv";
+        String legacyName = "spec_0/event_date=100";
+        MTMVSnapshotIdSnapshot token = new MTMVSnapshotIdSnapshot(77L);
+        BaseTableInfo related = new BaseTableInfo(baseOlapTable);
+        MTMVRefreshPartitionSnapshot partition = new MTMVRefreshPartitionSnapshot();
+        partition.getPctSnapshot(related).put(evolvedName, token);
+        MTMVRefreshSnapshot persisted = new MTMVRefreshSnapshot();
+        persisted.updateSnapshots(java.util.Collections.singletonMap("name1", partition),
+                Sets.newHashSet("name1"));
+        Mockito.when(mtmv.getRefreshSnapshot()).thenReturn(persisted);
+        Mockito.when(partitionSnapshots.get(baseOlapTable, evolvedName)).thenReturn(token);
+        Assertions.assertTrue(MTMVPartitionUtil.isSyncWithPartitions(
+                context, partitionSnapshots, "name1", Sets.newHashSet(evolvedName), baseOlapTable));
+        // Cleanup may switch to a surviving file's token, equal to the last table-snapshot token.
+        // The actual persisted source-name set must still force refresh when the mode changes.
+        Assertions.assertFalse(MTMVPartitionUtil.isSyncWithPartitions(
+                context, partitionSnapshots, "name1", Sets.newHashSet(legacyName), baseOlapTable));
+    }
+
+    @Test
     public void testIsMTMVPartitionSyncWithImmutableExcludedTriggerTables() throws AnalysisException {
         Map<MTMVRelatedTableIf, Set<String>> partitionMappings = Maps.newHashMap();
         partitionMappings.put(baseOlapTable, Sets.newHashSet("name2"));
