@@ -21,6 +21,8 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.Pair;
+import org.apache.doris.connector.ConnectorFactory;
+import org.apache.doris.connector.PluginMetadataTableFunction;
 import org.apache.doris.datasource.VariantWritePlanValidator;
 import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
 import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteValidator;
@@ -70,6 +72,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch;
+import org.apache.doris.nereids.trees.expressions.functions.table.PluginMetadataTable;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -1966,17 +1969,26 @@ public class BindExpression implements AnalysisRuleFactory {
                 arguments = new Properties(boundProperties);
             }
         }
-        FunctionBuilder functionBuilder = functionRegistry.findFunctionBuilder(functionName, arguments);
-        Pair<? extends Expression, ? extends BoundFunction> bindResult
-                = functionBuilder.build(functionName, arguments);
-        if (!(bindResult.first instanceof TableValuedFunction)) {
-            throw new AnalysisException(bindResult.first.toSql() + " is not a TableValuedFunction");
+        // A plugin cannot declare the name of a table function the engine implements itself, so the engine's own
+        // table functions keep their names whichever plugins are loaded.
+        Optional<PluginMetadataTableFunction> pluginFunction = ConnectorFactory.getMetadataTableFunction(functionName);
+        Expression bound;
+        if (pluginFunction.isPresent()) {
+            bound = new PluginMetadataTable(pluginFunction.get(), arguments);
+        } else {
+            FunctionBuilder functionBuilder = functionRegistry.findFunctionBuilder(functionName, arguments);
+            Pair<? extends Expression, ? extends BoundFunction> bindResult
+                    = functionBuilder.build(functionName, arguments);
+            bound = bindResult.first;
+        }
+        if (!(bound instanceof TableValuedFunction)) {
+            throw new AnalysisException(bound.toSql() + " is not a TableValuedFunction");
         }
         Optional<SqlCacheContext> sqlCacheContext = statementContext.getSqlCacheContext();
         if (sqlCacheContext.isPresent()) {
             sqlCacheContext.get().setCannotProcessExpression(true);
         }
-        TableValuedFunction tableValuedFunction = (TableValuedFunction) bindResult.first;
+        TableValuedFunction tableValuedFunction = (TableValuedFunction) bound;
         if (!(tableValuedFunction instanceof ExternalSearch)) {
             return new LogicalTVFRelation(unboundTVFRelation.getRelationId(), tableValuedFunction, ImmutableList.of());
         }

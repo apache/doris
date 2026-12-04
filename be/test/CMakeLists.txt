@@ -168,6 +168,11 @@ if (APPLE)
     # dependency, so parallel ninja could link doris_be_test before the
     # archive exists.
     add_dependencies(doris_be_test vector_search_test)
+    # Nor does it make the archive an input of the link: when only a test in
+    # storage/index/ann/ changes, the archive is rebuilt and doris_be_test is
+    # not relinked, so the tests run the old code.
+    set_property(TARGET doris_be_test APPEND PROPERTY
+        LINK_DEPENDS $<TARGET_FILE:vector_search_test>)
 else()
     target_link_libraries(doris_be_test ${TEST_LINK_LIBS}
         -Wl,--whole-archive vector_search_test -Wl,--no-whole-archive)

@@ -510,3 +510,102 @@ POINT (1 2)	0101000000000000000000F03F0000000000000040
 2	false	1	["ordinary-key"]	true	false	1	["ordinary-key"]	true	false	true	10	false	true	11
 3	true	\N	\N	true	false	0	[]	true	true	true	\N	false	true	empty-control
 
+-- !spatial_forwarded_nulls --
+0	false	0	true	false	0	true	["0"]	true	["0"]	true	2	0	true	true	2	0	true	true
+1	false	1	true	false	1	true	["1"]	true	["1"]	true	2	1	true	true	2	1	true	true
+10	false	10	true	false	10	true	["10"]	true	["10"]	true	2	10	true	true	2	10	true	true
+11	false	11	true	false	11	true	["11"]	true	["11"]	true	2	11	true	true	2	11	true	true
+12	false	12	true	false	12	true	["12"]	true	["12"]	true	2	12	true	true	2	12	true	true
+2	false	2	true	false	2	true	["2"]	true	["2"]	true	2	2	true	true	2	2	true	true
+20	false	20	true	false	20	true	["20"]	true	["20"]	true	2	20	true	true	2	20	true	true
+21	false	21	true	false	21	true	["21"]	true	["21"]	true	2	21	true	true	2	21	true	true
+22	false	22	true	false	22	true	["22"]	true	["22"]	true	2	22	true	true	2	22	true	true
+30	false	30	true	false	30	true	["30"]	true	["30"]	true	2	30	true	true	2	30	true	true
+31	false	31	true	false	31	true	["31"]	true	["31"]	true	2	31	true	true	2	31	true	true
+32	false	32	true	false	32	true	["32"]	true	["32"]	true	2	32	true	true	2	32	true	true
+40	false	40	true	false	40	true	["40"]	true	["40"]	true	2	40	true	true	2	40	true	true
+41	false	41	true	false	41	true	["41"]	true	["41"]	true	2	41	true	true	2	41	true	true
+42	false	42	true	false	42	true	["42"]	true	["42"]	true	2	42	true	true	2	42	true	true
+50	false	50	true	false	50	true	["50"]	true	["50"]	true	2	50	true	true	2	50	true	true
+51	false	51	true	false	51	true	["51"]	true	["51"]	true	2	51	true	true	2	51	true	true
+52	false	52	true	false	52	true	["52"]	true	["52"]	true	2	52	true	true	2	52	true	true
+
+-- !spatial_forwarded_shared_values --
+6	6
+
+-- !spatial_forwarded_shared_evaluation --
+0	2	1
+1	2	1
+2	2	1
+
+-- !case_colliding_producers_0 --
+2
+
+-- !case_colliding_chain_0 --
+3
+
+-- !case_colliding_shared_0 --
+2
+2
+
+-- !case_forwarded_values_0 --
+0	1	0	0	0	0	1
+1	1	1	1	1	1	1
+10	1	10	10	10	10	1
+11	1	11	11	11	11	1
+12	1	12	12	12	12	1
+2	1	2	2	2	2	1
+20	2	20	20	20	20	2
+21	2	21	21	21	21	2
+22	2	22	22	22	22	2
+
+-- !case_colliding_producers_1 --
+3
+
+-- !case_colliding_chain_1 --
+4
+
+-- !case_colliding_shared_1 --
+3
+3
+
+-- !case_forwarded_values_1 --
+100	1	100	100	100	100	1
+101	1	101	101	101	101	1
+102	1	102	102	102	102	1
+110	1	110	110	110	110	1
+111	1	111	111	111	111	1
+112	1	112	112	112	112	1
+120	2	120	120	120	120	2
+121	2	121	121	121	121	2
+122	2	122	122	122	122	2
+
+-- !case_colliding_producers_2 --
+4
+
+-- !case_colliding_chain_2 --
+5
+
+-- !case_colliding_shared_2 --
+4
+4
+
+-- !case_forwarded_values_2 --
+200	1	200	200	200	200	1
+201	1	201	201	201	201	1
+202	1	202	202	202	202	1
+210	1	210	210	210	210	1
+211	1	211	211	211	211	1
+212	1	212	212	212	212	1
+220	2	220	220	220	220	2
+221	2	221	221	221	221	2
+222	2	222	222	222	222	2
+
+-- !spatial_project_cache_scope --
+0	0	0	0	0	0	false	false	false	false	false	true	true	true	true	true
+1	1	1	1	1	1	false	false	false	false	false	true	true	true	true	true
+10	10	10	10	10	10	false	false	false	false	false	true	true	true	true	true
+11	11	11	11	11	11	false	false	false	false	false	true	true	true	true	true
+12	12	12	12	12	12	false	false	false	false	false	true	true	true	true	true
+2	2	2	2	2	2	false	false	false	false	false	true	true	true	true	true
+

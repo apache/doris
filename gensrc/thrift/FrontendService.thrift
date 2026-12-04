@@ -978,6 +978,7 @@ struct TMetadataTableRequestParams {
   // wire-compatible across maintained branches. Do not reuse this id.
   15: optional set<string> reserved_field_15
   16: optional PlanNodes.TLanceIndexMetadataParams lance_index_metadata_params
+  17: optional PlanNodes.TConnectorTableFunctionParams connector_table_function_params
 }
 
 struct TSchemaTableRequestParams {
