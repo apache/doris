@@ -67,8 +67,10 @@ suite("test_iceberg_low_cardinality_partial_agg", "p0,external,doris,external_do
             it.contains("fragmentJob: UnassignedScanSingleRemoteTableJob")
         }
         assertNotNull(scanJobs, plan)
+        def scanAssignments = (scanJobs =~ worker).collect { it[1] }
         [type: exchange.group(1), states: plan.readLines().count { it.contains("adaptive decimal state:") },
-         workers: (plan =~ worker).collect { it[1] }.toSet(), tasks: (scanJobs =~ worker).size()]
+         workers: (plan =~ worker).collect { it[1] }.toSet(),
+         scanWorkers: scanAssignments.toSet(), tasks: scanAssignments.size()]
     }
     def checkPlan = { observed, expected ->
         assertEquals(expected, observed.type, observed.toString())
@@ -124,12 +126,22 @@ suite("test_iceberg_low_cardinality_partial_agg", "p0,external,doris,external_do
     qt_decimal_avg decimalAvg
 
     def batchSum = query("sum(amount)", false, "", true)
+    // The fixture defines the expected topology independently of the plan being tested.
+    // Dedicated multi-worker fixtures set 2; the homogeneous External pipeline uses all live BEs.
+    def configuredBatchWorkers = context.config.otherConfigs.get("icebergPartialAggBatchWorkers")
+    def expectedBatchWorkers = configuredBatchWorkers == "all-alive"
+            ? sql_return_maparray("SHOW BACKENDS").count { it.Alive.toString().toBoolean() }
+            : configuredBatchWorkers?.toString()?.toInteger()
     def batch = inspectPlan(batchSum)
-    if (batch.workers.size() > 1) {
+    if (expectedBatchWorkers != null) {
+        assertTrue(expectedBatchWorkers > 0, "The batch fixture requires at least one scan worker")
+        assertEquals(expectedBatchWorkers, batch.scanWorkers.size(), "Batch scan worker assignment: ${batch}")
+    }
+    if ((expectedBatchWorkers ?: batch.scanWorkers.size()) > 1) {
         checkPlan(batch, hash)
-        assertEquals(sql(decimalSum), sql(batchSum))
         logger.info("Iceberg multi-worker Decimal fallback plan=${batch}")
     }
+    assertEquals(sql(decimalSum), sql(batchSum))
 
     def forcedDecimal = query("sum(amount)", true)
     checkPlan(inspectPlan(forcedDecimal), hash)

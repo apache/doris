@@ -169,6 +169,8 @@ lance_rest_port=19102
 enableIcebergTest=true
 // This pipeline deploys the same build on the FE and all BEs. Require the single-worker Decimal path.
 icebergPartialAggBackend="current"
+// In this fixture all live BEs are eligible for the Iceberg batch scan.
+icebergPartialAggBatchWorkers="all-alive"
 
 // polaris rest catalog config
 polaris_rest_uri_port=20181
