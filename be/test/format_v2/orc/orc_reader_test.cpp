@@ -13601,6 +13601,49 @@ TEST_F(NewOrcReaderTest, DateInteriorLeapDayDisablesAggregateAndSarg) {
                         .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
 }
 
+TEST_F(NewOrcReaderTest, DateConditionCacheCannotHideEagerConversionErrors) {
+    const auto path = (_test_dir / "date_condition_cache.orc").string();
+    write_date_orc_file(path, {-719469});
+    for (const bool pruning : {false, true}) {
+        auto cache = std::make_shared<ConditionCacheContext>();
+        cache->filter_result = std::make_shared<std::vector<bool>>();
+        for (const bool lazy : {true, false}) {
+            auto io_context = std::make_shared<io::IOContext>();
+            auto reader = create_reader_for_path(path, nullptr, io_context);
+            TQueryOptions options;
+            options.__set_enable_orc_lazy_mat(lazy);
+            options.__set_enable_orc_filter_by_min_max(pruning);
+            RuntimeState state {options, TQueryGlobals()};
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->predicate_columns = {field_projection(0)};
+            request->non_predicate_columns = {field_projection(1)};
+            request->local_positions = {{format::LocalColumnId(0), format::LocalIndex(0)},
+                                        {format::LocalColumnId(1), format::LocalIndex(1)}};
+            request->conjuncts = {VExprContext::create_shared(
+                    std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+            ASSERT_TRUE(reader->open(request).ok());
+            cache->is_hit = !lazy;
+            reader->set_condition_cache_context(cache);
+            auto block = build_file_block(schema);
+            size_t rows = 0;
+            bool eof = false;
+            const auto status = reader->get_block(&block, &rows, &eof);
+            if (lazy) {
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_FALSE(cache->filter_result->empty());
+                EXPECT_FALSE((*cache->filter_result)[0]);
+            } else {
+                EXPECT_FALSE(status.ok()) << "pruning=" << pruning;
+                EXPECT_NE(status.to_string().find("-719469"), std::string::npos);
+                EXPECT_EQ(io_context->condition_cache_filtered_rows, 0);
+            }
+        }
+    }
+}
+
 TEST_F(NewOrcReaderTest, DateCountValidatesScalarAndNestedValues) {
     const std::vector<std::vector<std::optional<int64_t>>> cases = {
             {-719528, -719469, -719468},
