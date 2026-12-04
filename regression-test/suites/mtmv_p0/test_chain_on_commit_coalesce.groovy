@@ -22,6 +22,16 @@ suite("test_chain_on_commit_coalesce") {
     def mvDown = "test_chain_on_commit_coalesce_mv_down"
     def mvDown2 = "test_chain_on_commit_coalesce_mv_down2"
 
+    def getLatestTask = { String mvName ->
+        def rows = sql_return_maparray """
+            SELECT TaskId, Status, CreateTime, FinishTime, RefreshMode, TaskContext FROM tasks('type'='mv')
+            WHERE MvDatabaseName='${dbName}' AND MvName='${mvName}'
+            ORDER BY CreateTime DESC, TaskId DESC LIMIT 1
+        """
+        assertFalse(rows.isEmpty(), "Expected at least one task for ${mvName}")
+        return rows[0]
+    }
+
     def getCommitTaskCount = { String mvName ->
         def rows = sql_return_maparray """
             SELECT TaskId FROM tasks('type'='mv')
@@ -121,12 +131,21 @@ suite("test_chain_on_commit_coalesce") {
 
     assertEquals(1, getCommitTaskCount(mvDown))
     assertEquals(1, getCommitTaskCount(mvDown2))
+    def upTask1 = getLatestTask(mvUp)
+    def downTask1 = getLatestTask(mvDown)
+    def down2Task1 = getLatestTask(mvDown2)
+    assertTrue(downTask1.CreateTime >= upTask1.FinishTime,
+            "Expected ${mvDown} task (${downTask1.CreateTime}) to be created after ${mvUp} finished (${upTask1.FinishTime})")
+    assertTrue(down2Task1.CreateTime >= downTask1.FinishTime,
+            "Expected ${mvDown2} task (${down2Task1.CreateTime}) to be created after ${mvDown} finished (${downTask1.FinishTime})")
     order_qt_mv_down_initial "SELECT dt, total_v1 FROM ${mvDown}"
     order_qt_mv_down2_initial "SELECT day_cnt, grand_total FROM ${mvDown2}"
 
     // 2. No-op refresh (NOT_REFRESH) -> must not trigger downstream
     sql """REFRESH MATERIALIZED VIEW ${mvUp} AUTO;"""
     waitingMTMVTaskFinishedByMvName(mvUp, dbName)
+    def upNoopTask = getLatestTask(mvUp)
+    assertEquals("NOT_REFRESH", upNoopTask.RefreshMode)
     Thread.sleep(1000)
     assertEquals(1, getCommitTaskCount(mvDown))
     assertEquals(1, getCommitTaskCount(mvDown2))

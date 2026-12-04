@@ -207,10 +207,12 @@ public class MTMVService implements EventListener {
     public boolean finishRefresh(long mvId) {
         boolean[] changed = {false};
         refreshingMvs.computeIfPresent(mvId, (k, state) -> {
-            changed[0] = state.changed;
-            state.changed = false;
             state.running--;
-            return state.running <= 0 ? null : state;
+            if (state.running <= 0) {
+                changed[0] = state.changed;
+                return null;
+            }
+            return state;
         });
         return changed[0];
     }

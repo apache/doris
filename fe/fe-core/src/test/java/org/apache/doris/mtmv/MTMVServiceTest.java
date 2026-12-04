@@ -171,11 +171,10 @@ public class MTMVServiceTest {
             // Task 2 overlaps (e.g. after ALTER MV recreated job)
             service.beginRefresh(upstreamId);
 
-            // Task 1 finishes: must preserve changed=true and keep state for Task 2
-            Assertions.assertTrue(service.finishRefresh(upstreamId));
+            // Task 1 finishes while Task 2 is still running: defer trigger until the last refresh exits
+            Assertions.assertFalse(service.finishRefresh(upstreamId));
 
-            // Task 2 commits another batch and finishes: must also see changed=true
-            service.processEvent(new DataChangeEvent(ctlId, dbId, upstreamId));
+            // Task 2 finishes without additional events: still drains the deferred change once
             Assertions.assertTrue(service.finishRefresh(upstreamId));
 
             // State is cleaned up; no stray suppression
