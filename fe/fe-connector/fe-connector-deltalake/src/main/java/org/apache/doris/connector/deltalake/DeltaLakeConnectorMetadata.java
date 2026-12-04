@@ -133,6 +133,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public void createTable(ConnectorSession session, ConnectorCreateTableRequest request) {
+        createdByStatement = null;
         ddl("CREATE TABLE", () -> createdByStatement = runtime.resolver.createTable(runtime.engine, request)
                 .orElse(null));
         metaCache.invalidateTable(request.getDbName(), request.getTableName());

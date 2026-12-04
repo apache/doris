@@ -139,7 +139,7 @@ final class DeltaLakeFileSystemTableResolver implements DeltaLakeTableResolver {
                 throw new DorisConnectorException("Delta Lake table already exists: " + table, e);
             }
             return Optional.empty();
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             create.rollback(e);
             throw e;
         }

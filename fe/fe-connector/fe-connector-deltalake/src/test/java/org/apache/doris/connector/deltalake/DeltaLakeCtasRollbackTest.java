@@ -25,8 +25,12 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 
+import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.engine.DefaultEngine;
+import io.delta.kernel.defaults.engine.DefaultJsonHandler;
+import io.delta.kernel.engine.JsonHandler;
 import io.delta.kernel.engine.MetricsReporter;
+import io.delta.kernel.utils.CloseableIterator;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -246,5 +250,42 @@ class DeltaLakeCtasRollbackTest {
         Assertions.assertThrows(DorisConnectorException.class, () -> rollback(original));
         Assertions.assertTrue(Files.exists(next));
         Assertions.assertEquals("other writer", Files.readString(file));
+    }
+
+    @Test
+    void failedSecondCreateClearsPreviousCreationReceipt() throws Exception {
+        var session = new TestingConnectorSession("a");
+        try (ConnectorMetadata metadata = connector.getMetadata(session)) {
+            metadata.createTable(session, DeltaLakeDdlTest.table("table").build());
+            Assertions.assertInstanceOf(DeltaLakeCreation.class,
+                    metadata.getTableHandleForDdl(session, "db", "table").orElseThrow());
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> metadata.createTable(session, DeltaLakeDdlTest.table("table").build()));
+            Assertions.assertInstanceOf(DeltaLakeTableHandle.class,
+                    metadata.getTableHandleForDdl(new TestingConnectorSession("after"), "db", "table").orElseThrow());
+        }
+    }
+
+    @Test
+    void rollsBackReservedDirectoriesWhenCreateThrowsError() throws Exception {
+        try (DeltaLakeFileIO io = new DeltaLakeFileIO(new Configuration(), new RecordingConnectorContext())) {
+            var resolver = new DeltaLakeFileSystemTableResolver(warehouse.toString(), io);
+            var engine = new DeltaLakeEngine(io) {
+                @Override
+                public JsonHandler getJsonHandler() {
+                    return new DefaultJsonHandler(io) {
+                        @Override
+                        public void writeJsonFileAtomically(String filePath, CloseableIterator<Row> data,
+                                boolean overwrite) {
+                            throw new AssertionError("injected create error");
+                        }
+                    };
+                }
+            };
+            AssertionError error = Assertions.assertThrows(AssertionError.class,
+                    () -> resolver.createTable(engine, DeltaLakeDdlTest.table("table").build()));
+            Assertions.assertEquals("injected create error", error.getMessage());
+            Assertions.assertFalse(Files.exists(table));
+        }
     }
 }
