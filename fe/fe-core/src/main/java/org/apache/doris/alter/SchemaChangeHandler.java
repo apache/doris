@@ -4125,8 +4125,14 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
+    public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, String storagePolicy)
+            throws DdlException {
+        checkCanSetStoragePolicy(db, olapTable, null, storagePolicy);
+    }
+
     // Throws if a storage policy is set on a partition with an unfinished DROP INDEX ... PARTITION job, since
-    // rowsets that cool before the job runs would keep the index.
+    // rowsets that cool before the job runs would keep the index. Jobs are matched by partition ID because a
+    // partition can be renamed while its job is unfinished.
     public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, Collection<String> partitionNames,
             String storagePolicy) throws DdlException {
         if (Strings.isNullOrEmpty(storagePolicy)) {
@@ -4134,11 +4140,27 @@ public class SchemaChangeHandler extends AlterHandler {
         }
         olapTable.readLock();
         try {
+            Set<Long> partitionIds;
+            if (partitionNames == null) {
+                partitionIds = new HashSet<>(olapTable.getPartitionIds());
+            } else {
+                partitionIds = Sets.newHashSetWithExpectedSize(partitionNames.size());
+                for (String partitionName : partitionNames) {
+                    Partition partition = olapTable.getPartition(partitionName);
+                    if (partition != null) {
+                        partitionIds.add(partition.getId());
+                    }
+                }
+            }
+            if (partitionIds.isEmpty()) {
+                return;
+            }
             for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
                 if (indexChangeJob.getDbId() == db.getId() && indexChangeJob.getTableId() == olapTable.getId()
-                        && !indexChangeJob.isDone() && partitionNames.contains(indexChangeJob.getPartitionName())
+                        && !indexChangeJob.isDone() && partitionIds.contains(indexChangeJob.getPartitionId())
                         && indexChangeJob.isPartitionIndexDrop(olapTable)) {
-                    throw new DdlException("partition " + indexChangeJob.getPartitionName() + " of table "
+                    throw new DdlException("partition "
+                            + olapTable.getPartition(indexChangeJob.getPartitionId()).getName() + " of table "
                             + olapTable.getName() + " has an unfinished DROP INDEX ... PARTITION job,"
                             + " please set the storage policy after it finishes.");
                 }

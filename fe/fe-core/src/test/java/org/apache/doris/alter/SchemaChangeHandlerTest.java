@@ -1746,6 +1746,68 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testStoragePolicyRejectedAfterRenamingPartitionWithRunningDropIndexJob() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        Config.enable_storage_policy = true;
+        // Keep the index tasks and tablet meta updates out of the mocked backend.
+        FeConstants.runningUnitTest = true;
+        String tableName = "sc_drop_index_renamed_policy";
+        IndexChangeJob job = null;
+        try {
+            createDropIndexCooledPolicy();
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) ("
+                    + "PARTITION p1 VALUES LESS THAN (\"10\"), PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1)", connectContext);
+            List<IndexChangeJob> jobs = getIndexChangeJobs(tbl);
+            Assertions.assertEquals(1, jobs.size());
+            job = jobs.get(0);
+            job.run();
+            Assertions.assertEquals(IndexChangeJob.JobState.RUNNING, job.getJobState());
+
+            // Renaming the partition updates the table catalog while the job keeps its creation-time partitionName.
+            alterTable("ALTER TABLE test." + tableName + " RENAME PARTITION p1 p_new", connectContext);
+            Assertions.assertEquals("p1", job.getPartitionName());
+            Assertions.assertNull(tbl.getPartition("p1"));
+            Assertions.assertNotNull(tbl.getPartition("p_new"));
+
+            String setPolicy = " SET ('storage_policy' = '" + DROP_INDEX_COOLED_POLICY + "')";
+            for (String sql : Lists.newArrayList(
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (p_new)" + setPolicy,
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (*)" + setPolicy,
+                    "ALTER TABLE test." + tableName + setPolicy)) {
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext), sql);
+                Assertions.assertTrue(e.getMessage().contains("partition p_new of table " + tableName
+                        + " has an unfinished DROP INDEX ... PARTITION job"), e.getMessage());
+            }
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p_new"));
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p2"));
+            Assertions.assertEquals("", tbl.getStoragePolicy());
+
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p2)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p2"));
+            job.cancel("test");
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p_new)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p_new"));
+        } finally {
+            if (job != null && !job.isDone()) {
+                job.cancel("test done");
+            }
+            FeConstants.runningUnitTest = runningUnitTest;
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
     public void testDropIndexOnPartitionJobCancelledIfPartitionMayHoldRemoteDataWhenItStarts() throws Exception {
         boolean enableStoragePolicy = Config.enable_storage_policy;
         boolean runningUnitTest = FeConstants.runningUnitTest;
