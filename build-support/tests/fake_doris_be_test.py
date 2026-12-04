@@ -95,7 +95,8 @@ def main():
     home = os.environ.get("DORIS_HOME", "")
     common = dict(pid=os.getpid(), cwd=os.getcwd(), home=home, tmpdir=os.environ.get("TMPDIR"),
                   log_dir=os.environ.get("LOG_DIR"), dict=os.path.normpath(home + "../../dict"),
-                  gtest_filter=gtest_filter)
+                  gtest_filter=gtest_filter,
+                  python_socket_dir=os.environ.get("DORIS_BE_UT_PYTHON_SOCKET_DIR"))
 
     def event(**kw):
         if events:

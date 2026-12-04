@@ -286,6 +286,7 @@ class Layout:
         env = {k: log_re.sub(cwd + "/log", test_re.sub(home, v)) for k, v in base.items()}
         env["LOG_DIR"] = cwd + "/log/"
         env["TMPDIR"] = str(self.tmp(i)) + "/"
+        env["DORIS_BE_UT_PYTHON_SOCKET_DIR"] = str(self.tmp(i))
         env["PWD"] = cwd
         # SIP drops DYLD_* when a protected binary such as /usr/bin/python3 starts;
         # run-be-ut.sh hands the library path (libjvm) over under another name.

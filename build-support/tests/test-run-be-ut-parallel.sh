@@ -160,6 +160,8 @@ check "LOG_DIR and TMPDIR are per worker" \
 check "shadow root links tracked entries only" \
     "$(find "${BUILD}/ut_parallel/w0" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ')" \
     ".git README be conf log ut_dir "
+check "Python UDF sockets use the worker TMPDIR" \
+    "$(q 'all(e["python_socket_dir"] == e["tmpdir"].rstrip("/") for e in events)')" "True"
 check "per-worker TMPDIRs are removed at the end" "$(q 'glob.glob(tmp_glob)')" "[]"
 
 echo "second run: history packs the small suites into one process"
