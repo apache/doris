@@ -220,24 +220,17 @@ bool VariantColumnReader::exist_in_sparse_column(const PathInData& relative_path
     return existed_in_sparse_column || prefix_existed_in_sparse_column;
 }
 
-bool VariantColumnReader::sparse_stats_may_hide_path(const PathInData& path,
-                                                     bool use_rowset_template) const {
-    if (!is_exceeded_sparse_column_limit()) {
-        return false;
-    }
+bool VariantColumnReader::_has_literal_text_template(const PathInData& path) const {
     const auto& name = path.get_path();
-    if (!use_rowset_template || path.get_parts().size() != 1 ||
-        name.find_first_of("./") != std::string::npos) {
-        return true;
+    if (path.get_parts().size() != 1 || name.find_first_of("./") != std::string::npos) {
+        return false;
     }
     const auto& root = _tablet_schema->column_by_uid(_root_unique_id);
     if (root.variant_enable_typed_paths_to_sparse() || root.variant_enable_doc_mode() ||
         root.variant_enable_nested_group()) {
-        return true;
+        return false;
     }
-    // A literal prefix followed by '*' (e.g. string_*) pins the field and its dotted
-    // descendants for slash-free keys. The writer's fnmatch(FNM_PATHNAME) stops at '/'.
-    return std::ranges::none_of(root.get_sub_columns(), [&](const auto& field) {
+    return std::ranges::any_of(root.get_sub_columns(), [&](const auto& field) {
         const std::string_view pattern = field->name();
         if (field->pattern_type() != PatternTypePB::MATCH_NAME_GLOB ||
             !is_string_type(field->type()) || pattern.size() <= 1 || !pattern.ends_with('*')) {
@@ -246,6 +239,69 @@ bool VariantColumnReader::sparse_stats_may_hide_path(const PathInData& path,
         const auto prefix = pattern.substr(0, pattern.size() - 1);
         return prefix.find_first_of("*?[\\") == std::string_view::npos && name.starts_with(prefix);
     });
+}
+
+Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& path,
+                                                             const ColumnIteratorOptions& options,
+                                                             bool use_rowset_template) const {
+    if (!is_exceeded_sparse_column_limit()) {
+        return false;
+    }
+    if (!use_rowset_template || !_has_literal_text_template(path) || !_binary_column_reader ||
+        (_binary_column_reader->get_type() != BinaryColumnType::SINGLE_SPARSE &&
+         _binary_column_reader->get_type() != BinaryColumnType::MULTIPLE_SPARSE)) {
+        return true;
+    }
+
+    // A slash-bearing descendant can miss the writer template and remain in sparse storage.
+    // Descendants hash independently, so check every bucket and read only key columns.
+    const auto& name = path.get_path();
+    const auto prefix = name + ".";
+    const auto may_contain_path = [&](const StringRef& ref) {
+        const auto key = ref.to_string_view();
+        return key.empty() || key == name || key.starts_with(prefix);
+    };
+    auto key_options = options;
+    key_options.is_predicate_column = false;
+    MutableColumnPtr batch = ColumnString::create();
+    for (uint32_t bucket = 0; bucket < _binary_column_reader->num_buckets(); ++bucket) {
+        const auto map = _binary_column_reader->select_reader(bucket);
+        if (!map || map->_sub_readers.empty()) {
+            return true;
+        }
+        const auto& keys = map->_sub_readers.front();
+        const auto num_keys = keys->num_rows();
+        if (num_keys == 0) {
+            continue;
+        }
+        FileColumnIterator iterator(keys);
+        RETURN_IF_ERROR_RESULT(iterator.init(key_options));
+        const auto dictionary = DORIS_TRY(iterator.read_dictionary_prefix());
+        if (std::ranges::any_of(dictionary.words, may_contain_path)) {
+            return true;
+        }
+        auto remaining = num_keys - dictionary.end;
+        if (remaining == 0) {
+            continue;
+        }
+        RETURN_IF_ERROR_RESULT(iterator.seek_to_ordinal(dictionary.end));
+        while (remaining > 0) {
+            size_t count = std::min<uint64_t>(remaining, 1024);
+            batch->clear();
+            bool has_null = false;
+            RETURN_IF_ERROR_RESULT(iterator.next_batch(&count, batch, &has_null));
+            if (count == 0) {
+                return ResultError(Status::Corruption("Unexpected end of VARIANT sparse keys"));
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (may_contain_path(batch->get_data_at(i))) {
+                    return true;
+                }
+            }
+            remaining -= count;
+        }
+    }
+    return false;
 }
 
 bool VariantColumnReader::is_exceeded_sparse_column_limit() const {

@@ -163,15 +163,20 @@ TEST(VariantSparseStatsTest, RequiresRowsetSchemaAndLiteralPrefix) {
     reader._statistics = std::make_unique<VariantStatistics>();
     reader._variant_sparse_column_statistics_size = 1;
     const PathInData field("string_subject");
-    EXPECT_FALSE(reader.sparse_stats_may_hide_path(field, /*use_rowset_template=*/false));
+    auto complete = reader.sparse_stats_may_hide_path(field, {}, /*use_rowset_template=*/false);
+    ASSERT_TRUE(complete.has_value()) << complete.error();
+    EXPECT_FALSE(*complete);
     reader._statistics->sparse_column_non_null_size.emplace("noise", 1);
-    EXPECT_TRUE(reader.sparse_stats_may_hide_path(field, /*use_rowset_template=*/false));
-    EXPECT_FALSE(reader.sparse_stats_may_hide_path(field, /*use_rowset_template=*/true));
-    EXPECT_TRUE(reader.sparse_stats_may_hide_path(PathInData("exact_key"), true));
-    EXPECT_TRUE(reader.sparse_stats_may_hide_path(PathInData("number_1"), true));
-    EXPECT_TRUE(reader.sparse_stats_may_hide_path(PathInData("string_nested.leaf"), true));
+    auto untrusted = reader.sparse_stats_may_hide_path(field, {}, /*use_rowset_template=*/false);
+    ASSERT_TRUE(untrusted.has_value()) << untrusted.error();
+    EXPECT_TRUE(*untrusted);
+    EXPECT_TRUE(reader._has_literal_text_template(field));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("String_subject")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("exact_key")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("number_1")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("string_nested.leaf")));
     root.set_variant_enable_typed_paths_to_sparse(true);
-    EXPECT_TRUE(reader.sparse_stats_may_hide_path(field, /*use_rowset_template=*/true));
+    EXPECT_FALSE(reader._has_literal_text_template(field));
 }
 
 class SegmentIteratorApplyIndexExprTest : public testing::Test {

@@ -3396,6 +3396,35 @@ Status FileColumnIterator::_read_dict_data() {
     return Status::OK();
 }
 
+Result<FileColumnIterator::DictionaryPrefix> FileColumnIterator::read_dictionary_prefix() {
+    if (_reader->encoding_info()->encoding() != DICT_ENCODING || _reader->is_empty()) {
+        return DictionaryPrefix {};
+    }
+
+    const auto num_rows = _reader->num_rows();
+    RETURN_IF_ERROR_RESULT(seek_to_ordinal(num_rows - 1));
+    if (_page.is_dict_encoding) {
+        return DictionaryPrefix {{_dict_word_info.get(), _dict_decoder->count()}, num_rows};
+    }
+
+    // The writer switches to plain encoding permanently when the dictionary fills. Find the
+    // first plain page by ordinal so callers only need to read the uncovered tail.
+    ordinal_t begin = 0;
+    ordinal_t end = _page.first_ordinal;
+    while (begin < end) {
+        RETURN_IF_ERROR_RESULT(seek_to_ordinal(begin + (end - begin) / 2));
+        if (_page.is_dict_encoding) {
+            begin = _page.first_ordinal + _page.num_rows;
+        } else {
+            end = _page.first_ordinal;
+        }
+    }
+    if (begin == 0) {
+        return DictionaryPrefix {};
+    }
+    return DictionaryPrefix {{_dict_word_info.get(), _dict_decoder->count()}, begin};
+}
+
 Status FileColumnIterator::get_row_ranges_by_zone_map(
         const AndBlockColumnPredicate* col_predicates,
         const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,

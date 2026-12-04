@@ -27,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <memory> // for unique_ptr
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -609,6 +610,14 @@ public:
     bool is_nullable() { return _reader->is_nullable(); }
 
     bool is_all_dict_encoding() const override { return _is_all_dict_encoding; }
+
+    struct DictionaryPrefix {
+        std::span<const StringRef> words;
+        ordinal_t end = 0;
+    };
+
+    // The words borrow this iterator's dictionary page. The end ordinal is exclusive.
+    Result<DictionaryPrefix> read_dictionary_prefix();
 
     Status init_prefetcher(const SegmentPrefetchParams& params) override;
     void collect_prefetchers(
