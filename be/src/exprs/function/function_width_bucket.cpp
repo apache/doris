@@ -122,14 +122,14 @@ private:
                         static_cast<__int128>(max_value) - static_cast<__int128>(min_value);
                 const __int128 distance =
                         static_cast<__int128>(expr_value) - static_cast<__int128>(min_value);
-                nested_data[i] =
-                        static_cast<int64_t>(1 + distance * static_cast<__int128>(num_buckets) / width);
+                nested_data[i] = static_cast<int64_t>(
+                        1 + distance * static_cast<__int128>(num_buckets) / width);
             } else {
                 const long double width =
                         static_cast<long double>(max_value) - static_cast<long double>(min_value);
-                const long double scaled =
-                        (static_cast<long double>(expr_value) - static_cast<long double>(min_value)) *
-                        static_cast<long double>(num_buckets) / width;
+                const long double scaled = (static_cast<long double>(expr_value) -
+                                            static_cast<long double>(min_value)) *
+                                           static_cast<long double>(num_buckets) / width;
                 if (!std::isfinite(scaled)) {
                     continue;
                 }
