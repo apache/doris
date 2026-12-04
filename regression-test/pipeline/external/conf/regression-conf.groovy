@@ -167,6 +167,8 @@ iceberg_rest_hdfs_port=20020
 iceberg_minio_port=19001
 lance_rest_port=19102
 enableIcebergTest=true
+// This pipeline deploys the same build on the FE and all BEs. Require the single-worker Decimal path.
+icebergPartialAggBackend="current"
 
 // polaris rest catalog config
 polaris_rest_uri_port=20181

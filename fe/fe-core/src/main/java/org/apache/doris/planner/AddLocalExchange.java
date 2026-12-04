@@ -18,6 +18,7 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
@@ -117,6 +118,16 @@ public class AddLocalExchange {
     private static PlanFragment.AdaptiveDecimalBackend getAdaptiveDecimalBackend(
             FragmentIdMapping<DistributedPlan> plans, ConnectContext connect) {
         if (connect == null || connect.getEnv() == null || !connect.getEnv().isMaster()) {
+            return null;
+        }
+        // Fragment ids are ordered bottom-up, as in CoordinatorContext. Only client result
+        // queries can use this optimization. An intermediate stream also feeds writes and OUTFILE.
+        if (!(plans.lastEntry().getValue().getFragmentJob().getFragment().getSink() instanceof ResultSink)
+                || !connect.getProtocolAdapter().canRetryQuery(connect)) {
+            return null;
+        }
+        StatementContext statement = connect.getStatementContext();
+        if (statement != null && statement.isAdaptiveDecimalReplan()) {
             return null;
         }
         Backend assigned = null;

@@ -81,6 +81,8 @@ import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.implementation.LogicalWindowToPhysicalWindow.WindowFrameGroup;
 import org.apache.doris.nereids.rules.rewrite.MergeLimits;
+import org.apache.doris.nereids.stats.FilterEstimation;
+import org.apache.doris.nereids.stats.StatsCalculator;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -100,6 +102,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctio
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.AggPhase;
@@ -169,6 +172,7 @@ import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.coercion.RangeScalable;
 import org.apache.doris.nereids.util.AggregateUtils;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.JoinUtils;
@@ -1339,26 +1343,52 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
     // Use the filtered cardinality seen by the aggregate. A table-level scan estimate can
     // still be large after a highly selective filter.
-    private static double partialAggInputRows(Plan input) {
+    @VisibleForTesting
+    static double partialAggInputRows(Plan input) {
         if (input.getStats() == null) {
             return -1;
         }
-        double rows = input.getStats().getRowCount();
+        List<Plan> filterInputPath = new ArrayList<>();
         Plan node = input;
         while (node instanceof PhysicalProject || node instanceof PhysicalFilter) {
-            if (node instanceof PhysicalFilter) {
-                Statistics inputStats = node.child(0).getStats();
-                if (inputStats == null || !((PhysicalFilter<?>) node).getConjuncts().stream()
-                        .allMatch(predicate -> hasKnownFilterRange(predicate, inputStats))) {
-                    return -1;
-                }
+            // Projects above the last filter preserve rows and need no column estimates.
+            if (node instanceof PhysicalFilter || !filterInputPath.isEmpty()) {
+                filterInputPath.add(node);
             }
             node = node.child(0);
         }
-        return node instanceof PhysicalFileScan && !((PhysicalFileScan) node).getTableSample().isPresent() ? rows : -1;
+        if (!(node instanceof PhysicalFileScan) || ((PhysicalFileScan) node).getTableSample().isPresent()
+                || node.getStats() == null) {
+            return -1;
+        }
+        if (filterInputPath.isEmpty()) {
+            return input.getStats().getRowCount();
+        }
+        Statistics stats = new Statistics(node.getStats());
+        // Only the analyzed population has column statistics. An empty range must not retry
+        // against the unmeasured delta with a default selectivity.
+        stats.setDeltaRowCount(0);
+        for (Plan step : Lists.reverse(filterInputPath)) {
+            if (step instanceof PhysicalProject) {
+                stats = new StatsCalculator(null).computeProject((PhysicalProject<?>) step, stats);
+                continue;
+            }
+            PhysicalFilter<?> filter = (PhysicalFilter<?>) step;
+            if (filter.child().getStats() == null) {
+                return -1;
+            }
+            for (Expression predicate : filter.getConjuncts()) {
+                if (!hasStatsBasedFilterEstimate(predicate, stats)) {
+                    return -1;
+                }
+            }
+            // A cardinality floor for plan costing is not evidence of enough rows for block distribution.
+            stats = FilterEstimation.estimateForPartialAggregation(filter.getPredicate(), stats);
+        }
+        return Math.min(input.getStats().getRowCount(), stats.getRowCount());
     }
 
-    private static boolean hasKnownFilterRange(Expression predicate, Statistics inputStats) {
+    private static boolean hasStatsBasedFilterEstimate(Expression predicate, Statistics inputStats) {
         if (!(predicate instanceof ComparisonPredicate)) {
             return false;
         }
@@ -1368,11 +1398,18 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             left = right;
             right = predicate.child(0);
         }
-        if (!(left instanceof SlotReference) || !right.isLiteral()) {
+        if (!(left instanceof SlotReference) || !(right instanceof Literal) || right.isNullLiteral()
+                || ColumnStatistic.isUnsupportedType(right.getDataType().toCatalogDataType())
+                || !Double.isFinite(((Literal) right).getDouble())) {
+            return false;
+        }
+        // FilterEstimation uses NDV for equality, but needs a scalable type to interpolate a range.
+        // In particular, finite bounds on a string column do not rule out the default 50% estimate.
+        if (!(predicate instanceof EqualPredicate) && !(left.getDataType() instanceof RangeScalable)) {
             return false;
         }
         ColumnStatistic column = inputStats.findColumnStatistics(left);
-        return column != null && !column.isUnKnown && Double.isFinite(column.ndv) && column.ndv > 0
+        return column != null && !column.isUnKnown && Double.isFinite(column.ndv) && column.ndv >= 1
                 && Double.isFinite(column.minValue) && Double.isFinite(column.maxValue)
                 && column.minValue <= column.maxValue;
     }

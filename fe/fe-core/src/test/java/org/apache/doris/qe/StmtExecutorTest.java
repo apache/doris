@@ -83,6 +83,7 @@ import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanFragmentId;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
+import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.rpc.RpcException;
@@ -763,6 +764,39 @@ public class StmtExecutorTest extends TestWithFeService {
                 QeProcessorImpl.INSTANCE.unregisterQuery(retryQueryId);
                 manager.removeProfile(profile);
             }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,2", "false,1"})
+    @ResourceLock("global")
+    public void adaptiveDecimalReplansAtMostOnceBeforeClientOutput(boolean canRetry, int expectedAttempts)
+            throws Exception {
+        ConnectContext context = Mockito.spy(connectContext);
+        ProtocolAdapter adapter = Mockito.mock(ProtocolAdapter.class);
+        Mockito.doReturn(adapter).when(context).getProtocolAdapter();
+        Mockito.when(adapter.canRetryQuery(context)).thenReturn(canRetry);
+        StmtExecutor executor = Mockito.spy(new StmtExecutor(context, "select 1"));
+        AtomicInteger attempts = new AtomicInteger();
+        Mockito.doAnswer(invocation -> {
+            context.setQueryId(invocation.getArgument(0));
+            if (attempts.getAndIncrement() == 0) {
+                // Raw/proxy SQL parsing installs a new context on the connection.
+                context.setStatementContext(new StatementContext());
+                Assertions.assertFalse(context.getStatementContext().isAdaptiveDecimalReplan());
+            } else {
+                Assertions.assertTrue(context.getStatementContext().isAdaptiveDecimalReplan());
+            }
+            throw new Coordinator.AdaptiveDecimalReplanException(7);
+        }).when(executor).execute(Mockito.any(TUniqueId.class));
+        int savedRetries = Config.max_query_retry_time;
+        try {
+            Config.max_query_retry_time = 3;
+            Assertions.assertThrows(Coordinator.AdaptiveDecimalReplanException.class,
+                    () -> executor.queryRetry(new TUniqueId(7, 42)));
+            Assertions.assertEquals(expectedAttempts, attempts.get());
+        } finally {
+            Config.max_query_retry_time = savedRetries;
         }
     }
 

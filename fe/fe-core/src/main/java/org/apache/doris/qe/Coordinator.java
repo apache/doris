@@ -159,8 +159,8 @@ public class Coordinator implements CoordInterface {
 
     static final class AdaptiveDecimalReplanException extends UserException {
         AdaptiveDecimalReplanException(long backendId) {
-            super("Backend " + backendId + " changed its adaptive Decimal aggregation capability"
-                    + " before dispatch; retry the query with a new plan.");
+            super("Backend " + backendId + " cannot prepare the planned adaptive Decimal aggregate"
+                    + "; retry the query with a new plan.");
         }
     }
 
@@ -187,7 +187,7 @@ public class Coordinator implements CoordInterface {
         }
         enqueue(coordinatorContext.connectContext);
         // Admission may have waited across a restart or downgrade of the assigned BE.
-        validateAdaptiveDecimalBackend(coordinatorContext.fragments, id -> Env.getCurrentSystemInfo().getBackend(id));
+        coordinatorContext.validateAdaptiveDecimalBackend();
 
         processTopSink(coordinatorContext, coordinatorContext.topDistributedPlan);
         status = getQueryStatus();

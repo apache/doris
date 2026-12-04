@@ -145,7 +145,10 @@ public class AggregationNode extends PlanNode {
         for (FunctionCallExpr e : aggInfo.getMaterializedAggregateExprs()) {
             TExpr wireExpr = ExprToThriftVisitor.treeToThrift(e);
             if (adaptiveDecimalStates && usesDecimal128Accumulator(e)) {
-                wireExpr.nodes.get(0).fn.name.function_name = adaptiveWireName(e);
+                String name = adaptiveWireName(e);
+                wireExpr.nodes.get(0).fn.name.function_name = name;
+                // Legacy BEs report the signature (not the lookup name) for an unknown aggregate.
+                wireExpr.nodes.get(0).fn.setSignature(name);
             }
             aggregateFunctions.add(wireExpr);
             List<TExpr> orderingExpr = Lists.newArrayList();
@@ -550,6 +553,12 @@ public class AggregationNode extends PlanNode {
             }
         }
         return bySlot.isEmpty();
+    }
+
+    public boolean sendsAdaptiveDecimalFunction(String wireName) {
+        return adaptiveDecimalStates && aggInfo.getMaterializedAggregateExprs().stream()
+                .filter(AggregationNode::usesDecimal128Accumulator)
+                .anyMatch(call -> adaptiveWireName(call).equals(wireName));
     }
 
     private static String adaptiveWireName(FunctionCallExpr call) {

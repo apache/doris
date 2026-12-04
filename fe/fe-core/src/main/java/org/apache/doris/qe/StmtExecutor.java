@@ -746,6 +746,16 @@ public class StmtExecutor {
                         || (this.coord != null && this.coord.isQueryCancelled())) {
                     throw e;
                 }
+                if (e instanceof Coordinator.AdaptiveDecimalReplanException) {
+                    // Proxy parsing can replace the connection's StatementContext after executor construction.
+                    StatementContext planningContext = context.getStatementContext();
+                    if (planningContext == null || planningContext.isAdaptiveDecimalReplan()
+                            || !context.getProtocolAdapter().canRetryQuery(context)) {
+                        throw e;
+                    }
+                    // Keep this statement on the compatible plan even if a newer heartbeat arrives before replanning.
+                    planningContext.markAdaptiveDecimalReplan();
+                }
                 disableCloudVersionCacheOnRetry = shouldDisableCloudVersionCacheOnRetry(e.getMessage());
                 TUniqueId lastQueryId = queryId;
                 queryId = UniqueIdUtils.fastUniqueId();

@@ -177,6 +177,7 @@ public class StatementContext implements Closeable {
     private boolean changelogReferenceTsoRequired;
     private Long changelogReferenceTso;
     private boolean skipUnpreloadedScanPartitionPruning;
+    private boolean adaptiveDecimalReplan;
     private final Map<DataPolicyContext, Map<String, DataMaskSpec>> dataMaskEvaluations = new HashMap<>();
     private final Set<Long> partitionPolicyObservedTables = new HashSet<>();
     private final Map<RelationId, UserIdentity> systemPartitionFilterUsers = new HashMap<>();
@@ -2431,6 +2432,14 @@ public class StatementContext implements Closeable {
 
     public Map<BaseTableInfo, Collection<Partition>> getMvCanRewritePartitionsMap() {
         return mvCanRewritePartitionsMap;
+    }
+
+    public void markAdaptiveDecimalReplan() {
+        adaptiveDecimalReplan = true;
+    }
+
+    public boolean isAdaptiveDecimalReplan() {
+        return adaptiveDecimalReplan;
     }
 
     public void setPrepareStage(boolean isPrepare) {
