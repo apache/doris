@@ -200,15 +200,20 @@ private:
             const EqualityDeleteFilter& filter,
             const std::vector<format::ColumnDefinition>& projected_schema,
             format::FileScanRequest* request);
+    Status _append_equality_delete_column(const EqualityDeleteFilter& filter, size_t key_idx,
+                                          format::FileScanRequest* request,
+                                          const format::ColumnDefinition** root);
     Status _collect_equality_delete_columns(
             format::FileScanRequest* request,
             std::vector<format::ColumnDefinition>* projected_schema);
-    Status _build_missing_equality_delete_key_expr(const EqualityDeleteFilter& filter,
-                                                   size_t key_idx,
-                                                   const EqualityDeleteColumnPath& data_path,
-                                                   format::FileScanRequest* request,
-                                                   VExprSPtr* key_expr,
-                                                   DataTypePtr* comparison_type);
+    Status _resolve_missing_equality_delete_path(
+            const EqualityDeleteFilter& filter, size_t key_idx, size_t existing_depth,
+            std::vector<format::ColumnDefinition>* missing_path) const;
+    Status _build_missing_equality_delete_key_expr(
+            const EqualityDeleteFilter& filter, size_t key_idx,
+            const EqualityDeleteColumnPath& data_path,
+            const std::vector<format::ColumnDefinition>& projected_schema,
+            format::FileScanRequest* request, VExprSPtr* key_expr, DataTypePtr* comparison_type);
     // Returns `filter` with its delete keys converted to `comparison_types`, cached per scanner.
     Status _convert_equality_delete_filter(const EqualityDeleteFilter& filter,
                                            const DataTypes& comparison_types,

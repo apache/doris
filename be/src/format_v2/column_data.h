@@ -372,6 +372,9 @@ inline ColumnDefinition global_rowid_column_definition() {
 struct LocalColumnIndex {
     int32_t index = -1;
     bool project_all_children = true;
+    // Only a STRUCT's null state is needed, e.g. for the default of a missing payload.k.
+    // Its file-block value is an opaque UInt8 carrier; no child payload may be interpreted.
+    bool read_null_only = false;
     std::vector<LocalColumnIndex> children {};
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
 
@@ -385,6 +388,10 @@ struct LocalColumnIndex {
         return {.index = local_id, .project_all_children = false};
     }
 
+    static LocalColumnIndex nullability_only(int32_t local_id) {
+        return {.index = local_id, .project_all_children = false, .read_null_only = true};
+    }
+
     LocalColumnId column_id() const { return LocalColumnId(index); }
     int32_t local_id() const { return index; }
     std::string debug_string() const;
@@ -392,7 +399,7 @@ struct LocalColumnIndex {
 
 inline bool same_local_column_index(const LocalColumnIndex& lhs, const LocalColumnIndex& rhs) {
     if (lhs.index != rhs.index || lhs.project_all_children != rhs.project_all_children ||
-        lhs.children.size() != rhs.children.size()) {
+        lhs.read_null_only != rhs.read_null_only || lhs.children.size() != rhs.children.size()) {
         return false;
     }
     for (size_t i = 0; i < lhs.children.size(); ++i) {
@@ -470,6 +477,9 @@ inline Status merge_local_column_index(LocalColumnIndex* target, const LocalColu
                                        target->index);
     }
     const bool full = target->project_all_children || source.project_all_children;
+    // Reading any real value also provides its null state. Preserve deeper value demands when
+    // another missing key only needs the presence of this same ancestor.
+    target->read_null_only = target->read_null_only && source.read_null_only;
     if (full) {
         target->project_all_children = true;
         keep_only_semantic_children(target);

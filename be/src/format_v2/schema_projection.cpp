@@ -25,6 +25,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
 
 namespace doris::format {
@@ -111,6 +112,20 @@ Status project_column_definition(const ColumnDefinition& field, const LocalColum
         return Status::InvalidArgument("projected_field is null");
     }
     *projected_field = field;
+    if (projection.read_null_only) {
+        DORIS_CHECK(!projection.project_all_children && projection.children.empty());
+        if (remove_nullable(field.type)->get_primitive_type() != TYPE_STRUCT) {
+            return Status::InvalidArgument("Nullability projection requires a STRUCT: {}",
+                                           field.name);
+        }
+        // An empty Doris STRUCT cannot retain its row count. A scalar carrier keeps the actual
+        // parent null map without allocating or validating any of its unrequested children.
+        projected_field->children.clear();
+        projected_field->type = field.type->is_nullable()
+                                        ? make_nullable(std::make_shared<DataTypeUInt8>())
+                                        : DataTypePtr(std::make_shared<DataTypeUInt8>());
+        return Status::OK();
+    }
     if (projection.project_all_children || projection.children.empty()) {
         return Status::OK();
     }

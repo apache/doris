@@ -234,7 +234,12 @@ std::string lowercase(std::string name) {
 }
 
 Status set_identifier(const ::avro::NodePtr& node, size_t attributes_index, const char* attribute,
-                      ColumnDefinition* column) {
+                      ColumnDefinition* column, bool iceberg_compatible) {
+    // Outside Iceberg, field-id and element-id are arbitrary Avro application metadata.
+    // A string label must not reject a valid ordinary Avro file.
+    if (!iceberg_compatible) {
+        return Status::OK();
+    }
     if (attributes_index >= node->customAttributes()) {
         return Status::OK();
     }
@@ -260,7 +265,7 @@ bool is_logical_map(const ::avro::NodePtr& node) {
 // Keep logical and physical alternatives in one visitor so nullable handling is shared.
 // NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
 Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32_t ordinal,
-                    bool timestamp_tz, bool varbinary, bool defer_unsupported_nanos,
+                    bool timestamp_tz, bool varbinary, bool iceberg_compatible,
                     std::unordered_set<const ::avro::Node*>* ancestors, ColumnDefinition* column) {
     const auto node = resolved_node(input);
     // A recursive Avro record cannot be represented by a finite Doris STRUCT type.
@@ -290,8 +295,8 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
             }
         }
         if (value != nullptr) {
-            return build_schema(value, name, ordinal, timestamp_tz, varbinary,
-                                defer_unsupported_nanos, ancestors, column);
+            return build_schema(value, name, ordinal, timestamp_tz, varbinary, iceberg_compatible,
+                                ancestors, column);
         }
         column->type = make_nullable(std::make_shared<DataTypeString>());
         return Status::OK();
@@ -320,7 +325,7 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
     case Logical::TIMESTAMP_NANOS:
         // TIMESTAMP_NS is a civil clock and TIMESTAMPTZ retains only microseconds. Neither can
         // represent a nanosecond UTC instant without losing timezone semantics or precision.
-        if (!defer_unsupported_nanos) {
+        if (!iceberg_compatible) {
             return Status::NotSupported("Avro timestamp-nanos is unsupported");
         }
         // Iceberg already marks this column unsupported. Publish no value representation so
@@ -392,8 +397,8 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
                 ColumnDefinition child;
                 RETURN_IF_ERROR(build_schema(node->leafAt(i), node->nameAt(i),
                                              static_cast<int32_t>(i), timestamp_tz, varbinary,
-                                             defer_unsupported_nanos, ancestors, &child));
-                RETURN_IF_ERROR(set_identifier(node, i, "field-id", &child));
+                                             iceberg_compatible, ancestors, &child));
+                RETURN_IF_ERROR(set_identifier(node, i, "field-id", &child, iceberg_compatible));
                 types.push_back(child.type);
                 names.push_back(child.name);
                 column->children.push_back(std::move(child));
@@ -417,7 +422,7 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
                 }
                 ColumnDefinition entries;
                 RETURN_IF_ERROR(build_schema(entry, "entry", 0, timestamp_tz, varbinary,
-                                             defer_unsupported_nanos, ancestors, &entries));
+                                             iceberg_compatible, ancestors, &entries));
                 column->children = std::move(entries.children);
             } else {
                 for (size_t i = 0; std::cmp_less(i, (map ? 2 : 1)); ++i) {
@@ -425,10 +430,10 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
                     RETURN_IF_ERROR(build_schema(node->leafAt(i),
                                                  map ? (i == 0 ? "key" : "value") : "element",
                                                  static_cast<int32_t>(i), timestamp_tz, varbinary,
-                                                 defer_unsupported_nanos, ancestors, &child));
+                                                 iceberg_compatible, ancestors, &child));
                     RETURN_IF_ERROR(set_identifier(
-                            node, 0, map ? (i == 0 ? "key-id" : "value-id") : "element-id",
-                            &child));
+                            node, 0, map ? (i == 0 ? "key-id" : "value-id") : "element-id", &child,
+                            iceberg_compatible));
                     column->children.push_back(std::move(child));
                 }
             }
@@ -550,7 +555,7 @@ void clone_projected_children(const ::avro::NodePtr& source, const ::avro::NodeP
                                        const LocalColumnIndex* projection, bool root) {
     const auto source = resolved_node(input);
     if (!root && (projection == nullptr || projection->project_all_children ||
-                  projection->children.empty())) {
+                  (projection->children.empty() && !projection->read_null_only))) {
         projection = nullptr;
     }
     auto& copies = context->copies[source.get()];
@@ -862,6 +867,13 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
         }
         case ::avro::AVRO_RECORD: {
             const auto& record = datum.value<::avro::GenericRecord>();
+            // A missing payload.k may need only payload's presence. Its empty decoder record
+            // skips every sibling value; the scalar carrier preserves just the parent null map.
+            if (type->get_primitive_type() == TYPE_BOOLEAN) {
+                DCHECK_EQ(record.fieldCount(), 0);
+                column->insert_default();
+                break;
+            }
             auto& target = assert_cast<ColumnStruct&>(*column);
             for (size_t i = 0; i < schema.children.size(); ++i) {
                 RETURN_IF_ERROR(append_value(
@@ -1156,13 +1168,17 @@ Status AvroReader::init(RuntimeState* state) {
         _impl->temporal.timezone = state->timezone_obj();
         _impl->max_block_bytes = state->preferred_block_size_bytes();
     }
-    static std::once_flag register_map;
-    std::call_once(register_map, [] {
-        // Iceberg's non-string-key maps are arrays of key/value records with logicalType=map.
-        ::avro::CustomLogicalTypeRegistry::instance().registerType("map", [](const std::string&) {
-            return std::make_shared<::avro::CustomLogicalType>("map");
+    if (_impl->iceberg_compatible) {
+        static std::once_flag register_map;
+        std::call_once(register_map, [] {
+            // Only Iceberg reads interpret this extension; ordinary schema compilation removes it
+            // before the process-wide registry can change the underlying Avro ARRAY type.
+            ::avro::CustomLogicalTypeRegistry::instance().registerType(
+                    "map", [](const std::string&) {
+                        return std::make_shared<::avro::CustomLogicalType>("map");
+                    });
         });
-    });
+    }
     try {
         Impl::reserve_callback(_impl.get(), 128 * 1024);
         _impl->reader = std::make_unique<AvroContainerReader>(
@@ -1206,10 +1222,10 @@ Status AvroReader::init(RuntimeState* state) {
     }
 }
 
-Status AvroReader::validate_read_schema(const std::string& schema, bool match_record_names,
+Status AvroReader::validate_read_schema(const std::string& schema,
                                         const std::string& projected_schema) const {
     try {
-        _impl->reader->validate_read_schema(schema, match_record_names, projected_schema);
+        _impl->reader->validate_read_schema(schema, projected_schema);
         return Status::OK();
     } catch (const doris::Exception& e) {
         return e.to_status();

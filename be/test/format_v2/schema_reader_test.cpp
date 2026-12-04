@@ -281,8 +281,32 @@ TEST_F(SchemaInferenceV2Test, AvroInfersNullableSchemaFromAnEmptyContainer) {
     EXPECT_EQ(schema[0].name, "id");
     EXPECT_TRUE(schema[0].type->is_nullable());
     EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_BIGINT);
-    EXPECT_EQ(schema[0].get_identifier_field_id(), 7);
+    // TVF inference uses names; field-id is only interpreted by an Iceberg reader.
+    ASSERT_TRUE(schema[0].has_identifier_name());
+    EXPECT_EQ(schema[0].get_identifier_name(), "id");
     EXPECT_EQ(schema[1].type->get_name(), "Nullable(String)");
+}
+
+TEST_F(SchemaInferenceV2Test, SchemaRpcResolvesPhysicalUriWithoutMutatingTheRange) {
+    const auto path = temp.path() / "schema.csv";
+    {
+        std::ofstream out(path);
+        out << "1,2\n";
+    }
+    params.__set_file_type(TFileType::FILE_S3);
+    params.__set_file_attributes(attributes);
+    TFileRangeDesc range;
+    range.__set_path("file://" + path.string());
+    range.__set_start_offset(0);
+    range.__set_size(4);
+    range.__set_file_size(4);
+    const auto status =
+            fetch_file_schema(params, range, std::make_shared<io::IOContext>(), nullptr, &schema);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(schema.size(), 2);
+    EXPECT_EQ(schema[0].name, "c1");
+    EXPECT_EQ(range.path, "file://" + path.string());
+    EXPECT_EQ(params.file_type, TFileType::FILE_S3);
 }
 
 } // namespace doris::format

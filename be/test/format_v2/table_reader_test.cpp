@@ -3633,6 +3633,43 @@ TEST(TableReaderTest, PushDownCountStopConvertsAggregateEndOfFileToEos) {
     EXPECT_EQ(fake_state->close_count, 0);
 }
 
+TEST(TableReaderTest, NormalizesPhysicalDataLocationAndPreservesLogicalIdentity) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("physical_data_location");
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_HDFS);
+    TableReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {},
+                             .conjuncts = {},
+                             .format = FileFormat::AVRO,
+                             .scan_params = &params,
+                             .io_ctx = std::make_shared<io::IOContext>(),
+                             .runtime_state = &state,
+                             .scanner_profile = &profile})
+                        .ok());
+    SplitReadOptions split;
+    split.current_split_format = FileFormat::AVRO;
+    split.current_range.__set_path("viewfs:/warehouse/data.avro");
+    split.current_range.__set_file_type(TFileType::FILE_HDFS);
+    split.current_range.__set_fs_name("viewfs://");
+    split.current_range.__set_file_size(512);
+    split.current_range.__set_start_offset(37);
+    split.current_range.__set_size(64);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    const auto& physical = *reader._current_task->data_file;
+    EXPECT_EQ(physical.path, "viewfs:///warehouse/data.avro");
+    EXPECT_EQ(physical.fs_name, "viewfs:///");
+    EXPECT_EQ(physical.range_start_offset, 37);
+    EXPECT_EQ(physical.range_size, 64);
+    EXPECT_EQ(physical.file_size, 512);
+    // Iceberg delete matching and the _file virtual column use the unmodified metadata identity.
+    ASSERT_TRUE(reader._current_file_description.has_value());
+    EXPECT_EQ(reader._current_file_description->path, "viewfs:///warehouse/data.avro");
+    EXPECT_EQ(reader._current_file_range_desc.path, "viewfs:/warehouse/data.avro");
+    EXPECT_EQ(split.current_range.path, "viewfs:/warehouse/data.avro");
+    EXPECT_TRUE(reader.close().ok());
+}
+
 TEST(TableReaderTest, DebugStringCoversReaderStateAndEnumNames) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
