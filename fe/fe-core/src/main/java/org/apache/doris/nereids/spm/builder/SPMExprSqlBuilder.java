@@ -25,6 +25,7 @@ import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.Between;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.BinaryOperator;
@@ -71,6 +72,7 @@ import org.apache.doris.nereids.trees.expressions.functions.Udf;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.GroupConcat;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MultiDistinctGroupConcat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.window.Lag;
 import org.apache.doris.nereids.trees.expressions.functions.window.Lead;
@@ -236,6 +238,36 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
         for (Expression child : expr.children()) {
             ensureNoRemappedSlots(child, context);
         }
+    }
+
+    @Override
+    public String visitLambda(Lambda lambda, SQLRelation context) {
+        List<String> names = lambda.getLambdaArgumentNames().stream()
+                .map(SPMPlan2SQLBuilder::quoteIdentifier).collect(Collectors.toList());
+        // A bare captured column must not bind to a newly introduced lambda parameter.
+        // Item slots bind in the lambda scope, not in the enclosing SQLRelation.
+        if (lambda.getLambdaFunction().anyMatch(expr -> {
+            if (!(expr instanceof SlotReference) || expr instanceof ArrayItemReference.ArrayItemSlot) {
+                return false;
+            }
+            SlotReference slot = (SlotReference) expr;
+            String mapped = context.getColumnNames().getOrDefault(slot.getExprId(), slot.toSql());
+            return names.stream().anyMatch(name -> name.equalsIgnoreCase(mapped));
+        })) {
+            throw new UnsupportedOperationException("SPM decompile: lambda shadows a captured column");
+        }
+        String arguments = names.size() == 1 ? names.get(0) : "(" + String.join(", ", names) + ")";
+        StringBuilder sql = new StringBuilder(arguments).append(" -> ")
+                .append(lambda.getLambdaFunction().accept(this, context));
+        for (ArrayItemReference argument : lambda.getLambdaArguments()) {
+            sql.append(", ").append(argument.getArrayExpression().accept(this, context));
+        }
+        return sql.toString();
+    }
+
+    @Override
+    public String visitArrayItemSlot(ArrayItemReference.ArrayItemSlot slot, SQLRelation context) {
+        return SPMPlan2SQLBuilder.quoteIdentifier(slot.getName());
     }
 
     // column references.

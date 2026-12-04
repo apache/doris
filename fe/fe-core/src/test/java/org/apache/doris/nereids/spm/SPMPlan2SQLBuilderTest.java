@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.BitNot;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -50,6 +51,7 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.Like;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
+import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -62,6 +64,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.functions.udf.JavaUdaf;
@@ -125,6 +128,7 @@ import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.StructField;
@@ -199,6 +203,19 @@ public class SPMPlan2SQLBuilderTest {
     }
 
     // ==================== SPMExprSqlBuilder tests ====================
+
+    @Test
+    public void testLambdaUsesSpmExpressionRendering() {
+        SlotReference array = new SlotReference("a", ArrayType.of(IntegerType.INSTANCE));
+        ArrayItemReference item = new ArrayItemReference("x", array);
+        Expression body = new Multiply(new Cast(item.toSlot(), DoubleType.INSTANCE),
+                new SpmConstVar(1L, new DoubleLiteral(1.2)));
+        Lambda lambda = new Lambda(List.of("x"), body, List.of(item));
+        SQLRelation relation = new SQLRelation();
+        relation.registerRef(array.getExprId(), "c_5");
+        Assertions.assertEquals("x -> (x * _spm_const_var(1)), c_5",
+                new SPMExprSqlBuilder().print(lambda, relation));
+    }
 
     @Test
     public void testExprSlotRename() {

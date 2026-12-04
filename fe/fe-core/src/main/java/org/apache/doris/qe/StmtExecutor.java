@@ -627,6 +627,13 @@ public class StmtExecutor {
         return masterOpExecutor.getProxyStatus();
     }
 
+    /** Successful forwarded commands may return either an OK or a result-set EOF. */
+    public boolean isProxyStatementSuccessful() {
+        String status = getProxyStatus();
+        return MysqlStateType.OK.name().equalsIgnoreCase(status)
+                || MysqlStateType.EOF.name().equalsIgnoreCase(status);
+    }
+
     public int getProxyStatusCode() {
         if (masterOpExecutor == null) {
             return MysqlStateType.UNKNOWN.ordinal();
@@ -1764,9 +1771,7 @@ public class StmtExecutor {
                 // while confirming - a failed statement must not run them: a failed ALTER
                 // would record a mutation fence, clear the follower's whole baseline cache
                 // and replace the master's precise error.
-                String proxyStatus = masterOpExecutor.getProxyStatus();
-                if (MysqlStateType.OK.name().equalsIgnoreCase(proxyStatus)
-                        || MysqlStateType.EOF.name().equalsIgnoreCase(proxyStatus)) {
+                if (isProxyStatementSuccessful()) {
                     statementContext.setSpmCommittedUpdateTimeMicros(
                             masterOpExecutor.getSpmCommittedUpdateTimeMicros());
                     forward.afterForwardToMaster(context);

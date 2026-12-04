@@ -1644,6 +1644,15 @@ public class SPMMatchingSafetyTest {
         }
     }
 
+    @Test
+    public void testCorrelatedSubqueryConsumesDerivedLabel() {
+        String query = "SELECT d.id FROM (SELECT id, k + 1 FROM t INDEX t) d"
+                + " WHERE EXISTS (SELECT 1 FROM u WHERE u.k = d.`k + 1`)";
+        Assertions.assertTrue(SPMPlanTreeSupport.check(param(query), parse(query), new HashMap<>()));
+        Assertions.assertFalse(SPMPlanTreeSupport.check(param(query),
+                parse(query.replace("id, k + 1", "id, k + 2")), new HashMap<>()));
+    }
+
     /**
      * TableScanParams has no value-based equals / toString and every parse builds a fresh
      * instance: a baseline using @branch / @options syntax could never hit unless the type

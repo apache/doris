@@ -1666,7 +1666,7 @@ markJoinSpec
     ;
 
 markJoinCondition
-    : MARK_CONDITION LEFT_PAREN valueExpression RIGHT_PAREN
+    : MARK_CONDITION LEFT_PAREN booleanExpression RIGHT_PAREN
     ;
 
 markJoinSlot

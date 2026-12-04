@@ -1170,9 +1170,9 @@ public class BaselineManager {
         }
 
         /**
-         * Whether the snapshot satisfies this fence: absence for an absence fence, the expected status, or an
-         * opposite-status row whose update time is at least the known attempt time. With an unknown attempt
-         * time, only the expected status satisfies a status fence.
+         * A status fence with a known ordering token needs a row at least as recent as that token,
+         * even when an older snapshot happens to carry the same status. Without a token, require
+         * the expected status. An absence fence requires absence.
          */
         boolean isSatisfiedBy(BaselinePlan row) {
             if (expectedStatus == null) {
@@ -1181,11 +1181,9 @@ public class BaselineManager {
             if (row == null) {
                 return false;
             }
-            if (row.getStatus() == expectedStatus) {
-                return true;
-            }
             return attemptedUpdateTimeMicros > 0
-                    && row.getUpdateTime() >= attemptedUpdateTimeMicros;
+                    ? row.getUpdateTime() >= attemptedUpdateTimeMicros
+                    : row.getStatus() == expectedStatus;
         }
     }
 

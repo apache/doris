@@ -38,6 +38,12 @@
 2	20	\N
 3	30	true
 
+-- !right_semi_mark_nested_loop --
+\N	40	false
+1	10	false
+2	20	true
+3	30	true
+
 -- !cross_mark_exists --
 \N	40	true
 1	10	true

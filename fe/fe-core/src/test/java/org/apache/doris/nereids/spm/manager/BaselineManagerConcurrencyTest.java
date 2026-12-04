@@ -4845,6 +4845,9 @@ public class BaselineManagerConcurrencyTest {
         doubles.durableOverride = true;
         BaselinePlan old = withId(baseline("forwarded-order", "select 1"), 7L);
         old.setUpdateTime(1000L);
+        BaselinePlan staleDisabled = old.copyPersistedScalars();
+        staleDisabled.setStatus(BaselineStatus.DISABLED);
+        staleDisabled.setUpdateTime(500L);
         BaselinePlan newer = old.copyPersistedScalars();
         newer.setUpdateTime(3000L);
         doubles.snapshotReader = () -> Map.of(7L, old);
@@ -4857,6 +4860,11 @@ public class BaselineManagerConcurrencyTest {
                     () -> manager.refreshAfterForwardedDdl(null,
                             BaselineManager.ForwardedDdlExpectation.status(7L, BaselineStatus.DISABLED, 2000L)));
             Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            doubles.snapshotReader = () -> Map.of(7L, staleDisabled);
+            manager.applyRefreshedBaselines(Map.of(7L, staleDisabled));
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L),
+                    "an older same-status row must not settle the committed token");
+            doubles.snapshotReader = () -> Map.of(7L, old);
             manager.applyRefreshedBaselines(Map.of(7L, old));
             Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
             doubles.snapshotReader = () -> Map.of(7L, newer);

@@ -17,17 +17,35 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.cloud.rpc.VersionReadDeadline;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.thrift.TQueryGlobals;
 import org.apache.doris.thrift.TQueryOptions;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.time.Instant;
+import java.util.List;
 
 class CoordinatorContextTest {
+    @Test
+    void testInternalReadDeadlineSurvivesPlanningAndScopeExit() {
+        long deadline = System.currentTimeMillis() + 100;
+        TQueryOptions options = new TQueryOptions();
+        options.setExecutionTimeout(1);
+        PipelineDistributedPlan plan = Mockito.mock(PipelineDistributedPlan.class, Mockito.RETURNS_DEEP_STUBS);
+        CoordinatorContext context = VersionReadDeadline.withReadDeadline(deadline,
+                () -> new CoordinatorContext(Mockito.mock(Coordinator.class), new ConnectContext(),
+                        List.of(plan), List.of(), List.of(), List.of(), List.of(), null, null, options, null));
+        // The lazy dispatch and receiver deadline is evaluated after the thread-local scope exits.
+        Assertions.assertEquals(Long.MAX_VALUE, VersionReadDeadline.currentReadDeadline());
+        Assertions.assertEquals(deadline, context.timeoutDeadline.get());
+    }
+
     @Test
     void testSetQueryGlobalsCurrentTimeUsesOneClockSample() {
         Instant currentTime = Instant.ofEpochSecond(1_704_067_201L, 987_654_321L);

@@ -4900,7 +4900,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                                     "MARK join must specify at most one MARK_CONDITION", join);
                         }
                         markConditionSeen = true;
-                        Expression markExpr = typedVisit(spec.markJoinCondition().valueExpression());
+                        Expression markExpr = typedVisit(spec.markJoinCondition().booleanExpression());
                         markJoinConjuncts = ExpressionUtils.extractConjunction(markExpr);
                         for (Expression conjunct : markJoinConjuncts) {
                             if (!(conjunct instanceof EqualTo)) {

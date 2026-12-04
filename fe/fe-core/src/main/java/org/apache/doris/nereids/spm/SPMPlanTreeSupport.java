@@ -2790,7 +2790,7 @@ public final class SPMPlanTreeSupport {
         Predicate<Plan> consumesChangedLabel = plan -> {
             Set<List<String>> references = new HashSet<>();
             for (Expression expression : plan.getExpressions()) {
-                collectOutputReferences(expression, references);
+                collectOutputReferences(expression, references, false);
             }
             return references.stream().anyMatch(ref -> changed.contains(List.of(ref.get(ref.size() - 1))));
         };
@@ -2881,6 +2881,18 @@ public final class SPMPlanTreeSupport {
 
     /** Preserve the identifier boundary: a qualified input-column reference is not a bare SELECT alias. */
     private static void collectOutputReferences(Expression expression, Set<List<String>> out) {
+        collectOutputReferences(expression, out, true);
+    }
+
+    private static void collectOutputReferences(Expression expression, Set<List<String>> out,
+            boolean includeSubqueries) {
+        if (includeSubqueries && expression instanceof SubqueryExpr) {
+            walkPlans(((SubqueryExpr) expression).getQueryPlan(), node -> {
+                for (Expression nested : node.getExpressions()) {
+                    collectOutputReferences(nested, out, false);
+                }
+            });
+        }
         if (expression instanceof UnboundSlot) {
             List<String> parts = ((UnboundSlot) expression).getNameParts();
             if (parts.size() == 1) {
@@ -2893,7 +2905,7 @@ public final class SPMPlanTreeSupport {
         if (expression instanceof UnboundStar) {
             UnboundStar star = (UnboundStar) expression;
             for (NamedExpression excluded : star.getExceptedSlots()) {
-                collectOutputReferences(excluded, out);
+                collectOutputReferences(excluded, out, includeSubqueries);
             }
             for (NamedExpression replacement : star.getReplacedAlias()) {
                 String target = outputLabelOf(replacement);
@@ -2902,11 +2914,11 @@ public final class SPMPlanTreeSupport {
                     addOutputReference(out, star.getQualifier().isEmpty() ? null
                             : star.getQualifier().get(star.getQualifier().size() - 1), target);
                 }
-                collectOutputReferences(replacement, out);
+                collectOutputReferences(replacement, out, includeSubqueries);
             }
         }
         for (Expression child : expression.children()) {
-            collectOutputReferences(child, out);
+            collectOutputReferences(child, out, includeSubqueries);
         }
     }
 

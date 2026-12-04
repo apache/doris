@@ -266,9 +266,9 @@ public class SPMManagerAndPlannerTest {
 
         // the guard is not a blanket rejection: with the current version a content-equal
         // snapshot is applied (nothing changes, the status stays DISABLED)
+        BaselinePlan confirmed = manager.getBaseline(id).copyPersistedScalars();
         Assertions.assertTrue(manager.applyRefreshedSnapshotIfUnchanged(
-                manager.getStateVersion(),
-                Map.of(id, remoteBaseline(id, "digest_race", 0xE5L, BaselineStatus.DISABLED))));
+                manager.getStateVersion(), Map.of(id, confirmed)));
         Assertions.assertEquals(BaselineStatus.DISABLED, manager.getBaseline(id).getStatus());
     }
 

@@ -18,6 +18,7 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.analysis.StatementBase;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -139,6 +140,34 @@ public class StmtExecutorForwardFailureTest extends TestWithFeService {
                     "a successful result-set CREATE must confirm the new row on a warm follower");
         } finally {
             BaselineManagerTestAccess.clear(follower);
+        }
+    }
+
+    @Test
+    public void testSuccessfulForwardedCreateDoesNotStopBatch() throws Exception {
+        Env follower = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doReturn(false).when(follower).isMaster();
+        BaselineManager manager = Mockito.mock(BaselineManager.class);
+        int original = connectContext.getSessionVariable().getQueryTimeoutS();
+        boolean originalCache = connectContext.getSessionVariable().enableSqlCache;
+        connectContext.getSessionVariable().enableSqlCache = false;
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<BaselineManager> managers = Mockito.mockStatic(
+                        BaselineManager.class, Mockito.CALLS_REAL_METHODS);
+                MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class,
+                        (master, construction) -> {
+                            Mockito.when(master.getProxyStatus()).thenReturn(QueryState.MysqlStateType.EOF.name());
+                            Mockito.when(master.getStatusCode()).thenReturn(1105);
+                        })) {
+            env.when(Env::getCurrentEnv).thenReturn(follower);
+            managers.when(BaselineManager::getInstance).thenReturn(manager);
+            new MysqlConnectProcessor(connectContext).executeQuery(
+                    "CREATE GLOBAL BASELINE PLAN 'SELECT 1'; SET query_timeout=4321");
+            Assertions.assertEquals(1, masters.constructed().size());
+            Assertions.assertEquals(4321, connectContext.getSessionVariable().getQueryTimeoutS());
+        } finally {
+            connectContext.getSessionVariable().setQueryTimeoutS(original);
+            connectContext.getSessionVariable().enableSqlCache = originalCache;
         }
     }
 
