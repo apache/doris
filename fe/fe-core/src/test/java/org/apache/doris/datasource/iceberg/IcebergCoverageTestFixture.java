@@ -20,6 +20,7 @@ package org.apache.doris.datasource.iceberg;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.nereids.trees.plans.commands.insert.IcebergInsertCommandContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TIcebergCommitData;
 
 import org.apache.iceberg.MetricsConfig;
@@ -105,6 +106,10 @@ final class IcebergCoverageTestFixture implements AutoCloseable {
         }
 
         void beginWrite(WriteContext context) {
+            beginWrite(context, SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE_STATIC);
+        }
+
+        void beginWrite(WriteContext context, String partitionOverwriteMode) {
             operation = context.operation;
             try {
                 if (context.insert.isStaticPartitionOverwrite()) {
@@ -124,7 +129,7 @@ final class IcebergCoverageTestFixture implements AutoCloseable {
                         transaction.beginMerge(dorisTable, table, Optional.of(context.insert));
                         break;
                     default:
-                        transaction.beginInsert(dorisTable, table, Optional.of(context.insert));
+                        transaction.beginInsert(dorisTable, table, Optional.of(context.insert), partitionOverwriteMode);
                 }
             } catch (Exception failure) {
                 throw new RuntimeException(failure.getMessage(), failure);
