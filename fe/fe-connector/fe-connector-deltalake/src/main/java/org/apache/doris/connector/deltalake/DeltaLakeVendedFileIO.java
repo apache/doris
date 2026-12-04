@@ -246,6 +246,20 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
     }
 
     @Override
+    DeltaLakeOutputFile.PendingWrite openWrite(String path, boolean atomic, boolean overwrite, boolean deferred)
+            throws IOException {
+        Grant key = writableGrant();
+        DeltaLakeFileIO io = clients.borrow(key);
+        try {
+            return new DeltaLakeOutputFile(io, path).open(atomic, overwrite,
+                    () -> clients.pool.returnObject(key, io), deferred);
+        } catch (IOException | RuntimeException | Error e) {
+            clients.pool.returnObject(key, io);
+            throw e;
+        }
+    }
+
+    @Override
     public OutputFile newOutputFile(String path) {
         return new OutputFile() {
             @Override
@@ -255,15 +269,7 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
 
             @Override
             public PositionOutputStream create(boolean atomicWrite) throws IOException {
-                Grant key = writableGrant();
-                DeltaLakeFileIO io = clients.borrow(key);
-                try {
-                    return new DeltaLakeOutputFile(io, path).create(atomicWrite,
-                            () -> clients.pool.returnObject(key, io));
-                } catch (IOException | RuntimeException | Error e) {
-                    clients.pool.returnObject(key, io);
-                    throw e;
-                }
+                return openWrite(path, atomicWrite, true, false);
             }
 
             @Override
@@ -303,9 +309,9 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
 
             @Override
             public SeekableInputStream newStream() throws IOException {
+                Path file = new Path(path);
                 Grant key = grant();
                 DeltaLakeFileIO io = clients.borrow(key);
-                Path file = new Path(path);
                 FSDataInputStream stream;
                 try {
                     stream = io.fileSystem(file).open(file);

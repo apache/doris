@@ -376,7 +376,7 @@ class DeltaLakeFileIOWriteTest {
         }
     }
 
-    private static HttpServer s3Server(HttpHandler handler) throws IOException {
+    static HttpServer s3Server(HttpHandler handler) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try (exchange) {
@@ -387,18 +387,18 @@ class DeltaLakeFileIOWriteTest {
         return server;
     }
 
-    private static void sendEmptyListing(HttpExchange exchange) throws IOException {
+    static void sendEmptyListing(HttpExchange exchange) throws IOException {
         sendXml(exchange, 200, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>");
     }
 
-    private static void sendXml(HttpExchange exchange, int status, String xml) throws IOException {
+    static void sendXml(HttpExchange exchange, int status, String xml) throws IOException {
         byte[] bytes = xml.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().add("Content-Type", "application/xml");
         exchange.sendResponseHeaders(status, bytes.length);
         exchange.getResponseBody().write(bytes);
     }
 
-    private static Configuration s3Configuration(HttpServer server) {
+    static Configuration s3Configuration(HttpServer server) {
         Configuration conf = new Configuration();
         conf.set("fs.s3.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
         conf.set("fs.s3a.endpoint", "http://127.0.0.1:" + server.getAddress().getPort());

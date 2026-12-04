@@ -27,7 +27,6 @@ import org.apache.doris.kerberos.HadoopAuthenticator;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.delta.kernel.Snapshot;
-import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
 import org.apache.hadoop.conf.Configuration;
 
@@ -52,7 +51,7 @@ final class DeltaLakeRuntime implements AutoCloseable {
     private final Cache<Snapshot, Set<String>> normalizedPartitionColumns = Caffeine.newBuilder().weakKeys().build();
 
     DeltaLakeRuntime(DeltaLakeCatalogProperties properties, ConnectorContext context) {
-        this(properties, context, DefaultEngine::create);
+        this(properties, context, DeltaLakeEngine::create);
     }
 
     DeltaLakeRuntime(DeltaLakeCatalogProperties properties, ConnectorContext context,

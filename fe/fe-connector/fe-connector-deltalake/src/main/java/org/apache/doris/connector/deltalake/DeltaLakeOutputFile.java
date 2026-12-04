@@ -21,6 +21,7 @@ package org.apache.doris.connector.deltalake;
 import io.delta.kernel.defaults.engine.fileio.OutputFile;
 import io.delta.kernel.defaults.engine.fileio.PositionOutputStream;
 import io.delta.kernel.utils.CloseableIterator;
+import io.delta.kernel.utils.FileStatus;
 import org.apache.hadoop.fs.ChecksumFileSystem;
 import org.apache.hadoop.fs.FSDataOutputStream;
 import org.apache.hadoop.fs.FSDataOutputStreamBuilder;
@@ -42,6 +43,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Kernel output using the authenticated Hadoop clients owned by this catalog. */
 final class DeltaLakeOutputFile implements OutputFile {
@@ -67,7 +69,7 @@ final class DeltaLakeOutputFile implements OutputFile {
     }
 
     PositionOutputStream create(boolean atomicWrite, Runnable release) throws IOException {
-        return open(atomicWrite, true, release);
+        return open(atomicWrite, true, release, false);
     }
 
     @Override
@@ -91,7 +93,7 @@ final class DeltaLakeOutputFile implements OutputFile {
     private <T extends Closeable> void writeFrom(T source, Write<T> write, boolean overwrite) throws IOException {
         PendingWrite pending = null;
         try (source) {
-            pending = open(true, overwrite, NO_RELEASE);
+            pending = open(true, overwrite, NO_RELEASE, false);
             write.write(source, pending);
         } catch (IOException | RuntimeException | Error e) {
             // A failed iterator, read or source close must not publish the successfully written prefix.
@@ -103,7 +105,7 @@ final class DeltaLakeOutputFile implements OutputFile {
         pending.close();
     }
 
-    private PendingWrite open(boolean atomicWrite, boolean overwrite, Runnable release) throws IOException {
+    PendingWrite open(boolean atomicWrite, boolean overwrite, Runnable release, boolean deferred) throws IOException {
         Path file = new Path(path);
         FileSystem fs = io.fileSystem(file);
         Path target = fs.makeQualified(file);
@@ -133,7 +135,7 @@ final class DeltaLakeOutputFile implements OutputFile {
         } catch (IOException e) {
             throw conflict(target, overwrite, e);
         }
-        return new PendingWrite(fs, target, tmp, stream, overwrite, s3, release);
+        return new PendingWrite(fs, target, tmp, stream, overwrite, s3, release, deferred);
     }
 
     private static IOException conflict(Path target, boolean overwrite, IOException error) {
@@ -175,7 +177,7 @@ final class DeltaLakeOutputFile implements OutputFile {
         void run() throws IOException;
     }
 
-    private final class PendingWrite extends PositionOutputStream {
+    final class PendingWrite extends PositionOutputStream {
         private final FileSystem fs;
         private final Path target;
         private final Path tmp;
@@ -183,10 +185,13 @@ final class DeltaLakeOutputFile implements OutputFile {
         private final boolean overwrite;
         private final boolean s3;
         private final Runnable release;
-        private boolean closed;
+        private final boolean deferred;
+        private volatile boolean closed;
+        private final AtomicBoolean finished = new AtomicBoolean();
 
         PendingWrite(FileSystem fs, Path target, Path tmp, FSDataOutputStream stream, boolean overwrite, boolean s3,
-                Runnable release) {
+                Runnable release, boolean deferred) {
+            this.deferred = deferred;
             this.fs = fs;
             this.target = target;
             this.tmp = tmp;
@@ -242,16 +247,44 @@ final class DeltaLakeOutputFile implements OutputFile {
                 return;
             }
             closed = true;
+            if (!deferred) {
+                commit();
+            }
+        }
+
+        boolean isReady() {
+            return closed && !finished.get();
+        }
+
+        boolean isFinished() {
+            return finished.get();
+        }
+
+        FileStatus status() {
+            return FileStatus.of(target.toString(), getPos(), System.currentTimeMillis());
+        }
+
+        String resolvedPath() {
+            return target.toString();
+        }
+
+        void commit() throws IOException {
+            if (!closed) {
+                throw new IOException("Parquet output has not been sealed: " + target);
+            }
+            if (!finished.compareAndSet(false, true)) {
+                return;
+            }
             try {
                 stream.close();
                 if (tmp != null) {
                     publish();
                 }
             } catch (IOException e) {
-                discardTemporary(e);
+                cleanup(e);
                 throw conflict(target, overwrite, e);
             } catch (RuntimeException | Error e) {
-                discardTemporary(e);
+                cleanup(e);
                 throw e;
             } finally {
                 release.run();
@@ -283,30 +316,35 @@ final class DeltaLakeOutputFile implements OutputFile {
             }
         }
 
-        private void abort(Throwable failure) {
-            if (closed) {
+        void abort(Throwable failure) {
+            if (!finished.compareAndSet(false, true)) {
                 return;
             }
             closed = true;
             try {
+                cleanup(failure);
+            } finally {
+                release.run();
+            }
+        }
+
+        private void cleanup(Throwable failure) {
+            try {
                 if (s3) {
-                    // Closing here would PUT the buffered prefix or complete an unfinished multipart upload.
+                    // Never close an unsuccessful upload: close could publish the buffered prefix.
                     IOException cleanup = stream.abort().anyCleanupException();
-                    if (cleanup != null) {
+                    if (cleanup != null && cleanup != failure) {
                         failure.addSuppressed(cleanup);
                     }
                 } else {
                     stream.close();
                 }
-            } catch (IOException | RuntimeException cleanup) {
+            } catch (Throwable cleanup) {
                 if (cleanup != failure) {
                     failure.addSuppressed(cleanup);
                 }
-            }
-            try {
-                discardTemporary(failure);
             } finally {
-                release.run();
+                discardTemporary(failure);
             }
         }
 
@@ -320,8 +358,10 @@ final class DeltaLakeOutputFile implements OutputFile {
             if (tmp != null) {
                 try {
                     deleteTemporary();
-                } catch (IOException | RuntimeException cleanup) {
-                    failure.addSuppressed(cleanup);
+                } catch (Throwable cleanup) {
+                    if (cleanup != failure) {
+                        failure.addSuppressed(cleanup);
+                    }
                 }
             }
         }

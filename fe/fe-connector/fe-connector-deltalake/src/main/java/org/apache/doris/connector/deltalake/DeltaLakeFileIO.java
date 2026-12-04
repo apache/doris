@@ -164,6 +164,11 @@ class DeltaLakeFileIO implements FileIO, AutoCloseable {
         return fileSystem(directory).mkdirs(directory);
     }
 
+    DeltaLakeOutputFile.PendingWrite openWrite(String path, boolean atomic, boolean overwrite, boolean deferred)
+            throws IOException {
+        return new DeltaLakeOutputFile(this, path).open(atomic, overwrite, () -> { }, deferred);
+    }
+
     @Override
     public OutputFile newOutputFile(String path) {
         return new DeltaLakeOutputFile(this, path);

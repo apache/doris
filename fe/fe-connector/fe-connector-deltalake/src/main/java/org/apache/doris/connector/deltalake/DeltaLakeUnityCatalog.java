@@ -37,7 +37,6 @@ import io.delta.kernel.commit.Committer;
 import io.delta.kernel.commit.PublishFailedException;
 import io.delta.kernel.commit.PublishMetadata;
 import io.delta.kernel.data.Row;
-import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.unitycatalog.UCCatalogManagedClient;
 import io.delta.kernel.unitycatalog.UCTableIdentifier;
@@ -178,7 +177,7 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         }
         checkWritableCloud(path);
         // A catalog-owned staging allocation is not an external location.
-        return DefaultEngine.create(new DeltaLakeVendedFileIO(clients, stagingGrant(id, path),
+        return DeltaLakeEngine.create(new DeltaLakeVendedFileIO(clients, stagingGrant(id, path),
                 () -> stagingGrant(id, path)));
     }
 
@@ -218,7 +217,7 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         if (properties.configuredStorage()) {
             return configured;
         }
-        return DefaultEngine.create(new DeltaLakeVendedFileIO(clients, grant(path, response, AccessMode.READ_WRITE),
+        return DeltaLakeEngine.create(new DeltaLakeVendedFileIO(clients, grant(path, response, AccessMode.READ_WRITE),
                 () -> grant(path, requestPathGrant(path), AccessMode.READ_WRITE)));
     }
 
@@ -396,7 +395,7 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         DeltaLakeTableReference reference = new DeltaLakeTableReference(location, id, managed);
         JsonNode grant = readGrant(reference);
         if (needsVendedStorage(reference)) {
-            reference.vendedEngine = DefaultEngine.create(new DeltaLakeVendedFileIO(clients,
+            reference.vendedEngine = DeltaLakeEngine.create(new DeltaLakeVendedFileIO(clients,
                     grant(reference, grant), () -> grant(reference, readGrant(reference))));
         }
         return Optional.of(reference);
@@ -427,7 +426,7 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         DeltaLakeVendedFileIO writeIO = new DeltaLakeVendedFileIO(clients,
                 grant(reference.registrationId, response, AccessMode.READ_WRITE),
                 () -> grant(reference.registrationId, writeGrant(reference), AccessMode.READ_WRITE));
-        return new WriteStorage(DefaultEngine.create(writeIO), writeIO, vendedProperties(response, configured));
+        return new WriteStorage(DeltaLakeEngine.create(writeIO), writeIO, vendedProperties(response, configured));
     }
 
     private boolean isLocal(String path) {
@@ -470,7 +469,7 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         synchronized (reference) {
             if (reference.vendedEngine == null) {
                 // A deserialized handle and background statistics retain only the registered table coordinates.
-                reference.vendedEngine = DefaultEngine.create(new DeltaLakeVendedFileIO(clients, null,
+                reference.vendedEngine = DeltaLakeEngine.create(new DeltaLakeVendedFileIO(clients, null,
                         () -> grant(reference, readGrant(reference))));
             }
             return reference.vendedEngine;
