@@ -36,6 +36,8 @@ FunctionUtils::FunctionUtils(const DataTypePtr& return_type,
     globals.__set_nano_seconds(805000000);
 
     _state = std::make_unique<MockRuntimeState>(globals);
+    // The legacy mock constructor does not initialize the locale from query globals.
+    _state->set_lc_time_names("en_US");
     _fn_ctx = FunctionContext::create_context(_state.get(), return_type, arg_types);
     _fn_ctx->set_enable_strict_mode(enable_strict_cast);
 }
