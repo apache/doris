@@ -467,6 +467,14 @@ public class RefreshMTMVCommandTest {
         try {
             parser.parseSingle("SELECT /*+ SET_VAR(query_timeout=X'3630') */ 1");
             Assertions.assertEquals(60, selectCtx.getSessionVariable().getQueryTimeoutS());
+
+            // Ordinary SELECT preserves historical LinkedHashMap in-place assignment order for coupled setters.
+            String coupledSelect = "SELECT /*+ SET_VAR(query_timeout=100, max_execution_time=3600000, "
+                    + "query_timeout=1) */ 1";
+            selectCtx.setStatementContext(new StatementContext(selectCtx,
+                    new org.apache.doris.qe.OriginStatement(coupledSelect, 0)));
+            parser.parseSingle(coupledSelect);
+            Assertions.assertEquals(3600, selectCtx.getSessionVariable().getQueryTimeoutS());
         } finally {
             ConnectContext.remove();
         }
@@ -561,6 +569,7 @@ public class RefreshMTMVCommandTest {
                 "REFRESH /*+ SET_VAR(query_timeout(skew(a(1)))=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
                 "REFRESH /*+ SET_VAR(123, query_timeout=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
                 "REFRESH /*+ SET_VAR(query_timeout, query_timeout=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(disable_nereids_rules=NULL) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
                 "REFRESH /*+ SET_VAR(query_timeout=10) LEADING(t1) */ MATERIALIZED VIEW db1.mv1 COMPLETE"
         };
         for (String sql : malformed) {
