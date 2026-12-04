@@ -21,6 +21,7 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -73,7 +74,12 @@ void collect_jars(const std::string& base_path, std::string* class_path) {
     if (!std::filesystem::exists(base_path, ec)) {
         return;
     }
-    const auto user_cache = std::filesystem::absolute(config::user_function_dir).lexically_normal();
+    auto user_cache = std::filesystem::absolute(config::user_function_dir).lexically_normal();
+    // lib/moved-cache/ normalizes with an empty last component; directory entries do not.
+    // Drop it so a configured trailing separator cannot put cached user jars on the classpath.
+    if (user_cache.filename().empty()) {
+        user_cache = user_cache.parent_path();
+    }
     const auto legacy_user_cache =
             std::filesystem::absolute(std::filesystem::path(env_value("DORIS_HOME")) / "lib" /
                                       "udf")
@@ -231,6 +237,26 @@ std::vector<std::string> JvmLauncher::_build_options() {
                 "-XX:-MaxFDLimit",
 #endif
         };
+    }
+
+    // Native callers may never run start_be.sh. Supply the restricted-UDF prerequisites here
+    // too, without replacing an operator's custom factory (which remains valid in all-permission
+    // mode). The shell defaults still cover a JVM first created by libhdfs.
+    constexpr std::string_view factory_key =
+            "-Djava.util.concurrent.ForkJoinPool.common.threadFactory";
+    const std::string factory_prefix = std::string(factory_key) + "=";
+    if (std::ranges::none_of(options, [&](const std::string& option) {
+            return option == factory_key || option.starts_with(factory_prefix);
+        })) {
+        options.push_back(factory_prefix +
+                          "org.apache.doris.jni.bootstrap.DorisForkJoinWorkerThreadFactory");
+    }
+    for (const auto& package : {"java.lang", "java.net", "java.util.concurrent"}) {
+        const auto open = fmt::format("--add-opens=java.base/{}=ALL-UNNAMED", package);
+        // start_be.sh already adds these; avoid repeating its exact module-open options.
+        if (std::ranges::find(options, open) == options.end()) {
+            options.push_back(open);
+        }
     }
 
     options.push_back(_class_path_option());

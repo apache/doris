@@ -123,7 +123,13 @@ public class SecurityTestUdf {
         if (operation.startsWith("urlChild:")) {
             try (URLClassLoader child = URLClassLoader.newInstance(
                     new URL[] {new java.io.File(operation.substring(9)).toURI().toURL()}, null)) {
-                return childEnvironment(child);
+                return childEvaluate(child, "environment");
+            }
+        }
+        if (operation.startsWith("urlGenerated:")) {
+            try (URLClassLoader child = URLClassLoader.newInstance(
+                    new URL[] {new java.io.File(operation.substring(13)).toURI().toURL()}, null)) {
+                return childEvaluate(child, "generated");
             }
         }
         if (operation.startsWith("forgedPlugin:")) {
@@ -133,10 +139,15 @@ public class SecurityTestUdf {
             try (URLClassLoader child = (URLClassLoader) pluginType.getConstructor(
                     String.class, List.class, ClassLoader.class).newInstance(
                             "forged", Collections.singletonList(url), ClassLoader.getSystemClassLoader())) {
-                return childEnvironment(child);
+                return childEvaluate(child, "environment");
             }
         }
         switch (operation) {
+            case "generated":
+                try (InputStream in = getClass().getResourceAsStream("SecurityTestUdf$ChildAction.class")) {
+                    Class<?> action = new ChildLoader().define(readAll(in));
+                    return (String) action.getMethod("read").invoke(null);
+                }
             case "listen":
                 try (ServerSocket server = new ServerSocket(0)) {
                     return "listening";
@@ -194,7 +205,7 @@ public class SecurityTestUdf {
                 System.getSecurityManager().checkExit(0);
                 return "allowed";
             case "process":
-                return Integer.toString(new ProcessBuilder("/bin/true").start().waitFor());
+                return Integer.toString(new ProcessBuilder("/bin/sh", "-c", "exit 0").start().waitFor());
             case "replaceManager":
                 System.setSecurityManager(null);
                 return "allowed";
@@ -213,13 +224,13 @@ public class SecurityTestUdf {
         }
     }
 
-    private String childEnvironment(ClassLoader child) throws Exception {
+    private String childEvaluate(ClassLoader child, String operation) throws Exception {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
             Thread.currentThread().setContextClassLoader(child);
             Class<?> type = Class.forName(getClass().getName(), true, child);
             return (String) type.getMethod("evaluate", String.class).invoke(type.getConstructor().newInstance(),
-                    "environment");
+                    operation);
         } finally {
             Thread.currentThread().setContextClassLoader(previous);
         }
@@ -277,6 +288,16 @@ public class SecurityTestUdf {
 
     public static class StaticRead extends SecurityTestUdf {
         private static final String HOME = System.getenv("DORIS_HOME");
+    }
+
+    public static class StaticAssertion extends SecurityTestUdf {
+        static {
+            fail();
+        }
+
+        private static void fail() {
+            throw new AssertionError("static initialization failed");
+        }
     }
 
     public static class ConstructorRead extends SecurityTestUdf {

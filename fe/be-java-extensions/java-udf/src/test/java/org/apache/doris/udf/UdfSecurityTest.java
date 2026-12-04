@@ -52,6 +52,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.AccessControlException;
 import java.security.AllPermission;
+import java.security.Policy;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
@@ -157,6 +158,21 @@ public class UdfSecurityTest {
     }
 
     @Test
+    public void missingConfigurationNeedsNoWorkerFactory() throws Exception {
+        runProbe(null, "compatibility", false, "");
+    }
+
+    @Test
+    public void allPermissionsNeedsNoWorkerFactory() throws Exception {
+        runProbe("allow_all_permissions=true\n", "compatibility", false, "");
+    }
+
+    @Test
+    public void allPermissionsWorksWhenManagerInstallationIsDisabled() throws Exception {
+        runProbe("allow_all_permissions=true\n", "compatibilityDisallow", true, "");
+    }
+
+    @Test
     public void preinstalledPluginJarStaysTrustedAndCacheCanBeReused() throws Exception {
         runProbe("allow_all_permissions=false\n", "restricted", true, "plugins/java_extensions");
     }
@@ -207,7 +223,7 @@ public class UdfSecurityTest {
     }
 
     @Test
-    public void preinstalledOrderAgreesWithFe() throws Exception {
+    public void preinstalledOrderPreservesExistingBePrecedence() throws Exception {
         runProbe("allow_all_permissions=false\n", "precedence", true, "custom_lib");
     }
 
@@ -224,6 +240,11 @@ public class UdfSecurityTest {
     @Test
     public void classInitializationFailuresCloseOwnedJarHandles() throws Exception {
         runProbe("allow_all_permissions=false\n", "handlesClass", true, "");
+    }
+
+    @Test
+    public void unpublishedStaticCacheClosesJarOnAssertionError() throws Exception {
+        runProbe("allow_all_permissions=false\n", "handlesAssertion", true, "");
     }
 
     @Test
@@ -299,6 +320,13 @@ public class UdfSecurityTest {
                 "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=" + (factory ? FACTORY : ""),
                 "-cp", classpath, Probe.class.getName(), jar.toString(), mode,
                 Boolean.toString(!preinstalledDir.isEmpty()));
+        if ("compatibility".equals(mode)) {
+            builder.command().remove("--add-opens=java.base/java.net=ALL-UNNAMED");
+            builder.command().remove("--add-opens=java.base/java.util.concurrent=ALL-UNNAMED");
+        }
+        if ("compatibilityDisallow".equals(mode)) {
+            builder.command().add(1, "-Djava.security.manager=disallow");
+        }
         builder.environment().put("DORIS_HOME", home.toString());
         Process process = builder.redirectErrorStream(true).redirectOutput(log.toFile()).start();
         boolean finished = process.waitFor(45, TimeUnit.SECONDS);
@@ -347,6 +375,27 @@ public class UdfSecurityTest {
             OffHeap.setTesting();
             if (mode.startsWith("network:")) {
                 verifyNetworkTargets(mode);
+                System.out.println("UDF_SECURITY_PROBE_PASSED");
+                return;
+            }
+            if (mode.startsWith("compatibility")) {
+                Policy previous = Policy.getPolicy();
+                try (UdfExecutorHandle first = new UdfExecutorHandle(
+                        scalar(SecurityTestUdf.class, false, true, 1))) {
+                    Assertions.assertEquals(System.getenv("DORIS_HOME"), evaluate(first.executor, "environment"));
+                    Assertions.assertNull(System.getSecurityManager());
+                    Assertions.assertSame(previous, Policy.getPolicy());
+                    // A successful all-permissions initialization also freezes the BE snapshot.
+                    Files.write(Paths.get(System.getenv("DORIS_HOME"), "conf/java_udf_security.properties"),
+                            "allow_all_permissions=false\n".getBytes(StandardCharsets.UTF_8));
+                    try (UdfExecutorHandle second = new UdfExecutorHandle(
+                            scalar(SecurityTestUdf.class, false, false, 2))) {
+                        Assertions.assertEquals(System.getenv("DORIS_HOME"),
+                                evaluate(second.executor, "environment"));
+                        Assertions.assertNull(System.getSecurityManager());
+                        Assertions.assertSame(previous, Policy.getPolicy());
+                    }
+                }
                 System.out.println("UDF_SECURITY_PROBE_PASSED");
                 return;
             }
@@ -421,11 +470,12 @@ public class UdfSecurityTest {
                             denied(() -> evaluate(executor, lying), "getenv.DORIS_HOME");
                         }
                         denied(() -> evaluate(executor, "urlChild:" + jar), "getenv.DORIS_HOME");
+                        denied(() -> evaluate(executor, "urlGenerated:" + jar), "getenv.DORIS_HOME");
                         denied(() -> evaluate(executor, "forgedPlugin:" + jar), "doris.registerTrustedClassLoader");
                     }
                     if ("precedence".equals(mode)) {
                         Assertions.assertTrue(executor.objCache.udfClass.getProtectionDomain().getCodeSource()
-                                .getLocation().toString().contains("/custom_lib/"));
+                                .getLocation().toString().contains("/plugins/java_extensions/"));
                     }
                     if ("threadlocals".equals(mode)) {
                         Assertions.assertNull(evaluate(executor, "inheritedOnFirstTask"));
@@ -508,7 +558,13 @@ public class UdfSecurityTest {
                         // JarFile shares a ZIP descriptor for equal paths. Unique archives make
                         // each failed initialization's ownership observable independently of caches.
                         jar = Files.copy(Paths.get(original), Paths.get(original + ".failed-" + i)).toString();
-                        denied(() -> scalar(type, false, false, ++nextId), "getenv.DORIS_HOME");
+                        if ("handlesAssertion".equals(mode)) {
+                            AssertionError error = Assertions.assertThrows(AssertionError.class,
+                                    () -> scalar(SecurityTestUdf.StaticAssertion.class, false, true, ++nextId));
+                            Assertions.assertEquals("static initialization failed", error.getMessage());
+                        } else {
+                            denied(() -> scalar(type, false, false, ++nextId), "getenv.DORIS_HOME");
+                        }
                         Assertions.assertEquals(0, jarHandles(), mode + " retained a JAR descriptor");
                     }
                     jar = original;
@@ -731,6 +787,8 @@ public class UdfSecurityTest {
                             type.getMethod("evaluate", String.class).invoke(instance, "environment"));
                     Assertions.assertEquals(System.getenv("DORIS_HOME"),
                             type.getMethod("evaluate", String.class).invoke(instance, "urlChild:" + jar));
+                    Assertions.assertEquals(System.getenv("DORIS_HOME"),
+                            type.getMethod("evaluate", String.class).invoke(instance, "urlGenerated:" + jar));
                 }
                 if (async) {
                     String home = CompletableFuture.supplyAsync(() -> {
