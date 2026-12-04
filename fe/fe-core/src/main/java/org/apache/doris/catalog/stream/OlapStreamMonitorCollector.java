@@ -52,6 +52,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -94,18 +95,32 @@ public final class OlapStreamMonitorCollector {
     public static List<StreamHealth> collect(Env env, LongSupplier wallClockMs, LongSupplier nanoClock,
             StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId) {
         return collect(env, wallClockMs, nanoClock, tracker, previousByStreamId,
-                CloudTableStreamReadStateHelper::getReadStates);
+                CloudTableStreamReadStateHelper::getReadStates, null);
+    }
+
+    public static List<StreamHealth> collectIncremental(Env env, LongSupplier wallClockMs, LongSupplier nanoClock,
+            StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId,
+            Consumer<StreamHealth> onStreamSampled) {
+        return collect(env, wallClockMs, nanoClock, tracker, previousByStreamId,
+                CloudTableStreamReadStateHelper::getReadStates, onStreamSampled);
     }
 
     public static List<StreamHealth> collect(Env env, long sampleTimeMs, StreamPendingAgeTracker tracker,
             Map<Long, StreamHealth> previousByStreamId, CloudStateFetcher cloudFetcher) {
         long sampleTimeNanos = TimeUnit.MILLISECONDS.toNanos(sampleTimeMs);
-        return collect(env, () -> sampleTimeMs, () -> sampleTimeNanos, tracker, previousByStreamId, cloudFetcher);
+        return collect(env, () -> sampleTimeMs, () -> sampleTimeNanos, tracker, previousByStreamId,
+                cloudFetcher, null);
     }
 
     public static List<StreamHealth> collect(Env env, LongSupplier wallClockMs, LongSupplier nanoClock,
             StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId,
             CloudStateFetcher cloudFetcher) {
+        return collect(env, wallClockMs, nanoClock, tracker, previousByStreamId, cloudFetcher, null);
+    }
+
+    public static List<StreamHealth> collect(Env env, LongSupplier wallClockMs, LongSupplier nanoClock,
+            StreamPendingAgeTracker tracker, Map<Long, StreamHealth> previousByStreamId,
+            CloudStateFetcher cloudFetcher, Consumer<StreamHealth> onStreamSampled) {
         TableStreamManager manager = env.getTableStreamManager();
         if (manager == null) {
             return List.of();
@@ -117,8 +132,10 @@ public final class OlapStreamMonitorCollector {
         }
         StreamPendingAgeTracker.Round ageRound = tracker.beginRound();
         List<StreamHealth> results = Config.isCloudMode()
-                ? collectCloud(env, dbStreamMap, wallClockMs, nanoClock, ageRound, previousByStreamId, cloudFetcher)
-                : collectLocal(env, dbStreamMap, wallClockMs, nanoClock, ageRound, previousByStreamId);
+                ? collectCloud(env, dbStreamMap, wallClockMs, nanoClock, ageRound, previousByStreamId,
+                        cloudFetcher, onStreamSampled)
+                : collectLocal(env, dbStreamMap, wallClockMs, nanoClock, ageRound, previousByStreamId,
+                        onStreamSampled);
         ageRound.commit();
         return results;
     }
@@ -200,7 +217,7 @@ public final class OlapStreamMonitorCollector {
 
     private static List<StreamHealth> collectLocal(Env env, Map<Long, Set<Long>> dbStreamMap,
             LongSupplier wallClockMs, LongSupplier nanoClock, StreamPendingAgeTracker.Round ageRound,
-            Map<Long, StreamHealth> previousByStreamId) {
+            Map<Long, StreamHealth> previousByStreamId, Consumer<StreamHealth> onStreamSampled) {
         List<StreamHealth> results = new ArrayList<>();
         for (Map.Entry<Long, Set<Long>> entry : dbStreamMap.entrySet()) {
             Optional<Database> dbOpt = env.getInternalCatalog().getDb(entry.getKey());
@@ -218,6 +235,9 @@ public final class OlapStreamMonitorCollector {
                         ageRound, previousByStreamId);
                 if (health != null) {
                     results.add(health);
+                    if (onStreamSampled != null) {
+                        onStreamSampled.accept(health);
+                    }
                 }
             }
         }
@@ -244,6 +264,8 @@ public final class OlapStreamMonitorCollector {
         long changelogTtlSeconds = 0L;
         long priorCleanupCutoffTso = 0L;
         boolean rejectExpiredStart = true;
+        boolean isIvmStream = false;
+        boolean mayFilterOutWrites = false;
         Long caughtUpRefTso = null;
         List<RawPartitionInput> rawInputs = Collections.emptyList();
         try {
@@ -265,7 +287,9 @@ public final class OlapStreamMonitorCollector {
                 changelogTtlSeconds = effectiveBase.getChangelogConfig().getTtlSeconds();
                 priorCleanupCutoffTso = effectiveBase.getChangelogConfig().getPriorCleanupCutoffTso();
             }
+            isIvmStream = StreamResumabilityChecker.isIvmStream(stream);
             rejectExpiredStart = StreamResumabilityChecker.rejectsExpiredStart(stream, effectiveBase);
+            mayFilterOutWrites = StreamResumabilityChecker.mayFilterOutWrites(stream, effectiveBase);
             List<RawPartitionInput> copied = new ArrayList<>();
             boolean anyCaughtUp = false;
             for (Partition partition : effectiveBase.getPartitions()) {
@@ -314,12 +338,14 @@ public final class OlapStreamMonitorCollector {
                     caughtUpTsoTimeMs, postNanos));
         }
         return evaluatePartitions(dbName, streamName, streamId, streamLevelResult, hasChangelogTtl,
-                priorCleanupCutoffTso, rejectExpiredStart, evalInputs, postWallMs, postNanos, ageRound);
+                priorCleanupCutoffTso, rejectExpiredStart, isIvmStream, mayFilterOutWrites,
+                evalInputs, postWallMs, postNanos, ageRound);
     }
 
     private static List<StreamHealth> collectCloud(Env env, Map<Long, Set<Long>> dbStreamMap,
             LongSupplier wallClockMs, LongSupplier nanoClock, StreamPendingAgeTracker.Round ageRound,
-            Map<Long, StreamHealth> previousByStreamId, CloudStateFetcher cloudFetcher) {
+            Map<Long, StreamHealth> previousByStreamId, CloudStateFetcher cloudFetcher,
+            Consumer<StreamHealth> onStreamSampled) {
         List<StreamHealth> results = new ArrayList<>();
         Map<Cloud.TableStreamIdentityPB, CloudStreamMetadata> cloudTargets = new LinkedHashMap<>();
 
@@ -366,14 +392,21 @@ public final class OlapStreamMonitorCollector {
                             ? effectiveBase.getChangelogConfig().getTtlSeconds() : 0L;
                     long priorCleanupCutoffTso = hasChangelogTtl
                             ? effectiveBase.getChangelogConfig().getPriorCleanupCutoffTso() : 0L;
+                    boolean isIvmStream = StreamResumabilityChecker.isIvmStream(stream);
                     boolean rejectExpiredStart = StreamResumabilityChecker.rejectsExpiredStart(stream, effectiveBase);
+                    boolean mayFilterOutWrites = StreamResumabilityChecker.mayFilterOutWrites(stream, effectiveBase);
+                    long metaSnapshotNanos = nanoClock.getAsLong();
                     Map<Long, String> partitionNames = new LinkedHashMap<>();
                     for (Partition partition : effectiveBase.getPartitions()) {
                         partitionNames.put(partition.getId(), partition.getName());
                     }
                     if (partitionNames.isEmpty()) {
-                        results.add(new StreamHealth(dbName, streamName, streamId, true,
-                                wallClockMs.getAsLong(), nanoClock.getAsLong(), 0.0, streamLevel, Map.of()));
+                        StreamHealth emptyHealth = new StreamHealth(dbName, streamName, streamId, true,
+                                wallClockMs.getAsLong(), metaSnapshotNanos, 0.0, streamLevel, Map.of());
+                        results.add(emptyHealth);
+                        if (onStreamSampled != null) {
+                            onStreamSampled.accept(emptyHealth);
+                        }
                         continue;
                     }
                     Cloud.TableStreamIdentityPB identity = Cloud.TableStreamIdentityPB.newBuilder()
@@ -384,7 +417,7 @@ public final class OlapStreamMonitorCollector {
                             .build();
                     cloudTargets.put(identity, new CloudStreamMetadata(dbName, streamName, streamId,
                             streamLevel, hasChangelogTtl, changelogTtlSeconds, priorCleanupCutoffTso,
-                            rejectExpiredStart, partitionNames));
+                            rejectExpiredStart, isIvmStream, mayFilterOutWrites, metaSnapshotNanos, partitionNames));
                 } finally {
                     MetaLockUtils.readUnlockTables(tablesToLock);
                 }
@@ -446,10 +479,15 @@ public final class OlapStreamMonitorCollector {
                         previousByStreamId, ageRound));
                 continue;
             }
-            results.add(evaluatePartitions(meta.dbName, meta.streamName, meta.streamId,
+            long freshnessNanos = Math.min(meta.metaSnapshotNanos, fetchResult.sampleNanos);
+            StreamHealth health = evaluatePartitions(meta.dbName, meta.streamName, meta.streamId,
                     meta.streamLevelResult, meta.hasChangelogTtl, meta.priorCleanupCutoffTso,
-                    meta.rejectExpiredStart, evalInputs,
-                    fetchResult.sampleWallMs, fetchResult.sampleNanos, ageRound));
+                    meta.rejectExpiredStart, meta.isIvmStream, meta.mayFilterOutWrites, evalInputs,
+                    fetchResult.sampleWallMs, freshnessNanos, ageRound);
+            results.add(health);
+            if (onStreamSampled != null) {
+                onStreamSampled.accept(health);
+            }
         }
         return results;
     }
@@ -692,7 +730,8 @@ public final class OlapStreamMonitorCollector {
 
     private static StreamHealth evaluatePartitions(String dbName, String streamName, long streamId,
             StreamResumabilityChecker.Result streamLevelResult, boolean hasChangelogTtl,
-            long priorCleanupCutoffTso, boolean rejectExpiredStart,
+            long priorCleanupCutoffTso, boolean rejectExpiredStart, boolean isIvmStream,
+            boolean mayFilterOutWrites,
             List<PartitionEvalInput> partitionInputs, long sampleTimeMs, long sampleTimeNanos,
             StreamPendingAgeTracker.Round ageRound) {
         Map<Long, PartitionHealth> partitionHealths = new LinkedHashMap<>(partitionInputs.size());
@@ -714,8 +753,8 @@ public final class OlapStreamMonitorCollector {
                     == StreamResumabilityChecker.Status.CANNOT_RESUME
                     ? streamLevelResult
                     : StreamResumabilityChecker.checkPartition(hasChangelogTtl, input.cutoffTso,
-                            priorCleanupCutoffTso, rejectExpiredStart, input.hasData,
-                            input.offset, input.historicalTso, input.endTso,
+                            priorCleanupCutoffTso, rejectExpiredStart, isIvmStream, mayFilterOutWrites,
+                            input.hasData, input.offset, input.historicalTso, input.endTso,
                             age.oldestPendingTimeMs(), age.provenOldestWriteTimeMs());
             overallResume = StreamResumabilityChecker.merge(overallResume, partResume);
             long baselineKey = StreamPendingAgeTracker.baselineKey(input.offset, input.historicalTso);
@@ -738,14 +777,15 @@ public final class OlapStreamMonitorCollector {
             boolean hasData, Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs,
             long referenceTimeMs, long nowNanos, long expireNanos, ChangelogMonitorSnapshot monitorSnapshot) {
         return evaluateLivePartition(streamId, partitionId, streamLevelResult, hasChangelogTtl, cutoffTso,
-                0L, true, hasData, offset, historicalTso, endTso, fallbackVisibleTimeMs,
+                0L, true, false, false, hasData, offset, historicalTso, endTso, fallbackVisibleTimeMs,
                 referenceTimeMs, nowNanos, expireNanos, monitorSnapshot);
     }
 
     /** Compute live partition diagnostics for {@code information_schema.table_stream_consumption}. */
     public static LivePartitionDiagnostics evaluateLivePartition(long streamId, long partitionId,
             StreamResumabilityChecker.Result streamLevelResult, boolean hasChangelogTtl, Long cutoffTso,
-            long priorCleanupCutoffTso, boolean rejectExpiredStart,
+            long priorCleanupCutoffTso, boolean rejectExpiredStart, boolean isIvmStream,
+            boolean mayFilterOutWrites,
             boolean hasData, Long offset, Long historicalTso, long endTso, long fallbackVisibleTimeMs,
             long referenceTimeMs, long nowNanos, long expireNanos, ChangelogMonitorSnapshot monitorSnapshot) {
         double pendingAgeSeconds;
@@ -787,8 +827,8 @@ public final class OlapStreamMonitorCollector {
                 streamLevelResult.status() == StreamResumabilityChecker.Status.CANNOT_RESUME
                         ? streamLevelResult
                         : StreamResumabilityChecker.checkPartition(hasChangelogTtl, cutoffTso,
-                                priorCleanupCutoffTso, rejectExpiredStart, hasData,
-                                offset, historicalTso, endTso, oldestPendingTimeMs, provenOldestWriteTimeMs);
+                                priorCleanupCutoffTso, rejectExpiredStart, isIvmStream, mayFilterOutWrites,
+                                hasData, offset, historicalTso, endTso, oldestPendingTimeMs, provenOldestWriteTimeMs);
         return new LivePartitionDiagnostics(pendingAgeSeconds, resumeResult);
     }
 
@@ -803,7 +843,8 @@ public final class OlapStreamMonitorCollector {
 
     private record CloudStreamMetadata(String dbName, String streamName, long streamId,
             StreamResumabilityChecker.Result streamLevelResult, boolean hasChangelogTtl, long changelogTtlSeconds,
-            long priorCleanupCutoffTso, boolean rejectExpiredStart, Map<Long, String> partitionNames) {
+            long priorCleanupCutoffTso, boolean rejectExpiredStart, boolean isIvmStream,
+            boolean mayFilterOutWrites, long metaSnapshotNanos, Map<Long, String> partitionNames) {
     }
 
     private record PartitionFetchSample(Cloud.TableStreamPartitionReadStatePB state,

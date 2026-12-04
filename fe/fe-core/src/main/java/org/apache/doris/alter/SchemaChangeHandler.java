@@ -4350,14 +4350,30 @@ public class SchemaChangeHandler extends AlterHandler {
                         "Partitions changed during changelog configuration update; retry ALTER TABLE");
             }
             if (oldConfig.isTtlEnabled() && newConfig.getTtlSeconds() > oldConfig.getTtlSeconds()) {
-                Long refTso = org.apache.doris.catalog.stream.OlapStreamMonitorCollector
-                        .getReferenceTso(Env.getCurrentEnv());
-                long baseTso = (refTso != null && refTso > 0)
-                        ? refTso
-                        : org.apache.doris.tso.TSOTimestamp.composeRealTso(System.currentTimeMillis(), 0L);
-                long oldCutoffTso = org.apache.doris.tso.TSOTimestamp.calculateCutoff(
-                        baseTso, oldConfig.getTtlSeconds());
-                newConfig.setPriorCleanupCutoffTso(Math.max(oldConfig.getPriorCleanupCutoffTso(), oldCutoffTso));
+                org.apache.doris.tso.TSOService tsoService = Env.getCurrentEnv().getTSOService();
+                org.apache.doris.tso.TSOService.TSOStatusSnapshot tsoStatus =
+                        tsoService == null ? null : tsoService.getStatusSnapshot();
+                long baseTso = 0L;
+                if (tsoStatus != null && tsoStatus.isInitialized() && tsoStatus.getCurrentTso() > 0) {
+                    baseTso = tsoStatus.getCurrentTso();
+                } else if (tsoStatus != null && tsoStatus.getWindowEndPhysicalTimeMs() > 0) {
+                    // Use the conservative replayed durable allocator window bound rather than an
+                    // unproven local wall clock before TSO calibration finishes.
+                    baseTso = org.apache.doris.tso.TSOTimestamp.composeRealTso(
+                            Math.max(System.currentTimeMillis(), tsoStatus.getWindowEndPhysicalTimeMs()), 0L);
+                }
+                if (baseTso > 0) {
+                    long oldCutoffTso = org.apache.doris.tso.TSOTimestamp.calculateCutoff(
+                            baseTso, oldConfig.getTtlSeconds());
+                    if (oldConfig.getPriorCleanupCutoffTso() == ChangelogConfig.PRIOR_CLEANUP_CUTOFF_UNKNOWN) {
+                        newConfig.setPriorCleanupCutoffTso(ChangelogConfig.PRIOR_CLEANUP_CUTOFF_UNKNOWN);
+                    } else {
+                        newConfig.setPriorCleanupCutoffTso(
+                                Math.max(oldConfig.getPriorCleanupCutoffTso(), oldCutoffTso));
+                    }
+                } else {
+                    newConfig.setPriorCleanupCutoffTso(ChangelogConfig.PRIOR_CLEANUP_CUTOFF_UNKNOWN);
+                }
             }
             if (!table.getChangelogConfig().equals(newConfig)) {
                 Env.getCurrentEnv().updateChangelogConfig(db, table, newConfig);

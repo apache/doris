@@ -641,6 +641,10 @@ public class TableProperty implements GsonPostProcessable {
         if (properties.containsKey(ChangelogConfig.PRIOR_CLEANUP_CUTOFF_TSO)) {
             changelogConfig.setPriorCleanupCutoffTso(
                     Long.parseLong(properties.get(ChangelogConfig.PRIOR_CLEANUP_CUTOFF_TSO)));
+        } else if (changelogConfig.getConfigVersion() > 0) {
+            // Legacy table whose changelog config was altered before PRIOR_CLEANUP_CUTOFF_TSO existed:
+            // we cannot rule out a prior TTL extension after physical compaction.
+            changelogConfig.setPriorCleanupCutoffTso(ChangelogConfig.PRIOR_CLEANUP_CUTOFF_UNKNOWN);
         }
         return this;
     }

@@ -17,6 +17,7 @@
 
 package org.apache.doris.catalog.stream;
 
+import org.apache.doris.catalog.ChangelogConfig;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.changelog.ChangelogUtils;
@@ -111,6 +112,15 @@ public final class StreamResumabilityChecker {
         return Result.resumable();
     }
 
+    /** Whether this stream is an internal IVM stream (whose unconsumed partitions read the base table directly). */
+    public static boolean isIvmStream(OlapTableStream stream) {
+        if (stream == null) {
+            return false;
+        }
+        String streamName = stream.getName();
+        return streamName != null && streamName.startsWith(IvmUtil.IVM_STREAM_PREFIX);
+    }
+
     /**
      * Whether {@code NormalizeOlapTableStreamScan.applyChangelogTtl()} rejects an expired start TSO for this
      * stream instead of clipping it to the first retained TSO.
@@ -119,8 +129,7 @@ public final class StreamResumabilityChecker {
         if (stream == null || baseTable == null) {
             return true;
         }
-        String streamName = stream.getName();
-        if (streamName != null && streamName.startsWith(IvmUtil.IVM_STREAM_PREFIX)) {
+        if (isIvmStream(stream)) {
             return true;
         }
         BaseTableStream.StreamScanType effectiveScanType = baseTable.getKeysType() == KeysType.DUP_KEYS
@@ -130,27 +139,39 @@ public final class StreamResumabilityChecker {
     }
 
     /**
-     * Evaluate whether one partition checkpoint can resume completely without losing changes.
+     * Whether this stream filters out non-append operations (DELETE / UPDATE) from the changelog,
+     * meaning an expired write timestamp alone cannot prove an emitted append row was lost.
      */
-    public static Result checkPartition(boolean hasChangelogTtl, Long cutoffTso, boolean hasData,
-            Long offset, Long historicalTso, long endTso, long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
-        return checkPartition(hasChangelogTtl, cutoffTso, 0L, true, hasData, offset, historicalTso, endTso,
-                oldestPendingTimeMs, provenOldestWriteTimeMs);
+    public static boolean mayFilterOutWrites(OlapTableStream stream, OlapTable baseTable) {
+        if (stream == null || baseTable == null || isIvmStream(stream)) {
+            return false;
+        }
+        return baseTable.getKeysType() != KeysType.DUP_KEYS
+                && stream.getStreamScanType() == BaseTableStream.StreamScanType.APPEND_ONLY;
     }
 
     /**
      * Evaluate whether one partition checkpoint can resume completely without losing changes.
-     *
-     * <p>For scan modes that reject an expired start TSO (MIN_DELTA and IVM streams), any expired positive
-     * offset reports {@link Status#CANNOT_RESUME} ({@link Reason#TTL_EXPIRED}). For clipping modes (user
-     * APPEND_ONLY / DETAIL streams), an expired start TSO only loses pending changes if unconsumed writes
-     * landed at or before the cutoff; pending-write bounds establish whether all pending writes are retained
-     * or report {@link Status#UNKNOWN} when completeness cannot be proven. When TTL was previously extended,
-     * {@code priorCleanupCutoffTso} guards against claiming resumability over records that earlier compaction
-     * could already have physically removed.
      */
+    public static Result checkPartition(boolean hasChangelogTtl, Long cutoffTso, boolean hasData,
+            Long offset, Long historicalTso, long endTso, long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
+        return checkPartition(hasChangelogTtl, cutoffTso, 0L, true, false, false, hasData, offset,
+                historicalTso, endTso, oldestPendingTimeMs, provenOldestWriteTimeMs);
+    }
+
     public static Result checkPartition(boolean hasChangelogTtl, Long cutoffTso, long priorCleanupCutoffTso,
             boolean rejectExpiredStart, boolean hasData, Long offset, Long historicalTso, long endTso,
+            long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
+        return checkPartition(hasChangelogTtl, cutoffTso, priorCleanupCutoffTso, rejectExpiredStart,
+                false, false, hasData, offset, historicalTso, endTso, oldestPendingTimeMs, provenOldestWriteTimeMs);
+    }
+
+    /**
+     * Evaluate whether one partition checkpoint can resume completely without losing changes.
+     */
+    public static Result checkPartition(boolean hasChangelogTtl, Long cutoffTso, long priorCleanupCutoffTso,
+            boolean rejectExpiredStart, boolean isIvmStream, boolean mayFilterOutWrites,
+            boolean hasData, Long offset, Long historicalTso, long endTso,
             long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
         // Initial-snapshot partitions read the base table directly and do not depend on changelog retention.
         if (historicalTso != null) {
@@ -163,6 +184,11 @@ public final class StreamResumabilityChecker {
         if (StreamPendingAgeTracker.isCaughtUp(hasData, offset, historicalTso, endTso)) {
             return Result.resumable();
         }
+        // An IVM partition with no consumed baseline is routed to a base-table scan by
+        // NormalizeOlapTableStreamScan.filterConsumedPartitionIds(), so changelog TTL does not apply.
+        if (isIvmStream && (offset == null || offset < 0)) {
+            return Result.resumable();
+        }
         if (!hasChangelogTtl) {
             return Result.resumable();
         }
@@ -170,6 +196,7 @@ public final class StreamResumabilityChecker {
             return Result.unknown(Reason.TSO_UNINITIALIZED);
         }
         long cutoffMs = TSOTimestamp.extractPhysicalTime(cutoffTso);
+        boolean unknownPriorCleanup = priorCleanupCutoffTso == ChangelogConfig.PRIOR_CLEANUP_CUTOFF_UNKNOWN;
         long priorCleanupCutoffMs = priorCleanupCutoffTso > 0
                 ? TSOTimestamp.extractPhysicalTime(priorCleanupCutoffTso) : 0L;
         long effectiveRetainedCutoffMs = Math.max(cutoffMs, priorCleanupCutoffMs);
@@ -182,14 +209,22 @@ public final class StreamResumabilityChecker {
                 }
                 // Clipping mode (user APPEND_ONLY / DETAIL): check whether any pending write is skipped.
                 if (endTso >= 0 && endTso <= cutoffTso) {
-                    return Result.cannotResume(Reason.TTL_EXPIRED);
+                    return mayFilterOutWrites
+                            ? Result.unknown(Reason.STATE_UNAVAILABLE)
+                            : Result.cannotResume(Reason.TTL_EXPIRED);
                 }
                 if (provenOldestWriteTimeMs > 0 && provenOldestWriteTimeMs <= cutoffMs) {
-                    return Result.cannotResume(Reason.TTL_EXPIRED);
+                    return mayFilterOutWrites
+                            ? Result.unknown(Reason.STATE_UNAVAILABLE)
+                            : Result.cannotResume(Reason.TTL_EXPIRED);
                 }
-                if (oldestPendingTimeMs > 0 && oldestPendingTimeMs > effectiveRetainedCutoffMs) {
+                if (!unknownPriorCleanup && oldestPendingTimeMs > 0
+                        && oldestPendingTimeMs > effectiveRetainedCutoffMs) {
                     return Result.resumable();
                 }
+                return Result.unknown(Reason.STATE_UNAVAILABLE);
+            }
+            if (unknownPriorCleanup) {
                 return Result.unknown(Reason.STATE_UNAVAILABLE);
             }
             if (priorCleanupCutoffTso > 0 && ChangelogUtils.isStartTsoExpired(startTso, priorCleanupCutoffTso)) {
@@ -202,23 +237,21 @@ public final class StreamResumabilityChecker {
             }
             return Result.resumable();
         }
-        // Partition has data but no positive consumption baseline (newly added, empty at stream creation,
-        // or promoted/recovered). Use the two-sided TSO-domain interval [oldestPendingTimeMs, provenOldestWriteTimeMs]:
-        // - provenOldestWriteTimeMs (actual observed write) <= cutoffMs proves TTL_EXPIRED (no false expired).
-        // - oldestPendingTimeMs (proven lower bound from a verified caught-up observation with zero unpublished
-        //   committed transactions) > effectiveRetainedCutoffMs proves all unconsumed writes are retained.
-        // - Otherwise (cold start, unpublished pre-creation txn, REPLACE/RECOVER PARTITION, or straddling cutoff)
-        //   retention is unproven -> UNKNOWN (NO_BASELINE_OFFSET).
+        // Non-IVM partition with data but no positive consumption baseline.
         if (endTso >= 0 && endTso <= cutoffTso) {
-            return Result.cannotResume(Reason.TTL_EXPIRED);
+            return mayFilterOutWrites
+                    ? Result.unknown(Reason.STATE_UNAVAILABLE)
+                    : Result.cannotResume(Reason.TTL_EXPIRED);
         }
         if (provenOldestWriteTimeMs > 0 && provenOldestWriteTimeMs <= cutoffMs) {
-            return Result.cannotResume(Reason.TTL_EXPIRED);
+            return mayFilterOutWrites
+                    ? Result.unknown(Reason.STATE_UNAVAILABLE)
+                    : Result.cannotResume(Reason.TTL_EXPIRED);
         }
-        if (oldestPendingTimeMs > 0 && oldestPendingTimeMs > effectiveRetainedCutoffMs) {
+        if (!unknownPriorCleanup && oldestPendingTimeMs > 0 && oldestPendingTimeMs > effectiveRetainedCutoffMs) {
             return Result.resumable();
         }
-        return Result.unknown(Reason.NO_BASELINE_OFFSET);
+        return Result.unknown(unknownPriorCleanup ? Reason.STATE_UNAVAILABLE : Reason.NO_BASELINE_OFFSET);
     }
 
     /** Combine partition results into one stream-level status (CANNOT_RESUME > UNKNOWN > RESUMABLE). */

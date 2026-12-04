@@ -376,8 +376,14 @@ class ChangelogMonitorTest {
         CountDownLatch streamStarted = new CountDownLatch(1);
         CountDownLatch releaseStream = new CountDownLatch(1);
         CountDownLatch streamFinished = new CountDownLatch(1);
-        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior) -> {
+        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, onSampled) -> {
             streamStarted.countDown();
+            ChangelogMonitorSnapshot.StreamHealth earlyHealth = new ChangelogMonitorSnapshot.StreamHealth(
+                    "sales", "s_early", 299L, true, 1_000L, 1_000_000_000L, 0.0,
+                    org.apache.doris.catalog.stream.StreamResumabilityChecker.Result.resumable(), Map.of());
+            if (onSampled != null) {
+                onSampled.accept(earlyHealth);
+            }
             try {
                 releaseStream.await(5, TimeUnit.SECONDS);
             } catch (InterruptedException ex) {
@@ -387,7 +393,7 @@ class ChangelogMonitorTest {
                     "sales", "s1", 300L, true, 5_000L, 5_000_000_000L, 0.0,
                     org.apache.doris.catalog.stream.StreamResumabilityChecker.Result.resumable(), Map.of());
             streamFinished.countDown();
-            return List.of(health);
+            return List.of(earlyHealth, health);
         });
 
         boolean enabled = Config.enable_changelog_monitor;
@@ -396,13 +402,20 @@ class ChangelogMonitorTest {
             Config.enable_changelog_monitor = true;
             Config.changelog_monitor_interval_seconds = 1;
 
-            // Tick 1: IVM publishes immediately even while stream collector is blocked.
+            // Tick 1: IVM publishes immediately AND completed early stream publishes incrementally
+            // even while later streams in the same round are still blocked.
             monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
             Assertions.assertTrue(streamStarted.await(5, TimeUnit.SECONDS));
+            long earlyDeadline = System.currentTimeMillis() + 5_000L;
+            while (System.currentTimeMillis() < earlyDeadline
+                    && (monitor.getSnapshot() == null || monitor.getSnapshot().findStreamHealth(299L) == null)) {
+                Thread.sleep(20);
+            }
             ChangelogMonitorSnapshot snap1 = monitor.getSnapshot();
             Assertions.assertNotNull(snap1);
             Assertions.assertEquals(1, snap1.ivmRefreshes().size());
             Assertions.assertEquals(100L, snap1.ivmRefreshes().get(0).values().lastRefreshDurationMs());
+            Assertions.assertNotNull(snap1.findStreamHealth(299L));
 
             // Tick 2 while stream collector is STILL blocked: IVM advances to new values on cadence.
             Mockito.when(mv.getIvmRefreshMetricValues())

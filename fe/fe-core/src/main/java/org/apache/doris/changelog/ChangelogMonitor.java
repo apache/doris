@@ -31,12 +31,14 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /** Samples IVM refresh summaries and OLAP table streams independently of the metrics scrape path. */
@@ -48,7 +50,8 @@ public class ChangelogMonitor extends MasterDaemon {
     interface StreamCollector {
         List<ChangelogMonitorSnapshot.StreamHealth> collect(Env env, LongSupplier wallClockMs,
                 LongSupplier nanoClock, StreamPendingAgeTracker tracker,
-                Map<Long, ChangelogMonitorSnapshot.StreamHealth> previousByStreamId);
+                Map<Long, ChangelogMonitorSnapshot.StreamHealth> previousByStreamId,
+                Consumer<ChangelogMonitorSnapshot.StreamHealth> onStreamSampled);
     }
 
     private final Env env;
@@ -70,7 +73,7 @@ public class ChangelogMonitor extends MasterDaemon {
     }
 
     public ChangelogMonitor(Env env) {
-        this(env, OlapStreamMonitorCollector::collect);
+        this(env, OlapStreamMonitorCollector::collectIncremental);
     }
 
     ChangelogMonitor(Env env, StreamCollector streamCollector) {
@@ -200,7 +203,8 @@ public class ChangelogMonitor extends MasterDaemon {
         }
         try {
             List<ChangelogMonitorSnapshot.StreamHealth> streamHealths = streamCollector.collect(
-                    env, wallClockMs, nanoClock, current.pendingAgeTracker, priorHealths);
+                    env, wallClockMs, nanoClock, current.pendingAgeTracker, priorHealths,
+                    sampled -> publishSingleStreamHealth(current, sampled, wallClockMs));
             synchronized (current.publishLock) {
                 if (current != state) {
                     return;
@@ -213,6 +217,22 @@ public class ChangelogMonitor extends MasterDaemon {
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
             handleStreamFailure(current);
+        }
+    }
+
+    private void publishSingleStreamHealth(SamplingState current,
+            ChangelogMonitorSnapshot.StreamHealth sampled, LongSupplier wallClockMs) {
+        synchronized (current.publishLock) {
+            if (current != state) {
+                return;
+            }
+            Map<Long, ChangelogMonitorSnapshot.StreamHealth> merged =
+                    new LinkedHashMap<>(current.lastStreamHealths);
+            merged.put(sampled.streamId(), sampled);
+            ChangelogMonitorSnapshot next = new ChangelogMonitorSnapshot(
+                    wallClockMs.getAsLong(), current.lastIvmRefreshes, new ArrayList<>(merged.values()));
+            current.lastStreamHealths = next.streamHealthById();
+            current.snapshot = next;
         }
     }
 
@@ -273,7 +293,7 @@ public class ChangelogMonitor extends MasterDaemon {
         boolean streamFailed = false;
         try {
             streamHealths = streamCollector.collect(
-                    env, wallClockMs, nanoClock, current.pendingAgeTracker, current.lastStreamHealths);
+                    env, wallClockMs, nanoClock, current.pendingAgeTracker, current.lastStreamHealths, null);
         } catch (RuntimeException e) {
             LOG.warn("Failed to collect OLAP stream monitoring health; preserving prior stream snapshot", e);
             streamFailed = true;

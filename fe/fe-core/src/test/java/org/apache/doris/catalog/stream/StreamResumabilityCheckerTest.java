@@ -232,5 +232,24 @@ class StreamResumabilityCheckerTest {
         Assertions.assertEquals(Result.resumable(),
                 StreamResumabilityChecker.checkPartition(true, extendedCutoffTso, priorCleanupCutoffTso,
                         true, true, checkpointAt75s, null, writeAt90s, 0L, 90_000L));
+
+        // 3. IVM partition without a baseline offset reads base table directly -> RESUMABLE even after TTL.
+        long expiredWrite = TSOTimestamp.composeRealTso(110_000L, 0L);
+        Assertions.assertEquals(Result.resumable(),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, 0L, true, true, false,
+                        true, -1L, null, expiredWrite, 0L, 110_000L));
+
+        // 4. Unique-key APPEND_ONLY stream (mayFilterOutWrites=true) cannot distinguish expired DELETE/UPDATE
+        //    from APPEND -> UNKNOWN instead of false TTL_EXPIRED.
+        Assertions.assertEquals(Result.unknown(Reason.STATE_UNAVAILABLE),
+                StreamResumabilityChecker.checkPartition(true, cutoffTso, 0L, false, false, true,
+                        true, expiredOffset, null, expiredWrite, 0L, 110_000L));
+
+        // 5. Legacy upgraded table with configVersion > 0 and PRIOR_CLEANUP_CUTOFF_UNKNOWN (-1L)
+        //    cannot claim RESUMABLE for a lagging partition -> UNKNOWN (STATE_UNAVAILABLE).
+        Assertions.assertEquals(Result.unknown(Reason.STATE_UNAVAILABLE),
+                StreamResumabilityChecker.checkPartition(true, extendedCutoffTso,
+                        org.apache.doris.catalog.ChangelogConfig.PRIOR_CLEANUP_CUTOFF_UNKNOWN,
+                        true, false, false, true, checkpointAt75s, null, writeAt90s, 80_000L, 90_000L));
     }
 }

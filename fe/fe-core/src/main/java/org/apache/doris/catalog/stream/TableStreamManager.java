@@ -550,11 +550,14 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                             ? baseTable.getChangelogConfig().getTtlSeconds() : 0L;
                     long priorCleanupCutoffTso = hasChangelogTtl
                             ? baseTable.getChangelogConfig().getPriorCleanupCutoffTso() : 0L;
+                    boolean isIvmStream = includeMonitoringColumns && StreamResumabilityChecker.isIvmStream(stream);
                     boolean rejectExpiredStart = !includeMonitoringColumns
                             || StreamResumabilityChecker.rejectsExpiredStart(stream, baseTable);
+                    boolean mayFilterOutWrites = includeMonitoringColumns
+                            && StreamResumabilityChecker.mayFilterOutWrites(stream, baseTable);
                     snapshot = new CloudStreamConsumptionSnapshot(db.get().getFullName(), stream.getName(),
                             stream.getId(), streamLevel, hasChangelogTtl, changelogTtlSeconds,
-                            priorCleanupCutoffTso, rejectExpiredStart, partitionNames);
+                            priorCleanupCutoffTso, rejectExpiredStart, isIvmStream, mayFilterOutWrites, partitionNames);
                 } finally {
                     MetaLockUtils.readUnlockTables(tablesToLock);
                 }
@@ -605,11 +608,14 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         private final long changelogTtlSeconds;
         private final long priorCleanupCutoffTso;
         private final boolean rejectExpiredStart;
+        private final boolean isIvmStream;
+        private final boolean mayFilterOutWrites;
         private final Map<Long, String> partitionNames;
 
         private CloudStreamConsumptionSnapshot(String dbName, String streamName, long streamId,
                 StreamResumabilityChecker.Result streamLevel, boolean hasChangelogTtl, long changelogTtlSeconds,
-                long priorCleanupCutoffTso, boolean rejectExpiredStart, Map<Long, String> partitionNames) {
+                long priorCleanupCutoffTso, boolean rejectExpiredStart, boolean isIvmStream,
+                boolean mayFilterOutWrites, Map<Long, String> partitionNames) {
             this.dbName = dbName;
             this.streamName = streamName;
             this.streamId = streamId;
@@ -618,6 +624,8 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             this.changelogTtlSeconds = changelogTtlSeconds;
             this.priorCleanupCutoffTso = priorCleanupCutoffTso;
             this.rejectExpiredStart = rejectExpiredStart;
+            this.isIvmStream = isIvmStream;
+            this.mayFilterOutWrites = mayFilterOutWrites;
             this.partitionNames = Collections.unmodifiableMap(partitionNames);
         }
 
@@ -632,7 +640,8 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                     ? null
                     : new CloudStreamConsumptionSnapshot(dbName, streamName, streamId,
                             streamLevel, hasChangelogTtl, changelogTtlSeconds,
-                            priorCleanupCutoffTso, rejectExpiredStart, selectedPartitions);
+                            priorCleanupCutoffTso, rejectExpiredStart, isIvmStream, mayFilterOutWrites,
+                            selectedPartitions);
         }
 
         private void fillRows(Map<Long, Cloud.TableStreamPartitionReadStatePB> partitionStates,
@@ -679,7 +688,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                     OlapStreamMonitorCollector.LivePartitionDiagnostics diagnostics =
                             OlapStreamMonitorCollector.evaluateLivePartition(streamId, entry.getKey(),
                                     streamLevel, hasChangelogTtl, cutoffTso, priorCleanupCutoffTso,
-                                    rejectExpiredStart, hasData,
+                                    rejectExpiredStart, isIvmStream, mayFilterOutWrites, hasData,
                                     offset, historicalTso, state.getEndTso(), 0L, nowMs, nowNanos, expireNanos,
                                     monitorSnapshot);
                     row.addToColumnValue(new TCell().setDoubleVal(diagnostics.pendingAgeSeconds()));

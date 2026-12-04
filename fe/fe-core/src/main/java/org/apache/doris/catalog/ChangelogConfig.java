@@ -42,8 +42,10 @@ public class ChangelogConfig {
     public static final String CONFIG_VERSION = "__changelog_config_version";
 
     // Internal persistence property recording the highest TTL cutoff TSO that compaction could have
-    // applied before a TTL extension. Zero when TTL has never been extended.
+    // applied before a TTL extension. Zero when TTL has never been extended; -1 when an earlier
+    // TTL change occurred without a proven TSO bound (e.g. legacy pre-upgrade table or uncalibrated TSO).
     public static final String PRIOR_CLEANUP_CUTOFF_TSO = "__changelog_prior_cleanup_cutoff_tso";
+    public static final long PRIOR_CLEANUP_CUTOFF_UNKNOWN = -1L;
 
     public static final long TTL_SECONDS = 86400L; // 1 day
 
@@ -178,7 +180,7 @@ public class ChangelogConfig {
         if (configVersion != 0) {
             properties.put(CONFIG_VERSION, String.valueOf(configVersion));
         }
-        if (priorCleanupCutoffTso > 0) {
+        if (priorCleanupCutoffTso != 0) {
             properties.put(PRIOR_CLEANUP_CUTOFF_TSO, String.valueOf(priorCleanupCutoffTso));
         }
         properties.put(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, String.valueOf(enable));
