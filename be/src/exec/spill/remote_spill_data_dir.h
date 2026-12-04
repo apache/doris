@@ -36,7 +36,8 @@ class RemoteFileSystem;
 /// gets a new root; old remote objects remain subject to the bucket lifecycle rule.
 /// The objects of a spill file are deleted when its SpillFile is destroyed, which happens
 /// when the query is done with it; a deletion that failed is retried by the GC thread. Nothing
-/// else deletes spill objects: what a BE that crashed left behind stays until an object
+/// else deletes spill objects. Destruction only queues the request; GC does the physical deletion.
+/// What a BE that crashed left behind stays until an object
 /// lifecycle rule of the bucket (expiring keys under <vault prefix>/spill/ and aborting
 /// incomplete multipart uploads) removes it.
 ///

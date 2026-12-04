@@ -219,6 +219,8 @@ public:
     void TearDown() override {
         delete _meta;
         EXPECT_TRUE(std::filesystem::remove_all("./meta"));
+        // An engine left in ExecEnv is destroyed at process exit, after DorisMetrics.
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
     }
 
 private:

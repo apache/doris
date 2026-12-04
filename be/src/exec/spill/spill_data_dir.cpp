@@ -103,6 +103,8 @@ void SpillDataDir::reserve(int64_t bytes) {
 
 void SpillDataDir::release(int64_t bytes) {
     std::lock_guard<std::mutex> l(_mutex);
+    DCHECK_GE(bytes, 0);
+    DCHECK_GE(_spill_data_bytes, bytes);
     _update_usage_unlocked(-bytes, l);
 }
 

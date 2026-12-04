@@ -492,7 +492,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         PlanFragment planFragment = physicalResultSink.child().accept(this, context);
         TResultSinkType resultSinkType = context.getConnectContext() != null
                 ? context.getConnectContext().getResultSinkType() : null;
-        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType));
+        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType,
+                context.getConnectContext() != null && context.getSessionVariable().isArrowFlightSqlMapAsList()));
         return planFragment;
     }
 

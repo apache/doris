@@ -86,6 +86,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregat
 import org.apache.doris.nereids.trees.expressions.functions.agg.SupportMultiDistinct;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
@@ -686,7 +687,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private void disableSqlCacheForUnsupportedFunction(BoundFunction function) {
         if (wantToParseSqlFromSqlCache
-                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg)) {
+                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg
+                        || function instanceof IvmPlanSignatureFunc)) {
             getCascadesContext().getStatementContext().getSqlCacheContext()
                     .ifPresent(cache -> cache.setCannotProcessExpression(true));
         }

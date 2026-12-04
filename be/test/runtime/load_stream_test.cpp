@@ -431,7 +431,7 @@ public:
             options.connection_type = "single";
             options.timeout_ms = 10000 /*milliseconds*/;
             options.max_retry = 3;
-            CHECK_EQ(0, channel.Init("127.0.0.1:18947", nullptr));
+            CHECK_EQ(0, channel.Init(_server_addr, nullptr));
 
             // Normally, you should not call a Channel directly, but instead construct
             // a stub Service wrapping it. stub can be shared by all threads as well.
@@ -614,8 +614,12 @@ public:
         server_options.idle_timeout_sec = 300;
         {
             debug::ScopedLeakCheckDisabler disable_lsan;
-            CHECK_EQ(0, _server->Start("127.0.0.1:18947", &server_options));
+            // Port 0 lets the OS pick a free port. A fixed one fails to bind whenever another
+            // process, such as a second test process, is listening on it, and the CHECK then
+            // aborts the whole test binary.
+            CHECK_EQ(0, _server->Start("127.0.0.1:0", &server_options));
         }
+        _server_addr = _server->listen_address();
 
         for (int i = 0; i < 3; i++) {
             TCreateTabletReq request;
@@ -664,6 +668,8 @@ public:
 
     ExecEnv* _env;
     brpc::Server* _server;
+    // Where SetUp() started _server; MockSinkClient connects here.
+    static inline butil::EndPoint _server_addr;
     StreamService* _stream_service;
 
     FifoThreadPool _heavy_work_pool;
@@ -1407,8 +1413,13 @@ TEST_F(LoadStreamMgrTest, incremental_close_race_orhpans_streams) {
     wait_for_ack(1);
     EXPECT_GE(g_response_stat.num, 1);
 
-    // Let the delayed streams wake up (3s sleep + small margin).
-    bthread_usleep(4 * 1000 * 1000);
+    // Let the delayed streams wake up (3s sleep), then wait for them to drain. Poll rather than
+    // trust one long sleep: a signal can end it early, and TearDown() must wait until the delayed
+    // stream handlers have left the server.
+    bthread_usleep(3 * 1000 * 1000);
+    for (int i = 0; i < 30000 && _load_stream_mgr->get_load_stream_num() != 0; i++) {
+        bthread_usleep(1000);
+    }
 
     // On the fixed code the latch drains all delayed streams, so no
     // orphan remains and LoadStream is properly destroyed.

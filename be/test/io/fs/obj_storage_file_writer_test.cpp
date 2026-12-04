@@ -62,6 +62,7 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
@@ -320,6 +321,18 @@ public:
         // The upload pool has stopped, so no upload can still use this filesystem.
         obj_fs.reset();
     }
+
+    // FileWriter::init_cache_builder() looks up a cache when a writer receives options.
+    // This fixture only sets up object storage, so disable the file cache.
+    void SetUp() override {
+        _old_enable_file_cache = config::enable_file_cache;
+        config::enable_file_cache = false;
+    }
+
+    void TearDown() override { config::enable_file_cache = _old_enable_file_cache; }
+
+private:
+    bool _old_enable_file_cache = false;
 };
 
 TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
@@ -1430,14 +1443,26 @@ std::string get_s3_path(std::string_view path) {
 // put object
 // create_multi_parts_upload + upload_part + complete_parts
 TEST_F(S3FileWriterTest, write_buffer_boundary) {
-    // diable file cache to avoid write to cache
-    bool enable_file_cache = config::enable_file_cache;
-    config::enable_file_cache = false;
-    Defer defer {[&]() { config::enable_file_cache = enable_file_cache; }};
+    // The 4 MiB buffer below would send put_object_io_error's 4 MiB payload through multipart.
+    const int64_t saved_write_buffer_size = config::s3_write_buffer_size;
+    Defer restore_write_buffer_size {
+            [&] { config::s3_write_buffer_size = saved_write_buffer_size; }};
 
+    // The suite's mocks (SetUpTestSuite) answer put_object, upload_part and the other S3 calls
+    // before a request reaches any client; this test counts what reaches its own mock_client, so
+    // it takes them out and puts them back when it ends. It used to clear every callback for good,
+    // and whenever gtest shuffled it first, the later tests sent their requests to real S3
+    // (NoSuchBucket for fake_s3_bucket).
     auto sp = SyncPoint::get_instance();
     sp->enable_processing();
-    sp->clear_all_call_backs();
+    for (const auto& mock : test_mock_callbacks) {
+        sp->clear_call_back(mock.point_name);
+    }
+    Defer restore_mocks {[&]() {
+        for (const auto& mock : test_mock_callbacks) {
+            sp->set_call_back(mock.point_name, mock.callback);
+        }
+    }};
 
     // s3_file_writer is the interface to write to s3
     // mock_client is a SimpleMockObjStorageClient for testing, it holds the data in memory
@@ -1560,7 +1585,7 @@ TEST_F(S3FileWriterTest, test_empty_file) {
     paths.emplace_back(std::string("tmp_dir"), 1024000000);
     auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
     EXPECT_TRUE(tmp_file_dirs->init().ok());
-    ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+    test::ScopedTmpFileDirs tmp_file_dirs_scope(std::move(tmp_file_dirs));
     doris::io::FileWriterOptions opts;
     io::FileWriterPtr file_writer;
     auto st = obj_fs->create_file("test_empty_file.idx", &file_writer, &opts);

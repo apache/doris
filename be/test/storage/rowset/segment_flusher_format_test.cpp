@@ -98,6 +98,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "testutil/creators.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
@@ -2607,6 +2608,9 @@ Status compare_logical_segments(std::string_view case_name, uint32_t segment_id,
 }
 
 class SegmentFlusherFormatTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     Status verify_golden_segments(std::string_view case_name, const TabletSchemaSPtr& schema,
                                   const RowsetWriterContext& context,
@@ -2707,14 +2711,14 @@ protected:
         store_paths.emplace_back(std::string(kTestDir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(store_paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {
         config::segment_compression_threshold_kb = _saved_compression_threshold_kb;
         config::omp_threads_limit = _saved_omp_threads_limit;
         omp_set_num_threads(_saved_omp_max_threads);
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
@@ -3210,7 +3214,13 @@ protected:
             source_tablet->tablet_schema()->to_schema_pb(&schema_pb);
             schema_pb.set_skip_bitmap_col_idx(
                     source_tablet->tablet_schema()->field_index(SKIP_BITMAP_COL));
-            source_tablet->tablet_meta()->mutable_tablet_schema()->init_from_pb(schema_pb);
+            // The tablet's schema object comes from the process-wide schema cache, shared by every
+            // tablet built from an identical TTabletSchema, so the tablet gets a schema object of
+            // its own instead of having that one rewritten.
+            auto schema = std::make_shared<TabletSchema>();
+            schema->init_from_pb(schema_pb);
+            source_tablet->tablet_meta()->_schema = schema;
+            source_tablet->_max_version_schema = schema;
         }
         EXPECT_TRUE(_engine->create_tablet(changelog_request, &profile).ok());
         auto changelog_tablet = _engine->tablet_manager()->get_tablet(changelog_request.tablet_id);
