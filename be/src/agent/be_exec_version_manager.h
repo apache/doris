@@ -42,6 +42,7 @@ constexpr inline int SUPPORT_MAP_AGG_V2_EXACT_FRAME_VERSION = 17;
 constexpr inline int SUPPORT_ICEBERG_TRANSFORM_ROUTING_VERSION = 18;
 constexpr inline int SUPPORT_VARBINARY_SHUFFLE_HASH_VERSION = 19;
 constexpr inline int SUPPORT_LANCE_ROW_LOCATION_VERSION = 20;
+constexpr inline int SUPPORT_COLLECT_LIST_NATIVE_SERIALIZATION_VERSION = 21;
 
 class BeExecVersionManager {
 public:
