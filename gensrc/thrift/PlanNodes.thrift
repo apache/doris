@@ -633,6 +633,12 @@ struct TSearchFilter {
 
 // Optional vector search tuning. Logical query fields stay in TVectorSearchParams so providers
 // can reuse the same request and interpret the supported tuning fields independently.
+enum TVectorApproxMode {
+    FAST = 0,
+    NORMAL = 1,
+    ACCURATE = 2
+}
+
 struct TVectorSearchOptions {
     1: optional i32 nprobes
     2: optional i32 refine_factor
@@ -640,9 +646,7 @@ struct TVectorSearchOptions {
     4: optional bool use_index
     // Lance: -1 uses available CPU parallelism, 0 selects automatically, positive values cap it.
     5: optional i32 query_parallelism
-    // Reserved for branch-4.2 (#69852) until approx_mode is introduced on master:
-    // 6: optional TVectorApproxMode approx_mode
-    //    with enum TVectorApproxMode { FAST = 0, NORMAL = 1, ACCURATE = 2 }
+    6: optional TVectorApproxMode approx_mode
 }
 
 // The active union field identifies the logical search kind. A future hybrid field can contain both
