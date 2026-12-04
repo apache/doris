@@ -237,6 +237,8 @@ public class CdcStreamTableValuedFunctionTest {
         context.setDatabase("certificate_db");
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getSmallFileMgr()).thenReturn(files);
+        Mockito.when(env.getMasterHost()).thenReturn("master.example");
+        Mockito.when(env.getMasterHttpPort()).thenReturn(18030);
         Mockito.when(catalog.getDbNullable("certificate_db")).thenReturn(new Database(42L, "certificate_db"));
         SmallFileMgr.SmallFile file = new SmallFileMgr.SmallFile(42L, StreamingInsertJob.JOB_FILE_CATALOG,
                 "ca.pem", 7L, "", 0L, "abc", true);
@@ -247,11 +249,16 @@ public class CdcStreamTableValuedFunctionTest {
                 MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
             environment.when(Env::getCurrentEnv).thenReturn(env);
             contexts.when(ConnectContext::get).thenReturn(context);
-            for (int i = 0; i < 2; i++) {
+            for (boolean job : List.of(false, true)) {
+                if (job) {
+                    properties.put(CdcStreamTableValuedFunction.TASK_ID_KEY, "task");
+                    properties.put(CdcStreamTableValuedFunction.META_KEY, "{}");
+                }
                 CdcStreamTableValuedFunction function = new CdcStreamTableValuedFunction(properties);
                 FetchRecordRequest request = OBJECT_MAPPER.readValue(
                         function.getBackendConnectProperties().get("http.payload"), FetchRecordRequest.class);
                 Assertions.assertEquals("FILE:7:abc", request.getConfig().get(DataSourceConfigKeys.SSL_ROOTCERT));
+                Assertions.assertEquals("master.example:18030", request.getFrontendAddress());
                 Assertions.assertEquals("FILE:ca.pem", properties.get(DataSourceConfigKeys.SSL_ROOTCERT));
             }
         }

@@ -133,6 +133,8 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
         recordRequest.setJobId(properties.get(JOB_ID_KEY));
         recordRequest.setDataSource(properties.get(DataSourceConfigKeys.TYPE));
         recordRequest.setConfig(properties);
+        recordRequest.setFrontendAddress(Env.getCurrentEnv().getMasterHost()
+                + ":" + Env.getCurrentEnv().getMasterHttpPort());
         try {
             // for tvf with job
             if (properties.containsKey(TASK_ID_KEY)) {

@@ -64,6 +64,7 @@ final class MockDorisServer implements AutoCloseable {
     private final AtomicInteger failedCommitOffsetCount = new AtomicInteger();
     private final AtomicBoolean blockNextDdlResponse = new AtomicBoolean();
     private final AtomicBoolean failCommitOffset = new AtomicBoolean();
+    private volatile String targetDb;
     private volatile String committedOffset;
     private volatile boolean partialDdlRetryScenario;
     private volatile CountDownLatch ddlRequestArrived;
@@ -117,7 +118,7 @@ final class MockDorisServer implements AutoCloseable {
             JsonNode node = MAPPER.readTree(body);
             org.apache.doris.job.cdc.request.AlterTableRequest change = MAPPER.treeToValue(node,
                     org.apache.doris.job.cdc.request.AlterTableRequest.class);
-            String description = org.apache.doris.cdcclient.utils.SchemaChangeTestUtils.describe(change, "doris_db");
+            String description = org.apache.doris.cdcclient.utils.SchemaChangeTestUtils.describe(change, targetDb);
             executedDdls.add(description);
             if (blockNextDdlResponse.compareAndSet(true, false)) {
                 ddlRequestArrived.countDown();
@@ -165,6 +166,10 @@ final class MockDorisServer implements AutoCloseable {
 
     int port() {
         return server.getAddress().getPort();
+    }
+
+    void setTargetDb(String targetDb) {
+        this.targetDb = targetDb;
     }
 
     /** All JSON rows received via stream-load, in arrival order. */

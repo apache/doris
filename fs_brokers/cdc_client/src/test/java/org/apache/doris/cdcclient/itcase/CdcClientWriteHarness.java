@@ -84,6 +84,7 @@ final class CdcClientWriteHarness implements AutoCloseable {
         this.config = config;
         this.targetDb = targetDb;
         this.mock = mock;
+        mock.setTargetDb(targetDb);
     }
 
     static CdcClientWriteHarness mysql(
