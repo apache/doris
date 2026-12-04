@@ -521,7 +521,11 @@ public class OlapScanNode extends ScanNode {
 
         // For cloud mode, set scan range visible version in Coordinator.exec so that we could
         // assign a snapshot version of all partitions.
-        if (!(Config.isCloudMode() && Config.enable_cloud_snapshot_version)) {
+        Long fixedVersion = olapTable instanceof OlapTableWrapper
+                ? ((OlapTableWrapper) olapTable).getPartitionVisibleVersion(partition.getId()) : null;
+        if (fixedVersion != null) {
+            visibleVersion = fixedVersion;
+        } else if (!(Config.isCloudMode() && Config.enable_cloud_snapshot_version)) {
             visibleVersion = partition.getVisibleVersion();
         }
         // for non-cloud mode. for cloud mode see `updateScanRangeVersions`
@@ -540,7 +544,8 @@ public class OlapScanNode extends ScanNode {
                 useFixReplica = 0;
             }
             // if use_fix_replica is set to true, set skip_missing_version to false
-            skipMissingVersion = useFixReplica == -1 && context.getSessionVariable().skipMissingVersion;
+            skipMissingVersion = fixedVersion == null && useFixReplica == -1
+                    && context.getSessionVariable().skipMissingVersion;
             if (LOG.isDebugEnabled()) {
                 LOG.debug("query id: {}, partition id:{} visibleVersion: {}",
                         DebugUtil.printId(context.queryId()), partition.getId(), visibleVersion);
@@ -591,7 +596,7 @@ public class OlapScanNode extends ScanNode {
             paloRange.setTabletId(tabletId);
             if (olapTable instanceof OlapTableWrapper) {
                 TChangelogScanType changelogScanType =
-                        parseChangelogScanType(scanParams, ((OlapTableWrapper) olapTable).getOriginTable());
+                        parseChangelogScanType(scanParams, olapTable);
                 Pair<Long, Long> update = getPartitionOffset(partition.getId());
                 if (update != null) {
                     // push down tso range as half-open [startTso, endTso) bounds
@@ -1448,7 +1453,9 @@ public class OlapScanNode extends ScanNode {
             schema.keyColumnTypes.clear();
         }
         if (olapTable instanceof OlapChangelogTableWrapper) {
-            schema.changelogMappings = buildChangelogReadColumnMappings();
+            OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) olapTable;
+            TChangelogScanType scanType = parseChangelogScanType(scanParams, wrapper);
+            schema.changelogMappings = buildChangelogReadColumnMappings(wrapper, scanType);
         }
         if (selectedIndexId != -1) {
             schema.schemaVersion = olapTable.getIndexSchemaVersion(selectedIndexId);
@@ -2056,9 +2063,8 @@ public class OlapScanNode extends ScanNode {
         throw new ParseException("Invalid timestamp:" + ts);
     }
 
-    private TChangelogReadColumnMappings buildChangelogReadColumnMappings() {
-        OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) olapTable;
-        TChangelogScanType scanType = parseChangelogScanType(scanParams, wrapper.getOriginTable());
+    private TChangelogReadColumnMappings buildChangelogReadColumnMappings(OlapChangelogTableWrapper wrapper,
+            TChangelogScanType scanType) {
         List<TChangelogReadColumnPair> pairs = new ArrayList<>();
         if (scanType == TChangelogScanType.DETAIL || scanType == TChangelogScanType.MIN_DELTA) {
             Map<Integer, SlotDescriptor> slotsByUid = desc.getSlots().stream()
@@ -2086,6 +2092,14 @@ public class OlapScanNode extends ScanNode {
             throws ParseException {
         if (scanParams == null) {
             return TChangelogScanType.NONE;
+        }
+        if (olapTable instanceof OlapChangelogTableWrapper) {
+            OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) olapTable;
+            if (wrapper.isStreamScan() && TChangelogScanType.SNAPSHOT_BEFORE.name().equals(
+                    scanParams.getMapParams().get(OLAP_INCREMENT_TYPE))) {
+                return TChangelogScanType.SNAPSHOT_BEFORE;
+            }
+            olapTable = wrapper.getOriginTable();
         }
         TChangelogScanType scanType = TChangelogScanType.MIN_DELTA;
         if (olapTable.getKeysType() == KeysType.DUP_KEYS) {

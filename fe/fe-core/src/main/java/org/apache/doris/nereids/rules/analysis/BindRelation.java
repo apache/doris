@@ -318,6 +318,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 throw new AnalysisException(
                         "PREAGGOPEN hint is not supported on @incr (change-read) scans.");
             }
+            cascadesContext.getStatementContext().addPlannerHook(DecodeChangelogPredecessor.INSTANCE);
             return checkAndAddChangeScanFilter(scan, changeScanType, false);
         }
         // Time-travel (FOR VERSION/TIME AS OF): wrap the scan with a __DORIS_COMMIT_TSO_COL__

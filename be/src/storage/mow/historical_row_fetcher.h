@@ -76,7 +76,9 @@ public:
     Status read_columns(const TabletSchema& tablet_schema, std::vector<uint32_t> cids_to_read,
                         Block& dst_block, std::map<uint32_t, uint32_t>* read_index,
                         bool force_read_old_delete_signs,
-                        const signed char* __restrict cur_delete_signs = nullptr) const;
+                        const signed char* __restrict cur_delete_signs = nullptr,
+                        FixedReadPlan::ReadStrategy strategy =
+                                FixedReadPlan::ReadStrategy::PREFER_ROW_STORE) const;
 
     const std::map<RowsetId, RowsetSharedPtr>& pinned_rowsets() const { return _rsid_to_rowset; }
 

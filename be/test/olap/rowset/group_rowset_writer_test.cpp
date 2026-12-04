@@ -224,9 +224,10 @@ protected:
                 std::shared_ptr<RowsetWriter>(std::move(changelog_writer_result.value())));
         auto& changelog_context =
                 const_cast<RowsetWriterContext&>(group_writer->changelog_writer()->context());
-        auto lsn_ids = changelog_context.get_segment_allocated_lsns(0);
+        auto batch = changelog_context.take_segment_batch(0);
         RETURN_IF_ERROR_RESULT(group_writer->init(group_writer->data_writer()->context()));
-        changelog_context.insert_segment_allocated_lsns(0, lsn_ids);
+        changelog_context.insert_segment_allocated_lsns(0, std::move(batch.lsns),
+                                                        std::move(batch.predecessors));
         return group_writer;
     }
 

@@ -307,6 +307,10 @@ Status GroupRowsetBuilder::build_rowset() {
 }
 
 Status BaseRowsetBuilder::submit_calc_delete_bitmap_task() {
+    return submit_calc_delete_bitmap_task(false);
+}
+
+Status BaseRowsetBuilder::submit_calc_delete_bitmap_task(bool defer_history_conflicts) {
     DCHECK(is_data_builder());
     if (!_tablet->enable_unique_key_merge_on_write() || _rowset->num_segments() == 0) {
         return Status::OK();
@@ -336,6 +340,13 @@ Status BaseRowsetBuilder::submit_calc_delete_bitmap_task() {
             RETURN_IF_ERROR(_tablet->calc_delete_bitmap_between_segments(
                     _tablet_schema, _rowset->rowset_id(), segments, _delete_bitmap));
         }
+    }
+
+    // Historical values were probed at flush. Leave newer rowsets in the publish delta so
+    // a concurrent full-row upsert is rewritten with its actual predecessor. Commit-time
+    // bitmap calculation alone would advance _rowset_ids without replacing that BEFORE.
+    if (defer_history_conflicts) {
+        return Status::OK();
     }
 
     // For partial update, we need to fill in the entire row of data, during the calculation
@@ -606,7 +617,12 @@ Status GroupRowsetBuilder::init() {
 }
 
 Status GroupRowsetBuilder::submit_calc_delete_bitmap_task() {
-    return _txn_rs_builder->submit_calc_delete_bitmap_task();
+    return _txn_rs_builder->submit_calc_delete_bitmap_task(
+            _changelog_rowset_builder->rowset_writer()
+                    ->context()
+                    .write_changelog_opt()
+                    .write_changelog_config()
+                    .write_before);
 }
 
 Status GroupRowsetBuilder::wait_calc_delete_bitmap() {

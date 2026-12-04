@@ -96,16 +96,16 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(_flush_delay_ms));
         }
         _last_segment_id = segment_id;
-        // Capture LSN during flush, or it is released after flush.
-        if (_context.need_allocated_lsn()) {
-            _last_seg_lsn = _context.get_segment_allocated_lsns(segment_id);
-            EXPECT_NE(_last_seg_lsn, nullptr);
-            EXPECT_EQ(_last_seg_lsn->size(), block->rows());
-        }
         ++(*_flush_cnt);
         *flush_size = 1;
         if (_fail_on_flush) {
             return Status::InternalError<false>(_flush_error_msg);
+        }
+        // The changelog writer consumes the registered batch during flush.
+        if (_context.write_changelog_opt().enable) {
+            _last_seg_lsn = _context.take_segment_batch(segment_id).lsns;
+            EXPECT_NE(_last_seg_lsn, nullptr);
+            EXPECT_EQ(_last_seg_lsn->size(), block->rows());
         }
         return Status::OK();
     }
