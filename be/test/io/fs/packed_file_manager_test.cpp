@@ -925,20 +925,24 @@ TEST_F(PackedFileManagerTest, MergeFileBvarMetricsUpdated) {
     state->slice_locations["a"] = std::make_shared<PackedSliceHandle>(idx1);
     state->slice_locations["b"] = std::make_shared<PackedSliceHandle>(idx2);
 
+    // The bvar collector owns the rolling windows. Check the samples that this write adds to
+    // their recorders without resetting the cumulative input shared by other tests.
+    const auto before = manager->packed_file_metric_samples_for_test();
     manager->record_packed_file_metrics_for_test(state.get());
+    const auto after = manager->packed_file_metric_samples_for_test();
 
     EXPECT_EQ(manager->packed_file_total_count_for_test(), 1);
     EXPECT_EQ(manager->packed_file_total_small_file_num_for_test(), 2);
     EXPECT_EQ(manager->packed_file_total_size_bytes_for_test(), 300);
-    EXPECT_DOUBLE_EQ(manager->packed_file_avg_small_file_num_for_test(), 2.0);
-    EXPECT_DOUBLE_EQ(manager->packed_file_avg_file_size_for_test(), 300.0);
+    EXPECT_EQ(after.small_file_sum - before.small_file_sum, 2);
+    EXPECT_EQ(after.small_file_sample_count - before.small_file_sample_count, 1);
+    EXPECT_EQ(after.size_sum - before.size_sum, 300);
+    EXPECT_EQ(after.size_sample_count - before.size_sample_count, 1);
 
     manager->reset_packed_file_bvars_for_test();
     EXPECT_EQ(manager->packed_file_total_count_for_test(), 0);
     EXPECT_EQ(manager->packed_file_total_small_file_num_for_test(), 0);
     EXPECT_EQ(manager->packed_file_total_size_bytes_for_test(), 0);
-    EXPECT_DOUBLE_EQ(manager->packed_file_avg_small_file_num_for_test(), 0.0);
-    EXPECT_DOUBLE_EQ(manager->packed_file_avg_file_size_for_test(), 0.0);
 }
 
 // Multiple small file imports, segment size < threshold, triggers merge file
