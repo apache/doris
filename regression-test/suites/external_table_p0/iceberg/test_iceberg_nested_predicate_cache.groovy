@@ -56,7 +56,8 @@ suite("test_iceberg_nested_predicate_cache", "p0,external,iceberg,external_docke
                 "CreateNestedPredicateCacheFixture ${phase} nested_predicate_cache"
         return execute(["bash", "-c", "${docker} exec ${shellQuote(container)} bash -lc ${shellQuote(command)}"])
     }
-    def settings = ["enable_sql_cache", "enable_query_cache", "enable_condition_cache", "enable_profile", "profile_level", "enable_file_scanner_v2"]
+    def settings = ["enable_sql_cache", "enable_query_cache", "enable_condition_cache", "enable_profile", "profile_level", "enable_file_scanner_v2",
+                    "use_consistent_hash_for_external_scan"]
             .collectEntries { name -> [(name): (sql "SELECT @@${name}")[0][0].toString()] }
     try {
         if (local) {
@@ -103,6 +104,8 @@ suite("test_iceberg_nested_predicate_cache", "p0,external,iceberg,external_docke
         sql "SET enable_query_cache=false"
         sql "SET enable_condition_cache=true"
         sql "SET enable_file_scanner_v2=true"
+        // Condition-cache entries are BE-local; warm and evolved reads must use the same file routing.
+        sql "SET use_consistent_hash_for_external_scan=true"
         sql "SET profile_level=2"
         def profileAction = new ProfileAction(context)
         def assertCacheHit = { String token, boolean expectPruning ->

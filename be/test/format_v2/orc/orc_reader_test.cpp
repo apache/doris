@@ -5217,11 +5217,12 @@ TEST_F(NewOrcReaderTest, MetadataFloatingFallbackPreservesRowsAndNaN) {
             bool was_split = false;
             ASSERT_TRUE(reader.build_physical_splits(source, &children, &was_split).ok());
             EXPECT_FALSE(was_split);
-            EXPECT_EQ(reader._metadata_aggregate_result.has_value(), !include_nan);
+            // This release computes ORC aggregates at read time, after the planning-only split hook.
             Block block = build_file_block({column});
             bool eos = false;
             size_t rows = 0;
             size_t nan_rows = 0;
+            std::vector<double> finite_values;
             while (!eos) {
                 block.clear_column_data();
                 ASSERT_TRUE(reader.get_block(&block, &eos).ok());
@@ -5238,11 +5239,17 @@ TEST_F(NewOrcReaderTest, MetadataFloatingFallbackPreservesRowsAndNaN) {
                                               nullable.get_nested_column())
                                               .get_data()[row];
                     nan_rows += std::isnan(value);
+                    if (!std::isnan(value)) {
+                        finite_values.push_back(value);
+                    }
                 }
                 rows += block.rows();
             }
             EXPECT_EQ(rows, include_nan ? 3 : 2);
             EXPECT_EQ(nan_rows, include_nan ? 1 : 0);
+            std::sort(finite_values.begin(), finite_values.end());
+            EXPECT_EQ(finite_values,
+                      (include_nan ? std::vector<double> {1, 2} : std::vector<double> {1, 3}));
             ASSERT_TRUE(reader.close().ok());
         }
     }

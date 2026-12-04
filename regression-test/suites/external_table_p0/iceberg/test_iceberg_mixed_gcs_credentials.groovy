@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-// SHOW PARTITIONS reads both manifests on FE. The fixture has one category=alpha partition,
+// The partitions metadata table reads both manifests on FE. The fixture has one category=alpha partition,
 // one 123-byte data file and seven records; no data-file read or external cloud service is needed.
 suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
     def fixture = new File(context.config.dataPath, "external_table_p0/iceberg/mixed_gcs_credentials")
@@ -191,18 +191,25 @@ suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
                 'fs.s3a.retry.limit' = '0', 'fs.s3a.attempts.maximum' = '1', 'fs.s3a.bucket.probe' = '0'
             )"""
         }
+        def assertPartitionRows = { String table ->
+            // Assert the fixture's declared row count directly; no generated golden output is required.
+            def rows = sql "SELECT record_count FROM test_iceberg_mixed_gcs_credentials.fixture_db.`${table}\$partitions`"
+            assertEquals(1, rows.size())
+            assertEquals("7", rows[0][0].toString())
+        }
         createCatalog("test_iceberg_mixed_gcs_credentials", "")
-        order_qt_forward "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.forward"
+        // The partitions metadata table reads both manifests without opening the synthetic data file.
+        assertPartitionRows("forward")
         mode.set("reverse")
-        order_qt_reverse "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.reverse"
+        assertPartitionRows("reverse")
         mode.set("same_prefix")
-        order_qt_duplicate "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.same_prefix"
+        assertPartitionRows("same_prefix")
         mode.set("legacy")
-        order_qt_legacy "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.legacy"
+        assertPartitionRows("legacy")
         mode.set("unrelated_expiry")
-        order_qt_unrelated_expiry "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.unrelated_expiry"
+        assertPartitionRows("unrelated_expiry")
         mode.set("overridden_expiry")
-        order_qt_overridden_expiry "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.overridden_expiry"
+        assertPartitionRows("overridden_expiry")
         validTables.each { String table ->
             objects.keySet().each { String object ->
                 assertTrue((accepted.get(table + ":" + object)?.get() ?: 0) > 0,
@@ -217,7 +224,7 @@ suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
             invalidConfigs.each { String table, Map<String, String> invalid ->
                 mode.set(table)
                 test {
-                    sql "SHOW PARTITIONS FROM ${catalog}.fixture_db.${table}"
+                    sql "SELECT record_count FROM ${catalog}.fixture_db.`${table}\$partitions`"
                     exception "Invalid vended GCS credential: ${invalid.keySet().first()}"
                 }
             }

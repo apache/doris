@@ -27,7 +27,6 @@ import com.sun.net.httpserver.HttpServer;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -84,8 +83,9 @@ class IcebergGcsSdkOptionsTest {
             Configuration conf = new Configuration(false);
             conf.set("fs.gs.impl", "example.GcsFileSystem");
             properties.toFileIOProperties(ImmutableList.of(), options, conf);
-            Assertions.assertEquals(COMPAT_RESOLVER,
-                    options.get(CatalogProperties.FILE_IO_IMPL), key + ": " + alias);
+            try (FileIO io = properties.buildRestFileIO(options, conf)) {
+                Assertions.assertEquals(COMPAT_RESOLVER, io.getClass().getName(), key + ": " + alias);
+            }
         }
     }
 
@@ -132,8 +132,9 @@ class IcebergGcsSdkOptionsTest {
         }
     }
 
-    @Test
-    void readsCsekMetadataWithBillingProjectAndOperatorAdc() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"", "fs.gs.impl.disable.cache", "fs.gs.http.connect-timeout"})
+    void readsCsekMetadataWithBillingProjectAndOperatorAdc(String tuning) throws Exception {
         GoogleCredentials operatorCredentials = GoogleCredentials.create(
                 new AccessToken("fixture-operator-adc", new Date(System.currentTimeMillis() + 3_600_000)));
         new MockUp<GoogleCredentials>() {
@@ -184,8 +185,12 @@ class IcebergGcsSdkOptionsTest {
             options.put("gcs.service.host", "http://127.0.0.1:" + server.getAddress().getPort());
             options.put("gcs.decryption-key", KEY);
             options.put("gcs.user-project", "fixture-billing");
+            Configuration conf = new Configuration(false);
+            if (!tuning.isEmpty()) {
+                conf.set(tuning, "true");
+            }
             try (ResolvingFileIO original = (ResolvingFileIO) CatalogUtil.loadFileIO(COMPAT_RESOLVER, options,
-                    new Configuration(false));
+                    conf);
                     ResolvingFileIO io = SerializationUtil.deserializeFromBytes(
                             SerializationUtil.serializeToBytes(original))) {
                 // Fail before any stream/ADC lookup if an incorrect resolver would escape the local fixture.
@@ -252,8 +257,7 @@ class IcebergGcsSdkOptionsTest {
             conf.set("fs.s3a.bucket.probe", "0");
             String bucket = "sdk-config-hmac-" + (alias.isEmpty() ? "default" : alias.contains(".") ? "alias" : "raw");
             String location = "gs://" + bucket + "/metadata.json";
-            try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                    options.get(CatalogProperties.FILE_IO_IMPL), options, conf)) {
+            try (ResolvingFileIO io = (ResolvingFileIO) properties.buildRestFileIO(options, conf)) {
                 // Check the delegate before opening: an incorrect SDK route must not contact a real bucket.
                 Assertions.assertEquals(HADOOP, io.ioClass(location).getName());
                 try (SeekableInputStream input = io.newInputFile(location, content.length).newStream()) {

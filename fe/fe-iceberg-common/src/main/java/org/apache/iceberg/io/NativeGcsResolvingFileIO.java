@@ -95,7 +95,12 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
             Configuration conf = getConf();
             if (conf != null) {
                 for (Map.Entry<String, String> entry : conf) {
-                    if (entry.getKey().startsWith("fs.gs.")) {
+                    String key = entry.getKey();
+                    // Tuning-only XML properties must not turn the SDK's ADC default into a Hadoop identity.
+                    if ("fs.gs.impl".equals(key) || "fs.AbstractFileSystem.gs.impl".equals(key)
+                            || key.startsWith("fs.gs.auth.") || key.startsWith("fs.gs.impersonation.")
+                            || key.startsWith("google.cloud.auth.")
+                            || key.startsWith("google.cloud.impersonation.")) {
                         configured = true;
                         break;
                     }
@@ -188,8 +193,9 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
             // Give its root client the validated effective map, and retain only this scope for SDK refresh.
             Map<String, String> effective = effectiveProperties(
                     matching == null ? Collections.emptyMap() : matching.config());
-            // Match SDK authentication selection: only a non-null endpoint enables refresh.
-            if (matching != null && effective.containsKey(GCPProperties.GCS_OAUTH2_TOKEN)
+            boolean scopedToken = matching != null && matching.config().containsKey(GCPProperties.GCS_OAUTH2_TOKEN);
+            // Options-only scopes inherit the table token's SDK refresh policy, not an exact-prefix policy.
+            if (scopedToken
                     && effective.get(GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT) != null
                     && Boolean.parseBoolean(effective.getOrDefault(
                             GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENABLED, "true"))) {
@@ -197,7 +203,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
                 return new PrefixAwareGcsFileIO(effective, prefix);
             }
             return (DelegateFileIO) CatalogUtil.loadFileIO(GCS_FILE_IO_IMPL, effective, getConf(),
-                    matching == null ? Collections.emptyList() : Collections.singletonList(matching));
+                    scopedToken ? Collections.singletonList(matching) : Collections.emptyList());
         });
     }
 

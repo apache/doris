@@ -27,13 +27,13 @@ import com.google.common.io.ByteStreams;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
-import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.gcp.gcs.PrefixAwareGcsFileIO;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.NativeGcsResolvingFileIO;
 import org.apache.iceberg.io.ResolvingFileIO;
@@ -203,6 +203,68 @@ class IcebergGcsFileIORoutingTest {
     @ValueSource(strings = {"scope", "token", "expiry", "missing-token", "missing-expiry"})
     void refreshRejectsMissingOrInvalidSelectedScope(String invalid) throws Exception {
         assertScopedRefresh(true, false, invalid);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void optionsOnlyScopeRetainsTheInheritedTokensRefreshPolicy(boolean serialized) throws Exception {
+        AtomicInteger refreshes = new AtomicInteger();
+        AtomicInteger accepted = new AtomicInteger();
+        AtomicInteger rejected = new AtomicInteger();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/refresh", exchange -> {
+            try {
+                refreshes.incrementAndGet();
+                byte[] body = JsonUtil.mapper().writeValueAsBytes(ImmutableMap.of("storage-credentials", ImmutableList.of(
+                        ImmutableMap.of("prefix", "gs://fixture-bucket/", "config", ImmutableMap.of(
+                                "gcs.oauth2.token", "fresh-inherited", "gcs.oauth2.token-expires-at",
+                                Long.toString(System.currentTimeMillis() + 3600000))))));
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.createContext("/", exchange -> {
+            try {
+                String query = exchange.getRequestURI().getRawQuery();
+                boolean billing = (query != null && query.contains("userProject=fixture-billing"))
+                        || "fixture-billing".equals(exchange.getRequestHeaders().getFirst("X-Goog-User-Project"));
+                if (!"Bearer fresh-inherited".equals(exchange.getRequestHeaders().getFirst("Authorization")) || !billing) {
+                    rejected.incrementAndGet();
+                    exchange.sendResponseHeaders(403, -1);
+                    return;
+                }
+                accepted.incrementAndGet();
+                exchange.sendResponseHeaders(200, 1);
+                exchange.getResponseBody().write(42);
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try (NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO()) {
+            String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+            original.setConf(new Configuration(false));
+            original.initialize(ImmutableMap.of("gcs.project-id", "fixture-project", "gcs.service.host", endpoint,
+                    CatalogProperties.URI, endpoint, "gcs.oauth2.refresh-credentials-endpoint", endpoint + "/refresh",
+                    "gcs.oauth2.token", "expired-inherited", "gcs.oauth2.token-expires-at", "0"));
+            // Storage options belong to this prefix, but its inherited token still belongs to the table.
+            original.setCredentials(ImmutableList.of(StorageCredential.create("gs://fixture-bucket/private/",
+                    ImmutableMap.of("gcs.project-id", "fixture-project", "gcs.user-project", "fixture-billing"))));
+            try (ResolvingFileIO io = serialized ? SerializationUtil.deserializeFromBytes(
+                    SerializationUtil.serializeToBytes(original)) : original) {
+                try (SeekableInputStream input = io.newInputFile("gs://fixture-bucket/private/object", 1).newStream()) {
+                    Assertions.assertEquals(42, input.read());
+                }
+                Assertions.assertTrue(refreshes.get() > 0);
+                Assertions.assertEquals(1, accepted.get());
+                Assertions.assertEquals(0, rejected.get());
+            }
+        } finally {
+            server.stop(0);
+        }
     }
 
     @Test
@@ -379,8 +441,8 @@ class IcebergGcsFileIORoutingTest {
         Configuration conf = storage.getHadoopStorageConfig();
         properties(raw).preserveHadoopGcsFileIO(Collections.emptyList(), options, conf);
         options.put("gcs.oauth2.token", " ");
-        try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                options.get("io-impl"), options, conf)) {
+        try (ResolvingFileIO io = (ResolvingFileIO) ((IcebergRestProperties) properties(raw))
+                .buildRestFileIO(options, conf)) {
             IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
                     () -> io.newInputFile(LOCATION));
             Assertions.assertEquals("Invalid vended GCS credential: gcs.oauth2.token", failure.getMessage());
@@ -415,21 +477,29 @@ class IcebergGcsFileIORoutingTest {
         }
         Map<String, String> defaults = new HashMap<>();
         properties(raw).preserveHadoopGcsFileIO(Collections.emptyList(), defaults, conf);
-        Assertions.assertEquals("rest".equals(flavor) ? NativeGcsResolvingFileIO.class.getName() : null,
-                defaults.get("io-impl"));
+        Assertions.assertNull(defaults.get("io-impl"));
+        if ("rest".equals(flavor)) {
+            IcebergRestProperties rest = (IcebergRestProperties) properties(raw);
+            try (FileIO io = rest.buildRestFileIO(defaults, conf)) {
+                Assertions.assertInstanceOf(NativeGcsResolvingFileIO.class, io);
+            }
+        }
 
         Map<String, String> sdk = new HashMap<>(ImmutableMap.of("io-impl", ResolvingFileIO.class.getName(),
                 "gcs.decryption-key", KEY));
         properties(raw).preserveHadoopGcsFileIO(Collections.emptyList(), sdk, conf);
-        Assertions.assertEquals(NativeGcsResolvingFileIO.class.getName(), sdk.get("io-impl"));
+        Assertions.assertEquals("rest".equals(flavor) ? ResolvingFileIO.class.getName()
+                : NativeGcsResolvingFileIO.class.getName(), sdk.get("io-impl"));
         sdk.remove("gcs.decryption-key");
         properties(raw).preserveHadoopGcsFileIO(Collections.emptyList(), sdk,
                 new Configuration(false));
-        Assertions.assertEquals(NativeGcsResolvingFileIO.class.getName(), sdk.get("io-impl"));
+        Assertions.assertEquals("rest".equals(flavor) ? ResolvingFileIO.class.getName()
+                : NativeGcsResolvingFileIO.class.getName(), sdk.get("io-impl"));
 
         raw.put("iceberg.rest.vended-credentials-enabled", " true ");
         properties(raw).preserveHadoopGcsFileIO(Collections.emptyList(), sdk, conf);
-        Assertions.assertEquals(NativeGcsResolvingFileIO.class.getName(), sdk.get("io-impl"));
+        Assertions.assertEquals("rest".equals(flavor) ? ResolvingFileIO.class.getName()
+                : NativeGcsResolvingFileIO.class.getName(), sdk.get("io-impl"));
     }
 
     @ParameterizedTest
@@ -475,8 +545,8 @@ class IcebergGcsFileIORoutingTest {
             conf.set("fs.s3a.bucket.probe", "0");
             String bucket = "routing-hmac-" + (alias.isEmpty() ? "default" : alias.contains(".") ? "alias" : "raw");
             String location = "gs://" + bucket + "/metadata.json";
-            try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                    options.get(CatalogProperties.FILE_IO_IMPL), options, conf)) {
+            try (ResolvingFileIO io = (ResolvingFileIO) ((IcebergRestProperties) properties(raw))
+                    .buildRestFileIO(options, conf)) {
                 // Fail before opening if the wrong delegate would consult external credentials or storage.
                 Assertions.assertEquals(HADOOP, io.ioClass(location).getName());
                 try (SeekableInputStream input = io.newInputFile(location, content.length).newStream()) {
@@ -499,8 +569,8 @@ class IcebergGcsFileIORoutingTest {
         raw.put(key, "fixture");
         raw.put("gcs.oauth2.token", "fixture-token");
         Map<String, String> properties = options(raw, storage(raw));
-        try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                properties.get(CatalogProperties.FILE_IO_IMPL), properties, new Configuration(false))) {
+        try (ResolvingFileIO io = (ResolvingFileIO) ((IcebergRestProperties) properties(raw))
+                .buildRestFileIO(properties, new Configuration(false))) {
             Assertions.assertEquals(GCS, io.ioClass(LOCATION).getName());
         }
         // A table response can add SDK options after the FE has selected the compatibility resolver.

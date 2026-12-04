@@ -158,9 +158,11 @@ suite("test_iceberg_manifest_row_lineage_cache", "p0,external,iceberg,external_d
                 }
             }
 
-            // This catalog first sees V3; a later historical read must not borrow its inherited IDs.
+            // Batch mode bypasses the parsed-manifest cache; warm and verify the V3 cache before history reads.
+            sql "set enable_external_table_batch_mode = false"
             refresh(coldCatalog, tableName)
             lineage(coldCatalog, tableName)
+            assertCacheHit("select id, _row_id from ${cold} order by id")
             [warm, cold].eachWithIndex { table, index ->
                 "qt_${format}_historical_${index}"("""select id, _row_id,
                     _last_updated_sequence_number from ${table}

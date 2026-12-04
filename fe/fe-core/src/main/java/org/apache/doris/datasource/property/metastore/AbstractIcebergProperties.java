@@ -285,14 +285,12 @@ public abstract class AbstractIcebergProperties extends MetastoreProperties {
 
     protected void preserveHadoopGcsFileIO(List<StorageProperties> storagePropertiesList,
             Map<String, String> fileIOProperties, Configuration conf) {
-        boolean rest = IcebergExternalCatalog.ICEBERG_REST.equals(getIcebergCatalogType());
-        String ioImpl = fileIOProperties.get(CatalogProperties.FILE_IO_IMPL);
-        if (!ResolvingFileIO.class.getName().equals(ioImpl) && !(rest && ioImpl == null)) {
+        if (IcebergExternalCatalog.ICEBERG_REST.equals(getIcebergCatalogType())) {
+            // REST defaults and overrides must merge before the compatibility resolver is selected.
             return;
         }
-        if (rest) {
-            // Table-load credentials arrive after catalog initialization; validate their effective scope at use.
-            fileIOProperties.put(CatalogProperties.FILE_IO_IMPL, NativeGcsResolvingFileIO.class.getName());
+        String ioImpl = fileIOProperties.get(CatalogProperties.FILE_IO_IMPL);
+        if (!ResolvingFileIO.class.getName().equals(ioImpl)) {
             return;
         }
         AbstractS3CompatibleProperties s3Target = null;
