@@ -2630,12 +2630,29 @@ void BlockFileCache::run_background_gc() {
     Thread::set_self_name("run_background_gc");
     FileCacheKey key;
     size_t batch_count = 0;
+    int64_t budget_remainder_milli_ops = 0;
     while (!_close) {
         int64_t interval_ms = config::file_cache_background_gc_interval_ms;
-        size_t batch_limit = config::file_cache_remove_block_qps_limit * interval_ms / 1000;
+        int64_t qps_limit = config::file_cache_remove_block_qps_limit;
+        size_t batch_limit = 0;
+        if (qps_limit > 0 && interval_ms > 0) {
+            // Carry fractional sub-operation budget across ticks so low positive QPS limits
+            // (where qps_limit * interval_ms < 1000) still drain _recycle_keys and release
+            // _pending_async_removes instead of truncating batch_limit to zero forever.
+            __int128 total_milli_ops = static_cast<__int128>(budget_remainder_milli_ops) +
+                                       static_cast<__int128>(qps_limit) * interval_ms;
+            __int128 whole_ops = total_milli_ops / 1000;
+            batch_limit = whole_ops >= static_cast<__int128>(std::numeric_limits<size_t>::max())
+                                  ? std::numeric_limits<size_t>::max()
+                                  : static_cast<size_t>(whole_ops);
+            budget_remainder_milli_ops = static_cast<int64_t>(total_milli_ops % 1000);
+        } else {
+            budget_remainder_milli_ops = 0;
+        }
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
+            _close_cv.wait_for(close_lock,
+                               std::chrono::milliseconds(std::max<int64_t>(0, interval_ms)));
             if (_close) {
                 break;
             }

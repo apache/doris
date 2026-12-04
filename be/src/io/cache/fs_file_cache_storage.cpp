@@ -420,11 +420,16 @@ Status FSFileCacheStorage::remove(const FileCacheKey& key) {
     RETURN_IF_ERROR(fs->delete_file(v3_file));
     // return OK not means the file is deleted, it may be not exist
 
-    std::string v2_dir;
-    { // try to detect the file with old v2 format
-        v2_dir = get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
-        const std::string v2_file = get_path_in_local_cache_v2(v2_dir, key.offset, key.meta.type);
-        RETURN_IF_ERROR(fs->delete_file(v2_file));
+    const std::string v2_dir = get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
+    bool v2_dir_exists = false;
+    RETURN_IF_ERROR(fs->exists(v2_dir, &v2_dir_exists));
+    if (v2_dir_exists) { // try to detect and remove all legacy v2 suffix candidates
+        for (const auto& candidate : get_path_in_local_cache_all_candidates(v2_dir, key.offset)) {
+            if (candidate == v3_file) {
+                continue;
+            }
+            RETURN_IF_ERROR(fs->delete_file(candidate));
+        }
     }
 
     BlockMetaKey mkey(key.meta.tablet_id, UInt128Wrapper(key.hash), key.offset);
@@ -1199,9 +1204,10 @@ void FSFileCacheStorage::load_file_blocks_directly_unlocked(
         }
         if (mgr->is_async_open_failed()) {
             // After bulk restore fails, tombstones are cleared to stay bounded while lazy recovery
-            // stays available for intact persisted blocks. FSFileCacheStorage::remove() unlinks
-            // the backing file synchronously before enqueuing the async RocksDB delete, so verify
-            // the file still exists on disk before restoring.
+            // stays available for intact persisted blocks. FSFileCacheStorage::remove() unlinks all
+            // v3 and legacy v2 candidate files synchronously before enqueuing the async RocksDB
+            // delete, so verify at least one readable candidate still exists on disk before
+            // restoring.
             bool block_exists = false;
             const std::string v3_dir = get_path_in_local_cache_v3(hash);
             const std::string v3_file = get_path_in_local_cache_v3(v3_dir, meta_key.offset);
@@ -1210,9 +1216,14 @@ void FSFileCacheStorage::load_file_blocks_directly_unlocked(
             }
             if (!block_exists) {
                 const std::string v2_dir = get_path_in_local_cache_v2(hash, block_meta.ttl);
-                const std::string v2_file =
-                        get_path_in_local_cache_v2(v2_dir, meta_key.offset, block_meta.type);
-                if (!fs->exists(v2_file, &block_exists).ok()) {
+                for (const auto& candidate :
+                     get_path_in_local_cache_all_candidates(v2_dir, meta_key.offset)) {
+                    if (candidate == v3_file) {
+                        continue;
+                    }
+                    if (fs->exists(candidate, &block_exists).ok() && block_exists) {
+                        break;
+                    }
                     block_exists = false;
                 }
             }
