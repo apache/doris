@@ -73,7 +73,8 @@ Status verify_missing_variant_path(const TSearchFieldBinding& binding, int colum
     }
     bool absent = false;
     RETURN_IF_ERROR(index_context->is_variant_path_absent(
-            column_index, PathInData(binding.subcolumn_path), &absent, /*check_sparse_keys=*/true));
+            column_index, PathInData(binding.subcolumn_path), &absent,
+            /*check_sparse_key_dictionary=*/true));
     if (!absent) {
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "SEARCH index unavailable for Variant field '{}'", binding.field_name);

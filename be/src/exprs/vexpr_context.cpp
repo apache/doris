@@ -55,7 +55,7 @@ namespace doris {
 
 Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
                                                 const PathInData& relative_path, bool* absent,
-                                                bool check_sparse_keys) const {
+                                                bool check_sparse_key_dictionary) const {
     DORIS_CHECK(_segment != nullptr);
     DORIS_CHECK_GE(read_ordinal, 0);
     DORIS_CHECK_LT(static_cast<size_t>(read_ordinal), _read_schema->num_read_columns());
@@ -106,8 +106,8 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
     }
     if (!reader->is_exceeded_sparse_column_limit()) {
         *absent = true;
-    } else if (check_sparse_keys) {
-        return reader->check_sparse_keys_for_path(relative_path, _column_iter_opts, absent);
+    } else if (check_sparse_key_dictionary) {
+        return reader->check_sparse_key_dictionary(relative_path, _column_iter_opts, absent);
     }
     return Status::OK();
 }

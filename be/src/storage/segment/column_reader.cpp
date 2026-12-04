@@ -3396,6 +3396,20 @@ Status FileColumnIterator::_read_dict_data() {
     return Status::OK();
 }
 
+Result<std::optional<std::span<const StringRef>>> FileColumnIterator::read_all_dict_words() {
+    if (!need_to_read() || _reader->encoding_info()->encoding() != DICT_ENCODING ||
+        _reader->is_empty()) {
+        return std::nullopt;
+    }
+    // BinaryDictPageBuilder switches permanently to plain encoding when the dictionary fills.
+    // Reading the last page therefore also tells us whether the dictionary covers earlier pages.
+    RETURN_IF_ERROR_RESULT(seek_to_ordinal(_reader->num_rows() - 1));
+    if (!_page.is_dict_encoding) {
+        return std::nullopt;
+    }
+    return std::span<const StringRef> {_dict_word_info.get(), _dict_decoder->count()};
+}
+
 Status FileColumnIterator::get_row_ranges_by_zone_map(
         const AndBlockColumnPredicate* col_predicates,
         const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,

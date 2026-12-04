@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_jsonb.h"
+#include "core/string_ref.h"
 #include "exec/common/variant_util.h"
 #include "io/fs/file_reader.h"
 #include "runtime/descriptors.h"
@@ -53,6 +54,7 @@
 #include "storage/segment/variant/sparse_column_merge_iterator.h"
 #include "storage/segment/variant/variant_doc_snpashot_compact_iterator.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/utils.h"
 #include "util/debug_points.h"
 #include "util/json/path_in_data.h"
 #include "util/string_util.h"
@@ -219,50 +221,53 @@ bool VariantColumnReader::exist_in_sparse_column(const PathInData& relative_path
     return existed_in_sparse_column || prefix_existed_in_sparse_column;
 }
 
-Status VariantColumnReader::check_sparse_keys_for_path(const PathInData& path,
-                                                       const ColumnIteratorOptions& opts,
-                                                       bool* absent) const {
+Status VariantColumnReader::check_sparse_key_dictionary(const PathInData& path,
+                                                        const ColumnIteratorOptions& opts,
+                                                        bool* absent) const {
     *absent = false;
-    if (!_binary_column_reader ||
+    if (path.get_parts().size() != 1 || !_binary_column_reader ||
         (_binary_column_reader->get_type() != BinaryColumnType::SINGLE_SPARSE &&
          _binary_column_reader->get_type() != BinaryColumnType::MULTIPLE_SPARSE)) {
         return Status::OK();
     }
     const auto& name = path.get_path();
+    const auto& parent = _tablet_schema->column_by_uid(_root_unique_id);
+    if (parent.variant_enable_typed_paths_to_sparse()) {
+        return Status::OK();
+    }
+    TabletSchema::SubColumnInfo typed_column;
+    if (!variant_util::generate_sub_column_info(*_tablet_schema, _root_unique_id, name,
+                                                &typed_column) ||
+        !is_string_type(typed_column.column.type())) {
+        return Status::OK();
+    }
+
     const auto prefix = name + ".";
-    // A descendant may hash to a different bucket. Read only map keys, in bounded
-    // batches, and stop as soon as any key could contribute to the requested path.
+    // A slash-bearing descendant can miss the template and remain sparse.
+    // Check every bucket because descendants hash independently.
+    auto dict_opts = opts;
+    dict_opts.is_predicate_column = false;
     for (uint32_t i = 0; i < _binary_column_reader->num_buckets(); ++i) {
         const auto map = _binary_column_reader->select_reader(i);
         if (!map || map->_sub_readers.empty()) {
             return Status::OK();
         }
         const auto& keys = map->_sub_readers.front();
-        auto remaining = keys->num_rows();
-        if (remaining == 0) {
+        if (keys->is_empty()) {
             continue;
         }
-        ColumnIteratorUPtr iter;
-        RETURN_IF_ERROR(keys->new_iterator(&iter, nullptr));
-        RETURN_IF_ERROR(iter->init(opts));
-        RETURN_IF_ERROR(iter->seek_to_ordinal(0));
-        MutableColumnPtr batch = ColumnString::create();
-        while (remaining > 0) {
-            size_t n = std::min<uint64_t>(remaining, 1024);
-            batch->clear();
-            RETURN_IF_ERROR(iter->next_batch(&n, batch));
-            if (n == 0) {
-                return Status::Corruption("Unexpected end of VARIANT sparse keys");
+        FileColumnIterator iter(keys);
+        RETURN_IF_ERROR(iter.init(dict_opts));
+        auto words = DORIS_TRY(iter.read_all_dict_words());
+        if (!words) {
+            return Status::OK();
+        }
+        for (const auto& word : *words) {
+            const auto key = word.to_string_view();
+            if (key.empty() || key == name || key.starts_with(prefix) ||
+                (name.size() > key.size() && name.starts_with(key) && name[key.size()] == '.')) {
+                return Status::OK();
             }
-            for (size_t j = 0; j < n; ++j) {
-                const auto key = batch->get_data_at(j).to_string_view();
-                if (key.empty() || key == name || key.starts_with(prefix) ||
-                    (name.size() > key.size() && name.starts_with(key) &&
-                     name[key.size()] == '.')) {
-                    return Status::OK();
-                }
-            }
-            remaining -= n;
         }
     }
     *absent = true;
