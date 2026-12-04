@@ -145,6 +145,15 @@ public interface ConnectorProvider extends PluginFactory {
     }
 
     /**
+     * Resolves active endpoint declarations from a detached candidate configuration, without creating a
+     * connector or performing IO. Static driver and redaction declarations remain on {@link #securitySurface()}.
+     * The default preserves providers that only declare a static surface.
+     */
+    default ConnectorSecuritySurface securitySurface(Map<String, String> properties) {
+        return securitySurface();
+    }
+
+    /**
      * Whether connectors of this type expose an incremental metadata-change source through
      * {@code Connector#getEventSource()}.
      *

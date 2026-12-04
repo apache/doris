@@ -43,7 +43,8 @@ public final class ConnectorSecuritySurface {
     /** For connectors that name no security-sensitive property. */
     public static final ConnectorSecuritySurface EMPTY = new ConnectorSecuritySurface(
             Collections.emptyList(), Collections.emptyList(), null, Collections.emptyList(),
-            Collections.emptyList(), Collections.emptyMap(), Collections.emptyList());
+            Collections.emptyList(), Collections.emptyMap(), Collections.emptyList(),
+            Collections.emptyMap(), Collections.emptySet());
 
     private final List<String> ssrfEndpointKeys;
     private final Map<String, Integer> ssrfEndpointDefaultPorts;
@@ -52,11 +53,14 @@ public final class ConnectorSecuritySurface {
     private final List<String> sensitiveKeys;
     private final List<SensitiveKeyPrefix> sensitiveKeyPrefixes;
     private final List<String> mysqlJdbcUrlKeys;
+    private final Map<String, List<String>> ssrfEndpointValueOverrides;
+    private final Set<String> commaSeparatedEndpointKeys;
 
     private ConnectorSecuritySurface(List<String> ssrfEndpointKeys, List<String> jdbcDriverUrlKeys,
             String jdbcDriverUrlFlavorKey, List<String> sensitiveKeys,
             List<SensitiveKeyPrefix> sensitiveKeyPrefixes, Map<String, Integer> ssrfEndpointDefaultPorts,
-            List<String> mysqlJdbcUrlKeys) {
+            List<String> mysqlJdbcUrlKeys, Map<String, List<String>> ssrfEndpointValueOverrides,
+            Set<String> commaSeparatedEndpointKeys) {
         this.ssrfEndpointKeys = ssrfEndpointKeys;
         this.ssrfEndpointDefaultPorts = ssrfEndpointDefaultPorts;
         this.jdbcDriverUrlKeys = jdbcDriverUrlKeys;
@@ -64,11 +68,13 @@ public final class ConnectorSecuritySurface {
         this.sensitiveKeys = sensitiveKeys;
         this.sensitiveKeyPrefixes = sensitiveKeyPrefixes;
         this.mysqlJdbcUrlKeys = mysqlJdbcUrlKeys;
+        this.ssrfEndpointValueOverrides = ssrfEndpointValueOverrides;
+        this.commaSeparatedEndpointKeys = commaSeparatedEndpointKeys;
     }
 
     /**
      * Declares the user-supplied property keys whose value names a {@code host:port} (optionally
-     * scheme-prefixed, comma-separated for HA) the FE connects to, so the engine can reject an intranet
+     * scheme-prefixed) the FE connects to, so the engine can reject an intranet
      * target at CREATE / ALTER CATALOG.
      *
      * <p>Declare every key the connector's client may read that destination from, including a spelling
@@ -77,8 +83,10 @@ public final class ConnectorSecuritySurface {
      * placeholder.
      */
     public static ConnectorSecuritySurface ofSsrfEndpoints(String... keys) {
-        return new ConnectorSecuritySurface(Arrays.asList(keys), Collections.emptyList(), null,
-                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), Collections.emptyList());
+        // A cached declaration must not change when its provider reuses the caller-owned array.
+        return new ConnectorSecuritySurface(List.copyOf(Arrays.asList(keys)), Collections.emptyList(), null,
+                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), Collections.emptyList(),
+                Collections.emptyMap(), Collections.emptySet());
     }
 
     /**
@@ -90,8 +98,9 @@ public final class ConnectorSecuritySurface {
      * @param keys      the driver_url property names (documented aliases included)
      */
     public static ConnectorSecuritySurface ofJdbcDriverUrls(String flavorKey, String... keys) {
-        return new ConnectorSecuritySurface(Collections.emptyList(), Arrays.asList(keys), flavorKey,
-                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), Collections.emptyList());
+        return new ConnectorSecuritySurface(Collections.emptyList(), List.copyOf(Arrays.asList(keys)), flavorKey,
+                Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), Collections.emptyList(),
+                Collections.emptyMap(), Collections.emptySet());
     }
 
     /**
@@ -134,7 +143,7 @@ public final class ConnectorSecuritySurface {
         merged.addAll(keys);
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
                 Collections.unmodifiableList(merged), sensitiveKeyPrefixes, ssrfEndpointDefaultPorts,
-                mysqlJdbcUrlKeys);
+                mysqlJdbcUrlKeys, ssrfEndpointValueOverrides, commaSeparatedEndpointKeys);
     }
 
     /**
@@ -153,7 +162,8 @@ public final class ConnectorSecuritySurface {
         merged.add(new SensitiveKeyPrefix(prefix,
                 Collections.unmodifiableList(new ArrayList<>(Arrays.asList(markers)))));
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                sensitiveKeys, Collections.unmodifiableList(merged), ssrfEndpointDefaultPorts, mysqlJdbcUrlKeys);
+                sensitiveKeys, Collections.unmodifiableList(merged), ssrfEndpointDefaultPorts, mysqlJdbcUrlKeys,
+                ssrfEndpointValueOverrides, commaSeparatedEndpointKeys);
     }
 
     /** Adds endpoint checks while retaining the existing declarations. */
@@ -162,7 +172,7 @@ public final class ConnectorSecuritySurface {
         endpoints.addAll(Arrays.asList(keys));
         return new ConnectorSecuritySurface(Collections.unmodifiableList(new ArrayList<>(endpoints)),
                 jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey, sensitiveKeys, sensitiveKeyPrefixes,
-                ssrfEndpointDefaultPorts, mysqlJdbcUrlKeys);
+                ssrfEndpointDefaultPorts, mysqlJdbcUrlKeys, ssrfEndpointValueOverrides, commaSeparatedEndpointKeys);
     }
 
     /**
@@ -179,7 +189,46 @@ public final class ConnectorSecuritySurface {
             ports.put(key, defaultPort);
         }
         return new ConnectorSecuritySurface(merged.ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                sensitiveKeys, sensitiveKeyPrefixes, Collections.unmodifiableMap(ports), mysqlJdbcUrlKeys);
+                sensitiveKeys, sensitiveKeyPrefixes, Collections.unmodifiableMap(ports), mysqlJdbcUrlKeys,
+                ssrfEndpointValueOverrides, commaSeparatedEndpointKeys);
+    }
+
+    /**
+     * Declares the effective destinations for one property after the provider selects its active client
+     * configuration. An empty value list makes a saved property dormant; a nonempty list can include derived
+     * targets even when the original property is absent. This replaces only this property's raw value.
+     */
+    public ConnectorSecuritySurface withSsrfEndpointValues(String key, String... values) {
+        ConnectorSecuritySurface merged = withSsrfEndpoints(key);
+        Map<String, List<String>> overrides = new LinkedHashMap<>(ssrfEndpointValueOverrides);
+        overrides.put(key, List.copyOf(Arrays.asList(values)));
+        return new ConnectorSecuritySurface(merged.ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
+                sensitiveKeys, sensitiveKeyPrefixes, ssrfEndpointDefaultPorts, mysqlJdbcUrlKeys,
+                Collections.unmodifiableMap(overrides), commaSeparatedEndpointKeys);
+    }
+
+    /**
+     * Declares properties whose client interprets commas as endpoint separators. Other endpoint values are
+     * single destinations: a comma in an HTTP path or query must not invent another connection target.
+     */
+    public ConnectorSecuritySurface withCommaSeparatedSsrfEndpoints(String... keys) {
+        ConnectorSecuritySurface merged = withSsrfEndpoints(keys);
+        Set<String> lists = new LinkedHashSet<>(commaSeparatedEndpointKeys);
+        lists.addAll(Arrays.asList(keys));
+        return new ConnectorSecuritySurface(merged.ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
+                sensitiveKeys, sensitiveKeyPrefixes, ssrfEndpointDefaultPorts, mysqlJdbcUrlKeys,
+                ssrfEndpointValueOverrides, Collections.unmodifiableSet(lists));
+    }
+
+    /** Effective values to validate; undeclared projections retain the original property value. */
+    public List<String> ssrfEndpointValues(String key, String rawValue) {
+        List<String> projected = ssrfEndpointValueOverrides.get(key);
+        return projected != null ? projected : rawValue == null ? List.of() : List.of(rawValue);
+    }
+
+    /** Whether the client consumes this property as a comma-separated endpoint list. */
+    public boolean isCommaSeparatedSsrfEndpoint(String key) {
+        return commaSeparatedEndpointKeys.contains(key);
     }
 
     /**
@@ -189,7 +238,8 @@ public final class ConnectorSecuritySurface {
      */
     public ConnectorSecuritySurface withMysqlJdbcUrlKeys(String... keys) {
         return new ConnectorSecuritySurface(ssrfEndpointKeys, jdbcDriverUrlKeys, jdbcDriverUrlFlavorKey,
-                sensitiveKeys, sensitiveKeyPrefixes, ssrfEndpointDefaultPorts, List.of(keys));
+                sensitiveKeys, sensitiveKeyPrefixes, ssrfEndpointDefaultPorts, List.of(keys),
+                ssrfEndpointValueOverrides, commaSeparatedEndpointKeys);
     }
 
     /** Client default ports for scheme-less endpoint keys; absent keys require an explicit port. */

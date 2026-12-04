@@ -31,6 +31,100 @@ import java.util.Map;
 public class ConnectorSecuritySurfaceTest {
 
     @Test
+    public void effectiveValuesAreImmutableAndPreservedByEveryBuilder() {
+        String[] values = {"https://service.example"};
+        ConnectorSecuritySurface projected = ConnectorSecuritySurface.ofJdbcDriverUrls("x.type", "x.driver")
+                .withSsrfEndpointValues("x.endpoint", values)
+                .withCommaSeparatedSsrfEndpoints("x.nodes");
+        ConnectorSecuritySurface combined = projected.withSsrfEndpoints(443, "x.endpoint")
+                .withSensitiveKeys("x.password")
+                .withSensitiveKeyPrefix("x.auth.", "token")
+                .withMysqlJdbcUrlKeys("x.jdbc")
+                .withSsrfEndpoints("x.other");
+        values[0] = "changed";
+        Assertions.assertEquals(List.of("https://service.example"),
+                combined.ssrfEndpointValues("x.endpoint", "https://unused.example"));
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> combined.ssrfEndpointValues("x.endpoint", null).clear());
+        Assertions.assertTrue(combined.isCommaSeparatedSsrfEndpoint("x.nodes"));
+        Assertions.assertFalse(combined.isCommaSeparatedSsrfEndpoint("x.endpoint"));
+        Assertions.assertEquals(List.of("x.driver"), combined.jdbcDriverUrlKeys());
+        Assertions.assertEquals("x.type", combined.jdbcDriverUrlFlavorKey());
+        Assertions.assertEquals(List.of("x.jdbc"), combined.mysqlJdbcUrlKeys());
+        Assertions.assertEquals(List.of("x.password"), combined.sensitiveKeys());
+        Assertions.assertTrue(combined.sensitiveKeyPrefixes().get(0).covers("x.auth.token"));
+        Assertions.assertEquals(Map.of("x.endpoint", 443), combined.ssrfEndpointDefaultPorts());
+        Assertions.assertFalse(projected.ssrfEndpointKeys().contains("x.other"));
+    }
+
+    @Test
+    public void projectionCanSuppressSavedValuesOrIntroduceDerivedTargets() {
+        ConnectorSecuritySurface original = ConnectorSecuritySurface.ofSsrfEndpoints("x.endpoint");
+        ConnectorSecuritySurface dormant = original.withSsrfEndpointValues("x.endpoint");
+        ConnectorSecuritySurface active = dormant.withSsrfEndpointValues("x.endpoint", "https://active.example")
+                .withSsrfEndpointValues("x.derived", "https://derived.example");
+        Assertions.assertEquals(List.of(), dormant.ssrfEndpointValues("x.endpoint", "https://saved.example"));
+        Assertions.assertEquals(List.of("https://saved.example"),
+                original.ssrfEndpointValues("x.endpoint", "https://saved.example"));
+        Assertions.assertEquals(List.of("https://active.example"), active.ssrfEndpointValues("x.endpoint", null));
+        Assertions.assertEquals(List.of("https://derived.example"), active.ssrfEndpointValues("x.derived", null));
+        Assertions.assertEquals(List.of("x.endpoint", "x.derived"), active.ssrfEndpointKeys());
+        Assertions.assertEquals(List.of(), original.ssrfEndpointValues("x.endpoint", null));
+        Assertions.assertTrue(ConnectorSecuritySurface.EMPTY.ssrfEndpointKeys().isEmpty());
+    }
+
+    @Test
+    public void laterProjectionKeepsExistingMysqlAndSecretDeclarations() {
+        ConnectorSecuritySurface surface = ConnectorSecuritySurface.ofJdbcDriverUrls("x.type", "x.driver")
+                .withMysqlJdbcUrlKeys("x.jdbc")
+                .withSensitiveKeys("x.password")
+                .withSensitiveKeyPrefix("x.auth.")
+                .withSsrfEndpoints(443, "x.endpoint")
+                .withSsrfEndpointValues("x.endpoint", "https://service.example")
+                .withCommaSeparatedSsrfEndpoints("x.nodes");
+        Assertions.assertEquals(List.of("x.jdbc"), surface.mysqlJdbcUrlKeys());
+        Assertions.assertEquals(List.of("x.driver"), surface.jdbcDriverUrlKeys());
+        Assertions.assertEquals("x.type", surface.jdbcDriverUrlFlavorKey());
+        Assertions.assertEquals(List.of("x.password"), surface.sensitiveKeys());
+        Assertions.assertTrue(surface.sensitiveKeyPrefixes().get(0).covers("x.auth.password"));
+        Assertions.assertEquals(Map.of("x.endpoint", 443), surface.ssrfEndpointDefaultPorts());
+    }
+
+    @Test
+    public void endpointAndDriverDeclarationsSnapshotCallerArrays() {
+        String[] keys = {"x.endpoint"};
+        ConnectorSecuritySurface endpoints = ConnectorSecuritySurface.ofSsrfEndpoints(keys);
+        ConnectorSecuritySurface drivers = ConnectorSecuritySurface.ofJdbcDriverUrls("x.type", keys);
+        keys[0] = "changed";
+        Assertions.assertEquals(List.of("x.endpoint"), endpoints.ssrfEndpointKeys());
+        Assertions.assertEquals(List.of("x.endpoint"), drivers.jdbcDriverUrlKeys());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> endpoints.ssrfEndpointKeys().clear());
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> drivers.jdbcDriverUrlKeys().clear());
+    }
+
+    @Test
+    public void configurationAwareDefaultDoesNotCreateConnector() {
+        ConnectorSecuritySurface declared = ConnectorSecuritySurface.ofSsrfEndpoints("x.endpoint");
+        ConnectorProvider provider = new ConnectorProvider() {
+            @Override
+            public String getType() {
+                return "fixture";
+            }
+
+            @Override
+            public Connector create(Map<String, String> properties, ConnectorContext context) {
+                throw new AssertionError("Security declarations must not initialize a connector");
+            }
+
+            @Override
+            public ConnectorSecuritySurface securitySurface() {
+                return declared;
+            }
+        };
+        Assertions.assertSame(declared, provider.securitySurface(Map.of("x.endpoint", "https://service.example")));
+    }
+
+    @Test
     public void mysqlJdbcUrlKeysAreOrderedAndImmutable() {
         String[] keys = {"x.url", "x.legacy_url"};
         ConnectorSecuritySurface original = ConnectorSecuritySurface.ofJdbcDriverUrls("x.type", "x.driver_url");
