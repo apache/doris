@@ -19,9 +19,11 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.MetricsReporter;
@@ -31,6 +33,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -39,6 +43,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Stream;
 
 class DeltaLakeCtasRollbackTest {
@@ -47,6 +52,19 @@ class DeltaLakeCtasRollbackTest {
 
     private Connector connector;
     private Path table;
+
+    private record Request(ConnectorTableHandle getTableHandle, List<ConnectorColumn> getColumns,
+            String getBoundWriteMetadataIdentity) implements ConnectorWriteHandle {
+        @Override
+        public boolean isOverwrite() {
+            return false;
+        }
+
+        @Override
+        public Map<String, String> getStaticPartitionSpec() {
+            return Map.of();
+        }
+    }
 
     @BeforeEach
     void setup() throws Exception {
@@ -81,6 +99,70 @@ class DeltaLakeCtasRollbackTest {
         Assertions.assertInstanceOf(DeltaLakeCreatedTable.class, original);
         rollback(original);
         Assertions.assertFalse(Files.exists(table));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "name", "id"})
+    void receiptMatchesTheCommittedV0AndNeedsNeitherStorageNorStatementScope(String mapping) throws Exception {
+        var session = new TestingConnectorSession("create");
+        try (var metadata = connector.getMetadata(session)) {
+            metadata.createTable(session, DeltaLakeDdlTest.table("table").properties(Map.of(
+                    "delta.columnMapping.mode", mapping, "delta.enableInCommitTimestamps", "true",
+                    "delta.enableRowTracking", "true")).build());
+            var receipt = metadata.getTableHandleForDdl(session, "db", "table").orElseThrow();
+            var writes = connector.getWritePlanProvider();
+            var binding = new TestingConnectorSession("bind");
+            var handle = metadata.getTableHandle(binding, "db", "table").orElseThrow();
+            String actual = writes.getWriteMetadataIdentity(binding, handle);
+            Assertions.assertEquals(actual,
+                    writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), receipt));
+            Path moved = warehouse.resolve("unavailable");
+            Files.move(table, moved);
+            try {
+                Assertions.assertEquals(actual,
+                        writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), receipt));
+            } finally {
+                Files.move(moved, table);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void expectedIdentityRejectsReplacementOrAppendAndRollbackRetainsTheChangedTarget(boolean append)
+            throws Exception {
+        var created = create("create");
+        var writes = connector.getWritePlanProvider();
+        String expected = writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), created);
+        if (append) {
+            Files.writeString(table.resolve("foreign.parquet"), "other writer");
+            Files.writeString(table.resolve("_delta_log/00000000000000000001.json"),
+                    "{\"add\":{\"path\":\"foreign.parquet\",\"size\":12,\"modificationTime\":1,"
+                            + "\"partitionValues\":{},\"dataChange\":true}}\n");
+        } else {
+            Files.move(table, warehouse.resolve("original"));
+            create("replacement");
+        }
+        Path protectedLog = table.resolve("_delta_log/" + (append
+                ? "00000000000000000001.json" : "00000000000000000000.json"));
+        byte[] originalBytes = Files.readAllBytes(protectedLog);
+        var session = new TestingConnectorSession("bind");
+        try (var metadata = connector.getMetadata(session)) {
+            var handle = metadata.getTableHandle(session, "db", "table").orElseThrow();
+            Assertions.assertNotEquals(expected, writes.getWriteMetadataIdentity(session, handle));
+            var request = new Request(handle, writes.getWriteColumns(session, handle, Optional.empty()).orElseThrow(),
+                    expected);
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> writes.planWrite(session, request));
+            Assertions.assertTrue(failure.getMessage().contains("write metadata changed after binding"),
+                    failure::getMessage);
+        }
+        Assertions.assertThrows(DorisConnectorException.class, () -> rollback(created));
+        Assertions.assertArrayEquals(originalBytes, Files.readAllBytes(protectedLog));
+        Assertions.assertFalse(Files.exists(table.resolve("_delta_log/00000000000000000002.json")));
+        if (append) {
+            Assertions.assertEquals("other writer", Files.readString(table.resolve("foreign.parquet")));
+        }
     }
 
     @Test

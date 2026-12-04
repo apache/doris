@@ -28,6 +28,15 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 class TestingConnectorSession implements ConnectorSession {
+    static TestingConnectorSession receiptSession() {
+        return new TestingConnectorSession("receipt") {
+            @Override
+            public ConnectorStatementScope getStatementScope() {
+                throw new AssertionError("A creation receipt must not access statement scope");
+            }
+        };
+    }
+
     private final String queryId;
     private final Map<String, String> properties;
     private final String timeZone;

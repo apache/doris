@@ -83,9 +83,9 @@ class CreateTableCommandTest {
         CreateTableInfo info = command.getCreateTableInfo();
         Env env = Mockito.mock(Env.class);
         Mockito.when(env.createTable(info)).thenAnswer(invocation -> {
-            info.getCtasRollbackRegistrar().accept(() -> {
+            info.getCtasCreationRegistrar().accept(new CreateTableInfo.CtasCreation(() -> {
                 throw new IllegalStateException("retaining target table");
-            });
+            }, Optional.empty()));
             return false;
         });
         var insertFailure = new AnalysisException("INSERT planning failed");

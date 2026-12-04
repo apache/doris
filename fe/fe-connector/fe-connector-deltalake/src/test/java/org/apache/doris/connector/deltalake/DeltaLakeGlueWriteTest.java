@@ -39,6 +39,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -418,6 +420,55 @@ class DeltaLakeGlueWriteTest {
                     () -> DeltaLakeWriterFeatureCheck.check("db.t", DeltaLakeCatalogType.GLUE, 7,
                             Set.of("catalogManaged"), false, Stream.empty()));
             Assertions.assertTrue(failure.getMessage().contains("catalogManaged"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"replacement", "append", "path"})
+    void creationIdentityMatchesV0AndProtectsTheChangedTarget(String change) throws Exception {
+        try (var connector = connect(); var metadata = connector.getMetadata(null)) {
+            metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
+            var receipt = metadata.getTableHandleForDdl(null, "db", "t").orElseThrow();
+            var writes = connector.getWritePlanProvider();
+            int before = calls.size();
+            String expected = writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), receipt);
+            Assertions.assertEquals(before, calls.size(), "Receipt identity performed Glue IO");
+            var initial = new TestingConnectorSession("initial");
+            var original = metadata.getTableHandle(initial, "db", "t").orElseThrow();
+            Assertions.assertEquals(expected, writes.getWriteMetadataIdentity(initial, original));
+            Path root = warehouse.resolve("db/t");
+            if ("append".equals(change)) {
+                write(connector, 1, false);
+            } else if ("replacement".equals(change)) {
+                Files.move(root, warehouse.resolve("original"));
+                tables.remove("t");
+                metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
+            } else {
+                Path moved = warehouse.resolve("new-location");
+                Files.createDirectories(moved.resolve("_delta_log"));
+                Files.copy(root.resolve(V0), moved.resolve(V0));
+                ((ObjectNode) tables.get("t").get("StorageDescriptor")).put("Location", moved.toUri().toString());
+                root = moved;
+            }
+            var protectedLog = root.resolve("append".equals(change)
+                    ? "_delta_log/00000000000000000001.json" : V0);
+            byte[] protectedBytes = Files.readAllBytes(protectedLog);
+            var binding = new TestingConnectorSession("bind");
+            var current = metadata.getTableHandle(binding, "db", "t").orElseThrow();
+            Assertions.assertNotEquals(expected, writes.getWriteMetadataIdentity(binding, current));
+            var bound = new WriteRequest(current,
+                    writes.getWriteColumns(binding, current, Optional.empty()).orElseThrow(), expected, false);
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> writes.planWrite(binding, bound));
+            Assertions.assertTrue(failure.getMessage().contains("write metadata changed after binding"),
+                    failure::getMessage);
+            Assertions.assertThrows(DorisConnectorException.class, () -> metadata.dropTable(null, receipt));
+            Assertions.assertTrue(tables.containsKey("t"));
+            Assertions.assertArrayEquals(protectedBytes, Files.readAllBytes(protectedLog));
+            Assertions.assertTrue(requests("DeleteTable").isEmpty());
+            if ("append".equals(change)) {
+                Assertions.assertTrue(Files.isRegularFile(root.resolve("part-00000-a-b-c-d-1.c000.snappy.parquet")));
+            }
         }
     }
 

@@ -24,4 +24,10 @@ interface DeltaLakeCreation extends ConnectorTableHandle {
     String database();
 
     String table();
+
+    DeltaLakeTableReference reference();
+
+    String id();
+
+    String writeFingerprint();
 }

@@ -35,6 +35,7 @@ import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNetworkAddress;
 
+import com.google.common.hash.Hashing;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.StringType;
@@ -145,12 +146,25 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
 
     @Override
     public String getWriteMetadataIdentity(ConnectorSession session, ConnectorTableHandle handle) {
+        if (handle instanceof DeltaLakeCreation created) {
+            return identity(created.id(), 0, created.writeFingerprint(), created.reference());
+        }
         Snapshot snapshot = pinnedSnapshot(session, (DeltaLakeTableHandle) handle, runtime, cache);
-        return identity(snapshot, DeltaKernelCompat.writeFingerprint(snapshot));
+        return identity(DeltaKernelCompat.tableId(snapshot), snapshot.getVersion(),
+                DeltaKernelCompat.writeFingerprint(snapshot), ((DeltaLakeTableHandle) handle).reference());
     }
 
-    private static String identity(Snapshot snapshot, String fingerprint) {
-        return DeltaKernelCompat.tableId(snapshot) + ":" + snapshot.getVersion() + ":" + fingerprint;
+    private static String identity(String id, long version, String fingerprint, DeltaLakeTableReference reference) {
+        Path path = new Path(reference.path);
+        if ("s3a".equalsIgnoreCase(path.toUri().getScheme())) {
+            path = new Path("s3", path.toUri().getAuthority(), path.toUri().getPath());
+        }
+        byte[] location = new Path(path.toUri().normalize()).toString().getBytes(StandardCharsets.UTF_8);
+        byte[] registration = (reference.registrationId == null ? "" : reference.registrationId)
+                .getBytes(StandardCharsets.UTF_8);
+        String target = Hashing.sha256().newHasher().putInt(location.length).putBytes(location)
+                .putInt(registration.length).putBytes(registration).putBoolean(reference.managed).hash().toString();
+        return id + ":" + version + ":" + fingerprint + ":" + target;
     }
 
     @Override
@@ -175,7 +189,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             if (current.getVersion() != table.getVersion()) {
                 cache.invalidateTable(table.getDatabase(), table.getTable());
             }
-            if (!identity(base, fingerprint).equals(handle.getBoundWriteMetadataIdentity())
+            if (!identity(DeltaKernelCompat.tableId(base), base.getVersion(), fingerprint, table.reference())
+                    .equals(handle.getBoundWriteMetadataIdentity())
                     || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(current))) {
                 throw new DorisConnectorException(
                         "Delta Lake write metadata changed after binding; retry the statement");

@@ -157,13 +157,16 @@ final class DeltaKernelCompat {
     private static final int MAX_ALTER_RETRIES = 3;
     private static final Pattern INVALID_UNMAPPED_NAME = Pattern.compile("[\\p{javaWhitespace},;{}()=]");
 
-    static String createTable(Engine engine, String tablePath, StructType schema, DataLayoutSpec layout,
+    record CreateResult(String id, String writeFingerprint) {
+    }
+
+    static CreateResult createTable(Engine engine, String tablePath, StructType schema, DataLayoutSpec layout,
             Map<String, String> properties, String description) {
         return createTable(engine, tablePath, TableManager.buildCreateTableTransaction(tablePath, schema, ENGINE_INFO),
                 layout, properties, description, DeltaLakeCatalogType.FILESYSTEM);
     }
 
-    static String createTable(Engine engine, String tablePath, CreateTableTransactionBuilder builder,
+    static CreateResult createTable(Engine engine, String tablePath, CreateTableTransactionBuilder builder,
             DataLayoutSpec layout, Map<String, String> properties, String description, DeltaLakeCatalogType catalog) {
         TransactionImpl transaction = (TransactionImpl) builder.withDataLayoutSpec(layout)
                 .withTableProperties(properties).withMaxRetries(0).build(engine);
@@ -171,7 +174,8 @@ final class DeltaKernelCompat {
         validateDdl(tablePath, transaction.getProtocol(), metadata, catalog);
         try {
             commitDdl(engine, transaction);
-            return metadata.getId();
+            Metadata committed = preparedMetadata(transaction, null);
+            return new CreateResult(committed.getId(), writeFingerprint(committed, transaction.getProtocol()));
         } catch (MaxCommitRetryLimitReachedException e) {
             if (!versionConflict(e)) {
                 throw e;
@@ -370,11 +374,14 @@ final class DeltaKernelCompat {
     }
 
     static String writeFingerprint(Snapshot snapshot) {
-        Protocol protocol = snapshot.getProtocol();
+        return writeFingerprint(snapshot.getMetadata(), snapshot.getProtocol());
+    }
+
+    private static String writeFingerprint(Metadata metadata, Protocol protocol) {
         try {
-            byte[] contract = WRITE_METADATA_JSON.writeValueAsBytes(List.of(tableId(snapshot),
-                    snapshot.getMetadata().getSchemaString(), snapshot.getPartitionColumnNames(),
-                    new TreeMap<>(snapshot.getTableProperties()), protocol.getMinReaderVersion(),
+            byte[] contract = WRITE_METADATA_JSON.writeValueAsBytes(List.of(metadata.getId(),
+                    metadata.getSchemaString(), VectorUtils.toJavaList(metadata.getPartitionColumns()),
+                    new TreeMap<>(metadata.getConfiguration()), protocol.getMinReaderVersion(),
                     protocol.getMinWriterVersion(), new TreeSet<>(protocol.getReaderFeatures()),
                     new TreeSet<>(protocol.getWriterFeatures())));
             return Hashing.sha256().hashBytes(contract).toString();

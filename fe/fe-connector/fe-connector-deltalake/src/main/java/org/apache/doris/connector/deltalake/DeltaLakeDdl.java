@@ -58,7 +58,7 @@ final class DeltaLakeDdl {
     private DeltaLakeDdl() {
     }
 
-    static String createTable(Engine engine, String path, ConnectorCreateTableRequest request) {
+    static DeltaKernelCompat.CreateResult createTable(Engine engine, String path, ConnectorCreateTableRequest request) {
         CreateSpec spec = createSpec(request, false);
         return DeltaKernelCompat.createTable(engine, path, spec.schema(), spec.layout(), spec.properties(),
                 request.getComment());

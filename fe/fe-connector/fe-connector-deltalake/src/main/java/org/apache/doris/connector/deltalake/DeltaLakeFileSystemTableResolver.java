@@ -131,8 +131,9 @@ final class DeltaLakeFileSystemTableResolver implements DeltaLakeTableResolver {
         DeltaLakeCreateDirectories create = new DeltaLakeCreateDirectories(engine, fileIO, table);
         try {
             String path = fileIO.resolvePath(table.toString());
-            String id = DeltaLakeDdl.createTable(create, path, request);
-            return Optional.of(new DeltaLakeCreatedTable(request.getDbName(), request.getTableName(), path, id));
+            var result = DeltaLakeDdl.createTable(create, path, request);
+            return Optional.of(new DeltaLakeCreatedTable(request.getDbName(), request.getTableName(),
+                    DeltaLakeTableReference.filesystem(path), result.id(), result.writeFingerprint()));
         } catch (TableAlreadyExistsException e) {
             if (!request.isIfNotExists()) {
                 throw new DorisConnectorException("Delta Lake table already exists: " + table, e);

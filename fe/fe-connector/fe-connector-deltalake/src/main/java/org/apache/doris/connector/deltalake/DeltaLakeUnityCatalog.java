@@ -158,9 +158,10 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
             }
             var builder = managedTables.buildCreateTableTransaction(id, path, spec.schema(),
                     DeltaKernelCompat.ENGINE_INFO, new UCTableIdentifier(catalog, db, table));
-            String deltaId = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), properties,
+            var result = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), properties,
                     request.getComment(), DeltaLakeCatalogType.UC);
-            return Optional.of(new Creation(db, table, id, deltaId));
+            return Optional.of(new Creation(db, table, new DeltaLakeTableReference(path, id, true),
+                    result.id(), result.writeFingerprint()));
         }
         return Optional.of(createExternal(configured, request, spec, locations.get(0)));
     }
@@ -239,7 +240,7 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
             }
         }
         var builder = TableManager.buildCreateTableTransaction(path, spec.schema(), DeltaKernelCompat.ENGINE_INFO);
-        String deltaId = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), spec.properties(),
+        var created = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), spec.properties(),
                 request.getComment(), DeltaLakeCatalogType.FILESYSTEM);
         String db = request.getDbName();
         String table = request.getTableName();
@@ -269,7 +270,8 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
                 column.put("comment", field.path("metadata").path("comment").asText(""));
             }
             JsonNode result = request("tables", body, false);
-            return new Creation(db, table, required(result, "table_id"), deltaId);
+            return new Creation(db, table, new DeltaLakeTableReference(path, required(result, "table_id"), false),
+                    created.id(), created.writeFingerprint());
         } catch (UcHttpException failure) {
             // A timeout or an ambiguous server/registration response may have registered v0.
             // Restore only a local pristine log after a definitive denial.
@@ -277,7 +279,8 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
                 try {
                     // A concurrent registration of this location may already point to our v0.
                     if (failure.status != 409 || !registrationUsesLocation(db, table, path)) {
-                        new DeltaLakeCreatedTable(db, table, path, deltaId).rollback(engine, true);
+                        new DeltaLakeCreatedTable(db, table, DeltaLakeTableReference.filesystem(path),
+                                created.id(), created.writeFingerprint()).rollback(engine, true);
                     }
                 } catch (IOException | RuntimeException cleanup) {
                     failure.addSuppressed(cleanup);
@@ -292,7 +295,8 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         return entry != null && new Path(required(entry, "storage_location")).equals(new Path(path));
     }
 
-    private record Creation(String database, String table, String registrationId, String deltaId)
+    private record Creation(String database, String table, DeltaLakeTableReference reference,
+            String id, String writeFingerprint)
             implements DeltaLakeCreation {
     }
 
@@ -310,12 +314,12 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
             return;
         }
         DeltaLakeTableReference reference = current.get();
-        if (!created.registrationId().equals(reference.registrationId)) {
+        if (!created.reference().registrationId.equals(reference.registrationId)) {
             throw new DorisConnectorException("Retaining the replacement Unity Catalog table");
         }
         Snapshot snapshot = reference.load(engine(reference, engine), this, receipt.database(), receipt.table(),
                 Optional.empty());
-        if (!created.deltaId().equals(DeltaKernelCompat.tableId(snapshot)) || snapshot.getVersion() != 0
+        if (!created.id().equals(DeltaKernelCompat.tableId(snapshot)) || snapshot.getVersion() != 0
                 || !isLocal(reference.path)) {
             throw new DorisConnectorException("Retaining Unity Catalog CTAS table whose pristine v0 cannot be proved");
         }

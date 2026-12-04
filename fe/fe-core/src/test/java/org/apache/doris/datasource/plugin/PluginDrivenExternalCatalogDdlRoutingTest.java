@@ -49,6 +49,7 @@ import org.apache.doris.connector.spi.ddl.DropRefChange;
 import org.apache.doris.connector.spi.ddl.PartitionFieldChange;
 import org.apache.doris.connector.spi.ddl.TagChange;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalRowCountCache;
@@ -933,17 +934,75 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
         Mockito.when(info.getDbName()).thenReturn("db1");
         Mockito.when(info.getTableName()).thenReturn("t1");
-        AtomicReference<Runnable> rollback = new AtomicReference<>();
-        Mockito.when(info.getCtasRollbackRegistrar()).thenReturn(rollback::set);
+        AtomicReference<CreateTableInfo.CtasCreation> creation = new AtomicReference<>();
+        Mockito.when(info.getCtasCreationRegistrar()).thenReturn(creation::set);
         ConnectorTableHandle original = Mockito.mock(ConnectorTableHandle.class);
         Mockito.doReturn(Optional.of(original)).when(metadata).getTableHandleForDdl(session, "DB1", "t1");
         Assertions.assertFalse(catalog.createTable(info));
         // A normal name lookup now binds a different handle; compensation retains CREATE's receipt.
         ConnectorTableHandle replacement = Mockito.mock(ConnectorTableHandle.class);
         Mockito.doReturn(Optional.of(replacement)).when(metadata).getTableHandleForDdl(session, "DB1", "t1");
-        rollback.get().run();
+        creation.get().rollback().run();
         Mockito.verify(metadata).dropTable(session, original);
         Mockito.verify(metadata, Mockito.never()).dropTable(session, replacement);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"identity", "null", "no-provider", "identity-failure", "log-failure"})
+    void ctasPublishesRollbackBeforeExtractingIdentityAndPersisting(String outcome) throws Exception {
+        var db = mockExternalDatabase();
+        Mockito.when(db.getRemoteName()).thenReturn("DB1");
+        catalog.dbNullableResult = db;
+        catalog.dbForReplayResult = Optional.of(mockExternalDatabase());
+        var info = Mockito.mock(CreateTableInfo.class);
+        Mockito.when(info.getDbName()).thenReturn("db1");
+        Mockito.when(info.getTableName()).thenReturn("t1");
+        var creation = new AtomicReference<CreateTableInfo.CtasCreation>();
+        Mockito.when(info.getCtasCreationRegistrar()).thenReturn(creation::set);
+        var receipt = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.doReturn(Optional.of(receipt)).when(metadata).getTableHandleForDdl(session, "DB1", "t1");
+        var provider = Mockito.mock(ConnectorWritePlanProvider.class);
+        Mockito.when(connector.getWritePlanProvider(receipt)).thenAnswer(call -> {
+            Assertions.assertSame(connector.getClass().getClassLoader(),
+                    Thread.currentThread().getContextClassLoader());
+            return "no-provider".equals(outcome) ? null : provider;
+        });
+        Mockito.when(provider.getWriteMetadataIdentity(session, receipt)).thenAnswer(call -> {
+            Assertions.assertNotNull(creation.get());
+            Assertions.assertNotNull(creation.get().rollback());
+            Assertions.assertTrue(creation.get().expectedWriteMetadataIdentity().isEmpty());
+            Assertions.assertSame(provider.getClass().getClassLoader(),
+                    Thread.currentThread().getContextClassLoader());
+            if ("identity-failure".equals(outcome)) {
+                throw new DorisConnectorException("identity extraction failed");
+            }
+            return "null".equals(outcome) ? null : "created-identity";
+        });
+        if ("log-failure".equals(outcome)) {
+            Mockito.doThrow(new IllegalStateException("log failed"))
+                    .when(mockEditLog).logCreateTable(Mockito.any());
+        }
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        ClassLoader caller = new ClassLoader(previous) { };
+        try {
+            Thread.currentThread().setContextClassLoader(caller);
+            if (outcome.endsWith("failure")) {
+                Assertions.assertThrows(RuntimeException.class, () -> catalog.createTable(info));
+            } else {
+                Assertions.assertFalse(catalog.createTable(info));
+            }
+            Assertions.assertSame(caller, Thread.currentThread().getContextClassLoader());
+        } finally {
+            Thread.currentThread().setContextClassLoader(previous);
+        }
+        Assertions.assertNotNull(creation.get());
+        if ("identity".equals(outcome) || "log-failure".equals(outcome)) {
+            Assertions.assertEquals(Optional.of("created-identity"), creation.get().expectedWriteMetadataIdentity());
+        } else {
+            Assertions.assertTrue(creation.get().expectedWriteMetadataIdentity().isEmpty());
+        }
+        creation.get().rollback().run();
+        Mockito.verify(metadata).dropTable(session, receipt);
     }
 
     @Test

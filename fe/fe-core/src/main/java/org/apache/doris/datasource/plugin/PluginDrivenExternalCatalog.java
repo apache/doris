@@ -757,7 +757,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             validateCreateTableProperties(createTableInfo);
         }
         makeSureInitialized();
-        boolean ctas = createTableInfo.getCtasRollbackRegistrar() != null;
+        boolean ctas = createTableInfo.getCtasCreationRegistrar() != null;
         ConnectorSession session = ctas ? buildCrossStatementSession() : buildConnectorSession();
         try {
             return createTableInScope(createTableInfo, session);
@@ -814,12 +814,12 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             }
             throw new DdlException(e.getMessage(), e);
         }
-        if (createTableInfo.getCtasRollbackRegistrar() != null) {
+        if (createTableInfo.getCtasCreationRegistrar() != null) {
             // Capture the connector's original DDL handle while this CREATE metadata instance still
             // owns its receipt. The nested INSERT can replace the active statement scope.
             Optional<ConnectorTableHandle> created = metadata.getTableHandleForDdl(session, db.getRemoteName(),
                     createTableInfo.getTableName());
-            createTableInfo.getCtasRollbackRegistrar().accept(() -> {
+            Runnable rollback = () -> {
                 ConnectorTableHandle target = created.orElseThrow(
                         () -> new DorisConnectorException("Cannot prove ownership of the failed CTAS table"));
                 ConnectorSession cleanup = buildCrossStatementSession();
@@ -829,7 +829,21 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 } finally {
                     cleanup.getStatementScope().closeAll();
                 }
-            });
+            };
+            // Publish ownership before identity extraction or persistence can fail after CREATE succeeded.
+            createTableInfo.getCtasCreationRegistrar().accept(
+                    new CreateTableInfo.CtasCreation(rollback, Optional.empty()));
+            String expectedIdentity = null;
+            if (created.isPresent()) {
+                var provider = PluginDrivenExternalTable.withPluginContextClassLoader(connector,
+                        () -> connector.getWritePlanProvider(created.get()));
+                if (provider != null) {
+                    expectedIdentity = PluginDrivenExternalTable.withPluginContextClassLoader(provider,
+                            () -> provider.getWriteMetadataIdentity(session, created.get()));
+                }
+            }
+            createTableInfo.getCtasCreationRegistrar().accept(
+                    new CreateTableInfo.CtasCreation(rollback, Optional.ofNullable(expectedIdentity)));
         }
         org.apache.doris.persist.CreateTableInfo persistInfo =
                 new org.apache.doris.persist.CreateTableInfo(

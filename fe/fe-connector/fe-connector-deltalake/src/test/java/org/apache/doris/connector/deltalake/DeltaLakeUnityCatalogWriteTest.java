@@ -245,6 +245,72 @@ class DeltaLakeUnityCatalogWriteTest {
         return new DeltaLakeUnityCatalog(properties, new Configuration(), new RecordingConnectorContext());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void creationIdentityMatchesManagedAndExternalV0AndRejectsAnAppendBeforeBinding(boolean catalogManaged)
+            throws Exception {
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
+                var metadata = connector.getMetadata(null)) {
+            var request = DeltaLakeDdlTest.table("t");
+            if (!catalogManaged) {
+                request.properties(Map.of("location", location));
+            }
+            metadata.createTable(null, request.build());
+            var receipt = (DeltaLakeCreation) metadata.getTableHandleForDdl(null, "db", "t").orElseThrow();
+            Assertions.assertEquals(catalogManaged, receipt.reference().managed);
+            Assertions.assertEquals(tableId, receipt.reference().registrationId);
+            var writes = connector.getWritePlanProvider();
+            int before = requests.size();
+            String expected = writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), receipt);
+            Assertions.assertEquals(before, requests.size(), "Receipt identity performed catalog IO");
+            var initial = new TestingConnectorSession("initial");
+            var handle = metadata.getTableHandle(initial, "db", "t").orElseThrow();
+            Assertions.assertEquals(expected, writes.getWriteMetadataIdentity(initial, handle));
+            appendManaged(connector, 1, false, false);
+            var binding = new TestingConnectorSession("bind");
+            var changed = metadata.getTableHandle(binding, "db", "t").orElseThrow();
+            Assertions.assertEquals(1, ((DeltaLakeTableHandle) changed).getVersion());
+            Assertions.assertNotEquals(expected, writes.getWriteMetadataIdentity(binding, changed));
+            var bound = new WriteRequest(changed,
+                    writes.getWriteColumns(binding, changed, Optional.empty()).orElseThrow(), expected);
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> writes.planWrite(binding, bound));
+            Assertions.assertTrue(failure.getMessage().contains("write metadata changed after binding"),
+                    failure::getMessage);
+            Assertions.assertThrows(DorisConnectorException.class, () -> metadata.dropTable(null, receipt));
+            Assertions.assertTrue(registered.get());
+            Assertions.assertTrue(Files.isRegularFile(
+                    warehouse.resolve("table/part-00000-a-b-c-d-1.c000.snappy.parquet")));
+        }
+    }
+
+    @Test
+    void creationIdentityRejectsAReplacementRegistrationAtTheSameDeltaLocation() throws Exception {
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
+                var metadata = connector.getMetadata(null)) {
+            metadata.createTable(null, DeltaLakeDdlTest.table("t").properties(Map.of("location", location)).build());
+            var receipt = metadata.getTableHandleForDdl(null, "db", "t").orElseThrow();
+            var writes = connector.getWritePlanProvider();
+            String expected = writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), receipt);
+            byte[] v0 = Files.readAllBytes(logFile(0));
+            tableId = "replacement-registration";
+            var binding = new TestingConnectorSession("replacement");
+            var handle = metadata.getTableHandle(binding, "db", "t").orElseThrow();
+            Assertions.assertNotEquals(expected, writes.getWriteMetadataIdentity(binding, handle));
+            var bound = new WriteRequest(handle,
+                    writes.getWriteColumns(binding, handle, Optional.empty()).orElseThrow(), expected);
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> writes.planWrite(binding, bound));
+            Assertions.assertTrue(failure.getMessage().contains("write metadata changed after binding"),
+                    failure::getMessage);
+            Assertions.assertThrows(DorisConnectorException.class, () -> metadata.dropTable(null, receipt));
+            Assertions.assertTrue(registered.get());
+            Assertions.assertArrayEquals(v0, Files.readAllBytes(logFile(0)));
+            Assertions.assertFalse(Files.exists(logFile(1)));
+            Assertions.assertFalse(requests.contains("DELETE tables/main.db.t"));
+        }
+    }
+
     @Test
     void readAndWriteGrantsDoNotShareClientKeysOrPermitReadMutations() throws Exception {
         var credentials = Map.of("AWS_ACCESS_KEY", "id", "AWS_SECRET_KEY", "test", "AWS_TOKEN", "token");

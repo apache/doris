@@ -46,7 +46,8 @@ import java.util.UUID;
 import java.util.stream.Stream;
 
 /** Receipt for the v0 written by this CREATE; independent of the nested INSERT statement's scope. */
-record DeltaLakeCreatedTable(String database, String table, String path, String id) implements DeltaLakeCreation {
+record DeltaLakeCreatedTable(String database, String table, DeltaLakeTableReference reference,
+        String id, String writeFingerprint) implements DeltaLakeCreation {
     private static final Logger LOG = LogManager.getLogger(DeltaLakeCreatedTable.class);
     private static final String ZERO = "00000000000000000000";
     private static final String JSON = ZERO + ".json";
@@ -54,11 +55,16 @@ record DeltaLakeCreatedTable(String database, String table, String path, String 
             "." + ZERO + ".crc.crc");
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
+    String path() {
+        return reference.path;
+    }
+
     void rollback(Engine engine) throws IOException {
         rollback(engine, false);
     }
 
     void rollback(Engine engine, boolean preserveDirectory) throws IOException {
+        String path = path();
         URI uri = URI.create(path);
         if (!"file".equalsIgnoreCase(uri.getScheme())) {
             throw retained("storage does not support guarded local metadata cleanup");
@@ -241,6 +247,6 @@ record DeltaLakeCreatedTable(String database, String table, String path, String 
     }
 
     private DorisConnectorException retained(String reason) {
-        return new DorisConnectorException("Retaining failed CTAS table " + path + ": " + reason);
+        return new DorisConnectorException("Retaining failed CTAS table " + path() + ": " + reason);
     }
 }

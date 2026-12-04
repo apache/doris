@@ -143,7 +143,11 @@ public class CreateTableInfo {
     private String dbName;
     private String tableName;
     private List<IndexDefinition> indexes;
-    private Consumer<Runnable> ctasRollbackRegistrar;
+    private Consumer<CtasCreation> ctasCreationRegistrar;
+
+    /** CREATE ownership and optional write identity retained across the nested INSERT's planning attempts. */
+    public record CtasCreation(Runnable rollback, Optional<String> expectedWriteMetadataIdentity) {
+    }
 
     private List<String> ctasColumns;
     private String engineName;
@@ -353,12 +357,12 @@ public class CreateTableInfo {
         this.keysType = keysType;
     }
 
-    public void setCtasRollbackRegistrar(Consumer<Runnable> registrar) {
-        ctasRollbackRegistrar = registrar;
+    public void setCtasCreationRegistrar(Consumer<CtasCreation> registrar) {
+        ctasCreationRegistrar = registrar;
     }
 
-    public Consumer<Runnable> getCtasRollbackRegistrar() {
-        return ctasRollbackRegistrar;
+    public Consumer<CtasCreation> getCtasCreationRegistrar() {
+        return ctasCreationRegistrar;
     }
 
     public void setCtasColumns(List<String> ctasColumns) {

@@ -142,6 +142,31 @@ class DeltaLakeWritePlanProviderTest {
                 Optional.empty());
     }
 
+    @Test
+    void creationIdentityNormalizesLocationsAndIncludesEveryTargetCoordinate() {
+        var writes = connector.getWritePlanProvider();
+        var reference = new DeltaLakeTableReference("s3a://bucket/a//b/../table/", "registration", false);
+        var receipt = new DeltaLakeCreatedTable("db", "t", reference, "uuid", "fingerprint");
+        String identity = writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), receipt);
+        var canonical = new DeltaLakeCreatedTable("db", "t",
+                new DeltaLakeTableReference("s3://bucket/a/table", "registration", false), "uuid", "fingerprint");
+        Assertions.assertEquals(identity, writes.getWriteMetadataIdentity(null, canonical));
+        Assertions.assertTrue(identity.startsWith("uuid:0:fingerprint:"));
+        for (var changed : List.of(
+                new DeltaLakeCreatedTable("db", "t", reference, "replacement", "fingerprint"),
+                new DeltaLakeCreatedTable("db", "t", reference, "uuid", "changed-fingerprint"),
+                new DeltaLakeCreatedTable("db", "t",
+                        new DeltaLakeTableReference("s3://bucket/elsewhere", "registration", false),
+                        "uuid", "fingerprint"),
+                new DeltaLakeCreatedTable("db", "t",
+                        new DeltaLakeTableReference(reference.path, "replacement-registration", false),
+                        "uuid", "fingerprint"),
+                new DeltaLakeCreatedTable("db", "t",
+                        new DeltaLakeTableReference(reference.path, "registration", true), "uuid", "fingerprint"))) {
+            Assertions.assertNotEquals(identity, writes.getWriteMetadataIdentity(null, changed));
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"snappy", "zstd", "gzip", "lz4", "none", "uncompressed"})
     void plansBlindAppendWithNativeColumnOrderAndStaticNull(String codec) throws Exception {
