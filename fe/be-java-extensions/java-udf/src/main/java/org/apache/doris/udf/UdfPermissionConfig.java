@@ -21,6 +21,10 @@ import java.io.FilePermission;
 import java.io.IOException;
 import java.io.Reader;
 import java.net.NetPermission;
+import java.net.SocketPermission;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URLPermission;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -102,6 +106,7 @@ final class UdfPermissionConfig {
             allowedTypes.add("java.net.URLPermission");
             granted.add(new NetPermission("accessUnixDomainSocket"));
         }
+        addNetworkConnectTargets(properties, granted);
         addPaths(properties, granted, "allow_file_read_paths", "read");
         addPaths(properties, granted, "allow_file_write_paths", "write,delete");
         addPaths(properties, granted, "allow_file_readlink_paths", "readlink");
@@ -195,6 +200,34 @@ final class UdfPermissionConfig {
                 "javax.sound.sampled.AudioPermission");
         addTypeSwitch(properties, allowedTypes, "allow_smartcard_access",
                 "javax.smartcardio.CardPermission");
+    }
+
+    private static void addNetworkConnectTargets(Properties properties, Permissions granted) {
+        String key = "allow_network_connect_targets";
+        for (String target : listSetting(properties, key)) {
+            URI endpoint;
+            try {
+                endpoint = new URI("socket://" + target);
+            } catch (URISyntaxException e) {
+                throw new IllegalArgumentException(key + " requires host:port or [IPv6]:port: " + target, e);
+            }
+            if (endpoint.getHost() == null || endpoint.getPort() < 1 || endpoint.getPort() > 65535
+                    || endpoint.getUserInfo() != null || !endpoint.getRawPath().isEmpty()
+                    || endpoint.getRawQuery() != null || endpoint.getRawFragment() != null
+                    || target.contains("%")) {
+                throw new IllegalArgumentException(key + " requires host:port or [IPv6]:port"
+                        + " with a single port from 1 to 65535: " + target);
+            }
+            // The JDK implies resolve from connect; listen/accept/Unix-domain access stay denied.
+            granted.add(new SocketPermission(target, "connect"));
+            for (String scheme : Arrays.asList("http", "https")) {
+                // Empty URL paths and all paths below '/' are distinct URLPermission cases.
+                granted.add(new URLPermission(scheme + "://" + target, "*:*"));
+                granted.add(new URLPermission(scheme + "://" + target + "/-", "*:*"));
+            }
+            // HttpClient checks both the destination URL and an explicitly configured proxy.
+            granted.add(new URLPermission("socket://" + target, "CONNECT"));
+        }
     }
 
     private static void addRuntimeSwitch(Properties properties, Permissions granted, String key, String... names) {

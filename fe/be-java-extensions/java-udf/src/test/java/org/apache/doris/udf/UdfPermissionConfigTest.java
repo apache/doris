@@ -22,15 +22,86 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.net.NetPermission;
+import java.net.SocketPermission;
+import java.net.URLPermission;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.AllPermission;
 import java.security.PermissionCollection;
+import java.util.Arrays;
 import java.util.PropertyPermission;
 
 public class UdfPermissionConfigTest {
+    @Test
+    public void networkTargetsOnlyGrantOutboundConnections(@TempDir Path tmp) throws IOException {
+        PermissionCollection permissions = networkPermissions(tmp, "false", "false",
+                "127.0.0.1:3306,localhost:6379,[::1]:8080");
+        Assertions.assertTrue(permissions.implies(new SocketPermission("127.0.0.1:3306", "connect")));
+        Assertions.assertTrue(permissions.implies(new SocketPermission("127.0.0.1", "resolve")));
+        Assertions.assertTrue(permissions.implies(new SocketPermission("localhost:6379", "connect")));
+        Assertions.assertTrue(permissions.implies(new SocketPermission("[::1]:8080", "connect")));
+        Assertions.assertFalse(permissions.implies(new SocketPermission("127.0.0.1:3307", "connect")));
+        Assertions.assertFalse(permissions.implies(new SocketPermission("127.0.0.2:3306", "connect")));
+        Assertions.assertFalse(permissions.implies(new SocketPermission("127.0.0.1:3306", "listen")));
+        Assertions.assertFalse(permissions.implies(new SocketPermission("127.0.0.1:3306", "accept")));
+        Assertions.assertFalse(permissions.implies(new NetPermission("accessUnixDomainSocket")));
+    }
+
+    @Test
+    public void httpAndProxyPermissionsUseTheSameEndpoints(@TempDir Path tmp) throws IOException {
+        PermissionCollection permissions = networkPermissions(tmp, "false", "false", "localhost:8080");
+        for (String url : Arrays.asList("http://localhost:8080", "http://localhost:8080/",
+                "http://localhost:8080/a/b?query=value", "https://localhost:8080/a/b")) {
+            Assertions.assertTrue(permissions.implies(new URLPermission(url, "POST:X-Test")), url);
+        }
+        Assertions.assertTrue(permissions.implies(new URLPermission("socket://localhost:8080", "CONNECT")));
+        Assertions.assertFalse(permissions.implies(new URLPermission("http://localhost:8081/a", "GET")));
+        Assertions.assertFalse(permissions.implies(new URLPermission("http://127.0.0.2:8080/a", "GET")));
+        Assertions.assertFalse(permissions.implies(new URLPermission("socket://localhost:8081", "CONNECT")));
+        Assertions.assertFalse(permissions.implies(new URLPermission("ftp://localhost:8080/a", "GET")));
+    }
+
+    @Test
+    public void broadSwitchesStillOverrideNetworkTargets(@TempDir Path tmp) throws IOException {
+        PermissionCollection network = networkPermissions(tmp, "false", "true", "127.0.0.1:3306");
+        Assertions.assertTrue(network.implies(new SocketPermission("127.0.0.2:9999", "connect,listen,accept")));
+        Assertions.assertTrue(network.implies(new URLPermission("https://localhost:9999/-", "*:*")));
+        Assertions.assertTrue(network.implies(new NetPermission("accessUnixDomainSocket")));
+        PermissionCollection all = networkPermissions(tmp, "true", "false", "127.0.0.1:3306");
+        Assertions.assertTrue(all.implies(new AllPermission()));
+    }
+
+    @Test
+    public void emptyNetworkTargetsGrantNothing(@TempDir Path tmp) throws IOException {
+        PermissionCollection permissions = networkPermissions(tmp, "false", "false", "");
+        Assertions.assertFalse(permissions.implies(new SocketPermission("127.0.0.1:3306", "connect")));
+        Assertions.assertFalse(permissions.implies(new URLPermission("http://localhost:8080/", "GET")));
+    }
+
+    @Test
+    public void malformedNetworkTargetsFailEvenWithAllPermissions(@TempDir Path tmp) {
+        for (String target : Arrays.asList("*", "*:3306", "*.example.com:3306", "localhost", "localhost:",
+                "localhost:0", "localhost:65536", "localhost:-1", "localhost:1-65535", "localhost:abc",
+                ":3306", "user@localhost:3306", "http://localhost:3306", "localhost:3306/path",
+                "localhost:3306?query=x", "localhost:3306#fragment", "127.0.0.1/24:3306", "::1:3306",
+                "[::1]", "[fe80::1%eth0]:3306", "localhost:3306,", "${MYSQL_HOST}:3306")) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> networkPermissions(tmp, "true", "true", target), target);
+            Assertions.assertTrue(error.getMessage().contains("allow_network_connect_targets"), error.getMessage());
+        }
+    }
+
+    private static PermissionCollection networkPermissions(Path tmp, String all, String network, String targets)
+            throws IOException {
+        Path file = tmp.resolve("network.properties");
+        Files.write(file, ("allow_all_permissions=" + all + "\nallow_network_access=" + network
+                + "\nallow_network_connect_targets=" + targets + "\n").getBytes(StandardCharsets.UTF_8));
+        return UdfPermissionConfig.load(file).permissions();
+    }
+
     @Test
     public void missingFilePreservesUnrestrictedPermissions(@TempDir Path tmp) {
         PermissionCollection permissions = UdfPermissionConfig.load(tmp.resolve("missing.properties")).permissions();

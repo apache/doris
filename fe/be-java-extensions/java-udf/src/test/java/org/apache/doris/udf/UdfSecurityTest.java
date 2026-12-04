@@ -29,6 +29,7 @@ import org.apache.doris.thrift.TFunctionName;
 import org.apache.doris.thrift.TJavaUdfExecutorCtorParams;
 import org.apache.doris.thrift.TScalarFunction;
 
+import com.sun.net.httpserver.HttpServer;
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
@@ -41,6 +42,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -57,6 +59,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 import java.util.stream.Stream;
@@ -81,6 +84,61 @@ public class UdfSecurityTest {
         runProbe("allow_all_permissions=false\nallow_environment_variables=DORIS_HOME\n"
                 + "allow_network_access=true\nallow_system_property_reads=java.version\nallow_file_read_paths="
                 + home.resolve("readable.txt") + "\n", "granted", true, "");
+    }
+
+    @Test
+    public void networkIpTargetsRestrictSocketsHttpRedirectsAndProxies() throws Exception {
+        verifyNetworkTargets("127.0.0.1");
+    }
+
+    @Test
+    public void networkHostnameTargetsSupportResolvedConnections() throws Exception {
+        verifyNetworkTargets("localhost");
+    }
+
+    private void verifyNetworkTargets(String host) throws Exception {
+        try (NetworkServer allowed = new NetworkServer(); NetworkServer denied = new NetworkServer()) {
+            allowed.server.createContext("/redirect", exchange -> {
+                exchange.getResponseHeaders().add("Location", "http://" + host + ":" + denied.port() + "/");
+                exchange.sendResponseHeaders(302, -1);
+                exchange.close();
+            });
+            runProbe("allow_all_permissions=false\nallow_network_access=false\nallow_network_connect_targets="
+                    + host + ":" + allowed.port() + "\n",
+                    "network:" + host + ":" + allowed.port() + ":" + denied.port(), true, "custom_lib");
+            // Only the trusted preinstalled function may reach the non-whitelisted HTTP server.
+            Assertions.assertEquals(1, denied.requests.get());
+        }
+    }
+
+    private static class NetworkServer implements AutoCloseable {
+        private final HttpServer server;
+        private final AtomicInteger requests = new AtomicInteger();
+
+        private NetworkServer() throws Exception {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                requests.incrementAndGet();
+                byte[] body = (exchange.getRequestURI().isAbsolute() ? "proxy" : "direct")
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, body.length);
+                try (java.io.OutputStream out = exchange.getResponseBody()) {
+                    out.write(body);
+                } finally {
+                    exchange.close();
+                }
+            });
+            server.start();
+        }
+
+        private int port() {
+            return server.getAddress().getPort();
+        }
+
+        @Override
+        public void close() {
+            server.stop(0);
+        }
     }
 
     @Test
@@ -287,6 +345,11 @@ public class UdfSecurityTest {
             jar = args[0];
             String mode = args[1];
             OffHeap.setTesting();
+            if (mode.startsWith("network:")) {
+                verifyNetworkTargets(mode);
+                System.out.println("UDF_SECURITY_PROBE_PASSED");
+                return;
+            }
             if ("plugin".equals(mode)) {
                 verifyIsolatedPolicy();
                 System.out.println("UDF_SECURITY_PROBE_PASSED");
@@ -467,6 +530,34 @@ public class UdfSecurityTest {
         private static UdfExecutor scalar(Class<?> type, boolean preinstalled, boolean cached, long id)
                 throws Exception {
             return new UdfExecutor(params(type, preinstalled, cached, id, false));
+        }
+
+        private static void verifyNetworkTargets(String mode) throws Exception {
+            String[] parts = mode.split(":");
+            String allowed = parts[1] + ":" + parts[2];
+            String rejected = parts[1] + ":" + parts[3];
+            String url = "http://" + allowed;
+            String other = "http://" + rejected + "/";
+            try (UdfExecutorHandle handle = new UdfExecutorHandle(scalar(SecurityTestUdf.class, false, false, 1))) {
+                UdfExecutor executor = handle.executor;
+                Assertions.assertEquals("connected", evaluate(executor, "connectTo:" + allowed));
+                denied(() -> evaluate(executor, "connectTo:" + rejected), "SocketPermission");
+                denied(() -> evaluate(executor, "connectTo:127.0.0.2:" + parts[2]), "SocketPermission");
+                denied(() -> evaluate(executor, "listen"), "SocketPermission");
+                for (String client : Arrays.asList("http:", "httpClient:", "httpAsync:")) {
+                    Assertions.assertEquals("direct", evaluate(executor, client + url));
+                    Assertions.assertEquals("direct", evaluate(executor, client + url + "/a/b"));
+                    denied(() -> evaluate(executor, client + other), "Permission");
+                    denied(() -> evaluate(executor, client + url + "/redirect"), "Permission");
+                }
+                Assertions.assertEquals("proxy", evaluate(executor,
+                        "httpProxy:" + allowed + ":" + url + "/"));
+                denied(() -> evaluate(executor, "httpProxy:" + rejected + ":" + url + "/"), "URLPermission");
+                denied(() -> evaluate(executor, "httpProxy:" + allowed + ":" + other), "URLPermission");
+            }
+            try (UdfExecutorHandle trusted = new UdfExecutorHandle(scalar(SecurityTestUdf.class, true, false, 2))) {
+                Assertions.assertEquals("direct", evaluate(trusted.executor, "http:" + other));
+            }
         }
 
         private static void verifyCachedFunctionRestricted() throws Exception {
