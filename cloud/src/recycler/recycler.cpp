@@ -8311,6 +8311,12 @@ int InstanceRecycler::classify_rowset_task_by_ref_count(
                     .tag("ref_count", ref_count - 1)
                     .tag("ref_count_key", hex(rowset_ref_count_key));
 
+            if (!task.versioned_rowset_key.empty()) {
+                versioned::document_remove<RowsetMetaCloudPB>(txn.get(), task.versioned_rowset_key,
+                                                              task.versionstamp);
+                LOG_INFO("remove versioned meta rowset key in classification phase")
+                        .tag("key", hex(task.versioned_rowset_key));
+            }
             if (!task.recycle_rowset_key.empty()) {
                 txn->remove(task.recycle_rowset_key);
                 LOG_INFO("remove recycle rowset key in classification phase")

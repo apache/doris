@@ -55,6 +55,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.apache.commons.lang3.StringUtils;
@@ -1385,7 +1386,7 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = SQL_SELECT_LIMIT, needForward = true, affectQueryResultInExecution = true)
     private long sqlSelectLimit = Long.MAX_VALUE;
 
-    // this is used to make c3p0 library happy
+    // Maximum incoming MySQL logical packet and prepared-statement long-data size, in bytes.
     @VariableMgr.VarAttr(name = MAX_ALLOWED_PACKET)
     public int maxAllowedPacket = 16777216;
 
@@ -1846,8 +1847,9 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = ENABLE_REWRITE_ELEMENT_AT_TO_SLOT, fuzzy = true)
     private boolean enableRewriteElementAtToSlot = true;
 
-    @VariableMgr.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true, description = { "强制指定 SortNode 的排序算法",
-            "Force the sort algorithm of SortNode to be specified" })
+    @VariableMgr.VarAttr(name = FORCE_SORT_ALGORITHM, needForward = true, stringCase = VariableMgr.StringCase.LOWER,
+            description = {"强制指定 SortNode 的排序算法",
+                    "Force the sort algorithm of SortNode to be specified"})
     public String forceSortAlgorithm = "";
 
     @VariableMgr.VarAttr(name = FULL_SORT_MAX_BUFFERED_BYTES, needForward = true,
@@ -1913,7 +1915,8 @@ public class SessionVariable implements Serializable, Writable {
                     "set the number of sort phases 1 or 2. if set other value, let cbo decide the sort type"})
     public int sortPhaseNum = 0;
 
-    @VariableMgr.VarAttr(name = HIVE_TEXT_COMPRESSION, fuzzy = true, needForward = true)
+    @VariableMgr.VarAttr(name = HIVE_TEXT_COMPRESSION, fuzzy = true, needForward = true,
+            stringCase = VariableMgr.StringCase.LOWER)
     private String hiveTextCompression = "plain";
 
     @VariableMgr.VarAttr(name = READ_CSV_EMPTY_LINE_AS_NULL, needForward = true,
@@ -2092,7 +2095,8 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = RETURN_OBJECT_DATA_AS_BINARY, affectQueryResultInExecution = true)
     private boolean returnObjectDataAsBinary = false;
 
-    @VariableMgr.VarAttr(name = BLOCK_ENCRYPTION_MODE, affectQueryResultInPlan = true)
+    @VariableMgr.VarAttr(name = BLOCK_ENCRYPTION_MODE, affectQueryResultInPlan = true,
+            stringCase = VariableMgr.StringCase.UPPER)
     private String blockEncryptionMode = "";
 
     @VariableMgr.VarAttr(name = ENABLE_PROJECTION)
@@ -2487,10 +2491,11 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableFileCacheIoAdaptor = true;
 
     // Specify base path for file cache, or chose a random path.
-    @VariableMgr.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, description = {
-            "指定 block file cache 在 BE 上的存储路径，默认 'random'，随机选择 BE 配置的存储路径。",
-            "Specify the storage path of the block file cache on BE, default 'random', "
-                    + "and randomly select the storage path configured by BE."})
+    @VariableMgr.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, setter = "setFileCacheBasePath",
+            description = {
+                    "指定 block file cache 在 BE 上的存储路径，默认 'random'，随机选择 BE 配置的存储路径。",
+                    "Specify the storage path of the block file cache on BE, default 'random', "
+                            + "and randomly select the storage path configured by BE."})
     public String fileCacheBasePath = "random";
 
     // Whether enable query with inverted index.
@@ -2978,7 +2983,7 @@ public class SessionVariable implements Serializable, Writable {
     @VariableMgr.VarAttr(name = LOAD_STREAM_PER_NODE)
     public int loadStreamPerNode = 2;
 
-    @VariableMgr.VarAttr(name = GROUP_COMMIT, needForward = true)
+    @VariableMgr.VarAttr(name = GROUP_COMMIT, needForward = true, stringCase = VariableMgr.StringCase.LOWER)
     public String groupCommit = "off_mode";
 
     @VariableMgr.VarAttr(name = ENABLE_PREPARED_STMT_AUDIT_LOG, needForward = true)
@@ -3015,6 +3020,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean invertedIndexCompatibleRead = false;
 
     @VariableMgr.VarAttr(name = SQL_DIALECT, needForward = true, checker = "checkSqlDialect",
+            stringCase = VariableMgr.StringCase.LOWER,
             description = {"解析 sql 使用的方言", "The dialect used to parse sql."},
             affectQueryResultInPlan = true
     )
@@ -3026,9 +3032,10 @@ public class SessionVariable implements Serializable, Writable {
     public boolean retryOriginSqlOnConvertFail = false;
 
     @VariableMgr.VarAttr(name = SERDE_DIALECT, needForward = true, checker = "checkSerdeDialect",
+            stringCase = VariableMgr.StringCase.LOWER,
             description = {"返回给 MySQL 客户端时各数据类型的输出格式方言",
                     "The output format dialect of each data type returned to the MySQL client."},
-            options = {"doris", "presto", "trino"},
+            options = {"doris", "presto", "trino", "hive"},
             affectQueryResultInPlan = true, affectQueryResultInExecution = true
     )
     public String serdeDialect = "doris";
@@ -3157,6 +3164,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean enableMaterializedViewRewrite = true;
 
     @VariableMgr.VarAttr(name = PRE_MATERIALIZED_VIEW_REWRITE_STRATEGY, needForward = true, fuzzy = true,
+            stringCase = VariableMgr.StringCase.UPPER,
             description = {"在 RBO 阶段基于结构信息的物化视图透明改写的策略，FORCE_IN_RBO：强制在 RBO 阶段透明改写，"
                     + "TRY_IN_RBO：如果在 NEED_PRE_REWRITE_RULE_TYPES 中的规则改写成功了，那么就会尝试在 RBO 阶段透明改写"
                     + "NOT_IN_RBO：不尝试在 RBO 阶段改写，只在 CBO 阶段改写",
@@ -3451,7 +3459,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_SEGMENT_CACHE = "enable_segment_cache";
 
     public Set<String> getIgnoreShapePlanNodes() {
-        return Arrays.stream(ignoreShapePlanNodes.split(",[\\s]*")).collect(ImmutableSet.toImmutableSet());
+        return Arrays.stream(ignoreShapePlanNodes.split(",[\\s]*"))
+                .collect(ImmutableSortedSet.toImmutableSortedSet(String.CASE_INSENSITIVE_ORDER));
     }
 
     public void setIgnoreShapePlanNodes(String ignoreShapePlanNodes) {
@@ -3482,7 +3491,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public void setDetailShapePlanNodes(String detailShapePlanNodes) {
         this.detailShapePlanNodesSet = Arrays.stream(detailShapePlanNodes.split(",[\\s]*"))
-                .collect(ImmutableSet.toImmutableSet());
+                .collect(ImmutableSortedSet.toImmutableSortedSet(String.CASE_INSENSITIVE_ORDER));
         this.detailShapePlanNodes = detailShapePlanNodes;
     }
 
@@ -3787,6 +3796,7 @@ public class SessionVariable implements Serializable, Writable {
     public boolean skipCheckingAcidVersionFile = false;
 
     @VariableMgr.VarAttr(name = ENABLE_SQL_CONVERTOR_FEATURES, needForward = true,
+            stringCase = VariableMgr.StringCase.LOWER,
             checker = "checkSqlConvertorFeatures",
             description = {
                     "开启 SQL 转换器的指定功能。多个功能使用逗号分隔",
@@ -4346,7 +4356,11 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setBlockEncryptionMode(String blockEncryptionMode) {
-        this.blockEncryptionMode = blockEncryptionMode;
+        this.blockEncryptionMode = blockEncryptionMode == null ? null : blockEncryptionMode.toUpperCase(Locale.ROOT);
+    }
+
+    public void setGroupCommit(String groupCommit) {
+        this.groupCommit = groupCommit == null ? null : groupCommit.toLowerCase(Locale.ROOT);
     }
 
     public void setRewriteOrToInPredicateThreshold(int threshold) {
@@ -5332,7 +5346,7 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setSqlDialect(String sqlDialect) {
-        this.sqlDialect = sqlDialect == null ? null : sqlDialect.toLowerCase();
+        this.sqlDialect = sqlDialect == null ? null : sqlDialect.toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -5832,7 +5846,12 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setFileCacheBasePath(String basePath) {
-        this.fileCacheBasePath = basePath;
+        // "random" is a keyword compared case-insensitively; any other value is a directory path whose case matters.
+        if (basePath != null && basePath.equalsIgnoreCase("random")) {
+            this.fileCacheBasePath = "random";
+        } else {
+            this.fileCacheBasePath = basePath;
+        }
     }
 
     public boolean isEnableInvertedIndexQuery() {
@@ -6243,7 +6262,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, root.get(attr.name()));
                         break;
                     case "String":
-                        field.set(this, root.get(attr.name()));
+                        field.set(this, VariableMgr.normalizeString(attr.stringCase(),
+                                (String) root.get(attr.name())));
                         break;
                     default:
                         // Unsupported type variable.
@@ -6298,7 +6318,8 @@ public class SessionVariable implements Serializable, Writable {
                         field.set(this, Double.valueOf(sessionVarMap.get(attr.name())));
                         break;
                     case "String":
-                        field.set(this, sessionVarMap.get(attr.name()));
+                        field.set(this, VariableMgr.normalizeString(attr.stringCase(),
+                                sessionVarMap.get(attr.name())));
                         break;
                     default:
                         // Unsupported type variable.
@@ -6434,7 +6455,7 @@ public class SessionVariable implements Serializable, Writable {
             if (innerParts.length != 2) {
                 continue;
             }
-            if (innerParts[0].equals("trace_id")) {
+            if (innerParts[0].equalsIgnoreCase("trace_id")) {
                 return innerParts[1];
             }
         }
@@ -6534,15 +6555,16 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public String hiveTextCompression() {
-        if (hiveTextCompression.equals("uncompressed")) {
+        if ("uncompressed".equalsIgnoreCase(hiveTextCompression)) {
             // This is for compatibility.
             return "plain";
         }
-        return hiveTextCompression;
+        return VariableMgr.normalizeString(VariableMgr.StringCase.LOWER, hiveTextCompression);
     }
 
     public void setHiveTextCompression(String hiveTextCompression) {
-        this.hiveTextCompression = hiveTextCompression;
+        this.hiveTextCompression = hiveTextCompression == null
+                ? null : hiveTextCompression.toLowerCase(Locale.ROOT);
     }
 
     public boolean enableSyncRuntimeFilterSize() {
@@ -6797,7 +6819,8 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public void setPreMaterializedViewRewriteStrategy(String preMaterializedViewRewriteStrategy) {
-        this.preMaterializedViewRewriteStrategy = preMaterializedViewRewriteStrategy;
+        this.preMaterializedViewRewriteStrategy = preMaterializedViewRewriteStrategy == null
+                ? null : preMaterializedViewRewriteStrategy.toUpperCase(Locale.ROOT);
     }
 
     public boolean isEnableDmlMaterializedViewRewrite() {
@@ -6938,7 +6961,8 @@ public class SessionVariable implements Serializable, Writable {
     }
 
     public TSerdeDialect getSerdeDialect() {
-        switch (serdeDialect) {
+        String normalized = serdeDialect == null ? "" : serdeDialect.toLowerCase(Locale.ROOT);
+        switch (normalized) {
             case "doris":
                 return TSerdeDialect.DORIS;
             case "presto":

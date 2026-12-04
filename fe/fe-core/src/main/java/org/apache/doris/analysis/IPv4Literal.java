@@ -17,6 +17,7 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
@@ -27,6 +28,9 @@ import org.apache.doris.thrift.TExprNodeType;
 import org.apache.doris.thrift.TIPv4Literal;
 
 import com.google.gson.annotations.SerializedName;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 public class IPv4Literal extends LiteralExpr {
 
@@ -166,6 +170,14 @@ public class IPv4Literal extends LiteralExpr {
             return false;
         }
         return this.value == ((IPv4Literal) obj).value;
+    }
+
+    @Override
+    public ByteBuffer getHashValue(PrimitiveType type) {
+        ByteBuffer buffer = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN);
+        buffer.putInt((int) value);
+        buffer.flip();
+        return buffer;
     }
 
     @Override

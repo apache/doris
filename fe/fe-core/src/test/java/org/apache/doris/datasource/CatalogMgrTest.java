@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.RefreshManager;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
@@ -33,10 +34,12 @@ import org.apache.doris.datasource.metacache.MetaCache;
 import org.apache.doris.datasource.operations.ExternalMetadataOps;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
 import org.apache.doris.datasource.property.metastore.AbstractPaimonProperties;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.persist.DropDbInfo;
 import org.apache.doris.persist.DropInfo;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.OperationType;
 import org.apache.doris.statistics.query.QueryStats;
 
 import com.github.benmanes.caffeine.cache.RemovalCause;
@@ -305,6 +308,91 @@ public class CatalogMgrTest {
 
         Assertions.assertEquals(oldProperties, catalog.getProperties());
         Mockito.verify(editLog, Mockito.never()).logCatalogLog(Mockito.anyShort(), Mockito.any());
+    }
+
+    @Test
+    void testMysqlAlterPreparesEffectiveUrlAndReplaysJournal() throws Exception {
+        String[] original = Config.jdbc_mysql_restricted_url_parameters;
+        String urlKey = JdbcResource.JDBC_URL;
+        String alias = "jdbc." + urlKey;
+        String legacy = "jdbc:mysql://db.invalid/app?connectTimeout=1000";
+        String submitted = "jdbc:mysql://db.invalid/app?socketTimeout=2000";
+        String prepared = submitted + "&allowLoadLocalInfile=false";
+        CatalogLog create = new CatalogLog();
+        create.setCatalogId(98L);
+        create.setCatalogName("jdbc_ctl");
+        create.setProps(ImmutableMap.of("type", "jdbc", urlKey, legacy,
+                JdbcResource.DRIVER_URL, "driver.jar", JdbcResource.DRIVER_CLASS, "com.mysql.cj.jdbc.Driver"));
+        CatalogMgr catalogMgr = new CatalogMgr();
+        Env env = Mockito.mock(Env.class);
+        ExternalMetaCacheMgr cacheMgr = Mockito.mock(ExternalMetaCacheMgr.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        AccessControllerManager accessManager = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(env.getAccessManager()).thenReturn(accessManager);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(cacheMgr);
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
+        Mockito.when(cacheMgr.withCatalogLifecycleLock(Mockito.eq(98L), Mockito.any()))
+                .thenAnswer(invocation -> invocation.<java.util.function.Supplier<?>>getArgument(1).get());
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            Config.jdbc_mysql_restricted_url_parameters = new String[] {"allowLoadLocalInfile", "connectTimeout"};
+            catalogMgr.replayCreateCatalog(create);
+            JdbcExternalCatalog catalog = (JdbcExternalCatalog) catalogMgr.getCatalog("jdbc_ctl");
+            String replayedUrl = catalog.getJdbcUrl();
+            Assertions.assertTrue(replayedUrl.startsWith(legacy + "&"));
+            Assertions.assertFalse(replayedUrl.contains("allowLoadLocalInfile"));
+
+            Map<String, String> shadowedAlias = ImmutableMap.of(
+                    alias, legacy, JdbcResource.CONNECTION_POOL_MAX_SIZE, "12");
+            catalogMgr.alterCatalogProps("jdbc_ctl", shadowedAlias);
+            Assertions.assertEquals(replayedUrl, catalog.getJdbcUrl());
+
+            DdlException error = Assertions.assertThrows(DdlException.class,
+                    () -> catalogMgr.alterCatalogProps("jdbc_ctl", ImmutableMap.of(urlKey, legacy)));
+            Assertions.assertEquals("MySQL jdbc_url disallows connectTimeout", error.getDetailMessage());
+            Assertions.assertEquals(replayedUrl, catalog.getJdbcUrl());
+
+            Map<String, String> updates = ImmutableMap.of(urlKey, submitted, alias, legacy);
+            catalogMgr.alterCatalogProps("jdbc_ctl", updates);
+            Assertions.assertEquals(prepared, catalog.getJdbcUrl());
+            Assertions.assertEquals(submitted, updates.get(urlKey));
+            ArgumentCaptor<CatalogLog> journal = ArgumentCaptor.forClass(CatalogLog.class);
+            Mockito.verify(editLog, Mockito.times(2))
+                    .logCatalogLog(Mockito.eq(OperationType.OP_ALTER_CATALOG_PROPS), journal.capture());
+            Assertions.assertEquals(shadowedAlias, journal.getAllValues().get(0).getNewProps());
+            Assertions.assertEquals(ImmutableMap.of(urlKey, prepared, alias, legacy), journal.getValue().getNewProps());
+
+            Config.jdbc_mysql_restricted_url_parameters = new String[] {"socketTimeout"};
+            catalogMgr.replayAlterCatalogProps(journal.getValue(), null, true);
+            Assertions.assertEquals(prepared, catalog.getJdbcUrl());
+            JdbcExternalCatalog rebuilt =
+                    (JdbcExternalCatalog) CatalogFactory.createFromLog(catalog.constructEditLog());
+            Assertions.assertTrue(rebuilt.getJdbcUrl().startsWith(prepared + "&"));
+
+            Config.jdbc_mysql_restricted_url_parameters = new String[] {"allowLoadLocalInfile"};
+            JdbcExternalCatalog retryCatalog = Mockito.spy(catalog);
+            retryCatalog.getCatalogProperty().deleteProperty(urlKey);
+            addNamedCatalog(catalogMgr, retryCatalog);
+            String retryUrl = "jdbc:mysql://db.invalid/next";
+            Map<String, String> aliasUpdate = ImmutableMap.of(alias, retryUrl);
+            Mockito.doAnswer(invocation -> {
+                Assertions.assertEquals(ImmutableMap.of(urlKey, retryUrl + "?allowLoadLocalInfile=false"),
+                        invocation.getArgument(1));
+                retryCatalog.getCatalogProperty().addProperty(urlKey, prepared);
+                return null;
+            }).doAnswer(invocation -> {
+                Assertions.assertEquals(aliasUpdate, invocation.getArgument(1));
+                return null;
+            }).when(retryCatalog).validatePropertiesBeforeUpdateUnlocked(Mockito.anyMap(), Mockito.anyMap());
+            catalogMgr.alterCatalogProps("jdbc_ctl", aliasUpdate);
+            Mockito.verify(retryCatalog, Mockito.times(2))
+                    .validatePropertiesBeforeUpdateUnlocked(Mockito.anyMap(), Mockito.anyMap());
+            Assertions.assertEquals(prepared, retryCatalog.getJdbcUrl());
+            Assertions.assertEquals(retryUrl, retryCatalog.getProperties().get(alias));
+        } finally {
+            Config.jdbc_mysql_restricted_url_parameters = original;
+        }
     }
 
     @Test

@@ -265,14 +265,40 @@ public class ConfigTest {
         Assert.assertEquals("array length should be 0", 0, Config.mysql_compat_var_whitelist.length);
     }
 
-    // File-path and jdbc-driver security configs must only be settable in fe.conf (ops), never at runtime
-    // via ADMIN SET FRONTEND CONFIG. setMutableConfig is exactly that runtime entrypoint, so it must reject them.
+    @Test
+    public void testMysqlRestrictedUrlParametersUseCustomStartupOverride() throws Exception {
+        String[] original = Config.jdbc_mysql_restricted_url_parameters;
+        String originalDriverPath = Config.jdbc_driver_secure_path;
+        try {
+            Assertions.assertArrayEquals(new String[] {
+                    "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"}, original);
+            Config config = new Config();
+            config.init(configFile("jdbc_mysql_restricted_url_parameters= connectTimeout , socketTimeout \n")
+                    .toString());
+            Assertions.assertArrayEquals(new String[] {"connectTimeout", "socketTimeout"},
+                    Config.jdbc_mysql_restricted_url_parameters);
+
+            config.initCustom(configFile("jdbc_mysql_restricted_url_parameters= connectionTimeZone , useUnicode \n"
+                    + "jdbc_driver_secure_path=${java.io.tmpdir}/custom-drivers\n").toString());
+            Assertions.assertArrayEquals(new String[] {"connectionTimeZone", "useUnicode"},
+                    Config.jdbc_mysql_restricted_url_parameters);
+            Assertions.assertEquals(System.getProperty("java.io.tmpdir") + "/custom-drivers",
+                    Config.jdbc_driver_secure_path);
+        } finally {
+            Config.jdbc_mysql_restricted_url_parameters = original;
+            Config.jdbc_driver_secure_path = originalDriverPath;
+        }
+    }
+
+    // File-path and JDBC security configs are set at startup. ADMIN SET FRONTEND CONFIG uses
+    // setMutableConfig, which must reject runtime changes to them.
     @Test
     public void testSecurityPathConfigsAreNotRuntimeMutable() {
         String[] opsOnlyConfigs = {
                 "jdbc_driver_url_white_list",
                 "jdbc_drivers_dir",
                 "jdbc_driver_secure_path",
+                "jdbc_mysql_restricted_url_parameters",
                 "tmp_dir",
                 "plugin_dir",
                 "s3_load_endpoint_white_list",
@@ -302,6 +328,32 @@ public class ConfigTest {
             Assert.assertEquals("V2", Config.inverted_index_storage_format);
         } finally {
             Config.inverted_index_storage_format = originFormat;
+        }
+    }
+
+    @Test
+    public void testStatisticsScannerConcurrencyConfig() throws Exception {
+        for (String key : List.of("statistics_sql_max_scanners_concurrency",
+                "statistics_sql_max_file_scanners_concurrency")) {
+            Field field = Config.getField(key);
+            int previous = field.getInt(null);
+            try {
+                ConfigBase.setMutableConfig(key, "256");
+                Assertions.assertEquals(256, field.getInt(null));
+                for (String invalid : List.of("-1", "257", "unknown")) {
+                    Assertions.assertThrows(ConfigException.class, () -> ConfigBase.setMutableConfig(key, invalid));
+                    Assertions.assertEquals(256, field.getInt(null));
+                }
+                ConfigBase.setMutableConfig(key, "0");
+                Assertions.assertEquals(0, field.getInt(null));
+
+                new Config().init(configFile(key + "=257").toString());
+                ConfigException exception = Assertions.assertThrows(ConfigException.class,
+                        Config::validateStatisticsScannerConcurrency);
+                Assertions.assertTrue(exception.getMessage().contains(key));
+            } finally {
+                field.setInt(null, previous);
+            }
         }
     }
 

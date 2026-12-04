@@ -42,6 +42,7 @@ import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.thrift.TQueryStatistics;
 import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -187,15 +188,17 @@ public class QueryProfileAction extends RestBaseController {
             return ResponseEntityBuilder.ok(new NodeAction.NodeInfo(QUERY_TITLE_NAMES, queries));
         }
 
+        int taskTypeIndex = PROFILE_TITLE_NAMES.indexOf(SummaryProfile.TASK_TYPE);
         Stream<List<String>> queryStream = ProfileManager.getInstance()
                 .getQueryInfoByColumnNameList(PROFILE_TITLE_NAMES).stream()
-                .filter(profile -> profile.get(5).equalsIgnoreCase("Query"));
-        queryStream = filterQueriesByUserAndQueryId(queryStream, queryId);
+                .filter(profile -> profile.get(taskTypeIndex).equalsIgnoreCase("Query"));
+        queryStream = filterQueriesByUserAndQueryId(queryStream, queryId, PROFILE_TITLE_NAMES);
         queries = queryStream.collect(Collectors.toList());
 
         // add node information
+        int nodeIndex = PROFILE_TITLE_NAMES.indexOf(NODE);
         for (List<String> query : queries) {
-            query.set(1, NetUtils.getHostPortInAccessibleFormat(Env.getCurrentEnv().getSelfNode().getHost(),
+            query.set(nodeIndex, NetUtils.getHostPortInAccessibleFormat(Env.getCurrentEnv().getSelfNode().getHost(),
                     HttpURLUtil.getHttpPort()));
         }
 
@@ -241,25 +244,32 @@ public class QueryProfileAction extends RestBaseController {
             }
         } else {
             Stream<List<String>> queryStream = ProfileManager.getInstance().getAllQueries().stream();
-            queryStream = filterQueriesByUserAndQueryId(queryStream, queryId);
+            queryStream = filterQueriesByUserAndQueryId(queryStream, queryId, SummaryProfile.SUMMARY_KEYS);
             List<List<String>> queries = queryStream.collect(Collectors.toList());
             if (!queries.isEmpty()) {
-                querySql.put("sql", queries.get(0).get(3));
+                int sqlIndex = SummaryProfile.SUMMARY_KEYS.indexOf(SummaryProfile.SQL_STATEMENT);
+                querySql.put("sql", queries.get(0).get(sqlIndex));
             }
         }
         return ResponseEntityBuilder.ok(querySql);
     }
 
-    private Stream<List<String>> filterQueriesByUserAndQueryId(Stream<List<String>> queryStream, String queryId) {
+    private Stream<List<String>> filterQueriesByUserAndQueryId(Stream<List<String>> queryStream, String queryId,
+            List<String> columnNames) {
+        // query_info and sql use different column orders. Resolve ownership from the supplied schema.
+        int userIndex = columnNames.indexOf(SummaryProfile.USER);
+        int queryIdIndex = columnNames.indexOf(SummaryProfile.PROFILE_ID);
+        Preconditions.checkArgument(userIndex >= 0 && queryIdIndex >= 0,
+                "Profile columns must contain User and Profile ID");
         // filter by user
         // Only admin or root user can see all profile.
         // Common user can only review the query of their own.
         String user = ConnectContext.get().getCurrentUserIdentity().getQualifiedUser();
         if (!user.equalsIgnoreCase(Auth.ADMIN_USER) && !user.equalsIgnoreCase(Auth.ROOT_USER)) {
-            queryStream = queryStream.filter(q -> q.get(1).equals(user));
+            queryStream = queryStream.filter(q -> user.equals(q.get(userIndex)));
         }
         if (!Strings.isNullOrEmpty(queryId)) {
-            queryStream = queryStream.filter(query -> query.get(0).equals(queryId));
+            queryStream = queryStream.filter(query -> queryId.equals(query.get(queryIdIndex)));
         }
         return queryStream;
     }

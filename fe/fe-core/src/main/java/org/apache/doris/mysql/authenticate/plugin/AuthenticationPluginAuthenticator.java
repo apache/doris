@@ -23,6 +23,7 @@ import org.apache.doris.authentication.AuthenticationFailureType;
 import org.apache.doris.authentication.AuthenticationIntegration;
 import org.apache.doris.authentication.AuthenticationRequest;
 import org.apache.doris.authentication.AuthenticationResult;
+import org.apache.doris.authentication.AuthenticationTransportPolicy;
 import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.authentication.Principal;
 import org.apache.doris.authentication.handler.AuthenticationPluginManager;
@@ -91,6 +92,13 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
 
     @Override
     public AuthenticateResponse authenticate(AuthenticateRequest request) throws IOException {
+        if (requiresSecureTransport() && !request.isSecureTransport()) {
+            return AuthenticateResponse.failed(AuthenticationFailureSummary.secureTransportRequired());
+        }
+        if (Env.getCurrentEnv().getAuth().getAuthenticationBinding(request.getUserName(), request.getRemoteIp())
+                != null) {
+            return AuthenticateResponse.failedResponse;
+        }
         AuthenticationRequest pluginRequest = toPluginRequest(request);
         if (!plugin.supports(pluginRequest)) {
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forFailureType(
@@ -103,7 +111,7 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
             result = plugin.authenticate(pluginRequest, integration);
         } catch (AuthenticationException e) {
             LOG.warn("Authentication plugin '{}' failed for user '{}': {}", integration.getType(),
-                    request.getUserName(), e.getMessage(), e);
+                    request.getUserName(), e.getFailureType());
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forException(e,
                     "Authentication plugin '" + integration.getType() + "' failed"));
         }
@@ -118,7 +126,7 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
         if (!result.isSuccess()) {
             if (result.getException() != null) {
                 LOG.info("Authentication plugin '{}' rejected user '{}': {}", integration.getType(),
-                        request.getUserName(), result.getException().getMessage());
+                        request.getUserName(), result.getException().getFailureType());
                 return AuthenticateResponse.failed(summarizeFailure(result.getException(),
                         "Authentication plugin '" + integration.getType() + "' rejected the credential"));
             }
@@ -128,6 +136,16 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
         }
 
         return mapSuccessfulAuthentication(request.getUserName(), request.getRemoteIp(), result);
+    }
+
+    @Override
+    public boolean acceptsSingleStepRequest() {
+        return true;
+    }
+
+    @Override
+    public boolean requiresSecureTransport() {
+        return AuthenticationTransportPolicy.requiresSecureTransport(integration.getType());
     }
 
     @Override
@@ -144,6 +162,9 @@ public class AuthenticationPluginAuthenticator implements Authenticator {
             AuthenticationResult result) {
         Principal principal = Objects.requireNonNull(result.getPrincipal(),
                 "principal is required for successful authentication");
+        if (Env.getCurrentEnv().getAuth().getAuthenticationBinding(qualifiedUser, remoteIp) != null) {
+            return AuthenticateResponse.failedResponse;
+        }
         List<UserIdentity> userIdentities =
                 Env.getCurrentEnv().getAuth().getUserIdentityForExternalAuth(qualifiedUser, remoteIp);
         if (!userIdentities.isEmpty()) {

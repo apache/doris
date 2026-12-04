@@ -97,6 +97,38 @@ public class StmtExecutorTest extends TestWithFeService {
     private static final String MASKED_STMT_FALLBACK = "/* masked statement unavailable */";
 
     @Test
+    public void testLateCoordinatorReceivesFirstCancelReason() {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Status first = new Status(TStatusCode.CANCELLED, "first cancellation");
+        Status second = new Status(TStatusCode.CANCELLED, "second cancellation");
+
+        stmtExecutor.cancel(first, false);
+        stmtExecutor.cancel(second, false);
+
+        Assertions.assertSame(first, stmtExecutor.getPendingCancelReason());
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        stmtExecutor.setCoord(coordinator);
+        Mockito.verify(coordinator).cancel(first);
+        Mockito.verifyNoMoreInteractions(coordinator);
+    }
+
+    @Test
+    public void testPublishedCoordinatorRetainsFirstCancelReason() {
+        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+        Coordinator coordinator = Mockito.mock(Coordinator.class);
+        stmtExecutor.setCoord(coordinator);
+        Status first = new Status(TStatusCode.CANCELLED, "first cancellation");
+        Status second = new Status(TStatusCode.CANCELLED, "second cancellation");
+
+        stmtExecutor.cancel(first, false);
+        stmtExecutor.cancel(second, false);
+
+        Assertions.assertSame(first, stmtExecutor.getPendingCancelReason());
+        Mockito.verify(coordinator, Mockito.times(2)).cancel(first);
+        Mockito.verifyNoMoreInteractions(coordinator);
+    }
+
+    @Test
     public void testInsertSourceCollectionDoesNotHoldTargetLock() throws Exception {
         assertInsertSourceCollectionFence(false);
     }

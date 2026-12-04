@@ -17,7 +17,7 @@
 
 suite("test_meta_cache_select_without_refresh", "p0,external,doris,external_docker,external_docker_doris") {
 
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_meta_cache_select_without_refresh_user"
     String jdbcPassword = "C123_567p"
     String s3_endpoint = getS3Endpoint()

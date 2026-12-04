@@ -21,7 +21,7 @@ import org.awaitility.Awaitility
 
 suite("test_timing_refresh_catalog", "p0,external,doris,external_docker,external_docker_doris") {
 
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_timing_refresh_catalog_user"
     String jdbcPassword = "C123_567p"
     String s3_endpoint = getS3Endpoint()
