@@ -36,7 +36,15 @@ ARG DORIS_VERSION="x.x.x"
 ARG DORIS_UID=10001
 ARG DORIS_GID=10001
 
-RUN groupadd --gid "${DORIS_GID}" doris && \
+RUN for id in "${DORIS_UID}" "${DORIS_GID}"; do \
+        case "${id}" in ""|0*|*[!0-9]*) \
+            echo "DORIS_UID and DORIS_GID must be positive decimal IDs" >&2; exit 1 ;; \
+        esac; \
+        if [ "${#id}" -gt 10 ] || [ "${id}" -gt 4294967294 ]; then \
+            echo "DORIS_UID and DORIS_GID must not exceed 4294967294" >&2; exit 1; \
+        fi; \
+    done && \
+    groupadd --gid "${DORIS_GID}" doris && \
     useradd --uid "${DORIS_UID}" --gid "${DORIS_GID}" --create-home --shell /bin/bash doris
 
 ENV HOME=/home/doris

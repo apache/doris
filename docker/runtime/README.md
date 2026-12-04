@@ -141,15 +141,18 @@ Do not use `--pull` on a component build that consumes a locally built base.
 - The runtime does not contain gdb, perf, BCC, iperf3, patchelf, vim, development
   headers or Python 2. Use a separate diagnostic container when needed.
 - FE images omit Arthas and its bundled dependencies.
-- Both operator tools remain at `/opt/apache-doris/`. They are compiled from
-  the pinned doris-operator source with the updated Go toolchain, x/net and edwards25519;
-  Operator debug mode and compute-group discovery retain their commands.
+- Both operator tools remain at `/opt/apache-doris/`. The runtime base builds
+  them from the pinned doris-operator source. For `dorisctl preflight`, use the
+  standalone CLI from the Operator release that matches the target CRDs and
+  controller.
 
 ## Running FE, BE and Meta Service without root
 
 The standalone FE, BE and MS images run as `doris` (`10001:10001`) by default.
 The MS image also runs Recycler under this identity. Build arguments
-`DORIS_UID` and `DORIS_GID` customize these IDs. Image-owned configuration,
+`DORIS_UID` and `DORIS_GID` accept unused decimal IDs in the base image
+from 1 through 4294967294. The build scripts validate them before downloading
+the archive. An omitted argument uses 10001. Image-owned configuration,
 logs, metadata and storage directories are writable by this user. The SQL
 administrator account is independent of the operating-system user. The image
 provides `/etc/krb5.conf` as a link into the writable Doris configuration
@@ -183,8 +186,17 @@ Operator. For a `DorisCluster`, set `feSpec.securityContext` and
 `beSpec.securityContext`, and the corresponding `containerSecurityContext`
 fields. For a `DorisDisaggregatedCluster`, configure `metaService`, `feSpec`
 and every `computeGroups` entry. Set `skipDefaultSystemInit: true` and
-`enableWorkloadGroup: false` on each BE/compute group. The Operator switch
-controls cgroup setup; it does not disable query admission or memory controls.
+`enableWorkloadGroup: false` on each BE/compute group when using Operator
+26.0.1. With an Operator release that supports `systemInitMode`, prepare
+the nodes and choose `NodePrepared` to retain the BE startup checks. The
+Workload Group switch controls OS-level CPU setup. Query admission and
+memory controls remain available.
+
+The disaggregated FE and BE entrypoints copy their projected primary
+configuration before applying cloud settings. FE preserves an explicitly
+configured FQDN mode and defaults to enabling it when the projected file
+omits it. On restart, the entrypoints replace their cloud assignments in
+the writable working copy.
 
 For MS, `doris_cloud.conf` from a ConfigMap is copied into a writable file
 before applying `FDB_ENDPOINT`. Without that environment variable, the
