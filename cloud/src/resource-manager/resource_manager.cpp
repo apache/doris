@@ -629,6 +629,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
+    auto publish_guard = acquire_publish_guard(instance_id);
     err = txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
@@ -780,6 +781,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
+    auto publish_guard = acquire_publish_guard(instance_id);
     err = txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
@@ -925,6 +927,7 @@ std::string ResourceManager::update_cluster(
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instanace_key=" << hex(key) << " instance_id=" << instance_id;
+    auto publish_guard = acquire_publish_guard(instance_id);
     TxnErrorCode err_code = txn->commit();
     if (err_code != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
@@ -1401,6 +1404,7 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
+    auto publish_guard = acquire_publish_guard(instance_id);
     TxnErrorCode err_code = txn->commit();
     if (err_code != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
@@ -1425,6 +1429,8 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
                   << "refresh_instance, instance_id=" << instance_id
                   << " code=" << std::get<0>(ret0) << " msg=" << std::get<1>(ret0);
     };
+
+    auto publish_guard = acquire_publish_guard(instance_id);
 
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
@@ -1454,6 +1460,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
         return ret0;
     }
 
+    TEST_SYNC_POINT("ResourceManager::refresh_instance:after_read_before_publish");
     refresh_instance_with_version(instance_id, instance, read_version);
     LOG(INFO) << "finish refreshing instance, instance_id=" << instance_id << " seq=" << seq
               << " read_version=" << read_version;
@@ -1492,13 +1499,18 @@ void ResourceManager::refresh_instance_with_version(const std::string& instance_
     std::lock_guard l(mtx_);
     if (snapshot_version >= 0) {
         auto ver_it = instance_cache_version_.find(instance_id);
-        if (ver_it != instance_cache_version_.end() && snapshot_version < ver_it->second) {
+        if (ver_it != instance_cache_version_.end() && ver_it->second.version >= 0 &&
+            (snapshot_version < ver_it->second.version ||
+             (ver_it->second.deleted && snapshot_version == ver_it->second.version))) {
             LOG(INFO) << "skip stale refresh_instance for instance_id=" << instance_id
                       << " snapshot_version=" << snapshot_version
-                      << " current_version=" << ver_it->second;
+                      << " current_version=" << ver_it->second.version
+                      << " deleted=" << ver_it->second.deleted;
             return;
         }
-        instance_cache_version_[instance_id] = snapshot_version;
+        auto& entry = instance_cache_version_[instance_id];
+        entry.version = snapshot_version;
+        entry.deleted = false;
     }
     for (auto i = node_info_.begin(); i != node_info_.end();) {
         // erase all nodes belong to this instance_id
@@ -1544,6 +1556,120 @@ void ResourceManager::refresh_instance_with_version(const std::string& instance_
     } else {
         instance_source_snapshot_info_.erase(instance_id);
     }
+}
+
+std::pair<MetaServiceCode, std::string> ResourceManager::evict_deleted_instance(
+        const std::string& instance_id) {
+    std::pair<MetaServiceCode, std::string> ret0 {MetaServiceCode::OK, "OK"};
+    auto& [code, msg] = ret0;
+
+    std::unique_ptr<Transaction> txn0;
+    TxnErrorCode err = txn_kv_->create_txn(&txn0);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = MetaServiceCode::KV_TXN_CREATE_ERR;
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " instance_id=" << instance_id << " err=" << err;
+        return ret0;
+    }
+    std::shared_ptr<Transaction> txn(txn0.release());
+    InstanceInfoPB instance;
+    auto [c0, m0] = get_instance(txn, instance_id, &instance);
+    if (c0 == TxnErrorCode::TXN_OK) {
+        // Instance still exists (e.g. created concurrently with a range scan); do not evict.
+        return ret0;
+    }
+    if (c0 != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+        code = cast_as<ErrCategory::READ>(c0);
+        msg = m0;
+        return ret0;
+    }
+
+    int64_t read_version = -1;
+    err = txn->get_read_version(&read_version);
+    if (err != TxnErrorCode::TXN_OK || read_version < 0) {
+        code = err != TxnErrorCode::TXN_OK ? cast_as<ErrCategory::READ>(err)
+                                           : MetaServiceCode::KV_TXN_GET_ERR;
+        msg = "failed to get read version during evict_deleted_instance";
+        LOG(WARNING) << msg << " instance_id=" << instance_id << " err=" << err
+                     << " read_version=" << read_version;
+        return ret0;
+    }
+
+    evict_deleted_instance_with_version(instance_id, read_version);
+    return ret0;
+}
+
+ResourceManager::PublishGuard ResourceManager::acquire_publish_guard(
+        const std::string& instance_id) {
+    std::lock_guard l(mtx_);
+    ++instance_cache_version_[instance_id].in_flight;
+    return PublishGuard(this, instance_id);
+}
+
+void ResourceManager::release_publish_guard(const std::string& instance_id) {
+    std::lock_guard l(mtx_);
+    auto ver_it = instance_cache_version_.find(instance_id);
+    CHECK(ver_it != instance_cache_version_.end());
+    CHECK_GT(ver_it->second.in_flight, 0);
+    --ver_it->second.in_flight;
+    if (ver_it->second.in_flight == 0 &&
+        (ver_it->second.deleted || ver_it->second.version < 0)) {
+        instance_cache_version_.erase(ver_it);
+    }
+}
+
+void ResourceManager::evict_deleted_instance_with_version(const std::string& instance_id,
+                                                          int64_t read_version) {
+    std::lock_guard l(mtx_);
+    auto ver_it = instance_cache_version_.find(instance_id);
+    if (ver_it != instance_cache_version_.end() && ver_it->second.version >= 0 &&
+        read_version < ver_it->second.version) {
+        LOG(INFO) << "skip stale evict_deleted_instance for instance_id=" << instance_id
+                  << " read_version=" << read_version
+                  << " current_version=" << ver_it->second.version;
+        return;
+    }
+
+    for (auto i = node_info_.begin(); i != node_info_.end();) {
+        if (i->second.instance_id == instance_id) {
+            i = node_info_.erase(i);
+        } else {
+            ++i;
+        }
+    }
+    instance_multi_version_status_.erase(instance_id);
+    instance_source_snapshot_info_.erase(instance_id);
+
+    if (ver_it != instance_cache_version_.end()) {
+        if (ver_it->second.in_flight > 0) {
+            ver_it->second.version = std::max(ver_it->second.version, read_version);
+            ver_it->second.deleted = true;
+            LOG(INFO) << "evicted deleted instance with in-flight publishers, instance_id="
+                      << instance_id << " read_version=" << ver_it->second.version
+                      << " in_flight=" << ver_it->second.in_flight;
+        } else {
+            instance_cache_version_.erase(ver_it);
+            LOG(INFO) << "evicted deleted instance and reclaimed watermark, instance_id="
+                      << instance_id << " read_version=" << read_version;
+        }
+    }
+}
+
+std::vector<std::string> ResourceManager::get_active_version_instance_ids() const {
+    std::shared_lock l(mtx_);
+    std::vector<std::string> ids;
+    ids.reserve(instance_cache_version_.size());
+    for (const auto& [id, ver] : instance_cache_version_) {
+        if (ver.version >= 0 && !ver.deleted) {
+            ids.push_back(id);
+        }
+    }
+    return ids;
+}
+
+bool ResourceManager::has_cached_version(const std::string& instance_id) const {
+    std::shared_lock l(mtx_);
+    return instance_cache_version_.find(instance_id) != instance_cache_version_.end();
 }
 
 bool ResourceManager::is_version_read_enabled(std::string_view instance_id) const {

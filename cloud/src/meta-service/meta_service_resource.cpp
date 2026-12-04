@@ -2573,6 +2573,7 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_id=" << request->instance_id() << " instance_key=" << hex(key);
+    auto publish_guard = resource_mgr_->acquire_publish_guard(instance_id);
     err = txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::COMMIT>(err);
