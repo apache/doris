@@ -54,13 +54,16 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -84,12 +87,13 @@ import java.util.stream.Stream;
 public interface IcebergCatalogOps {
 
     /**
-     * Lists the top-level database (namespace) names, or an empty list when the catalog does not
-     * support namespaces. Returns the LAST level of each namespace (mirrors the legacy skeleton).
+     * Lists database names, or an empty list when the catalog does not support namespaces.
+     * Flat discovery returns each child's last level. REST nested discovery returns full names,
+     * omitting ambiguous names when a root is configured.
      */
     List<String> listDatabaseNames();
 
-    /** Returns {@code true} iff the database (namespace) exists; {@code false} when no namespace support. */
+    /** Checks whether the namespace exists and can be exposed by its database name. */
     boolean databaseExists(String dbName);
 
     /** Lists the table names in {@code dbName}. */
@@ -331,9 +335,15 @@ public interface IcebergCatalogOps {
                 LOG.warn("Iceberg catalog does not support namespaces");
                 return Collections.emptyList();
             }
+            SupportsNamespaces nsCatalog = (SupportsNamespaces) catalog;
             Namespace root = rootNamespace();
             try {
-                return listNestedNamespaces(root);
+                if (!usesNestedNamespaces()) {
+                    return nsCatalog.listNamespaces(root).stream()
+                            .map(namespace -> namespace.level(namespace.length() - 1))
+                            .collect(Collectors.toList());
+                }
+                return toNestedDatabaseNames(listNestedNamespaces(nsCatalog, nsCatalog.listNamespaces(root)));
             } catch (NoSuchNamespaceException e) {
                 // Hadoop creates the warehouse lazily with the first namespace. Its absent implicit
                 // root is an empty catalog, unlike a missing named or REST root; I/O errors still fail.
@@ -344,32 +354,155 @@ public interface IcebergCatalogOps {
             }
         }
 
-        /**
-         * Lists databases under {@code parentNs}, mirroring legacy {@code IcebergMetadataOps}: for a REST
-         * flavor with {@code iceberg.rest.nested-namespace-enabled=true} it RECURSES, emitting each child's
-         * dotted {@code toString()} followed by its descendants; otherwise it returns each child's last
-         * level only. Assumes the catalog is a {@link SupportsNamespaces} (guarded by the callers).
-         */
-        private List<String> listNestedNamespaces(Namespace parentNs) {
-            SupportsNamespaces nsCatalog = (SupportsNamespaces) catalog;
-            if (restFlavor && nestedNamespaceEnabled) {
-                return nsCatalog.listNamespaces(parentNs).stream()
-                        .flatMap(childNs -> {
-                            try {
-                                List<String> descendants = listNestedNamespaces(childNs);
-                                return Stream.concat(Stream.of(childNs.toString()), descendants.stream());
-                            } catch (NoSuchNamespaceException e) {
-                                // A child can be dropped after its parent was listed. Skip that branch,
-                                // including the stale child name, without hiding failures to list the root.
-                                LOG.debug("Namespace {} was dropped during listing", childNs, e);
-                                return Stream.empty();
-                            }
-                        })
-                        .collect(Collectors.toList());
-            }
-            return nsCatalog.listNamespaces(parentNs).stream()
-                    .map(ns -> ns.level(ns.length() - 1))
+        /** Collects structured namespaces in discovery order: each child followed by its descendants. */
+        private List<Namespace> listNestedNamespaces(SupportsNamespaces nsCatalog, List<Namespace> children) {
+            return children.stream()
+                    .flatMap(child -> listNamespacesIfPresent(nsCatalog, child).stream()
+                            .flatMap(grandchildren -> Stream.concat(
+                                    Stream.of(child), listNestedNamespaces(nsCatalog, grandchildren).stream())))
                     .collect(Collectors.toList());
+        }
+
+        private Optional<List<Namespace>> listNamespacesIfPresent(SupportsNamespaces nsCatalog, Namespace namespace) {
+            try {
+                return Optional.of(nsCatalog.listNamespaces(namespace));
+            } catch (NoSuchNamespaceException e) {
+                LOG.debug("Namespace {} was not found during listing", namespace, e);
+                return Optional.empty();
+            }
+        }
+
+        private boolean usesNestedNamespaces() {
+            return restFlavor && nestedNamespaceEnabled;
+        }
+
+        private List<String> toNestedDatabaseNames(List<Namespace> namespaces) {
+            Set<String> unrepresentableNames = new HashSet<>();
+            if (externalCatalogName.isPresent()) {
+                // A dotted child level aliases a different hierarchy, even if that hierarchy also exists.
+                for (Namespace namespace : namespaces) {
+                    if (hasDottedChildLevel(namespace)) {
+                        unrepresentableNames.add(namespace.toString());
+                        LOG.warn("Cannot expose Iceberg namespace {}: a child level contains '.'",
+                                Arrays.toString(namespace.levels()));
+                    }
+                }
+            }
+            return namespaces.stream()
+                    .map(Namespace::toString)
+                    .filter(name -> !unrepresentableNames.contains(name))
+                    .collect(Collectors.toList());
+        }
+
+        private static boolean hasDottedChildLevel(Namespace namespace) {
+            // The configured root is one known level, so dots within that root remain unambiguous.
+            for (int index = 1; index < namespace.length(); index++) {
+                if (namespace.level(index).contains(".")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean hasDottedNamespaceAlias(SupportsNamespaces nsCatalog, Namespace namespace,
+                boolean allowListFallback) {
+            // A single child level has no alternative split after the configured root.
+            if (!usesNestedNamespaces() || !externalCatalogName.isPresent() || namespace.length() <= 2) {
+                return false;
+            }
+            Namespace root = rootNamespace();
+            // A missing root cannot contain an alias. The backend can still create the missing parents.
+            return listNamespacesIfPresent(nsCatalog, root)
+                    .map(children -> hasDottedNamespaceAlias(
+                            nsCatalog, root, children, namespace.toString(), allowListFallback))
+                    .orElse(false);
+        }
+
+        private boolean hasDottedNamespaceAlias(SupportsNamespaces nsCatalog, Namespace parent,
+                List<Namespace> children, String dbName, boolean allowListFallback) {
+            int parentLength = parent.length();
+            for (Namespace child : children) {
+                // A server that uses dots in the LIST query can return children of a different structured parent.
+                if (!isDirectChild(parent, child)) {
+                    continue;
+                }
+                String childName = child.toString();
+                boolean exact = dbName.equals(childName);
+                if (!exact && !dbName.startsWith(childName + ".")) {
+                    continue;
+                }
+                int suffixStart = childName.length() + 1;
+                if (child.level(parentLength).contains(".")) {
+                    // Start with a dotted level returned by LIST. JDBC can report existence for
+                    // different arrays that map to the same stored name. REST LIST can join a real
+                    // dotted level ambiguously, while the exact HEAD/GET path preserves it.
+                    boolean exists;
+                    try {
+                        exists = nsCatalog.namespaceExists(child)
+                                && (exact || existsNamespaceWithSuffix(
+                                        nsCatalog, child, dbName.substring(suffixStart)));
+                    } catch (UnsupportedOperationException unsupported) {
+                        if (!allowListFallback) {
+                            throw unsupported;
+                        }
+                        exists = exact
+                                ? listNamespacesIfPresent(nsCatalog, parent).map(listed -> listed.contains(child))
+                                        .orElse(false)
+                                : existsListedNamespaceWithSuffix(nsCatalog, child, dbName.substring(suffixStart));
+                    }
+                    if (exists) {
+                        return true;
+                    }
+                } else if (!exact && dbName.indexOf('.', suffixStart) >= 0
+                        && listNamespacesIfPresent(nsCatalog, child)
+                                .map(grandchildren -> hasDottedNamespaceAlias(
+                                        nsCatalog, child, grandchildren, dbName, allowListFallback))
+                                .orElse(false)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** Looks for the remaining display suffix below an observed literal-dot prefix using exact paths. */
+        private boolean existsNamespaceWithSuffix(SupportsNamespaces nsCatalog, Namespace parent, String suffix) {
+            if (nsCatalog.namespaceExists(appendNamespaceLevel(parent, suffix))) {
+                return true;
+            }
+            for (int dot = suffix.indexOf('.'); dot >= 0; dot = suffix.indexOf('.', dot + 1)) {
+                Namespace child = appendNamespaceLevel(parent, suffix.substring(0, dot));
+                if (nsCatalog.namespaceExists(child)
+                        && existsNamespaceWithSuffix(nsCatalog, child, suffix.substring(dot + 1))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean existsListedNamespaceWithSuffix(SupportsNamespaces nsCatalog, Namespace parent, String suffix) {
+            for (Namespace child : listNamespacesIfPresent(nsCatalog, parent).orElseGet(Collections::emptyList)) {
+                if (!isDirectChild(parent, child)) {
+                    continue;
+                }
+                String level = child.level(parent.length());
+                if (suffix.equals(level) || (suffix.startsWith(level + ".")
+                        && existsListedNamespaceWithSuffix(nsCatalog, child, suffix.substring(level.length() + 1)))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean isDirectChild(Namespace parent, Namespace child) {
+            int parentLength = parent.length();
+            return child.length() == parentLength + 1
+                    && Arrays.equals(parent.levels(), 0, parentLength, child.levels(), 0, parentLength);
+        }
+
+        private static Namespace appendNamespaceLevel(Namespace parent, String level) {
+            String[] levels = Arrays.copyOf(parent.levels(), parent.length() + 1);
+            levels[parent.length()] = level;
+            return Namespace.of(levels);
         }
 
         @Override
@@ -377,7 +510,10 @@ public interface IcebergCatalogOps {
             if (!(catalog instanceof SupportsNamespaces)) {
                 return false;
             }
-            return ((SupportsNamespaces) catalog).namespaceExists(toNamespace(dbName));
+            SupportsNamespaces nsCatalog = (SupportsNamespaces) catalog;
+            Namespace namespace = toNamespace(dbName);
+            // The remote IF NOT EXISTS probe must exclude names hidden by dotted aliases.
+            return nsCatalog.namespaceExists(namespace) && !hasDottedNamespaceAlias(nsCatalog, namespace, false);
         }
 
         @Override
@@ -473,7 +609,13 @@ public interface IcebergCatalogOps {
 
         @Override
         public void createDatabase(String dbName, Map<String, String> properties) {
-            requireNamespaces().createNamespace(toNamespace(dbName), properties);
+            SupportsNamespaces nsCatalog = requireNamespaces();
+            Namespace namespace = toNamespace(dbName);
+            if (hasDottedNamespaceAlias(nsCatalog, namespace, true)) {
+                throw new DorisConnectorException("Iceberg database '" + dbName
+                        + "' is ambiguous because a namespace with a literal dot in a child level has the same name");
+            }
+            nsCatalog.createNamespace(namespace, properties);
         }
 
         @Override
@@ -942,16 +1084,29 @@ public interface IcebergCatalogOps {
         }
 
         /**
-         * Builds the multi-level namespace for {@code dbName}, mirroring legacy {@code getNamespace}: split
-         * on {@code '.'} (omit empties / trim), then append the external-catalog level last when present.
+         * Inverts database discovery: rooted direct children have relative names, while rooted nested
+         * names already include the root. Unrooted names retain their existing dotted parsing.
          */
         private Namespace toNamespace(String dbName) {
-            // Use the SAME Guava splitter as legacy IcebergMetadataOps.getNamespace so splitting is
-            // byte-faithful — including trimResults()==CharMatcher.whitespace(), which trims Unicode
-            // whitespace above U+0020 (e.g. U+3000) that String.trim() would leave behind.
-            List<String> levels = new ArrayList<>(
-                    Splitter.on('.').omitEmptyStrings().trimResults().splitToList(dbName));
-            externalCatalogName.ifPresent(levels::add);
+            if (!externalCatalogName.isPresent()) {
+                return Namespace.of(Splitter.on('.').omitEmptyStrings().trimResults().splitToList(dbName)
+                        .toArray(new String[0]));
+            }
+            String root = externalCatalogName.get();
+            if (!usesNestedNamespaces()) {
+                return Namespace.of(root, dbName);
+            }
+            String prefix = root + ".";
+            if (!dbName.startsWith(prefix)) {
+                throw new DorisConnectorException("Iceberg database '" + dbName
+                        + "' must be under the configured namespace root '" + root
+                        + "' when nested namespaces are enabled");
+            }
+            // Remove the known root before splitting so a dot inside the root stays in one level.
+            // Preserve child levels exactly as returned by discovery, including whitespace.
+            List<String> levels = new ArrayList<>();
+            levels.add(root);
+            levels.addAll(Splitter.on('.').splitToList(dbName.substring(prefix.length())));
             return Namespace.of(levels.toArray(new String[0]));
         }
 

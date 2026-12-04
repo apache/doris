@@ -666,7 +666,7 @@ public class IcebergConnector implements Connector {
      * gating mirrored from legacy {@code IcebergMetadataOps} (a single per-catalog ops that carried this for ALL
      * of metadata/scan/write/procedure): nested-namespace recursion is REST-only and flag-gated; view filtering
      * is REST-flag-gated; a configured {@code external_catalog.name} roots namespaces (REST 3-level
-     * {@code <db>.<table>} living under {@code [<db>, <cat>]}). ALL FOUR call sites (getMetadata + the three
+     * {@code <db>.<table>} living under {@code [<cat>, <db>]}). ALL FOUR call sites (getMetadata + the three
      * provider getters) share this so they resolve namespaces identically — in particular {@code loadTable} (the
      * only seam method scan/write/procedure use) must honour {@code external_catalog.name} or 3-level REST
      * catalogs resolve to the wrong namespace.
@@ -822,11 +822,8 @@ public class IcebergConnector implements Connector {
 
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider() {
-        // Mirrors PaimonConnector.getScanPlanProvider: build a fresh provider per call over the lazily-built
-        // live catalog. Scan planning resolves the table via catalogOps.loadTable, which honours
-        // external_catalog.name (REST 3-level catalogs), so it must share getMetadata's fully-threaded ops
-        // (newCatalogBackedOps) — the listing-only flags (nested-namespace / view) are inert on this path but
-        // threaded for parity with the legacy single per-catalog IcebergMetadataOps.
+        // Scan planning resolves tables through catalogOps.loadTable, so share metadata's ops to apply
+        // both the configured root and the REST nested-namespace mode.
         return new IcebergScanPlanProvider(catalogProps,
                 this::newCatalogBackedOps, context, manifestCache,
                 tableCache, catalogResourceTracker);
