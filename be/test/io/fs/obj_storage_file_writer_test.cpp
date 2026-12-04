@@ -321,6 +321,18 @@ public:
         // The upload pool has stopped, so no upload can still use this filesystem.
         obj_fs.reset();
     }
+
+    // FileWriter::init_cache_builder() looks up a cache when a writer receives options.
+    // This fixture only sets up object storage, so disable the file cache.
+    void SetUp() override {
+        _old_enable_file_cache = config::enable_file_cache;
+        config::enable_file_cache = false;
+    }
+
+    void TearDown() override { config::enable_file_cache = _old_enable_file_cache; }
+
+private:
+    bool _old_enable_file_cache = false;
 };
 
 TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {

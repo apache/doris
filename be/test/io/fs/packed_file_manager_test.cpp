@@ -236,6 +236,9 @@ protected:
         config::packed_file_small_file_count_threshold = 100;
         config::deploy_mode.clear();
         config::cloud_unique_id.clear();
+        // The fixture has no file cache. Disable it so PackedAppendContext defaults to
+        // writing small files only to the mock filesystem.
+        config::enable_file_cache = false;
         config::enable_file_cache_write_from_s3_file_writer = true;
 
         file_system = std::make_shared<MockFileSystem>();
