@@ -1227,11 +1227,163 @@ static int check_recycle_txn_keys(std::shared_ptr<TxnKv> txn_kv, std::string ins
     return 0;
 }
 
+static int create_instance(const std::string& internal_stage_id,
+                           const std::string& external_stage_id, InstanceInfoPB& instance_info) {
+    // create internal stage
+    {
+        std::string s3_prefix = "internal_prefix";
+        std::string stage_prefix = fmt::format("{}/stage/root/{}/", s3_prefix, internal_stage_id);
+        ObjectStoreInfoPB object_info;
+        object_info.set_id(internal_stage_id); // test use accessor_map_ in recycle
+
+        StagePB internal_stage;
+        internal_stage.set_type(StagePB::INTERNAL);
+        internal_stage.set_stage_id(internal_stage_id);
+        ObjectStoreInfoPB internal_object_info;
+        internal_object_info.set_prefix(stage_prefix);
+        internal_object_info.set_id("0");
+        internal_stage.mutable_obj_info()->CopyFrom(internal_object_info);
+
+        instance_info.add_obj_info()->CopyFrom(object_info);
+        instance_info.add_stages()->CopyFrom(internal_stage);
+    }
+
+    // create external stage
+    {
+        ObjectStoreInfoPB object_info;
+        object_info.set_id(external_stage_id);
+
+        StagePB external_stage;
+        external_stage.set_type(StagePB::EXTERNAL);
+        external_stage.set_stage_id(external_stage_id);
+        external_stage.mutable_obj_info()->CopyFrom(object_info);
+
+        instance_info.add_obj_info()->CopyFrom(object_info);
+        instance_info.add_stages()->CopyFrom(external_stage);
+    }
+
+    instance_info.set_instance_id(instance_id);
+    return 0;
+}
+
 static void put_instance_info(TxnKv* txn_kv, const InstanceInfoPB& instance_info) {
     std::unique_ptr<Transaction> txn;
     ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
     txn->put(instance_key({instance_info.instance_id()}), instance_info.SerializeAsString());
     ASSERT_EQ(TxnErrorCode::TXN_OK, txn->commit());
+}
+
+static int create_copy_job(TxnKv* txn_kv, const std::string& stage_id, int64_t table_id,
+                           StagePB::StageType stage_type, CopyJobPB::JobStatus job_status,
+                           std::vector<ObjectFilePB> object_files, int64_t timeout_time,
+                           int64_t start_time = 0, int64_t finish_time = 0) {
+    std::string key;
+    std::string val;
+    CopyJobKeyInfo key_info {instance_id, stage_id, table_id, "copy_id", 0};
+    copy_job_key(key_info, &key);
+
+    CopyJobPB copy_job;
+    copy_job.set_stage_type(stage_type);
+    copy_job.set_job_status(job_status);
+    copy_job.set_timeout_time_ms(timeout_time);
+    if (start_time != 0) {
+        copy_job.set_start_time_ms(start_time);
+    }
+    if (finish_time != 0) {
+        copy_job.set_finish_time_ms(finish_time);
+    }
+    for (const auto& file : object_files) {
+        copy_job.add_object_files()->CopyFrom(file);
+    }
+    copy_job.SerializeToString(&val);
+
+    std::vector<std::string> file_keys;
+    std::string file_val;
+    CopyFilePB copy_file;
+    copy_file.set_copy_id("copy_id");
+    copy_file.set_group_id(0);
+    file_val = copy_file.SerializeAsString();
+
+    // create job files
+    for (const auto& file : object_files) {
+        CopyFileKeyInfo file_info {instance_id, stage_id, table_id, file.relative_path(),
+                                   file.etag()};
+        std::string file_key;
+        copy_file_key(file_info, &file_key);
+        file_keys.push_back(file_key);
+    }
+
+    std::unique_ptr<Transaction> txn;
+    if (txn_kv->create_txn(&txn) != TxnErrorCode::TXN_OK) {
+        return -1;
+    }
+    txn->put(key, val);
+    for (const auto& file_key : file_keys) {
+        txn->put(file_key, file_val);
+    }
+    if (txn->commit() != TxnErrorCode::TXN_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static int copy_job_exists(TxnKv* txn_kv, const std::string& stage_id, int64_t table_id,
+                           bool* exist) {
+    std::string key;
+    std::string val;
+    CopyJobKeyInfo key_info {instance_id, stage_id, table_id, "copy_id", 0};
+    copy_job_key(key_info, &key);
+
+    std::unique_ptr<Transaction> txn;
+    if (txn_kv->create_txn(&txn) != TxnErrorCode::TXN_OK) {
+        return -1;
+    }
+    TxnErrorCode err = txn->get(key, &val);
+    if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+        return -1;
+    }
+    *exist = err == TxnErrorCode::TXN_OK;
+    return 0;
+}
+
+static int create_object_files(StorageVaultAccessor* accessor,
+                               std::vector<ObjectFilePB>* object_files) {
+    for (auto& file : *object_files) {
+        auto key = file.relative_path();
+        if (accessor->put_file(key, "") != 0) {
+            return -1;
+        }
+        file.set_etag("");
+    }
+    return 0;
+}
+
+static int get_copy_file_num(TxnKv* txn_kv, const std::string& stage_id, int64_t table_id,
+                             int* file_num) {
+    *file_num = 0;
+    std::string key0;
+    std::string key1;
+    CopyFileKeyInfo key_info0 {instance_id, stage_id, table_id, "", ""};
+    CopyFileKeyInfo key_info1 {instance_id, stage_id, table_id + 1, "", ""};
+    copy_file_key(key_info0, &key0);
+    copy_file_key(key_info1, &key1);
+
+    std::unique_ptr<Transaction> txn;
+    if (txn_kv->create_txn(&txn) != TxnErrorCode::TXN_OK) {
+        return -1;
+    }
+    std::unique_ptr<RangeGetIterator> it;
+    while (it == nullptr /* may be not init */ || it->more()) {
+        if (txn->get(key0, key1, &it) != TxnErrorCode::TXN_OK) {
+            return -1;
+        }
+        while (it->has_next()) {
+            it->next();
+            ++(*file_num);
+        }
+        key0.push_back('\x00');
+    }
+    return 0;
 }
 
 static void check_delete_bitmap_keys_size(TxnKv* txn_kv, int64_t tablet_id, int expected_size,
@@ -4142,14 +4294,369 @@ TEST(RecyclerTest, recycle_expired_txn_label) {
     }
 }
 
+void create_object_file_pb(std::string prefix, std::vector<ObjectFilePB>* object_files,
+                           int file_num = 10) {
+    for (int i = 0; i < file_num; ++i) {
+        ObjectFilePB object_file;
+        // create object in S3, pay attention to the relative path
+        object_file.set_relative_path(prefix + "/obj_" + std::to_string(i));
+        object_file.set_etag("");
+        object_files->push_back(object_file);
+    }
+}
+
+TEST(RecyclerTest, recycle_copy_jobs) {
+    using namespace std::chrono;
+    auto txn_kv = std::dynamic_pointer_cast<TxnKv>(std::make_shared<MemTxnKv>());
+    ASSERT_NE(txn_kv.get(), nullptr);
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    // create internal/external stage
+    std::string internal_stage_id = "internal";
+    std::string external_stage_id = "external";
+    std::string nonexist_internal_stage_id = "non_exist_internal";
+    std::string nonexist_external_stage_id = "non_exist_external";
+
+    InstanceInfoPB instance_info;
+    create_instance(internal_stage_id, external_stage_id, instance_info);
+    InstanceRecycler recycler(txn_kv, instance_info, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto internal_accessor = recycler.accessor_map_.find(internal_stage_id)->second;
+
+    // create internal stage copy job with finish status
+    {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb("0", &object_files);
+        ASSERT_EQ(create_object_files(internal_accessor.get(), &object_files), 0);
+        create_copy_job(txn_kv.get(), internal_stage_id, 0, StagePB::INTERNAL, CopyJobPB::FINISH,
+                        object_files, 0);
+    }
+    // create internal stage copy job and files with loading status which is timeout
+    {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb("5", &object_files);
+        ASSERT_EQ(create_object_files(internal_accessor.get(), &object_files), 0);
+        create_copy_job(txn_kv.get(), internal_stage_id, 5, StagePB::INTERNAL, CopyJobPB::LOADING,
+                        object_files, 0);
+    }
+    // create internal stage copy job and files with loading status which is not timeout
+    {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb("6", &object_files);
+        ASSERT_EQ(create_object_files(internal_accessor.get(), &object_files), 0);
+        create_copy_job(txn_kv.get(), internal_stage_id, 6, StagePB::INTERNAL, CopyJobPB::LOADING,
+                        object_files, 9963904963479L);
+    }
+    // create internal stage copy job with deleted stage id
+    {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb("8", &object_files);
+        ASSERT_EQ(create_object_files(internal_accessor.get(), &object_files), 0);
+        ASSERT_EQ(0, create_copy_job(txn_kv.get(), nonexist_internal_stage_id, 8, StagePB::INTERNAL,
+                                     CopyJobPB::FINISH, object_files, 0));
+    }
+    // ----- external stage ----
+    // <table_id, timeout_time, start_time, finish_time, job_status>
+    std::vector<std::tuple<int, int64_t, int64_t, int64_t, CopyJobPB::JobStatus>>
+            external_copy_jobs;
+    uint64_t current_time =
+            duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    int64_t expire_time = current_time - config::copy_job_max_retention_second * 1000 - 1000;
+    int64_t not_expire_time = current_time - config::copy_job_max_retention_second * 1000 / 2;
+    // create external stage copy job with start time not expired and no finish time
+    external_copy_jobs.emplace_back(1, 0, 9963904963479L, 0, CopyJobPB::FINISH);
+    // create external stage copy job with start time expired and no finish time
+    external_copy_jobs.emplace_back(2, 0, expire_time, 0, CopyJobPB::FINISH);
+    // create external stage copy job with start time not expired and finish time not expired
+    external_copy_jobs.emplace_back(9, 0, expire_time, not_expire_time, CopyJobPB::FINISH);
+    // create external stage copy job with start time expired and finish time expired
+    external_copy_jobs.emplace_back(10, 0, expire_time, expire_time + 1, CopyJobPB::FINISH);
+    // create external stage copy job and files with loading status which is timeout
+    external_copy_jobs.emplace_back(3, 0, 0, 0, CopyJobPB::LOADING);
+    // create external stage copy job and files with loading status which is not timeout
+    external_copy_jobs.emplace_back(4, 9963904963479L, 0, 0, CopyJobPB::LOADING);
+    for (const auto& [table_id, timeout_time, start_time, finish_time, job_status] :
+         external_copy_jobs) {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb(external_stage_id + "_" + std::to_string(table_id), &object_files);
+        create_copy_job(txn_kv.get(), external_stage_id, table_id, StagePB::EXTERNAL, job_status,
+                        object_files, timeout_time, start_time, finish_time);
+    }
+    // create external stage copy job with deleted stage id
+    {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb(nonexist_external_stage_id + "_7", &object_files);
+        ASSERT_EQ(0, create_copy_job(txn_kv.get(), nonexist_external_stage_id, 7, StagePB::EXTERNAL,
+                                     CopyJobPB::FINISH, object_files, 0));
+    }
+    {
+        // <stage_id, table_id>
+        std::vector<std::tuple<std::string, int>> stage_table_files;
+        stage_table_files.emplace_back(internal_stage_id, 0);
+        stage_table_files.emplace_back(nonexist_internal_stage_id, 8);
+        stage_table_files.emplace_back(external_stage_id, 1);
+        stage_table_files.emplace_back(external_stage_id, 2);
+        stage_table_files.emplace_back(external_stage_id, 9);
+        stage_table_files.emplace_back(external_stage_id, 10);
+        stage_table_files.emplace_back(external_stage_id, 3);
+        stage_table_files.emplace_back(external_stage_id, 4);
+        stage_table_files.emplace_back(external_stage_id, 9);
+        stage_table_files.emplace_back(nonexist_external_stage_id, 7);
+        // check copy files
+        for (const auto& [stage_id, table_id] : stage_table_files) {
+            int file_num = 0;
+            ASSERT_EQ(0, get_copy_file_num(txn_kv.get(), stage_id, table_id, &file_num));
+            ASSERT_EQ(10, file_num);
+        }
+    }
+
+    ASSERT_EQ(recycler.recycle_copy_jobs(), 0);
+
+    // check object files
+    std::vector<std::tuple<std::shared_ptr<StorageVaultAccessor>, std::string, int>>
+            prefix_and_files_list;
+    prefix_and_files_list.emplace_back(internal_accessor, "0/", 0);
+    prefix_and_files_list.emplace_back(internal_accessor, "5/", 10);
+    prefix_and_files_list.emplace_back(internal_accessor, "6/", 10);
+    prefix_and_files_list.emplace_back(internal_accessor, "8/", 10);
+    for (const auto& [accessor, relative_path, file_num] : prefix_and_files_list) {
+        std::unique_ptr<ListIterator> list_iter;
+        ASSERT_EQ(0, accessor->list_directory(relative_path, &list_iter));
+        int cnt = 0;
+        while (list_iter->next().has_value()) {
+            ++cnt;
+        }
+        ASSERT_EQ(file_num, cnt) << relative_path;
+    }
+
+    // check fdb kvs
+    // <stage_id, table_id, expected_files, expected_job_exists>
+    std::vector<std::tuple<std::string, int, int, bool>> stage_table_files;
+    stage_table_files.emplace_back(internal_stage_id, 0, 0, false);
+    stage_table_files.emplace_back(nonexist_internal_stage_id, 8, 0, false);
+    stage_table_files.emplace_back(internal_stage_id, 5, 0, false);
+    stage_table_files.emplace_back(internal_stage_id, 6, 10, true);
+    stage_table_files.emplace_back(external_stage_id, 1, 10, true);
+    stage_table_files.emplace_back(external_stage_id, 2, 0, false);
+    stage_table_files.emplace_back(external_stage_id, 9, 10, true);
+    stage_table_files.emplace_back(external_stage_id, 10, 0, false);
+    stage_table_files.emplace_back(external_stage_id, 3, 0, false);
+    stage_table_files.emplace_back(external_stage_id, 4, 10, true);
+    stage_table_files.emplace_back(nonexist_external_stage_id, 7, 0, false);
+    for (const auto& [stage_id, table_id, files, expected_job_exists] : stage_table_files) {
+        // check copy files
+        int file_num = 0;
+        ASSERT_EQ(0, get_copy_file_num(txn_kv.get(), stage_id, table_id, &file_num)) << table_id;
+        EXPECT_EQ(files, file_num) << table_id;
+        // check copy jobs
+        bool exist = false;
+        ASSERT_EQ(0, copy_job_exists(txn_kv.get(), stage_id, table_id, &exist)) << table_id;
+        EXPECT_EQ(expected_job_exists, exist) << table_id;
+    }
+}
+
+TEST(RecyclerTest, recycle_batch_copy_jobs) {
+    auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("MockAccessor::delete_files", [](auto&& args) {
+        auto* ret = try_any_cast_ret<int>(args);
+        ret->first = -1;
+        ret->second = true;
+    });
+    sp->enable_processing();
+    using namespace std::chrono;
+    auto txn_kv = std::dynamic_pointer_cast<TxnKv>(std::make_shared<MemTxnKv>());
+    ASSERT_NE(txn_kv.get(), nullptr);
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    // create internal/external stage
+    std::string internal_stage_id = "internal";
+    std::string external_stage_id = "external";
+    std::string nonexist_internal_stage_id = "non_exist_internal";
+    std::string nonexist_external_stage_id = "non_exist_external";
+
+    InstanceInfoPB instance_info;
+    create_instance(internal_stage_id, external_stage_id, instance_info);
+    InstanceRecycler recycler(txn_kv, instance_info, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    const auto& internal_accessor = recycler.accessor_map_.find(internal_stage_id)->second;
+
+    // create internal stage copy job with finish status
+    {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb("0", &object_files, 1000);
+        ASSERT_EQ(create_object_files(internal_accessor.get(), &object_files), 0);
+        create_copy_job(txn_kv.get(), internal_stage_id, 0, StagePB::INTERNAL, CopyJobPB::FINISH,
+                        object_files, 0);
+    }
+    {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb("4", &object_files);
+        ASSERT_EQ(create_object_files(internal_accessor.get(), &object_files), 0);
+        create_copy_job(txn_kv.get(), internal_stage_id, 4, StagePB::INTERNAL, CopyJobPB::FINISH,
+                        object_files, 0);
+    }
+    // create internal stage copy job with deleted stage id
+    {
+        std::vector<ObjectFilePB> object_files;
+        create_object_file_pb("8", &object_files);
+        ASSERT_EQ(create_object_files(internal_accessor.get(), &object_files), 0);
+        ASSERT_EQ(0, create_copy_job(txn_kv.get(), nonexist_internal_stage_id, 8, StagePB::INTERNAL,
+                                     CopyJobPB::FINISH, object_files, 0));
+    }
+
+    ASSERT_EQ(recycler.recycle_copy_jobs(), 0);
+
+    // check object files
+    std::vector<std::tuple<std::shared_ptr<StorageVaultAccessor>, std::string, int>>
+            prefix_and_files_list;
+    prefix_and_files_list.emplace_back(internal_accessor, "0/", 1000);
+    prefix_and_files_list.emplace_back(internal_accessor, "4/", 10);
+    prefix_and_files_list.emplace_back(internal_accessor, "8/", 10);
+    for (const auto& [accessor, relative_path, file_num] : prefix_and_files_list) {
+        std::unique_ptr<ListIterator> list_iter;
+        ASSERT_EQ(0, accessor->list_directory(relative_path, &list_iter));
+        int cnt = 0;
+        while (list_iter->next().has_value()) {
+            ++cnt;
+        }
+        ASSERT_EQ(file_num, cnt);
+    }
+
+    // check fdb kvs
+    // <stage_id, table_id, expected_files, expected_job_exists>
+    std::vector<std::tuple<std::string, int, int, bool>> stage_table_files;
+    stage_table_files.emplace_back(internal_stage_id, 0, 1000, true);
+    stage_table_files.emplace_back(internal_stage_id, 4, 10, true);
+    stage_table_files.emplace_back(nonexist_internal_stage_id, 8, 0, false);
+    for (const auto& [stage_id, table_id, files, expected_job_exists] : stage_table_files) {
+        // check copy files
+        int file_num = 0;
+        ASSERT_EQ(0, get_copy_file_num(txn_kv.get(), stage_id, table_id, &file_num)) << table_id;
+        EXPECT_EQ(files, file_num) << table_id;
+        // check copy jobs
+        bool exist = false;
+        ASSERT_EQ(0, copy_job_exists(txn_kv.get(), stage_id, table_id, &exist)) << table_id;
+        EXPECT_EQ(expected_job_exists, exist) << table_id;
+    }
+
+    sp->clear_call_back("MockAccessor::delete_files");
+    ASSERT_EQ(recycler.recycle_copy_jobs(), 0);
+
+    // check object files
+    prefix_and_files_list.clear();
+    prefix_and_files_list.emplace_back(internal_accessor, "0/", 0);
+    prefix_and_files_list.emplace_back(internal_accessor, "4/", 0);
+    prefix_and_files_list.emplace_back(internal_accessor, "8/", 10);
+    for (const auto& [accessor, relative_path, file_num] : prefix_and_files_list) {
+        std::unique_ptr<ListIterator> list_iter;
+        ASSERT_EQ(0, accessor->list_directory(relative_path, &list_iter));
+        int cnt = 0;
+        while (list_iter->next().has_value()) {
+            ++cnt;
+        }
+        ASSERT_EQ(file_num, cnt);
+    }
+
+    // check fdb kvs
+    // <stage_id, table_id, expected_files, expected_job_exists>
+    stage_table_files.clear();
+    stage_table_files.emplace_back(internal_stage_id, 0, 0, false);
+    stage_table_files.emplace_back(internal_stage_id, 4, 0, false);
+    stage_table_files.emplace_back(nonexist_internal_stage_id, 8, 0, false);
+    for (const auto& [stage_id, table_id, files, expected_job_exists] : stage_table_files) {
+        // check copy files
+        int file_num = 0;
+        ASSERT_EQ(0, get_copy_file_num(txn_kv.get(), stage_id, table_id, &file_num)) << table_id;
+        EXPECT_EQ(files, file_num) << table_id;
+        // check copy jobs
+        bool exist = false;
+        ASSERT_EQ(0, copy_job_exists(txn_kv.get(), stage_id, table_id, &exist)) << table_id;
+        EXPECT_EQ(expected_job_exists, exist) << table_id;
+    }
+}
+
+TEST(RecyclerTest, recycle_stage) {
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    auto txn_kv = std::dynamic_pointer_cast<TxnKv>(std::make_shared<MemTxnKv>());
+    ASSERT_NE(txn_kv.get(), nullptr);
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    std::string stage_prefix = "prefix/stage/bob/bc9fff5e-5f91-4168-8eaa-0afd6667f7ef";
+    ObjectStoreInfoPB object_info;
+    object_info.set_id("obj_id");
+    InstanceInfoPB instance;
+    instance.set_instance_id(mock_instance);
+    instance.add_obj_info()->CopyFrom(object_info);
+
+    InstanceRecycler recycler(txn_kv, instance, thread_group,
+                              std::make_shared<TxnLazyCommitter>(txn_kv));
+    ASSERT_EQ(recycler.init(), 0);
+    auto accessor = recycler.accessor_map_.begin()->second;
+    for (int i = 0; i < 10; ++i) {
+        accessor->put_file(std::to_string(i) + ".csv", "");
+    }
+
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "recycle_stage:get_accessor",
+            [&](auto&& args) {
+                *try_any_cast<std::shared_ptr<StorageVaultAccessor>*>(args[0]) = accessor;
+                auto* ret = try_any_cast_ret<int>(args);
+                ret->first = 0;
+                ret->second = true;
+            },
+            &guard);
+    sp->enable_processing();
+
+    std::string key;
+    std::string val;
+    RecycleStageKeyInfo key_info {mock_instance, "stage_id"};
+    recycle_stage_key(key_info, &key);
+    StagePB stage;
+    stage.add_mysql_user_name("user_name");
+    stage.add_mysql_user_id("user_id");
+    stage.mutable_obj_info()->set_id("1");
+    stage.mutable_obj_info()->set_prefix(stage_prefix);
+    RecycleStagePB recycle_stage;
+    recycle_stage.set_instance_id(mock_instance);
+    recycle_stage.mutable_stage()->CopyFrom(stage);
+    val = recycle_stage.SerializeAsString();
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+    txn->put(key, val);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn->get(key, &val));
+
+    // recycle stage
+    ASSERT_EQ(0, recycler.recycle_stage());
+    std::unique_ptr<ListIterator> list_iter;
+    ASSERT_EQ(0, accessor->list_all(&list_iter));
+    ASSERT_FALSE(list_iter->has_next());
+    ASSERT_EQ(TxnErrorCode::TXN_OK, txn_kv->create_txn(&txn));
+    ASSERT_EQ(TxnErrorCode::TXN_KEY_NOT_FOUND, txn->get(key, &val));
+}
+
 TEST(RecyclerTest, recycle_deleted_instance) {
     auto txn_kv = std::dynamic_pointer_cast<TxnKv>(std::make_shared<MemTxnKv>());
     ASSERT_NE(txn_kv.get(), nullptr);
     ASSERT_EQ(txn_kv->init(), 0);
+    // create internal/external stage
+    std::string internal_stage_id = "internal";
+    std::string external_stage_id = "external";
+    std::string nonexist_internal_stage_id = "non_exist_internal";
+    std::string nonexist_external_stage_id = "non_exist_external";
+
     InstanceInfoPB instance_info;
-    instance_info.set_instance_id(instance_id);
-    instance_info.add_obj_info()->set_id("internal");
-    instance_info.add_obj_info()->set_id("external");
+    create_instance(internal_stage_id, external_stage_id, instance_info);
     instance_info.set_status(InstanceInfoPB::DELETED);
     put_instance_info(txn_kv.get(), instance_info);
     InstanceRecycler recycler(txn_kv, instance_info, thread_group,

@@ -2219,6 +2219,208 @@ TEST(RpcKvBvarTest, GetCluster) {
 }
 
 // create_stage
+TEST(RpcKvBvarTest, CreateStage) {
+    ScopedLegacyInstanceRpc legacy_instance_rpc;
+    auto syncpoint_guard = setup_notify_refresh_syncpoint();
+    auto meta_service = get_meta_service();
+    auto mem_kv = std::dynamic_pointer_cast<MemTxnKv>(meta_service->txn_kv());
+
+    brpc::Controller cntl;
+    const auto* cloud_unique_id = "test_cloud_unique_id";
+    std::string instance_id = "stage_test_instance_id";
+    [[maybe_unused]] auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->set_call_back("encrypt_ak_sk:get_encryption_key", [](auto&& args) {
+        auto* ret = try_any_cast<int*>(args[0]);
+        *ret = 0;
+        auto* key = try_any_cast<std::string*>(args[1]);
+        *key = "test";
+        auto* key_id = try_any_cast<int64_t*>(args[2]);
+        *key_id = 1;
+    });
+    sp->set_call_back("decrypt_ak_sk:get_encryption_key", [](auto&& args) {
+        auto* key = try_any_cast<std::string*>(args[0]);
+        *key = "test";
+        auto* ret = try_any_cast<int*>(args[1]);
+        *ret = 0;
+    });
+    sp->enable_processing();
+
+    ObjectStoreInfoPB obj;
+    obj.set_ak("123");
+    obj.set_sk("321");
+    obj.set_bucket("456");
+    obj.set_prefix("654");
+    obj.set_endpoint("789");
+    obj.set_region("987");
+    obj.set_external_endpoint("888");
+    obj.set_provider(ObjectStoreInfoPB::BOS);
+
+    RamUserPB ram_user;
+    ram_user.set_user_id("test_user_id");
+    ram_user.set_ak("test_ak");
+    ram_user.set_sk("test_sk");
+    EncryptionInfoPB encry_info;
+    encry_info.set_encryption_method("encry_method_test");
+    encry_info.set_key_id(1111);
+    ram_user.mutable_encryption_info()->CopyFrom(encry_info);
+
+    // create instance
+    {
+        CreateInstanceRequest req;
+        req.set_instance_id(instance_id);
+        req.set_user_id("test_user");
+        req.set_name("test_name");
+        req.mutable_ram_user()->CopyFrom(ram_user);
+        req.mutable_obj_info()->CopyFrom(obj);
+
+        CreateInstanceResponse res;
+        meta_service->create_instance(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                      &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+
+    // create an internal stage
+    CreateStageRequest create_stage_request;
+    StagePB stage;
+    stage.set_type(StagePB::INTERNAL);
+    stage.add_mysql_user_name("root");
+    stage.add_mysql_user_id("root_id");
+    stage.set_stage_id("internal_stage_id");
+    create_stage_request.set_cloud_unique_id(cloud_unique_id);
+    create_stage_request.mutable_stage()->CopyFrom(stage);
+    CreateStageResponse create_stage_response;
+    clear_memkv_count_bytes(mem_kv.get());
+
+    meta_service->create_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                               &create_stage_request, &create_stage_response, nullptr);
+
+    LOG(INFO) << "CreateStage: " << mem_kv->get_count_ << ", " << mem_kv->put_count_ << ", "
+              << mem_kv->del_count_ << ", " << mem_kv->get_bytes_ << ", " << mem_kv->put_bytes_
+              << ", " << mem_kv->del_bytes_;
+    ASSERT_EQ(mem_kv->get_bytes_, g_bvar_rpc_kv_create_stage_get_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->put_bytes_, g_bvar_rpc_kv_create_stage_put_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->get_count_, g_bvar_rpc_kv_create_stage_get_counter.get({instance_id}));
+    ASSERT_EQ(mem_kv->put_count_, g_bvar_rpc_kv_create_stage_put_counter.get({instance_id}));
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+    sp->disable_processing();
+}
+
+// get_stage
+TEST(RpcKvBvarTest, GetStage) {
+    ScopedLegacyInstanceRpc legacy_instance_rpc;
+    auto syncpoint_guard = setup_notify_refresh_syncpoint();
+    auto meta_service = get_meta_service();
+    auto mem_kv = std::dynamic_pointer_cast<MemTxnKv>(meta_service->txn_kv());
+
+    brpc::Controller cntl;
+    const auto* cloud_unique_id = "test_cloud_unique_id";
+    std::string instance_id = "stage_test_instance_id";
+    [[maybe_unused]] auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->set_call_back("encrypt_ak_sk:get_encryption_key", [](auto&& args) {
+        auto* ret = try_any_cast<int*>(args[0]);
+        *ret = 0;
+        auto* key = try_any_cast<std::string*>(args[1]);
+        *key = "test";
+        auto* key_id = try_any_cast<int64_t*>(args[2]);
+        *key_id = 1;
+    });
+    sp->set_call_back("decrypt_ak_sk:get_encryption_key", [](auto&& args) {
+        auto* key = try_any_cast<std::string*>(args[0]);
+        *key = "test";
+        auto* ret = try_any_cast<int*>(args[1]);
+        *ret = 0;
+    });
+    sp->enable_processing();
+
+    ObjectStoreInfoPB obj;
+    obj.set_ak("123");
+    obj.set_sk("321");
+    obj.set_bucket("456");
+    obj.set_prefix("654");
+    obj.set_endpoint("789");
+    obj.set_region("987");
+    obj.set_external_endpoint("888");
+    obj.set_provider(ObjectStoreInfoPB::BOS);
+
+    RamUserPB ram_user;
+    ram_user.set_user_id("test_user_id");
+    ram_user.set_ak("test_ak");
+    ram_user.set_sk("test_sk");
+    EncryptionInfoPB encry_info;
+    encry_info.set_encryption_method("encry_method_test");
+    encry_info.set_key_id(1111);
+    ram_user.mutable_encryption_info()->CopyFrom(encry_info);
+
+    // create instance
+    {
+        CreateInstanceRequest req;
+        req.set_instance_id(instance_id);
+        req.set_user_id("test_user");
+        req.set_name("test_name");
+        req.mutable_ram_user()->CopyFrom(ram_user);
+        req.mutable_obj_info()->CopyFrom(obj);
+
+        CreateInstanceResponse res;
+        meta_service->create_instance(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                      &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+
+    // create an internal stage
+    CreateStageRequest create_stage_request;
+    StagePB stage;
+    stage.set_type(StagePB::INTERNAL);
+    stage.add_mysql_user_name("root");
+    stage.add_mysql_user_id("root_id");
+    stage.set_stage_id("internal_stage_id");
+    create_stage_request.set_cloud_unique_id(cloud_unique_id);
+    create_stage_request.mutable_stage()->CopyFrom(stage);
+    CreateStageResponse create_stage_response;
+    meta_service->create_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                               &create_stage_request, &create_stage_response, nullptr);
+
+    GetStageRequest get_stage_req;
+    get_stage_req.set_type(StagePB::INTERNAL);
+    get_stage_req.set_cloud_unique_id(cloud_unique_id);
+    get_stage_req.set_mysql_user_name("root");
+    get_stage_req.set_mysql_user_id("root_id");
+
+    // get existent internal stage
+    GetStageResponse res2;
+
+    clear_memkv_count_bytes(mem_kv.get());
+
+    meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                            &get_stage_req, &res2, nullptr);
+
+    LOG(INFO) << "GetStage: " << mem_kv->get_count_ << ", " << mem_kv->put_count_ << ", "
+              << mem_kv->del_count_ << ", " << mem_kv->get_bytes_ << ", " << mem_kv->put_bytes_
+              << ", " << mem_kv->del_bytes_;
+    ASSERT_EQ(mem_kv->get_bytes_, g_bvar_rpc_kv_get_stage_get_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->get_count_, g_bvar_rpc_kv_get_stage_get_counter.get({instance_id}));
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+    sp->disable_processing();
+}
+
+// get_iam
 TEST(RpcKvBvarTest, GetIam) {
     ScopedLegacyInstanceRpc legacy_instance_rpc;
     auto syncpoint_guard = setup_notify_refresh_syncpoint();
@@ -2384,6 +2586,341 @@ TEST(RpcKvBvarTest, AlterRamUser) {
     ASSERT_EQ(mem_kv->put_bytes_, g_bvar_rpc_kv_alter_ram_user_put_bytes.get({instance_id}));
     ASSERT_EQ(mem_kv->get_count_, g_bvar_rpc_kv_alter_ram_user_get_counter.get({instance_id}));
     ASSERT_EQ(mem_kv->put_count_, g_bvar_rpc_kv_alter_ram_user_put_counter.get({instance_id}));
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+    sp->disable_processing();
+}
+
+// begin_copy
+TEST(RpcKvBvarTest, BeginCopy) {
+    auto syncpoint_guard = setup_notify_refresh_syncpoint();
+    auto meta_service = get_meta_service();
+    auto mem_kv = std::dynamic_pointer_cast<MemTxnKv>(meta_service->txn_kv());
+    brpc::Controller cntl;
+    auto cloud_unique_id = "test_cloud_unique_id";
+    auto stage_id = "test_stage_id";
+    int64_t table_id = 100;
+    std::string instance_id = "copy_job_test_instance_id";
+
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+
+    // generate a begin copy request
+    BeginCopyRequest begin_copy_request;
+    begin_copy_request.set_cloud_unique_id(cloud_unique_id);
+    begin_copy_request.set_stage_id(stage_id);
+    begin_copy_request.set_stage_type(StagePB::EXTERNAL);
+    begin_copy_request.set_table_id(table_id);
+    begin_copy_request.set_copy_id("test_copy_id");
+    begin_copy_request.set_group_id(0);
+    begin_copy_request.set_start_time_ms(200);
+    begin_copy_request.set_timeout_time_ms(300);
+    for (int i = 0; i < 20; ++i) {
+        ObjectFilePB object_file_pb;
+        object_file_pb.set_relative_path("obj_" + std::to_string(i));
+        object_file_pb.set_etag("obj_" + std::to_string(i) + "_etag");
+        begin_copy_request.add_object_files()->CopyFrom(object_file_pb);
+    }
+    BeginCopyResponse res;
+
+    clear_memkv_count_bytes(mem_kv.get());
+
+    meta_service->begin_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                             &begin_copy_request, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+
+    LOG(INFO) << "BeginCopy: " << mem_kv->get_count_ << ", " << mem_kv->put_count_ << ", "
+              << mem_kv->del_count_ << ", " << mem_kv->get_bytes_ << ", " << mem_kv->put_bytes_
+              << ", " << mem_kv->del_bytes_;
+    ASSERT_EQ(mem_kv->get_bytes_, g_bvar_rpc_kv_begin_copy_get_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->put_bytes_, g_bvar_rpc_kv_begin_copy_put_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->get_count_, g_bvar_rpc_kv_begin_copy_get_counter.get({instance_id}));
+    ASSERT_EQ(mem_kv->put_count_, g_bvar_rpc_kv_begin_copy_put_counter.get({instance_id}));
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+    sp->disable_processing();
+}
+
+// get_copy_job
+TEST(RpcKvBvarTest, GetCopyJob) {
+    auto syncpoint_guard = setup_notify_refresh_syncpoint();
+    auto meta_service = get_meta_service();
+    auto mem_kv = std::dynamic_pointer_cast<MemTxnKv>(meta_service->txn_kv());
+    brpc::Controller cntl;
+    const char* cloud_unique_id = "test_cloud_unique_id";
+    const char* stage_id = "test_stage_id";
+    int64_t table_id = 100;
+    std::string instance_id = "copy_job_test_instance_id";
+
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+    {
+        // generate a begin copy request
+        BeginCopyRequest begin_copy_request;
+        begin_copy_request.set_cloud_unique_id(cloud_unique_id);
+        begin_copy_request.set_stage_id(stage_id);
+        begin_copy_request.set_stage_type(StagePB::EXTERNAL);
+        begin_copy_request.set_table_id(table_id);
+        begin_copy_request.set_copy_id("test_copy_id");
+        begin_copy_request.set_group_id(0);
+        begin_copy_request.set_start_time_ms(200);
+        begin_copy_request.set_timeout_time_ms(300);
+        for (int i = 0; i < 20; ++i) {
+            ObjectFilePB object_file_pb;
+            object_file_pb.set_relative_path("obj_" + std::to_string(i));
+            object_file_pb.set_etag("obj_" + std::to_string(i) + "_etag");
+            begin_copy_request.add_object_files()->CopyFrom(object_file_pb);
+        }
+        BeginCopyResponse res;
+        meta_service->begin_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &begin_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+
+    GetCopyJobRequest get_copy_job_request;
+    get_copy_job_request.set_cloud_unique_id(cloud_unique_id);
+    get_copy_job_request.set_stage_id(stage_id);
+    get_copy_job_request.set_table_id(table_id);
+    get_copy_job_request.set_copy_id("test_copy_id");
+    get_copy_job_request.set_group_id(0);
+
+    clear_memkv_count_bytes(mem_kv.get());
+
+    GetCopyJobResponse res;
+    meta_service->get_copy_job(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                               &get_copy_job_request, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+
+    LOG(INFO) << "GetCopyJob: " << mem_kv->get_count_ << ", " << mem_kv->put_count_ << ", "
+              << mem_kv->del_count_ << ", " << mem_kv->get_bytes_ << ", " << mem_kv->put_bytes_
+              << ", " << mem_kv->del_bytes_;
+    ASSERT_EQ(mem_kv->get_bytes_, g_bvar_rpc_kv_get_copy_job_get_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->get_count_, g_bvar_rpc_kv_get_copy_job_get_counter.get({instance_id}));
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+    sp->disable_processing();
+}
+
+// finish_copy
+TEST(RpcKvBvarTest, FinishCopy) {
+    auto syncpoint_guard = setup_notify_refresh_syncpoint();
+    auto meta_service = get_meta_service();
+    auto mem_kv = std::dynamic_pointer_cast<MemTxnKv>(meta_service->txn_kv());
+    brpc::Controller cntl;
+    const char* cloud_unique_id = "test_cloud_unique_id";
+    const char* stage_id = "test_stage_id";
+    int64_t table_id = 100;
+    std::string instance_id = "copy_job_test_instance_id";
+
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+    {
+        // generate a begin copy request
+        BeginCopyRequest begin_copy_request;
+        begin_copy_request.set_cloud_unique_id(cloud_unique_id);
+        begin_copy_request.set_stage_id(stage_id);
+        begin_copy_request.set_stage_type(StagePB::EXTERNAL);
+        begin_copy_request.set_table_id(table_id);
+        begin_copy_request.set_copy_id("test_copy_id");
+        begin_copy_request.set_group_id(0);
+        begin_copy_request.set_start_time_ms(200);
+        begin_copy_request.set_timeout_time_ms(300);
+        for (int i = 0; i < 20; ++i) {
+            ObjectFilePB object_file_pb;
+            object_file_pb.set_relative_path("obj_" + std::to_string(i));
+            object_file_pb.set_etag("obj_" + std::to_string(i) + "_etag");
+            begin_copy_request.add_object_files()->CopyFrom(object_file_pb);
+        }
+        BeginCopyResponse res;
+        meta_service->begin_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &begin_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+    FinishCopyRequest finish_copy_request;
+    finish_copy_request.set_cloud_unique_id(cloud_unique_id);
+    finish_copy_request.set_stage_id(stage_id);
+    finish_copy_request.set_stage_type(StagePB::EXTERNAL);
+    finish_copy_request.set_table_id(table_id);
+    finish_copy_request.set_copy_id("test_copy_id");
+    finish_copy_request.set_group_id(0);
+    finish_copy_request.set_action(FinishCopyRequest::COMMIT);
+
+    clear_memkv_count_bytes(mem_kv.get());
+
+    FinishCopyResponse res;
+    meta_service->finish_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                              &finish_copy_request, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+
+    LOG(INFO) << "FinishCopy: " << mem_kv->get_count_ << ", " << mem_kv->put_count_ << ", "
+              << mem_kv->del_count_ << ", " << mem_kv->get_bytes_ << ", " << mem_kv->put_bytes_
+              << ", " << mem_kv->del_bytes_;
+    ASSERT_EQ(mem_kv->get_bytes_, g_bvar_rpc_kv_finish_copy_get_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->put_bytes_, g_bvar_rpc_kv_finish_copy_put_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->del_bytes_, g_bvar_rpc_kv_finish_copy_del_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->get_count_, g_bvar_rpc_kv_finish_copy_get_counter.get({instance_id}));
+    ASSERT_EQ(mem_kv->put_count_, g_bvar_rpc_kv_finish_copy_put_counter.get({instance_id}));
+    ASSERT_EQ(mem_kv->del_count_, g_bvar_rpc_kv_finish_copy_del_counter.get({instance_id}));
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+    sp->disable_processing();
+}
+
+// get_copy_files
+TEST(RpcKvBvarTest, GetCopyFiles) {
+    auto syncpoint_guard = setup_notify_refresh_syncpoint();
+    auto meta_service = get_meta_service();
+    auto mem_kv = std::dynamic_pointer_cast<MemTxnKv>(meta_service->txn_kv());
+    brpc::Controller cntl;
+    auto cloud_unique_id = "test_cloud_unique_id";
+    auto stage_id = "test_stage_id";
+    int64_t table_id = 100;
+    std::string instance_id = "copy_job_test_instance_id";
+
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+    {
+        // generate a begin copy request
+        BeginCopyRequest begin_copy_request;
+        begin_copy_request.set_cloud_unique_id(cloud_unique_id);
+        begin_copy_request.set_stage_id(stage_id);
+        begin_copy_request.set_stage_type(StagePB::EXTERNAL);
+        begin_copy_request.set_table_id(table_id);
+        begin_copy_request.set_copy_id("test_copy_id");
+        begin_copy_request.set_group_id(0);
+        begin_copy_request.set_start_time_ms(200);
+        begin_copy_request.set_timeout_time_ms(300);
+        for (int i = 0; i < 20; ++i) {
+            ObjectFilePB object_file_pb;
+            object_file_pb.set_relative_path("obj_" + std::to_string(i));
+            object_file_pb.set_etag("obj_" + std::to_string(i) + "_etag");
+            begin_copy_request.add_object_files()->CopyFrom(object_file_pb);
+        }
+        BeginCopyResponse res;
+        meta_service->begin_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &begin_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+    GetCopyFilesRequest get_copy_file_req;
+    get_copy_file_req.set_cloud_unique_id(cloud_unique_id);
+    get_copy_file_req.set_stage_id(stage_id);
+    get_copy_file_req.set_table_id(table_id);
+
+    clear_memkv_count_bytes(mem_kv.get());
+
+    GetCopyFilesResponse res;
+    meta_service->get_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &get_copy_file_req, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+
+    LOG(INFO) << "GetCopyFiles: " << mem_kv->get_count_ << ", " << mem_kv->put_count_ << ", "
+              << mem_kv->del_count_ << ", " << mem_kv->get_bytes_ << ", " << mem_kv->put_bytes_
+              << ", " << mem_kv->del_bytes_;
+    ASSERT_EQ(mem_kv->get_bytes_, g_bvar_rpc_kv_get_copy_files_get_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->get_count_, g_bvar_rpc_kv_get_copy_files_get_counter.get({instance_id}));
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+    sp->disable_processing();
+}
+
+// filter_copy_files
+TEST(RpcKvBvarTest, FilterCopyFiles) {
+    auto syncpoint_guard = setup_notify_refresh_syncpoint();
+    auto meta_service = get_meta_service();
+    auto mem_kv = std::dynamic_pointer_cast<MemTxnKv>(meta_service->txn_kv());
+    brpc::Controller cntl;
+    auto cloud_unique_id = "test_cloud_unique_id";
+    auto stage_id = "test_stage_id";
+    int64_t table_id = 100;
+    std::string instance_id = "copy_job_test_instance_id";
+
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+    {
+        // generate a begin copy request
+        BeginCopyRequest begin_copy_request;
+        begin_copy_request.set_cloud_unique_id(cloud_unique_id);
+        begin_copy_request.set_stage_id(stage_id);
+        begin_copy_request.set_stage_type(StagePB::EXTERNAL);
+        begin_copy_request.set_table_id(table_id);
+        begin_copy_request.set_copy_id("test_copy_id");
+        begin_copy_request.set_group_id(0);
+        begin_copy_request.set_start_time_ms(200);
+        begin_copy_request.set_timeout_time_ms(300);
+        for (int i = 0; i < 20; ++i) {
+            ObjectFilePB object_file_pb;
+            object_file_pb.set_relative_path("obj_" + std::to_string(i));
+            object_file_pb.set_etag("obj_" + std::to_string(i) + "_etag");
+            begin_copy_request.add_object_files()->CopyFrom(object_file_pb);
+        }
+        BeginCopyResponse res;
+        meta_service->begin_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &begin_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+
+    FilterCopyFilesRequest request;
+    request.set_cloud_unique_id(cloud_unique_id);
+    request.set_stage_id(stage_id);
+    request.set_table_id(table_id);
+    for (int i = 0; i < 10; ++i) {
+        ObjectFilePB object_file;
+        object_file.set_relative_path("file" + std::to_string(i));
+        object_file.set_etag("etag" + std::to_string(i));
+        request.add_object_files()->CopyFrom(object_file);
+    }
+    FilterCopyFilesResponse res;
+    clear_memkv_count_bytes(mem_kv.get());
+
+    meta_service->filter_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                    &request, &res, nullptr);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+
+    LOG(INFO) << "FilterCopyFiles: " << mem_kv->get_count_ << ", " << mem_kv->put_count_ << ", "
+              << mem_kv->del_count_ << ", " << mem_kv->get_bytes_ << ", " << mem_kv->put_bytes_
+              << ", " << mem_kv->del_bytes_;
+    ASSERT_EQ(mem_kv->get_bytes_, g_bvar_rpc_kv_filter_copy_files_get_bytes.get({instance_id}));
+    ASSERT_EQ(mem_kv->get_count_, g_bvar_rpc_kv_filter_copy_files_get_counter.get({instance_id}));
     sp->clear_all_call_backs();
     sp->clear_trace();
     sp->disable_processing();

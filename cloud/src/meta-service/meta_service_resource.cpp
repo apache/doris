@@ -178,7 +178,17 @@ int decrypt_instance_info(InstanceInfoPB& instance, const std::string& instance_
         return -1;
     }
 
-    instance.clear_stages();
+    for (auto& stage : *instance.mutable_stages()) {
+        if (stage.has_obj_info() && stage.obj_info().has_encryption_info()) {
+            auto& obj_info = *stage.mutable_obj_info();
+            AkSkPair plain_ak_sk_pair;
+            int ret = decrypt_ak_sk_helper(obj_info.ak(), obj_info.sk(), obj_info.encryption_info(),
+                                           &plain_ak_sk_pair, code, msg);
+            if (ret != 0) return -1;
+            obj_info.set_ak(std::move(plain_ak_sk_pair.first));
+            obj_info.set_sk(std::move(plain_ak_sk_pair.second));
+        }
+    }
     return 0;
 }
 
@@ -3256,7 +3266,6 @@ void MetaServiceImpl::get_instance(google::protobuf::RpcController* controller,
     }
 
     response->mutable_instance()->CopyFrom(instance);
-    response->mutable_instance()->clear_stages();
 }
 
 std::pair<MetaServiceCode, std::string> MetaServiceImpl::alter_instance(
@@ -3994,6 +4003,582 @@ void MetaServiceImpl::get_cluster(google::protobuf::RpcController* controller,
     }
 } // get_cluster
 
+void MetaServiceImpl::create_stage(::google::protobuf::RpcController* controller,
+                                   const CreateStageRequest* request, CreateStageResponse* response,
+                                   ::google::protobuf::Closure* done) {
+    TEST_SYNC_POINT_CALLBACK("create_stage_sk_request", const_cast<CreateStageRequest**>(&request));
+    RPC_PREPROCESS(create_stage, get, put);
+    TEST_SYNC_POINT_RETURN_WITH_VOID("create_stage_sk_request_return");
+    std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
+    if (cloud_unique_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "cloud unique id not set";
+        return;
+    }
+
+    instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        LOG(INFO) << msg;
+        return;
+    }
+    RPC_RATE_LIMIT(create_stage)
+
+    if (!request->has_stage()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "stage not set";
+        return;
+    }
+    auto stage = request->stage();
+
+    if (!stage.has_type()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "stage type not set";
+        return;
+    }
+
+    if (stage.name().empty() && stage.type() == StagePB::EXTERNAL) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "stage name not set";
+        return;
+    }
+    if (stage.stage_id().empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "stage id not set";
+        return;
+    }
+
+    if (stage.type() == StagePB::INTERNAL) {
+        if (stage.mysql_user_name().empty() || stage.mysql_user_id().empty()) {
+            code = MetaServiceCode::INVALID_ARGUMENT;
+            ss << "internal stage must have a mysql user name and id must be given, name size="
+               << stage.mysql_user_name_size() << " id size=" << stage.mysql_user_id_size();
+            msg = ss.str();
+            LOG(WARNING) << msg;
+            return;
+        }
+    }
+
+    InstanceKeyInfo key_info {instance_id};
+    std::string key;
+    std::string val;
+    instance_key(key_info, &key);
+
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+    err = txn->get(key, &val);
+    LOG(INFO) << "get instance_key=" << hex(key);
+
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::READ>(err);
+        ss << "failed to get instance, instance_id=" << instance_id << " err=" << err;
+        msg = ss.str();
+        return;
+    }
+
+    InstanceInfoPB instance;
+    if (!instance.ParseFromString(val)) {
+        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+        msg = "failed to parse InstanceInfoPB";
+        return;
+    }
+
+    VLOG_DEBUG << "config stages num=" << config::max_num_stages;
+    if (instance.stages_size() >= config::max_num_stages) {
+        code = MetaServiceCode::UNDEFINED_ERR;
+        msg = "this instance has greater than config num stages";
+        LOG(WARNING) << "can't create more than config num stages, and instance has "
+                     << std::to_string(instance.stages_size());
+        return;
+    }
+
+    // check if the stage exists
+    for (int i = 0; i < instance.stages_size(); ++i) {
+        auto& s = instance.stages(i);
+        if (stage.type() == StagePB::INTERNAL) {
+            // check all internal stage format is right
+            if (s.type() == StagePB::INTERNAL && s.mysql_user_id_size() == 0) {
+                LOG(WARNING) << "internal stage is missing a MySQL user ID, instance_id="
+                             << instance_id << ", stage_id=" << s.stage_id();
+            }
+
+            if (s.type() == StagePB::INTERNAL &&
+                (s.mysql_user_id(0) == stage.mysql_user_id(0) ||
+                 s.mysql_user_name(0) == stage.mysql_user_name(0))) {
+                code = MetaServiceCode::ALREADY_EXISTED;
+                msg = "stage already exist";
+                ss << "stage already exist, req user_name=" << stage.mysql_user_name(0)
+                   << " existed user_name=" << s.mysql_user_name(0)
+                   << "req user_id=" << stage.mysql_user_id(0)
+                   << " existed user_id=" << s.mysql_user_id(0);
+                return;
+            }
+        }
+
+        if (stage.type() == StagePB::EXTERNAL) {
+            if (s.name() == stage.name()) {
+                code = MetaServiceCode::ALREADY_EXISTED;
+                msg = "stage already exist";
+                return;
+            }
+        }
+
+        if (s.stage_id() == stage.stage_id()) {
+            code = MetaServiceCode::INVALID_ARGUMENT;
+            msg = "stage id is duplicated";
+            return;
+        }
+    }
+
+    if (stage.type() == StagePB::INTERNAL) {
+        if (instance.obj_info_size() == 0) {
+            LOG(WARNING) << "impossible, instance must have at least one obj_info.";
+            code = MetaServiceCode::UNDEFINED_ERR;
+            msg = "impossible, instance must have at least one obj_info.";
+            return;
+        }
+        auto& lastest_obj = instance.obj_info()[instance.obj_info_size() - 1];
+        // ${obj_prefix}/stage/{username}/{user_id}
+        std::string mysql_user_name = stage.mysql_user_name(0);
+        std::string prefix = fmt::format("{}/stage/{}/{}", lastest_obj.prefix(), mysql_user_name,
+                                         stage.mysql_user_id(0));
+        auto as = instance.add_stages();
+        as->mutable_obj_info()->set_prefix(prefix);
+        as->mutable_obj_info()->set_id(lastest_obj.id());
+        as->add_mysql_user_name(mysql_user_name);
+        as->add_mysql_user_id(stage.mysql_user_id(0));
+        as->set_stage_id(stage.stage_id());
+    } else if (stage.type() == StagePB::EXTERNAL) {
+        if (!stage.has_obj_info()) {
+            instance.add_stages()->CopyFrom(stage);
+        } else {
+            StagePB tmp_stage;
+            tmp_stage.CopyFrom(stage);
+            auto obj_info = tmp_stage.mutable_obj_info();
+            EncryptionInfoPB encryption_info;
+            AkSkPair cipher_ak_sk_pair;
+            if (encrypt_ak_sk_helper(obj_info->ak(), obj_info->sk(), &encryption_info,
+                                     &cipher_ak_sk_pair, code, msg) != 0) {
+                return;
+            }
+            obj_info->set_ak(std::move(cipher_ak_sk_pair.first));
+            obj_info->set_sk(std::move(cipher_ak_sk_pair.second));
+            obj_info->mutable_encryption_info()->CopyFrom(encryption_info);
+            instance.add_stages()->CopyFrom(tmp_stage);
+        }
+    }
+    val = instance.SerializeAsString();
+    if (val.empty()) {
+        msg = "failed to serialize";
+        code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
+        return;
+    }
+
+    txn->atomic_add(system_meta_service_instance_update_key(), 1);
+    txn->put(key, val);
+    LOG(INFO) << "put instance_id=" << instance_id << " instance_key=" << hex(key)
+              << " stage_id=" << stage.stage_id();
+    err = txn->commit();
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::COMMIT>(err);
+        msg = fmt::format("failed to commit kv txn, err={}", err);
+        LOG(WARNING) << msg;
+    }
+}
+
+void MetaServiceImpl::get_stage(google::protobuf::RpcController* controller,
+                                const GetStageRequest* request, GetStageResponse* response,
+                                ::google::protobuf::Closure* done) {
+    RPC_PREPROCESS(get_stage, get);
+    TEST_SYNC_POINT_CALLBACK("stage_sk_response", &response);
+    TEST_SYNC_POINT_RETURN_WITH_VOID("stage_sk_response_return");
+    std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
+    if (cloud_unique_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "cloud unique id not set";
+        return;
+    }
+
+    instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        LOG(INFO) << msg;
+        return;
+    }
+    RPC_RATE_LIMIT(get_stage)
+    if (!request->has_type()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "stage type not set";
+        return;
+    }
+    auto type = request->type();
+
+    InstanceKeyInfo key_info {instance_id};
+    std::string key;
+    std::string val;
+    instance_key(key_info, &key);
+
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+    err = txn->get(key, &val);
+    LOG(INFO) << "get instance_key=" << hex(key);
+
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::READ>(err);
+        ss << "failed to get instance, instance_id=" << instance_id << " err=" << err;
+        msg = ss.str();
+        return;
+    }
+
+    InstanceInfoPB instance;
+    if (!instance.ParseFromString(val)) {
+        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+        msg = "failed to parse InstanceInfoPB";
+        return;
+    }
+
+    if (type == StagePB::INTERNAL) {
+        auto mysql_user_name = request->has_mysql_user_name() ? request->mysql_user_name() : "";
+        if (mysql_user_name.empty()) {
+            code = MetaServiceCode::INVALID_ARGUMENT;
+            msg = "mysql user name not set";
+            return;
+        }
+        auto mysql_user_id = request->has_mysql_user_id() ? request->mysql_user_id() : "";
+        if (mysql_user_id.empty()) {
+            code = MetaServiceCode::INVALID_ARGUMENT;
+            msg = "mysql user id not set";
+            return;
+        }
+
+        // check mysql user_name has been created internal stage
+        auto& stage = instance.stages();
+        bool found = false;
+        if (instance.obj_info_size() == 0) {
+            LOG(WARNING) << "impossible, instance must have at least one obj_info.";
+            code = MetaServiceCode::UNDEFINED_ERR;
+            msg = "impossible, instance must have at least one obj_info.";
+            return;
+        }
+
+        for (auto s : stage) {
+            if (s.type() != StagePB::INTERNAL) {
+                continue;
+            }
+            if (s.mysql_user_name().size() == 0 || s.mysql_user_id().size() == 0) {
+                LOG(WARNING) << "impossible here, internal stage must have at least one user, "
+                                "invalid stage="
+                             << proto_to_json(s);
+                continue;
+            }
+            if (s.mysql_user_name(0) == mysql_user_name) {
+                StagePB stage_pb;
+                // internal stage id is user_id, if user_id not eq internal stage's user_id, del it.
+                // let fe create a new internal stage
+                if (s.mysql_user_id(0) != mysql_user_id) {
+                    LOG(INFO) << "ABA user=" << mysql_user_name
+                              << " internal stage original user_id=" << s.mysql_user_id()[0]
+                              << " rpc user_id=" << mysql_user_id
+                              << " stage info=" << proto_to_json(s);
+                    code = MetaServiceCode::STATE_ALREADY_EXISTED_FOR_USER;
+                    msg = "aba user, drop stage and create a new one";
+                    // response return to be dropped stage id.
+                    stage_pb.CopyFrom(s);
+                    response->add_stage()->CopyFrom(stage_pb);
+                    return;
+                }
+                // find, use it stage prefix and id
+                found = true;
+                // get from internal stage
+                int idx = stoi(s.obj_info().id());
+                if (idx > instance.obj_info().size() || idx < 1) {
+                    LOG(WARNING) << "invalid idx: " << idx;
+                    code = MetaServiceCode::UNDEFINED_ERR;
+                    msg = "impossible, id invalid";
+                    return;
+                }
+                auto& old_obj = instance.obj_info()[idx - 1];
+
+                stage_pb.mutable_obj_info()->set_ak(old_obj.ak());
+                stage_pb.mutable_obj_info()->set_sk(old_obj.sk());
+                if (old_obj.has_encryption_info()) {
+                    AkSkPair plain_ak_sk_pair;
+                    int ret = decrypt_ak_sk_helper(old_obj.ak(), old_obj.sk(),
+                                                   old_obj.encryption_info(), &plain_ak_sk_pair,
+                                                   code, msg);
+                    if (ret != 0) return;
+                    stage_pb.mutable_obj_info()->set_ak(std::move(plain_ak_sk_pair.first));
+                    stage_pb.mutable_obj_info()->set_sk(std::move(plain_ak_sk_pair.second));
+                }
+                stage_pb.mutable_obj_info()->set_bucket(old_obj.bucket());
+                stage_pb.mutable_obj_info()->set_endpoint(old_obj.endpoint());
+                stage_pb.mutable_obj_info()->set_external_endpoint(old_obj.external_endpoint());
+                stage_pb.mutable_obj_info()->set_region(old_obj.region());
+                stage_pb.mutable_obj_info()->set_provider(old_obj.provider());
+                stage_pb.mutable_obj_info()->set_prefix(s.obj_info().prefix());
+                stage_pb.set_stage_id(s.stage_id());
+                stage_pb.set_type(s.type());
+                response->add_stage()->CopyFrom(stage_pb);
+                return;
+            }
+        }
+        if (!found) {
+            LOG(INFO) << "user=" << mysql_user_name
+                      << " not have a valid stage, rpc user_id=" << mysql_user_id;
+            code = MetaServiceCode::STAGE_NOT_FOUND;
+            msg = "stage not found, create a new one";
+            return;
+        }
+    }
+
+    // get all external stages for display, but don't show ak/sk, so there is no need to decrypt ak/sk.
+    if (type == StagePB::EXTERNAL && !request->has_stage_name()) {
+        for (int i = 0; i < instance.stages_size(); ++i) {
+            auto& s = instance.stages(i);
+            if (s.type() != StagePB::EXTERNAL) {
+                continue;
+            }
+            response->add_stage()->CopyFrom(s);
+        }
+        return;
+    }
+
+    // get external stage with the specified stage name
+    for (int i = 0; i < instance.stages_size(); ++i) {
+        auto& s = instance.stages(i);
+        if (s.type() == type && s.name() == request->stage_name()) {
+            StagePB stage;
+            stage.CopyFrom(s);
+            if (!stage.has_access_type() || stage.access_type() == StagePB::AKSK) {
+                stage.set_access_type(StagePB::AKSK);
+                auto obj_info = stage.mutable_obj_info();
+                if (obj_info->has_encryption_info()) {
+                    AkSkPair plain_ak_sk_pair;
+                    int ret = decrypt_ak_sk_helper(obj_info->ak(), obj_info->sk(),
+                                                   obj_info->encryption_info(), &plain_ak_sk_pair,
+                                                   code, msg);
+                    if (ret != 0) return;
+                    obj_info->set_ak(std::move(plain_ak_sk_pair.first));
+                    obj_info->set_sk(std::move(plain_ak_sk_pair.second));
+                }
+            } else if (stage.access_type() == StagePB::BUCKET_ACL) {
+                if (!instance.has_ram_user()) {
+                    ss << "instance does not have ram user";
+                    msg = ss.str();
+                    code = MetaServiceCode::INVALID_ARGUMENT;
+                    return;
+                }
+                if (instance.ram_user().has_encryption_info()) {
+                    AkSkPair plain_ak_sk_pair;
+                    int ret = decrypt_ak_sk_helper(
+                            instance.ram_user().ak(), instance.ram_user().sk(),
+                            instance.ram_user().encryption_info(), &plain_ak_sk_pair, code, msg);
+                    if (ret != 0) return;
+                    stage.mutable_obj_info()->set_ak(std::move(plain_ak_sk_pair.first));
+                    stage.mutable_obj_info()->set_sk(std::move(plain_ak_sk_pair.second));
+                } else {
+                    stage.mutable_obj_info()->set_ak(instance.ram_user().ak());
+                    stage.mutable_obj_info()->set_sk(instance.ram_user().sk());
+                }
+            } else if (stage.access_type() == StagePB::IAM) {
+                std::string val;
+                TxnErrorCode err = txn->get(system_meta_service_arn_info_key(), &val);
+                if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                    // For compatibility, use arn_info of config
+                    stage.mutable_obj_info()->set_ak(config::arn_ak);
+                    stage.mutable_obj_info()->set_sk(config::arn_sk);
+                    stage.set_external_id(instance_id);
+                } else if (err == TxnErrorCode::TXN_OK) {
+                    RamUserPB iam_user;
+                    if (!iam_user.ParseFromString(val)) {
+                        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+                        msg = "failed to parse RamUserPB";
+                        return;
+                    }
+                    AkSkPair plain_ak_sk_pair;
+                    int ret = decrypt_ak_sk_helper(iam_user.ak(), iam_user.sk(),
+                                                   iam_user.encryption_info(), &plain_ak_sk_pair,
+                                                   code, msg);
+                    if (ret != 0) return;
+                    stage.mutable_obj_info()->set_ak(std::move(plain_ak_sk_pair.first));
+                    stage.mutable_obj_info()->set_sk(std::move(plain_ak_sk_pair.second));
+                    stage.set_external_id(instance_id);
+                } else {
+                    code = cast_as<ErrCategory::READ>(err);
+                    ss << "failed to get arn_info_key, err=" << err;
+                    msg = ss.str();
+                    return;
+                }
+            }
+            response->add_stage()->CopyFrom(stage);
+            return;
+        }
+    }
+
+    msg = "stage not found";
+    code = MetaServiceCode::STAGE_NOT_FOUND;
+}
+
+void MetaServiceImpl::drop_stage(google::protobuf::RpcController* controller,
+                                 const DropStageRequest* request, DropStageResponse* response,
+                                 ::google::protobuf::Closure* done) {
+    StopWatch sw;
+    auto ctrl = static_cast<brpc::Controller*>(controller);
+    LOG(INFO) << "begin drop_stage remote_caller=" << ctrl->remote_side()
+              << " stage_name=" << request->stage_name();
+    brpc::ClosureGuard closure_guard(done);
+    int ret = 0;
+    MetaServiceCode code = MetaServiceCode::OK;
+    std::string msg = "OK";
+    std::string instance_id;
+    bool drop_request = false;
+    DORIS_CLOUD_DEFER {
+        response->mutable_status()->set_code(code);
+        response->mutable_status()->set_msg(msg);
+        LOG(INFO) << (ret == 0 ? "succ to " : "failed to ") << __PRETTY_FUNCTION__ << " "
+                  << ctrl->remote_side() << " " << msg;
+        closure_guard.reset(nullptr);
+        if (config::use_detailed_metrics && !instance_id.empty() && !drop_request) {
+            g_bvar_ms_drop_stage.put(instance_id, sw.elapsed_us());
+        }
+    };
+
+    std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
+    if (cloud_unique_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "cloud unique id not set";
+        return;
+    }
+
+    instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        LOG(INFO) << msg;
+        return;
+    }
+    RPC_RATE_LIMIT(drop_stage)
+
+    if (!request->has_type()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "stage type not set";
+        return;
+    }
+    auto type = request->type();
+
+    if (type == StagePB::EXTERNAL && request->stage_name().empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "external stage but not set stage name";
+        return;
+    }
+
+    if (type == StagePB::INTERNAL && request->mysql_user_id().empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "internal stage but not set user id";
+        return;
+    }
+
+    InstanceKeyInfo key_info {instance_id};
+    std::string key;
+    std::string val;
+    instance_key(key_info, &key);
+
+    std::unique_ptr<Transaction> txn;
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+
+    err = txn->get(key, &val);
+    LOG(INFO) << "get instance_key=" << hex(key);
+    std::stringstream ss;
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::READ>(err);
+        ss << "failed to get instance, instance_id=" << instance_id << " err=" << err;
+        msg = ss.str();
+        return;
+    }
+
+    InstanceInfoPB instance;
+    if (!instance.ParseFromString(val)) {
+        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+        msg = "failed to parse InstanceInfoPB";
+        return;
+    }
+
+    StagePB stage;
+    int idx = -1;
+    for (int i = 0; i < instance.stages_size(); ++i) {
+        auto& s = instance.stages(i);
+        if ((type == StagePB::INTERNAL && s.type() == StagePB::INTERNAL &&
+             s.mysql_user_id(0) == request->mysql_user_id()) ||
+            (type == StagePB::EXTERNAL && s.type() == StagePB::EXTERNAL &&
+             s.name() == request->stage_name())) {
+            idx = i;
+            stage = s;
+            break;
+        }
+    }
+    if (idx == -1) {
+        msg = "stage not found";
+        code = MetaServiceCode::STAGE_NOT_FOUND;
+        return;
+    }
+
+    auto& stages = const_cast<std::decay_t<decltype(instance.stages())>&>(instance.stages());
+    stages.DeleteSubrange(idx, 1); // Remove it
+    val = instance.SerializeAsString();
+    if (val.empty()) {
+        msg = "failed to serialize";
+        code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
+        return;
+    }
+    txn->put(key, val);
+    LOG(INFO) << "put instance_id=" << instance_id << " instance_key=" << hex(key)
+              << " stage_id=" << stage.stage_id();
+
+    std::string key1;
+    std::string val1;
+    if (type == StagePB::INTERNAL) {
+        RecycleStageKeyInfo recycle_stage_key_info {instance_id, stage.stage_id()};
+        recycle_stage_key(recycle_stage_key_info, &key1);
+        RecycleStagePB recycle_stage;
+        recycle_stage.set_instance_id(instance_id);
+        recycle_stage.set_reason(request->reason());
+        recycle_stage.mutable_stage()->CopyFrom(stage);
+        val1 = recycle_stage.SerializeAsString();
+        if (val1.empty()) {
+            msg = "failed to serialize";
+            code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
+            return;
+        }
+        txn->put(key1, val1);
+    }
+
+    txn->atomic_add(system_meta_service_instance_update_key(), 1);
+    err = txn->commit();
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::COMMIT>(err);
+        msg = fmt::format("failed to commit kv txn, err={}", err);
+        LOG(WARNING) << msg;
+    }
+}
+
 void MetaServiceImpl::get_iam(google::protobuf::RpcController* controller,
                               const GetIamRequest* request, GetIamResponse* response,
                               ::google::protobuf::Closure* done) {
@@ -4175,6 +4760,390 @@ void MetaServiceImpl::alter_ram_user(google::protobuf::RpcController* controller
         code = cast_as<ErrCategory::COMMIT>(err);
         msg = fmt::format("failed to commit kv txn, err={}", err);
         LOG(WARNING) << msg;
+    }
+}
+
+void MetaServiceImpl::begin_copy(google::protobuf::RpcController* controller,
+                                 const BeginCopyRequest* request, BeginCopyResponse* response,
+                                 ::google::protobuf::Closure* done) {
+    RPC_PREPROCESS(begin_copy, get, put);
+    std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
+    if (cloud_unique_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "cloud unique id not set";
+        return;
+    }
+
+    instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        LOG(INFO) << msg;
+        return;
+    }
+    RPC_RATE_LIMIT(begin_copy)
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+
+    // copy job key
+    CopyJobKeyInfo key_info {instance_id, request->stage_id(), request->table_id(),
+                             request->copy_id(), request->group_id()};
+    std::string key;
+    std::string val;
+    copy_job_key(key_info, &key);
+    // copy job value
+    CopyJobPB copy_job;
+    copy_job.set_stage_type(request->stage_type());
+    copy_job.set_job_status(CopyJobPB::LOADING);
+    copy_job.set_start_time_ms(request->start_time_ms());
+    copy_job.set_timeout_time_ms(request->timeout_time_ms());
+
+    std::vector<std::pair<std::string, std::string>> copy_files;
+    auto& object_files = request->object_files();
+    int file_num = 0;
+    size_t file_size = 0;
+    size_t file_meta_size = 0;
+    for (auto i = 0; i < object_files.size(); ++i) {
+        auto& file = object_files.at(i);
+        // 1. get copy file kv to check if file is loading or loaded
+        CopyFileKeyInfo file_key_info {instance_id, request->stage_id(), request->table_id(),
+                                       file.relative_path(), file.etag()};
+        std::string file_key;
+        copy_file_key(file_key_info, &file_key);
+        std::string file_val;
+        TxnErrorCode err = txn->get(file_key, &file_val);
+        if (err == TxnErrorCode::TXN_OK) { // found key
+            continue;
+        } else if (err != TxnErrorCode::TXN_KEY_NOT_FOUND) { // error
+            code = cast_as<ErrCategory::READ>(err);
+            msg = fmt::format("failed to get copy file, err={}", err);
+            LOG(WARNING) << msg;
+            return;
+        }
+        // 2. check if reach any limit
+        ++file_num;
+        file_size += file.size();
+        file_meta_size += file.ByteSizeLong();
+        if (file_num > 1 &&
+            ((request->file_num_limit() > 0 && file_num > request->file_num_limit()) ||
+             (request->file_size_limit() > 0 && file_size > request->file_size_limit()) ||
+             (request->file_meta_size_limit() > 0 &&
+              file_meta_size > request->file_meta_size_limit()))) {
+            break;
+        }
+        // 3. put copy file kv
+        CopyFilePB copy_file;
+        copy_file.set_copy_id(request->copy_id());
+        copy_file.set_group_id(request->group_id());
+        std::string copy_file_val = copy_file.SerializeAsString();
+        if (copy_file_val.empty()) {
+            msg = "failed to serialize";
+            code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
+            return;
+        }
+        copy_files.emplace_back(std::move(file_key), std::move(copy_file_val));
+        // 3. add file to copy job value
+        copy_job.add_object_files()->CopyFrom(file);
+        response->add_filtered_object_files()->CopyFrom(file);
+    }
+
+    if (file_num == 0) {
+        return;
+    }
+
+    val = copy_job.SerializeAsString();
+    if (val.empty()) {
+        msg = "failed to serialize";
+        code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
+        return;
+    }
+    // put copy job
+    txn->put(key, val);
+    LOG(INFO) << "put copy_job_key=" << hex(key);
+    // put copy file
+    for (const auto& [k, v] : copy_files) {
+        txn->put(k, v);
+        LOG(INFO) << "put copy_file_key=" << hex(k);
+    }
+
+    err = txn->commit();
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::COMMIT>(err);
+        msg = fmt::format("failed to commit kv txn, err={}", err);
+        LOG(WARNING) << msg;
+    }
+}
+
+void MetaServiceImpl::finish_copy(google::protobuf::RpcController* controller,
+                                  const FinishCopyRequest* request, FinishCopyResponse* response,
+                                  ::google::protobuf::Closure* done) {
+    RPC_PREPROCESS(finish_copy, get, put, del);
+    std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
+    if (cloud_unique_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "cloud unique id not set";
+        return;
+    }
+
+    instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        LOG(INFO) << msg;
+        return;
+    }
+    RPC_RATE_LIMIT(finish_copy)
+
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+
+    // copy job key
+    CopyJobKeyInfo key_info {instance_id, request->stage_id(), request->table_id(),
+                             request->copy_id(), request->group_id()};
+    std::string key;
+    std::string val;
+    copy_job_key(key_info, &key);
+    err = txn->get(key, &val);
+    LOG(INFO) << "get copy_job_key=" << hex(key);
+
+    if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) { // not found
+        code = MetaServiceCode::COPY_JOB_NOT_FOUND;
+        ss << "copy job does not found";
+        msg = ss.str();
+        return;
+    } else if (err != TxnErrorCode::TXN_OK) { // error
+        code = cast_as<ErrCategory::READ>(err);
+        ss << "failed to get copy_job, instance_id=" << instance_id << " err=" << err;
+        msg = ss.str();
+        return;
+    }
+
+    CopyJobPB copy_job;
+    if (!copy_job.ParseFromString(val)) {
+        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+        msg = "failed to parse CopyJobPB";
+        return;
+    }
+
+    std::vector<std::string> copy_files;
+    if (request->action() == FinishCopyRequest::COMMIT) {
+        // 1. update copy job status from Loading to Finish
+        copy_job.set_job_status(CopyJobPB::FINISH);
+        if (request->has_finish_time_ms()) {
+            copy_job.set_finish_time_ms(request->finish_time_ms());
+        }
+        val = copy_job.SerializeAsString();
+        if (val.empty()) {
+            msg = "failed to serialize";
+            code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
+            return;
+        }
+        txn->put(key, val);
+        LOG(INFO) << "put copy_job_key=" << hex(key);
+    } else if (request->action() == FinishCopyRequest::ABORT ||
+               request->action() == FinishCopyRequest::REMOVE) {
+        // 1. remove copy job kv
+        // 2. remove copy file kvs
+        txn->remove(key);
+        LOG(INFO) << (request->action() == FinishCopyRequest::ABORT ? "abort" : "remove")
+                  << " copy_job_key=" << hex(key);
+        for (const auto& file : copy_job.object_files()) {
+            // copy file key
+            CopyFileKeyInfo file_key_info {instance_id, request->stage_id(), request->table_id(),
+                                           file.relative_path(), file.etag()};
+            std::string file_key;
+            copy_file_key(file_key_info, &file_key);
+            copy_files.emplace_back(std::move(file_key));
+        }
+        for (const auto& k : copy_files) {
+            txn->remove(k);
+            LOG(INFO) << "remove copy_file_key=" << hex(k);
+        }
+    } else {
+        msg = "Unhandled action";
+        code = MetaServiceCode::UNDEFINED_ERR;
+        return;
+    }
+
+    err = txn->commit();
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::COMMIT>(err);
+        msg = fmt::format("failed to commit kv txn, err={}", err);
+        LOG(WARNING) << msg;
+    }
+}
+
+void MetaServiceImpl::get_copy_job(google::protobuf::RpcController* controller,
+                                   const GetCopyJobRequest* request, GetCopyJobResponse* response,
+                                   ::google::protobuf::Closure* done) {
+    RPC_PREPROCESS(get_copy_job, get);
+    std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
+    if (cloud_unique_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "cloud unique id not set";
+        return;
+    }
+
+    instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        LOG(INFO) << msg;
+        return;
+    }
+
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+
+    CopyJobKeyInfo key_info {instance_id, request->stage_id(), request->table_id(),
+                             request->copy_id(), request->group_id()};
+    std::string key;
+    copy_job_key(key_info, &key);
+    std::string val;
+    err = txn->get(key, &val);
+    if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) { // not found key
+        return;
+    } else if (err != TxnErrorCode::TXN_OK) { // error
+        code = cast_as<ErrCategory::READ>(err);
+        msg = fmt::format("failed to get copy job, err={}", err);
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+    CopyJobPB copy_job;
+    if (!copy_job.ParseFromString(val)) {
+        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+        msg = "failed to parse CopyJobPB";
+        return;
+    }
+    response->mutable_copy_job()->CopyFrom(copy_job);
+}
+
+void MetaServiceImpl::get_copy_files(google::protobuf::RpcController* controller,
+                                     const GetCopyFilesRequest* request,
+                                     GetCopyFilesResponse* response,
+                                     ::google::protobuf::Closure* done) {
+    RPC_PREPROCESS(get_copy_files, get);
+    std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
+    if (cloud_unique_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "cloud unique id not set";
+        return;
+    }
+
+    instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        LOG(INFO) << msg;
+        return;
+    }
+    RPC_RATE_LIMIT(get_copy_files)
+
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+
+    CopyJobKeyInfo key_info0 {instance_id, request->stage_id(), request->table_id(), "", 0};
+    CopyJobKeyInfo key_info1 {instance_id, request->stage_id(), request->table_id() + 1, "", 0};
+    std::string key0;
+    std::string key1;
+    copy_job_key(key_info0, &key0);
+    copy_job_key(key_info1, &key1);
+    std::unique_ptr<RangeGetIterator> it;
+    while (it == nullptr /* may be not init */ || it->more()) {
+        TxnErrorCode err = txn->get(key0, key1, &it);
+        if (err != TxnErrorCode::TXN_OK) {
+            code = cast_as<ErrCategory::READ>(err);
+            msg = fmt::format("failed to get copy jobs, err={}", err);
+            LOG(WARNING) << msg << " err=" << err;
+            return;
+        }
+
+        while (it->has_next()) {
+            auto [k, v] = it->next();
+            if (!it->has_next()) key0 = k;
+            CopyJobPB copy_job;
+            if (!copy_job.ParseFromArray(v.data(), v.size())) {
+                code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+                msg = "failed to parse CopyJobPB";
+                return;
+            }
+            // TODO check if job is timeout
+            for (const auto& file : copy_job.object_files()) {
+                response->add_object_files()->CopyFrom(file);
+            }
+        }
+        key0.push_back('\x00');
+    }
+}
+
+void MetaServiceImpl::filter_copy_files(google::protobuf::RpcController* controller,
+                                        const FilterCopyFilesRequest* request,
+                                        FilterCopyFilesResponse* response,
+                                        ::google::protobuf::Closure* done) {
+    RPC_PREPROCESS(filter_copy_files, get);
+    std::string cloud_unique_id = request->has_cloud_unique_id() ? request->cloud_unique_id() : "";
+    if (cloud_unique_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "cloud unique id not set";
+        return;
+    }
+
+    instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
+    if (instance_id.empty()) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        msg = "empty instance_id";
+        LOG(INFO) << msg;
+        return;
+    }
+    RPC_RATE_LIMIT(filter_copy_files)
+
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to create txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return;
+    }
+
+    std::vector<ObjectFilePB> filter_files;
+    for (auto i = 0; i < request->object_files().size(); ++i) {
+        auto& file = request->object_files().at(i);
+        // 1. get copy file kv to check if file is loading or loaded
+        CopyFileKeyInfo file_key_info {instance_id, request->stage_id(), request->table_id(),
+                                       file.relative_path(), file.etag()};
+        std::string file_key;
+        copy_file_key(file_key_info, &file_key);
+        std::string file_val;
+        TxnErrorCode err = txn->get(file_key, &file_val);
+        if (err == TxnErrorCode::TXN_OK) { // found key
+            continue;
+        } else if (err != TxnErrorCode::TXN_KEY_NOT_FOUND) { // error
+            msg = fmt::format("failed to get copy file, err={}", err);
+            LOG(WARNING) << msg << " err=" << err;
+            return;
+        } else {
+            response->add_object_files()->CopyFrom(file);
+        }
     }
 }
 

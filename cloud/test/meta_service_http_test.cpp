@@ -1421,6 +1421,67 @@ TEST(MetaServiceHttpTest, UpdateAkSkTest) {
     }
 }
 
+TEST(MetaServiceHttpTest, GetStageTest) {
+    HttpContext ctx(true);
+
+    // Prepare instance info.
+    {
+        CreateInstanceRequest req;
+        req.set_instance_id(mock_instance);
+        req.set_user_id("test_user");
+        req.set_name("test_name");
+        ObjectStoreInfoPB obj;
+        obj.set_ak("123");
+        obj.set_sk("321");
+        obj.set_bucket("456");
+        obj.set_prefix("654");
+        obj.set_endpoint("789");
+        obj.set_region("987");
+        obj.set_external_endpoint("888");
+        obj.set_provider(ObjectStoreInfoPB::BOS);
+        req.mutable_obj_info()->CopyFrom(obj);
+        auto [status_code, resp] = ctx.forward<MetaServiceResponseStatus>("create_instance", req);
+        ASSERT_EQ(status_code, 200);
+        ASSERT_EQ(resp.code(), MetaServiceCode::OK);
+    }
+
+    // Create a stage
+    {
+        CreateStageRequest req;
+        req.set_cloud_unique_id("test");
+        auto* stage = req.mutable_stage();
+        stage->set_stage_id("stage_id");
+        stage->set_arn("arn");
+        stage->set_comment("comment");
+        stage->set_name("stage_name");
+        stage->add_mysql_user_name("mysql_user_name");
+        stage->add_mysql_user_id("mysql_user_id");
+        stage->set_type(StagePB::INTERNAL);
+
+        brpc::Controller ctrl;
+        CreateStageResponse resp;
+        ctx.meta_service_->create_stage(&ctrl, &req, &resp, nullptr);
+        ASSERT_EQ(resp.status().code(), MetaServiceCode::OK);
+    }
+
+    // Get stage
+    {
+        GetStageRequest req;
+        req.set_stage_name("stage_name");
+        req.set_type(StagePB::INTERNAL);
+        req.set_cloud_unique_id("test");
+        req.set_mysql_user_id("mysql_user_id");
+        req.set_mysql_user_name("mysql_user_name");
+        auto [status_code, resp] = ctx.forward_with_result<GetStageResponse>("get_stage", req);
+        ASSERT_EQ(status_code, 200);
+        ASSERT_EQ(resp.status.code(), MetaServiceCode::OK);
+        ASSERT_TRUE(resp.result.has_value());
+        ASSERT_EQ(resp.result->stage_size(), 1);
+        auto& stage = resp.result->stage(0);
+        ASSERT_EQ(stage.stage_id(), "stage_id");
+    }
+}
+
 TEST(MetaServiceHttpTest, GetTabletStatsTest) {
     HttpContext ctx(true);
     auto& meta_service = ctx.meta_service_;
@@ -2048,6 +2109,41 @@ TEST(MetaServiceHttpTest, TxnLazyCommit) {
     }
 }
 
+TEST(MetaServiceHttpTest, get_stage_response_sk) {
+    auto sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        sp->disable_processing();
+    };
+
+    GetStageResponse res;
+    auto* stage = res.add_stage();
+    stage->mutable_obj_info()->set_ak("stage-ak");
+    stage->mutable_obj_info()->set_sk("stage-sk");
+    auto foo = [res](auto args) { (*(try_any_cast<GetStageResponse**>(args[0])))->CopyFrom(res); };
+    sp->set_call_back("stage_sk_response", foo);
+    sp->set_call_back("stage_sk_response_return",
+                      [](auto&& args) { *try_any_cast<bool*>(args.back()) = true; });
+
+    auto rate_limiter = std::make_shared<cloud::RateLimiter>();
+
+    auto ms = std::make_unique<cloud::MetaServiceImpl>(nullptr, nullptr, rate_limiter, nullptr);
+
+    auto bar = [](auto args) {
+        std::cout << *try_any_cast<std::string*>(args[0]);
+
+        EXPECT_TRUE((*try_any_cast<std::string*>(args[0])).find("stage-sk") == std::string::npos);
+        EXPECT_TRUE((*try_any_cast<std::string*>(args[0]))
+                            .find("md5: f497d053066fa4b7d3b1f6564597d233") != std::string::npos);
+    };
+    sp->set_call_back("sk_finish_rpc", bar);
+
+    GetStageResponse res1;
+    GetStageRequest req1;
+    brpc::Controller cntl;
+    ms->get_stage(&cntl, &req1, &res1, nullptr);
+}
+
 TEST(MetaServiceHttpTest, get_obj_store_info_response_sk) {
     auto sp = SyncPoint::get_instance();
     sp->enable_processing();
@@ -2173,6 +2269,43 @@ TEST(MetaServiceHttpTest, create_instance_request_sk) {
     CreateInstanceRequest req1;
     brpc::Controller cntl;
     ms->create_instance(&cntl, &req1, &res1, nullptr);
+}
+
+TEST(MetaServiceHttpTest, create_stage_request_sk) {
+    auto sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        sp->disable_processing();
+    };
+
+    CreateStageRequest req;
+    req.mutable_stage()->mutable_obj_info()->set_ak("stage-ak");
+    req.mutable_stage()->mutable_obj_info()->set_sk("stage-sk");
+
+    auto foo = [req](auto args) {
+        (*(try_any_cast<CreateStageRequest**>(args[0])))->CopyFrom(req);
+    };
+    sp->set_call_back("create_stage_sk_request", foo);
+    sp->set_call_back("create_stage_sk_request_return",
+                      [](auto&& args) { *try_any_cast<bool*>(args.back()) = true; });
+
+    auto rate_limiter = std::make_shared<cloud::RateLimiter>();
+
+    auto ms = std::make_unique<cloud::MetaServiceImpl>(nullptr, nullptr, rate_limiter, nullptr);
+
+    auto bar = [](auto args) {
+        std::cout << *try_any_cast<std::string*>(args[0]) << '\n';
+
+        EXPECT_TRUE((*try_any_cast<std::string*>(args[0])).find("stage-sk") == std::string::npos);
+        EXPECT_TRUE((*try_any_cast<std::string*>(args[0]))
+                            .find("md5: f497d053066fa4b7d3b1f6564597d233") != std::string::npos);
+    };
+    sp->set_call_back("sk_begin_rpc", bar);
+
+    CreateStageResponse res1;
+    CreateStageRequest req1;
+    brpc::Controller cntl;
+    ms->create_stage(&cntl, &req1, &res1, nullptr);
 }
 
 TEST(MetaServiceHttpTest, AdjustRateLimit) {

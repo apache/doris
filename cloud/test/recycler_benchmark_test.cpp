@@ -497,6 +497,9 @@ protected:
                 {"recycle_packed_files", &InstanceRecycler::recycle_packed_files},
                 {"abort_timeout_txn", &InstanceRecycler::abort_timeout_txn},
                 {"recycle_expired_txn_label", &InstanceRecycler::recycle_expired_txn_label},
+                {"recycle_copy_jobs", &InstanceRecycler::recycle_copy_jobs},
+                {"recycle_stage", &InstanceRecycler::recycle_stage},
+                {"recycle_expired_stage_objects", &InstanceRecycler::recycle_expired_stage_objects},
                 {"recycle_versions", &InstanceRecycler::recycle_versions},
                 {"recycle_restore_jobs", &InstanceRecycler::recycle_restore_jobs},
         };

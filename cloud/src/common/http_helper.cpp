@@ -284,6 +284,10 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
                               return process_get_tablet_stats((MS*)s, c);
                           },
                   .role = HttpRole::META_SERVICE}},
+                {"get_stage",
+                 {.handler = [](void* s,
+                                brpc::Controller* c) { return process_get_stage((MS*)s, c); },
+                  .role = HttpRole::META_SERVICE}},
                 {"get_cluster_status",
                  {.handler =
                           [](void* s, brpc::Controller* c) {
@@ -384,6 +388,12 @@ const std::unordered_map<std::string_view, HttpHandlerInfo>& get_http_handlers()
                  {.handler =
                           [](void* s, brpc::Controller* c) {
                               return process_statistics_recycle((RS*)s, c);
+                          },
+                  .role = HttpRole::RECYCLER}},
+                {"recycle_copy_jobs",
+                 {.handler =
+                          [](void* s, brpc::Controller* c) {
+                              return process_recycle_copy_jobs((RS*)s, c);
                           },
                   .role = HttpRole::RECYCLER}},
                 {"recycle_job_info",
@@ -778,6 +788,18 @@ HttpResponse process_statistics_recycle(RecyclerServiceImpl* service, brpc::Cont
     return http_text_reply(code, msg, msg);
 }
 
+HttpResponse process_recycle_copy_jobs(RecyclerServiceImpl* service, brpc::Controller* cntl) {
+    const auto* instance_id = cntl->http_request().uri().GetQuery("instance_id");
+    if (!instance_id || instance_id->empty()) {
+        return http_json_reply(MetaServiceCode::INVALID_ARGUMENT, "no instance id");
+    }
+    MetaServiceCode code = MetaServiceCode::OK;
+    std::string msg = "OK";
+    recycle_copy_jobs(service->txn_kv(), *instance_id, code, msg,
+                      service->recycler()->thread_pool_group(), service->txn_lazy_committer());
+    return http_text_reply(code, msg, msg);
+}
+
 HttpResponse process_recycle_job_info(RecyclerServiceImpl* service, brpc::Controller* cntl) {
     const auto* instance_id = cntl->http_request().uri().GetQuery("instance_id");
     if (!instance_id || instance_id->empty()) {
@@ -1123,6 +1145,14 @@ HttpResponse process_fix_tablet_db_id(MetaServiceImpl* service, brpc::Controller
 
     auto [code, msg] = service->fix_tablet_db_id(instance_id, tablet_id, db_id);
     return http_text_reply(code, msg, "");
+}
+
+HttpResponse process_get_stage(MetaServiceImpl* service, brpc::Controller* ctrl) {
+    GetStageRequest req;
+    PARSE_MESSAGE_OR_RETURN(ctrl, req);
+    GetStageResponse resp;
+    service->get_stage(ctrl, &req, &resp, nullptr);
+    return http_json_reply_message(resp.status(), resp);
 }
 
 HttpResponse process_get_cluster_status(MetaServiceImpl* service, brpc::Controller* ctrl) {

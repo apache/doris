@@ -5107,18 +5107,338 @@ TEST(MetaServiceTest, GetTxnTest) {
 }
 //
 
-TEST(MetaServiceTest, RetiredCopyRpcsRejectRequests) {
-    auto service = get_meta_service();
-    for (const char* name : {"begin_copy", "finish_copy", "get_copy_job", "get_copy_files",
-                             "filter_copy_files", "create_stage", "get_stage", "drop_stage"}) {
-        const auto* method = service->GetDescriptor()->FindMethodByName(name);
-        ASSERT_NE(method, nullptr) << name;
-        const auto& request = service->GetRequestPrototype(method);
-        std::unique_ptr<google::protobuf::Message> response(
-                service->GetResponsePrototype(method).New());
-        brpc::Controller cntl;
-        service->CallMethod(method, &cntl, &request, response.get(), brpc::DoNothing());
-        EXPECT_TRUE(cntl.Failed()) << name;
+TEST(MetaServiceTest, CopyJobTest) {
+    auto meta_service = get_meta_service();
+    brpc::Controller cntl;
+    auto cloud_unique_id = "test_cloud_unique_id";
+    auto stage_id = "test_stage_id";
+    int64_t table_id = 100;
+    std::string instance_id = "copy_job_test_instance_id";
+
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+
+    // generate a begin copy request
+    BeginCopyRequest begin_copy_request;
+    begin_copy_request.set_cloud_unique_id(cloud_unique_id);
+    begin_copy_request.set_stage_id(stage_id);
+    begin_copy_request.set_stage_type(StagePB::EXTERNAL);
+    begin_copy_request.set_table_id(table_id);
+    begin_copy_request.set_copy_id("test_copy_id");
+    begin_copy_request.set_group_id(0);
+    begin_copy_request.set_start_time_ms(200);
+    begin_copy_request.set_timeout_time_ms(300);
+    for (int i = 0; i < 20; ++i) {
+        ObjectFilePB object_file_pb;
+        object_file_pb.set_relative_path("obj_" + std::to_string(i));
+        object_file_pb.set_etag("obj_" + std::to_string(i) + "_etag");
+        begin_copy_request.add_object_files()->CopyFrom(object_file_pb);
+    }
+
+    // generate a finish copy request
+    FinishCopyRequest finish_copy_request;
+    finish_copy_request.set_cloud_unique_id(cloud_unique_id);
+    finish_copy_request.set_stage_id(stage_id);
+    finish_copy_request.set_stage_type(StagePB::EXTERNAL);
+    finish_copy_request.set_table_id(table_id);
+    finish_copy_request.set_copy_id("test_copy_id");
+    finish_copy_request.set_group_id(0);
+    finish_copy_request.set_action(FinishCopyRequest::COMMIT);
+
+    // generate a get copy files request
+    GetCopyFilesRequest get_copy_file_req;
+    get_copy_file_req.set_cloud_unique_id(cloud_unique_id);
+    get_copy_file_req.set_stage_id(stage_id);
+    get_copy_file_req.set_table_id(table_id);
+
+    // generate a get copy job request
+    GetCopyJobRequest get_copy_job_request;
+    get_copy_job_request.set_cloud_unique_id(cloud_unique_id);
+    get_copy_job_request.set_stage_id(stage_id);
+    get_copy_job_request.set_table_id(table_id);
+    get_copy_job_request.set_copy_id("test_copy_id");
+    get_copy_job_request.set_group_id(0);
+
+    // get copy job
+    {
+        GetCopyJobResponse res;
+        meta_service->get_copy_job(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                   &get_copy_job_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.has_copy_job(), false);
+    }
+    // begin copy
+    {
+        BeginCopyResponse res;
+        meta_service->begin_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &begin_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.filtered_object_files_size(), 20);
+    }
+    // get copy files
+    {
+        GetCopyFilesResponse res;
+        meta_service->get_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                     &get_copy_file_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.object_files_size(), 20);
+    }
+    // get copy job
+    {
+        GetCopyJobResponse res;
+        meta_service->get_copy_job(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                   &get_copy_job_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.copy_job().object_files().size(), 20);
+    }
+    // begin copy with duplicate files
+    {
+        begin_copy_request.set_copy_id("test_copy_id_1");
+        begin_copy_request.clear_object_files();
+        for (int i = 15; i < 30; ++i) {
+            ObjectFilePB object_file_pb;
+            object_file_pb.set_relative_path("obj_" + std::to_string(i));
+            object_file_pb.set_etag("obj_" + std::to_string(i) + "_etag");
+            begin_copy_request.add_object_files()->CopyFrom(object_file_pb);
+        }
+
+        BeginCopyResponse res;
+        meta_service->begin_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &begin_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.filtered_object_files_size(), 10);
+    }
+    // get copy files
+    {
+        GetCopyFilesResponse res;
+        meta_service->get_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                     &get_copy_file_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.object_files_size(), 30);
+    }
+    // finish the first copy job
+    {
+        FinishCopyResponse res;
+        meta_service->finish_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                  &finish_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+    // get copy files
+    {
+        GetCopyFilesResponse res;
+        meta_service->get_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                     &get_copy_file_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.object_files_size(), 30);
+    }
+    // abort the second copy job
+    {
+        finish_copy_request.set_copy_id("test_copy_id_1");
+        finish_copy_request.set_action(FinishCopyRequest::ABORT);
+
+        FinishCopyResponse res;
+        meta_service->finish_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                  &finish_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+    // get copy files
+    {
+        GetCopyFilesResponse res;
+        meta_service->get_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                     &get_copy_file_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.object_files_size(), 20);
+    }
+    {
+        // begin a copy job whose files are all loaded, the copy job key should not be created
+        begin_copy_request.set_copy_id("tmp_id");
+        begin_copy_request.clear_object_files();
+        for (int i = 0; i < 20; ++i) {
+            ObjectFilePB object_file_pb;
+            object_file_pb.set_relative_path("obj_" + std::to_string(i));
+            object_file_pb.set_etag("obj_" + std::to_string(i) + "_etag");
+            begin_copy_request.add_object_files()->CopyFrom(object_file_pb);
+        }
+        BeginCopyResponse res;
+        meta_service->begin_copy(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &begin_copy_request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.filtered_object_files_size(), 0);
+        // get copy job
+        get_copy_job_request.set_copy_id("tmp_id");
+        GetCopyJobResponse res2;
+        meta_service->get_copy_job(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                   &get_copy_job_request, &res2, nullptr);
+        ASSERT_EQ(res2.status().code(), MetaServiceCode::OK);
+        ASSERT_FALSE(res2.has_copy_job());
+    }
+    // scan fdb
+    {
+        std::unique_ptr<Transaction> txn;
+        std::string get_val;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        // 20 copy files
+        {
+            CopyFileKeyInfo key_info0 {instance_id, stage_id, table_id, "", ""};
+            CopyFileKeyInfo key_info1 {instance_id, stage_id, table_id + 1, "", ""};
+            std::string key0;
+            std::string key1;
+            copy_file_key(key_info0, &key0);
+            copy_file_key(key_info1, &key1);
+            std::unique_ptr<RangeGetIterator> it;
+            int file_cnt = 0;
+            while (it == nullptr /* may be not init */ || it->more()) {
+                ASSERT_EQ(txn->get(key0, key1, &it), TxnErrorCode::TXN_OK);
+                while (it->has_next()) {
+                    auto [k, v] = it->next();
+                    CopyFilePB copy_file;
+                    ASSERT_TRUE(copy_file.ParseFromArray(v.data(), v.size()));
+                    ASSERT_EQ(copy_file.copy_id(), "test_copy_id");
+                    ++file_cnt;
+                    if (!it->has_next()) {
+                        key0 = k;
+                    }
+                }
+                key0.push_back('\x00');
+            }
+            ASSERT_EQ(file_cnt, 20);
+        }
+        // 1 copy job with finish status
+        {
+            CopyJobKeyInfo key_info0 {instance_id, stage_id, table_id, "", 0};
+            CopyJobKeyInfo key_info1 {instance_id, stage_id, table_id + 1, "", 0};
+            std::string key0;
+            std::string key1;
+            copy_job_key(key_info0, &key0);
+            copy_job_key(key_info1, &key1);
+            std::unique_ptr<RangeGetIterator> it;
+            int job_cnt = 0;
+            while (it == nullptr /* may be not init */ || it->more()) {
+                ASSERT_EQ(txn->get(key0, key1, &it), TxnErrorCode::TXN_OK);
+                while (it->has_next()) {
+                    auto [k, v] = it->next();
+                    CopyJobPB copy_job;
+                    ASSERT_EQ(copy_job.ParseFromArray(v.data(), v.size()), true);
+                    ASSERT_EQ(copy_job.object_files_size(), 20);
+                    ASSERT_EQ(copy_job.job_status(), CopyJobPB::FINISH);
+                    ++job_cnt;
+                    if (!it->has_next()) {
+                        key0 = k;
+                    }
+                }
+                key0.push_back('\x00');
+            }
+            ASSERT_EQ(job_cnt, 1);
+        }
+    }
+}
+
+TEST(MetaServiceTest, FilterCopyFilesTest) {
+    auto meta_service = get_meta_service();
+    brpc::Controller cntl;
+    auto cloud_unique_id = "test_cloud_unique_id";
+    std::string instance_id = "stage_test_instance_id";
+    auto stage_id = "test_stage_id";
+    int64_t table_id = 100;
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->set_call_back("encrypt_ak_sk:get_encryption_key", [](auto&& args) {
+        auto* ret = try_any_cast<int*>(args[0]);
+        *ret = 0;
+        auto* key = try_any_cast<std::string*>(args[1]);
+        *key = "test";
+        auto* key_id = try_any_cast<int64_t*>(args[2]);
+        *key_id = 1;
+    });
+    sp->set_call_back("decrypt_ak_sk:get_encryption_key", [](auto&& args) {
+        auto* key = try_any_cast<std::string*>(args[0]);
+        *key = "test";
+        auto* ret = try_any_cast<int*>(args[1]);
+        *ret = 0;
+    });
+    sp->enable_processing();
+
+    FilterCopyFilesRequest request;
+    request.set_cloud_unique_id(cloud_unique_id);
+    request.set_stage_id(stage_id);
+    request.set_table_id(table_id);
+    for (int i = 0; i < 10; ++i) {
+        ObjectFilePB object_file;
+        object_file.set_relative_path("file" + std::to_string(i));
+        object_file.set_etag("etag" + std::to_string(i));
+        request.add_object_files()->CopyFrom(object_file);
+    }
+
+    // all files are not loaded
+    {
+        FilterCopyFilesResponse res;
+        meta_service->filter_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                        &request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.object_files().size(), 10);
+    }
+
+    // some files are loaded
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        for (int i = 0; i < 4; ++i) {
+            CopyFileKeyInfo key_info {instance_id, stage_id, table_id, "file" + std::to_string(i),
+                                      "etag" + std::to_string(i)};
+            std::string key;
+            copy_file_key(key_info, &key);
+            CopyFilePB copy_file;
+            copy_file.set_copy_id("test_copy_id");
+            std::string val;
+            copy_file.SerializeToString(&val);
+            txn->put(key, val);
+        }
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        FilterCopyFilesResponse res;
+        meta_service->filter_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                        &request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.object_files().size(), 6);
+        ASSERT_EQ(res.object_files().at(0).relative_path(), "file4");
+    }
+
+    // all files are loaded
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        for (int i = 4; i < 10; ++i) {
+            CopyFileKeyInfo key_info {instance_id, stage_id, table_id, "file" + std::to_string(i),
+                                      "etag" + std::to_string(i)};
+            std::string key;
+            copy_file_key(key_info, &key);
+            CopyFilePB copy_file;
+            copy_file.set_copy_id("test_copy_id");
+            std::string val;
+            copy_file.SerializeToString(&val);
+            txn->put(key, val);
+        }
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        FilterCopyFilesResponse res;
+        meta_service->filter_copy_files(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                        &request, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(res.object_files().size(), 0);
     }
 }
 
@@ -5417,6 +5737,345 @@ TEST(MetaServiceTest, AddRoleOnlyVaultDefaultsToInstanceProfile) {
     ASSERT_TRUE(vault.ParseFromString(val));
     EXPECT_EQ(vault.obj_info().role_arn(), obj->role_arn());
     EXPECT_EQ(vault.obj_info().cred_provider_type(), CredProviderTypePB::INSTANCE_PROFILE);
+}
+
+TEST(MetaServiceTest, StageTest) {
+    ScopedLegacyInstanceRpc legacy_instance_rpc;
+    auto meta_service = get_meta_service();
+    brpc::Controller cntl;
+    auto cloud_unique_id = "test_cloud_unique_id";
+    std::string instance_id = "stage_test_instance_id";
+    [[maybe_unused]] auto sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        SyncPoint::get_instance()->clear_all_call_backs();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->set_call_back("encrypt_ak_sk:get_encryption_key", [](auto&& args) {
+        auto* ret = try_any_cast<int*>(args[0]);
+        *ret = 0;
+        auto* key = try_any_cast<std::string*>(args[1]);
+        *key = "test";
+        auto* key_id = try_any_cast<int64_t*>(args[2]);
+        *key_id = 1;
+    });
+    sp->set_call_back("decrypt_ak_sk:get_encryption_key", [](auto&& args) {
+        auto* key = try_any_cast<std::string*>(args[0]);
+        *key = "test";
+        auto* ret = try_any_cast<int*>(args[1]);
+        *ret = 0;
+    });
+    sp->enable_processing();
+
+    ObjectStoreInfoPB obj;
+    obj.set_ak("123");
+    obj.set_sk("321");
+    obj.set_bucket("456");
+    obj.set_prefix("654");
+    obj.set_endpoint("789");
+    obj.set_region("987");
+    obj.set_external_endpoint("888");
+    obj.set_provider(ObjectStoreInfoPB::BOS);
+
+    RamUserPB ram_user;
+    ram_user.set_user_id("test_user_id");
+    ram_user.set_ak("test_ak");
+    ram_user.set_sk("test_sk");
+    EncryptionInfoPB encry_info;
+    encry_info.set_encryption_method("encry_method_test");
+    encry_info.set_key_id(1111);
+    ram_user.mutable_encryption_info()->CopyFrom(encry_info);
+
+    // create instance
+    {
+        CreateInstanceRequest req;
+        req.set_instance_id(instance_id);
+        req.set_user_id("test_user");
+        req.set_name("test_name");
+        req.mutable_ram_user()->CopyFrom(ram_user);
+        req.mutable_obj_info()->CopyFrom(obj);
+
+        CreateInstanceResponse res;
+        meta_service->create_instance(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                      &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+    }
+
+    // test create and get internal stage
+    {
+        // get a non-existent internal stage
+        GetStageRequest get_stage_req;
+        GetStageResponse res;
+        // no cloud_unique_id
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+
+        get_stage_req.set_cloud_unique_id(cloud_unique_id);
+        // no instance_id
+        sp->set_call_back("get_instance_id", [&](auto&& args) {
+            auto* ret = try_any_cast_ret<std::string>(args);
+            ret->first = "";
+            ret->second = true;
+        });
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        sp->clear_call_back("get_instance_id");
+        sp->set_call_back("get_instance_id", [&](auto&& args) {
+            auto* ret = try_any_cast_ret<std::string>(args);
+            ret->first = instance_id;
+            ret->second = true;
+        });
+
+        // no stage type
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        get_stage_req.set_type(StagePB::INTERNAL);
+
+        // no internal stage user name
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        get_stage_req.set_mysql_user_name("root");
+
+        // no internal stage user id
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+        get_stage_req.set_mysql_user_id("root_id");
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::STAGE_NOT_FOUND);
+
+        // create an internal stage
+        CreateStageRequest create_stage_request;
+        StagePB stage;
+        stage.set_type(StagePB::INTERNAL);
+        stage.add_mysql_user_name("root");
+        stage.add_mysql_user_id("root_id");
+        stage.set_stage_id("internal_stage_id");
+        create_stage_request.set_cloud_unique_id(cloud_unique_id);
+        create_stage_request.mutable_stage()->CopyFrom(stage);
+        CreateStageResponse create_stage_response;
+        meta_service->create_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                   &create_stage_request, &create_stage_response, nullptr);
+        ASSERT_EQ(create_stage_response.status().code(), MetaServiceCode::OK);
+
+        // get existent internal stage
+        GetStageResponse res2;
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res2, nullptr);
+        ASSERT_EQ(res2.status().code(), MetaServiceCode::OK);
+        ASSERT_EQ(1, res2.stage().size());
+
+        // can't find user id's stage
+        GetStageResponse res3;
+        get_stage_req.set_mysql_user_id("not_root_id_exist");
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res3, nullptr);
+        ASSERT_EQ(res3.status().code(), MetaServiceCode::STATE_ALREADY_EXISTED_FOR_USER);
+        ASSERT_EQ(1, res3.stage().size());
+
+        // drop internal stage
+        DropStageRequest drop_stage_request;
+        drop_stage_request.set_cloud_unique_id(cloud_unique_id);
+        drop_stage_request.set_type(StagePB::INTERNAL);
+        drop_stage_request.set_mysql_user_id("root_id");
+        drop_stage_request.set_reason("Drop");
+        DropStageResponse drop_stage_response;
+        meta_service->drop_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &drop_stage_request, &drop_stage_response, nullptr);
+        ASSERT_EQ(drop_stage_response.status().code(), MetaServiceCode::OK);
+        // scan fdb has recycle_stage key
+        {
+            RecycleStageKeyInfo key_info0 {instance_id, ""};
+            RecycleStageKeyInfo key_info1 {instance_id, "{"};
+            std::string key0;
+            std::string key1;
+            recycle_stage_key(key_info0, &key0);
+            recycle_stage_key(key_info1, &key1);
+            std::unique_ptr<Transaction> txn;
+            std::string get_val;
+            ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+            std::unique_ptr<RangeGetIterator> it;
+            int stage_cnt = 0;
+            while (it == nullptr /* may be not init */ || it->more()) {
+                ASSERT_EQ(txn->get(key0, key1, &it), TxnErrorCode::TXN_OK);
+                while (it->has_next()) {
+                    auto [k, v] = it->next();
+                    ++stage_cnt;
+                    if (!it->has_next()) {
+                        key0 = k;
+                    }
+                }
+                key0.push_back('\x00');
+            }
+            ASSERT_EQ(stage_cnt, 1);
+        }
+
+        // get internal stage
+        meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                &get_stage_req, &res2, nullptr);
+        ASSERT_EQ(res2.status().code(), MetaServiceCode::STAGE_NOT_FOUND);
+
+        // drop a non-exist internal stage
+        drop_stage_request.set_mysql_user_id("root_id2");
+        meta_service->drop_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                 &drop_stage_request, &drop_stage_response, nullptr);
+        ASSERT_EQ(drop_stage_response.status().code(), MetaServiceCode::STAGE_NOT_FOUND);
+    }
+
+    // test create and get external stage
+    {
+        // get an external stage with name
+        GetStageRequest get_stage_req;
+        get_stage_req.set_cloud_unique_id(cloud_unique_id);
+        get_stage_req.set_type(StagePB::EXTERNAL);
+        get_stage_req.set_stage_name("ex_name_1");
+
+        {
+            GetStageResponse res;
+            meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                    &get_stage_req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::STAGE_NOT_FOUND);
+        }
+
+        // create 4 stages
+        for (auto i = 0; i < 4; ++i) {
+            StagePB stage;
+            stage.set_type(StagePB::EXTERNAL);
+            stage.set_stage_id("ex_id_" + std::to_string(i));
+            stage.set_name("ex_name_" + std::to_string(i));
+            if (i == 2) {
+                stage.set_access_type(StagePB::BUCKET_ACL);
+            } else if (i == 3) {
+                stage.set_access_type(StagePB::IAM);
+            }
+            stage.mutable_obj_info()->CopyFrom(obj);
+
+            CreateStageRequest create_stage_req;
+            create_stage_req.set_cloud_unique_id(cloud_unique_id);
+            create_stage_req.mutable_stage()->CopyFrom(stage);
+
+            CreateStageResponse create_stage_res;
+            meta_service->create_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                       &create_stage_req, &create_stage_res, nullptr);
+            ASSERT_EQ(create_stage_res.status().code(), MetaServiceCode::OK);
+        }
+
+        // stages number bigger than config
+        {
+            config::max_num_stages = 4;
+            StagePB stage;
+            stage.set_type(StagePB::INTERNAL);
+            stage.add_mysql_user_name("root1");
+            stage.add_mysql_user_id("root_id1");
+            stage.set_stage_id("internal_stage_id1");
+            CreateStageRequest create_stage_req;
+            create_stage_req.set_cloud_unique_id(cloud_unique_id);
+            create_stage_req.mutable_stage()->CopyFrom(stage);
+
+            CreateStageResponse create_stage_res;
+            meta_service->create_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                       &create_stage_req, &create_stage_res, nullptr);
+            ASSERT_EQ(create_stage_res.status().code(), MetaServiceCode::UNDEFINED_ERR);
+        }
+
+        // get an external stage with name
+        {
+            GetStageResponse res;
+            meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                    &get_stage_req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+            ASSERT_EQ(1, res.stage().size());
+            ASSERT_EQ("ex_id_1", res.stage().at(0).stage_id());
+        }
+
+        // get an external stage with name, type StagePB::BUCKET_ACL
+        {
+            get_stage_req.set_stage_name("ex_name_2");
+            GetStageResponse res;
+            meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                    &get_stage_req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+            ASSERT_EQ(1, res.stage().size());
+            ASSERT_EQ("ex_id_2", res.stage().at(0).stage_id());
+        }
+
+        // get an external stage with name, type StagePB::IAM
+        {
+            GetStageResponse res;
+            get_stage_req.set_stage_name("ex_name_3");
+            meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                    &get_stage_req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+            ASSERT_EQ(1, res.stage().size());
+            ASSERT_EQ("ex_id_3", res.stage().at(0).stage_id());
+
+            GetStageResponse res1;
+            std::unique_ptr<Transaction> txn;
+            TxnErrorCode err = meta_service->txn_kv()->create_txn(&txn);
+            ASSERT_EQ(err, TxnErrorCode::TXN_OK);
+
+            RamUserPB iam_user;
+            txn->put(system_meta_service_arn_info_key(), iam_user.SerializeAsString());
+            err = txn->commit();
+            ASSERT_EQ(err, TxnErrorCode::TXN_OK);
+            LOG_INFO("err=", err);
+            meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                    &get_stage_req, &res1, nullptr);
+            ASSERT_EQ(res1.status().code(), MetaServiceCode::OK);
+            ASSERT_EQ(1, res1.stage().size());
+            ASSERT_EQ("ex_id_3", res1.stage().at(0).stage_id());
+        }
+
+        GetStageRequest req;
+        req.set_cloud_unique_id(cloud_unique_id);
+        req.set_type(StagePB::EXTERNAL);
+        // get all stages
+        {
+            GetStageResponse res;
+            meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                    &req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+            ASSERT_EQ(4, res.stage().size());
+            ASSERT_EQ("ex_id_0", res.stage().at(0).stage_id());
+            ASSERT_EQ("ex_id_1", res.stage().at(1).stage_id());
+        }
+
+        // drop one stage
+        {
+            DropStageRequest drop_stage_req;
+            drop_stage_req.set_cloud_unique_id(cloud_unique_id);
+            drop_stage_req.set_type(StagePB::EXTERNAL);
+            drop_stage_req.set_stage_name("tmp");
+            DropStageResponse res;
+            meta_service->drop_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                     &drop_stage_req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::STAGE_NOT_FOUND);
+
+            drop_stage_req.set_stage_name("ex_name_1");
+            meta_service->drop_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                     &drop_stage_req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
+
+            // get all stage
+            GetStageResponse get_stage_res;
+            meta_service->get_stage(reinterpret_cast<::google::protobuf::RpcController*>(&cntl),
+                                    &req, &get_stage_res, nullptr);
+            ASSERT_EQ(get_stage_res.status().code(), MetaServiceCode::OK);
+            ASSERT_EQ(3, get_stage_res.stage().size());
+            ASSERT_EQ("ex_name_0", get_stage_res.stage().at(0).name());
+        }
+    }
+    sp->clear_all_call_backs();
+    sp->clear_trace();
+    sp->disable_processing();
 }
 
 TEST(MetaServiceTest, GetIamTest) {
@@ -10726,7 +11385,8 @@ TEST(MetaServiceTest, DecryptInfoTest) {
         ASSERT_EQ(instance.ram_user().ak(), "akak2");
         ASSERT_EQ(instance.ram_user().sk(), plain_sk);
 
-        ASSERT_EQ(instance.stages_size(), 0);
+        ASSERT_EQ(instance.stages(0).obj_info().ak(), "akak1");
+        ASSERT_EQ(instance.stages(0).obj_info().sk(), plain_sk);
     };
 
     std::string instance_id = "i1";
