@@ -22,10 +22,13 @@
 #include <algorithm>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "common/config.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
@@ -46,6 +49,10 @@ protected:
     }
 
     void TearDown() override {
+        for (const char* name : {"CLASSPATH", "DORIS_CLASSPATH", "JAVA_OPTS", "LIBHDFS_OPTS",
+                                 "DORIS_HOME", "HADOOP_CONF_DIR"}) {
+            unsetenv(name);
+        }
         for (const auto& [name, value] : _saved) {
             setenv(name.c_str(), value.c_str(), 1);
         }
@@ -66,6 +73,35 @@ protected:
 private:
     std::vector<std::pair<std::string, std::string>> _saved;
 };
+
+TEST_F(JvmLauncherOptionsTest, FallbackClassPathExcludesUserArchives) {
+    test::ScopedTempDirectory directory("jvm_udf_classpath");
+    const auto& root = directory.path();
+    test::set_config(config::user_function_dir, (root / "lib" / "moved-udf-cache").string());
+    test::set_config(config::jni_plugin_fs_dir, (root / "plugins" / "jni_fs").string());
+    setenv("DORIS_HOME", root.c_str(), 1);
+
+    const std::vector<std::filesystem::path> archives = {
+            root / "lib" / "jni" / "spi" / "bootstrap.jar",
+            root / "lib" / "hadoop_hdfs" / "hadoop.jar",
+            root / "plugins" / "jni_fs" / "filesystem.jar",
+            root / "lib" / "udf" / "old-user.jar",
+            root / "lib" / "moved-udf-cache" / "user.jar",
+            root / "custom_lib" / "preinstalled.jar"};
+    for (const auto& archive : archives) {
+        std::filesystem::create_directories(archive.parent_path());
+        std::ofstream file(archive);
+        ASSERT_TRUE(file.good());
+    }
+    const auto classpath = JvmLauncher::_class_path_option();
+    for (size_t i = 0; i < archives.size(); ++i) {
+        if (i < 3) {
+            EXPECT_NE(classpath.find(archives[i].string()), std::string::npos);
+        } else {
+            EXPECT_EQ(classpath.find(archives[i].string()), std::string::npos);
+        }
+    }
+}
 
 // start_be.sh publishes the class path under two names and only CLASSPATH carries conf/,
 // where the hadoop *-site.xml files live. Reading the other one builds a JVM that cannot

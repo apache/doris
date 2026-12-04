@@ -67,18 +67,32 @@ std::string join_options(const std::vector<std::string>& options) {
     return joined;
 }
 
-// Every jar below `base_path`, in no particular order.
+// Trusted jars below `base_path`, excluding user caches, in no particular order.
 void collect_jars(const std::string& base_path, std::string* class_path) {
     std::error_code ec;
     if (!std::filesystem::exists(base_path, ec)) {
         return;
     }
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(base_path, ec)) {
-        if (entry.path().extension() == ".jar") {
+    const auto user_cache = std::filesystem::absolute(config::user_function_dir).lexically_normal();
+    const auto legacy_user_cache =
+            std::filesystem::absolute(std::filesystem::path(env_value("DORIS_HOME")) / "lib" /
+                                      "udf")
+                    .lexically_normal();
+    const auto root = std::filesystem::absolute(base_path).lexically_normal();
+    for (std::filesystem::recursive_directory_iterator it(root, ec), end; it != end; ++it) {
+        const auto path = it->path().lexically_normal();
+        // UserFunctionLoaders owns these archives. A BE started without the shell script must
+        // not put cached user code on the trusted system classpath, including an old default
+        // cache left behind after user_function_dir was moved elsewhere.
+        if (path == user_cache || path == legacy_user_cache) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (path.extension() == ".jar") {
             if (!class_path->empty()) {
                 *class_path += ":";
             }
-            *class_path += entry.path().string();
+            *class_path += path.string();
         }
     }
 }
@@ -91,7 +105,6 @@ std::string scan_class_path() {
     }
     std::string class_path = doris_home + "/conf/";
     collect_jars(doris_home + "/lib", &class_path);
-    collect_jars(doris_home + "/custom_lib", &class_path);
     // Named separately because it is the one thing libhdfs needs that does NOT live under lib/:
     // the third-party filesystem jars moved to plugins/jni_fs when the Java plugins started
     // reading them too. Leaving it out would silently drop oss-hdfs:// and jfs:// for exactly the

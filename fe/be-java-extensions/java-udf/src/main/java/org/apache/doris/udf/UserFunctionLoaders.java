@@ -48,7 +48,7 @@ final class UserFunctionLoaders {
     private static final Logger LOG = LoggerFactory.getLogger(UserFunctionLoaders.class);
 
     /** Where a function with no jar of its own is looked for, in search order. */
-    private static final String[] PREINSTALLED_DIRS = {"plugins/java_extensions", "custom_lib"};
+    private static final String[] PREINSTALLED_DIRS = {"custom_lib", "plugins/java_extensions"};
 
     private static volatile ClassLoader contract;
     private static volatile ClassLoader preinstalled;
@@ -124,6 +124,11 @@ final class UserFunctionLoaders {
             // reason the plugin directories themselves are sorted.
             Arrays.sort(files);
             for (File file : files) {
+                // A stale symlink or *.jar directory must not disable every preinstalled function.
+                if (!file.isFile()) {
+                    LOG.warn("Skipping non-file Java UDF archive: {}", file);
+                    continue;
+                }
                 try {
                     jars.add(file.toURI().toURL());
                 } catch (MalformedURLException e) {
