@@ -28,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 #include "cloud/cloud_base_compaction.h"
 #include "cloud/cloud_cluster_info.h"
@@ -69,18 +70,35 @@ void expect_segment_group_merge_ranges(const std::vector<cloud::SegmentGroupMerg
     }
 }
 
+// The engine captures the promotion thresholds when it constructs its cumulative policy.
+class ScopedCompactionConfig {
+public:
+    ~ScopedCompactionConfig() {
+        config::compaction_promotion_size_mbytes = _promotion_size;
+        config::compaction_promotion_ratio = _promotion_ratio;
+        config::compaction_promotion_min_size_mbytes = _promotion_min_size;
+        config::compaction_min_size_mbytes = _compaction_min_size;
+        config::compaction_txn_max_size_bytes = _txn_max_size;
+    }
+
+private:
+    const int64_t _promotion_size = std::exchange(config::compaction_promotion_size_mbytes, 1024);
+    const double _promotion_ratio = std::exchange(config::compaction_promotion_ratio, 0.05);
+    const int64_t _promotion_min_size =
+            std::exchange(config::compaction_promotion_min_size_mbytes, 64);
+    const int64_t _compaction_min_size = std::exchange(config::compaction_min_size_mbytes, 64);
+    const int64_t _txn_max_size = config::compaction_txn_max_size_bytes;
+};
+
 } // namespace
 
 class CloudCompactionTest : public testing::Test {
+    ScopedCompactionConfig _compaction_config;
     CloudCompactionTest() : _engine(CloudStorageEngine(EngineOptions {})) {}
     void SetUp() override {
         _previous_cloud_unique_id = config::cloud_unique_id;
         config::cloud_unique_id = "CloudCompactionTest";
         _previous_cluster_info = ExecEnv::GetInstance()->cluster_info();
-        config::compaction_promotion_size_mbytes = 1024;
-        config::compaction_promotion_ratio = 0.05;
-        config::compaction_promotion_min_size_mbytes = 64;
-        config::compaction_min_size_mbytes = 64;
 
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
