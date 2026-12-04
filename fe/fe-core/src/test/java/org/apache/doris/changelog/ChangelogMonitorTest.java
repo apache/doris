@@ -52,12 +52,13 @@ class ChangelogMonitorTest {
         Mockito.when(first.isIvm()).thenReturn(true);
         Mockito.when(first.getId()).thenReturn(7L);
         Mockito.when(first.getName()).thenReturn("first");
-        Mockito.when(first.getIvmRefreshMetricValues()).thenReturn(new IvmRefreshSummary.MetricValues(1, 1, 0, true, 0));
+        Mockito.when(first.getIvmRefreshMetricValues())
+                .thenReturn(new IvmRefreshSummary.MetricValues(1, 1, 0, true, 0, 100, 200, 50));
         Mockito.when(second.isIvm()).thenReturn(true);
         Mockito.when(second.getId()).thenReturn(8L);
         Mockito.when(second.getName()).thenReturn("second");
         Mockito.when(second.getIvmRefreshMetricValues())
-                .thenReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0));
+                .thenReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0, 0, 0, 0));
         ChangelogMonitor monitor = new ChangelogMonitor(env);
 
         boolean enabled = Config.enable_changelog_monitor;
