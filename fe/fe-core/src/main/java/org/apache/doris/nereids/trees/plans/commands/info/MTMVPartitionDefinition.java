@@ -145,7 +145,7 @@ public class MTMVPartitionDefinition {
             // WEEK/QUARTER or reversed `date_trunc(unit, col)` do not fail redundant merging.
             RelatedTableInfo direct = MaterializedViewUtils.getRelatedTableInfos(
                     partitionColName, null, rewrittenPlan, cascadesContext);
-            if (hasMatchingDateTruncUnit(direct, timeUnit)) {
+            if (!direct.isPctPossible() || hasMatchingDateTruncUnit(direct, timeUnit)) {
                 return direct;
             }
         }
