@@ -396,6 +396,10 @@ struct OlapReaderStatistics {
     int64_t condition_cache_filtered_rows = 0;
     // total number of segment
     int64_t total_segment_number = 0;
+    // Candidate segment splits skipped before iterator creation (not unique physical files).
+    int64_t segment_key_bounds_pruned = 0;
+    // Successful Segment::open calls, excluding segment-cache hits; not an object-store GET count.
+    int64_t segment_open_count = 0;
 
     io::FileCacheStatistics file_cache_stats;
     // Shared with range tasks so asynchronous completion never writes into this reader's lifetime.

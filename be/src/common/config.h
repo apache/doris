@@ -2103,6 +2103,9 @@ DECLARE_mBool(random_segments_key_bounds_truncation);
 // key-bounds entry instead of per-segment bounds, to reduce meta size on cloud FDB.
 DECLARE_mBool(enable_aggregate_non_mow_key_bounds);
 
+// Prune query segments before opening them using comparable, existing per-segment key bounds.
+DECLARE_mBool(enable_segment_key_range_pruning);
+
 DECLARE_mBool(enable_auto_clone_on_compaction_missing_version);
 
 DECLARE_mBool(enable_auto_clone_on_mow_publish_missing_version);

@@ -304,6 +304,7 @@ Status ParallelScannerBuilder::_load() {
             RETURN_IF_ERROR(beta_rowset->get_segment_num_rows(&segment_rows, enable_segment_cache,
                                                               &preload_stats, &preload_io_ctx));
             _tablet_preload_file_cache_stats[tablet_id].merge_from(preload_stats.file_cache_stats);
+            _builder_stats.segment_open_count += preload_stats.segment_open_count;
             auto segment_count = rowset->num_segments();
             for (int64_t i = 0; i != segment_count; i++) {
                 _all_segments_rows[rowset_id].emplace_back(segment_rows[i]);

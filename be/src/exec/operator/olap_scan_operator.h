@@ -327,6 +327,8 @@ private:
     RuntimeProfile::Counter* _filtered_segment_counter = nullptr;
     // total number of segment related to this scan node
     RuntimeProfile::Counter* _total_segment_counter = nullptr;
+    RuntimeProfile::Counter* _segment_key_bounds_pruned_counter = nullptr;
+    RuntimeProfile::Counter* _segment_open_counter = nullptr;
 
     // timer about tablet reader
     RuntimeProfile::Counter* _tablet_reader_init_timer = nullptr;

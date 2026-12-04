@@ -326,6 +326,9 @@ Status OlapScanLocalState::_init_profile() {
     _output_index_result_column_timer = ADD_TIMER(_segment_profile, "OutputIndexResultColumnTime");
     _filtered_segment_counter = ADD_COUNTER(_segment_profile, "NumSegmentFiltered", TUnit::UNIT);
     _total_segment_counter = ADD_COUNTER(_segment_profile, "NumSegmentTotal", TUnit::UNIT);
+    _segment_key_bounds_pruned_counter =
+            ADD_COUNTER(_segment_profile, "NumSegmentPrunedByKeyBounds", TUnit::UNIT);
+    _segment_open_counter = ADD_COUNTER(_segment_profile, "NumSegmentOpened", TUnit::UNIT);
     _tablet_counter = ADD_COUNTER(custom_profile(), "TabletNum", TUnit::UNIT);
     _key_range_counter = ADD_COUNTER(custom_profile(), "KeyRangesNum", TUnit::UNIT);
     _tablet_reader_init_timer =
@@ -885,6 +888,7 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         }
 
         const OlapReaderStatistics* stats = scanner_builder.builder_stats();
+        COUNTER_UPDATE(_segment_open_counter, stats->segment_open_count);
         io::FileCacheProfileReporter cache_profile(_segment_profile.get());
         cache_profile.update(&stats->file_cache_stats);
 

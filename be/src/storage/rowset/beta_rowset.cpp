@@ -302,6 +302,9 @@ Status BetaRowset::load_segment(RowsetSegmentRef seg, OlapReaderStatistics* stat
                      << " : " << s.to_string();
         return s;
     }
+    if (stats != nullptr) {
+        ++stats->segment_open_count;
+    }
     return Status::OK();
 }
 
