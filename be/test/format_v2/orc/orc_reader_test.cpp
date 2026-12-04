@@ -80,6 +80,8 @@
 #include "format_v2/file_reader.h"
 #include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/schema_reader.h"
+// Metadata fallback tests depend on the table-level reader's full definition.
+#include "format_v2/table_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/fs/buffered_reader.h"
 #include "io/io_common.h"
