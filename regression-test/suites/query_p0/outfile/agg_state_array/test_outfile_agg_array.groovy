@@ -15,21 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.codehaus.groovy.runtime.IOGroovyMethods
 import org.apache.doris.regression.util.ExportTestHelper
 
-import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.nio.file.Paths
-
 suite("test_outfile_agg_state_array") {
-    def hosts = []
-    List<List<Object>> backends = sql("show backends");
-    for (def b : backends) {
-        hosts.add(b[1])
-    }
-    ExportTestHelper testHelper = new ExportTestHelper(hosts)
-
     sql "set enable_agg_state=true"
     sql "DROP TABLE IF EXISTS a_table"
     sql """
@@ -47,26 +35,37 @@ suite("test_outfile_agg_state_array") {
 
     qt_test "select k1,array_sort(array_agg_merge(k2)) from a_table group by k1 order by k1;"
 
-    sql """select * from a_table into outfile "file://${testHelper.remoteDir}/tmp_" FORMAT AS PARQUET;"""
-    testHelper.collect()
-
     sql "DROP TABLE IF EXISTS a_table2"
     sql """
     create table a_table2(
         k1 int null,
-        k2 agg_state<max_by(int not null,int)> generic,
-        k3 agg_state<group_concat(string)> generic
+        k2 agg_state<array_agg(int)> generic
     )
     aggregate key (k1)
     distributed BY hash(k1) buckets 3
     properties("replication_num" = "1");
     """
 
-    def filePath=testHelper.localDir+"/tmp_*"
-    cmd """
-    curl --location-trusted -u ${context.config.jdbcUser}:${context.config.jdbcPassword} -H "format:PARQUET" -H "Expect:100-continue" -T ${filePath} ${getDorisHttpScheme()}://${context.config.feHttpAddress}/api/regression_test_query_p0_outfile_agg_state_array/a_table2/_stream_load${getDorisCurlTlsOptions()}
+    ExportTestHelper.withParquetOutfile(delegate, "select * from a_table") { filePath ->
+        streamLoad {
+            table "a_table2"
+            set "format", "parquet"
+            file filePath
+        }
+    }
+
+    // Every key and merged array must appear in both tables.
+    qt_test """
+        SELECT k1, merged_values
+        FROM (
+            SELECT k1, array_join(array_sort(array_agg_merge(k2)), ',', 'null') AS merged_values
+            FROM a_table GROUP BY k1
+            UNION ALL
+            SELECT k1, array_join(array_sort(array_agg_merge(k2)), ',', 'null') AS merged_values
+            FROM a_table2 GROUP BY k1
+        ) AS merged_rows
+        GROUP BY k1, merged_values
+        HAVING COUNT(*) <> 2
+        ORDER BY k1, merged_values
     """
-    Thread.sleep(10000)
-    qt_test "select k1,max_by_merge(k2),array_join(array_sort(split_by_string(group_concat_merge(k3), ',')), ',') from a_table2 group by k1 order by k1;"
-    testHelper.close()
 }

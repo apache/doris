@@ -20,9 +20,12 @@ package org.apache.doris.nereids.trees.plans.commands;
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
 import org.apache.doris.load.ExportJob;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -32,6 +35,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.reflect.Method;
 import java.util.Collections;
@@ -118,9 +122,59 @@ public class ExportCommandTest extends TestWithFeService {
         String brokerPath = "oss://export-bucket/nested/result_";
         Assertions.assertEquals(brokerPath, generateExportJob(brokerPath,
                 new BrokerDesc("broker", StorageType.BROKER, ImmutableMap.of())).getExportPath());
-        String localPath = "file:///tmp/export_test_";
-        Assertions.assertEquals(localPath, generateExportJob(localPath,
-                new BrokerDesc("local", StorageType.LOCAL, null)).getExportPath());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "webhdfs://127.0.0.1:9870", "swebhdfs://127.0.0.1:9871", "abfss://exports@account.dfs.core.windows.net",
+            "wasbs://exports@account.blob.core.windows.net", "gs://export-bucket", "obs://export-bucket",
+            "ftp://127.0.0.1:21"
+    })
+    public void testHadoopExportPreservesPathAndDefaultFs(String defaultFs) throws Exception {
+        String path = defaultFs + "/tmp/export_test_";
+        String sql = "export table T1 to '" + path + "' with hdfs"
+                + " ('fs.defaultFS'='" + defaultFs + "', 'hadoop.username'='doris')";
+        ExportCommand command = (ExportCommand) new NereidsParser().parseSingle(sql);
+        ExportJob job = generateExportJob(command);
+        Assertions.assertEquals(path, job.getExportPath());
+        Assertions.assertEquals(StorageType.HDFS, job.getBrokerDesc().getStorageType());
+        Assertions.assertEquals(defaultFs, job.getBrokerDesc().getBackendConfigProperties().get("fs.defaultFS"));
+    }
+
+    @Test
+    public void rejectsLocalExportWithLegacyOptionEnabled() {
+        boolean previous = Config.enable_outfile_to_local;
+        try {
+            Config.enable_outfile_to_local = true;
+            ExportCommand command = new ExportCommand(ImmutableList.of("T1"), ImmutableList.of(), Optional.empty(),
+                    "file:///tmp/export_", ImmutableMap.of(), Optional.empty());
+            Exception error = Assertions.assertThrows(Exception.class, () -> command.run(connectContext, null));
+            Assertions.assertTrue(error.getMessage().contains("requires a remote storage destination"),
+                    error.getMessage());
+            BrokerDesc local = new BrokerDesc("local", StorageType.LOCAL, null);
+            AnalysisException explicit = Assertions.assertThrows(AnalysisException.class,
+                    () -> local.getFileLocationForExport("results"));
+            Assertions.assertTrue(explicit.getMessage().contains("local disk"), explicit.getMessage());
+        } finally {
+            Config.enable_outfile_to_local = previous;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/results/output_", "unknown://nn/results/output_", "har://nn/results/output_"})
+    public void rejectsUnsupportedHadoopPathBeforeExport(String path) {
+        BrokerDesc hdfs = new BrokerDesc(null, ImmutableMap.of("hadoop.username", "doris"));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> hdfs.getFileLocationForExport(path));
+        Assertions.assertTrue(error.getMessage().contains("remote Hadoop filesystem URI"));
+    }
+
+    @Test
+    public void rejectsMismatchedStorageBeforeExport() {
+        BrokerDesc broker = new BrokerDesc("S3", StorageType.S3, ImmutableMap.of("hadoop.username", "doris"));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> broker.getFileLocationForExport("https://bucket.example/export/"));
+        Assertions.assertTrue(error.getMessage().contains("Export storage properties must match"));
     }
 
     private Map<String, String> s3Properties(String endpoint, String region) {
@@ -135,6 +189,10 @@ public class ExportCommandTest extends TestWithFeService {
     private ExportJob generateExportJob(String path, BrokerDesc broker) throws Exception {
         ExportCommand command = new ExportCommand(ImmutableList.of("T1"), ImmutableList.of(), Optional.empty(),
                 path, ImmutableMap.of(), Optional.of(broker));
+        return generateExportJob(command);
+    }
+
+    private ExportJob generateExportJob(ExportCommand command) throws Exception {
         // Inspect the job before registration so the test never starts an export task.
         Method method = ExportCommand.class.getDeclaredMethod("generateExportJob",
                 ConnectContext.class, Map.class, TableNameInfo.class);

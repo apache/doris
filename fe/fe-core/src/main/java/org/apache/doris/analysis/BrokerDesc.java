@@ -18,10 +18,12 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TFileType;
@@ -34,7 +36,9 @@ import org.apache.commons.lang3.StringUtils;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 // Broker descriptor
 //
@@ -49,6 +53,13 @@ public class BrokerDesc extends StorageDesc implements Writable {
     // just for multi load
     public static final String MULTI_LOAD_BROKER = "__DORIS_MULTI_LOAD_BROKER__";
     public static final String MULTI_LOAD_BROKER_BACKEND_KEY = "__DORIS_MULTI_LOAD_BROKER_BACKEND__";
+    private static final String LOCAL_EXPORT_ERROR = "Exporting results to local disk is not supported";
+
+    // Writable remote filesystems supplied by the BE Hadoop runtime and its supported plugins.
+    private static final Set<String> HADOOP_EXPORT_SCHEMES = Set.of(
+            "hdfs", "viewfs", "webhdfs", "swebhdfs",
+            "abfs", "abfss", "wasb", "wasbs",
+            "gs", "obs", "ftp", "jfs", "oss");
     @Deprecated
     @SerializedName("cts3")
     private boolean convertedToS3 = false;
@@ -125,14 +136,43 @@ public class BrokerDesc extends StorageDesc implements Writable {
      * Normalize EXPORT and OUTFILE destinations for the BE writer.
      */
     public String getFileLocationForExport(String location) throws UserException {
+        StorageType type = getStorageType();
+        if (type == StorageType.LOCAL) {
+            throw new AnalysisException(LOCAL_EXPORT_ERROR);
+        }
+        checkExportDestinationPath(location);
+        if (type == StorageType.HDFS || type == StorageType.JFS) {
+            int schemeEnd = location.indexOf(":/");
+            if (schemeEnd <= 0 || !HADOOP_EXPORT_SCHEMES.contains(
+                    location.substring(0, schemeEnd).toLowerCase(Locale.ROOT))) {
+                throw new AnalysisException("HDFS export destinations require a remote Hadoop filesystem URI");
+            }
+            checkExportStorageKind(StorageKind.HDFS_COMPATIBLE);
+        } else if (type == StorageType.S3) {
+            checkExportStorageKind(StorageKind.OBJECT_STORAGE);
+        }
         // BE parses HTTP(S) paths as path-style, while FE defaults to virtual-hosted parsing.
-        // Preserve these paths and the existing path handling for non-S3 backends.
-        if (StorageType.S3.equals(getStorageType())
+        // Preserve the path spelling expected by each writer.
+        if (type == StorageType.S3
                 && !StringUtils.startsWithIgnoreCase(location, "http://")
                 && !StringUtils.startsWithIgnoreCase(location, "https://")) {
             return getFileLocation(location);
         }
         return location;
+    }
+
+    static void checkExportDestinationPath(String location) throws AnalysisException {
+        if (StringUtils.startsWithIgnoreCase(location, "file:")) {
+            throw new AnalysisException(LOCAL_EXPORT_ERROR);
+        }
+    }
+
+    private void checkExportStorageKind(StorageKind expected) throws AnalysisException {
+        StorageAdapter adapter = getStorageAdapter();
+        if (adapter != null && adapter.getSpiProperties().kind() != expected) {
+            throw new AnalysisException("Export storage properties must match the " + getStorageType().name()
+                    + " destination");
+        }
     }
 
     public static BrokerDesc createForStreamLoad() {
