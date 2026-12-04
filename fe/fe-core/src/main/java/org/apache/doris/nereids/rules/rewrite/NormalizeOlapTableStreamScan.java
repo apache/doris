@@ -185,6 +185,13 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                         streamWrapper, selectedPartitionIds, offsetMap, rowCountEstimates));
         Map<String, String> scanParams = new HashMap<>();
         scanParams.put(OlapScanNode.OLAP_INCREMENT_TYPE, streamScanType.toString());
+        // For IVM incremental MIN_DELTA scans (never historical snapshot rebuild), only compare
+        // projected/filtered columns so wide tables can prune unreferenced columns and skip
+        // UPDATEs that only touch unreferenced columns.
+        if (isIncremental && streamScanType == BaseTableStream.StreamScanType.MIN_DELTA
+                && cascadesContext.getStatementContext().isIvmMTMVRewrite()) {
+            scanParams.put(OlapScanNode.OLAP_PROJECTED_MIN_DELTA, "true");
+        }
         LogicalOlapScan newScan = new LogicalOlapScan(cascadesContext.getStatementContext().getNextRelationId(),
                 table, scan.qualified(), selectedPartitionIds, ImmutableList.of(),
                 new ArrayList<>(), scan.getTableSample(), ImmutableList.of(),

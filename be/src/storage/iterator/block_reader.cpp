@@ -130,11 +130,16 @@ uint32_t BlockReader::_resolve_source_column_ordinal(uint32_t ordinal, bool use_
     return use_before ? _read_schema->before_column_ordinal(ordinal) : ordinal;
 }
 
-bool BlockReader::_min_delta_values_equal(size_t last_row) {
+bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row) {
     const auto& value_column_pairs = _read_schema->changelog_value_column_pairs();
-    if (!_read_schema->changelog_value_pairs_complete() || value_column_pairs.empty() ||
-        _min_delta_value_compare_unsupported) {
+    if (!_read_schema->changelog_value_pairs_complete() || _min_delta_value_compare_unsupported) {
         return false;
+    }
+    if (value_column_pairs.empty()) {
+        // Key-only projected MIN_DELTA (e.g. SELECT COUNT(*) FROM t): an UPDATE guarantees the
+        // key existed before and still exists after with no projected value changes. Retain
+        // DELETE -> APPEND/UPDATE conservatively in case the DELETE had no BEFORE image.
+        return _changelog_projected_min_delta && first_op == ChangelogOp::UPDATE;
     }
     bool before_image_available = false;
     for (const auto& [after_idx, before_idx] : value_column_pairs) {
@@ -318,7 +323,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
         case changelog::AggregateFunctionMinDelta::ResultType::UPDATE_BEFORE_AFTER:
             if (changelog::is_valid_changelog_op(first_op) &&
                 changelog::is_valid_changelog_op(last_op) &&
-                _min_delta_values_equal(group_size - 1)) {
+                _min_delta_values_equal(first_op, group_size - 1)) {
                 break;
             }
             for (size_t ordinal = 0; ordinal < target_columns.size(); ++ordinal) {
@@ -585,6 +590,9 @@ Status BlockReader::init(const ReaderParams& read_params) {
             _read_schema->init_from_tablet_schema(*_tablet_schema, merge_by_sequence_mapping));
     if (is_changelog_merge_scan) {
         _min_delta_value_compare_unsupported = false;
+        _changelog_projected_min_delta =
+                read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA &&
+                read_params.changelog_projected_min_delta;
     }
 
     // Every merge and caller Block has the exact read-schema layout. Cache only

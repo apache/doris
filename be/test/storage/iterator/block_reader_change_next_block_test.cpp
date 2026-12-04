@@ -651,7 +651,7 @@ TEST_F(BlockReaderChangeNextBlockTest, MinDeltaUnexpectedCompareExceptionIsNotSu
     }
 
     try {
-        static_cast<void>(reader._min_delta_values_equal(0));
+        static_cast<void>(reader._min_delta_values_equal(ChangelogOp::UPDATE, 0));
         FAIL() << "expected a non-NOT_IMPLEMENTED comparison exception";
     } catch (const Exception& e) {
         EXPECT_EQ(e.code(), ErrorCode::INTERNAL_ERROR);
@@ -1082,6 +1082,65 @@ TEST_F(BlockReaderChangeNextBlockTest, DetailEofImmediately) {
     ASSERT_TRUE(reader._detail_change_next_block(&block, &eof).ok());
     EXPECT_EQ(block.rows(), 0);
     EXPECT_TRUE(eof);
+}
+
+TEST_F(BlockReaderChangeNextBlockTest, ProjectedMinDeltaKeyOnlySkipsUpdateAndKeepsDeleteInsert) {
+    auto make_key_only_block = [](const std::vector<std::tuple<int64_t, int64_t, int64_t>>& rows) {
+        auto block = std::make_shared<Block>();
+        auto type = std::make_shared<DataTypeInt64>();
+        auto key_col = ColumnInt64::create();
+        auto tso_col = ColumnInt64::create();
+        auto lsn_col = ColumnInt64::create();
+        auto op_col = ColumnInt64::create();
+        for (const auto& [k, tso, op] : rows) {
+            key_col->insert_value(k);
+            tso_col->insert_value(tso);
+            lsn_col->insert_value(tso);
+            op_col->insert_value(op);
+        }
+        block->insert({std::move(key_col), type, "key"});
+        block->insert({std::move(tso_col), type, CHANGELOG_TSO_COL});
+        block->insert({std::move(lsn_col), type, CHANGELOG_LSN_COL});
+        block->insert({std::move(op_col), type, CHANGELOG_OP_COL});
+        return block;
+    };
+
+    // UPDATE on a key-only projected MIN_DELTA scan has no projected value change -> SKIP.
+    // DELETE followed by APPEND is conservatively retained in case BEFORE image was unavailable.
+    auto source = make_key_only_block({
+            {1, 1, static_cast<int64_t>(ChangelogOp::UPDATE)},
+            {2, 2, static_cast<int64_t>(ChangelogOp::DELETE)},
+            {2, 3, static_cast<int64_t>(ChangelogOp::APPEND)},
+    });
+    auto schema = make_test_tablet_schema({});
+
+    // Full MIN_DELTA (flag false): does not skip key-only UPDATE.
+    {
+        BlockReader reader;
+        configure_reader(reader, source, 16, schema, {});
+        reader._changelog_projected_min_delta = false;
+        Block out_block = source->clone_empty();
+        bool eof = false;
+        ASSERT_TRUE(reader._min_delta_next_block(&out_block, &eof).ok());
+        EXPECT_EQ(out_block.rows(), 4);
+    }
+
+    // Projected MIN_DELTA (flag true): skips key=1 UPDATE, retains key=2 DELETE+APPEND.
+    {
+        BlockReader reader;
+        configure_reader(reader, source, 16, schema, {});
+        reader._changelog_projected_min_delta = true;
+        Block out_block = source->clone_empty();
+        bool eof = false;
+        ASSERT_TRUE(reader._min_delta_next_block(&out_block, &eof).ok());
+        ASSERT_EQ(out_block.rows(), 2);
+        EXPECT_EQ(out_i64(out_block, 0, 0), 2);
+        EXPECT_EQ(out_i64(out_block, 3, 0),
+                  static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_BEFORE));
+        EXPECT_EQ(out_i64(out_block, 0, 1), 2);
+        EXPECT_EQ(out_i64(out_block, 3, 1),
+                  static_cast<int64_t>(changelog::StreamChangeOp::UPDATE_AFTER));
+    }
 }
 
 } // namespace doris
