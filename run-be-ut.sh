@@ -26,6 +26,8 @@
 #     --run --filter=xx  build and run specified ut
 #     --gdb              debug with gdb, does not take effect if --run is not specified
 #     --coverage         generate coverage report, does not take effect if --gdb is specified
+#     --compile-bench    time a cold, cache-free build of the unit tests (see
+#                        build-support/compile-bench/README.md); does not run the tests
 #     -j                 build parallel
 #     -h                 print this help message
 #
@@ -124,6 +126,8 @@ Usage: $0 <options>
      --run --gen_regression_case    generate regression test cases corrresponding to ut cases for ut cases that support it
      --gdb              debug with gdb, DOES NOT take effect if --run is not specified
      --coverage         generage coverage after run ut, DOES NOT take effect if --gdb is specified
+     --compile-bench    time a cold, cache-free build of the unit tests in be/ut_build_<type>_compile_bench
+                        and write a report to be/compile-bench-results/; DOES NOT run the tests
      -j                 build parallel
      -h                 print this help message
 
@@ -143,11 +147,12 @@ Usage: $0 <options>
     $0 --clean --run                                                clean, build and run all tests
     $0 --clean --run --coverage                                     clean, build, run all tests and generate coverage report
     $0 --clean --run --gdb --filter=FooTest.*-FooTest.Bar           clean, build, run all tests and debug FooTest with gdb
+    $0 --compile-bench -j 6                                         benchmark a cold build of the tests and report the slowest files
   "
     exit 1
 }
 
-if ! OPTS="$(getopt -n "$0" -o vhj:f: -l gen_out,gen_regression_case,coverage,benchmark,run,gdb,clean,jemalloc-hook,filter: -- "$@")"; then
+if ! OPTS="$(getopt -n "$0" -o vhj:f: -l gen_out,gen_regression_case,coverage,benchmark,run,gdb,clean,jemalloc-hook,compile-bench,filter: -- "$@")"; then
     usage
 fi
 
@@ -156,6 +161,7 @@ eval set -- "${OPTS}"
 CLEAN=0
 RUN=0
 JEMALLOC_HOOK=0
+COMPILE_BENCH=0
 GDB=0
 DENABLE_CLANG_COVERAGE='OFF'
 BUILD_AZURE='ON'
@@ -175,6 +181,10 @@ if [[ "$#" != 1 ]]; then
             ;;
         --jemalloc-hook)
             JEMALLOC_HOOK=1
+            shift
+            ;;
+        --compile-bench)
+            COMPILE_BENCH=1
             shift
             ;;
         --gdb)
@@ -221,7 +231,7 @@ fi
 # unrelated submodules or configuring the sanitizer build.
 if [[ "${JEMALLOC_HOOK}" -eq 1 ]]; then
     # These modes belong to the sanitizer BE UT, not the native allocator test.
-    if [[ "${GDB}" -eq 1 || "${DENABLE_CLANG_COVERAGE}" == 'ON' || -n "${GEN_OUT}${GEN_REGRESSION_CASE}" ]]; then
+    if [[ "${GDB}" -eq 1 || "${DENABLE_CLANG_COVERAGE}" == 'ON' || -n "${GEN_OUT}${GEN_REGRESSION_CASE}" || "${COMPILE_BENCH}" -eq 1 ]]; then
         echo "--jemalloc-hook supports --run, --filter, --clean and -j"
         exit 1
     fi
@@ -241,6 +251,31 @@ fi
 
 CMAKE_BUILD_TYPE="${BUILD_TYPE_UT:-ASAN}"
 CMAKE_BUILD_TYPE="$(echo "${CMAKE_BUILD_TYPE}" | awk '{ print(toupper($0)) }')"
+
+# The UT build is a compile-and-run loop, not a debugger session: line tables
+# keep stack traces, perf and addr2line working, and drop the variable-level
+# DWARF that dominates the object files (sampled be/test TUs: -6% compile cpu,
+# objects -91%). Ask for the full DWARF back with DORIS_DEV_DEBUG_INFO=full.
+# Only default it in under clang -- gcc has no -gline-tables-only.
+# Settled before the benchmark starts so that its record carries the real value.
+if [[ -z "${DORIS_DEV_DEBUG_INFO}" ]] && [[ "${DORIS_TOOLCHAIN}" == 'clang' ]]; then
+    DORIS_DEV_DEBUG_INFO='line-tables'
+fi
+
+COMPILE_BENCH_CMAKE_ARGS=()
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    # Running the tests would mix their run time into a build benchmark.
+    if [[ "${RUN}" -eq 1 ]]; then
+        echo "--compile-bench times the build only; run the tests in a separate invocation"
+        exit 1
+    fi
+    # Same benchmark as build.sh --compile-bench: ccache off, the timing
+    # wrapper as compiler and linker launcher, an always-cold build dir.
+    # shellcheck source=build-support/compile-bench/bench-lib.sh
+    . "${DORIS_HOME}/build-support/compile-bench/bench-lib.sh"
+    compile_bench_init "${DORIS_HOME}" "${CMAKE_BUILD_TYPE}" \
+        "${DORIS_HOME}/be/ut_build_${CMAKE_BUILD_TYPE}_compile_bench" "be-ut"
+fi
 
 EXTRA_BE_MODULES="${EXTRA_BE_MODULES:-}"
 parse_extra_be_modules "${EXTRA_BE_MODULES}"
@@ -288,12 +323,18 @@ update_submodule() {
 # unconditionally, and its cmake-protect target add_subdirectory()s both faiss and openblas,
 # so the configure step fails outright when either is missing. The H3 wrapper also
 # requires its submodule to be initialized before configuring BE.
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    compile_bench_phase_begin "contrib_submodules"
+fi
 update_submodule "contrib/datasketches-cpp" "datasketches-cpp" "https://github.com/apache/datasketches-cpp/archive/refs/heads/master.tar.gz"
 update_submodule "contrib/apache-orc" "apache-orc" "https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
 update_submodule "contrib/clucene" "clucene" "https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
 update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
 update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
 update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    compile_bench_phase_end
+fi
 
 if [[ "_${DENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
     echo "export DORIS_TOOLCHAIN=clang" >>custom_env.sh
@@ -303,7 +344,13 @@ if [[ "$(echo "${DISABLE_BUILD_AZURE}" | tr '[:lower:]' '[:upper:]')" == "ON" ]]
     BUILD_AZURE='OFF'
 fi
 
-if [[ -z ${CMAKE_BUILD_DIR} ]]; then
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    # Dedicated always-cold build dir: no reused objects, no reused CMake
+    # cache, and the developer's normal build dir stays untouched.
+    CMAKE_BUILD_DIR="${COMPILE_BENCH_BUILD_DIR}"
+    echo "Compile-bench: recreating build dir ${CMAKE_BUILD_DIR} from scratch"
+    rm -rf "${CMAKE_BUILD_DIR}"
+elif [[ -z ${CMAKE_BUILD_DIR} ]]; then
     CMAKE_BUILD_DIR="${DORIS_HOME}/be/ut_build_${CMAKE_BUILD_TYPE}"
 fi
 if [[ "${CLEAN}" -eq 1 ]]; then
@@ -347,15 +394,6 @@ if [[ -z "${ENABLE_INJECTION_POINT}" ]]; then
     ENABLE_INJECTION_POINT='ON'
 fi
 
-# The UT build is a compile-and-run loop, not a debugger session: line tables
-# keep stack traces, perf and addr2line working, and drop the variable-level
-# DWARF that dominates the object files (sampled be/test TUs: -6% compile cpu,
-# objects -91%). Ask for the full DWARF back with DORIS_DEV_DEBUG_INFO=full.
-# Only default it in under clang -- gcc has no -gline-tables-only.
-if [[ -z "${DORIS_DEV_DEBUG_INFO}" ]] && [[ "${DORIS_TOOLCHAIN}" == 'clang' ]]; then
-    DORIS_DEV_DEBUG_INFO='line-tables'
-fi
-
 MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
 echo "-- Make program: ${MAKE_PROGRAM}"
 echo "-- Use ccache: ${CMAKE_USE_CCACHE_CXX} and ${CMAKE_USE_CCACHE_C}"
@@ -369,6 +407,9 @@ else
 fi
 
 cd "${CMAKE_BUILD_DIR}"
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    compile_bench_phase_begin "cmake_configure"
+fi
 "${CMAKE_CMD}" -G "${GENERATOR}" \
     -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
     -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
@@ -391,7 +432,22 @@ cd "${CMAKE_BUILD_DIR}"
     -DDORIS_JAVA_HOME="${JAVA_HOME}" \
     -DBUILD_AZURE="${BUILD_AZURE}" \
     "${BE_EXTRA_CMAKE_ARGS[@]}" \
+    "${COMPILE_BENCH_CMAKE_ARGS[@]}" \
     "${DORIS_HOME}/be"
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    compile_bench_phase_end
+
+    compile_bench_phase_begin "build"
+    set +e
+    "${BUILD_SYSTEM}" -j "${PARALLEL}"
+    compile_bench_build_rc=$?
+    set -e
+    compile_bench_phase_end
+
+    # Report even a failed build, then stop: --compile-bench never runs tests.
+    compile_bench_finish "${CMAKE_BUILD_DIR}" "${compile_bench_build_rc}"
+    exit "${compile_bench_build_rc}"
+fi
 "${BUILD_SYSTEM}" -j "${PARALLEL}"
 
 if [[ "${RUN}" -ne 1 ]]; then

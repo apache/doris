@@ -51,6 +51,9 @@ suitePath = "${DORIS_HOME}/regression-test/suites"
 dataPath = "${DORIS_HOME}/regression-test/data"
 pluginPath = "${DORIS_HOME}/regression-test/plugins"
 realDataPath = "${DORIS_HOME}/regression-test/realdata"
+
+// The default private RPC regression provisions its own TLS/plaintext clusters from these local packages.
+privateRpcTlsPackageHome = "${DORIS_HOME}"
 sslCertificatePath = "${DORIS_HOME}/regression-test/ssl_default_certificate"
 
 // suite configs
@@ -142,6 +145,8 @@ oceanbase_cdc_port=2883
 // See `docker/thirdparties/run-thirdparties-docker.sh`
 enableHiveTest=false
 enablePaimonTest=false
+// Required when Legacy DLF suites are enabled.
+dlfWarehouse=""
 
 // port of hive2 docker
 hive2HmsPort=9083
@@ -204,6 +209,10 @@ hadoopSecurityAutoToLocal = ""
 //paimon catalog test config for bigdata
 enableExternalPaimonTest = false
 
+// EMR fixtures: set the warehouse in a private config before enabling the suites.
+enableExternalEmrTest = false
+emrPaimonWarehouse = ""
+
 //mysql jdbc connector test config for bigdata
 enableExternalMysqlTest = false
 extMysqlHost = "***.**.**.**"
@@ -228,11 +237,10 @@ extMinioSk = "minioadmin"
 extMinioRegion = "us-east-1"
 extMinioBucket = "test-bucket"
 
-enableExternalHudiTest = false
-hudiEmrCatalog = "***********"
-
 enableObjStorageTest=false
 enableMaxComputeTest=false
+// Required when MaxCompute suites are enabled; use an endpoint reachable from Doris.
+mcEndpoint=""
 aliYunAk="***********"
 dlfUid="***********"
 aliYunSk="***********"
@@ -287,7 +295,11 @@ trino_jdbc_port = 8080
 // trino-connector catalog test config
 enableTrinoConnectorTest = false
 
-// Optional MongoDB fixture: run-thirdparties-docker.sh -c mongodb.
+// External enables native coverage after starting MongoDB; ordinary local/P0 runs need no fixture.
+enableMongoDBNativeTest = false
+enableMongoSplitTest = false
+enableMongoReadParameterTest = false
+// Legacy Trino MongoDB suites require the separately installed Trino connector.
 enableMongoDBTest = false
 mongodb_port = 27017
 mongodb_user = "mongodb_test"
@@ -316,9 +328,6 @@ enableExternalIcebergTest = false
 // The properties string of iceberg catalog
 icebergS3TablesCatalog = ""
 
-enableExternalHudiTest = false
-// The properties string of hudi catalog
-hudiEmrCatalog = ""
 icebergS3TablesCatalog=""
 icebergS3TablesCatalogGlueRest=""
 

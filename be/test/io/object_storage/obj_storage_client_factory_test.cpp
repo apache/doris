@@ -94,6 +94,7 @@
 #include "io/object_storage/obj_storage_client_holder.h"
 #include "io/object_storage/obj_storage_rate_limiter_manager.h"
 #include "testutil/container_credentials_endpoint.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/s3_uri.h"
 
 #ifdef USE_AZURE
@@ -1178,8 +1179,8 @@ TEST_F(S3ClientFactoryTest, AwsCredentialsProvider) {
 
 TEST_F(S3ClientFactoryTest, RefreshCaCertForCredentialsProvider) {
     CaBundleCache cache;
-    auto ca_cert_file_path = std::filesystem::temp_directory_path() /
-                             ("doris_s3_client_factory_ca_" + std::to_string(getpid()) + ".pem");
+    const doris::test::ScopedTempDirectory temp_dir("s3_client_factory_ca");
+    auto ca_cert_file_path = temp_dir.path() / "ca.pem";
     std::filesystem::remove(ca_cert_file_path);
     const auto ca_path = ca_cert_file_path.string();
 
@@ -1243,6 +1244,27 @@ TEST_F(S3ClientFactoryTest, EffectiveAwsEndpointControlsSdkScheme) {
         EXPECT_EQ(sdk.scheme,
                   scheme == "http" ? Aws::Http::Scheme::HTTP : Aws::Http::Scheme::HTTPS);
     }
+}
+
+TEST_F(S3ClientFactoryTest, BeS3HttpRedirectPolicy) {
+    const Properties properties {{"AWS_ENDPOINT", "https://s3.example.com"},
+                                 {"AWS_REGION", "us-east-1"}};
+    auto by_default = parse_be_obj_storage_config(properties, "bucket");
+    const bool saved = std::exchange(config::s3_client_follow_redirects, true);
+    auto opted_in = parse_be_obj_storage_config(properties, "bucket");
+    config::s3_client_follow_redirects = saved;
+
+    EXPECT_FALSE(saved);
+    ASSERT_TRUE(by_default.has_value());
+    ASSERT_TRUE(opted_in.has_value());
+    const auto& defaults = std::get<AwsObjStorageConfig>(by_default.value().client);
+    const auto& enabled = std::get<AwsObjStorageConfig>(opted_in.value().client);
+    EXPECT_EQ(make_s3_sdk_config(defaults.connection, defaults.region, defaults.retry_slow_down)
+                      .followRedirects,
+              Aws::Client::FollowRedirectsPolicy::NEVER);
+    EXPECT_EQ(make_s3_sdk_config(enabled.connection, enabled.region, enabled.retry_slow_down)
+                      .followRedirects,
+              Aws::Client::FollowRedirectsPolicy::DEFAULT);
 }
 
 TEST_F(S3ClientFactoryTest, ConvertPropertiesToS3ConfRoleArnProviderType) {

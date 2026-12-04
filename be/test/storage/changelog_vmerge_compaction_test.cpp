@@ -66,6 +66,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
 
@@ -283,8 +284,7 @@ protected:
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
 
         RowsetReaderSharedPtr reader;
@@ -455,13 +455,15 @@ protected:
         paths.emplace_back(_absolute_dir, 1024000000);
         auto dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(dirs));
+        _tmp_file_dirs_scope.install(std::move(dirs));
     }
 
     void TearDown() override {
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
         ChangelogVmergeCompactionTest::TearDown();
     }
+
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
 };
 
 TEST_P(RowTtlFullCompactionTest, RespectsDeleteBitmapAtCompactionVersion) {

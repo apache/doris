@@ -59,6 +59,7 @@
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/cache/file_block.h"
 #include "io/cache/file_cache_common.h"
+#include "io/cache/file_cache_disk_usage.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/fs/path.h"
 #include "runtime/exec_env.h"
@@ -69,7 +70,6 @@
 namespace doris::io {
 namespace fs = std::filesystem;
 
-extern int disk_used_percentage(const std::string& path, std::pair<int, int>* percent);
 extern fs::path caches_dir;
 extern std::string cache_base_path;
 extern std::string tmp_file;
@@ -136,6 +136,14 @@ public:
     static void TearDownTestSuite() {
         config::file_cache_enter_disk_resource_limit_mode_percent = 99;
         ExecEnv::GetInstance()->_file_cache_open_fd_cache.reset(nullptr);
+    }
+
+    // The FD cache is process-wide and keyed by cache hash plus offset, while the tests build their
+    // caches again for every case, often on the same path with the same keys. Give each case an
+    // empty one, so that it neither reads a descriptor another case left behind nor counts its
+    // entries.
+    void SetUp() override {
+        ExecEnv::GetInstance()->set_file_cache_open_fd_cache(std::make_unique<io::FDCache>());
     }
 
 private:

@@ -48,20 +48,33 @@ public final class LanceConnector implements Connector {
 
     /**
      * Statement-level snapshots are what pins every step of a scan to one dataset version. Declared on every
-     * Lance catalog, which also keeps the table class the same as the one a 4.x image replays into.
+     * Lance catalog, which also keeps the table class the same as the one a 4.x image replays into. A branch is a
+     * chain of versions of its own, so {@code FOR VERSION AS OF} / {@code FOR TIME AS OF} inside an
+     * {@code @branch} selects on that chain.
      */
     private static final Set<ConnectorCapability> CAPABILITIES =
-            Collections.unmodifiableSet(EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT));
+            Collections.unmodifiableSet(EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT,
+                    ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
 
     private final LanceCatalogProperties props;
     private final ConnectorContext context;
     private final LanceCatalogClient client;
 
     public LanceConnector(Map<String, String> properties, ConnectorContext context) {
-        this.props = LanceCatalogProperties.of(properties);
+        this(LanceCatalogProperties.of(properties), context);
+    }
+
+    private LanceConnector(LanceCatalogProperties props, ConnectorContext context) {
+        this(props, context, new LanceCatalogClient(props,
+                () -> context.getStorageContext().getStorageProperties(),
+                () -> LanceConf.arrowMemoryLimitBytes(context)));
+    }
+
+    /** Over a catalog client built by the caller, which tests give recording resources. */
+    LanceConnector(LanceCatalogProperties props, ConnectorContext context, LanceCatalogClient client) {
+        this.props = props;
         this.context = context;
-        this.client = new LanceCatalogClient(props, () -> context.getStorageContext().getStorageProperties(),
-                () -> LanceConf.arrowMemoryLimitBytes(context));
+        this.client = client;
     }
 
     @Override
@@ -104,6 +117,34 @@ public final class LanceConnector implements Connector {
             return ConnectorTestResult.failure("Lance " + props.getCatalogType()
                     + " catalog connectivity test failed: " + e.getMessage());
         }
+    }
+
+    /**
+     * REFRESH CATALOG: the next call opens a new namespace and a cold Lance Session, which reads afresh a
+     * dataset replaced at the same URI. The engine also lands here on replay when it cannot name the database.
+     */
+    @Override
+    public void invalidateAll() {
+        client.refresh();
+    }
+
+    /**
+     * REFRESH DATABASE: retires the generation, as {@link #invalidateAll} does. Describing the tables again would
+     * not be enough, because the Session can serve the metadata of a deleted dataset for one written again at the
+     * same URI. The new dataset starts its versions over, and for one with V1 manifest names Lance keys a
+     * version's index list by the URI and the version alone. A filtered scan of the new dataset would then be
+     * planned over index segments it does not have, and the BE refuses such a range. A Lance Session cannot drop
+     * the entries of one dataset, so every table of the catalog starts cold again.
+     */
+    @Override
+    public void invalidateDb(String dbName) {
+        client.refresh();
+    }
+
+    /** REFRESH TABLE: retires the generation, for the reason {@link #invalidateDb} gives. */
+    @Override
+    public void invalidateTable(String dbName, String tableName) {
+        client.refresh();
     }
 
     @Override

@@ -461,6 +461,7 @@ import org.apache.doris.nereids.DorisParser.SimpleColumnDefsContext;
 import org.apache.doris.nereids.DorisParser.SingleStatementContext;
 import org.apache.doris.nereids.DorisParser.SortClauseContext;
 import org.apache.doris.nereids.DorisParser.SortItemContext;
+import org.apache.doris.nereids.DorisParser.SpatialDataTypeContext;
 import org.apache.doris.nereids.DorisParser.SpecifiedPartitionContext;
 import org.apache.doris.nereids.DorisParser.StarContext;
 import org.apache.doris.nereids.DorisParser.StatementScopeContext;
@@ -773,6 +774,9 @@ import org.apache.doris.nereids.trees.plans.commands.ExportCommand;
 import org.apache.doris.nereids.trees.plans.commands.GrantResourcePrivilegeCommand;
 import org.apache.doris.nereids.trees.plans.commands.GrantRoleCommand;
 import org.apache.doris.nereids.trees.plans.commands.GrantTablePrivilegeCommand;
+import org.apache.doris.nereids.trees.plans.commands.HboDeleteStaleStatisticsCommand;
+import org.apache.doris.nereids.trees.plans.commands.HboShowStatisticsCommand;
+import org.apache.doris.nereids.trees.plans.commands.HboStatisticsCommand;
 import org.apache.doris.nereids.trees.plans.commands.HelpCommand;
 import org.apache.doris.nereids.trees.plans.commands.InstallPluginCommand;
 import org.apache.doris.nereids.trees.plans.commands.KillAnalyzeJobCommand;
@@ -1091,6 +1095,8 @@ import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.GeographyType;
+import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructField;
@@ -1114,6 +1120,10 @@ import org.apache.doris.resource.workloadschedpolicy.WorkloadActionMeta;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadConditionMeta;
 import org.apache.doris.statistics.analysis.AnalysisInfo;
 import org.apache.doris.system.NodeType;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
+import org.apache.doris.tablefunction.FullTextSearchTableValuedFunction;
+import org.apache.doris.tablefunction.VectorSearchTableValuedFunction;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -1624,7 +1634,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
      * - Static partition with values: PARTITION (col='val', ...)
      * - No partition specified
      */
-    private InsertPartitionSpec parseInsertPartitionSpec(PartitionSpecContext ctx) {
+    protected InsertPartitionSpec parseInsertPartitionSpec(PartitionSpecContext ctx) {
         if (ctx == null) {
             return InsertPartitionSpec.none();
         }
@@ -2473,7 +2483,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     /**
      * process CTE and store the results in a logical plan node LogicalCTE
      */
-    private LogicalPlan withCte(LogicalPlan plan, CteContext ctx) {
+    protected LogicalPlan withCte(LogicalPlan plan, CteContext ctx) {
         if (ctx == null) {
             return plan;
         }
@@ -2932,11 +2942,42 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return ParserUtils.withOrigin(ctx, () -> {
             String functionName = ctx.tvfName.getText();
 
-            Map<String, String> map = visitPropertyItemList(ctx.properties);
+            Map<String, Placeholder> parameters = new LinkedHashMap<>();
+            Map<String, String> map;
+            if (isSearchTableFunction(functionName) && ctx.properties != null) {
+                // A search function's argument can be a parameter of a prepared statement; whether that
+                // argument may vary between executions is the connector's to decide when the search is bound.
+                map = new HashMap<>();
+                Set<String> keys = new HashSet<>();
+                for (PropertyItemContext argument : ctx.properties.properties) {
+                    if (argument.key.constant() instanceof DorisParser.PlaceholderContext) {
+                        throw new AnalysisException(functionName + " property names must be constant");
+                    }
+                    String key = parsePropertyKey(argument.key).toLowerCase(Locale.ROOT);
+                    if (!keys.add(key)) {
+                        throw new AnalysisException("Duplicate " + functionName + " property: " + key);
+                    }
+                    if (argument.value.constant() instanceof DorisParser.PlaceholderContext) {
+                        if (ExternalSearchTableValuedFunction.TABLE.equals(key)) {
+                            throw new AnalysisException(functionName + " property 'table' must be constant");
+                        }
+                        parameters.put(key, (Placeholder) visit(argument.value.constant()));
+                    } else {
+                        map.put(key, parsePropertyValue(argument.value));
+                    }
+                }
+            } else {
+                map = visitPropertyItemList(ctx.properties);
+            }
             LogicalPlan relation = new UnboundTVFRelation(StatementScopeIdGenerator.newRelationId(),
-                    functionName, new Properties(map));
+                    functionName, new Properties(map), parameters);
             return withTableAlias(relation, ctx.tableAlias());
         });
+    }
+
+    private static boolean isSearchTableFunction(String functionName) {
+        return VectorSearchTableValuedFunction.NAME.equalsIgnoreCase(functionName)
+                || FullTextSearchTableValuedFunction.NAME.equalsIgnoreCase(functionName);
     }
 
     @Override
@@ -4247,13 +4288,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public ColumnDefinition visitColumnDef(ColumnDefContext ctx) {
         String colName = ctx.colName.getText();
-        DataType colType = ctx.type instanceof PrimitiveDataTypeContext
-                ? visitPrimitiveDataType(((PrimitiveDataTypeContext) ctx.type))
-                : ctx.type instanceof ComplexDataTypeContext
-                        ? visitComplexDataType((ComplexDataTypeContext) ctx.type)
-                    : ctx.type instanceof VariantPredefinedFieldsContext
-                            ? visitVariantPredefinedFields((VariantPredefinedFieldsContext) ctx.type)
-                        : visitAggStateDataType((AggStateDataTypeContext) ctx.type);
+        DataType colType = typedVisit(ctx.type);
         colType = colType.conversion();
         boolean isKey = ctx.KEY() != null;
         ColumnNullableType nullableType = ColumnNullableType.DEFAULT;
@@ -4354,13 +4389,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 .map(RuleContext::getText)
                 .collect(Collectors.toList()));
         String colName = columnPath.getLeafName();
-        DataType colType = ctx.type instanceof PrimitiveDataTypeContext
-                ? visitPrimitiveDataType(((PrimitiveDataTypeContext) ctx.type))
-                : ctx.type instanceof ComplexDataTypeContext
-                        ? visitComplexDataType((ComplexDataTypeContext) ctx.type)
-                    : ctx.type instanceof VariantPredefinedFieldsContext
-                            ? visitVariantPredefinedFields((VariantPredefinedFieldsContext) ctx.type)
-                        : visitAggStateDataType((AggStateDataTypeContext) ctx.type);
+        DataType colType = typedVisit(ctx.type);
         colType = colType.conversion();
         boolean isKey = ctx.KEY() != null;
         ColumnNullableType nullableType = ColumnNullableType.DEFAULT;
@@ -5170,6 +5199,20 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     }
 
     /**
+     * Parse the VALUE token of an hbo set statistics statement. Only the syntax is checked here: whether
+     * the number is acceptable depends on TYPE, and the type is resolved by the command. A row count has
+     * to be an exact integer and a fan-out factor only has to be finite and positive, so the command
+     * receives the token as well as the parsed value and applies the check its type requires.
+     */
+    private static double parseHboSetValue(String text) {
+        try {
+            return Double.parseDouble(text);
+        } catch (NumberFormatException e) {
+            throw new ParseException("hbo statistics VALUE out of range: " + text);
+        }
+    }
+
+    /**
      * match predicate type and generate different predicates.
      *
      * @param ctx PredicateContext
@@ -5320,7 +5363,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         }
     }
 
-    private String parsePropertyKey(PropertyKeyContext item) {
+    protected String parsePropertyKey(PropertyKeyContext item) {
         if (item.constant() != null) {
             return parseConstant(item.constant()).trim();
         }
@@ -5388,13 +5431,29 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             List<Boolean> nullables = dataTypeWithNullables.stream()
                     .map(dt -> dt.second)
                     .collect(ImmutableList.toImmutableList());
-            String functionName = ctx.functionNameIdentifier().getText();
+            String functionName = ctx.functionNameIdentifier().getText().toLowerCase(Locale.ROOT);
             if (!BuiltinAggregateFunctions.INSTANCE.aggFuncNameNullableMap.containsKey(functionName)) {
                 // TODO use function binder to check function exists
                 throw new ParseException("Can not found function '" + functionName + "'", ctx);
             }
-            return new AggStateType(functionName, dataTypes, nullables,
+            return AggStateType.declaration(functionName, dataTypes, nullables,
                     BuiltinAggregateFunctions.INSTANCE.aggFuncNameNullableMap.get(functionName));
+        });
+    }
+
+    @Override
+    public DataType visitSpatialDataType(SpatialDataTypeContext ctx) {
+        return ParserUtils.withOrigin(ctx, () -> {
+            String crs = ctx.crs == null ? "OGC:CRS84" : SqlLiteralUtils.parseStringLiteral(ctx.crs.getText());
+            if (ctx.spatialType.getType() == DorisParser.GEOMETRY) {
+                if (ctx.algorithm != null) {
+                    throw new AnalysisException("GEOMETRY does not accept an edge algorithm");
+                }
+                return new GeometryType(crs);
+            }
+            String algorithm = ctx.algorithm == null ? "spherical"
+                    : SqlLiteralUtils.parseStringLiteral(ctx.algorithm.getText());
+            return new GeographyType(crs, algorithm);
         });
     }
 
@@ -5447,24 +5506,22 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         // Elsewhere, and without a session, the properties a DDL leaves out take the built-in values, whatever the
         // session holds (a fuzzed session, or a global value set while debug points were enabled), so a DDL text,
         // such as the one CREATE TABLE LIKE prints and parses, creates the same column in every session.
-        SessionVariable variantDefaults = BUILT_IN_SESSION_VARIABLE;
-        if (Config.enable_debug_points && ConnectContext.get() != null) {
-            variantDefaults = ConnectContext.get().getSessionVariable();
-        }
+        SessionVariable variantDefaults = getVariantDefaults(ConnectContext.get());
         int variantMaxSubcolumnsCount = variantDefaults.getDefaultVariantMaxSubcolumnsCount();
         boolean enableTypedPathsToSparse = variantDefaults.getDefaultEnableTypedPathsToSparse();
         int variantMaxSparseColumnStatisticsSize = variantDefaults.getDefaultVariantMaxSparseColumnStatisticsSize();
-        // default no bucketing
-        int variantSparseHashShardCount = variantDefaults.getDefaultVariantSparseHashShardCount();
+        // The shard count in either mode. It is stored in the field of the column's mode, variantDocShardCount with
+        // doc mode and variantSparseHashShardCount without, as each mode had its own property before.
+        int variantDocHashShardCount = variantDefaults.getDefaultVariantDocHashShardCount();
 
         boolean enableVariantDocMode = variantDefaults.getDefaultVariantEnableDocMode();
+        // The row threshold of subcolumn extraction, with or without doc mode
         long variantDocMaterializationMinRows = variantDefaults.getDefaultVariantDocMaterializationMinRows();
-        int variantDocHashShardCount = variantDefaults.getDefaultVariantDocHashShardCount();
 
         boolean enableNestedGroup = variantDefaults.getDefaultVariantEnableNestedGroup();
 
         try {
-            // validate properties: variant_enable_doc_mode cannot be set together with other properties
+            // validate the combinations of properties
             PropertyAnalyzer.validateVariantProperties(properties);
 
             variantMaxSubcolumnsCount = PropertyAnalyzer
@@ -5473,8 +5530,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                                         .analyzeEnableTypedPathsToSparse(properties, enableTypedPathsToSparse);
             variantMaxSparseColumnStatisticsSize = PropertyAnalyzer.analyzeVariantMaxSparseColumnStatisticsSize(
                                         properties, variantMaxSparseColumnStatisticsSize);
-            variantSparseHashShardCount =
-                    PropertyAnalyzer.analyzeVariantSparseHashShardCount(properties, variantSparseHashShardCount);
+            // The DDL of older versions sets the shard count without doc mode with it; variant_doc_hash_shard_count
+            // sets the shard count in either mode now, so the value is ignored.
+            PropertyAnalyzer.analyzeVariantSparseHashShardCount(properties, 0);
             enableVariantDocMode = PropertyAnalyzer
                     .analyzeEnableVariantDocMode(properties, enableVariantDocMode);
             variantDocMaterializationMinRows = PropertyAnalyzer
@@ -5487,21 +5545,9 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             throw new NotSupportedException(e.getMessage());
         }
 
-        if (enableNestedGroup) {
-            enableVariantDocMode = false;
-            variantMaxSubcolumnsCount = 0;
-            enableTypedPathsToSparse = false;
-            variantMaxSparseColumnStatisticsSize = 0;
-            variantSparseHashShardCount = 0;
-        }
-
-        // When doc mode is enabled, disable subcolumn extraction and sparse column features
-        if (enableVariantDocMode) {
-            // Disable sparse column features
-            variantMaxSubcolumnsCount = 0;
-            enableTypedPathsToSparse = false;
-            variantMaxSparseColumnStatisticsSize = 0;
-            variantSparseHashShardCount = 0;
+        // Doc mode keeps the whole document beside the subcolumns; the subcolumn count, the row threshold
+        // and the shard count apply as without it
+        if (!enableNestedGroup && enableVariantDocMode) {
             // Validate that all typed fields use data types supported in doc mode
             // document mode only supports string, integral, float, and boolean types
             for (VariantField field : fields) {
@@ -5518,28 +5564,65 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                             + " is not supported when variant_enable_doc_mode is true");
                 }
             }
-        } else {
-            // When doc mode is disabled, clear doc mode specific settings
-            variantDocMaterializationMinRows = 0;
-            variantDocHashShardCount = 0;
         }
 
         if (!properties.isEmpty()) {
             throw new NotSupportedException("only support for "
-                    + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE
-                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT
+                    + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE
-                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_SPARSE_HASH_SHARD_COUNT
+                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_DOC_HASH_SHARD_COUNT
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_DOC_MODE
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_DOC_MATERIALIZATION_MIN_ROWS
-                    + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_DOC_HASH_SHARD_COUNT
                     + " and " + PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_NESTED_GROUP);
         }
 
+        return buildStorageVariantType(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantDocHashShardCount, enableVariantDocMode,
+                variantDocMaterializationMinRows, enableNestedGroup);
+    }
+
+    /** Fresh V2 storage VARIANT type with default properties for derived CTAS/MV columns. */
+    public static VariantType defaultStorageVariantType(ConnectContext ctx) {
+        SessionVariable variantDefaults = getVariantDefaults(ctx);
+        return buildStorageVariantType(ImmutableList.of(),
+                variantDefaults.getDefaultVariantMaxSubcolumnsCount(),
+                variantDefaults.getDefaultEnableTypedPathsToSparse(),
+                variantDefaults.getDefaultVariantMaxSparseColumnStatisticsSize(),
+                variantDefaults.getDefaultVariantDocHashShardCount(),
+                variantDefaults.getDefaultVariantEnableDocMode(),
+                variantDefaults.getDefaultVariantDocMaterializationMinRows(),
+                variantDefaults.getDefaultVariantEnableNestedGroup());
+    }
+
+    private static VariantType buildStorageVariantType(List<VariantField> fields,
+            int variantMaxSubcolumnsCount, boolean enableTypedPathsToSparse,
+            int variantMaxSparseColumnStatisticsSize, int variantDocHashShardCount,
+            boolean enableVariantDocMode, long variantDocMaterializationMinRows,
+            boolean enableNestedGroup) {
+        if (enableNestedGroup) {
+            enableVariantDocMode = false;
+            variantMaxSubcolumnsCount = 0;
+            enableTypedPathsToSparse = false;
+            variantMaxSparseColumnStatisticsSize = 0;
+            variantDocHashShardCount = 0;
+            variantDocMaterializationMinRows = 0;
+        } else if (enableVariantDocMode) {
+            enableTypedPathsToSparse = false;
+            variantMaxSparseColumnStatisticsSize = 0;
+        }
         return new VariantType(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
-                    variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount,
-                    enableVariantDocMode, variantDocMaterializationMinRows, variantDocHashShardCount,
-                    enableNestedGroup);
+                variantMaxSparseColumnStatisticsSize, enableVariantDocMode ? 0 : variantDocHashShardCount,
+                enableVariantDocMode, variantDocMaterializationMinRows,
+                enableVariantDocMode ? variantDocHashShardCount : 0,
+                // internal, not a property: a declared column is always new, and only old metadata is V1
+                enableNestedGroup, TVariantSerializeType.V2);
+    }
+
+    public static SessionVariable getVariantDefaults(ConnectContext ctx) {
+        if (Config.enable_debug_points && ctx != null) {
+            return ctx.getSessionVariable();
+        }
+        return BUILT_IN_SESSION_VARIABLE;
     }
 
     private static boolean isSupportedVariantDocModeType(DataType type) {
@@ -7200,6 +7283,141 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
             NodeType.FRONTEND,
             configs,
             applyToAll);
+    }
+
+    @Override
+    public LogicalPlan visitHboSetStatistics(DorisParser.HboSetStatisticsContext ctx) {
+        checkHboStatementWords(ctx.statistics);
+        Double value = null;
+        String valueText = null;
+        String typeName = null;
+        String fingerprint = null;
+        String structCanonical = null;
+        String literalModeName = null;
+        for (DorisParser.HboSetParamContext param : ctx.hboSetParam()) {
+            if (param instanceof DorisParser.HboSetValueContext) {
+                if (value != null) {
+                    throw new ParseException("VALUE is given twice in hbo set statistics statement");
+                }
+                valueText = ((DorisParser.HboSetValueContext) param).value.getText();
+                value = parseHboSetValue(valueText);
+            } else if (param instanceof DorisParser.HboSetTypeContext) {
+                if (typeName != null) {
+                    throw new ParseException("TYPE is given twice in hbo set statistics statement");
+                }
+                typeName = ((DorisParser.HboSetTypeContext) param).typeName.getText();
+            } else if (param instanceof DorisParser.HboSetStructContext) {
+                if (structCanonical != null) {
+                    throw new ParseException("STRUCT is given twice in hbo set statistics statement");
+                }
+                structCanonical = SqlLiteralUtils.parseStringLiteral(
+                        ((DorisParser.HboSetStructContext) param).structCanonical.getText());
+            } else if (param instanceof DorisParser.HboSetFingerprintContext) {
+                DorisParser.HboSetFingerprintContext fingerprintParam =
+                        (DorisParser.HboSetFingerprintContext) param;
+                if (!isHboWord(fingerprintParam.fingerprintWord, "FINGERPRINT")) {
+                    throw unknownHboParameter(fingerprintParam.fingerprintWord);
+                }
+                if (fingerprint != null) {
+                    throw new ParseException("FINGERPRINT is given twice in hbo set statistics statement");
+                }
+                fingerprint = stripQuotes(fingerprintParam.fingerprint.getText());
+            } else if (param instanceof DorisParser.HboSetWordContext) {
+                DorisParser.HboSetWordContext wordParam = (DorisParser.HboSetWordContext) param;
+                if (isHboWord(wordParam.valueWord, "FINGERPRINT")) {
+                    // a bare FINGERPRINT value can not be lexed reliably (a hex fingerprint may start
+                    // with a digit), so it has to be quoted
+                    throw new ParseException("the FINGERPRINT value must be quoted: FINGERPRINT='<64 hex>'");
+                }
+                if (!isHboWord(wordParam.valueWord, "LITERAL_MODE")) {
+                    // this alternative is also matched by an unknown parameter whose value happens to
+                    // be an identifier (LITERAL_MODE=NO_LITERAL is the only one that takes one), so
+                    // report the parameter name instead of claiming LITERAL_MODE was expected
+                    throw unknownHboParameter(wordParam.valueWord);
+                }
+                if (literalModeName != null) {
+                    throw new ParseException("LITERAL_MODE is given twice in hbo set statistics statement");
+                }
+                literalModeName = wordParam.valueName.getText();
+            } else if (param instanceof DorisParser.HboSetUnknownContext) {
+                throw unknownHboParameter(((DorisParser.HboSetUnknownContext) param).unknownWord);
+            }
+        }
+        if (value == null) {
+            throw new ParseException("expect 'VALUE=<number>' in hbo set statistics statement");
+        }
+        if (fingerprint == null) {
+            throw new ParseException("expect \"FINGERPRINT='<fingerprint>'\" in hbo set statistics statement");
+        }
+        return new HboStatisticsCommand(HboStatisticsCommand.Op.SET,
+                ctx.scope == null ? null : ctx.scope.getText(),
+                fingerprint,
+                value,
+                valueText,
+                typeName,
+                structCanonical == null ? "" : structCanonical,
+                literalModeName);
+    }
+
+    @Override
+    public LogicalPlan visitHboDeleteStaleStatistics(DorisParser.HboDeleteStaleStatisticsContext ctx) {
+        checkHboStatementWords(ctx.statistics);
+        checkHboWord(ctx.staleWord, "STALE");
+        Long olderThanSeconds = null;
+        if (ctx.olderWord != null && ctx.olderThan != null) {
+            checkHboWord(ctx.olderWord, "OLDER_THAN");
+            try {
+                olderThanSeconds = Long.parseLong(ctx.olderThan.getText());
+            } catch (NumberFormatException e) {
+                throw new ParseException(
+                        "hbo delete stale statistics OLDER_THAN out of range: " + ctx.olderThan.getText());
+            }
+        }
+        return new HboDeleteStaleStatisticsCommand(olderThanSeconds);
+    }
+
+    @Override
+    public LogicalPlan visitHboDeleteStatistics(DorisParser.HboDeleteStatisticsContext ctx) {
+        checkHboStatementWords(ctx.statistics);
+        checkHboWord(ctx.fingerprintWord, "FINGERPRINT");
+        return new HboStatisticsCommand(HboStatisticsCommand.Op.DELETE,
+                ctx.scope == null ? null : ctx.scope.getText(),
+                stripQuotes(ctx.fingerprint.getText()), 0, null, "", null);
+    }
+
+    @Override
+    public LogicalPlan visitHboShowStatistics(DorisParser.HboShowStatisticsContext ctx) {
+        checkHboStatementWords(ctx.statistics);
+        String scope = ctx.scope == null ? null : ctx.scope.getText();
+        String likePattern = ctx.likePattern == null
+                ? null : SqlLiteralUtils.parseStringLiteral(ctx.likePattern.getText());
+        return new HboShowStatisticsCommand(scope, ctx.FULL() != null, likePattern);
+    }
+
+    private void checkHboWord(org.antlr.v4.runtime.ParserRuleContext word, String expected) {
+        if (!isHboWord(word, expected)) {
+            throw new ParseException("expect '" + expected + "' keyword in hbo statement, but got "
+                    + (word == null ? "nothing" : word.getText()));
+        }
+    }
+
+    /** Whether the word is the expected one (case insensitive). */
+    private static boolean isHboWord(org.antlr.v4.runtime.ParserRuleContext word, String expected) {
+        return word != null && expected.equalsIgnoreCase(word.getText());
+    }
+
+    /** The error of a named parameter which is not one of the parameters of the statement. */
+    private static ParseException unknownHboParameter(org.antlr.v4.runtime.ParserRuleContext word) {
+        return new ParseException("unknown parameter '"
+                + (word == null ? "" : word.getText())
+                + "' in hbo set statistics statement, expect VALUE / TYPE / FINGERPRINT /"
+                + " STRUCT / LITERAL_MODE");
+    }
+
+    private void checkHboStatementWords(org.antlr.v4.runtime.ParserRuleContext statisticsWord) {
+        if (statisticsWord == null || !"statistics".equalsIgnoreCase(statisticsWord.getText())) {
+            throw new ParseException("expect 'STATISTICS' keyword in hbo statement");
+        }
     }
 
     @Override
