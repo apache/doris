@@ -6387,6 +6387,107 @@ TEST_F(NewParquetReaderTest, DateCountDoesNotTrustLegacyWriterNullCounts) {
     }
 }
 
+TEST_F(NewParquetReaderTest, DateCountRejectsContradictoryAllNullStatistics) {
+    for (const bool nullable : {false, true}) {
+        arrow::Date32Builder dates;
+        ASSERT_TRUE(dates.Append(-719469).ok());
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(dates.Finish(&array).ok());
+        const auto table = arrow::Table::Make(
+                arrow::schema({arrow::field("d", arrow::date32(), nullable)}), {array});
+        auto output = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+        ASSERT_TRUE(
+                ::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 1).ok());
+        ASSERT_TRUE(output->Close().ok());
+        rewrite_parquet_metadata(_file_path, [](tparquet::FileMetaData* metadata) {
+            auto& chunk = metadata->row_groups[0].columns[0].meta_data;
+            chunk.statistics.__set_null_count(chunk.num_values);
+        });
+        auto reader = create_reader();
+        TQueryOptions options;
+        options.__set_enable_strict_cast(true);
+        RuntimeState state {options, TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->non_predicate_columns = {
+                format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+        ASSERT_TRUE(reader->open(request).ok());
+        format::FileAggregateRequest aggregate;
+        aggregate.agg_type = TPushAggOp::COUNT;
+        aggregate.columns.push_back({.projection = request->non_predicate_columns[0]});
+        format::FileAggregateResult result;
+        EXPECT_TRUE(reader->get_aggregate_result(aggregate, &result)
+                            .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+        auto block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        EXPECT_FALSE(reader->get_block(&block, &rows, &eof).ok());
+    }
+}
+
+TEST_F(NewParquetReaderTest, DateConditionCacheCannotHideStrictConversionErrors) {
+    for (const bool dictionary : {false, true}) {
+        SCOPED_TRACE(dictionary);
+        arrow::Date32Builder dates;
+        ASSERT_TRUE(dates.Append(-719469).ok());
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(dates.Finish(&array).ok());
+        const auto table =
+                arrow::Table::Make(arrow::schema({arrow::field("d", arrow::date32())}), {array});
+        auto output = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+        ::parquet::WriterProperties::Builder properties;
+        if (!dictionary) {
+            properties.disable_dictionary();
+        }
+        ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 1,
+                                                 properties.build())
+                            .ok());
+        ASSERT_TRUE(output->Close().ok());
+        auto cache = std::make_shared<ConditionCacheContext>();
+        cache->filter_result = std::make_shared<std::vector<bool>>(1, false);
+        for (const bool strict : {false, true}) {
+            auto reader = create_reader();
+            TQueryOptions options;
+            options.__set_enable_strict_cast(strict);
+            RuntimeState state {options, TQueryGlobals()};
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->predicate_columns = {
+                    format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+            request->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+            request->conjuncts = {
+                    VExprContext::create_shared(std::make_shared<YearZeroDatePredicate>(false))};
+            ASSERT_TRUE(reader->open(request).ok());
+            cache->is_hit = strict;
+            reader->set_condition_cache_context(cache);
+            auto block = build_file_block(schema);
+            size_t rows = 0;
+            bool eof = false;
+            const auto status = reader->get_block(&block, &rows, &eof);
+            if (strict) {
+                EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+                EXPECT_NE(status.to_string().find(dictionary ? "dictionary entry 0" : "-719469"),
+                          std::string::npos)
+                        << status;
+            } else {
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(rows, 0);
+                while (!eof) {
+                    block.clear_column_data();
+                    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                    EXPECT_EQ(rows, 0);
+                }
+                ASSERT_EQ(cache->filter_result->size(), 1);
+                EXPECT_FALSE((*cache->filter_result)[0]);
+            }
+        }
+    }
+}
+
 TEST_F(NewParquetReaderTest, DateCountKeepsSafeMetadataShortcut) {
     const std::vector<std::vector<std::optional<int32_t>>> cases = {
             {-719528, -719470}, {-719468, 19723}, {std::nullopt, std::nullopt}};

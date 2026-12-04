@@ -19,6 +19,7 @@
 """Rewrite confirmed legacy Doris DATE32 files into proleptic Gregorian encoding."""
 
 import argparse
+import base64
 import os
 import tempfile
 from pathlib import Path
@@ -96,6 +97,47 @@ def convert_table(table):
     return pa.Table.from_arrays(columns, schema=table.schema)
 
 
+def _leaves(data_type):
+    if pa.types.is_dictionary(data_type):
+        yield from _leaves(data_type.value_type)
+    elif data_type.num_fields:
+        for index in range(data_type.num_fields):
+            yield from _leaves(data_type.field(index).type)
+    else:
+        yield data_type
+
+
+def _open_source(source, file_format):
+    if file_format == 'orc':
+        reader = orc.ORCFile(source)
+        # PyArrow materializes ORC timestamps as int64 nanoseconds: 1600-01-01 already
+        # wraps before convert_table can inspect it. No reader option selects a wider unit.
+        if any(pa.types.is_timestamp(leaf) for field in reader.schema
+               for leaf in _leaves(field.type)):
+            raise ValueError('ORC timestamp columns cannot be migrated safely with PyArrow')
+        return reader, reader.schema
+
+    # The default INT96 -> nanoseconds conversion wraps valid Doris DATETIME values
+    # outside 1677..2262. Microseconds cover the whole Doris DATE/DATETIME year range.
+    reader = parquet.ParquetFile(source, coerce_int96_timestamp_unit='us')
+    int96 = [i for i in range(len(reader.schema))
+             if reader.schema.column(i).physical_type == 'INT96']
+    if not int96:
+        return reader, reader.schema_arrow
+    # INT96 itself carries no precision. Doris exports store the original Arrow schema;
+    # require its microsecond-or-coarser contract instead of truncating nanosecond input.
+    metadata = reader.metadata.metadata or {}
+    if b'ARROW:schema' not in metadata:
+        raise ValueError('INT96 migration requires a stored Arrow timestamp schema')
+    schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(metadata[b'ARROW:schema'])))
+    leaves = [leaf for field in schema for leaf in _leaves(field.type)]
+    if len(leaves) != len(reader.schema) or any(
+            not pa.types.is_timestamp(leaves[i]) or leaves[i].unit not in ('s', 'ms', 'us')
+            for i in int96):
+        raise ValueError('INT96 migration requires stored microsecond-or-coarser timestamps')
+    return reader, schema
+
+
 def migrate(source, destination, file_format, confirmed_legacy=False):
     """Write a new file; source provenance must be confirmed by the caller."""
     if not confirmed_legacy:
@@ -106,10 +148,9 @@ def migrate(source, destination, file_format, confirmed_legacy=False):
     if file_format not in ('orc', 'parquet'):
         raise ValueError('Format must be orc or parquet')
     # Convert one stripe/batch at a time to avoid loading the whole data file into memory.
-    reader = orc.ORCFile(source) if file_format == 'orc' else parquet.ParquetFile(source)
+    reader, schema = _open_source(source, file_format)
     chunks = (reader.read_stripe(i) for i in range(reader.nstripes)) if file_format == 'orc' else (
         reader.iter_batches(batch_size=65536))
-    schema = reader.schema if file_format == 'orc' else reader.schema_arrow
     if destination.exists():
         raise FileExistsError(destination)
     # Publish with an exclusive hard link only after the writer succeeds, including its footer.
@@ -126,7 +167,9 @@ def migrate(source, destination, file_format, confirmed_legacy=False):
                 for chunk in chunks:
                     table = (pa.Table.from_batches([chunk])
                              if isinstance(chunk, pa.RecordBatch) else chunk)
-                    converted = convert_table(table)
+                    # Restore the stored unit with a checked cast; a malformed precision contract
+                    # must fail before output publication rather than truncate another column.
+                    converted = convert_table(table).cast(schema)
                     if file_format == 'orc':
                         writer.write(converted)
                     else:

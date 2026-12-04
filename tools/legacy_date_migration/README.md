@@ -69,6 +69,21 @@ not an exact copy of all writer-specific metadata. Compression, row groups,
 stripes, statistics and indexes are regenerated. Unsupported types or
 writer failures abort without publishing a partially converted file.
 
+Parquet INT96 timestamps are read at microsecond resolution so valid Doris
+DATETIME values outside the nanosecond range (roughly 1677–2262) do not wrap.
+INT96 has no precision annotation: the tool requires the original Arrow schema
+stored by Doris exports to establish microsecond-or-coarser precision. Files
+without that schema, or with INT96 nanosecond timestamps, are rejected. A checked
+cast preserves the original timestamp precision and rejects lossy conversions.
+Parquet represents second-resolution inputs in milliseconds without changing their values.
+
+ORC files containing any timestamp column, including nested timestamps, are
+rejected before reading values. PyArrow's ORC reader always materializes timestamps
+at nanosecond resolution and offers no wider-unit option; a valid `1600-01-01`
+can wrap before the tool can validate it. Such files require a different migration
+reader capable of preserving their full timestamp range. DATE-only ORC schemas
+and other supported non-timestamp columns remain supported.
+
 Keep the original files and record which files were converted. Query the
 new files with the corrected reader, comparing row counts, NULLs, modern
 dates, and the year-zero boundary dates against authoritative source values.

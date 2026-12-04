@@ -47,6 +47,7 @@
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
 #include "io/io_common.h"
 #include "runtime/runtime_state.h"
+#include "storage/segment/condition_cache.h"
 #include "util/timezone_utils.h"
 
 namespace doris::format::parquet {
@@ -393,6 +394,48 @@ const ParquetColumnSchema& projected_root_schema(
     DORIS_CHECK(local_id >= 0 && local_id < static_cast<int32_t>(file_schema.size()));
     DORIS_CHECK(file_schema[local_id] != nullptr);
     return *file_schema[local_id];
+}
+
+void collect_projected_date_leaves(const ParquetColumnSchema& schema,
+                                   const format::LocalColumnIndex* projection,
+                                   std::vector<const ParquetColumnSchema*>* dates) {
+    if (schema.kind == ParquetColumnSchemaKind::PRIMITIVE) {
+        if (remove_nullable(schema.type)->get_primitive_type() == TYPE_DATEV2) {
+            dates->push_back(&schema);
+        }
+        return;
+    }
+    for (const auto& child : schema.children) {
+        if (format::is_child_projected(projection, child->local_id)) {
+            collect_projected_date_leaves(
+                    *child, format::find_child_projection(projection, child->local_id), dates);
+        }
+    }
+}
+
+bool date_statistics_prove_safe_conversion(const ParquetReaderScanState& state,
+                                           const std::vector<const ParquetColumnSchema*>& dates) {
+    const auto& footer = state.file_context.native_metadata->to_thrift();
+    const bool null_count_trusted =
+            native::parquet_reader_compat(footer.__isset.created_by ? footer.created_by : "")
+                    .null_count_trusted;
+    for (const auto* date : dates) {
+        for (const auto& plan : state.scan_plan->row_groups) {
+            const auto& chunk = footer.row_groups[plan.row_group_id].columns[date->leaf_column_id];
+            if (!chunk.__isset.meta_data || !chunk.meta_data.__isset.statistics) {
+                return false;
+            }
+            const auto stats = detail::sanitize_native_footer_statistics(
+                    date->type_descriptor, chunk.meta_data.statistics,
+                    detail::has_supported_type_defined_order(footer, date->leaf_column_id));
+            const auto decoded = ParquetStatisticsUtils::TransformColumnStatistics(
+                    *date, &stats, chunk.meta_data.num_values, state.timezone, null_count_trusted);
+            if (!decoded.has_min_max && !(decoded.has_null_count && !decoded.has_not_null)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 int64_t count_loaded_non_null_values(const ParquetColumnSchema& root_schema,
@@ -1138,6 +1181,26 @@ void ParquetReader::set_condition_cache_context(std::shared_ptr<ConditionCacheCo
         _state->file_context.native_metadata->encryption() != nullptr) {
         return;
     }
+    if (ctx != nullptr && ctx->is_hit && _state->enable_strict_mode) {
+        std::vector<const ParquetColumnSchema*> dates;
+        for (const auto* projections :
+             {&_request->predicate_columns, &_request->non_predicate_columns}) {
+            for (const auto& projection : *projections) {
+                if (projection.local_id() == format::ROW_POSITION_COLUMN_ID ||
+                    projection.local_id() == format::GLOBAL_ROWID_COLUMN_ID) {
+                    continue;
+                }
+                collect_projected_date_leaves(
+                        projected_root_schema(_state->file_schema, projection), &projection,
+                        &dates);
+            }
+        }
+        // A permissive scan can cache false after turning an invalid DATE into NULL.
+        // Strict scans must still decode that payload and fail, even with the same predicate digest.
+        if (!date_statistics_prove_safe_conversion(*_state, dates)) {
+            return;
+        }
+    }
     _state->scheduler.set_condition_cache_context(std::move(ctx));
     if (_io_ctx != nullptr) {
         // Condition-cache HIT filters row ranges before batch reading, so skipped rows never belong
@@ -1219,52 +1282,12 @@ Status ParquetReader::get_aggregate_result(const format::FileAggregateRequest& r
         std::vector<const ParquetColumnSchema*> date_leaves;
         if (_state->enable_strict_mode ||
             remove_nullable(root_schema.type)->get_primitive_type() == TYPE_DATEV2) {
-            const auto collect_dates = [&](auto&& self, const ParquetColumnSchema& schema,
-                                           const format::LocalColumnIndex* projection) -> void {
-                if (schema.kind == ParquetColumnSchemaKind::PRIMITIVE) {
-                    if (remove_nullable(schema.type)->get_primitive_type() == TYPE_DATEV2) {
-                        date_leaves.push_back(&schema);
-                    }
-                    return;
-                }
-                for (const auto& child : schema.children) {
-                    if (format::is_child_projected(projection, child->local_id)) {
-                        self(self, *child,
-                             format::find_child_projection(projection, child->local_id));
-                    }
-                }
-            };
-            collect_dates(collect_dates, root_schema, &count_projection);
+            collect_projected_date_leaves(root_schema, &count_projection, &date_leaves);
         }
-        const auto& footer = _state->file_context.native_metadata->to_thrift();
-        // Older writers can publish incorrect all-NULL counts. They must not let COUNT
-        // bypass DATE conversion when the same statistics are distrusted by normal reads.
-        const bool null_count_trusted =
-                native::parquet_reader_compat(footer.__isset.created_by ? footer.created_by : "")
-                        .null_count_trusted;
-        for (const auto* date_leaf : date_leaves) {
-            // Definition levels count physical NULLs only. DATE conversion can add logical NULLs
-            // or raise an error, including for nested children in strict mode. Validate every
-            // projected DATE leaf before allowing a levels-only count to bypass conversion.
-            for (const auto& row_group_plan : _state->scan_plan->row_groups) {
-                const auto& group = _state->file_context.native_metadata->to_thrift()
-                                            .row_groups[row_group_plan.row_group_id];
-                const auto& chunk = group.columns[date_leaf->leaf_column_id];
-                if (!chunk.__isset.meta_data || !chunk.meta_data.__isset.statistics) {
-                    return Status::NotSupported("Parquet DATE COUNT requires value validation");
-                }
-                const auto stats = detail::sanitize_native_footer_statistics(
-                        date_leaf->type_descriptor, chunk.meta_data.statistics,
-                        detail::has_supported_type_defined_order(
-                                _state->file_context.native_metadata->to_thrift(),
-                                date_leaf->leaf_column_id));
-                const auto decoded = ParquetStatisticsUtils::TransformColumnStatistics(
-                        *date_leaf, &stats, chunk.meta_data.num_values, _state->timezone,
-                        null_count_trusted);
-                if (!decoded.has_min_max && !(decoded.has_null_count && !decoded.has_not_null)) {
-                    return Status::NotSupported("Parquet DATE COUNT requires value validation");
-                }
-            }
+        // COUNT and cache hits both bypass value decoding; they require the same proof,
+        // including writer-specific null-count trust and valid all-NULL metadata.
+        if (!date_statistics_prove_safe_conversion(*_state, date_leaves)) {
+            return Status::NotSupported("Parquet DATE COUNT requires value validation");
         }
         // A required primitive COUNT(col) still carries its projection so the unsupported-type
         // validation above cannot be bypassed. Once validated, its definition level proves that

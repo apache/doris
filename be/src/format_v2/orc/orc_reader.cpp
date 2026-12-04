@@ -916,6 +916,7 @@ struct OrcReaderScanState {
     OrcSargBuildOptions sarg_build_options;
 
     std::vector<uint64_t> decoded_date_column_ids;
+    bool date_statistics_validated = false;
     std::vector<StripeRange> selected_stripe_ranges;
     size_t current_stripe_range = 0;
     bool stripe_ranges_applied = false;
@@ -2007,42 +2008,112 @@ Status OrcReader::_configure_row_reader_projection() {
     return Status::OK();
 }
 
+Status collect_decoded_orc_dates(const ::orc::Type* root_type,
+                                 const std::vector<format::LocalColumnId>& read_columns,
+                                 const format::FileScanRequest& request,
+                                 std::vector<uint64_t>* dates) {
+    const auto collect_dates = [&](const auto& self, const ::orc::Type& type,
+                                   const std::set<uint64_t>* projected_ids) -> void {
+        if (projected_ids != nullptr && !projected_ids->contains(type.getColumnId())) {
+            return;
+        }
+        if (type.getKind() == ::orc::TypeKind::DATE) {
+            dates->push_back(type.getColumnId());
+        }
+        for (uint64_t child = 0; child < type.getSubtypeCount(); ++child) {
+            self(self, *type.getSubtype(child), projected_ids);
+        }
+    };
+    for (const auto column_id : read_columns) {
+        if (is_virtual_column(column_id)) {
+            continue;
+        }
+        const auto& type = *root_type->getSubtype(static_cast<uint64_t>(column_id.value()));
+        const auto* projection = find_request_projection(request, column_id);
+        DORIS_CHECK(projection != nullptr);
+        std::set<uint64_t> projected_ids;
+        const bool partial = has_pruned_projection(*projection);
+        if (partial) {
+            // Match includeTypes exactly: an unread DATE sibling cannot raise a conversion
+            // error and must not disable pruning for the projected columns.
+            RETURN_IF_ERROR(collect_projected_type_ids(type, *projection, &projected_ids));
+        }
+        collect_dates(collect_dates, type, partial ? &projected_ids : nullptr);
+    }
+    return Status::OK();
+}
+
+bool orc_file_date_bounds_are_safe(::orc::Reader& reader, const std::vector<uint64_t>& dates) {
+    // File bounds prove modern-date files safe without stripe I/O, including with SARG off.
+    return std::ranges::all_of(dates, [&](const auto column_id) {
+        const auto statistics = reader.getColumnStatistics(cast_set<uint32_t>(column_id));
+        const auto* date_stats = dynamic_cast<const ::orc::DateColumnStatistics*>(statistics.get());
+        if (date_stats == nullptr) {
+            return false;
+        }
+        // The SDK exposes a missing value count as zero. Only explicit bounds
+        // prove safety here; an empty/missing statistic is not an all-NULL proof.
+        return date_stats->hasMinimum() && date_stats->hasMaximum() &&
+               epoch_days_range_is_representable(date_stats->getMinimum(),
+                                                 date_stats->getMaximum());
+    });
+}
+
+void consume_cached_orc_sarg(::orc::Reader& reader, const ::orc::RowReaderOptions& options,
+                             RuntimeProfile::Counter* readers_created) {
+    reader.createRowReader(options).reset();
+    if (readers_created != nullptr) {
+        COUNTER_UPDATE(readers_created, 1);
+    }
+}
+
+std::set<uint64_t> find_unsafe_orc_date_stripes(::orc::Reader& reader,
+                                                const ::orc::RowReaderOptions& options,
+                                                const std::vector<uint64_t>& dates,
+                                                const std::vector<uint64_t>& split_stripes,
+                                                RuntimeProfile::Counter* readers_created) {
+    std::set<uint64_t> unsafe_date_stripes;
+    // A metadata-only SARG proves safety without opening ROW_INDEX streams of skipped
+    // stripes, which may be malformed or belong to columns the query does not read.
+    constexpr auto date_type = ::orc::PredicateDataType::DATE;
+    auto builder = ::orc::SearchArgumentFactory::newBuilder();
+    builder->startOr();
+    for (const auto column_id : dates) {
+        builder->lessThan(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_MIN));
+        builder->startNot();
+        builder->lessThanEquals(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_MAX));
+        builder->end();
+        builder->equals(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_0000_02_29));
+    }
+    builder->end();
+    // The SDK non-const copy constructor transfers ownership instead of copying.
+    ::orc::RowReaderOptions validation_options(options);
+    validation_options.searchArgument(builder->build());
+    const auto needs_validation =
+            reader.getNeedReadStripes(validation_options, split_stripes.front(),
+                                      split_stripes.back() - split_stripes.front() + 1);
+    // The SDK caches a borrowed evaluator. Consume it while these options remain alive.
+    consume_cached_orc_sarg(reader, validation_options, readers_created);
+    for (const auto stripe_index : split_stripes) {
+        if (needs_validation[stripe_index - split_stripes.front()] != 0) {
+            unsafe_date_stripes.insert(stripe_index);
+        }
+    }
+    return unsafe_date_stripes;
+}
+
 Status OrcReader::_init_search_argument_from_local_filters() {
     const size_t safe_count =
             std::min(_request->metadata_pruning_safe_conjunct_count, _request->conjuncts.size());
-    if (!_state->enable_filter_by_min_max || safe_count == 0) {
-        return Status::OK();
-    }
-
     try {
-        const auto collect_dates = [&](const auto& self, const ::orc::Type& type,
-                                       const std::set<uint64_t>* projected_ids) -> void {
-            if (projected_ids != nullptr && !projected_ids->contains(type.getColumnId())) {
-                return;
-            }
-            if (type.getKind() == ::orc::TypeKind::DATE) {
-                _state->decoded_date_column_ids.push_back(type.getColumnId());
-            }
-            for (uint64_t child = 0; child < type.getSubtypeCount(); ++child) {
-                self(self, *type.getSubtype(child), projected_ids);
-            }
-        };
-        for (const auto column_id : _state->read_columns) {
-            if (is_virtual_column(column_id)) {
-                continue;
-            }
-            const auto& type =
-                    *_state->root_type->getSubtype(static_cast<uint64_t>(column_id.value()));
-            const auto* projection = find_request_projection(*_request, column_id);
-            DORIS_CHECK(projection != nullptr);
-            std::set<uint64_t> projected_ids;
-            const bool partial = has_pruned_projection(*projection);
-            if (partial) {
-                // Match includeTypes exactly: an unread DATE sibling cannot raise a conversion
-                // error and must not disable pruning for the projected columns.
-                RETURN_IF_ERROR(collect_projected_type_ids(type, *projection, &projected_ids));
-            }
-            collect_dates(collect_dates, type, partial ? &projected_ids : nullptr);
+        RETURN_IF_ERROR(collect_decoded_orc_dates(_state->root_type, _state->read_columns,
+                                                  *_request, &_state->decoded_date_column_ids));
+        _state->date_statistics_validated =
+                orc_file_date_bounds_are_safe(*_state->reader, _state->decoded_date_column_ids);
+        // DATE eligibility also protects condition-cache hits when SARG pruning is off
+        // or no conjunct can be represented by a SARG.
+        if (!_state->enable_filter_by_min_max || safe_count == 0) {
+            return Status::OK();
         }
         auto builder = ::orc::SearchArgumentFactory::newBuilder();
         bool has_pushdown = false;
@@ -2230,35 +2301,10 @@ Status OrcReader::_select_stripe_ranges_by_statistics() {
     std::vector<int> sarg_needed_stripes;
     std::set<uint64_t> unsafe_date_stripes;
     try {
-        if (!_state->decoded_date_column_ids.empty()) {
-            // A metadata-only SARG proves safety without opening ROW_INDEX streams of skipped
-            // stripes, which may be malformed or belong to columns the query does not read.
-            constexpr auto date_type = ::orc::PredicateDataType::DATE;
-            auto builder = ::orc::SearchArgumentFactory::newBuilder();
-            builder->startOr();
-            for (const auto column_id : _state->decoded_date_column_ids) {
-                builder->lessThan(column_id, date_type, ::orc::Literal(date_type, EPOCH_DAYS_MIN));
-                builder->startNot();
-                builder->lessThanEquals(column_id, date_type,
-                                        ::orc::Literal(date_type, EPOCH_DAYS_MAX));
-                builder->end();
-                builder->equals(column_id, date_type,
-                                ::orc::Literal(date_type, EPOCH_DAYS_0000_02_29));
-            }
-            builder->end();
-            // The SDK non-const copy constructor transfers ownership instead of copying.
-            ::orc::RowReaderOptions validation_options(std::as_const(_state->row_reader_options));
-            validation_options.searchArgument(builder->build());
-            const auto needs_validation = _state->reader->getNeedReadStripes(
-                    validation_options, split_stripes.front(),
-                    split_stripes.back() - split_stripes.front() + 1);
-            // The SDK caches a borrowed evaluator. Consume it while these options remain alive.
-            _state->reader->createRowReader(validation_options).reset();
-            for (const auto stripe_index : split_stripes) {
-                if (needs_validation[stripe_index - split_stripes.front()] != 0) {
-                    unsafe_date_stripes.insert(stripe_index);
-                }
-            }
+        if (!_state->decoded_date_column_ids.empty() && !_state->date_statistics_validated) {
+            unsafe_date_stripes = find_unsafe_orc_date_stripes(
+                    *_state->reader, _state->row_reader_options, _state->decoded_date_column_ids,
+                    split_stripes, _orc_profile.row_readers_created);
         }
         // Byte-window parents and exact-id children both evaluate only their owned interval.
         // Eight one-stripe children must not each re-evaluate all eight file stripes.
@@ -2267,7 +2313,8 @@ Status OrcReader::_select_stripe_ranges_by_statistics() {
                 split_stripes.back() - split_stripes.front() + 1);
         if (!unsafe_date_stripes.empty()) {
             // Consume the cached query evaluator before opening an unsafe range without SARG.
-            _state->reader->createRowReader(_state->row_reader_options).reset();
+            consume_cached_orc_sarg(*_state->reader, _state->row_reader_options,
+                                    _orc_profile.row_readers_created);
         }
     } catch (const Exception& e) {
         if (is_orc_stop(_io_ctx.get(), e)) {
@@ -2285,6 +2332,7 @@ Status OrcReader::_select_stripe_ranges_by_statistics() {
                                           &_state->row_reader_options, e);
     }
 
+    _state->date_statistics_validated = true;
     std::vector<uint64_t> selected_stripes;
     selected_stripes.reserve(split_stripes.size());
     int64_t filtered_stripes = 0;
@@ -2540,6 +2588,15 @@ void OrcReader::_skip_condition_cache_false_granules(size_t* rows, bool* eof) {
     DORIS_CHECK(rows != nullptr);
     DORIS_CHECK(eof != nullptr);
     if (_state->condition_cache_ctx == nullptr || !_state->condition_cache_ctx->is_hit) {
+        return;
+    }
+    // A lazy scan can cache an empty granule without decoding projected DATE values.
+    // Eager scans must retain their errors; unknown DATE statistics (including SARG off)
+    // and explicitly unsafe ranges therefore cannot be skipped using those cached bits.
+    if (!_state->decoded_date_column_ids.empty() &&
+        (!_state->date_statistics_validated ||
+         (_state->stripe_ranges_applied &&
+          _state->selected_stripe_ranges[_state->current_stripe_range].disable_sarg))) {
         return;
     }
     DORIS_CHECK(_state->condition_cache_ctx->filter_result != nullptr);

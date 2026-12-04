@@ -156,15 +156,88 @@ class LegacyDateMigrationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for fmt, module in [('orc', orc), ('parquet', parquet)]:
                 source, output = Path(directory) / ('s.' + fmt), Path(directory) / ('o.' + fmt)
-                module.write_table(table, source)
+                selected = table.select(['nested']) if fmt == 'orc' else table
+                module.write_table(selected, source)
                 migrate(source, output, fmt, True)
                 actual = module.read_table(output)
                 self.assertEqual(expected['nested'].combine_chunks(),
                                  actual['nested'].combine_chunks().cast(schema.field('nested').type))
-                self.assertEqual(expected['ts'], actual['ts'].cast(pa.timestamp('us')))
                 if fmt == 'parquet':
+                    self.assertEqual(expected['ts'], actual['ts'].cast(pa.timestamp('us')))
                     self.assertTrue(actual.schema.equals(module.read_table(source).schema,
                                                          check_metadata=True))
+
+    def test_int96_timestamps_keep_wide_microsecond_range(self):
+        ticks = [-62167219200000000, -11676095999876544, 0, 253402300799999999]
+        schema = pa.schema([pa.field('d', pa.date32()),
+                            pa.field('ts', pa.timestamp('us'), metadata={b'unit': b'us'}),
+                            pa.field('nested', pa.list_(pa.timestamp('us')))],
+                           metadata={b'table': b'metadata'})
+        table = pa.Table.from_arrays([pa.array([-719527, -719469, None, 0], pa.date32()),
+                                     pa.array(ticks, pa.timestamp('us')),
+                                     pa.array([[v, None] for v in ticks], schema.field('nested').type)],
+                                    schema=schema)
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory) / 's.parquet', Path(directory) / 'o.parquet'
+            parquet.write_table(table, source, use_deprecated_int96_timestamps=True)
+            self.assertEqual('INT96', parquet.ParquetFile(source).schema.column(1).physical_type)
+            migrate(source, output, 'parquet', True)
+            actual = parquet.read_table(output)
+            self.assertEqual(ticks, actual['ts'].cast(pa.int64()).to_pylist())
+            self.assertEqual(table['nested'], actual['nested'])
+            self.assertTrue(parquet.ParquetFile(source, coerce_int96_timestamp_unit='us')
+                            .schema_arrow.equals(actual.schema, check_metadata=True))
+
+    def test_int96_unknown_or_nanosecond_precision_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for unit, stored in [('ns', True), ('us', False)]:
+                with self.subTest(unit=unit, stored=stored):
+                    source = Path(directory) / f's-{unit}-{stored}.parquet'
+                    output = Path(directory) / f'o-{unit}-{stored}.parquet'
+                    table = pa.table({'d': pa.array([-719527], pa.date32()),
+                                      'ts': pa.array([123456789], pa.timestamp(unit))})
+                    parquet.write_table(table, source, use_deprecated_int96_timestamps=True,
+                                        store_schema=stored)
+                    with self.assertRaisesRegex(ValueError, 'INT96'):
+                        migrate(source, output, 'parquet', True)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(list(Path(directory).glob('.legacy-date-*')))
+
+    def test_orc_timestamps_are_rejected_before_materialization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for nested in [False, True]:
+                with self.subTest(nested=nested):
+                    source = Path(directory) / f's-{nested}.orc'
+                    output = Path(directory) / f'o-{nested}.orc'
+                    timestamp = pa.timestamp('us')
+                    values = (pa.array([[-11676095999876544]], pa.list_(timestamp)) if nested
+                              else pa.array([-11676095999876544], timestamp))
+                    orc.write_table(pa.table({'d': pa.array([-719527], pa.date32()), 'ts': values}),
+                                    source)
+                    with self.assertRaisesRegex(ValueError, 'ORC.*timestamp'):
+                        migrate(source, output, 'orc', True)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(list(Path(directory).glob('.legacy-date-*')))
+
+    def test_int96_coarse_timestamp_precision_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for unit in ['s', 'ms', 'us']:
+                source, output = Path(directory) / f'{unit}.parquet', Path(directory) / f'{unit}-out.parquet'
+                table = pa.table({'d': pa.array([-719527], pa.date32()),
+                                  'ts': pa.array([1234], pa.timestamp(unit))})
+                parquet.write_table(table, source, use_deprecated_int96_timestamps=True)
+                migrate(source, output, 'parquet', True)
+                self.assertEqual([1234], parquet.read_table(output)['ts']
+                                 .cast(pa.timestamp(unit)).cast(pa.int64()).to_pylist())
+
+    def test_int64_nanosecond_timestamps_keep_submicrosecond_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory) / 's.parquet', Path(directory) / 'o.parquet'
+            table = pa.table({'d': pa.array([-719527, None], pa.date32()),
+                              'ts': pa.array([123456789, -123456789], pa.timestamp('ns'))})
+            parquet.write_table(table, source, use_deprecated_int96_timestamps=False)
+            migrate(source, output, 'parquet', True)
+            self.assertEqual(table['ts'], parquet.read_table(output)['ts'])
 
     def test_empty_files(self):
         with tempfile.TemporaryDirectory() as directory:

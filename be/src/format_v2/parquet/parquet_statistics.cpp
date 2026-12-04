@@ -1084,6 +1084,15 @@ ParquetColumnStatistics ParquetStatisticsUtils::TransformColumnStatistics(
                                            ? &statistics->max_value
                                            : (statistics->__isset.max ? &statistics->max : nullptr);
 
+    if (!has_not_null && remove_nullable(column_schema.type)->get_primitive_type() == TYPE_DATEV2 &&
+        ((statistics->__isset.min && !statistics->min.empty()) ||
+         (statistics->__isset.max && !statistics->max.empty()) ||
+         (statistics->__isset.min_value && !statistics->min_value.empty()) ||
+         (statistics->__isset.max_value && !statistics->max_value.empty()))) {
+        // Even one bound contradicts an all-NULL footer. Preserve that evidence before
+        // the page adapter selects modern bounds or drops an incomplete min/max pair.
+        return result;
+    }
     tparquet::ColumnIndex index;
     index.__set_null_pages({!has_not_null});
     index.__set_null_counts({null_count});
@@ -1984,6 +1993,17 @@ bool build_native_page_statistics(const tparquet::ColumnIndex& column_index,
         // The caller supplies the exact flat page or row-group span. Contradictory optional null
         // metadata must disable pruning instead of turning a partial span into an all-null proof.
         return false;
+    }
+    if (all_null && remove_nullable(column_schema.type)->get_primitive_type() == TYPE_DATEV2) {
+        // An all-NULL DATE proof cannot also carry non-null bounds, nor can a required
+        // leaf contain NULLs. Otherwise COUNT or IS NOT NULL can skip an invalid payload.
+        const bool has_bounds = (page_idx < column_index.min_values.size() &&
+                                 !column_index.min_values[page_idx].empty()) ||
+                                (page_idx < column_index.max_values.size() &&
+                                 !column_index.max_values[page_idx].empty());
+        if (has_bounds || (page_rows > 0 && column_schema.max_definition_level == 0)) {
+            return false;
+        }
     }
     page_statistics->has_null_count = null_count_trusted;
     page_statistics->has_null = !null_count_trusted || null_count > 0;
