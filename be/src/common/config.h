@@ -570,6 +570,8 @@ DECLARE_Bool(enable_low_cardinality_cache_code);
 // so that each output block stays close to preferred_block_size_bytes.
 // When false, the fixed batch_size row behaviour is preserved.
 DECLARE_mBool(enable_adaptive_batch_size);
+// Read through BlockReader's BlockIterator implementations instead of VCollectIterator.
+DECLARE_mBool(enable_new_block_iterator);
 
 // be policy
 // whether check compaction checksum
