@@ -1328,8 +1328,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                         return key instanceof SlotReference && column != null && !column.isUnKnown
                                 && Double.isFinite(column.ndv) && column.ndv > 0;
                     })) {
-                aggregationNode.setPartialAggEstimates(aggregate.getStats().getRowCount(),
-                        partialAggInputRows(aggregate.child()));
+                Plan inputPlan = aggregate.child();
+                context.setBlockAggregationInputRows(aggregationNode.getId(), aggregate.getStats().getRowCount(),
+                        () -> partialAggInputRows(inputPlan));
             }
         }
         updateLegacyPlanIdToPhysicalPlan(inputPlanFragment.getPlanRoot(), aggregate);

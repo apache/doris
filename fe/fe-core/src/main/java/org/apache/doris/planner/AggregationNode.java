@@ -61,13 +61,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
  * Aggregation computation.
  */
 public class AggregationNode extends PlanNode {
-    static final int BLOCK_AGGREGATION_TASKS = 4;
+    public static final int BLOCK_AGGREGATION_TASKS = 4;
     private static final long MIN_PARTIAL_AGG_INPUT_ROWS = 2_097_152L;
 
     private final AggregateInfo aggInfo;
@@ -81,9 +82,6 @@ public class AggregationNode extends PlanNode {
     private boolean useStreamingPreagg;
 
     private SortInfo sortByGroupKey;
-    // The translator sets this only when the grouping keys have known column statistics.
-    private double estimatedGroupsForLocalExchange = -1;
-    private double estimatedInputRowsForLocalExchange = -1;
     private boolean adaptiveDecimalStates;
 
     private boolean queryCacheCandidate;
@@ -299,11 +297,6 @@ public class AggregationNode extends PlanNode {
                 .anyMatch(AggregationNode::usesDecimal128Accumulator);
     }
 
-    public void setPartialAggEstimates(double groups, double inputRows) {
-        estimatedGroupsForLocalExchange = groups;
-        estimatedInputRowsForLocalExchange = inputRows;
-    }
-
     public void setSortByGroupKey(SortInfo sortByGroupKey) {
         this.sortByGroupKey = sortByGroupKey;
     }
@@ -359,13 +352,17 @@ public class AggregationNode extends PlanNode {
             }
         } else if (useStreamingPreagg) {
             // StreamingAggOperatorX
+            Supplier<Double> inputRows = translatorContext.getBlockAggregationInputRows(getId());
+            AggregationNode candidateMerge = null;
             if (children.get(0) instanceof HashJoinNode
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
-                    && parent == null && canDistributePartialGroups(translatorContext)
+                    && parent == null && inputRows != null && canDistributePartialGroups(translatorContext)
                     && (aggInfo.getAggregateExprs().stream().noneMatch(AggregationNode::usesDecimal128Accumulator)
-                            || (pairedMerge = matchingDecimalMerge()) != null)) {
+                            || (candidateMerge = matchingDecimalMerge()) != null)
+                    && hasEnoughBlockAggregationRows(inputRows.get())) {
+                pairedMerge = candidateMerge;
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
                     && !childBreaksLocalKeyDistribution(connectContext)) {
@@ -446,14 +443,14 @@ public class AggregationNode extends PlanNode {
         return Pair.of(this, enforceResult.second);
     }
 
+    private static boolean hasEnoughBlockAggregationRows(double rows) {
+        return Double.isFinite(rows) && rows >= MIN_PARTIAL_AGG_INPUT_ROWS;
+    }
+
     // Let each scan task contribute partial states when hashing a few groups would idle tasks.
     // The outgoing stream routes all partial states for the same group to the same final reducer.
     private boolean canDistributePartialGroups(PlanTranslatorContext context) {
         if (!context.isBlockAggregationEligible() || queryCacheCandidate
-                || !Double.isFinite(estimatedInputRowsForLocalExchange)
-                || estimatedInputRowsForLocalExchange < MIN_PARTIAL_AGG_INPUT_ROWS
-                || !Double.isFinite(estimatedGroupsForLocalExchange) || estimatedGroupsForLocalExchange <= 0
-                || estimatedGroupsForLocalExchange > BLOCK_AGGREGATION_TASKS
                 || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
                 || (projectList != null && !projectList.isEmpty())
                 || !(getChild(0) instanceof FileQueryScanNode) || getChild(0).hasLimit()

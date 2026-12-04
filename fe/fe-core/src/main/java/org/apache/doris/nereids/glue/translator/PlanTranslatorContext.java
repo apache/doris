@@ -38,6 +38,7 @@ import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
+import org.apache.doris.planner.AggregationNode;
 import org.apache.doris.planner.CTEScanNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanFragmentId;
@@ -50,6 +51,8 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TPushAggOp;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -140,6 +143,8 @@ public class PlanTranslatorContext {
     // has one task must not be split by another local exchange, because that would raise only
     // the new source side to N tasks while the paired sink/source operators stay one-to-one.
     private final Map<PlanNodeId, Boolean> serialParentPipelineMap = Maps.newHashMap();
+    // Keep the physical input in the planning context, never on a dispatched plan node.
+    private final Map<PlanNodeId, Supplier<Double>> blockAggregationInputRows = Maps.newHashMap();
 
     // Per-node "is there a downstream operator that depends on hash distribution for
     // correctness, with HASH/NOOP path connecting it to me" flag.  Mirrors BE's
@@ -324,6 +329,18 @@ public class PlanTranslatorContext {
 
     public boolean isBlockAggregationEligible() {
         return blockAggregationEligible;
+    }
+
+    public void setBlockAggregationInputRows(PlanNodeId id, double groups, Supplier<Double> estimate) {
+        if (groups > 0 && groups <= AggregationNode.BLOCK_AGGREGATION_TASKS) {
+            blockAggregationInputRows.put(id, Suppliers.memoize(estimate));
+        } else {
+            blockAggregationInputRows.remove(id);
+        }
+    }
+
+    public Supplier<Double> getBlockAggregationInputRows(PlanNodeId id) {
+        return blockAggregationInputRows.get(id);
     }
 
     public void setBlockAggregationEligible(boolean eligible) {

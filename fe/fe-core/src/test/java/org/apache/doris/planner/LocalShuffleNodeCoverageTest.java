@@ -42,8 +42,11 @@ import org.apache.doris.catalog.FunctionName;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
@@ -1147,6 +1150,7 @@ public class LocalShuffleNodeCoverageTest {
     /** Build the file scan -> local SUM fragment after the group slots have been renumbered. */
     private static class FilePartialAggregatePlan {
         final SessionVariable session = new SessionVariable();
+        final AtomicInteger inputEstimates = new AtomicInteger();
         final PlanTranslatorContext ctx = Mockito.spy(new PlanTranslatorContext());
         final AggregateInfo info = Mockito.mock(AggregateInfo.class);
         final FunctionCallExpr sum = plainAggregateFunction("sum");
@@ -1162,6 +1166,8 @@ public class LocalShuffleNodeCoverageTest {
         final PlanFragment fragment;
 
         FilePartialAggregatePlan() {
+            session.setEnableLocalShufflePlanner(true);
+            session.setEnableLocalShuffle(true);
             ConnectContext connect = Mockito.mock(ConnectContext.class);
             ProtocolAdapter protocol = Mockito.mock(ProtocolAdapter.class);
             Mockito.when(connect.getProtocolAdapter()).thenReturn(protocol);
@@ -1196,7 +1202,7 @@ public class LocalShuffleNodeCoverageTest {
             agg = new AggregationNode(nextPlanNodeId(), scan, info);
             agg.unsetNeedsFinalize();
             agg.setUseStreamingPreagg(true);
-            agg.setPartialAggEstimates(4, 2_097_152);
+            setEstimates(4, 2_097_152);
             fragment = new PlanFragment(new PlanFragmentId(5), agg, DataPartition.RANDOM);
             fragment.setSink(sink);
             partitionBy(outputKey, outputStatus);
@@ -1207,6 +1213,13 @@ public class LocalShuffleNodeCoverageTest {
             slot.setType(Type.STRING);
             tuple.addSlot(slot);
             return new SlotRef(slot);
+        }
+
+        void setEstimates(double groups, double rows) {
+            ctx.setBlockAggregationInputRows(agg.getId(), groups, () -> {
+                inputEstimates.incrementAndGet();
+                return rows;
+            });
         }
 
         void partitionBy(Expr first, Expr second) {
@@ -1269,7 +1282,10 @@ public class LocalShuffleNodeCoverageTest {
 
     @Test
     public void testFilePartialAggregateSingleWorkerAndFourAssignedTasks() {
-        assertFilePartialAggregateDistribution(4, List.of(8), LocalExchangeType.PASSTHROUGH);
+        FilePartialAggregatePlan eligible = new FilePartialAggregatePlan();
+        assertFilePartialAggregateDistribution(eligible, 4, List.of(8), true, true, false,
+                Mockito.mock(ResultSink.class), LocalExchangeType.PASSTHROUGH);
+        Assertions.assertEquals(1, eligible.inputEstimates.get());
         assertFilePartialAggregateDistribution(4, List.of(2), LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
         assertFilePartialAggregateDistribution(3, List.of(8), LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
         assertFilePartialAggregateDistribution(8, List.of(4), LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
@@ -1304,6 +1320,27 @@ public class LocalShuffleNodeCoverageTest {
     }
 
     @Test
+    public void testBlockAggregationSkipsInputEstimateWhenShuffleDisabledOrHashForced() {
+        FilePartialAggregatePlan plannerOff = new FilePartialAggregatePlan();
+        plannerOff.session.setEnableLocalShufflePlanner(false);
+        assertFilePartialAggregateDistribution(plannerOff, 4, List.of(8), true, true, false,
+                Mockito.mock(ResultSink.class), LocalExchangeType.NOOP);
+        Assertions.assertEquals(0, plannerOff.inputEstimates.get());
+
+        FilePartialAggregatePlan shuffleOff = new FilePartialAggregatePlan();
+        shuffleOff.session.setEnableLocalShuffle(false);
+        assertFilePartialAggregateDistribution(shuffleOff, 4, List.of(8), true, true, false,
+                Mockito.mock(ResultSink.class), LocalExchangeType.NOOP);
+        Assertions.assertEquals(0, shuffleOff.inputEstimates.get());
+
+        FilePartialAggregatePlan forced = new FilePartialAggregatePlan();
+        forced.session.enableLocalExchangeBeforeStreamingAgg = true;
+        assertFilePartialAggregateDistribution(forced, 4, List.of(8), true, true, false,
+                Mockito.mock(ResultSink.class), LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+        Assertions.assertEquals(0, forced.inputEstimates.get());
+    }
+
+    @Test
     public void testFilePartialAggregateRetainsHashAfterReplan() {
         FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
         StatementContext statement = Mockito.mock(StatementContext.class);
@@ -1311,6 +1348,7 @@ public class LocalShuffleNodeCoverageTest {
         Mockito.when(plan.ctx.getConnectContext().getStatementContext()).thenReturn(statement);
         assertFilePartialAggregateDistribution(plan, 4, List.of(8), true, true, false, Mockito.mock(ResultSink.class),
                 LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+        Assertions.assertEquals(0, plan.inputEstimates.get());
     }
 
     private void assertFilePartialAggregateDistribution(int instancesPerWorker, List<Integer> capacities,
@@ -1376,8 +1414,18 @@ public class LocalShuffleNodeCoverageTest {
         Mockito.when(receiverPlan.getInstanceJobs()).thenReturn(List.of(receiverJob));
         Mockito.when(receiverPlan.getFragmentJob().getFragment()).thenReturn(top);
         fragments.put(top.getFragmentId(), receiverPlan);
-        new AddLocalExchange().addLocalExchange(fragments, plan.ctx);
-        assertChildLocalExchangeType(plan.agg, 0, expected);
+        CascadesContext cascades = Mockito.mock(CascadesContext.class);
+        Mockito.doReturn(plan.ctx.getConnectContext()).when(cascades).getConnectContext();
+        NereidsPlanner planner = Mockito.mock(NereidsPlanner.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(planner, "cascadesContext", cascades);
+        Deencapsulation.setField(planner, "distributedPlans", fragments);
+        Deencapsulation.setField(planner, "planTranslatorContext", plan.ctx);
+        Deencapsulation.invoke(planner, "addLocalExchangeAfterDistribute");
+        if (expected == LocalExchangeType.NOOP) {
+            Assertions.assertSame(plan.scan, plan.agg.getChild(0));
+        } else {
+            assertChildLocalExchangeType(plan.agg, 0, expected);
+        }
         boolean adaptive = expected == LocalExchangeType.PASSTHROUGH;
         Assertions.assertEquals(adaptive, plan.agg.usesAdaptiveDecimalStates());
         Assertions.assertEquals(adaptive, merge.usesAdaptiveDecimalStates());
@@ -1405,8 +1453,9 @@ public class LocalShuffleNodeCoverageTest {
     public void testFilePartialAggregateRetainsHashForUnknownOrTooManyGroups() {
         for (double count : new double[] {Double.NaN, 4.1, 4096}) {
             FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
-            plan.agg.setPartialAggEstimates(count, 2_097_152);
+            plan.setEstimates(count, 2_097_152);
             plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+            Assertions.assertEquals(0, plan.inputEstimates.get());
         }
         FilePartialAggregatePlan fewerDrivers = new FilePartialAggregatePlan();
         fewerDrivers.ctx.setBlockAggregationEligible(false);
@@ -1415,14 +1464,25 @@ public class LocalShuffleNodeCoverageTest {
 
     @Test
     public void testFilePartialAggregateChecksRowsEnteringTheAggregate() {
-        for (double rows : List.of(-1.0, Double.NaN, Double.POSITIVE_INFINITY, 32.0, 2_097_151.0)) {
+        for (double rows : List.of(-1.0, Double.NaN, Double.POSITIVE_INFINITY, 4096.0, 2_097_151.0)) {
             FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
-            plan.agg.setPartialAggEstimates(4, rows);
+            plan.setEstimates(4, rows);
             plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+            Assertions.assertEquals(1, plan.inputEstimates.get());
         }
+        // This is the unfloored F-08 estimate. A matching Decimal reducer must still use hash
+        // and ordinary states when the local producer has only one block of qualifying input.
+        FilePartialAggregatePlan narrow = new FilePartialAggregatePlan();
+        narrow.setEstimates(4, 4096);
+        assertFilePartialAggregateDistribution(narrow, 4, List.of(8), true, true, false,
+                Mockito.mock(ResultSink.class), LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+        Assertions.assertEquals(1, narrow.inputEstimates.get());
         FilePartialAggregatePlan atThreshold = new FilePartialAggregatePlan();
-        atThreshold.agg.setPartialAggEstimates(4, 2_097_152);
+        atThreshold.setEstimates(4, 2_097_152);
         atThreshold.assertExchange(LocalExchangeType.PASSTHROUGH);
+        Assertions.assertEquals(2_097_152d,
+                atThreshold.ctx.getBlockAggregationInputRows(atThreshold.agg.getId()).get());
+        Assertions.assertEquals(1, atThreshold.inputEstimates.get());
     }
 
     @Test
