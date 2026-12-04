@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.nereids.analyzer.PolicyExpressionScope;
 import org.apache.doris.nereids.rules.analysis.CheckPolicy;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Or;
@@ -289,7 +290,8 @@ public class RowPolicySqlModeTest extends TestWithFeService {
             LogicalFilter<?> filter = (LogicalFilter<?>) plan;
             Assertions.assertEquals(1, filter.getConjuncts().size(),
                     "expected one conjunct, got " + filter.getConjuncts());
-            return ImmutableList.copyOf(filter.getConjuncts()).get(0);
+            // CheckPolicy alone leaves each conjunct in the function lookup scope the binder takes away.
+            return PolicyExpressionScope.unwrap(ImmutableList.copyOf(filter.getConjuncts()).get(0));
         } finally {
             useUser("root");
         }

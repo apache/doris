@@ -34,6 +34,7 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.PolicyExpressionScope;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.PhysicalProperties;
@@ -238,7 +239,10 @@ public class CheckRowPolicyTest extends TestWithFeService {
         Assertions.assertTrue(plan instanceof LogicalFilter);
         LogicalFilter filter = (LogicalFilter) plan;
         Assertions.assertEquals(filter.child(), relation);
-        Assertions.assertTrue(ImmutableList.copyOf(filter.getConjuncts()).get(0) instanceof EqualTo);
+        // Unbound here: CheckPolicy alone puts each conjunct of the policy, in the scope its functions are looked
+        // up in, under the filter; the binder takes the scope away.
+        Assertions.assertTrue(PolicyExpressionScope.unwrap(
+                (Expression) ImmutableList.copyOf(filter.getConjuncts()).get(0)) instanceof EqualTo);
         Assertions.assertTrue(filter.getConjuncts().toString().contains("'k1 = 1"));
 
         dropPolicy("DROP ROW POLICY "
@@ -269,7 +273,8 @@ public class CheckRowPolicyTest extends TestWithFeService {
             LogicalFilter<?> filter = (LogicalFilter<?>) plan;
             Assertions.assertEquals(1, filter.getConjuncts().size(),
                     "permissive policies must merge into one disjunction, not into separate conjuncts");
-            Assertions.assertTrue(ImmutableList.copyOf(filter.getConjuncts()).get(0) instanceof Or,
+            Assertions.assertTrue(
+                    PolicyExpressionScope.unwrap(ImmutableList.copyOf(filter.getConjuncts()).get(0)) instanceof Or,
                     "the user must see rows matching either permissive policy");
         } finally {
             // A leaked policy would change what every later test in this class plans.
@@ -295,7 +300,8 @@ public class CheckRowPolicyTest extends TestWithFeService {
             LogicalFilter<?> filter = (LogicalFilter<?>) plan;
             Assertions.assertEquals(2, filter.getConjuncts().size(),
                     "restrictive policies must all hold, so each stays its own conjunct");
-            filter.getConjuncts().forEach(conjunct -> Assertions.assertTrue(conjunct instanceof EqualTo));
+            filter.getConjuncts().forEach(conjunct -> Assertions.assertTrue(
+                    PolicyExpressionScope.unwrap(conjunct) instanceof EqualTo));
         } finally {
             dropPolicy("DROP ROW POLICY " + policyName + " ON " + tableName);
             dropPolicy("DROP ROW POLICY " + policyName + "_second ON " + tableName);

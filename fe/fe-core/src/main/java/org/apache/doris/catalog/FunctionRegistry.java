@@ -166,6 +166,10 @@ public class FunctionRegistry {
 
         boolean preferUdfOverBuiltin = ConnectContext.get() == null ? false
                 : ConnectContext.get().getSessionVariable().preferUdfOverBuiltin;
+        if (FunctionLookupScope.current() != null) {
+            // Inside a data policy's expression the built-in function comes first in every session.
+            preferUdfOverBuiltin = false;
+        }
 
         if (StringUtils.isEmpty(dbName) && isBuiltinAggStateCombinator(name)) {
             functionBuilders = findBuiltinFunctionBuilder(name, arguments);
@@ -276,7 +280,12 @@ public class FunctionRegistry {
     public List<FunctionBuilder> findUdfBuilder(String dbName, String name) {
         List<String> scopes = ImmutableList.of(GLOBAL_FUNCTION);
         if (ConnectContext.get() != null) {
-            dbName = dbName == null ? ConnectContext.get().getDatabase() : dbName;
+            FunctionLookupScope policyScope = FunctionLookupScope.current();
+            if (dbName == null) {
+                // Inside a data policy's expression: the database of the table the policy is on (null: global
+                // functions only). Everywhere else: the session's current database.
+                dbName = policyScope != null ? policyScope.getDatabase() : ConnectContext.get().getDatabase();
+            }
             if (dbName == null || !Env.getCurrentEnv().getAccessManager()
                     .checkDbPriv(ConnectContext.get(), InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                             PrivPredicate.SELECT)) {

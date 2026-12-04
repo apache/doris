@@ -29,6 +29,7 @@ import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNorm
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
+import org.apache.doris.nereids.analyzer.PolicyExpressionScope;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
@@ -279,6 +280,17 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         } else {
             return new Alias(child);
         }
+    }
+
+    /**
+     * The expression of a data policy, bound inside the function lookup scope its node opened (see
+     * {@link PolicyExpressionScope#accept}) and handed on without that node: it exists only to carry the scope to
+     * this point, and nothing after analysis knows it.
+     */
+    @Override
+    public Expression visitPolicyExpressionScope(PolicyExpressionScope policyExpressionScope,
+            ExpressionRewriteContext context) {
+        return policyExpressionScope.child().accept(this, context);
     }
 
     @Override
