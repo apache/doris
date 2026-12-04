@@ -101,6 +101,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
 #include "testutil/creators.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/debug_points.h"
 #include "util/jsonb_writer.h"
@@ -1501,6 +1502,9 @@ static void expect_data_and_inline_index_bytes(const ColumnWriter& writer,
 }
 
 class VariantColumnWriterReaderTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     // Parent VARIANT column with an extracted VARIANT subcolumn `v.payload`, i.e. the layout
     // VariantSubcolumnWriter is responsible for.
@@ -1538,7 +1542,7 @@ public:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         Status st = tmp_file_dirs->init();
         EXPECT_TRUE(st.ok()) << st.to_json();
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // storage engine
         doris::EngineOptions options;

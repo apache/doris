@@ -470,6 +470,7 @@ TEST_F(BlockFileCacheTest, get_downloaded_blocks_if_fully_covered_is_read_only) 
 
     io::BlockFileCache mgr(local_cache_path, cached_remote_reader_cache_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     ReadStatistics read_stats;
     io::CacheContext context;
@@ -988,6 +989,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
             [key] { io::FDCache::instance()->remove_file_reader(std::make_pair(key, 0)); }};
     auto* cache = FileCacheFactory::instance()->get_by_path(key);
     ASSERT_NE(cache, nullptr);
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(*cache));
     cache->remove_if_cached(key);
 
     TUniqueId query_id;
@@ -9484,6 +9486,8 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
     EXPECT_EQ(local_reader->size(), reader.size());
     EXPECT_FALSE(reader.closed());
     EXPECT_EQ(local_reader->path().native(), reader.get_remote_reader()->path().native());
+    // The counter is process-wide: check what these reads add to it.
+    const uint64_t skip_local_cache_io_bytes_before = g_skip_local_cache_io_sum_bytes.get_value();
     {
         std::string buffer;
         buffer.resize(64_kb);
@@ -9515,7 +9519,8 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
         EXPECT_TRUE(std::all_of(buffer.begin(), buffer.end(), [](char c) { return c == '\0'; }));
         reporter.update(&stats);
     }
-    EXPECT_EQ(g_skip_local_cache_io_sum_bytes.get_value(), 65536);
+    EXPECT_EQ(g_skip_local_cache_io_sum_bytes.get_value() - skip_local_cache_io_bytes_before,
+              65536);
 
     EXPECT_TRUE(reader.close().ok());
     EXPECT_TRUE(reader.closed());

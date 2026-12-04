@@ -59,6 +59,7 @@
 #include "cpp/sync_point.h"
 #include "fmt/format.h"
 #include "glog/logging.h"
+#include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/cache/file_cache_common.h"
@@ -541,6 +542,12 @@ void create_file_cache_once(const std::string& base_path) {
         auto settings = get_file_cache_settings(64 * 1024 * 1024, 8 * 1024 * 1024);
         auto status = FileCacheFactory::instance()->create_file_cache(base_path, settings);
         ASSERT_TRUE(status.ok()) << status;
+        auto* cache = FileCacheFactory::instance()->get_by_path(base_path);
+        ASSERT_NE(cache, nullptr);
+        for (int attempt = 0; attempt < 200 && !cache->get_async_open_success(); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_TRUE(cache->get_async_open_success());
         g_cache_initialized = true;
         g_cache_base_path = base_path;
     });
@@ -590,7 +597,7 @@ protected:
 
         std::string cache_path =
                 (std::filesystem::current_path() / "ut_dir/packed_file_cache").string();
-        create_file_cache_once(cache_path);
+        ASSERT_NO_FATAL_FAILURE(create_file_cache_once(cache_path));
     }
 
     static void TearDownTestSuite() {

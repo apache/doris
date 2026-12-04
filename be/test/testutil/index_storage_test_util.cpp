@@ -1087,7 +1087,7 @@ void IndexStorageTestFixture::SetUp() {
     auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(tmp_paths);
     auto status = tmp_file_dirs->init();
     ASSERT_TRUE(status.ok()) << status.to_json();
-    ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+    _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
     EngineOptions options;
     auto engine = std::make_unique<StorageEngine>(options);

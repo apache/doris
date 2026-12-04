@@ -40,6 +40,7 @@
 #include "storage/rowset/rowset.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 namespace doris {
 
@@ -332,6 +333,8 @@ protected:
     DataDir* data_dir() const { return _data_dir.get(); }
 
 private:
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
     std::string _test_dir;
     std::string _tmp_dir;
     TabletSchemaSPtr _tablet_schema;

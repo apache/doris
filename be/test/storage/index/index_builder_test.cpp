@@ -53,6 +53,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -78,6 +79,9 @@ private:
 };
 
 class IndexBuilderTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         char buffer[MAX_PATH_LEN];
@@ -96,7 +100,7 @@ protected:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 0;
@@ -127,9 +131,12 @@ protected:
     }
 
     void TearDown() override {
-        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
-        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        // The tablet refers to the engine, and the searcher cache goes back only after both are
+        // gone. The files go last, so a failed delete cannot skip putting ExecEnv back.
         _tablet.reset();
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(_previous_searcher_cache);
+        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
     }
 
     void create_tablet_schema(TabletSchemaSPtr tablet_schema, KeysType keystype,
@@ -194,38 +201,17 @@ protected:
         return tablet_meta;
     }
 
-    // Helper to create rowset meta
-    void init_rs_meta(RowsetMetaSharedPtr& rs_meta, TabletSchemaSPtr tablet_schema, int64_t start,
-                      int64_t end) {
-        RowsetMetaPB rowset_meta_pb;
-        rowset_meta_pb.set_rowset_id(540081);
-        rowset_meta_pb.set_tablet_id(15673);
-        rowset_meta_pb.set_tablet_schema_hash(567997577);
-        rowset_meta_pb.set_rowset_type(RowsetTypePB::BETA_ROWSET);
-        rowset_meta_pb.set_rowset_state(RowsetStatePB::VISIBLE);
-        rowset_meta_pb.set_start_version(start);
-        rowset_meta_pb.set_end_version(end);
-        rowset_meta_pb.set_num_rows(3929);
-        rowset_meta_pb.set_total_disk_size(84699);
-        rowset_meta_pb.set_data_disk_size(84464);
-        rowset_meta_pb.set_index_disk_size(235);
-        rowset_meta_pb.set_num_segments(2);
-
-        rs_meta->init_from_pb(rowset_meta_pb);
-        rs_meta->set_tablet_schema(tablet_schema);
-    }
-
-    void prepare_single_index_build(int64_t rowset_id, bool with_commit_tso = false) {
+    void prepare_single_index_build(int64_t tablet_dir_id, bool with_commit_tso = false) {
         if (with_commit_tso) {
             _tablet_schema->append_column(*create_commit_tso_column(3));
         }
-        auto tablet_path = _absolute_dir + "/" + std::to_string(rowset_id);
+        auto tablet_path = _absolute_dir + "/" + std::to_string(tablet_dir_id);
         _tablet->_tablet_path = tablet_path;
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
 
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(rowset_id);
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
         writer_context.tablet_id = _tablet->tablet_id();
         writer_context.tablet_schema_hash = _tablet_meta->schema_hash();
         writer_context.partition_id = 10;
@@ -353,7 +339,7 @@ protected:
                                      const std::string& tablet_path,
                                      RowsetSharedPtr* rowset) const {
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(15691);
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
         writer_context.tablet_id = tablet->tablet_id();
         writer_context.tablet_schema_hash = tablet->schema_hash();
         writer_context.partition_id = 10;
@@ -468,7 +454,7 @@ protected:
         ASSERT_TRUE(create_snii_drop_tablet(tablet_schema, tablet_path, tablet).ok());
 
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(id);
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
         writer_context.tablet_id = (*tablet)->tablet_id();
         writer_context.tablet_schema_hash = (*tablet)->schema_hash();
         writer_context.partition_id = 10;
@@ -674,7 +660,7 @@ protected:
     // index opened a directory, and every non-VARIANT index opens its directory
     // eagerly in IndexColumnWriter::create(). A zero-byte file therefore cannot
     // be a former home of some other index's data.
-    std::set<int64_t> build_k2_index_over_unwritten_k1(int64_t tablet_id, int64_t rowset_id,
+    std::set<int64_t> build_k2_index_over_unwritten_k1(int64_t tablet_id, int64_t source_tablet_id,
                                                        bool leave_empty_index_file) {
         auto tablet_path = _absolute_dir + "/" + std::to_string(tablet_id);
         _tablet->_tablet_path = tablet_path;
@@ -683,12 +669,12 @@ protected:
 
         RowsetSharedPtr rowset;
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(rowset_id);
-        writer_context.tablet_id = rowset_id;
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
+        writer_context.tablet_id = source_tablet_id;
         writer_context.tablet_schema_hash = 567997577;
         writer_context.partition_id = 10;
         writer_context.rowset_type = BETA_ROWSET;
-        writer_context.tablet_path = _absolute_dir + "/" + std::to_string(rowset_id);
+        writer_context.tablet_path = _absolute_dir + "/" + std::to_string(source_tablet_id);
         writer_context.rowset_state = VISIBLE;
         writer_context.tablet_schema = _tablet_schema;
         writer_context.version.first = 10;
@@ -793,6 +779,12 @@ protected:
     std::string _current_dir;
     std::string _absolute_dir;
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
+    // ExecEnv's searcher cache before SetUp installed _inverted_index_searcher_cache, which the
+    // fixture frees. Without putting it back, a later case in the process that reaches
+    // InvertedIndexSearcherCache::instance() without installing its own (BetaRowset::remove()
+    // does when it drops an indexed rowset) uses freed memory instead of failing on null.
+    InvertedIndexSearcherCache* _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
 
     constexpr static uint32_t MAX_PATH_LEN = 1024;
     constexpr static std::string_view dest_dir = "./ut_dir/index_builder_test";
@@ -958,7 +950,7 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15676);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15676;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1045,6 +1037,7 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
     EXPECT_TRUE(io::global_local_filesystem()->list(tablet_path, true, &files, &dir_exists).ok());
     EXPECT_TRUE(dir_exists);
     ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
     const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
@@ -1052,10 +1045,10 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
     int old_dat_file_count = 0;
     for (const auto& file : files) {
         const std::string& filename = file.file_name;
-        if (filename == "15676_0.idx") {
+        if (filename == source_rowset_id + "_0.idx") {
             old_idx_file_count++;
         }
-        if (filename == "15676_0.dat") {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
         if (filename == new_rowset_id + "_0.idx") {
@@ -1106,7 +1099,7 @@ TEST_F(IndexBuilderTest, DropAnnIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15676);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15676;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1210,6 +1203,7 @@ TEST_F(IndexBuilderTest, DropAnnIndexTest) {
     EXPECT_TRUE(io::global_local_filesystem()->list(tablet_path, true, &files, &dir_exists).ok());
     EXPECT_TRUE(dir_exists);
     ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
     const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
@@ -1217,10 +1211,10 @@ TEST_F(IndexBuilderTest, DropAnnIndexTest) {
     int old_dat_file_count = 0;
     for (const auto& file : files) {
         const std::string& filename = file.file_name;
-        if (filename == "15676_0.idx") {
+        if (filename == source_rowset_id + "_0.idx") {
             old_idx_file_count++;
         }
-        if (filename == "15676_0.dat") {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
         if (filename == new_rowset_id + "_0.idx") {
@@ -1250,7 +1244,7 @@ TEST_F(IndexBuilderTest, BuildInvertedIndexAfterWritingDataTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15673);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15673;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1438,7 +1432,7 @@ TEST_F(IndexBuilderTest, BuildAnnIndexAfterWritingDataTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15686);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15686;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1601,7 +1595,7 @@ TEST_F(IndexBuilderTest, AddIndexWhenOneExistsTest) {
 
     // 3. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15675);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15675;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1771,7 +1765,7 @@ TEST_F(IndexBuilderTest, AddIndexWhenOneExistsTestV1) {
 
     // 6. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15674);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15674;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1920,7 +1914,7 @@ TEST_F(IndexBuilderTest, MultiSegmentBuildIndexTest) {
 
     // 2. Create a rowset writer context with segment size set to trigger multiple segments
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15677);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15677;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2074,7 +2068,7 @@ TEST_F(IndexBuilderTest, NonExistentColumnIndexTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15678);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15678;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2250,7 +2244,7 @@ TEST_F(IndexBuilderTest, RenameColumnIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15679);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15679;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2406,7 +2400,7 @@ TEST_F(IndexBuilderTest, AddNonExistentColumnIndexWhenOneExistsTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15679);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15679;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2580,7 +2574,7 @@ TEST_F(IndexBuilderTest, AddNonExistentColumnIndexWhenOneExistsTestV1) {
 
     // 7. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15680);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15680;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2732,7 +2726,7 @@ TEST_F(IndexBuilderTest, NonNullIndexDataTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15681);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15681;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2858,7 +2852,7 @@ TEST_F(IndexBuilderTest, NonExistentColumnUniqueIdTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15682);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15682;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2991,7 +2985,7 @@ TEST_F(IndexBuilderTest, DropIndexV1FormatTest) {
 
     // 7. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15683);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15683;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3077,6 +3071,7 @@ TEST_F(IndexBuilderTest, DropIndexV1FormatTest) {
 
     // Verify no index files in the new directory
     ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
     const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
@@ -3084,10 +3079,10 @@ TEST_F(IndexBuilderTest, DropIndexV1FormatTest) {
     int old_dat_file_count = 0;
     for (const auto& file : files) {
         const std::string& filename = file.file_name;
-        if (filename == "15683_0_1.idx") {
+        if (filename == source_rowset_id + "_0_1.idx") {
             old_idx_file_count++;
         }
-        if (filename == "15683_0.dat") {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
         if (filename == new_rowset_id + "_0_1.idx") {
@@ -3117,7 +3112,7 @@ TEST_F(IndexBuilderTest, ResourceCleanupTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15684);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15684;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3275,7 +3270,7 @@ TEST_F(IndexBuilderTest, ArrayTypeIndexTest) {
 
     // 5. Create a rowset writer
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(14685);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 14685;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3715,7 +3710,7 @@ TEST_F(IndexBuilderTest, UniqueKeysTableIndexTest) {
 
     // 2. Create a rowset writer context with segment size set to trigger multiple segments
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15677);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15677;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -4113,7 +4108,7 @@ TEST_F(IndexBuilderTest, DropOneIndexNotAffectOtherIndexesOnSameColumnTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15690);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15690;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -4598,7 +4593,7 @@ TEST_F(IndexBuilderTest, BuildAnnIndexRejectsAllEmptyBlock) {
     ASSERT_TRUE(create_snii_drop_tablet(tablet_schema, tablet_path, &tablet).ok());
 
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15703);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = tablet->tablet_id();
     writer_context.tablet_schema_hash = tablet->schema_hash();
     writer_context.partition_id = 10;

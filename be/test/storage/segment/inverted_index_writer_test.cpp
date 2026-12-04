@@ -66,6 +66,7 @@
 #include "storage/segment/column_writer.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/faststring.h"
 #include "util/slice.h"
@@ -158,6 +159,9 @@ public:
 };
 
 class InvertedIndexWriterTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
     using ExpectedDocMap = std::map<std::string, std::vector<int>>;
 
 public:
@@ -390,7 +394,7 @@ public:
             std::cout << "init tmp file dirs error:" << st.to_string() << std::endl;
             return;
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
