@@ -370,6 +370,7 @@ std::pair<std::string, std::string> mow_tablet_job_key_range(const std::string& 
                                                              int64_t table_id) {
     std::string begin;
     encode_mow_tablet_job_prefix({instance_id, table_id, 0}, &begin);
+    // The full table prefix includes jobs whose initiator is INT64_MAX.
     auto end = lexical_end(begin);
     return {std::move(begin), std::move(end)};
 }

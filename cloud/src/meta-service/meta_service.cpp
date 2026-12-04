@@ -4558,6 +4558,7 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
         return;
     }
 
+    // Later batches check the initial holder protocol even if the MS target changes.
     std::optional<DeleteBitmapLockProtocol> protocol;
     RPC_RATE_LIMIT(update_delete_bitmap)
 

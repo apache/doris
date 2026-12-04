@@ -152,6 +152,7 @@ static bool release_aborted_job_lock(Transaction& txn, const std::string& instan
     std::string release_msg;
     auto result =
             release_delete_bitmap_lock(txn, instance_id, table_id, lock_id, initiator, release_msg);
+    // Job cleanup can proceed when the original holder is already gone.
     if (result == MetaServiceCode::OK || result == MetaServiceCode::LOCK_EXPIRED) {
         return true;
     }

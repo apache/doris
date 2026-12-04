@@ -183,6 +183,8 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
     const bool force_take =
             has_lock && request.urgent() && lock.lock_id() != SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID;
     const bool target_changed = has_lock && lock.protocol_version() != target_protocol;
+    // The V2 table key can outlive all holders. Probe the job prefix for a
+    // protocol change or a lock ID change that needs the old group to drain.
     bool drained = false;
     if (was_v2_job_group && (target_changed || (!force_take && lock.lock_id() != lock_id))) {
         code = check_v2_job_group_drained(txn, mow_tablet_job_key_range(instance_id, table_id), now,
@@ -194,6 +196,8 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
         drained = expired(lock.expiration(), now) || lock.initiators().empty();
     }
 
+    // Urgent takeover can replace holders under the current protocol. The
+    // target takes effect only after the old holders drain.
     if (target_changed && drained) {
         has_lock = false;
     }
@@ -224,6 +228,7 @@ MetaServiceCode acquire_delete_bitmap_lock(Transaction& txn, const std::string& 
         job.set_expiration(expiration);
         txn.put(mow_tablet_job_key({instance_id, table_id, initiator}), job.SerializeAsString());
     }
+    // Skipping the table write on a V2 join avoids contention on the shared key.
     if (!join_v2_job_group) {
         if (!has_lock || force_take || drained) {
             lock.clear_initiators();
@@ -251,6 +256,8 @@ static MetaServiceCode validate_holder(Transaction& txn, const std::string& inst
         return code;
     }
     TEST_SYNC_POINT_CALLBACK("check_delete_bitmap_lock.set_lock_info", &lock);
+    // Different V2 job types can reuse the same per-initiator key. The
+    // table's lock ID identifies the current type.
     if (lock.lock_id() != lock_id) {
         msg = fmt::format("delete bitmap lock id not match, locked by lock_id={}", lock.lock_id());
         return MetaServiceCode::LOCK_EXPIRED;
