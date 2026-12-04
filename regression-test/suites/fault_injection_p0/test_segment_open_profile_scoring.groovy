@@ -46,23 +46,30 @@ suite("test_segment_open_profile_scoring", "nonConcurrent") {
         sql "SET enable_parallel_scan = ${parallel}"
         sql "SET parallel_scan_min_rows_per_scanner = 1024"
         sql "SET parallel_scan_max_scanners_count = 16"
-        ["cold", "warm"].each { cache ->
-            String token = "scoring_opens_${UUID.randomUUID().toString().replace('-', '')}"
-            quickTest("${parallel ? 'parallel' : 'serial'}_${cache}", """
-                SELECT /* ${token} */ count(*), min(s) > 0, min(s) = max(s)
-                FROM (SELECT score() AS s FROM test_segment_open_profile_scoring
-                      WHERE content MATCH 'alpha' ORDER BY score() DESC LIMIT 20000) hits
-            """, true)
-            String profile = new ProfileAction(context).getProfileBySql(token, ["NumSegmentOpened"])
-            def opens = (profile =~ /NumSegmentOpened:\s*([0-9,]+)/).collect {
-                Long.parseLong(it[1].replace(",", ""))
+        // Fuzzy mode can disable cache insertion, but both queries must reuse collected segments.
+        setBeConfigTemporary([disable_segment_cache: false]) {
+            ["cold", "warm"].each { cache ->
+                String token = "scoring_opens_${UUID.randomUUID().toString().replace('-', '')}"
+                quickTest("${parallel ? 'parallel' : 'serial'}_${cache}", """
+                    SELECT /* ${token} */ count(*), min(s) > 0, min(s) = max(s)
+                    FROM (SELECT score() AS s FROM test_segment_open_profile_scoring
+                          WHERE content MATCH 'alpha' ORDER BY score() DESC LIMIT 20000) hits
+                """, true)
+                String profile = new ProfileAction(context).getProfileBySql(token, ["NumSegmentOpened"])
+                // Profile storage can append a second snapshot while the text is rendered.
+                // Count every scanner in one complete execution detail, not both copies.
+                def detail = (profile =~ /(?s)DetailProfile\([^\n]+\):\n(.*?)\nAppendix:/)
+                assertTrue(detail.find(), "missing detailed profile: ${profile}")
+                def opens = (detail.group(1) =~ /NumSegmentOpened:\s*([0-9,]+)/).collect {
+                    Long.parseLong(it[1].replace(",", ""))
+                }
+                assertFalse(opens.isEmpty(), "missing open counter: ${profile}")
+                long total = opens.sum() as long
+                logger.info("Scoring segment opens: parallel=${parallel}, cache=${cache}, opens=${total}")
+                // Three loaded segments are opened once by collection, then reused by all readers.
+                assertEquals(cache == "cold" ? 3L : 0L, total,
+                             "collection opens must be charged once, not lost or copied to every scanner: ${profile}")
             }
-            assertFalse(opens.isEmpty(), "missing open counter: ${profile}")
-            long total = opens.sum() as long
-            logger.info("Scoring segment opens: parallel=${parallel}, cache=${cache}, opens=${total}")
-            // Three loaded segments are opened once by collection, then reused by all readers.
-            assertEquals(cache == "cold" ? 3L : 0L, total,
-                         "collection opens must be charged once, not lost or copied to every scanner: ${profile}")
         }
     }
 }
