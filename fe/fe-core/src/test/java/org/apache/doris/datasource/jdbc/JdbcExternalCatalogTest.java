@@ -17,16 +17,23 @@
 
 package org.apache.doris.datasource.jdbc;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.JdbcResource;
+import org.apache.doris.catalog.ResourceMgr;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.CatalogFactory;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.nereids.trees.plans.commands.CreateCatalogCommand;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import org.junit.Assert;
 import org.junit.Before;
 import org.junit.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -80,6 +87,66 @@ public class JdbcExternalCatalogTest {
         Assert.assertThrows(RuntimeException.class,
                 () -> jdbcExternalCatalog.validatePropertiesBeforeUpdate(original, update));
         Assert.assertEquals(original, jdbcExternalCatalog.getProperties());
+    }
+
+    @Test
+    public void testMysqlCreatePreparesEffectiveUrl() throws DdlException {
+        String[] original = Config.jdbc_mysql_restricted_url_parameters;
+        try {
+            Config.jdbc_mysql_restricted_url_parameters = new String[] {"allowLoadLocalInfile", "socketTimeout"};
+            String alias = "jdbc." + JdbcResource.JDBC_URL;
+            String url = "jdbc:mysql://db.invalid/app?connectTimeout=1000#catalog-note";
+            String restricted = "jdbc:mysql://db.invalid/app?socketTimeout=2000";
+            Map<String, String> properties = new HashMap<>(ImmutableMap.of(
+                    "type", "jdbc", JdbcResource.JDBC_URL, url, alias, restricted));
+            CreateCatalogCommand create = new CreateCatalogCommand("jdbc_ctl", false, null, "", properties);
+
+            JdbcExternalCatalog catalog = (JdbcExternalCatalog) CatalogFactory.createFromCommand(2L, create);
+            String expected = "jdbc:mysql://db.invalid/app?allowLoadLocalInfile=false&connectTimeout=1000#catalog-note";
+            Assert.assertTrue(catalog.getJdbcUrl().startsWith(expected + "&"));
+            Assert.assertTrue(catalog.getJdbcUrl().contains("yearIsDateType=false"));
+            Assert.assertEquals(catalog.getJdbcUrl(), catalog.constructEditLog().getProps().get(JdbcResource.JDBC_URL));
+            Assert.assertEquals(url, properties.get(JdbcResource.JDBC_URL));
+
+            properties.remove(JdbcResource.JDBC_URL);
+            DdlException error = Assert.assertThrows(DdlException.class,
+                    () -> CatalogFactory.createFromCommand(2L, create));
+            Assert.assertEquals("MySQL jdbc_url disallows socketTimeout", error.getDetailMessage());
+
+            properties.put(alias, "jdbc:mysql://db.invalid/app");
+            JdbcExternalCatalog fromAlias = (JdbcExternalCatalog) CatalogFactory.createFromCommand(2L, create);
+            Assert.assertTrue(fromAlias.getJdbcUrl()
+                    .startsWith("jdbc:mysql://db.invalid/app?allowLoadLocalInfile=false&"));
+            Assert.assertFalse(fromAlias.getProperties().containsKey(alias));
+
+            Env env = Mockito.mock(Env.class);
+            ResourceMgr resourceMgr = Mockito.mock(ResourceMgr.class);
+            Mockito.when(env.getResourceMgr()).thenReturn(resourceMgr);
+            JdbcResource resource = new JdbcResource("legacy_jdbc");
+            Mockito.when(resourceMgr.getResource("legacy_jdbc")).thenReturn(resource);
+            try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+                mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+                CreateCatalogCommand fromResource =
+                        new CreateCatalogCommand("jdbc_ctl", false, "legacy_jdbc", "",
+                                ImmutableMap.of(alias, restricted));
+                DdlException legacyError = Assert.assertThrows(DdlException.class,
+                        () -> CatalogFactory.createFromCommand(2L, fromResource));
+                Assert.assertEquals("MySQL jdbc_url disallows socketTimeout", legacyError.getDetailMessage());
+            }
+        } finally {
+            Config.jdbc_mysql_restricted_url_parameters = original;
+        }
+    }
+
+    @Test
+    public void testMysqlAlterPreparesAliasWhenCanonicalUrlIsAbsent() throws DdlException {
+        String alias = "jdbc." + JdbcResource.JDBC_URL;
+        String url = "jdbc:mysql://db.invalid/app";
+        Map<String, String> updates = ImmutableMap.of(alias, url);
+        Assert.assertEquals(ImmutableMap.of(JdbcResource.JDBC_URL, url + "?allowLoadLocalInfile=false"),
+                JdbcExternalCatalog.prepareAlterUrlProperties(
+                        ImmutableMap.of(alias, "jdbc:mysql://db.invalid/old"), updates));
+        Assert.assertEquals(url, updates.get(alias));
     }
 
     @Test
