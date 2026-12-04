@@ -1923,6 +1923,12 @@ TEST(MetaServiceJobTest, StopTokenReplacesStaleStopToken) {
 }
 
 TEST(MetaServiceJobTest, DeleteBitmapUpdateLockCompatibilityTest) {
+    const auto original_white_list = config::delete_bitmap_lock_v2_white_list;
+    const bool original_random_version = config::use_delete_bitmap_lock_random_version;
+    DORIS_CLOUD_DEFER {
+        config::delete_bitmap_lock_v2_white_list = original_white_list;
+        config::use_delete_bitmap_lock_random_version = original_random_version;
+    };
     auto meta_service = get_meta_service();
     auto sp = SyncPoint::get_instance();
     DORIS_CLOUD_DEFER {
@@ -2137,75 +2143,55 @@ TEST(MetaServiceJobTest, DeleteBitmapUpdateLockCompatibilityTest) {
     int64_t table_id = 111;
     remove_delete_bitmap_lock(meta_service.get(), table_id);
 
-    // test compaction and schema change
-    std::set<std::tuple<int, int, int, int, MetaServiceCode>> use_versions = {
-            {1, 1, 1, 1, MetaServiceCode::OK},
-            {1, 1, 1, 2, MetaServiceCode::OK},
-            {1, 1, 2, 1, MetaServiceCode::OK},
-            {1, 1, 2, 2, MetaServiceCode::OK},
-            {1, 2, 1, 1, MetaServiceCode::LOCK_CONFLICT},
-            {1, 2, 1, 2, MetaServiceCode::LOCK_CONFLICT},
-            {1, 2, 2, 1, MetaServiceCode::OK},
-            {1, 2, 2, 2, MetaServiceCode::OK},
-            {2, 1, 1, 1, MetaServiceCode::OK},
-            {2, 1, 1, 2, MetaServiceCode::OK},
-            {2, 1, 2, 1, MetaServiceCode::OK},
-            {2, 1, 2, 2, MetaServiceCode::OK},
-            {2, 2, 1, 1, MetaServiceCode::LOCK_CONFLICT},
-            {2, 2, 1, 2, MetaServiceCode::LOCK_CONFLICT},
-            {2, 2, 2, 1, MetaServiceCode::OK},
-            {2, 2, 2, 2, MetaServiceCode::OK}};
-    for (auto& use_version : use_versions) {
-        int64_t version1 = std::get<0>(use_version);
-        int64_t version2 = std::get<1>(use_version);
-        int64_t version3 = std::get<2>(use_version);
-        int64_t version4 = std::get<3>(use_version);
-        LOG(INFO) << "version1=" << version1 << ", version2=" << version2
-                  << ", version3=" << version3 << ", version4=" << version4;
-
-        config::delete_bitmap_lock_v2_white_list = version1 == 1 ? "" : "*";
-        // 1. compaction1 get lock, but not commit job, the lock is timeout
-        auto tablet_id = 5;
-        auto new_tablet_id = 6;
-        test_start_compaction_job(table_id, 2, 3, tablet_id, TabletCompactionJobPB::BASE);
-        auto res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 12345, 1);
-        ASSERT_EQ(res_code, MetaServiceCode::OK);
-        sleep(2);
-        // 2. schema change1 get lock (commit; or timeout)
-        config::delete_bitmap_lock_v2_white_list = version2 == 1 ? "" : "*";
-        ASSERT_NO_FATAL_FAILURE(
-                create_tablet(meta_service.get(), table_id, 2, 3, new_tablet_id, true, true));
-        StartTabletJobResponse start_sc_res;
-        ASSERT_NO_FATAL_FAILURE(start_schema_change_job(meta_service.get(), table_id, 2, 3,
-                                                        tablet_id, new_tablet_id, "job1", "be1",
-                                                        start_sc_res));
-        res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, 12346);
-        ASSERT_EQ(res_code, MetaServiceCode::OK);
-        std::vector<doris::RowsetMetaCloudPB> output_rowsets;
-        for (int64_t i = 0; i < 5; ++i) {
-            output_rowsets.push_back(create_rowset(new_tablet_id, i + 2, i + 2));
-            CreateRowsetResponse create_rowset_response;
-            prepare_rowset(meta_service.get(), output_rowsets.back(), create_rowset_response);
-            ASSERT_EQ(create_rowset_response.status().code(), MetaServiceCode::OK) << i;
-            commit_rowset(meta_service.get(), output_rowsets.back(), create_rowset_response);
-            ASSERT_EQ(create_rowset_response.status().code(), MetaServiceCode::OK) << i;
+    // An expired compaction can be replaced by schema change under either protocol.
+    for (int compaction_version : {1, 2}) {
+        for (int schema_change_version : {1, 2}) {
+            SCOPED_TRACE(fmt::format("compaction={}, schema change={}", compaction_version,
+                                     schema_change_version));
+            config::delete_bitmap_lock_v2_white_list = compaction_version == 1 ? "" : "*";
+            // 1. compaction1 get lock, but not commit job, the lock is timeout
+            auto tablet_id = 5;
+            auto new_tablet_id = 6;
+            test_start_compaction_job(table_id, 2, 3, tablet_id, TabletCompactionJobPB::BASE);
+            auto res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 12345,
+                                                   1 - std::time(nullptr));
+            ASSERT_EQ(res_code, MetaServiceCode::OK);
+            // 2. Schema change acquires the lock and commits.
+            config::delete_bitmap_lock_v2_white_list = schema_change_version == 1 ? "" : "*";
+            ASSERT_NO_FATAL_FAILURE(
+                    create_tablet(meta_service.get(), table_id, 2, 3, new_tablet_id, true, true));
+            StartTabletJobResponse start_sc_res;
+            ASSERT_NO_FATAL_FAILURE(start_schema_change_job(meta_service.get(), table_id, 2, 3,
+                                                            tablet_id, new_tablet_id, "job1", "be1",
+                                                            start_sc_res));
+            res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, 12346);
+            ASSERT_EQ(res_code, MetaServiceCode::OK);
+            std::vector<doris::RowsetMetaCloudPB> output_rowsets;
+            for (int64_t i = 0; i < 5; ++i) {
+                output_rowsets.push_back(create_rowset(new_tablet_id, i + 2, i + 2));
+                CreateRowsetResponse create_rowset_response;
+                prepare_rowset(meta_service.get(), output_rowsets.back(), create_rowset_response);
+                ASSERT_EQ(create_rowset_response.status().code(), MetaServiceCode::OK) << i;
+                commit_rowset(meta_service.get(), output_rowsets.back(), create_rowset_response);
+                ASSERT_EQ(create_rowset_response.status().code(), MetaServiceCode::OK) << i;
+            }
+            FinishTabletJobResponse finish_sc_res;
+            finish_schema_change_job(meta_service.get(), tablet_id, new_tablet_id, "job1", "be1",
+                                     output_rowsets, finish_sc_res, 12346);
+            ASSERT_EQ(finish_sc_res.status().code(), MetaServiceCode::OK);
+            // 3. compaction2 get lock, compaction1 start commit
+            config::delete_bitmap_lock_v2_white_list = compaction_version == 1 ? "" : "*";
+            res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 12347);
+            ASSERT_EQ(res_code, MetaServiceCode::OK);
+            config::delete_bitmap_lock_v2_white_list = schema_change_version == 1 ? "" : "*";
+            test_commit_compaction_job(table_id, 2, 3, tablet_id, TabletCompactionJobPB::BASE);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED);
+            clear_rowsets(tablet_id);
+            clear_rowsets(new_tablet_id);
+            clear_tablets(table_id, 2, 3, tablet_id);
+            clear_tablets(table_id, 2, 3, new_tablet_id);
+            remove_delete_bitmap_lock(meta_service.get(), table_id);
         }
-        FinishTabletJobResponse finish_sc_res;
-        finish_schema_change_job(meta_service.get(), tablet_id, new_tablet_id, "job1", "be1",
-                                 output_rowsets, finish_sc_res, 12346);
-        ASSERT_EQ(finish_sc_res.status().code(), MetaServiceCode::OK);
-        // 3. compaction2 get lock, compaction1 start commit
-        config::delete_bitmap_lock_v2_white_list = version3 == 1 ? "" : "*";
-        res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 12347);
-        ASSERT_EQ(res_code, std::get<4>(use_version));
-        config::delete_bitmap_lock_v2_white_list = version4 == 1 ? "" : "*";
-        test_commit_compaction_job(table_id, 2, 3, tablet_id, TabletCompactionJobPB::BASE);
-        ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED);
-        clear_rowsets(tablet_id);
-        clear_rowsets(new_tablet_id);
-        clear_tablets(table_id, 2, 3, tablet_id);
-        clear_tablets(table_id, 2, 3, new_tablet_id);
-        remove_delete_bitmap_lock(meta_service.get(), table_id);
     }
 
     // case 1: lock key does not exist, get and remove load lock in new way, success
@@ -2250,11 +2236,11 @@ TEST(MetaServiceJobTest, DeleteBitmapUpdateLockCompatibilityTest) {
     config::delete_bitmap_lock_v2_white_list = "*";
     res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 222, -1);
     ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 5.3 compaction get lock in new way, failed
+    // 5.3 An empty V2 job prefix does not let a V1 target bypass the live load.
+    config::delete_bitmap_lock_v2_white_list = "";
     res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 111);
     ASSERT_EQ(res_code, MetaServiceCode::LOCK_CONFLICT);
-    // 5.4 load remove lock in old way, success
-    config::delete_bitmap_lock_v2_white_list = "";
+    // 5.4 The load can release under its recorded protocol.
     res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 222, -1);
     ASSERT_EQ(res_code, MetaServiceCode::OK);
 
@@ -2266,647 +2252,71 @@ TEST(MetaServiceJobTest, DeleteBitmapUpdateLockCompatibilityTest) {
     config::delete_bitmap_lock_v2_white_list = "";
     res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 222, -1);
     ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 6.3 compaction get lock in old way, failed
+    // 6.3 An active V1 load also blocks a V2 target.
+    config::delete_bitmap_lock_v2_white_list = "*";
     res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 111);
     ASSERT_EQ(res_code, MetaServiceCode::LOCK_CONFLICT);
-    // 6.4 load remove lock in new way, success
-    config::delete_bitmap_lock_v2_white_list = "*";
+    // 6.4 The load can release under its recorded protocol.
     res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 222, -1);
     ASSERT_EQ(res_code, MetaServiceCode::OK);
 
-    // case 7:
-    // 7.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 7.2 compaction get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 777);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 7.3 load get lock in new way
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 123, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_CONFLICT);
-    // 7.4 compaction update delete bitmap in old way failed, abort compaction job
-    config::delete_bitmap_lock_v2_white_list = "";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 777);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 777);
-    // 7.5 load get lock fail
-    std::string white_lists[] = {"", "*"};
-    for (auto& white_list : white_lists) {
-        config::delete_bitmap_lock_v2_white_list = white_list;
-        res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 123, -1);
-        ASSERT_EQ(res_code, MetaServiceCode::LOCK_CONFLICT);
-    }
+    const auto table_lock_key = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
+    const auto check_protocol = [&](DeleteBitmapLockProtocol expected) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::string value;
+        ASSERT_EQ(txn->get(table_lock_key, &value), TxnErrorCode::TXN_OK);
+        DeleteBitmapUpdateLockPB lock;
+        ASSERT_TRUE(lock.ParseFromString(value));
+        ASSERT_TRUE(lock.has_protocol_version());
+        ASSERT_EQ(lock.protocol_version(), expected);
+    };
 
-    // case 8:
-    // 8.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 8.2 compaction get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 888);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 8.3 load get lock in old way
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 124, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_CONFLICT);
-    // 8.4 compaction update delete bitmap in new way failed, abort compaction job
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 888);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 888);
-    // 8.5 load get lock success
-    for (auto& white_list : white_lists) {
-        config::delete_bitmap_lock_v2_white_list = white_list;
-        res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 123, -1);
-        ASSERT_EQ(res_code, MetaServiceCode::OK);
-    }
-
-    // case 9:
-    // 9.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 9.2 compaction1 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 901);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 9.3 compaction2 get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 902);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 902);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 902);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
-    // 9.4 load get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 199, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 199, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 9.5 compaction3 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 903);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 9.6 compaction1 update delete bitmap in new way failed, abort job
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 901);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 901);
-
-    // case 10:
-    // 10.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 10.2 compaction1 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1001);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 10.3 compaction2 get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1002);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1002);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1002);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
-    // 10.4 load get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 1910, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 1910, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 10.5 compaction3 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1003);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 10.6 compaction1 update delete bitmap in new way success, commit job failed
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1001);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1001);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED);
-
-    // case 11:
-    // 11.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 11.2 compaction1 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1101);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 11.3 compaction2 get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1102);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1102);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1102);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
-    // 11.4 sc get and remove lock in old way
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 11.5 compaction3 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1103);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 11.6 compaction1 update delete bitmap in new way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1101);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 1101);
-
-    // case 12:
-    // 12.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 12.2 compaction1 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1201);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 12.3 compaction2 get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1202);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1202);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1202);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
-    // 12.4 sc get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 12.5 compaction3 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1203);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 12.6 compaction1 update delete bitmap in new way success, commit job failed
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1201);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1201);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED);
-
-    // case 13:
-    // 13.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 13.2 compaction1 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1301);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 13.3 compaction2 get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1302);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1302);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1302);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
-    // 13.4 load get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 1390, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 1390, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 13.5 compaction3 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1303);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 13.6 compaction1 update delete bitmap in new way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1301);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 1301);
-
-    // case 14:
-    // 14.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 14.2 compaction1 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1401);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 14.3 compaction2 get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1402);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1402);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1402);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
-    // 14.4 load get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 1490, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 1490, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 14.5 compaction3 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1403);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 14.6 compaction1 update delete bitmap in old way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1401);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 1401);
-
-    // case 15:
-    // 15.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 15.2 compaction1 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1501);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 15.3 compaction2 get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1502);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1502);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1502);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
-    // 15.4 sc get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 15.5 compaction3 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1503);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 15.6 compaction1 update delete bitmap in old way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1501);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 1501);
-
-    // case 16:
-    // 16.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 16.2 compaction1 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1601);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 16.3 compaction2 get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1602);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1602);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 1602);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
-    // 16.4 sc get and remove lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 16.5 compaction3 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1603);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 16.6 compaction1 update delete bitmap in old way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1601);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 1601);
-
-    // case 17:
-    // 17.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 17.2 compaction1 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1701);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 17.3 load get and remove lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 1793, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 1793, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 17.4 compaction2 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1702);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 17.5 compaction1 update delete bitmap in new way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1701);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 1701);
-
-    // case 18:
-    // 18.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 18.2 compaction1 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1801);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 18.3 load get and remove lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 1893, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 1893, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 18.4 compaction2 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1802);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 18.5 compaction1 update delete bitmap in new way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1801);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 1801);
-
-    // case 19:
-    // 19.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 19.2 compaction1 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1901);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 19.3 sc get and remove lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 19.4 compaction2 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 1902);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 19.5 compaction1 update delete bitmap in new way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 1901);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 1901);
-
-    // case 20:
-    // 20.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 20.2 compaction1 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2001);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 20.3 sc get and remove lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, -1, 1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 20.4 compaction2 get lock in old way
-    sleep(2);
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2002);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 20.5 compaction1 update delete bitmap in new way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "*";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 2001);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 2001);
-
-    // case 21:
-    // 21.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 21.2 compaction1 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2101);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 21.3 load get and remove lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 2190, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 2190, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 21.4 compaction2 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2102);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 21.5 compaction1 update delete bitmap in old way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 2101);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 2101);
-
-    // case 22:
-    // 22.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 22.2 compaction1 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2201);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 22.3 load get and remove lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 2290, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 2290, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 22.4 compaction2 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2202);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 22.5 compaction1 update delete bitmap in old way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 2201);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 2201);
-
-    // case 23:
-    // 23.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 23.2 compaction1 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2301);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 23.3 sc get and remove lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 2390, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 2390, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 23.4 compaction2 get lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2302);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 23.5 compaction1 update delete bitmap in old way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 2301);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 2301);
-
-    // case 24:
-    // 24.1 lock key does not exist
-    remove_delete_bitmap_lock(meta_service.get(), table_id);
-    clear_rowsets(table_id);
-    // 24.2 compaction1 get lock in old way
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2401);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 24.3 sc get and remove lock in new way
-    config::delete_bitmap_lock_v2_white_list = "*";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, -1, 1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 24.4 compaction2 get lock in old way
-    sleep(2);
-    config::delete_bitmap_lock_v2_white_list = "";
-    res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2402);
-    ASSERT_EQ(res_code, MetaServiceCode::OK);
-    // 24.5 compaction1 update delete bitmap in old way failed, abort job
-    config::delete_bitmap_lock_v2_white_list = "";
-    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-    res_code = update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 2401);
-    ASSERT_EQ(res_code, MetaServiceCode::LOCK_EXPIRED);
-    test_abort_compaction_job(table_id, 2, 3, 5, 2401);
-
-    // fuzzy case 1:
-    // 1.1 lock key does not exist
-    // 1.2 compaction1 get lock in old way
-    // 1.3 sc、load、compaction get and remove lock in new or old way
-    // 1.4 compaction2 get lock in old way
-    // 1.5 if sc or load succeed，compaction1 remove lock in old way failed
-
-    // fuzzy case 2:
-    // 2.1 lock key does not exist
-    // 2.2 compaction1 get lock in new way
-    // 2.3 sc、load、compaction get and remove lock in new or old way
-    // 2.4 compaction2 get lock in new way
-    // 2.5 if sc or load succeed，compaction1 remove lock in new way failed
-    table_id = 222;
-    for (int i = 1; i <= 2; i++) {
-        std::string lock_version = "v1";
-        if (i == 1) {
-            lock_version = "v1";
-        } else {
-            lock_version = "v2";
-        }
-        // 1 lock key does not exist
-        remove_delete_bitmap_lock(meta_service.get(), table_id);
+    for (auto initial : {DeleteBitmapUpdateLockPB::V1, DeleteBitmapUpdateLockPB::V2}) {
+        const auto target = initial == DeleteBitmapUpdateLockPB::V1 ? DeleteBitmapUpdateLockPB::V2
+                                                                    : DeleteBitmapUpdateLockPB::V1;
+        SCOPED_TRACE(delete_bitmap_lock_protocol_name(initial));
         clear_rowsets(table_id);
-        // 2 compaction1 get lock in old/new way
-        if (lock_version == "v1") {
-            config::delete_bitmap_lock_v2_white_list = "";
-        } else {
-            config::delete_bitmap_lock_v2_white_list = "*";
-        }
-        res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2501);
-        ASSERT_EQ(res_code, MetaServiceCode::OK);
-        // 3 sc、load、compaction get and remove lock in new or old way
-        bool load_or_sc_succeed = false;
-        bool compaction_succeed = false;
-        std::srand(std::time(0));
-        for (int i = 0; i < 10; i++) {
-            int num = std::rand() % 3;
-            std::string use_version = (std::rand() % 2 == 0 ? "v2" : "v1");
-            if (use_version == "v1") {
-                config::delete_bitmap_lock_v2_white_list = "";
-            } else {
-                config::delete_bitmap_lock_v2_white_list = "*";
-            }
-            LOG(INFO) << "i=" << i << ",num=" << num << ",use_version=" << use_version;
-            switch (num) {
-            case 0: {
-                res_code = get_delete_bitmap_lock(meta_service.get(), table_id, 2590, -1);
-                if (res_code == MetaServiceCode::OK) {
-                    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, 2590, -1);
-                    if (res_code == MetaServiceCode::OK) {
-                        load_or_sc_succeed = true;
-                    }
-                }
-                LOG(INFO) << "i=" << i << ",load_or_sc_succeed=" << load_or_sc_succeed
-                          << ",compaction_succeed=" << compaction_succeed;
-                break;
-            }
-            case 1: {
-                res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -2, -1, 1);
-                if (res_code == MetaServiceCode::OK) {
-                    res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, -1);
-                    if (res_code == MetaServiceCode::OK) {
-                        load_or_sc_succeed = true;
-                    }
-                }
-                LOG(INFO) << "i=" << i << ",load_or_sc_succeed=" << load_or_sc_succeed
-                          << ",compaction_succeed=" << compaction_succeed;
-                sleep(2);
-                break;
-            }
-            case 2: {
-                res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 6600 + i);
-                if (res_code == MetaServiceCode::OK) {
-                    test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-                    res_code =
-                            update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 6600 + i);
-                    if (res.status().code() == MetaServiceCode::OK) {
-                        test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE,
-                                                   6600 + i);
-                        if (res.status().code() == MetaServiceCode::OK) {
-                            compaction_succeed = true;
-                        }
-                    }
-                }
-                LOG(INFO) << "i=" << i << ",load_or_sc_succeed=" << load_or_sc_succeed
-                          << ",compaction_succeed=" << compaction_succeed;
-                break;
-            }
-            }
-        }
-        // 4 compaction2 get lock in old/new way
-        if (lock_version == "v1") {
-            config::delete_bitmap_lock_v2_white_list = "";
-        } else {
-            config::delete_bitmap_lock_v2_white_list = "*";
-        }
-        res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2502);
-        ASSERT_EQ(res_code, MetaServiceCode::OK);
-        // 5 if sc or load succeed，compaction1 remove lock in old/new way failed
-        if (lock_version == "v1") {
-            config::delete_bitmap_lock_v2_white_list = "";
-        } else {
-            config::delete_bitmap_lock_v2_white_list = "*";
-        }
+        config::delete_bitmap_lock_v2_white_list =
+                initial == DeleteBitmapUpdateLockPB::V2 ? "*" : "";
+        ASSERT_EQ(get_delete_bitmap_lock(meta_service.get(), table_id, -1, 701),
+                  MetaServiceCode::OK);
+        ASSERT_NO_FATAL_FAILURE(check_protocol(initial));
+
+        // A compaction can join the old group while load and schema change must wait.
+        config::delete_bitmap_lock_v2_white_list =
+                target == DeleteBitmapUpdateLockPB::V2 ? "*" : "";
+        ASSERT_EQ(get_delete_bitmap_lock(meta_service.get(), table_id, -1, 702),
+                  MetaServiceCode::OK);
+        ASSERT_NO_FATAL_FAILURE(check_protocol(initial));
+        ASSERT_EQ(get_delete_bitmap_lock(meta_service.get(), table_id, 790, -1),
+                  MetaServiceCode::LOCK_CONFLICT);
+        ASSERT_EQ(get_delete_bitmap_lock(meta_service.get(), table_id, -2, 799),
+                  MetaServiceCode::LOCK_CONFLICT);
+
         test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
-        test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 2501);
-        if (load_or_sc_succeed) {
-            ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED);
-        }
+        ASSERT_EQ(update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 702),
+                  MetaServiceCode::OK);
+        test_commit_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE, 702);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().msg();
+        ASSERT_NO_FATAL_FAILURE(check_protocol(initial));
+        ASSERT_EQ(get_delete_bitmap_lock(meta_service.get(), table_id, 790, -1),
+                  MetaServiceCode::LOCK_CONFLICT);
+
+        test_start_compaction_job(table_id, 2, 3, 5, TabletCompactionJobPB::BASE);
+        ASSERT_EQ(update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 701),
+                  MetaServiceCode::OK);
+        test_abort_compaction_job(table_id, 2, 3, 5, 701);
+        ASSERT_EQ(get_delete_bitmap_lock(meta_service.get(), table_id, 790, -1),
+                  MetaServiceCode::OK);
+        ASSERT_NO_FATAL_FAILURE(check_protocol(target));
+        ASSERT_EQ(update_delete_bitmap(meta_service.get(), table_id, 3, 5, -1, 701),
+                  MetaServiceCode::LOCK_EXPIRED);
+        ASSERT_EQ(remove_delete_bitmap_lock(meta_service.get(), table_id, -1, 701),
+                  MetaServiceCode::OK);
+        ASSERT_NO_FATAL_FAILURE(check_protocol(target));
+        ASSERT_EQ(remove_delete_bitmap_lock(meta_service.get(), table_id, 790, -1),
+                  MetaServiceCode::OK);
     }
 
     //white list test
@@ -3709,7 +3119,7 @@ void testCompactionJobWithMoWTest(int lock_version) {
     remove_delete_bitmap_lock(meta_service.get(), 2);
     test_start_compaction_job(1, 2, 3, 4, TabletCompactionJobPB::CUMULATIVE);
     test_commit_compaction_job(1, 2, 3, 4, TabletCompactionJobPB::CUMULATIVE);
-    ASSERT_EQ(res.status().code(), MetaServiceCode::KV_TXN_GET_ERR);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED);
     clear_rowsets(4);
 
     auto res_code = get_delete_bitmap_lock(meta_service.get(), 1, 1, 1);
@@ -4215,7 +3625,7 @@ void testSchemaChangeJobWithMoWTest(int lock_version) {
         FinishTabletJobResponse res;
         finish_schema_change_job(meta_service.get(), tablet_id, new_tablet_id, "job1", "be1",
                                  output_rowsets, res);
-        ASSERT_EQ(res.status().code(), MetaServiceCode::KV_TXN_GET_ERR);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED);
         res.Clear();
 
         auto res_code = get_delete_bitmap_lock(meta_service.get(), table_id, -1, 2345);
@@ -4274,8 +3684,7 @@ void testSchemaChangeJobWithMoWTest(int lock_version) {
                                  output_rowsets, res);
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
         res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, 12345);
-        ASSERT_EQ(res_code,
-                  lock_version == 1 ? MetaServiceCode::LOCK_EXPIRED : MetaServiceCode::OK);
+        ASSERT_EQ(res_code, MetaServiceCode::OK);
         res.Clear();
 
         // pending delete bitmap key on new tablet should be removed after schema change job finishes
@@ -4309,8 +3718,9 @@ void testSchemaChangeJobWithMoWTest(int lock_version) {
                                  output_rowsets, res);
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
         res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, 12345);
-        ASSERT_EQ(res_code,
-                  lock_version == 1 ? MetaServiceCode::LOCK_EXPIRED : MetaServiceCode::OK);
+        ASSERT_EQ(res_code, MetaServiceCode::OK);
+        ASSERT_EQ(get_delete_bitmap_lock(meta_service.get(), table_id, 123, -1),
+                  MetaServiceCode::LOCK_CONFLICT);
         res_code = remove_delete_bitmap_lock(meta_service.get(), table_id, -2, 12346);
         ASSERT_EQ(res_code, MetaServiceCode::OK);
         res.Clear();

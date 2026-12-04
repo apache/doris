@@ -461,6 +461,108 @@ TEST_P(LargeDeleteBitmapTest, LockLossStopsFragmentsAndShorterRetryCleansTail) {
     check_value(shorter);
 }
 
+TEST_P(LargeDeleteBitmapTest, DeleteBitmapLockProtocolSwitchConflict) {
+    if (!GetParam()) {
+        GTEST_SKIP() << "MemTxnKv does not detect insertions into an empty range read";
+    }
+    const auto& kv = kv_;
+    const auto& instance_id = instance_id_;
+    for (bool switch_first : {false, true}) {
+        SCOPED_TRACE(switch_first);
+        const int64_t table_id = switch_first ? 1001 : 1002;
+        const auto table_lock = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
+        std::unique_ptr<Transaction> setup;
+        ASSERT_EQ(kv->create_txn(&setup), TxnErrorCode::TXN_OK);
+        DeleteBitmapUpdateLockPB drained;
+        drained.set_lock_id(COMPACTION_DELETE_BITMAP_LOCK_ID);
+        drained.set_protocol_version(DeleteBitmapUpdateLockPB::V2);
+        setup->put(table_lock, drained.SerializeAsString());
+        ASSERT_EQ(setup->commit(), TxnErrorCode::TXN_OK);
+
+        auto request = [&](int64_t initiator) {
+            GetDeleteBitmapUpdateLockRequest req;
+            req.set_table_id(table_id);
+            req.set_lock_id(COMPACTION_DELETE_BITMAP_LOCK_ID);
+            req.set_initiator(initiator);
+            req.set_expiration(120);
+            return req;
+        };
+        const auto switch_request = request(1);
+        const auto join_request = request(2);
+        std::unique_ptr<Transaction> switch_txn;
+        std::unique_ptr<Transaction> join_txn;
+        ASSERT_EQ(kv->create_txn(&switch_txn), TxnErrorCode::TXN_OK);
+        ASSERT_EQ(kv->create_txn(&join_txn), TxnErrorCode::TXN_OK);
+
+        DeleteBitmapLockProtocol granted;
+        bool new_group = false;
+        std::string msg;
+        // Stage both grants before committing either transaction.
+        ASSERT_EQ(acquire_delete_bitmap_lock(*switch_txn, instance_id, switch_request,
+                                             DeleteBitmapUpdateLockPB::V1, granted, new_group, msg),
+                  MetaServiceCode::OK)
+                << msg;
+        ASSERT_EQ(granted, DeleteBitmapUpdateLockPB::V1);
+        ASSERT_EQ(acquire_delete_bitmap_lock(*join_txn, instance_id, join_request,
+                                             DeleteBitmapUpdateLockPB::V2, granted, new_group, msg),
+                  MetaServiceCode::OK)
+                << msg;
+        ASSERT_EQ(granted, DeleteBitmapUpdateLockPB::V2);
+        ASSERT_FALSE(new_group);
+        EXPECT_EQ(join_txn->num_put_keys(), 1);
+
+        auto& winner = switch_first ? switch_txn : join_txn;
+        auto& loser = switch_first ? join_txn : switch_txn;
+        ASSERT_EQ(winner->commit(), TxnErrorCode::TXN_OK);
+        ASSERT_EQ(loser->commit(), TxnErrorCode::TXN_CONFLICT);
+        ASSERT_EQ(kv->create_txn(&loser), TxnErrorCode::TXN_OK);
+        ASSERT_EQ(
+                acquire_delete_bitmap_lock(
+                        *loser, instance_id, switch_first ? join_request : switch_request,
+                        switch_first ? DeleteBitmapUpdateLockPB::V2 : DeleteBitmapUpdateLockPB::V1,
+                        granted, new_group, msg),
+                MetaServiceCode::OK)
+                << msg;
+        ASSERT_EQ(granted,
+                  switch_first ? DeleteBitmapUpdateLockPB::V1 : DeleteBitmapUpdateLockPB::V2);
+        ASSERT_EQ(loser->commit(), TxnErrorCode::TXN_OK);
+    }
+}
+
+TEST_P(LargeDeleteBitmapTest, ProtocolSwitchStopsFragmentsUnderReacquiredLock) {
+    const auto original_white_list = config::delete_bitmap_lock_v2_white_list;
+    DORIS_CLOUD_DEFER {
+        config::delete_bitmap_lock_v2_white_list = original_white_list;
+    };
+    config::delete_bitmap_lock_v2_white_list = "";
+    constexpr int64_t lock_id = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    ASSERT_NO_FATAL_FAILURE(lock(lock_id));
+    size_t commits = 0;
+    bool switched = false;
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("update_delete_bitmap:commit:err", [&](auto&&) {
+        if (++commits != 2) {
+            return;
+        }
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(kv_->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::string msg;
+        ASSERT_EQ(release_delete_bitmap_lock(*txn, instance_id_, 100, lock_id, 103, msg),
+                  MetaServiceCode::OK);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        config::delete_bitmap_lock_v2_white_list = "*";
+        ASSERT_NO_FATAL_FAILURE(lock(lock_id));
+        switched = true;
+    });
+    sp->enable_processing();
+    auto res = update(request(large_value(), lock_id));
+    ASSERT_TRUE(switched);
+    ASSERT_EQ(res.status().code(), MetaServiceCode::LOCK_EXPIRED) << res.status().msg();
+    EXPECT_EQ(res.status().msg(), "delete bitmap lock protocol changed");
+    EXPECT_EQ(commits, 2);
+}
+
 TEST_P(LargeDeleteBitmapTest, ExplicitSubTransactionPreservesEarlierBitmaps) {
     lock();
     auto value = large_value();

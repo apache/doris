@@ -2193,9 +2193,16 @@ message PendingDeleteBitmapPB {
 }
 
 message DeleteBitmapUpdateLockPB {
+    enum ProtocolVersion {
+        V1 = 0;
+        V2 = 1;
+    }
+
     optional int64 lock_id = 1;
     optional int64 expiration = 2;
     repeated int64 initiators = 3;
+    // Absent on locks written before protocol selection was persisted.
+    optional ProtocolVersion protocol_version = 4;
 }
 
 message MowTabletJobPB {
