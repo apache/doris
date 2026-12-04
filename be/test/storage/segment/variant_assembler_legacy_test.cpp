@@ -1315,6 +1315,53 @@ TEST(VariantAssemblerLegacyTest, DepthBoundaries) {
     }
 }
 
+void check_legacy_date_calendar(const std::string& cell, int32_t expected_day,
+                                std::string_view expected_json) {
+    const auto text = string_storage_cell("text");
+    const std::array<StringRef, 2> cells {StringRef(cell), StringRef(text)};
+    const std::array<uint8_t, 2> masks {0, 0};
+    // Homogeneous projection and heterogeneous fallback must encode the same DATE ordinal.
+    for (const size_t count : {1, 2}) {
+        ColumnNullable::MutablePtr output;
+        ASSERT_TRUE(decode_v1_storage_cells(std::span(cells).first(count),
+                                            std::span(masks).first(count),
+                                            std::span(masks).first(count), &output)
+                            .ok());
+        auto& variants = assembled_values(output);
+        EXPECT_EQ(variants.is_typed(), count == 1);
+        EXPECT_EQ(json_at(variants, 0), expected_json);
+        const auto value = variants.get_value_ref(0);
+        ASSERT_EQ(value.primitive_id(), VariantPrimitiveId::DATE);
+        EXPECT_EQ(value.get_date(), expected_day);
+    }
+    VariantAssemblerOptions options;
+    options.storage_map_kind = StorageMapKind::SPARSE;
+    auto assembler = create_assembler(std::move(options));
+    auto storage = map_column({{"d", cell}});
+    VariantAssemblerBatchView batch;
+    batch.num_rows = 1;
+    batch.storage_map = storage.get();
+    ColumnNullable::MutablePtr output;
+    ASSERT_TRUE(assembler->assemble(batch, &output).ok());
+    EXPECT_EQ(json_at(assembled_values(output), 0), "{\"d\":" + std::string(expected_json) + "}");
+}
+
+TEST(VariantAssemblerLegacyTest, DateStorageCellsAgreeAcrossTypedGenericAndSparsePaths) {
+    const std::array<uint32_t, 4> packed {33, 92, 97, (1970U << 9U) | 33U};
+    const std::array<int32_t, 4> days {-719528, -719470, -719468, 0};
+    const std::array<std::string_view, 4> json {R"("0000-01-01")", R"("0000-02-28")",
+                                                R"("0000-03-01")", R"("1970-01-01")"};
+    for (size_t row = 0; row < packed.size(); ++row) {
+        SCOPED_TRACE(row);
+        const auto cell =
+                fixed_storage_cell<UInt32>(FieldType::OLAP_FIELD_TYPE_DATEV2, packed[row]);
+        ASSERT_NO_FATAL_FAILURE(check_legacy_date_calendar(cell, days[row], json[row]));
+        const auto legacy = VecDateTimeValue::create_from_olap_date(packed[row]);
+        const auto legacy_cell = fixed_storage_cell(FieldType::OLAP_FIELD_TYPE_DATE, legacy);
+        ASSERT_NO_FATAL_FAILURE(check_legacy_date_calendar(legacy_cell, days[row], json[row]));
+    }
+}
+
 TEST(VariantAssemblerLegacyTest, UuidStorageCellRetainsNativeIdentity) {
     UUIDValueType value;
     ASSERT_TRUE(UUIDValue::from_string(value, "00112233-4455-6677-8899-aabbccddeeff"));

@@ -1994,6 +1994,21 @@ bool set_native_page_boolean_min_max(const tparquet::ColumnIndex& column_index,
     return true;
 }
 
+bool date_all_null_page_is_contradictory(const tparquet::ColumnIndex& column_index,
+                                         const ParquetColumnSchema& column_schema, size_t page_idx,
+                                         int64_t page_rows) {
+    if (remove_nullable(column_schema.type)->get_primitive_type() != TYPE_DATEV2) {
+        return false;
+    }
+    // An all-NULL DATE proof cannot also carry non-null bounds, nor can a required
+    // leaf contain NULLs. Otherwise COUNT or IS NOT NULL can skip an invalid payload.
+    const bool has_bounds = (page_idx < column_index.min_values.size() &&
+                             !column_index.min_values[page_idx].empty()) ||
+                            (page_idx < column_index.max_values.size() &&
+                             !column_index.max_values[page_idx].empty());
+    return has_bounds || (page_rows > 0 && column_schema.max_definition_level == 0);
+}
+
 bool build_native_page_statistics(const tparquet::ColumnIndex& column_index,
                                   const ParquetColumnSchema& column_schema, size_t page_idx,
                                   int64_t page_rows, ParquetColumnStatistics* page_statistics,
@@ -2012,16 +2027,9 @@ bool build_native_page_statistics(const tparquet::ColumnIndex& column_index,
         // metadata must disable pruning instead of turning a partial span into an all-null proof.
         return false;
     }
-    if (all_null && remove_nullable(column_schema.type)->get_primitive_type() == TYPE_DATEV2) {
-        // An all-NULL DATE proof cannot also carry non-null bounds, nor can a required
-        // leaf contain NULLs. Otherwise COUNT or IS NOT NULL can skip an invalid payload.
-        const bool has_bounds = (page_idx < column_index.min_values.size() &&
-                                 !column_index.min_values[page_idx].empty()) ||
-                                (page_idx < column_index.max_values.size() &&
-                                 !column_index.max_values[page_idx].empty());
-        if (has_bounds || (page_rows > 0 && column_schema.max_definition_level == 0)) {
-            return false;
-        }
+    if (all_null &&
+        date_all_null_page_is_contradictory(column_index, column_schema, page_idx, page_rows)) {
+        return false;
     }
     page_statistics->has_null_count = null_count_trusted;
     page_statistics->has_null = !null_count_trusted || null_count > 0;
