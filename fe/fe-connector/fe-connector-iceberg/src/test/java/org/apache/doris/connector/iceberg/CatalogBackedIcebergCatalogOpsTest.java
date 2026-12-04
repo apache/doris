@@ -56,6 +56,11 @@ public class CatalogBackedIcebergCatalogOpsTest {
                 catalog, restFlavor, nestedNamespaceEnabled, viewEnabled, externalCatalogName);
     }
 
+    private static IcebergCatalogOps dottedRestOps(Catalog catalog, boolean nested, String root) {
+        return new CatalogBackedIcebergCatalogOps(catalog, null, true, nested, true, Optional.of(root),
+                RestListQueryCatalog.DOTTED_SEPARATOR, true, table -> () -> { });
+    }
+
     // ---------------------------------------------------------------------
     // listDatabaseNames — nested-namespace recursion (G3)
     // ---------------------------------------------------------------------
@@ -531,11 +536,12 @@ public class CatalogBackedIcebergCatalogOpsTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void nestedDatabaseOpsUseExactNamespacePathsWithDottedRestListSeparator(boolean canonicalExists) {
-        FailingNamespaceCatalog catalog = new DottedListQueryCatalog();
+        FailingNamespaceCatalog catalog = new RestListQueryCatalog();
         Namespace literal = Namespace.of("root", "r.s");
         Namespace literalChild = Namespace.of("root", "r.s", "t");
         Namespace exact = Namespace.of("root", "r", "s");
         Namespace deep = Namespace.of("root", "r", "s", "t", "u");
+        Namespace healthy = Namespace.of("root", "r", "s", "healthy");
         catalog.addNamespace(Namespace.of("root"));
         catalog.addNamespace(Namespace.of("root", "r"));
         catalog.addNamespace(literal);
@@ -545,14 +551,17 @@ public class CatalogBackedIcebergCatalogOpsTest {
             catalog.addNamespace(exact);
             catalog.addNamespace(Namespace.of("root", "r", "s", "t"));
             catalog.addNamespace(deep);
+            catalog.addNamespace(healthy);
             Assertions.assertFalse(catalog.listNamespaces(literal).contains(literalChild));
         } else {
             // The literal namespace is live, but the query parameter addresses the missing split parent.
             Assertions.assertThrows(NoSuchNamespaceException.class, () -> catalog.listNamespaces(literal));
         }
         Assertions.assertTrue(catalog.namespaceExists(literal));
-        IcebergCatalogOps ops = ops(catalog, true, true, true, Optional.of("root"));
+        IcebergCatalogOps ops = dottedRestOps(catalog, true, "root");
 
+        Assertions.assertEquals(canonicalExists ? Arrays.asList("root.r", healthy.toString())
+                : Collections.singletonList("root.r"), ops.listDatabaseNames());
         for (Namespace target : Arrays.asList(exact, deep)) {
             String dbName = target.toString();
             Assertions.assertFalse(ops.databaseExists(dbName));
@@ -650,8 +659,8 @@ public class CatalogBackedIcebergCatalogOpsTest {
     }
 
     @Test
-    public void nestedDatabaseCreateWithoutExactEndpointIgnoresLossyListChildren() {
-        FailingNamespaceCatalog catalog = new DottedListQueryCatalog();
+    public void nestedDatabaseCreateWithoutExactEndpointRejectsLossyListChildren() {
+        FailingNamespaceCatalog catalog = new RestListQueryCatalog();
         catalog.exactNamespaceSupported = false;
         Namespace literal = Namespace.of("root", "r.s");
         Namespace splitChild = Namespace.of("root", "r", "s", "sibling");
@@ -660,11 +669,80 @@ public class CatalogBackedIcebergCatalogOpsTest {
             catalog.addNamespace(namespace);
         }
         Assertions.assertEquals(Collections.singletonList(splitChild), catalog.listNamespaces(literal));
-        IcebergCatalogOps ops = ops(catalog, true, true, true, Optional.of("root"));
+        IcebergCatalogOps ops = dottedRestOps(catalog, true, "root");
 
         Namespace unique = Namespace.of("root", "r", "s", "s");
-        ops.createDatabase(unique.toString(), Collections.emptyMap());
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.createDatabase(unique.toString(), Collections.emptyMap()));
+        Assertions.assertTrue(catalog.createdNamespaces.isEmpty());
+    }
 
+    @Test
+    public void nestedDatabaseCreateRejectsUnverifiableAliasBehindLossyList() {
+        FailingNamespaceCatalog catalog = new RestListQueryCatalog();
+        catalog.exactNamespaceSupported = false;
+        for (Namespace namespace : Arrays.asList(Namespace.of("root"), Namespace.of("root", "r"),
+                Namespace.of("root", "r", "s"), Namespace.of("root", "r.s"), Namespace.of("root", "r.s", "t"))) {
+            catalog.addNamespace(namespace);
+        }
+        IcebergCatalogOps ops = dottedRestOps(catalog, true, "root");
+
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.createDatabase("root.r.s.t", Collections.emptyMap()));
+        Assertions.assertTrue(catalog.createdNamespaces.isEmpty());
+    }
+
+    @Test
+    public void nestedDatabaseCreateUsesExactPathsWhenAnIntermediateLevelContainsTheSeparator() {
+        String separator = "%2D";
+        FailingNamespaceCatalog catalog = new RestListQueryCatalog(separator);
+        Namespace parent = Namespace.of("root", "a-b");
+        Namespace alias = Namespace.of("root", "a-b", "c.d");
+        for (Namespace namespace : Arrays.asList(Namespace.of("root"), parent, alias)) {
+            catalog.addNamespace(namespace);
+        }
+        Assertions.assertThrows(NoSuchNamespaceException.class, () -> catalog.listNamespaces(parent));
+        Assertions.assertTrue(catalog.namespaceExists(alias));
+        IcebergCatalogOps ops = new CatalogBackedIcebergCatalogOps(catalog, null, true, true, true,
+                Optional.of("root"), separator, true, table -> () -> { });
+
+        Assertions.assertEquals(Collections.singletonList("root.a-b"), ops.listDatabaseNames());
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.createDatabase("root.a-b.c.d", Collections.emptyMap()));
+        Assertions.assertTrue(catalog.createdNamespaces.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void databaseDiscoveryRejectsRootThatCannotRoundTripThroughRestList(boolean nested) {
+        FailingNamespaceCatalog catalog = new RestListQueryCatalog();
+        catalog.addNamespace(Namespace.of("r.s"));
+        catalog.addNamespace(Namespace.of("r", "s"));
+        catalog.addNamespace(Namespace.of("r", "s", "wrong"));
+        IcebergCatalogOps ops = dottedRestOps(catalog, nested, "r.s");
+
+        DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                ops::listDatabaseNames);
+        Assertions.assertTrue(failure.getMessage().contains("cannot address configured root namespace [r.s]"));
+    }
+
+    @Test
+    public void nestedDatabaseCreateCanUseExactPathsWhenRootListingIsForbidden() {
+        FailingNamespaceCatalog catalog = new FailingNamespaceCatalog();
+        Namespace root = Namespace.of("root");
+        catalog.addNamespace(root);
+        catalog.addNamespace(Namespace.of("root", "r"));
+        catalog.failures.put(root, new ForbiddenException("Cannot list the configured root"));
+        IcebergCatalogOps ops = ops(catalog, true, true, true, Optional.of("root"));
+
+        Namespace unique = Namespace.of("root", "r", "unique");
+        ops.createDatabase(unique.toString(), Collections.emptyMap());
+        catalog.addNamespace(Namespace.of("root", "r.s"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.createDatabase("root.r.s", Collections.emptyMap()));
+        catalog.exactNamespaceSupported = false;
+        Assertions.assertThrows(UnsupportedOperationException.class,
+                () -> ops.createDatabase("root.r.other", Collections.emptyMap()));
         Assertions.assertEquals(Collections.singletonList(unique), catalog.createdNamespaces);
     }
 
@@ -697,7 +775,7 @@ public class CatalogBackedIcebergCatalogOpsTest {
 
     @Test
     public void nestedDatabaseOpsSkipDroppedDottedAliasAndUnrelatedBranches() {
-        FailingNamespaceCatalog catalog = new DottedListQueryCatalog();
+        FailingNamespaceCatalog catalog = new RestListQueryCatalog();
         Namespace root = Namespace.of("root");
         Namespace parent = Namespace.of("root", "r");
         Namespace literal = Namespace.of("root", "r.s");
@@ -759,8 +837,6 @@ public class CatalogBackedIcebergCatalogOpsTest {
 
         Assertions.assertSame(failure, Assertions.assertThrows(ForbiddenException.class,
                 () -> ops.databaseExists(canonical.toString())));
-        Assertions.assertSame(failure, Assertions.assertThrows(ForbiddenException.class,
-                () -> ops.createDatabase(canonical.toString(), Collections.emptyMap())));
         Assertions.assertTrue(catalog.createdNamespaces.isEmpty());
     }
 
@@ -820,13 +896,22 @@ public class CatalogBackedIcebergCatalogOpsTest {
         }
     }
 
-    private static class DottedListQueryCatalog extends FailingNamespaceCatalog {
-        private static final String SEPARATOR = "%2E";
+    private static class RestListQueryCatalog extends FailingNamespaceCatalog {
+        private static final String DOTTED_SEPARATOR = "%2E";
+        private final String separator;
+
+        private RestListQueryCatalog() {
+            this(DOTTED_SEPARATOR);
+        }
+
+        private RestListQueryCatalog(String separator) {
+            this.separator = separator;
+        }
 
         @Override
         public List<Namespace> listNamespaces(Namespace namespace) {
-            String query = RESTUtil.namespaceToQueryParam(namespace, SEPARATOR);
-            Namespace parent = RESTUtil.namespaceFromQueryParam(query, SEPARATOR);
+            String query = RESTUtil.namespaceToQueryParam(namespace, separator);
+            Namespace parent = RESTUtil.namespaceFromQueryParam(query, separator);
             if (!existingNamespaces.contains(parent)) {
                 throw new NoSuchNamespaceException("Missing REST LIST parent: %s", parent);
             }
@@ -835,8 +920,8 @@ public class CatalogBackedIcebergCatalogOpsTest {
 
         @Override
         public boolean namespaceExists(Namespace namespace) {
-            String path = RESTUtil.encodeNamespaceAsPathSegment(namespace, SEPARATOR);
-            return super.namespaceExists(RESTUtil.decodeNamespaceAsPathSegment(path, SEPARATOR));
+            String path = RESTUtil.encodeNamespaceAsPathSegment(namespace, separator);
+            return super.namespaceExists(RESTUtil.decodeNamespaceAsPathSegment(path, separator));
         }
     }
 }

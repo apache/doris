@@ -27,22 +27,29 @@ import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
+import com.sun.net.httpserver.HttpServer;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.rest.Endpoint;
+import org.apache.iceberg.rest.responses.ConfigResponse;
+import org.apache.iceberg.rest.responses.ConfigResponseParser;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 /**
@@ -52,6 +59,72 @@ import java.util.function.Function;
  * No Mockito — the {@link RecordingConnectorContext} fail-loud fake is used.
  */
 public class IcebergConnectorTest {
+
+    @Test
+    public void rootedRestDiscoveryUsesServerNamespaceSeparator() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        registerRestConfig(server, ConfigResponse.builder().withOverride("namespace-separator", "%2E").build());
+        server.start();
+        try (IcebergConnector connector = rootedRestConnector(server, "r.s", false)) {
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                    () -> connector.getMetadata(null).listDatabaseNames(null));
+            Assertions.assertTrue(failure.getMessage().contains("cannot address configured root namespace [r.s]"),
+                    failure::getMessage);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    public void rootedRestCreateProbesExactAliasWhenListEndpointIsOmitted() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        registerRestConfig(server, ConfigResponse.builder()
+                .withEndpoints(List.of(Endpoint.V1_NAMESPACE_EXISTS, Endpoint.V1_CREATE_NAMESPACE)).build());
+        AtomicInteger writes = new AtomicInteger();
+        server.createContext("/v1/namespaces", exchange -> {
+            try {
+                if ("POST".equals(exchange.getRequestMethod())) {
+                    writes.incrementAndGet();
+                    exchange.sendResponseHeaders(500, -1);
+                } else if ("HEAD".equals(exchange.getRequestMethod())
+                        && "/v1/namespaces/root%1Fr.s".equals(exchange.getRequestURI().getRawPath())) {
+                    exchange.sendResponseHeaders(200, -1);
+                } else {
+                    exchange.sendResponseHeaders(404, -1);
+                }
+            } finally {
+                exchange.close();
+            }
+        });
+        server.start();
+        try (IcebergConnector connector = rootedRestConnector(server, "root", true)) {
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> connector.getMetadata(null).createDatabase(null, "root.r.s", Collections.emptyMap()));
+            Assertions.assertTrue(failure.getMessage().contains("Iceberg database 'root.r.s' is ambiguous"),
+                    failure::getMessage);
+            Assertions.assertEquals(0, writes.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static void registerRestConfig(HttpServer server, ConfigResponse config) {
+        byte[] response = ConfigResponseParser.toJson(config).getBytes(StandardCharsets.UTF_8);
+        server.createContext("/v1/config", exchange -> {
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, response.length);
+            try (var output = exchange.getResponseBody()) {
+                output.write(response);
+            }
+        });
+    }
+
+    private static IcebergConnector rootedRestConnector(HttpServer server, String root, boolean formatFenceEnabled) {
+        return new IcebergConnector(Map.of("iceberg.catalog.type", "rest", "rest.auth.type", "none",
+                "iceberg.rest.nested-namespace-enabled", "true", "external_catalog.name", root,
+                "iceberg.rest.enable-format-version-fence", Boolean.toString(formatFenceEnabled),
+                "uri", "http://127.0.0.1:" + server.getAddress().getPort()), new RecordingConnectorContext());
+    }
 
     @Test
     public void s3TablesWithoutStorageOrRegionFailsLoud() {
