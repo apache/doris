@@ -48,6 +48,8 @@ import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.properties.RustStorageProperties;
+import org.apache.doris.filesystem.spi.StoragePropertyLayers;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.fs.SpiSwitchingFileSystem;
 import org.apache.doris.kerberos.ExecutionAuthenticator;
@@ -429,6 +431,24 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
             return Collections.emptyList();
         }
         return FileSystemFactory.bindAllStorageProperties(rawCatalogProps);
+    }
+
+    @Override
+    public Map<String, String> getRustStorageOptions(String location, Map<String, String> tableOptions,
+            Map<String, String> credentials) {
+        Map<String, String> catalog = rawStoragePropsSupplier.get();
+        catalog = catalog == null ? Collections.emptyMap() : catalog;
+        List<org.apache.doris.filesystem.properties.StorageProperties> schemas =
+                FileSystemFactory.bindAllStorageProperties(catalog);
+        if (schemas.isEmpty()) {
+            Map<String, String> candidates = new HashMap<>(tableOptions);
+            candidates.putAll(credentials);
+            schemas = FileSystemFactory.bindAllStorageProperties(candidates);
+        }
+        Map<String, String> effective = StoragePropertyLayers.overlay(catalog, tableOptions, schemas);
+        effective = StoragePropertyLayers.overlay(effective, credentials, schemas);
+        return RustStorageProperties.toPaimonOptions(location,
+                FileSystemFactory.bindAllStorageProperties(effective));
     }
 
     @Override

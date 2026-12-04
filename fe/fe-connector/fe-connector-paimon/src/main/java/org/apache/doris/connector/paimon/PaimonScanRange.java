@@ -20,9 +20,11 @@ package org.apache.doris.connector.paimon;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TPaimonDeletionFileDesc;
 import org.apache.doris.thrift.TPaimonFileDesc;
 import org.apache.doris.thrift.TPaimonReaderType;
+import org.apache.doris.thrift.TPaimonTableDesc;
 import org.apache.doris.thrift.TPaimonVectorPayload;
 import org.apache.doris.thrift.TPaimonVectorPayloadType;
 import org.apache.doris.thrift.TTableFormatFileDesc;
@@ -34,6 +36,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -68,8 +71,10 @@ public class PaimonScanRange implements ConnectorScanRange {
     // FileSplit proportional weight. -1 = not provided (SPI sentinel). Separate from the file-splitting
     // granularity used to slice native files.
     private final long targetSplitSize;
+    private final TPaimonTableDesc tableDescriptor;
 
     private PaimonScanRange(Builder builder) {
+        this.tableDescriptor = builder.tableDescriptor;
         this.path = builder.path;
         this.vectorIdentity = builder.vectorIdentity;
         this.start = builder.start;
@@ -86,6 +91,10 @@ public class PaimonScanRange implements ConnectorScanRange {
         if (builder.paimonSplit != null) {
             props.put("paimon.split", builder.paimonSplit);
             props.put("paimon.reader_type", builder.readerType.name());
+            if (builder.readerType == TPaimonReaderType.PAIMON_JNI) {
+                // FE-only diagnostics: populateRangeParams does not forward this reason to BE.
+                props.put(PaimonReaderRouting.REJECTION_PROPERTY, builder.rustRejectionReason.name());
+            }
         }
         if (builder.vectorPayload != null) {
             props.put("paimon.vector_payload", builder.vectorPayload);
@@ -227,6 +236,16 @@ public class PaimonScanRange implements ConnectorScanRange {
 
     @Override
     public void populateRangeParams(TTableFormatFileDesc formatDesc,
+            TFileRangeDesc rangeDesc, TFileScanRangeParams scanParams) {
+        populateRangeParams(formatDesc, rangeDesc);
+        if ("PAIMON_RUST".equals(properties.get("paimon.reader_type"))) {
+            scanParams.setPaimonTableDesc(Objects.requireNonNull(tableDescriptor,
+                    "Rust range requires its table descriptor"));
+        }
+    }
+
+    @Override
+    public void populateRangeParams(TTableFormatFileDesc formatDesc,
             TFileRangeDesc rangeDesc) {
         Map<String, String> props = getProperties();
         TPaimonFileDesc fileDesc = new TPaimonFileDesc();
@@ -338,7 +357,9 @@ public class PaimonScanRange implements ConnectorScanRange {
         private String paimonSplit;
         private String vectorPayload;
         private String vectorIdentity;
+        private TPaimonTableDesc tableDescriptor;
         private TPaimonReaderType readerType = TPaimonReaderType.PAIMON_JNI;
+        private PaimonRustReaderReason rustRejectionReason = PaimonRustReaderReason.UNSUPPORTED_SPLIT;
 
         // Native reader fields
         private Long schemaId;
@@ -393,8 +414,18 @@ public class PaimonScanRange implements ConnectorScanRange {
             return this;
         }
 
+        Builder rustRejectionReason(PaimonRustReaderReason reason) {
+            this.rustRejectionReason = reason;
+            return this;
+        }
+
         public Builder paimonSplit(String paimonSplit) {
             this.paimonSplit = paimonSplit;
+            return this;
+        }
+
+        public Builder tableDescriptor(TPaimonTableDesc descriptor) {
+            this.tableDescriptor = descriptor;
             return this;
         }
 

@@ -85,7 +85,7 @@ public final class S3FileSystemProperties
     };
 
     @Getter
-    @ConnectorProperty(names = {ENDPOINT, "AWS_ENDPOINT", "endpoint", "ENDPOINT", "aws.endpoint",
+    @ConnectorProperty(names = {ENDPOINT, "AWS_ENDPOINT", "endpoint", "ENDPOINT", "aws.endpoint", "fs.s3a.endpoint",
             "glue.endpoint", "aws.glue.endpoint"},
             required = false,
             description = "The endpoint of S3.")
@@ -93,7 +93,8 @@ public final class S3FileSystemProperties
 
     @Getter
     @ConnectorProperty(names = {REGION, "AWS_REGION", "region", "REGION", "aws.region", "glue.region",
-            "aws.glue.region", "iceberg.rest.signing-region", "rest.signing-region", "client.region"},
+            "aws.glue.region", "iceberg.rest.signing-region", "rest.signing-region", "client.region",
+            "fs.s3a.endpoint.region"},
             required = false,
             isRegionField = true,
             description = "The region of S3.")
@@ -101,42 +102,44 @@ public final class S3FileSystemProperties
 
     @Getter
     // Access-key aliases must not escape through typed diagnostic rendering.
-    @ConnectorProperty(names = {ACCESS_KEY, "AWS_ACCESS_KEY", "access_key", "ACCESS_KEY",
+    @ConnectorProperty(names = {ACCESS_KEY, "s3.access-key", "AWS_ACCESS_KEY", "access_key", "ACCESS_KEY",
             "glue.access_key", "aws.glue.access-key",
             "client.credentials-provider.glue.access_key", "iceberg.rest.access-key-id",
-            "s3.access-key-id"},
+            "s3.access-key-id", "fs.s3a.access.key"},
             required = false,
             sensitive = true,
             description = "The access key of S3.")
     private String accessKey = "";
 
     @Getter
-    @ConnectorProperty(names = {SECRET_KEY, "AWS_SECRET_KEY", "secret_key", "SECRET_KEY",
+    @ConnectorProperty(names = {SECRET_KEY, "s3.secret-key", "AWS_SECRET_KEY", "secret_key", "SECRET_KEY",
             "glue.secret_key", "aws.glue.secret-key",
             "client.credentials-provider.glue.secret_key", "iceberg.rest.secret-access-key",
-            "s3.secret-access-key"},
+            "s3.secret-access-key", "fs.s3a.secret.key"},
             required = false,
             sensitive = true,
             description = "The secret key of S3.")
     private String secretKey = "";
 
     @Getter
-    @ConnectorProperty(names = {SESSION_TOKEN, "AWS_TOKEN", "session_token",
+    @ConnectorProperty(names = {SESSION_TOKEN, "s3.session.token", "AWS_TOKEN", "session_token",
             "aws.glue.session-token",
-            "s3.session-token", "iceberg.rest.session-token"},
+            "s3.session-token", "fs.s3a.session.token", "iceberg.rest.session-token"},
             required = false,
             sensitive = true,
             description = "The session token of S3.")
     private String sessionToken = "";
 
     @Getter
-    @ConnectorProperty(names = {ROLE_ARN, "AWS_ROLE_ARN", "glue.role_arn"},
+    @ConnectorProperty(names = {ROLE_ARN, "AWS_ROLE_ARN", "glue.role_arn", "s3.assumed.role.arn",
+            "fs.s3a.assumed.role.arn"},
             required = false,
             description = "The IAM role ARN for AssumeRole-based access.")
     private String roleArn = "";
 
     @Getter
-    @ConnectorProperty(names = {EXTERNAL_ID, "AWS_EXTERNAL_ID", "glue.external_id"},
+    @ConnectorProperty(names = {EXTERNAL_ID, "AWS_EXTERNAL_ID", "glue.external_id", "s3.assumed.role.externalId",
+            "fs.s3a.assumed.role.external.id"},
             required = false,
             description = "The external ID for AssumeRole trust policy.")
     private String externalId = "";
@@ -154,25 +157,26 @@ public final class S3FileSystemProperties
     private String rootPath = "";
 
     @Getter
-    @ConnectorProperty(names = {MAX_CONNECTIONS, "AWS_MAX_CONNECTIONS"},
+    @ConnectorProperty(names = {MAX_CONNECTIONS, "AWS_MAX_CONNECTIONS", "fs.s3a.connection.maximum"},
             required = false,
             description = "The maximum number of connections to S3.")
     private String maxConnections = DEFAULT_MAX_CONNECTIONS;
 
     @Getter
-    @ConnectorProperty(names = {REQUEST_TIMEOUT_MS, "AWS_REQUEST_TIMEOUT_MS"},
+    @ConnectorProperty(names = {REQUEST_TIMEOUT_MS, "AWS_REQUEST_TIMEOUT_MS", "fs.s3a.connection.request.timeout"},
             required = false,
             description = "The request timeout of S3 in milliseconds.")
     private String requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS;
 
     @Getter
-    @ConnectorProperty(names = {CONNECTION_TIMEOUT_MS, "AWS_CONNECTION_TIMEOUT_MS"},
+    @ConnectorProperty(names = {CONNECTION_TIMEOUT_MS, "AWS_CONNECTION_TIMEOUT_MS", "fs.s3a.connection.timeout"},
             required = false,
             description = "The connection timeout of S3 in milliseconds.")
     private String connectionTimeoutMs = DEFAULT_CONNECTION_TIMEOUT_MS;
 
     @Getter
-    @ConnectorProperty(names = {USE_PATH_STYLE, "s3.path-style-access", "s3.path.style.access"},
+    @ConnectorProperty(names = {USE_PATH_STYLE, "s3.path-style-access", "s3.path.style.access",
+            "fs.s3a.path.style.access"},
             required = false,
             description = "Whether to use path-style bucket addressing.")
     private String usePathStyle = "false";
