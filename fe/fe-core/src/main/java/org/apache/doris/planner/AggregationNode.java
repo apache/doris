@@ -571,17 +571,26 @@ public class AggregationNode extends PlanNode {
                 || call.getParams().isDistinct() || !call.getOrderByElements().isEmpty()) {
             return false;
         }
-        switch (call.getFnName().getFunction()) {
+        String name = call.getFnName().getFunction();
+        switch (name) {
             case "count":
                 return true;
             case "sum":
             case "avg":
                 Type[] args = fn.getArgs();
-                // DecimalV3 uses the resolved result type for its partial sum. Splitting a group
-                // can overflow a signed Decimal128 subtotal even when its final sum fits.
-                return args.length == 1 && (args[0].isFixedPointType()
-                        || (args[0].isDecimalV3() && fn.getReturnType().isScalarType(PrimitiveType.DECIMAL256))
-                        || usesDecimal128Accumulator(call));
+                if (args.length != 1) {
+                    return false;
+                }
+                Type input = args[0];
+                // Reordering partials can overflow an ordinary integer SUM even if the final sum fits.
+                // AVG(BIGINT) sums Int64 values in Int128, enough for its UInt64 non-null count.
+                if (!input.isDecimalV3()) {
+                    return "avg".equals(name) && input.isBigIntType();
+                }
+                // Int256 can hold all Decimal128-or-narrower inputs summed over a UInt64 row count.
+                return !input.isScalarType(PrimitiveType.DECIMAL256)
+                        && (fn.getReturnType().isScalarType(PrimitiveType.DECIMAL256)
+                            || usesDecimal128Accumulator(call));
             default:
                 return false;
         }

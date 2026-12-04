@@ -83,14 +83,14 @@ suite("test_iceberg_low_cardinality_partial_agg", "p0,external,doris,external_do
         assertEquals(decimalState && expected == "PASSTHROUGH" ? 2 : 0, selectedStates)
     }
 
-    def integerSum = "sum(cast(amount as int))"
+    def wholeDecimalSum = "sum(cast(amount as decimal(10,0)))"
     appendRows(8192, 0)
-    def small = query(integerSum, false)
+    def small = query(wholeDecimalSum, false)
     checkExchange(small, "LOCAL_EXECUTION_HASH_SHUFFLE")
     qt_small small
 
     appendRows(2097152 - 8192, 8192)
-    def selective = query(integerSum, false, "where row_no < 8")
+    def selective = query(wholeDecimalSum, false, "where row_no < 8")
     checkExchange(selective, "LOCAL_EXECUTION_HASH_SHUFFLE")
     qt_selective selective
 
@@ -107,9 +107,15 @@ suite("test_iceberg_low_cardinality_partial_agg", "p0,external,doris,external_do
     checkExchange(forcedDecimal, "LOCAL_EXECUTION_HASH_SHUFFLE")
     assertEquals(sql(decimalSum), sql(forcedDecimal))
 
+    // One ordinary BIGINT SUM keeps the entire local aggregation, including its Decimal SUM, on hash.
+    def mixedSums = "sum(cast(row_no as bigint)), sum(amount)"
+    def integerFallback = query(mixedSums, false)
+    checkExchange(integerFallback, "LOCAL_EXECUTION_HASH_SHUFFLE")
+    assertEquals(sql(query(mixedSums, true)), sql(integerFallback))
+
     [false, true].each { forceHash ->
-        def statement = query(integerSum, forceHash)
-        checkExchange(statement, forceHash ? "LOCAL_EXECUTION_HASH_SHUFFLE" : "PASSTHROUGH")
+        def statement = query(wholeDecimalSum, forceHash)
+        checkExchange(statement, forceHash ? "LOCAL_EXECUTION_HASH_SHUFFLE" : "PASSTHROUGH", !forceHash)
         if (forceHash) {
             qt_hash statement
         } else {

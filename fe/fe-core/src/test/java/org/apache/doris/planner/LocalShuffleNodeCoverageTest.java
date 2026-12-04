@@ -1174,7 +1174,8 @@ public class LocalShuffleNodeCoverageTest {
             AggregateFunction fn = Mockito.mock(AggregateFunction.class);
             Mockito.when(fn.getBinaryType()).thenReturn(Function.BinaryType.BUILTIN);
             Mockito.when(sum.getFn()).thenReturn(fn);
-            Mockito.when(fn.getArgs()).thenReturn(new Type[] {Type.BIGINT});
+            Mockito.when(fn.getArgs()).thenReturn(new Type[] {Type.DECIMAL64});
+            Mockito.when(fn.getReturnType()).thenReturn(Type.DECIMAL256);
             Mockito.when(sum.getParams()).thenReturn(new FunctionParams(false, Collections.emptyList()));
             Mockito.when(info.getOutputTupleId()).thenReturn(output.getId());
             Mockito.when(info.getOutputTupleDesc()).thenReturn(output);
@@ -1395,9 +1396,19 @@ public class LocalShuffleNodeCoverageTest {
                 Mockito.when(plan.sum.getFn().getArgs()).thenReturn(new Type[] {input});
                 plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
             }
-            FilePartialAggregatePlan integer = new FilePartialAggregatePlan();
-            Mockito.when(integer.sum.getFnName().getFunction()).thenReturn(name);
-            integer.assertExchange(LocalExchangeType.PASSTHROUGH);
+            for (Type input : List.of(Type.TINYINT, Type.SMALLINT, Type.INT, Type.BIGINT, Type.LARGEINT)) {
+                FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
+                Mockito.when(plan.sum.getFnName().getFunction()).thenReturn(name);
+                Mockito.when(plan.sum.getFn().getArgs()).thenReturn(new Type[] {input});
+                plan.assertExchange("avg".equals(name) && input == Type.BIGINT ? LocalExchangeType.PASSTHROUGH
+                        : LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+            }
+
+            FilePartialAggregatePlan wide = new FilePartialAggregatePlan();
+            Mockito.when(wide.sum.getFnName().getFunction()).thenReturn(name);
+            Mockito.when(wide.sum.getFn().getArgs()).thenReturn(new Type[] {Type.DECIMAL256});
+            Mockito.when(wide.sum.getFn().getReturnType()).thenReturn(Type.DECIMAL256);
+            wide.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
 
             for (Type input : List.of(Type.DECIMAL64, Type.DECIMAL128)) {
                 for (Type result : List.of(Type.DECIMAL128, Type.DECIMAL256)) {
