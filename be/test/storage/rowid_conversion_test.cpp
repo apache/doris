@@ -573,17 +573,9 @@ TEST_F(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
 }
 
 TEST_F(TestRowIdConversion, CompressionSelectionPreservesConsumerAndOrderingConstraints) {
-    const bool old_enabled = config::enable_compressed_rowid_conversion;
-    const int64_t old_threshold = config::compressed_rowid_conversion_threshold_bytes;
-    const bool old_debug = config::debug_inverted_index_compaction;
-    Defer restore {[&] {
-        config::enable_compressed_rowid_conversion = old_enabled;
-        config::compressed_rowid_conversion_threshold_bytes = old_threshold;
-        config::debug_inverted_index_compaction = old_debug;
-    }};
-    config::enable_compressed_rowid_conversion = true;
-    config::compressed_rowid_conversion_threshold_bytes = 0;
-    config::debug_inverted_index_compaction = false;
+    test::set_config(config::enable_compressed_rowid_conversion, true);
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, 0);
+    test::set_config(config::debug_inverted_index_compaction, false);
     CloudStorageEngine cloud_engine(EngineOptions {});
     for (auto keys : {DUP_KEYS, UNIQUE_KEYS}) {
         auto schema = create_schema(keys);
@@ -611,9 +603,9 @@ TEST_F(TestRowIdConversion, CompressionSelectionPreservesConsumerAndOrderingCons
         select(ctx, true, Mode::COMPRESSED); // CLucene borrows the same source mapping.
         ctx.snii_indexes_to_do_compaction.clear();
         select(ctx, true, Mode::COMPRESSED); // CLucene-only Duplicate Key compaction.
-        config::debug_inverted_index_compaction = true;
+        test::set_config(config::debug_inverted_index_compaction, true);
         select(ctx, true, Mode::DENSE);
-        config::debug_inverted_index_compaction = false;
+        test::set_config(config::debug_inverted_index_compaction, false);
         schema->_cluster_key_uids = {1};
         select(ctx, true, Mode::DENSE);
         schema->_cluster_key_uids.clear();
@@ -888,10 +880,7 @@ TEST_F(TestRowIdConversion, SingleRowsetGroupedCompactionRowIdConversionIsComple
     constexpr int32_t schema_version = 1234;
     constexpr int64_t newest_write_timestamp = 123456789;
     constexpr int64_t compaction_level = 2;
-    const bool old_enable_compaction_task_tracker = config::enable_compaction_task_tracker;
-    Defer restore_config {
-            [&] { config::enable_compaction_task_tracker = old_enable_compaction_task_tracker; }};
-    config::enable_compaction_task_tracker = true;
+    test::set_config(config::enable_compaction_task_tracker, true);
 
     std::vector<std::vector<std::tuple<int64_t, int64_t>>> input_data;
     for (int64_t segment_id = 0; segment_id < num_segments; ++segment_id) {

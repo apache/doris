@@ -1140,7 +1140,7 @@ TEST_F(PartialBlockWritebackManagerTest, TracesDelayedScansAndMergedFragments) {
         EXPECT_EQ(counts["capacity_check_ns"].GetInt64(), 0);
     }
     EXPECT_EQ(reader->read_calls(), 0);
-    config::enable_read_io_trace = false;
+    test::set_config(config::enable_read_io_trace, false);
     EXPECT_EQ(manager->try_submit(make_request(writer, nullptr, reader, hash, content, 0, 1024)),
               PartialBlockSubmitResult::MERGED);
     EXPECT_EQ(trace.events("hole_submit").size(), pending_blocks + 1);

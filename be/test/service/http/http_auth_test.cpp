@@ -28,6 +28,7 @@
 #include "service/http/http_headers.h"
 #include "service/http/http_request.h"
 #include "service/http/utils.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -76,8 +77,7 @@ TEST_F(HttpAuthTest, disable_auth) {
 }
 
 TEST_F(HttpAuthTest, enable_all_http_auth) {
-    Defer defer {[]() { config::enable_all_http_auth = false; }};
-    config::enable_all_http_auth = true;
+    test::set_config(config::enable_all_http_auth, true);
 
     // 1. empty auth info - on_header returns -1 and sends UNAUTHORIZED reply
     // Note: when on_header returns -1, send_reply has been called internally,
@@ -108,8 +108,7 @@ TEST_F(HttpAuthTest, enable_all_http_auth) {
 }
 
 TEST_F(HttpAuthTest, failed_auth_does_not_log_password) {
-    Defer restore_auth_config {[]() { config::enable_all_http_auth = false; }};
-    config::enable_all_http_auth = true;
+    test::set_config(config::enable_all_http_auth, true);
 
     AuthLogSink log_sink;
     google::AddLogSink(&log_sink);
@@ -131,8 +130,7 @@ TEST_F(HttpAuthTest, failed_auth_does_not_log_password) {
 }
 
 TEST_F(HttpAuthTest, invalid_token_does_not_log_token) {
-    Defer restore_auth_config {[]() { config::enable_all_http_auth = false; }};
-    config::enable_all_http_auth = true;
+    test::set_config(config::enable_all_http_auth, true);
 
     AuthLogSink log_sink;
     google::AddLogSink(&log_sink);
@@ -150,8 +148,7 @@ TEST_F(HttpAuthTest, invalid_token_does_not_log_token) {
 
 // Test NONE privilege type - when enable_all_http_auth=true, even NONE type requires auth
 TEST_F(HttpAuthTest, privilege_type_none) {
-    Defer defer {[]() { config::enable_all_http_auth = false; }};
-    config::enable_all_http_auth = true;
+    test::set_config(config::enable_all_http_auth, true);
 
     // Create handler with NONE privilege type (like HealthAction)
     HttpAuthTestHandler none_handler(nullptr, TPrivilegeHier::GLOBAL, TPrivilegeType::NONE);
@@ -186,7 +183,7 @@ TEST_F(HttpAuthTest, privilege_type_load) {
     HttpAuthTestHandler load_handler(nullptr, TPrivilegeHier::GLOBAL, TPrivilegeType::LOAD);
 
     // When enable_all_http_auth=false, should pass without auth
-    config::enable_all_http_auth = false;
+    test::set_config(config::enable_all_http_auth, false);
     auto evhttp_req = evhttp_request_new(nullptr, nullptr);
     HttpRequest req(evhttp_req);
     EXPECT_EQ(load_handler.on_header(&req), 0);
@@ -195,8 +192,7 @@ TEST_F(HttpAuthTest, privilege_type_load) {
 
 // Test different privilege types are distinct
 TEST_F(HttpAuthTest, privilege_types_distinct) {
-    Defer defer {[]() { config::enable_all_http_auth = false; }};
-    config::enable_all_http_auth = true;
+    test::set_config(config::enable_all_http_auth, true);
 
     // Create handlers with different privilege types
     HttpAuthTestHandler admin_handler(nullptr, TPrivilegeHier::GLOBAL, TPrivilegeType::ADMIN);
