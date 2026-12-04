@@ -42,7 +42,7 @@ public:
     Status init() override {
         // Reserve enough space for the page, plus a bit of slop since
         // we often overrun the page by a few values.
-        return reset();
+        return PlainPageBuilder::reset();
     }
 
     bool is_page_full() override { return _remain_element_capacity == 0; }
@@ -67,8 +67,7 @@ public:
     }
 
     Status finish(OwnedSlice* slice) override {
-        encode_fixed32_le((uint8_t*)&_buffer[0], cast_set<uint32_t>(_count));
-        RETURN_IF_CATCH_EXCEPTION({ *slice = _buffer.build(); });
+        RETURN_IF_CATCH_EXCEPTION({ *slice = plain_page().build(); });
         return Status::OK();
     }
 
@@ -90,12 +89,18 @@ public:
 
     uint64_t get_raw_data_size() const override { return _raw_data_size; }
 
-private:
+protected:
     PlainPageBuilder(const PageBuilderOptions& options) : _options(options) {}
 
+    faststring& plain_page() {
+        encode_fixed32_le(_buffer.data(), cast_set<uint32_t>(_count));
+        return _buffer;
+    }
+
+private:
     faststring _buffer;
     PageBuilderOptions _options;
-    size_t _count;
+    size_t _count = 0;
     size_t _remain_element_capacity {0};
     uint64_t _raw_data_size = 0;
     typedef typename TypeTraits<Type>::CppType CppType;
@@ -199,6 +204,13 @@ public:
         _cur_idx += max_fetch;
 
         return Status::OK();
+    }
+
+    Status peek_next_batch(size_t* n, MutableColumnPtr& dst) override {
+        const auto saved_index = _cur_idx;
+        auto status = next_batch(n, dst);
+        _cur_idx = saved_index;
+        return status;
     }
 
     Status read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,

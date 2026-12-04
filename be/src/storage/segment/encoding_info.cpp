@@ -22,6 +22,7 @@
 
 #include <array>
 #include <iterator>
+#include <limits>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -41,10 +42,12 @@
 #include "storage/segment/binary_prefix_page.h"
 #include "storage/segment/bitshuffle_page.h"
 #include "storage/segment/bitshuffle_page_pre_decoder.h"
+#include "storage/segment/block_for_page.h"
 #include "storage/segment/frame_of_reference_page.h"
 #include "storage/segment/options.h"
 #include "storage/segment/plain_page.h"
 #include "storage/segment/rle_page.h"
+#include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
 
@@ -60,6 +63,28 @@ struct TypeEncodingTraits<type, PLAIN_ENCODING, CppType> {
                                       PageDecoder** decoder) {
         *decoder = new PlainPageDecoder<type>(data, opts);
         return Status::OK();
+    }
+};
+
+template <FieldType type>
+class BlockForPageBuilder final : public PlainPageBuilder<type> {
+public:
+    explicit BlockForPageBuilder(const PageBuilderOptions& opts) : PlainPageBuilder<type>(opts) {}
+
+    Status finish(OwnedSlice* slice) override {
+        using Cell = typename StorageTypeTraits<type>::StorageType;
+        constexpr bool signed_integer =
+                std::numeric_limits<Cell>::is_integer && std::numeric_limits<Cell>::is_signed;
+        return encode_block_for_page(Slice(this->plain_page()), TypeTraits<type>::size,
+                                     signed_integer, slice);
+    }
+};
+
+template <FieldType type, typename CppType>
+struct TypeEncodingTraits<type, BLOCK_FOR_ENCODING, CppType>
+        : TypeEncodingTraits<type, PLAIN_ENCODING, CppType> {
+    static Status create_page_builder(const PageBuilderOptions& opts, PageBuilder** builder) {
+        return PageBuilderHelper<BlockForPageBuilder<type>>::create(builder, opts);
     }
 };
 
@@ -240,6 +265,10 @@ EncodingInfoResolver::EncodingInfoResolver() {
     // ===== Phase 1: register every supported (type, encoding) combination exactly once =====
     // _register_supported_encoding CHECKs against duplicates; the Phase 2 calls below do not insert into _encoding_map,
     // so every (type, encoding) used as a default must appear here first.
+
+#define REGISTER_BLOCK_FOR(ft) _register_supported_encoding<FieldType::ft, BLOCK_FOR_ENCODING>();
+    DORIS_APPLY_FOR_FIXED_WIDTH_STORAGE_LAYOUT_TYPES(REGISTER_BLOCK_FOR)
+#undef REGISTER_BLOCK_FOR
 
     // signed integers
     _register_supported_encoding<FieldType::OLAP_FIELD_TYPE_TINYINT, BIT_SHUFFLE>();
@@ -469,7 +498,10 @@ EncodingInfo::EncodingInfo(TraitsClass traits)
           _create_decoder_func(TraitsClass::create_page_decoder),
           _type(TraitsClass::type),
           _encoding(TraitsClass::encoding) {
-    if (_encoding == BIT_SHUFFLE) {
+    if constexpr (TraitsClass::encoding == BLOCK_FOR_ENCODING) {
+        _data_page_pre_decoder =
+                std::make_unique<BlockForPagePreDecoder>(sizeof(typename TraitsClass::CppType));
+    } else if (_encoding == BIT_SHUFFLE) {
         _data_page_pre_decoder = std::make_unique<BitShufflePagePreDecoder>();
     } else if (_encoding == DICT_ENCODING) {
         if constexpr (TraitsClass::type == FieldType::OLAP_FIELD_TYPE_CHAR) {
@@ -574,7 +606,20 @@ EncodingTypePB EncodingInfo::get_index_column_encoding(FieldType type) {
 }
 
 EncodingTypePB EncodingInfo::resolve_default_encoding(TabletStorageFormatPB storage_format,
-                                                      const TabletColumn& column) {
+                                                      const TabletColumn& column,
+                                                      bool first_sort_column) {
+    if (first_sort_column && config::enable_sort_key_block_for &&
+        (storage_format == TABLET_STORAGE_FORMAT_V2 ||
+         storage_format == TABLET_STORAGE_FORMAT_V3)) {
+        switch (column.type()) {
+#define BLOCK_FOR_CASE(ft) case FieldType::ft:
+            DORIS_APPLY_FOR_FIXED_WIDTH_STORAGE_LAYOUT_TYPES(BLOCK_FOR_CASE)
+#undef BLOCK_FOR_CASE
+            return BLOCK_FOR_ENCODING;
+        default:
+            break;
+        }
+    }
     const bool is_v3 = (storage_format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
 
     // Row store data is already serialized as a single blob. Keep it on plain pages to

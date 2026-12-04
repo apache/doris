@@ -457,6 +457,8 @@ std::string get_encoding_string(doris::segment_v2::EncodingTypePB encoding) {
         return "BIT_SHUFFLE";
     case doris::segment_v2::FOR_ENCODING:
         return "FOR_ENCODING";
+    case doris::segment_v2::BLOCK_FOR_ENCODING:
+        return "BLOCK_FOR_ENCODING";
     case doris::segment_v2::PLAIN_ENCODING_V2:
         return "PLAIN_ENCODING_V2";
     default:
