@@ -1327,6 +1327,51 @@ TEST(RoundFunctionTest, decimal_rounding_overflow) {
     }
 }
 
+TEST(RoundFunctionTest, float_scale_boundaries) {
+    // SQL promotes FLOAT to DOUBLE. Use the existing direct implementation helper
+    // to cover the FLOAT dispatcher with one row and avoid changing registrations.
+    // A 39-place precision changes 1e-40 even though 10^39 does not fit FLOAT.
+    for (bool constant : {false, true}) {
+        float_checker<FloatTruncateFunction, TYPE_FLOAT>({{1e-40F, 39, 0}}, constant);
+        float_checker<FloatRoundFunction, TYPE_FLOAT>({{1e-40F, 39, 0}}, constant);
+        float_checker<FloatRoundBankersFunction, TYPE_FLOAT>({{1e-40F, 39, 0}}, constant);
+        float_checker<FloatCeilFunction, TYPE_FLOAT>({{1e-40F, 39, 1e-39F}}, constant);
+        float_checker<FloatFloorFunction, TYPE_FLOAT>({{-1e-40F, 39, -1e-39F}}, constant);
+        const auto smallest = std::numeric_limits<float>::denorm_min();
+        float_checker<FloatCeilFunction, TYPE_FLOAT>({{smallest, 46, smallest}}, constant);
+        // A finer decimal unit must not change an already representable FLOAT.
+        for (Int32 precision : {20, 38, 39, 45, 46}) {
+            const FloatTestDataSet identity_cases = {{47.5F, precision, 47.5F},
+                                                     {-47.5F, precision, -47.5F}};
+            float_checker<FloatRoundFunction, TYPE_FLOAT>(identity_cases, constant);
+            float_checker<FloatRoundBankersFunction, TYPE_FLOAT>(identity_cases, constant);
+            float_checker<FloatTruncateFunction, TYPE_FLOAT>(identity_cases, constant);
+            float_checker<FloatCeilFunction, TYPE_FLOAT>(identity_cases, constant);
+            float_checker<FloatFloorFunction, TYPE_FLOAT>(identity_cases, constant);
+        }
+        // Large negative precisions must use the decimal factor, not UINT64_MAX.
+        float_checker<FloatRoundFunction, TYPE_FLOAT>({{1e19F, -20, 0}}, constant);
+        float_checker<FloatCeilFunction, TYPE_FLOAT>({{1e19F, -20, 1e20F}}, constant);
+    }
+}
+
+TEST(RoundFunctionTest, ceil_underflow_negative_zero) {
+    // Equality alone cannot distinguish the negative zero required by CEIL.
+    const double input = -1e-300;
+    double result = 1;
+    FloatRoundingComputation<double, RoundingMode::Ceil, ScaleMode::Negative,
+                             TieBreakingMode::Auto>::compute(&input, 1e308, &result);
+    EXPECT_EQ(result, 0);
+    EXPECT_TRUE(std::signbit(result));
+
+    const float float_input = -1e-30F;
+    float float_result = 1;
+    FloatRoundingComputation<float, RoundingMode::Ceil, ScaleMode::Negative,
+                             TieBreakingMode::Auto>::compute(&float_input, 1e38F, &float_result);
+    EXPECT_EQ(float_result, 0);
+    EXPECT_TRUE(std::signbit(float_result));
+}
+
 /// tests for func(Column, Column) with float input
 TEST(RoundFunctionTest, normal_float) {
     float_checker<FloatTruncateFunction, TYPE_FLOAT>(trunc_float32_cases, false);
