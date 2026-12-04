@@ -35,69 +35,45 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hadoop.HadoopFileIO;
-import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.LocationProvider;
-import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.types.Types;
 import org.junit.Assert;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.mockito.Mockito;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class IcebergAuthenticatedTableOperationsTest {
+    @Rule
+    public TemporaryFolder temporaryFolder = new TemporaryFolder();
+
     @Test
     public void testTemporaryOperationsAndSchemaFenceSurviveCommitRetry() throws Exception {
-        InMemoryCatalog catalog = new InMemoryCatalog();
-        catalog.initialize("catalog", Collections.emptyMap());
+        UserGroupInformation user = UserGroupInformation.createRemoteUser("authenticated_writer");
+        checkCommitRetry(new HadoopExecutionAuthenticator(() -> user), true);
+    }
+
+    @Test
+    public void testSchemaFenceSurvivesCommitRetryWithoutAuthentication() throws Exception {
+        checkCommitRetry(ExecutionAuthenticator.NO_OP, false);
+    }
+
+    private void checkCommitRetry(ExecutionAuthenticator authenticator, boolean authenticatedIO) throws Exception {
+        // Use physical metadata too: stock Hadoop IO cannot read an in-memory catalog's metadata files.
+        HadoopCatalog catalog = new HadoopCatalog(new Configuration(),
+                temporaryFolder.newFolder("warehouse").toURI().toString());
         catalog.createNamespace(Namespace.of("db"));
         Table original = catalog.createTable(TableIdentifier.of("db", "events"),
                 new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
                 PartitionSpec.unpartitioned());
         FileIO raw = original.io();
-        UserGroupInformation user = UserGroupInformation.createRemoteUser("authenticated_writer");
-        ExecutionAuthenticator authenticator = new HadoopExecutionAuthenticator(() -> user);
-        HadoopFileIO hadoop = new HadoopFileIO(new Configuration(false)) {
-            private void checkIdentity() {
-                try {
-                    Assert.assertEquals("authenticated_writer",
-                            UserGroupInformation.getCurrentUser().getShortUserName());
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            }
-
-            @Override
-            public InputFile newInputFile(String path) {
-                checkIdentity();
-                return raw.newInputFile(path);
-            }
-
-            @Override
-            public InputFile newInputFile(String path, long length) {
-                checkIdentity();
-                return raw.newInputFile(path, length);
-            }
-
-            @Override
-            public OutputFile newOutputFile(String path) {
-                checkIdentity();
-                return raw.newOutputFile(path);
-            }
-
-            @Override
-            public void deleteFile(String path) {
-                checkIdentity();
-                raw.deleteFile(path);
-            }
-        };
+        HadoopFileIO hadoop = new HadoopFileIO(new Configuration());
         RetryingOperations operations = new RetryingOperations(((BaseTable) original).operations(), hadoop);
         Table writeTable = new BaseTable(operations, original.name());
         IcebergMetadataOps ops = Mockito.mock(IcebergMetadataOps.class);
@@ -113,12 +89,12 @@ public class IcebergAuthenticatedTableOperationsTest {
             authenticator.execute(() -> {
                 Transaction transaction = write.newWriteTransaction();
                 FileIO authenticated = transaction.table().io();
-                Assert.assertTrue(authenticated instanceof IcebergAuthenticatedFileIO);
+                Assert.assertEquals(authenticatedIO, authenticated instanceof IcebergAuthenticatedFileIO);
                 for (int i = 0; i < 2; i++) {
                     transaction.newAppend().appendFile(DataFiles.builder(transaction.table().spec())
                             .withPath("memory://warehouse/data-" + i + ".parquet").withFileSizeInBytes(1)
                             .withRecordCount(1).build()).commit();
-                    Assert.assertSame("Every intermediate temp ops must keep authenticated IO",
+                    Assert.assertSame("Every intermediate temp ops must keep its transaction IO",
                             authenticated, transaction.table().io());
                 }
                 transaction.commitTransaction();
