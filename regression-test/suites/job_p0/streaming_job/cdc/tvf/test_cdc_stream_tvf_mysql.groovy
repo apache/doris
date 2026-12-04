@@ -24,9 +24,6 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String mysql_port = context.config.otherConfigs.get("mysql_57_port");
         String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-        String s3_endpoint = getS3Endpoint()
-        String bucket = getS3BucketName()
-        String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
         def offset = ""
         def dmlOffset = ""
 
@@ -138,27 +135,6 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
             exception "ssl_mode 'verify-ca' requires ssl_rootcert to be set"
         }
 
-        // Remote driver URLs require ADMIN even for standalone TVF queries.
-        String driverUser = "test_cdc_stream_tvf_mysql_driver_user"
-        def jdbcTokens = context.getJdbcUrl().split('/')
-        String driverUserUrl = jdbcTokens[0] + "//" + jdbcTokens[2] + "/" + currentDb + "?"
-        sql """DROP USER IF EXISTS '${driverUser}'"""
-        sql """CREATE USER '${driverUser}' IDENTIFIED BY '123456'"""
-        sql """GRANT SELECT_PRIV ON ${currentDb}.* TO '${driverUser}'"""
-        try {
-            connectToDoris(driverUser, "123456", driverUserUrl) {
-                test {
-                    sql """SELECT * FROM cdc_stream(
-                            "type" = "mysql", "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                            "database" = "${mysqlDb}", "table" = "${table1}", "offset" = "latest",
-                            "driver_url" = "${driver_url}")"""
-                    exception "HTTP/HTTPS CDC driver URLs require ADMIN privilege"
-                }
-            }
-        } finally {
-            sql """DROP USER '${driverUser}'"""
-        }
-
         // --- Data setup ---
 
         connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
@@ -189,14 +165,35 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
             sql """DELETE FROM ${mysqlDb}.${table1} WHERE name = 'D1';"""
         }
 
+        // A legacy driver URL is ignored; a SELECT-authorized user can still read the source.
+        String driverUser = "test_cdc_stream_tvf_mysql_driver_user"
+        def jdbcTokens = context.getJdbcUrl().split('/')
+        String driverUserUrl = jdbcTokens[0] + "//" + jdbcTokens[2] + "/" + currentDb + "?"
+        sql """DROP USER IF EXISTS '${driverUser}'"""
+        sql """CREATE USER '${driverUser}' IDENTIFIED BY '123456'"""
+        sql """GRANT SELECT_PRIV ON ${currentDb}.* TO '${driverUser}'"""
+        if (isCloudMode()) {
+            def cluster = sql_return_maparray("SHOW CLUSTERS").find { it.is_current.equalsIgnoreCase("TRUE") }.cluster
+            sql """GRANT USAGE_PRIV ON CLUSTER `${cluster}` TO '${driverUser}'"""
+        }
+        try {
+            connectToDoris(driverUser, "123456", driverUserUrl) {
+                qt_legacy_driver_ignored """SELECT count(*) FROM cdc_stream(
+                        "type" = "mysql", "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
+                        "user" = "root", "password" = "123456",
+                        "database" = "${mysqlDb}", "table" = "${table1}", "offset" = '${offset}',
+                        "include_delete_sign" = "true", "driver_url" = "https://unused.invalid/driver.jar", "driver_class" = "unused.Driver") WHERE __DORIS_DELETE_SIGN__ = 0"""
+            }
+        } finally {
+            sql """DROP USER '${driverUser}'"""
+        }
+
         // --- INSERT-only: read C1 and D1 from binlog offset ---
 
         log.info("offset: " + offset)
         qt_select_tvf """select * from cdc_stream(
                 "type" = "mysql",
                 "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url" = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
                 "user" = "root",
                 "password" = "123456",
                 "database" = "${mysqlDb}",
@@ -211,8 +208,6 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
         qt_select_tvf_dml """select * from cdc_stream(
                 "type" = "mysql",
                 "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url" = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
                 "user" = "root",
                 "password" = "123456",
                 "database" = "${mysqlDb}",
@@ -226,8 +221,6 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
         def earliestResult = sql """select * from cdc_stream(
                 "type" = "mysql",
                 "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url" = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
                 "user" = "root",
                 "password" = "123456",
                 "database" = "${mysqlDb}",
@@ -244,8 +237,6 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
             select * from cdc_stream(
                 "type" = "mysql",
                 "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url" = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
                 "user" = "root",
                 "password" = "123456",
                 "database" = "${mysqlDb}",
@@ -259,8 +250,6 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
             sql """select * from cdc_stream(
                 "type" = "mysql",
                 "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url" = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
                 "user" = "root",
                 "password" = "123456",
                 "database" = "${mysqlDb}",
@@ -275,15 +264,13 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
             sql """select * from cdc_stream(
                 "type" = "mysql",
                 "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url" = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
                 "user" = "root",
                 "password" = "123456",
                 "database" = "${mysqlDb}",
                 "table" = "no_such_table",
                 "offset" = '${offset}')
             """
-            exception "Table does not exist: no_such_table"
+            exception "Source table does not exist or is inaccessible: no_such_table"
         }
 
         // --- Wrong credentials ---
@@ -292,15 +279,13 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
             sql """select * from cdc_stream(
                 "type" = "mysql",
                 "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                "driver_url" = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
                 "user" = "wronguser",
                 "password" = "wrongpass",
                 "database" = "${mysqlDb}",
                 "table" = "${table1}",
                 "offset" = '${offset}')
             """
-            exception "can not connect to jdbc"
+            exception "SQL state 28000"
         }
 
         // --- Unreachable JDBC URL (closed port) ---
@@ -308,16 +293,14 @@ suite("test_cdc_stream_tvf_mysql", "p0,external,mysql,external_docker,external_d
         test {
             sql """select * from cdc_stream(
                 "type" = "mysql",
-                "jdbc_url" = "jdbc:mysql://10.0.0.1:19999",
-                "driver_url" = "${driver_url}",
-                "driver_class" = "com.mysql.cj.jdbc.Driver",
+                "jdbc_url" = "jdbc:mysql://10.0.0.1:19999?connectTimeout=1000&socketTimeout=1000",
                 "user" = "root",
                 "password" = "123456",
                 "database" = "${mysqlDb}",
                 "table" = "${table1}",
                 "offset" = '${offset}')
             """
-            exception "can not connect to jdbc"
+            exception "Failed to inspect source schema"
         }
     }
 }

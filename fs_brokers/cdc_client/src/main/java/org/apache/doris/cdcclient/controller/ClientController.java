@@ -20,11 +20,13 @@ package org.apache.doris.cdcclient.controller;
 import org.apache.doris.cdcclient.common.Env;
 import org.apache.doris.cdcclient.model.rest.RestResponse;
 import org.apache.doris.cdcclient.service.PipelineCoordinator;
+import org.apache.doris.cdcclient.service.TableSchemaService;
 import org.apache.doris.cdcclient.source.reader.SourceReader;
 import org.apache.doris.job.cdc.request.CompareOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchEndOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
 import org.apache.doris.job.cdc.request.FetchTableSplitsRequest;
+import org.apache.doris.job.cdc.request.GetTableSchemasRequest;
 import org.apache.doris.job.cdc.request.JobBaseConfig;
 import org.apache.doris.job.cdc.request.WriteRecordRequest;
 import org.apache.doris.job.cdc.response.FetchEndOffsetResult;
@@ -46,6 +48,18 @@ public class ClientController {
     private static final Logger LOG = LoggerFactory.getLogger(ClientController.class);
 
     @Autowired private PipelineCoordinator pipelineCoordinator;
+
+    @Autowired private TableSchemaService tableSchemaService;
+
+    @RequestMapping(path = "/api/getTableSchemas", method = RequestMethod.POST)
+    public Object getTableSchemas(@RequestBody GetTableSchemasRequest request) {
+        try {
+            return RestResponse.success(tableSchemaService.getTableSchemas(request));
+        } catch (Exception ex) {
+            LOG.warn("Failed to inspect source schemas, jobId={}", request.getJobId());
+            return RestResponse.internalError(ex.getMessage());
+        }
+    }
 
     /** init source reader */
     @RequestMapping(path = "/api/initReader", method = RequestMethod.POST)

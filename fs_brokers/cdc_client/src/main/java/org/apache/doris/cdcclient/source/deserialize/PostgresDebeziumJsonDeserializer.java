@@ -18,8 +18,10 @@
 package org.apache.doris.cdcclient.source.deserialize;
 
 import org.apache.doris.cdcclient.common.Constants;
+import org.apache.doris.cdcclient.source.factory.DataSource;
+import org.apache.doris.cdcclient.utils.CdcTypeMapper.UnsupportedTypeException;
 import org.apache.doris.cdcclient.utils.SchemaChangeHelper;
-import org.apache.doris.cdcclient.utils.SchemaChangeOperation;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
 
 import org.apache.flink.cdc.connectors.base.utils.SourceRecordUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
@@ -57,6 +59,8 @@ import org.slf4j.LoggerFactory;
  * schema as the baseline (no DDL). No JDBC fallback is needed — a DML can only reach this
  * deserializer after Debezium has resolved its Relation (otherwise Debezium drops it as a
  * NoopMessage), and that Relation has already established the baseline.
+ *
+ * <p>Added columns ignore source DEFAULT and NOT NULL: existing target rows are not backfilled.
  *
  * <p>In evolve mode, only ADD and DROP column are emitted. Unsupported changes require manual
  * RESUME and target-column verification before accepting the new baseline. In ignore mode, only the
@@ -175,29 +179,19 @@ public class PostgresDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
                     "Cannot distinguish a column rename from simultaneous ADD/DROP");
         }
 
-        List<SchemaChangeOperation> schemaChanges = new ArrayList<>();
+        List<AlterTableRequest> schemaChanges = new ArrayList<>();
         String targetTable = resolveTargetTable(tableId.table());
 
         for (String colName : dropped) {
-            schemaChanges.add(
-                    SchemaChangeOperation.dropColumn(
-                            targetTable,
-                            colName,
-                            SchemaChangeHelper.buildDropColumnSql(db, targetTable, colName)));
+            schemaChanges.add(AlterTableRequest.dropColumn(targetTable, colName));
         }
-
         for (Column col : added) {
-            String colType = SchemaChangeHelper.columnToDorisType(col);
-            // Do not propagate source DEFAULT expressions or NOT NULL. PostgreSQL evaluates
-            // defaults before writing new rows to WAL, so subsequent DML carries the actual value.
-            // Existing Doris rows are not backfilled and must remain valid with NULL in this
-            // column.
-            schemaChanges.add(
-                    SchemaChangeOperation.addColumn(
-                            targetTable,
-                            col.name(),
-                            SchemaChangeHelper.buildAddColumnSql(
-                                    db, targetTable, col.name(), colType)));
+            try {
+                schemaChanges.add(
+                        SchemaChangeHelper.addColumn(DataSource.POSTGRES, targetTable, col));
+            } catch (UnsupportedTypeException e) {
+                return unsupportedSchemaChange(db, updatedSchemas, e.getMessage());
+            }
         }
 
         LOG.info(
@@ -206,9 +200,7 @@ public class PostgresDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
                 tableId.identifier(),
                 added.stream().map(Column::name).collect(Collectors.toList()),
                 dropped,
-                schemaChanges.stream()
-                        .map(SchemaChangeOperation::getSql)
-                        .collect(Collectors.toList()));
+                schemaChanges);
         return DeserializeResult.schemaChange(schemaChanges, updatedSchemas);
     }
 

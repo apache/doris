@@ -176,11 +176,12 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                 boolean sourcePropModified =
                         isPropertiesModified(streamingJob.getSourceProperties(), this.getSourceProperties());
                 if (sourcePropModified) {
-                    StreamingJobUtils.checkCdcDriverPrivilege(ConnectContext.get(),
-                            sourceProperties.get(DataSourceConfigKeys.DRIVER_URL));
-                    DataSourceConfigValidator.validateSource(this.getSourceProperties(),
-                            streamingJob.getDataSourceType().name());
                     checkUnmodifiableSourceProperties(streamingJob.getSourceProperties());
+                    Map<String, String> propertiesToValidate = new HashMap<>(this.getSourceProperties());
+                    // Source identity checks above ensure the persisted URL is unchanged.
+                    propertiesToValidate.remove(DataSourceConfigKeys.JDBC_URL);
+                    DataSourceConfigValidator.validateSource(propertiesToValidate,
+                            streamingJob.getDataSourceType().name());
                 }
 
                 boolean targetPropModified =
@@ -203,7 +204,8 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         if (!sourceProperties.containsKey(DataSourceConfigKeys.INCLUDE_TABLES)) {
             return null;
         }
-        String tables = sourceProperties.get(DataSourceConfigKeys.INCLUDE_TABLES);
+        String tables = StreamingJobUtils.normalizeSourceTableProperties(sourceProperties)
+                .get(DataSourceConfigKeys.INCLUDE_TABLES);
         if (StringUtils.isBlank(tables)) {
             throw new AnalysisException("include_tables cannot be empty");
         }
@@ -346,7 +348,8 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                             "The '%s' property cannot be modified in ALTER JOB for cdc_stream", unmodifiable);
                 }
                 // Validate merged resource properties as the ALTER caller, before schema discovery.
-                new CdcStreamTableValuedFunction(inputTvf.getProperties().getMap()).checkAuth(ConnectContext.get());
+                new CdcStreamTableValuedFunction(inputTvf.getProperties().getMap(), false)
+                        .checkAuth(ConnectContext.get());
                 break;
             default:
                 throw new IllegalArgumentException("Unsupported tvf type:" + inputTvf.getFunctionName());

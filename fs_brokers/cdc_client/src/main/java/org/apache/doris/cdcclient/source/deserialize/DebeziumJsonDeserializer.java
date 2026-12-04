@@ -277,6 +277,7 @@ public class DebeziumJsonDeserializer
                 case ZonedTime.SCHEMA_NAME:
                     return convertZoneTime(dbzObj);
                 case Decimal.LOGICAL_NAME:
+                case VariableScaleDecimal.LOGICAL_NAME:
                     return convertDecimal(dbzObj, fieldSchema);
                 case Bits.LOGICAL_NAME:
                     return dbzObj;
@@ -409,11 +410,15 @@ public class DebeziumJsonDeserializer
         } else {
             if (VariableScaleDecimal.LOGICAL_NAME.equals(schema.name())) {
                 SpecialValueDecimal decimal = VariableScaleDecimal.toLogical((Struct) dbzObj);
-                bigDecimal = decimal.getDecimalValue().orElse(BigDecimal.ZERO);
+                bigDecimal = decimal.getDecimalValue().orElse(null);
             } else {
                 // fallback to string
                 bigDecimal = new BigDecimal(dbzObj.toString());
             }
+        }
+        // STRING targets must receive plain decimal text rather than exponent notation.
+        if (bigDecimal != null && bigDecimal.scale() < 0) {
+            return bigDecimal.setScale(0);
         }
         return bigDecimal;
     }

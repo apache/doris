@@ -29,6 +29,11 @@ import java.util.Set;
  */
 public final class StreamingJdbcUrlNormalizer {
 
+    private static final Set<String> UNSAFE_MYSQL_PARAMS = Set.of(
+            "allowloadlocalinfile", "allowloadlocalinfileinpath", "allowurlinlocalinfile", "autodeserialize",
+            "queryinterceptors", "exceptioninterceptors", "connectionlifecycleinterceptors", "propertiestransform",
+            "socketfactory");
+
     private StreamingJdbcUrlNormalizer() {
     }
 
@@ -48,6 +53,18 @@ public final class StreamingJdbcUrlNormalizer {
         StringBuilder result = new StringBuilder(jdbcUrl);
         setDefaultParam(result, getParams(jdbcUrl), param, value);
         return result.toString();
+    }
+
+    /** Validate newly supplied URLs without applying new restrictions to persisted jobs. */
+    public static void validate(DataSourceType sourceType, String jdbcUrl) {
+        if (sourceType == DataSourceType.POSTGRES) {
+            return;
+        }
+        for (String param : getParams(jdbcUrl.replace(" ", ""))) {
+            if (UNSAFE_MYSQL_PARAMS.contains(param.toLowerCase(java.util.Locale.ROOT))) {
+                throw new IllegalArgumentException("JDBC URL property is not allowed for streaming sources: " + param);
+            }
+        }
     }
 
     private static String normalizeMysql(String jdbcUrl) {
@@ -72,17 +89,23 @@ public final class StreamingJdbcUrlNormalizer {
         jdbcUrl.append(param).append('=').append(value);
     }
 
+    private static String decodedName(String name) {
+        try {
+            return java.net.URLDecoder.decode(name, java.nio.charset.StandardCharsets.UTF_8)
+                    .trim();
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid encoded JDBC URL property name");
+        }
+    }
+
     private static Set<String> getParams(String jdbcUrl) {
         Set<String> params = new HashSet<>();
         int queryIndex = jdbcUrl.indexOf('?');
-        if (queryIndex < 0) {
-            return params;
-        }
-        for (String pair : jdbcUrl.substring(queryIndex + 1).split("&")) {
-            int equalsIndex = pair.indexOf('=');
-            String name = equalsIndex < 0 ? pair : pair.substring(0, equalsIndex);
-            if (!name.isEmpty()) {
-                params.add(name);
+        if (queryIndex >= 0) {
+            for (String pair : jdbcUrl.substring(queryIndex + 1).split("&")) {
+                int equalsIndex = pair.indexOf('=');
+                String name = equalsIndex < 0 ? pair : pair.substring(0, equalsIndex);
+                params.add(decodedName(name));
             }
         }
         return params;

@@ -18,40 +18,34 @@
 package org.apache.doris.job.util;
 
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.catalog.ArrayType;
-import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
-import org.apache.doris.catalog.PrimitiveType;
-import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
-import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
-import org.apache.doris.common.util.SmallFileMgr;
 import org.apache.doris.common.util.SmallFileMgr.SmallFile;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.datasource.jdbc.client.JdbcClient;
-import org.apache.doris.datasource.jdbc.client.JdbcClientConfig;
-import org.apache.doris.datasource.jdbc.client.JdbcMySQLClient;
+import org.apache.doris.job.cdc.CdcColumn;
+import org.apache.doris.job.cdc.CdcTableSchema;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
+import org.apache.doris.job.cdc.request.GetTableSchemasRequest;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.exception.JobException;
-import org.apache.doris.job.extensions.insert.streaming.PostgresResourceValidator;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.extensions.insert.streaming.StreamingJdbcUrlNormalizer;
-import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
+import org.apache.doris.nereids.trees.plans.commands.info.DropColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.PartitionTableInfo;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.qe.AutoCloseConnectContext;
@@ -65,6 +59,7 @@ import org.apache.doris.thrift.TUniqueId;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import lombok.extern.log4j.Log4j2;
@@ -72,6 +67,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.text.StringSubstitutor;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -87,6 +83,48 @@ import java.util.stream.Collectors;
 
 @Log4j2
 public class StreamingJobUtils {
+    public static ColumnDefinition toCdcColumnDefinition(CdcColumn column) {
+        DataType type = parseCdcColumnType(column);
+        return new ColumnDefinition(column.getName(), type, column.isNullable(),
+                column.getComment() == null ? "" : column.getComment());
+    }
+
+    static DataType parseCdcColumnType(CdcColumn column) {
+        if (column == null || Strings.isNullOrEmpty(column.getName())
+                || Strings.isNullOrEmpty(column.getDorisType())) {
+            throw new IllegalArgumentException("Missing CDC column name or Doris type");
+        }
+        try {
+            // Match normal DDL type conversion before validating precision and nested element types.
+            DataType type = DataType.convertFromString(column.getDorisType()).conversion();
+            type.validateDataType();
+            return type;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Invalid CDC type for column " + column.getName()
+                    + ": " + column.getSourceType() + " -> " + column.getDorisType(), e);
+        }
+    }
+
+    public static AlterTableCommand toCdcAlterTableCommand(String targetDb, AlterTableRequest request) {
+        if (request == null || Strings.isNullOrEmpty(request.getTableName()) || request.getOperation() == null) {
+            throw new IllegalArgumentException("Missing CDC table name or operation");
+        }
+        TableNameInfo table = new TableNameInfo(targetDb, request.getTableName());
+        switch (request.getOperation()) {
+            case ADD:
+                return new AlterTableCommand(table, Collections.singletonList(
+                        new AddColumnOp(toCdcColumnDefinition(request.getColumn()), null, null, null)));
+            case DROP:
+                if (Strings.isNullOrEmpty(request.getColumnName())) {
+                    throw new IllegalArgumentException("DROP requires columnName");
+                }
+                return new AlterTableCommand(table, Collections.singletonList(
+                        new DropColumnOp(request.getColumnName(), null, null)));
+            default:
+                throw new IllegalArgumentException("Unsupported CDC operation: " + request.getOperation());
+        }
+    }
+
     public static final String INTERNAL_STREAMING_JOB_META_TABLE_NAME = "streaming_job_meta";
     public static final String FULL_QUALIFIED_META_TBL_NAME = InternalCatalog.INTERNAL_CATALOG_NAME
             + "." + FeConstants.INTERNAL_DB_NAME + "." + INTERNAL_STREAMING_JOB_META_TABLE_NAME;
@@ -269,35 +307,6 @@ public class StreamingJobUtils {
         return ctx;
     }
 
-    public static void checkCdcDriverPrivilege(ConnectContext ctx, String driverUrl) {
-        if ((StringUtils.startsWithIgnoreCase(driverUrl, "http://")
-                || StringUtils.startsWithIgnoreCase(driverUrl, "https://"))
-                && !Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
-            throw new AnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR.formatErrorMsg("ADMIN")
-                    + " HTTP/HTTPS CDC driver URLs require ADMIN privilege. Use a preinstalled JDBC driver instead.");
-        }
-    }
-
-    public static JdbcClient getJdbcClient(DataSourceType sourceType, Map<String, String> properties) {
-        JdbcClientConfig config = new JdbcClientConfig();
-        config.setCatalog(sourceType.name());
-        config.setUser(properties.get(DataSourceConfigKeys.USER));
-        config.setPassword(properties.get(DataSourceConfigKeys.PASSWORD));
-        config.setDriverClass(properties.get(DataSourceConfigKeys.DRIVER_CLASS));
-        config.setDriverUrl(properties.get(DataSourceConfigKeys.DRIVER_URL));
-        String jdbcUrl = properties.get(DataSourceConfigKeys.JDBC_URL);
-        if (sourceType == DataSourceType.MYSQL) {
-            // Discover native types such as VECTOR without changing the CDC reader's JDBC URL.
-            jdbcUrl = StreamingJdbcUrlNormalizer.appendDefaultParam(jdbcUrl, "useInformationSchema", "true");
-        }
-        config.setJdbcUrl(jdbcUrl);
-        JdbcClient jdbcClient = JdbcClient.createJdbcClient(config);
-        if (sourceType == DataSourceType.MYSQL) {
-            ((JdbcMySQLClient) jdbcClient).enableVectorMapping();
-        }
-        return jdbcClient;
-    }
-
     public static Backend selectBackend(String cloudCluster) throws JobException {
         return selectBackend(cloudCluster, -1);
     }
@@ -352,30 +361,26 @@ public class StreamingJobUtils {
         return index;
     }
 
-    /**
-     * When enabling SSL, you need to convert FILE:ca.pem to FILE:ca.pem:md5.
-     */
+    /** Converts certificate file names to {@code FILE:<id>:<md5>} references for CDC. */
     public static Map<String, String> convertCertFile(long dbId, Map<String, String> sourceProperties)
             throws JobException {
-        SmallFileMgr smallFileMgr = Env.getCurrentEnv().getSmallFileMgr();
-        Map<String, String> newProps = new HashMap<>(sourceProperties);
-        if (sourceProperties.containsKey(DataSourceConfigKeys.SSL_ROOTCERT)) {
-            String certFile = sourceProperties.get(DataSourceConfigKeys.SSL_ROOTCERT);
-            if (certFile.startsWith("FILE:")) {
-                String file = certFile.substring(certFile.indexOf(":") + 1);
-                try {
-                    SmallFile smallFile =
-                            smallFileMgr.getSmallFile(dbId, StreamingInsertJob.JOB_FILE_CATALOG, file, true);
-                    newProps.put(DataSourceConfigKeys.SSL_ROOTCERT, "FILE:" + smallFile.id + ":" + smallFile.md5);
-                } catch (DdlException ex) {
-                    throw new JobException("ssl root cert file not found: " + certFile, ex);
-                }
-            } else {
+        Map<String, String> converted = new HashMap<>(sourceProperties);
+        if (converted.containsKey(DataSourceConfigKeys.SSL_ROOTCERT)) {
+            String reference = converted.get(DataSourceConfigKeys.SSL_ROOTCERT);
+            if (!reference.startsWith("FILE:")) {
                 throw new JobException("ssl root cert is not in expected format, "
-                        + "should start with FILE:, got " + certFile);
+                        + "should start with FILE:, got " + reference);
+            }
+            String fileName = reference.substring("FILE:".length());
+            try {
+                SmallFile file = Env.getCurrentEnv().getSmallFileMgr()
+                        .getSmallFile(dbId, StreamingInsertJob.JOB_FILE_CATALOG, fileName, true);
+                converted.put(DataSourceConfigKeys.SSL_ROOTCERT, "FILE:" + file.id + ":" + file.md5);
+            } catch (DdlException e) {
+                throw new JobException("ssl root cert file not found: " + reference, e);
             }
         }
-        return newProps;
+        return converted;
     }
 
     /**
@@ -388,141 +393,64 @@ public class StreamingJobUtils {
      * source table identifier for CDC monitoring.
      */
     public static LinkedHashMap<String, Optional<CreateTableCommand>> generateCreateTableCmds(String targetDb,
-            DataSourceType sourceType,
-            Map<String, String> properties, Map<String, String> targetProperties)
+            List<CdcTableSchema> tables, Map<String, String> properties, Map<String, String> targetProperties)
             throws JobException {
-        LinkedHashMap<String, Optional<CreateTableCommand>> createtblCmds = new LinkedHashMap<>();
-        String includeTables = properties.get(DataSourceConfigKeys.INCLUDE_TABLES);
-        String excludeTables = properties.get(DataSourceConfigKeys.EXCLUDE_TABLES);
-        List<String> includeTablesList = new ArrayList<>();
-        if (includeTables != null) {
-            includeTablesList = Arrays.asList(includeTables.split(","));
+        Database targetDatabase = Env.getCurrentEnv().getInternalCatalog().getDbNullable(targetDb);
+        Preconditions.checkNotNull(targetDatabase, "target database %s does not exist", targetDb);
+        LinkedHashMap<String, Optional<CreateTableCommand>> commands = new LinkedHashMap<>();
+        Set<String> targets = new java.util.HashSet<>();
+        for (CdcTableSchema table : tables) {
+            String sourceTable = table.getTableName();
+            List<String> primaryKeys = table.getPrimaryKeys();
+            if (primaryKeys.isEmpty()) {
+                throw new JobException("Source tables require primary keys: " + sourceTable);
+            }
+            String target = resolveTargetTableName(targetDb, properties, sourceTable);
+            Set<String> excluded = parseExcludeColumns(properties, sourceTable);
+            validateExcludeColumns(excluded, sourceTable,
+                    table.getColumns().stream().map(CdcColumn::getName).collect(Collectors.toSet()), primaryKeys);
+            if (targetDatabase.isTableExist(target) || !targets.add(target)) {
+                commands.put(sourceTable, Optional.empty());
+                continue;
+            }
+            List<CdcColumn> columns = new ArrayList<>(table.getColumns());
+            columns.removeIf(c -> excluded.contains(c.getName()));
+            columns.sort(Comparator.comparing((CdcColumn c) -> !primaryKeys.contains(c.getName()))
+                    .thenComparing(c -> primaryKeys.indexOf(c.getName())));
+            List<ColumnDefinition> definitions = new ArrayList<>();
+            for (CdcColumn column : columns) {
+                if (table.getMappingErrors().containsKey(column.getName())) {
+                    throw new JobException("Unsupported source column " + sourceTable + "." + column.getName()
+                            + ": " + table.getMappingErrors().get(column.getName()));
+                }
+                definitions.add(toCdcColumnDefinition(column));
+            }
+            DistributionDescriptor distribution = new DistributionDescriptor(true, true,
+                    FeConstants.default_bucket_num, primaryKeys);
+            CreateTableInfo info = new CreateTableInfo(true, false, false, InternalCatalog.INTERNAL_CATALOG_NAME,
+                    targetDb, target, definitions, ImmutableList.of(), "olap", KeysType.UNIQUE_KEYS, primaryKeys, "",
+                    PartitionTableInfo.EMPTY, distribution, ImmutableList.of(),
+                    getTableCreateProperties(targetProperties), ImmutableMap.of(), ImmutableList.of());
+            commands.put(sourceTable, Optional.of(new CreateTableCommand(Optional.empty(), info)));
         }
-        List<String> excludeTablesList = new ArrayList<>();
-        if (excludeTables != null) {
-            excludeTablesList = Arrays.asList(excludeTables.split(","));
+        if (commands.isEmpty()) {
+            throw new JobException("No matching source tables found");
         }
+        return commands;
+    }
 
-        JdbcClient jdbcClient = getJdbcClient(sourceType, properties);
-        try {
-            String database = getRemoteDbName(sourceType, properties);
-            String sourceLocation = sourceType == DataSourceType.POSTGRES ? "schema" : "database";
-            List<String> tablesNameList = jdbcClient.getTablesNameList(database);
-            if (tablesNameList.isEmpty()) {
-                throw new JobException("No source tables found in " + sourceLocation + " '" + database + "'");
-            }
-            Database targetDatabase = Env.getCurrentEnv().getInternalCatalog().getDbNullable(targetDb);
-            Preconditions.checkNotNull(targetDatabase, "target database %s does not exist", targetDb);
-            Map<String, String> tableCreateProperties = getTableCreateProperties(targetProperties);
-
-            List<String> noPrimaryKeyTables = new ArrayList<>();
-            for (String table : tablesNameList) {
-                if (!includeTablesList.isEmpty() && !includeTablesList.contains(table)) {
-                    log.info("Skip table {} in database {} as it does not in include_tables {}", table, database,
-                            includeTables);
-                    continue;
-                }
-
-                // if set include_tables, exclude_tables is ignored
-                if (includeTablesList.isEmpty()
-                        && !excludeTablesList.isEmpty() && excludeTablesList.contains(table)) {
-                    log.info("Skip table {} in database {} as it in exclude_tables {}", table, database,
-                            excludeTables);
-                    continue;
-                }
-
-                List<String> primaryKeys = jdbcClient.getPrimaryKeys(database, table);
-                if (primaryKeys.isEmpty()) {
-                    noPrimaryKeyTables.add(table);
-                }
-
-                // Resolve target (Doris) table name; defaults to source table name if not configured
-                String targetTableName = new TableNameInfo(targetDb, properties.getOrDefault(
-                        DataSourceConfigKeys.TABLE + "." + table + "."
-                                + DataSourceConfigKeys.TABLE_TARGET_TABLE_SUFFIX,
-                        table).trim()).getTbl();
-
-                // Validate and apply exclude_columns for this table
-                Set<String> excludeColumns = parseExcludeColumns(properties, table);
-                if (targetDatabase.isTableExist(targetTableName)) {
-                    if (!excludeColumns.isEmpty()) {
-                        Set<String> columnNames = jdbcClient.getJdbcColumnsInfo(database, table).stream()
-                                .map(field -> field.getColumnName())
-                                .collect(Collectors.toSet());
-                        validateExcludeColumns(excludeColumns, table, columnNames, primaryKeys);
-                    }
-                    createtblCmds.put(table, Optional.empty());
-                    continue;
-                }
-
-                List<Column> columns = getColumns(jdbcClient, database, table, primaryKeys);
-                if (!excludeColumns.isEmpty()) {
-                    Set<String> columnNames = columns.stream().map(Column::getName).collect(Collectors.toSet());
-                    validateExcludeColumns(excludeColumns, table, columnNames, primaryKeys);
-                    columns = columns.stream()
-                            .filter(col -> !excludeColumns.contains(col.getName()))
-                            .collect(Collectors.toList());
-                }
-
-                // Convert Column to ColumnDefinition
-                List<ColumnDefinition> columnDefinitions = columns.stream().map(col -> {
-                    DataType dataType = DataType.fromCatalogType(col.getType());
-                    return new ColumnDefinition(col.getName(), dataType, col.isAllowNull(), col.getComment());
-                }).collect(Collectors.toList());
-
-                // Create DistributionDescriptor
-                DistributionDescriptor distribution = new DistributionDescriptor(
-                        true, // isHash
-                        true, // isAutoBucket
-                        FeConstants.default_bucket_num,
-                        primaryKeys
-                );
-
-                // Create CreateTableInfo
-                CreateTableInfo createtblInfo = new CreateTableInfo(
-                        true, // ifNotExists
-                        false, // isExternal
-                        false, // isTemp
-                        InternalCatalog.INTERNAL_CATALOG_NAME, // ctlName
-                        targetDb, // dbName
-                        targetTableName, // tableName
-                        columnDefinitions, // columns
-                        ImmutableList.of(), // indexes
-                        "olap", // engineName
-                        KeysType.UNIQUE_KEYS, // keysType
-                        primaryKeys, // keys
-                        "", // comment
-                        PartitionTableInfo.EMPTY, // partitionTableInfo
-                        distribution, // distribution
-                        ImmutableList.of(), // rollups
-                        new HashMap<>(tableCreateProperties), // properties
-                        ImmutableMap.of(), // extProperties
-                        ImmutableList.of() // clusterKeyColumnNames
-                );
-                CreateTableCommand createtblCmd = new CreateTableCommand(Optional.empty(), createtblInfo);
-                // Key: source (PG/MySQL) table name; Value: command that creates the Doris target table
-                createtblCmds.put(table, Optional.of(createtblCmd));
-            }
-            if (createtblCmds.isEmpty()) {
-                throw new JobException("Can not found match table in database " + database);
-            }
-
-            if (!noPrimaryKeyTables.isEmpty()) {
-                throw new JobException("Source tables require primary keys: "
-                        + String.join(", ", noPrimaryKeyTables)
-                        + ". Add a primary key or exclude these tables.");
-            }
-            return createtblCmds;
-        } finally {
-            jdbcClient.closeClient();
-        }
+    public static String resolveTargetTableName(String targetDb, Map<String, String> properties, String sourceTable) {
+        String target = properties.getOrDefault(DataSourceConfigKeys.TABLE + "." + sourceTable + "."
+                + DataSourceConfigKeys.TABLE_TARGET_TABLE_SUFFIX, sourceTable).trim();
+        return new TableNameInfo(targetDb, target).getTbl();
     }
 
     public static void validateAndCreateTables(String targetDb, DataSourceType sourceType,
             Map<String, String> properties, Map<String, String> targetProperties,
-            List<String> updatedTables, List<String> addedTables) throws Exception {
+            List<String> updatedTables, List<String> addedTables, String jobId, String computeGroup) throws Exception {
+        List<CdcTableSchema> schemas = getTableSchemas(sourceType, properties, jobId, false, true, computeGroup);
         Map<String, Optional<CreateTableCommand>> commands = generateCreateTableCmds(
-                targetDb, sourceType, properties, targetProperties);
+                targetDb, schemas, properties, targetProperties);
         for (String table : updatedTables) {
             if (!commands.containsKey(table)) {
                 throw new JobException("Source table does not exist: " + table);
@@ -536,119 +464,58 @@ public class StreamingJobUtils {
         }
     }
 
-    public static Type getCdcTransportType(Type sourceType) {
-        // CDC JSON carries Base64 text, which the VARBINARY JSON reader would treat as raw bytes.
-        if (sourceType.isVarbinaryType()) {
-            return ScalarType.createStringType();
+    public static Map<String, String> normalizeSourceTableProperties(Map<String, String> properties) {
+        Map<String, String> normalized = new HashMap<>(properties);
+        normalized.computeIfPresent(DataSourceConfigKeys.TABLE, (key, value) -> value.trim());
+        for (String key : List.of(DataSourceConfigKeys.INCLUDE_TABLES, DataSourceConfigKeys.EXCLUDE_TABLES)) {
+            normalized.computeIfPresent(key, (name, value) -> Arrays.stream(value.split(","))
+                    .map(String::trim).filter(table -> !table.isEmpty()).collect(Collectors.joining(",")));
         }
-        // CDC emits unzoned JSON text, unlike JDBC's instant-aware Arrow/JNI carrier.
-        // Keep both the JSON reader and OLAP target on the existing wall-clock contract.
-        if (sourceType.isTimeStampTz()) {
-            return ScalarType.createDatetimeV2Type(((ScalarType) sourceType).getScalarScale());
-        }
-        if (sourceType.isArrayType()) {
-            return new ArrayType(getCdcTransportType(((ArrayType) sourceType).getItemType()));
-        }
-        return sourceType;
+        return normalized;
     }
 
-    public static List<Column> getColumns(JdbcClient jdbcClient,
-            String database,
-            String table,
-            List<String> primaryKeys) {
-        List<Column> columns = jdbcClient.getColumnsFromJdbc(database, table);
-        columns.forEach(col -> {
-            col.setType(getCdcTransportType(col.getType()));
-            Preconditions.checkArgument(!col.getType().isUnsupported(),
-                    "Unsupported column type for source column '%s.%s.%s'",
-                    database, table, col.getName());
-            if (col.getType().isVarchar()) {
-                // The length of varchar needs to be multiplied by 3.
-                int len = col.getType().getLength() * 3;
-                if (len > ScalarType.MAX_VARCHAR_LENGTH) {
-                    col.setType(ScalarType.createStringType());
-                } else {
-                    col.setType(ScalarType.createVarcharType(len));
-                }
-            } else if (col.getType().isChar()) {
-                // The length of char needs to be multiplied by 3.
-                int len = col.getType().getLength() * 3;
-                if (len > ScalarType.MAX_CHAR_LENGTH) {
-                    col.setType(ScalarType.createVarcharType(len));
-                } else {
-                    col.setType(ScalarType.createCharType(len));
-                }
+    public static List<CdcTableSchema> getTableSchemas(DataSourceType sourceType, Map<String, String> properties,
+            String jobId, boolean createJob, String computeGroup) throws JobException {
+        return getTableSchemas(sourceType, properties, jobId, createJob, false, computeGroup);
+    }
+
+    private static List<CdcTableSchema> getTableSchemas(DataSourceType sourceType, Map<String, String> properties,
+            String jobId, boolean createJob, boolean alterTables, String computeGroup) throws JobException {
+        String database = properties.get(DataSourceConfigKeys.DATABASE);
+        if (sourceType == DataSourceType.POSTGRES && StringUtils.isNotBlank(database)) {
+            // PostgreSQL measures identifier length in UTF-8 bytes, not characters.
+            int bytes = database.getBytes(StandardCharsets.UTF_8).length;
+            int maxLength = Config.streaming_pg_max_identifier_length;
+            if (bytes > maxLength) {
+                throw new JobException("database name '" + database + "' is " + bytes
+                        + " bytes, exceeding " + maxLength + "; PostgreSQL truncates it and the"
+                        + " replication-slot lookup would fail.");
             }
-
-            // string can not to be key
-            if (primaryKeys.contains(col.getName())
-                    && col.getDataType() == PrimitiveType.STRING) {
-                col.setType(ScalarType.createVarcharType(ScalarType.MAX_VARCHAR_LENGTH));
-            }
-        });
-
-        // sort columns for primary keys
-        columns.sort(
-                Comparator
-                        .comparing((Column col) -> !primaryKeys.contains(col.getName()))
-                        .thenComparing(
-                                col -> primaryKeys.contains(col.getName())
-                                        ? primaryKeys.indexOf(col.getName())
-                                        : Integer.MAX_VALUE
-                        )
-        );
-
-        return columns;
-    }
-
-    public static void resolveAndValidateSource(DataSourceType sourceType,
-                                                Map<String, String> properties,
-                                                String jobId,
-                                                List<String> tables) throws JobException {
-        if (sourceType == DataSourceType.POSTGRES) {
-            // PG slot/pub: values equal to default = Doris-owned; any other value = user-owned.
-            // (users cannot specify default names since jobId is unknown pre-CREATE)
-            properties.putIfAbsent(DataSourceConfigKeys.SLOT_NAME,
-                    DataSourceConfigKeys.defaultSlotName(jobId));
-            properties.putIfAbsent(DataSourceConfigKeys.PUBLICATION_NAME,
-                    DataSourceConfigKeys.defaultPublicationName(jobId));
-            validateSource(sourceType, properties, jobId, tables);
         }
+        Map<String, String> config = normalizeSourceTableProperties(properties);
+        config.put(DataSourceConfigKeys.JDBC_URL, StreamingJdbcUrlNormalizer.normalize(sourceType,
+                config.get(DataSourceConfigKeys.JDBC_URL)));
+        GetTableSchemasRequest request = new GetTableSchemasRequest();
+        request.setJobId(jobId);
+        request.setDataSource(sourceType.name());
+        request.setConfig(config);
+        request.setCreateJob(createJob);
+        request.setAlterTables(alterTables);
+        request.setFrontendAddress(Env.getCurrentEnv().getMasterHost() + ":" + Env.getCurrentEnv().getMasterHttpPort());
+        return CdcSchemaClient.getTableSchemas(request, computeGroup);
     }
 
-    public static void validateSource(DataSourceType sourceType,
-            Map<String, String> properties,
-            String jobId,
-            List<String> tables) throws JobException {
-        if (sourceType == DataSourceType.POSTGRES) {
-            PostgresResourceValidator.validate(properties, jobId, tables);
-        }
-    }
-
-    /**
-     * Validate source-side resources for a streaming job backed by a TVF. Only cdc_stream
-     * TVF is subject to source validation (e.g. PG slot/publication ownership); other TVFs
-     * (s3, ...) are no-ops.
-     *
-     * <p>originTvfProps is treated as read-only (Nereids may hand back an immutable map).
-     * Defaults are populated into a temporary copy so ownership checks see the effective
-     * slot/pub names without mutating the caller's map.
-     */
-    public static void validateTvfSource(String tvfType,
-                                         Map<String, String> originTvfProps,
-                                         String jobId) throws JobException {
+    public static void validateTvfSource(String tvfType, Map<String, String> properties, String jobId,
+            String computeGroup, long dbId) throws JobException {
         if (!"cdc_stream".equalsIgnoreCase(tvfType)) {
             return;
         }
-        DataSourceType sourceType = DataSourceType.valueOf(
-                originTvfProps.get(DataSourceConfigKeys.TYPE).toUpperCase());
-        List<String> tables = Collections.singletonList(
-                originTvfProps.get(DataSourceConfigKeys.TABLE));
-        Map<String, String> effective = new HashMap<>(originTvfProps);
+        DataSourceType sourceType = DataSourceType.valueOf(properties.get(DataSourceConfigKeys.TYPE).toUpperCase());
+        StreamingJdbcUrlNormalizer.validate(sourceType, properties.get(DataSourceConfigKeys.JDBC_URL));
+        Map<String, String> effective = convertCertFile(dbId, properties);
         populateDefaultSourceProperties(sourceType, effective, jobId);
-        validateSource(sourceType, effective, jobId, tables);
+        getTableSchemas(sourceType, effective, jobId, true, computeGroup);
     }
-
 
     /** Persist resolved resource names so ownership is self-describing after restart. */
     public static void populateDefaultSourceProperties(DataSourceType sourceType,

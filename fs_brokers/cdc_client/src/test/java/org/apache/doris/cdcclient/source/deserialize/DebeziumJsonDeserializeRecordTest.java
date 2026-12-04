@@ -21,6 +21,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -36,6 +37,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -47,7 +49,8 @@ import java.util.Map;
 class DebeziumJsonDeserializeRecordTest {
 
     private static final String DELETE_SIGN = Constants.DORIS_DELETE_SIGN;
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final ObjectMapper MAPPER =
+            new ObjectMapper().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
 
     private final Schema rowSchema =
             SchemaBuilder.struct()
@@ -135,6 +138,7 @@ class DebeziumJsonDeserializeRecordTest {
         Schema vector =
                 SchemaBuilder.array(Schema.FLOAT32_SCHEMA)
                         .name("io.debezium.data.FloatVector")
+                        .version(1)
                         .optional()
                         .build();
         Schema vectorRow =
@@ -142,31 +146,134 @@ class DebeziumJsonDeserializeRecordTest {
                         .name("vector.Value")
                         .field("id", Schema.INT32_SCHEMA)
                         .field("v1", vector)
-                        .field("tail", Schema.STRING_SCHEMA)
-                        .build();
-        Envelope vectorEnvelope =
-                Envelope.defineSchema()
-                        .withName("vector.Envelope")
-                        .withRecord(vectorRow)
-                        .withSource(sourceSchema)
+                        .field("tail", Schema.OPTIONAL_STRING_SCHEMA)
                         .build();
         Struct after =
                 new Struct(vectorRow)
                         .put("id", 1)
                         .put("v1", java.util.Arrays.asList(1.25f, -2.5f, 0f, 4f))
                         .put("tail", "tail");
-        Struct value =
-                new Struct(vectorEnvelope.schema())
-                        .put(Envelope.FieldName.OPERATION, "c")
-                        .put(Envelope.FieldName.AFTER, after)
-                        .put(Envelope.FieldName.SOURCE, source("t1"));
-        SourceRecord record = new SourceRecord(null, null, "t1", vectorEnvelope.schema(), value);
-        DeserializeResult result =
-                newDeserializer(new HashMap<>()).deserialize(new HashMap<>(), record);
-        JsonNode row = MAPPER.readTree(result.getRecords().get(0));
-        assertTrue(row.get("v1").isArray());
-        assertEquals(MAPPER.readTree("[1.25,-2.5,0.0,4.0]"), row.get("v1"));
-        assertEquals("tail", row.get("tail").asText());
+        for (Envelope.Operation operation : List.of(Envelope.Operation.CREATE, Envelope.Operation.READ)) {
+            JsonNode row = deserializeRow(operation, after);
+            assertTrue(row.get("v1").isArray());
+            assertEquals(MAPPER.readTree("[1.25,-2.5,0.0,4.0]"), row.get("v1"));
+            assertEquals("tail", row.get("tail").asText());
+        }
+    }
+
+    @Test
+    void postgresSnapshotRetainsUuidJsonAndDecimalPrecision() throws Exception {
+        Schema postgresRow =
+                SchemaBuilder.struct()
+                        .name("postgres_cdc_source.contract.t.Value")
+                        .field("id", Schema.INT32_SCHEMA)
+                        .field("pk2", Schema.INT32_SCHEMA)
+                        .field(
+                                "u",
+                                SchemaBuilder.string()
+                                        .name("io.debezium.data.Uuid")
+                                        .version(1)
+                                        .optional()
+                                        .build())
+                        .field(
+                                "j",
+                                SchemaBuilder.string()
+                                        .name("io.debezium.data.Json")
+                                        .version(1)
+                                        .optional()
+                                        .build())
+                        .field("n", decimalSchema(38))
+                        .field("hi", decimalSchema(65))
+                        .field("ts", io.debezium.time.MicroTimestamp.builder().optional().build())
+                        .field("t0", io.debezium.time.Timestamp.builder().optional().build())
+                        .field("t3", io.debezium.time.Timestamp.builder().optional().build())
+                        .field("t6", io.debezium.time.MicroTimestamp.builder().optional().build())
+                        .optional()
+                        .build();
+        Struct after =
+                new Struct(postgresRow)
+                        .put("id", 1)
+                        .put("pk2", 2)
+                        .put("u", "123e4567-e89b-12d3-a456-426614174000")
+                        .put("j", "{\"a\":[1,null],\"n\":9007199254740993}")
+                        .put("n", new BigDecimal("12345678901234567890123456789012.123456"))
+                        .put(
+                                "hi",
+                                new BigDecimal(
+                                        "12345678901234567890123456789012345678901234567890123456789.123456"))
+                        .put("ts", 1_796_042_096_123_456L)
+                        .put("t0", 1_796_042_096_000L)
+                        .put("t3", 1_796_042_096_123L)
+                        .put("t6", 1_796_042_096_123_456L);
+
+        JsonNode row = deserializeRow(Envelope.Operation.READ, after);
+        assertEquals("123e4567-e89b-12d3-a456-426614174000", row.get("u").asText());
+        assertEquals("12345678901234567890123456789012.123456", row.get("n").asText());
+        assertEquals(
+                "12345678901234567890123456789012345678901234567890123456789.123456",
+                row.get("hi").asText());
+        assertEquals("9007199254740993", MAPPER.readTree(row.get("j").asText()).get("n").asText());
+        assertEquals("2026-11-30 12:34:56.123456", row.get("t6").asText());
+    }
+
+    @Test
+    void negativeScaleDecimalsEmitPlainJsonWithoutChangingFractionalScale() throws Exception {
+        Schema decimal = Decimal.builder(-2).optional().build();
+        Schema decimalRow = SchemaBuilder.struct()
+                .name("numeric_boundary.Value")
+                .field("amount", decimal)
+                .field("fraction", Decimal.builder(4).build())
+                .field("values", SchemaBuilder.array(decimal).build())
+                .optional()
+                .build();
+        Struct after = new Struct(decimalRow)
+                .put("amount", new BigDecimal("1.24E+4"))
+                .put("fraction", new BigDecimal("12.3450"))
+                .put("values", java.util.Arrays.asList(
+                        new BigDecimal("1.24E+4"), new BigDecimal("-1.24E+4"),
+                        new BigDecimal("0E+2"), null));
+
+        for (Envelope.Operation operation : List.of(Envelope.Operation.READ, Envelope.Operation.CREATE)) {
+            String json = deserializeJson(operation, after);
+            assertEquals("12400", MAPPER.readTree(json).get("amount").asText());
+            assertTrue(json.contains("\"fraction\":12.3450"), json);
+            assertTrue(json.contains("\"values\":[12400,-12400,0,null]"), json);
+        }
+    }
+
+    @Test
+    void mysqlMaximumDecimalsRemainExact() throws Exception {
+        String[] columns = {"d37", "d38", "d65", "u37", "u38", "u65"};
+        SchemaBuilder builder = SchemaBuilder.struct().name("mysql_boundary.Value");
+        for (String column : columns) {
+            builder.field(column, decimalSchema(Integer.parseInt(column.substring(1))));
+        }
+        Struct after = new Struct(builder.optional().build());
+        for (String column : columns) {
+            int precision = Integer.parseInt(column.substring(1));
+            after.put(column, new BigDecimal("9".repeat(precision - 6) + ".999999"));
+        }
+
+        JsonNode row = deserializeRow(Envelope.Operation.READ, after);
+        for (String column : columns) {
+            int precision = Integer.parseInt(column.substring(1));
+            BigDecimal expected = new BigDecimal("9".repeat(precision - 6) + ".999999");
+            assertEquals(0, expected.compareTo(row.get(column).decimalValue()), column);
+        }
+    }
+
+    @Test
+    void mysqlVarcharBoundaryRemainsExact() throws Exception {
+        Schema varcharRow =
+                SchemaBuilder.struct()
+                        .name("mysql_boundary.Value")
+                        .field("v45", Schema.OPTIONAL_STRING_SCHEMA)
+                        .optional()
+                        .build();
+        Struct after = new Struct(varcharRow).put("v45", "y".repeat(21845));
+
+        JsonNode row = deserializeRow(Envelope.Operation.READ, after);
+        assertEquals("y".repeat(21845), row.get("v45").asText());
     }
 
     @Test
@@ -189,7 +296,37 @@ class DebeziumJsonDeserializeRecordTest {
     }
 
     private SourceRecord record(Struct value) {
-        return new SourceRecord(null, null, "t1", envelope.schema(), value);
+        return new SourceRecord(null, null, "t1", value.schema(), value);
+    }
+
+    private Schema decimalSchema(int precision) {
+        return Decimal.builder(6)
+                .parameter("connect.decimal.precision", Integer.toString(precision))
+                .optional()
+                .build();
+    }
+
+    private JsonNode deserializeRow(Envelope.Operation operation, Struct after) throws Exception {
+        return MAPPER.readTree(deserializeJson(operation, after));
+    }
+
+    private String deserializeJson(Envelope.Operation operation, Struct after) throws Exception {
+        Envelope rowEnvelope =
+                Envelope.defineSchema()
+                        .withName("t1.Envelope")
+                        .withRecord(after.schema())
+                        .withSource(sourceSchema)
+                        .build();
+        Struct value =
+                new Struct(rowEnvelope.schema())
+                        .put(Envelope.FieldName.OPERATION, operation.code())
+                        .put(Envelope.FieldName.AFTER, after)
+                        .put(Envelope.FieldName.SOURCE, source("t1"));
+        DeserializeResult result =
+                newDeserializer(new HashMap<>()).deserialize(Map.of(), record(value));
+        assertEquals(DeserializeResult.Type.DML, result.getType());
+        assertEquals(1, result.getRecords().size());
+        return result.getRecords().get(0);
     }
 
     private Struct envelopeValue(Envelope.Operation op, Struct before, Struct after) {

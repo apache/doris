@@ -39,6 +39,7 @@ import org.apache.doris.datasource.jdbc.client.JdbcClientException;
 import org.apache.doris.job.base.AbstractJob;
 import org.apache.doris.job.base.JobExecutionConfiguration;
 import org.apache.doris.job.base.TimerDefinition;
+import org.apache.doris.job.cdc.CdcTableSchema;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.StreamingTaskStatus;
 import org.apache.doris.job.cdc.request.CommitOffsetRequest;
@@ -271,19 +272,15 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         try {
             init();
             checkRequiredSourceProperties();
-            StreamingJobUtils.checkCdcDriverPrivilege(ConnectContext.get(),
-                    sourceProperties.get(DataSourceConfigKeys.DRIVER_URL));
-            DataSourceConfigValidator.validateSourceBeforeTableCreation(
-                    dataSourceType, sourceProperties);
-            List<String> createTbls = createTableIfNotExists();
-            this.syncTables = createTbls;
-            if (sourceProperties.get(DataSourceConfigKeys.INCLUDE_TABLES) == null) {
+            StreamingJobUtils.populateDefaultSourceProperties(
+                    dataSourceType, sourceProperties, String.valueOf(getJobId()));
+            List<String> sourceTables = createTableIfNotExists();
+            this.syncTables = sourceTables;
+            if (StringUtils.isBlank(sourceProperties.get(DataSourceConfigKeys.INCLUDE_TABLES))) {
                 // cdc need the final includeTables
-                String includeTables = String.join(",", createTbls);
+                String includeTables = String.join(",", sourceTables);
                 sourceProperties.put(DataSourceConfigKeys.INCLUDE_TABLES, includeTables);
             }
-            StreamingJobUtils.resolveAndValidateSource(
-                    dataSourceType, sourceProperties, String.valueOf(getJobId()), createTbls);
             this.offsetProvider = createOffsetProvider(getConvertedSourceProperties());
             this.offsetProvider.initOnCreate(this.syncTables);
         } catch (Exception ex) {
@@ -300,10 +297,6 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     private void checkRequiredSourceProperties() {
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.JDBC_URL) != null,
                 "jdbc_url is required property");
-        Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DRIVER_URL) != null,
-                "driver_url is required property");
-        Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.DRIVER_CLASS) != null,
-                "driver_class is required property");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.USER) != null,
                 "user is required property");
         Preconditions.checkArgument(sourceProperties.get(DataSourceConfigKeys.PASSWORD) != null,
@@ -320,11 +313,14 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     private List<String> createTableIfNotExists() throws Exception {
         List<String> syncTbls = new ArrayList<>();
         Map<String, String> effectiveSourceProperties = buildConvertedSourceProperties(sourceProperties);
+        List<CdcTableSchema> schemas = StreamingJobUtils.getTableSchemas(
+                dataSourceType, effectiveSourceProperties, String.valueOf(getJobId()),
+                true, cloudCluster);
         // Key: source table name; Value: CREATE TABLE command, or empty if the target already exists.
         // The source and target table names differ when "table.<src>.target_table" is configured.
         LinkedHashMap<String, Optional<CreateTableCommand>> createTblCmds =
                 StreamingJobUtils.generateCreateTableCmds(targetDb,
-                        dataSourceType, effectiveSourceProperties, targetProperties);
+                        schemas, effectiveSourceProperties, targetProperties);
         for (Map.Entry<String, Optional<CreateTableCommand>> entry : createTblCmds.entrySet()) {
             String srcTable = entry.getKey();
             if (entry.getValue().isPresent()) {
@@ -401,7 +397,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     // returns the validated compute_group value, or null when the property is absent.
     // throws if the key is present but blank, non-cloud mode, or the user lacks USAGE on the cluster.
-    private String validateComputeGroupProperty(Map<String, String> props) throws AnalysisException {
+    public static String validateComputeGroupProperty(Map<String, String> props) throws AnalysisException {
         if (props == null || !props.containsKey(StreamingJobProperties.COMPUTE_GROUP_PROPERTY)) {
             return null;
         }
@@ -439,21 +435,19 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     private void initInsertJob() {
         try {
             init();
-            ConnectContext ctx = ConnectContext.get();
             UnboundTVFRelation currentTvf = getCurrentTvf();
             this.tvfType = currentTvf.getFunctionName();
             this.originTvfProps = currentTvf.getProperties().getMap();
-            if (CdcStreamTableValuedFunction.NAME.equalsIgnoreCase(tvfType)) {
-                StreamingJobUtils.checkCdcDriverPrivilege(ctx, originTvfProps.get(DataSourceConfigKeys.DRIVER_URL));
-            }
             this.offsetProvider = createOffsetProvider(sourceProperties);
-            this.offsetProvider.ensureInitialized(getJobId(), originTvfProps);
+            Map<String, String> providerProperties = buildProviderProperties();
+            this.offsetProvider.ensureInitialized(getJobId(), providerProperties);
             // cdc_stream TVF has TABLE; S3 TVF doesn't, so syncTables stays null there.
-            String tvfTable = originTvfProps.get(DataSourceConfigKeys.TABLE);
+            String tvfTable = providerProperties.get(DataSourceConfigKeys.TABLE);
             this.syncTables = tvfTable == null ? null : Collections.singletonList(tvfTable);
             // Validate source-side resources (e.g. PG slot/publication ownership) once at job
             // creation so conflicts fail fast. No-op for standalone cdc_stream TVF (no job).
-            StreamingJobUtils.validateTvfSource(tvfType, originTvfProps, String.valueOf(getJobId()));
+            StreamingJobUtils.validateTvfSource(
+                    tvfType, originTvfProps, String.valueOf(getJobId()), cloudCluster, getDbId());
             this.offsetProvider.initOnCreate(this.syncTables);
             // validate offset props, only for s3 cause s3 tvf no offset prop
             if (jobProperties.getOffsetProperty() != null
@@ -524,7 +518,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     public void validateAlterOffset(String offset) throws AnalysisException {
         try {
             if (isTvfJob()) {
-                offsetProvider.ensureInitialized(getJobId(), getOriginTvfProps());
+                offsetProvider.ensureInitialized(getJobId(), buildProviderProperties());
             }
             offsetProvider.validateAlterOffset(offset);
         } catch (Exception ex) {
@@ -661,12 +655,10 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         source = buildConvertedSourceProperties(source);
         try {
             // Prepare resources before entering JobManager's global write lock.
+            String computeGroup = command.getProperties().getOrDefault(
+                    StreamingJobProperties.COMPUTE_GROUP_PROPERTY, cloudCluster);
             StreamingJobUtils.validateAndCreateTables(targetDb, dataSourceType,
-                    source, target, updatedTables, addedTables);
-            if (dataSourceType == DataSourceType.POSTGRES) {
-                PostgresResourceValidator.ensurePublicationCoversTables(
-                        source, String.valueOf(getJobId()), updatedTables);
-            }
+                    source, target, updatedTables, addedTables, String.valueOf(getJobId()), computeGroup);
         } catch (Exception e) {
             throw new JobException("Failed to prepare include_tables change: " + e.getMessage(), e);
         }
@@ -906,7 +898,8 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     private Map<String, String> buildConvertedSourceProperties(Map<String, String> inputProperties)
             throws JobException {
         Map<String, String> convertedProperties =
-                StreamingJobUtils.convertCertFile(getDbId(), inputProperties);
+                StreamingJobUtils.convertCertFile(getDbId(),
+                        StreamingJobUtils.normalizeSourceTableProperties(inputProperties));
         convertedProperties.put(DataSourceConfigKeys.JDBC_URL,
                 StreamingJdbcUrlNormalizer.normalize(dataSourceType,
                         convertedProperties.get(DataSourceConfigKeys.JDBC_URL)));
@@ -920,7 +913,11 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         return originTvfProps;
     }
 
-    private Map<String, String> getProviderProps() throws JobException {
+    private Map<String, String> buildProviderProperties() throws JobException {
+        if (CdcStreamTableValuedFunction.NAME.equalsIgnoreCase(tvfType)) {
+            return StreamingJobUtils.convertCertFile(getDbId(),
+                    StreamingJobUtils.normalizeSourceTableProperties(getOriginTvfProps()));
+        }
         return isTvfJob() ? getOriginTvfProps() : getConvertedSourceProperties();
     }
 
@@ -960,7 +957,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         long start = System.currentTimeMillis();
         try {
             // when fe restart, offsetProvider.jobId may be null
-            Map<String, String> props = getProviderProps();
+            Map<String, String> props = buildProviderProperties();
             offsetProvider.ensureInitialized(getJobId(), props);
             offsetProvider.fetchRemoteMeta(jobProperties, props);
         } catch (Exception ex) {
@@ -1897,7 +1894,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     public void replayOffsetProviderIfNeed() throws JobException {
         if (offsetProvider != null) {
             // when fe restart, offsetProvider.jobId/sourceProperties may be null
-            offsetProvider.ensureInitialized(getJobId(), getProviderProps());
+            offsetProvider.ensureInitialized(getJobId(), buildProviderProperties());
             offsetProvider.replayIfNeed(this);
         }
     }
@@ -1943,7 +1940,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         if (this.offsetProvider instanceof JdbcSourceOffsetProvider) {
             // Best-effort refresh; don't block DROP JOB if SSL cert resolution fails.
             try {
-                offsetProvider.ensureInitialized(getJobId(), getProviderProps());
+                offsetProvider.ensureInitialized(getJobId(), buildProviderProperties());
             } catch (JobException ex) {
                 log.warn("refresh provider props before cleanMeta failed, job id: {}", getJobId(), ex);
             }

@@ -17,6 +17,8 @@
 
 package org.apache.doris.cdcclient.source.deserialize;
 
+import org.apache.doris.cdcclient.utils.SchemaChangeTestUtils;
+
 import static org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.EventDispatcherImpl.HISTORY_RECORD_FIELD;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -35,6 +37,7 @@ import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.sql.Types;
@@ -78,10 +81,51 @@ class MySqlSchemaChangeDeserializeTest {
         assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
         assertNull(result.getUnsupportedReason());
         assertEquals(Collections.singletonList("ALTER TABLE `doris_db`.`t1` ADD COLUMN `v1` ARRAY<FLOAT>"),
-                result.getDdls());
+                SchemaChangeTestUtils.describeChanges(result));
         assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
         // The caller applies the candidate schema only after the target DDL succeeds.
         assertEquals(baseline, deserializer.getTableSchemas().get(TABLE).getTable());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DATETIME,0", "TIMESTAMP,0", "DATETIME(0),0", "TIMESTAMP(0),0",
+        "DATETIME(6),6", "TIMESTAMP(6),6"})
+    void addedTemporalColumnPreservesExplicitOrDefaultPrecision(String definition, int precision) throws Exception {
+        Table baseline = table("id");
+        boolean timestamp = definition.startsWith("TIMESTAMP");
+        Column column = Column.editor().name("created_at")
+                .type(timestamp ? "TIMESTAMP" : "DATETIME")
+                .jdbcType(timestamp ? Types.TIMESTAMP_WITH_TIMEZONE : Types.TIMESTAMP)
+                .length(precision).scale(precision).optional(true).create();
+        Table fresh = baseline.edit().addColumn(column).create();
+        MySqlDebeziumJsonDeserializer deserializer = newDeserializer(baseline);
+
+        DeserializeResult result = deserializer.deserialize(CONTEXT,
+                schemaChangeRecord("ALTER TABLE t1 ADD COLUMN created_at " + definition, fresh));
+
+        assertEquals(DeserializeResult.Type.SCHEMA_CHANGE, result.getType());
+        assertNull(result.getUnsupportedReason());
+        assertEquals(Collections.singletonList(
+                "ALTER TABLE `doris_db`.`t1` ADD COLUMN `created_at` DATETIME(" + precision + ")"),
+                SchemaChangeTestUtils.describeChanges(result));
+        assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
+        assertEquals(baseline, deserializer.getTableSchemas().get(TABLE).getTable());
+    }
+
+    @Test
+    void unknownAddedColumnRejectsTheEntireEventAndKeepsBaseline() throws Exception {
+        Table baseline = table("id");
+        Table fresh = baseline.edit().addColumn(Column.editor().name("known").type("INT")
+                .jdbcType(Types.INTEGER).optional(true).create())
+                .addColumn(Column.editor().name("unknown").type("GEOMETRY")
+                        .jdbcType(Types.OTHER).optional(true).create()).create();
+        MySqlDebeziumJsonDeserializer deserializer = newDeserializer(baseline);
+        DeserializeResult result = deserializer.deserialize(CONTEXT, schemaChangeRecord(
+                "ALTER TABLE t1 ADD COLUMN known INT, ADD COLUMN unknown GEOMETRY", fresh));
+        assertNotNull(result.getUnsupportedReason());
+        assertTrue(result.getSchemaChanges().isEmpty());
+        assertEquals(baseline, deserializer.getTableSchemas().get(TABLE).getTable());
+        assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
     }
 
     @Test
@@ -196,7 +240,7 @@ class MySqlSchemaChangeDeserializeTest {
         assertNull(result.getUnsupportedReason());
         assertEquals(
                 Collections.singletonList("ALTER TABLE `doris_db`.`t1` ADD COLUMN `age` INT"),
-                result.getDdls());
+                SchemaChangeTestUtils.describeChanges(result));
         assertEquals(fresh, result.getUpdatedSchemas().get(TABLE).getTable());
     }
 

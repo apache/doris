@@ -7,3 +7,15 @@ B1	2
 B1	10
 Doris	18
 
+-- !ssl_job_snapshot --
+B1	10
+Doris	18
+
+-- !ssl_job_resumed --
+B1	10
+Doris	18
+SSLResume	27
+
+-- !ssl_standalone_tvf --
+SSLStandalone	28
+

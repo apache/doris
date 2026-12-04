@@ -265,6 +265,32 @@ suite("test_streaming_mysql_job_sc_advanced", "p0,external,mysql,external_docker
         qt_column_comment_resumed """SELECT name, age2, first_col, after_name, city, mixed_col
             FROM ${table1} WHERE name='H1' ORDER BY name"""
 
+        // GEOMETRY values can be serialized, but their target type requires manual mapping.
+        connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysqlPort}") {
+            sql "ALTER TABLE ${mysqlDb}.${table1} ADD COLUMN shape GEOMETRY"
+            sql """INSERT INTO ${mysqlDb}.${table1} (name,age2,shape)
+                    VALUES ('I1',9,ST_GeomFromText('POINT(1 2)'))"""
+        }
+        waitForPause("unrecognized MySQL type", ["shape (GEOMETRY)", "ADD COLUMN shape GEOMETRY"])
+        qt_unsupported_add_paused """SELECT Status FROM jobs("type"="insert") WHERE Name='${jobName}'"""
+        qt_unsupported_add_not_applied """SELECT COUNT(*) FROM information_schema.columns
+                WHERE table_schema='${currentDb}' AND table_name='${table1}' AND column_name='shape'"""
+        qt_unsupported_add_row_not_written "SELECT COUNT(*) FROM ${table1} WHERE name='I1'"
+        sql "ALTER TABLE ${table1} ADD COLUMN shape STRING NULL"
+        long beforeUnsupportedResume = succeedCount()
+        sql "RESUME JOB WHERE jobname='${jobName}'"
+        waitForRow("I1")
+        waitForCommit(beforeUnsupportedResume)
+        connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysqlPort}") {
+            sql """INSERT INTO ${mysqlDb}.${table1} (name,age2,shape)
+                    VALUES ('J1',10,ST_GeomFromText('POINT(3 4)'))"""
+        }
+        waitForRow("J1")
+        qt_unsupported_add_resumed """SELECT name,age2,json_extract_string(shape,'\$.type'),
+                CAST(json_extract_double(shape,'\$.coordinates[0]') AS INT),
+                CAST(json_extract_double(shape,'\$.coordinates[1]') AS INT)
+                FROM ${table1} WHERE name IN ('H1','I1','J1') ORDER BY name"""
+
         assert (sql """SELECT Status FROM jobs("type"="insert") WHERE Name='${jobName}'""")[0][0] == "RUNNING"
 
         sql """DROP JOB IF EXISTS where jobname = '${jobName}'"""

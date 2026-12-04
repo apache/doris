@@ -64,6 +64,7 @@ final class MockDorisServer implements AutoCloseable {
     private final AtomicInteger failedCommitOffsetCount = new AtomicInteger();
     private final AtomicBoolean blockNextDdlResponse = new AtomicBoolean();
     private final AtomicBoolean failCommitOffset = new AtomicBoolean();
+    private volatile String targetDb;
     private volatile String committedOffset;
     private volatile boolean partialDdlRetryScenario;
     private volatile CountDownLatch ddlRequestArrived;
@@ -113,9 +114,12 @@ final class MockDorisServer implements AutoCloseable {
                             + String.join(",", properties)
                             + "]}}";
         } else if (path.equals("/api/streaming/schema_change")) {
-            // FE schema-change endpoint: body is {"stmt":"<DDL>"}
+            // Mirror the structured schema-change endpoint.
             JsonNode node = MAPPER.readTree(body);
-            executedDdls.add(node.path("stmt").asText(""));
+            org.apache.doris.job.cdc.request.AlterTableRequest change = MAPPER.treeToValue(node,
+                    org.apache.doris.job.cdc.request.AlterTableRequest.class);
+            String description = org.apache.doris.cdcclient.utils.SchemaChangeTestUtils.describe(change, targetDb);
+            executedDdls.add(description);
             if (blockNextDdlResponse.compareAndSet(true, false)) {
                 ddlRequestArrived.countDown();
                 try {
@@ -140,7 +144,7 @@ final class MockDorisServer implements AutoCloseable {
                 schemaColumns.add("city");
                 response = "{\"code\":1,\"msg\":\"unrecognized DDL response\"}";
             } else {
-                response = applyDdlToMockSchema(node.path("stmt").asText(""));
+                response = applyDdlToMockSchema(description);
             }
             ddlResponses.add(response);
         } else if (path.equals("/api/streaming/report_task_failure")) {
@@ -162,6 +166,10 @@ final class MockDorisServer implements AutoCloseable {
 
     int port() {
         return server.getAddress().getPort();
+    }
+
+    void setTargetDb(String targetDb) {
+        this.targetDb = targetDb;
     }
 
     /** All JSON rows received via stream-load, in arrival order. */
