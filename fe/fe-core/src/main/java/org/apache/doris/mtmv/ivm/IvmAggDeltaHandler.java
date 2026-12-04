@@ -30,6 +30,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -450,12 +451,16 @@ class IvmAggDeltaHandler {
         // When an aggregate MV defines explicit KEY, PARTITION BY, or HASH distribution columns,
         // those visible columns precede __DORIS_IVM_ROW_ID_COL__ in the physical schema. Adding
         // redundant equality conjuncts on any visible key column that directly passes through a
-        // group key unlocks Bucket Shuffle Join, dynamic partition pruning, and prefix/ZoneMap
-        // pruning even without ivm_use_full_keys.
-        Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
-                rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta);
-        if (!directGroupKeyByMvColName.isEmpty()) {
-            for (String keyColName : collectVisibleMvKeyColumnNames(ctx.getMtmv())) {
+        // group key unlocks Bucket Shuffle Join (and runtime-filter / prefix pruning when both
+        // sides are non-nullable and use EqualTo) even without ivm_use_full_keys.
+        Set<String> visibleMvKeyNames = collectVisibleMvKeyColumnNames(ctx.getMtmv());
+        if (!visibleMvKeyNames.isEmpty()) {
+            Set<String> targetLowerNames = visibleMvKeyNames.stream()
+                    .map(name -> name.toLowerCase(Locale.ROOT))
+                    .collect(Collectors.toSet());
+            Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
+                    rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta, targetLowerNames);
+            for (String keyColName : visibleMvKeyNames) {
                 Integer groupKeyIndex = directGroupKeyByMvColName.get(keyColName.toLowerCase(Locale.ROOT));
                 if (groupKeyIndex == null) {
                     continue;
@@ -466,7 +471,9 @@ class IvmAggDeltaHandler {
                         || !addedMvSlots.add(mvKey.getExprId())) {
                     continue;
                 }
-                conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
+                conjuncts.add(!mvKey.nullable() && !deltaKey.nullable()
+                        ? new EqualTo(mvKey, deltaKey)
+                        : new NullSafeEqual(mvKey, deltaKey));
             }
         }
         // Row-id may be NULL (single key used directly as largeint), so match with null-safe
@@ -480,32 +487,35 @@ class IvmAggDeltaHandler {
     private Set<String> collectVisibleMvKeyColumnNames(MTMV mtmv) {
         Set<String> keyNames = new LinkedHashSet<>();
         for (Column col : mtmv.getKeyColumnsByIndexId(mtmv.getBaseIndexId())) {
-            if (!IvmUtil.isIvmHiddenColumn(col.getName())) {
+            if (col.isVisible() && !IvmUtil.isIvmHiddenColumn(col.getName())) {
                 keyNames.add(col.getName());
             }
         }
         for (Column col : mtmv.getPartitionColumns()) {
-            if (!IvmUtil.isIvmHiddenColumn(col.getName())) {
+            if (col.isVisible() && !IvmUtil.isIvmHiddenColumn(col.getName())) {
                 keyNames.add(col.getName());
             }
         }
+        // getDistributionColumnNames() returns lowercased names, so resolve via catalog column
+        // to check visibility and preserve original case for IvmUtil.isIvmHiddenColumn().
         for (String colName : mtmv.getDistributionColumnNames()) {
-            if (!IvmUtil.isIvmHiddenColumn(colName)) {
-                keyNames.add(colName);
+            Column col = mtmv.getColumn(colName);
+            if (col != null && col.isVisible() && !IvmUtil.isIvmHiddenColumn(col.getName())) {
+                keyNames.add(col.getName());
             }
         }
         return keyNames;
     }
 
     /**
-     * Maps each visible MV output column name (lowercased) to its group-key index when the column
-     * is a direct passthrough (or plain rename) of a group key slot of {@code normalizedAgg}.
-     * Columns that apply any expression or cast above the aggregate are omitted so we never pair a
-     * transformed MV value against an untransformed delta group key.
+     * Maps each requested visible MV output column name (lowercased) to its group-key index when
+     * the column is a direct passthrough (or plain rename) of a group key slot of
+     * {@code normalizedAgg}. Columns that apply any expression or cast above the aggregate are
+     * omitted so we never pair a transformed MV value against an untransformed delta group key.
      */
     private Map<String, Integer> resolveDirectGroupKeyMapping(Plan rootPlan,
-            LogicalAggregate<?> normalizedAgg, IvmAggMeta aggMeta) {
-        if (rootPlan == null || aggMeta.isScalarAgg()) {
+            LogicalAggregate<?> normalizedAgg, IvmAggMeta aggMeta, Set<String> targetLowerNames) {
+        if (rootPlan == null || aggMeta.isScalarAgg() || targetLowerNames.isEmpty()) {
             return Collections.emptyMap();
         }
         List<LogicalProject<?>> projectsAboveAgg = new ArrayList<>();
@@ -524,7 +534,8 @@ class IvmAggDeltaHandler {
         Set<String> ambiguousNames = new HashSet<>();
         for (Slot rootSlot : rootPlan.getOutput()) {
             String colName = rootSlot.getName();
-            if (IvmUtil.isIvmHiddenColumn(colName)) {
+            String normalizedName = colName.toLowerCase(Locale.ROOT);
+            if (IvmUtil.isIvmHiddenColumn(colName) || !targetLowerNames.contains(normalizedName)) {
                 continue;
             }
             Slot traced = traceDirectSlotThroughProjects(rootSlot, projectsAboveAgg);
@@ -535,7 +546,6 @@ class IvmAggDeltaHandler {
             if (groupKeyIndex < 0) {
                 continue;
             }
-            String normalizedName = colName.toLowerCase(Locale.ROOT);
             if (ambiguousNames.contains(normalizedName)) {
                 continue;
             }

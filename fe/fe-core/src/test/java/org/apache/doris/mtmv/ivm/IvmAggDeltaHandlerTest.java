@@ -66,8 +66,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -963,7 +965,8 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertEquals(2, join.getHashJoinConjuncts().size(),
                 "expected visible MV key conjunct plus row_id conjunct, got: " + join.getHashJoinConjuncts());
         Assertions.assertTrue(join.getHashJoinConjuncts().stream()
-                .anyMatch(c -> c instanceof NullSafeEqual && c.toSql().contains("id")
+                .anyMatch(c -> (c instanceof EqualTo || c instanceof NullSafeEqual)
+                        && c.toSql().contains("id")
                         && !c.toSql().contains(Column.IVM_ROW_ID_COL)));
         Assertions.assertTrue(join.getHashJoinConjuncts().stream()
                 .anyMatch(c -> c instanceof NullSafeEqual && c.toSql().contains(Column.IVM_ROW_ID_COL)));
@@ -987,9 +990,12 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         LogicalOlapScan leftScan = buildScanForTable(1L, "l");
         LogicalOlapScan rightScan = buildScanForTable(2L, "r");
         Slot leftId = leftScan.getOutput().get(0);
+        Slot leftName = leftScan.getOutput().get(1);
         Slot rightId = rightScan.getOutput().get(0);
+        Slot rightName = rightScan.getOutput().get(1);
+        // Join on name rather than id so left_id and right_id can hold distinct values.
         LogicalJoin<LogicalOlapScan, LogicalOlapScan> joinInput = new LogicalJoin<>(
-                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftId, rightId)),
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftName, rightName)),
                 leftScan, rightScan, JoinReorderContext.EMPTY);
         Alias countAlias = new Alias(new Count(), "cnt");
         LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> agg = new LogicalAggregate<>(
@@ -1008,17 +1014,21 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Slot deltaLeftId = deltaTop.getOutput().get(1);
         Slot deltaRightId = deltaTop.getOutput().get(2);
 
-        List<Expression> keyConjuncts = join.getHashJoinConjuncts().stream()
-                .filter(c -> c instanceof NullSafeEqual && !c.toSql().contains(Column.IVM_ROW_ID_COL))
-                .collect(Collectors.toList());
-        Assertions.assertEquals(2, keyConjuncts.size(),
-                "expected aliased visible MV keys to produce distinct conjuncts: " + keyConjuncts);
-        Set<ExprId> deltaSides = keyConjuncts.stream()
-                .map(c -> ((Slot) ((NullSafeEqual) c).right()).getExprId())
-                .collect(Collectors.toSet());
-        Assertions.assertEquals(2, deltaSides.size());
-        Assertions.assertTrue(deltaSides.contains(deltaLeftId.getExprId()));
-        Assertions.assertTrue(deltaSides.contains(deltaRightId.getExprId()));
+        Map<String, ExprId> mvToDeltaKey = new HashMap<>();
+        for (Expression conjunct : join.getHashJoinConjuncts()) {
+            if (conjunct.toSql().contains(Column.IVM_ROW_ID_COL)) {
+                continue;
+            }
+            Assertions.assertTrue(conjunct instanceof EqualTo || conjunct instanceof NullSafeEqual,
+                    "unexpected apply join conjunct: " + conjunct);
+            Slot leftSlot = (Slot) conjunct.child(0);
+            Slot rightSlot = (Slot) conjunct.child(1);
+            mvToDeltaKey.put(leftSlot.getName(), rightSlot.getExprId());
+        }
+        Assertions.assertEquals(2, mvToDeltaKey.size(),
+                "expected aliased visible MV keys to produce distinct conjuncts: " + mvToDeltaKey);
+        Assertions.assertEquals(deltaLeftId.getExprId(), mvToDeltaKey.get("left_id"));
+        Assertions.assertEquals(deltaRightId.getExprId(), mvToDeltaKey.get("right_id"));
     }
 
     @Test
