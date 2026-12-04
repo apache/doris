@@ -31,6 +31,7 @@ import org.apache.iceberg.catalog.SessionCatalog.SessionContext;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.iceberg.view.View;
 import org.apache.iceberg.view.ViewBuilder;
@@ -220,6 +221,12 @@ public class ReauthenticatingRestSessionCatalog extends BaseViewSessionCatalog i
     @Override
     public Map<String, String> properties() {
         return delegate.properties();
+    }
+
+    boolean supportsNamespaceList() {
+        RESTSessionCatalog current = delegate;
+        return !(current instanceof DorisRESTSessionCatalog)
+                || ((DorisRESTSessionCatalog) current).supportsNamespaceList();
     }
 
     @Override

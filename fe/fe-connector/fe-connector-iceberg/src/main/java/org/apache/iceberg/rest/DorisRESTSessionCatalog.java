@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -39,11 +40,17 @@ import java.util.function.Supplier;
  */
 public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
     private final Function<RESTSessionCatalog, FileIO> catalogFileIO;
+    private final BooleanSupplier namespaceListSupported;
 
     public DorisRESTSessionCatalog(Function<Map<String, String>, RESTClient> clientBuilder,
-            Function<RESTSessionCatalog, FileIO> catalogFileIO) {
+            Function<RESTSessionCatalog, FileIO> catalogFileIO, BooleanSupplier namespaceListSupported) {
         super(clientBuilder, null);
         this.catalogFileIO = catalogFileIO;
+        this.namespaceListSupported = namespaceListSupported;
+    }
+
+    public boolean supportsNamespaceList() {
+        return namespaceListSupported.getAsBoolean();
     }
 
     @Override
