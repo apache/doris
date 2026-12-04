@@ -345,31 +345,19 @@ void ColumnMap::update_hash_with_value(size_t n, SipHash& hash) const {
 
 void ColumnMap::update_xxHash_with_value(size_t start, size_t end, uint64_t& hash,
                                          const uint8_t* __restrict null_data) const {
-    auto& offsets = get_offsets();
-    if (null_data) {
-        for (size_t i = start; i < end; ++i) {
-            if (null_data[i] == 0) {
-                size_t kv_size = offsets[i] - offsets[i - 1];
-                if (kv_size == 0) {
-                    hash = HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&kv_size),
-                                                      sizeof(kv_size), hash);
-                } else {
-                    get_keys().update_xxHash_with_value(offsets[i - 1], offsets[i], hash, nullptr);
-                    get_values().update_xxHash_with_value(offsets[i - 1], offsets[i], hash,
-                                                          nullptr);
-                }
-            }
+    const auto& offsets = get_offsets();
+    for (size_t i = start; i < end; ++i) {
+        if (null_data && null_data[i] != 0) {
+            continue;
         }
-    } else {
-        for (size_t i = start; i < end; ++i) {
-            size_t kv_size = offsets[i] - offsets[i - 1];
-            if (kv_size == 0) {
-                hash = HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&kv_size),
-                                                  sizeof(kv_size), hash);
-            } else {
-                get_keys().update_xxHash_with_value(offsets[i - 1], offsets[i], hash, nullptr);
-                get_values().update_xxHash_with_value(offsets[i - 1], offsets[i], hash, nullptr);
-            }
+
+        const size_t offset = offsets[i - 1];
+        const size_t kv_size = offsets[i] - offset;
+        hash = HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&kv_size), sizeof(kv_size),
+                                          hash);
+        if (kv_size != 0) {
+            get_keys().update_xxHash_with_value(offset, offsets[i], hash, nullptr);
+            get_values().update_xxHash_with_value(offset, offsets[i], hash, nullptr);
         }
     }
 }
