@@ -202,15 +202,17 @@ suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docke
             assertEquals(3L, snapshots[0][0] as long)
             assertFalse((sql "SELECT * FROM `${fixture.catalog}`.`${database}`.`events\$history`").isEmpty())
             assertFalse((sql "SELECT * FROM `${fixture.catalog}`.`${database}`.`events\$manifests`").isEmpty())
+            // Row checks warm raw SDK bytes; catalog refresh makes the overwrite open secured manifests again.
+            sql "REFRESH CATALOG `${fixture.catalog}`"
             // An external scan returns zero rows at runtime, so the planner cannot bypass the overwrite transaction.
             sql """INSERT OVERWRITE TABLE ${tableName(fixture)}
                    SELECT id, payload FROM `${fixture.catalog}`.`${database}`.empty_source"""
             checkRows(fixture, [])
-            // Two new appends and REFRESH expose parallel reads during an empty dynamic overwrite.
+            // Clear the row check's SDK bytes again so the multi-manifest overwrite cannot bypass HDFS reads.
             sql "INSERT INTO ${tableName(fixture)} VALUES (5, 'first-manifest')"
             sql "INSERT INTO ${tableName(fixture)} VALUES (6, 'second-manifest')"
             checkRows(fixture, [["5", "first-manifest"], ["6", "second-manifest"]])
-            sql "REFRESH TABLE ${tableName(fixture)}"
+            sql "REFRESH CATALOG `${fixture.catalog}`"
             sql """INSERT OVERWRITE TABLE ${tableName(fixture)}
                    SELECT id, payload FROM `${fixture.catalog}`.`${database}`.empty_source"""
             checkRows(fixture, [])
