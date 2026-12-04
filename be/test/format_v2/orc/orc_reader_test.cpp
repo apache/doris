@@ -1674,13 +1674,18 @@ public:
               _materialized_bytes(materialized_bytes) {
         _node_type = TExprNodeType::BINARY_PRED;
         _opcode = null_literal ? TExprOpcode::EQ_FOR_NULL : TExprOpcode::EQ;
-        const auto string_type = std::make_shared<DataTypeString>();
+        // ORC BINARY now has its own physical column; residual checks must use the
+        // inferred type as well, otherwise a BINARY scan is cast to ColumnString.
+        const bool binary = source_type->get_primitive_type() == TYPE_VARBINARY;
+        const DataTypePtr literal_type = binary ? DataTypePtr(std::make_shared<DataTypeVarbinary>())
+                                                : DataTypePtr(std::make_shared<DataTypeString>());
         add_child(TableSlotRef::create_shared(column_id, column_id, -1,
                                               make_nullable(std::move(source_type)),
                                               std::move(column_name)));
         add_child(TableLiteral::create_shared(
-                null_literal ? make_nullable(string_type) : string_type,
+                null_literal ? make_nullable(literal_type) : literal_type,
                 null_literal ? Field::create_field<TYPE_NULL>(Null())
+                : binary     ? Field::create_field<TYPE_VARBINARY>(StringView(_value))
                              : Field::create_field<TYPE_STRING>(_value)));
     }
 
@@ -1688,9 +1693,11 @@ public:
                                size_t count, ColumnPtr& result_column) const override {
         const auto& nullable_column =
                 assert_cast<const ColumnNullable&>(*block->get_by_position(_column_id).column);
-        const auto& input = assert_cast<const ColumnString&>(nullable_column.get_nested_column());
+        const auto& input = nullable_column.get_nested_column();
         if (_materialized_bytes != nullptr) {
-            *_materialized_bytes = std::max(*_materialized_bytes, input.get_chars().size());
+            *_materialized_bytes =
+                    std::max(*_materialized_bytes,
+                             assert_cast<const ColumnString&>(input).get_chars().size());
         }
         auto result = ColumnUInt8::create();
         auto& result_data = result->get_data();
@@ -4763,16 +4770,14 @@ protected:
 
     std::unique_ptr<format::orc::OrcReader> create_reader(
             RuntimeProfile* profile = nullptr,
-            std::optional<format::GlobalRowIdContext> global_rowid_context = std::nullopt,
-            bool enable_mapping_varbinary = false) const {
+            std::optional<format::GlobalRowIdContext> global_rowid_context = std::nullopt) const {
         auto system_properties = std::make_shared<io::FileSystemProperties>();
         system_properties->system_type = TFileType::FILE_LOCAL;
         auto file_description = std::make_unique<io::FileDescription>();
         file_description->path = _file_path;
         file_description->file_size = static_cast<int64_t>(std::filesystem::file_size(_file_path));
-        return std::make_unique<format::orc::OrcReader>(system_properties, file_description,
-                                                        nullptr, profile, global_rowid_context,
-                                                        false, enable_mapping_varbinary);
+        return std::make_unique<format::orc::OrcReader>(
+                system_properties, file_description, nullptr, profile, global_rowid_context, false);
     }
 
     std::unique_ptr<format::orc::OrcReader> create_reader_for_path(
@@ -4807,7 +4812,7 @@ protected:
         file_description->range_size = range_size;
         file_description->mtime = mtime;
         return std::make_unique<format::orc::OrcReader>(
-                system_properties, file_description, nullptr, profile, std::nullopt, false, false,
+                system_properties, file_description, nullptr, profile, std::nullopt, false,
                 std::move(file_context), format_split_id, format_split_id_end);
     }
 
@@ -4901,7 +4906,7 @@ TEST_F(NewOrcReaderTest, UuidBinaryRequiresLogicalTypeAttribute) {
     auto reader = create_reader();
     auto binary = ::orc::createPrimitiveType(::orc::BINARY);
     EXPECT_EQ(remove_nullable(reader->_convert_to_doris_type(*binary))->get_primitive_type(),
-              TYPE_STRING);
+              TYPE_VARBINARY);
     binary->setAttribute("doris.logical_type", "uuid");
     EXPECT_EQ(remove_nullable(reader->_convert_to_doris_type(*binary))->get_primitive_type(),
               TYPE_UUID);
@@ -4912,7 +4917,7 @@ TEST_F(NewOrcReaderTest, UuidBinaryRequiresLogicalTypeAttribute) {
 }
 
 TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {
-    auto reader = create_reader(nullptr, std::nullopt, true);
+    auto reader = create_reader(nullptr, std::nullopt);
     auto binary = ::orc::createPrimitiveType(::orc::BINARY);
     EXPECT_EQ(remove_nullable(reader->_convert_to_doris_type(*binary))->get_primitive_type(),
               TYPE_VARBINARY);
@@ -4926,7 +4931,7 @@ TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {
 }
 
 TEST_F(NewOrcReaderTest, NestedUuidAnnotationsOverrideBinaryMapping) {
-    auto reader = create_reader(nullptr, std::nullopt, true);
+    auto reader = create_reader(nullptr, std::nullopt);
     const auto uuid_type = [] {
         auto binary = ::orc::createPrimitiveType(::orc::BINARY);
         binary->setAttribute("doris.logical_type", "uuid");
@@ -9268,7 +9273,7 @@ TEST_F(NewOrcReaderTest, SargBinaryVarbinaryLiteralConjunctPrunesRowGroups) {
     std::vector<format::ColumnDefinition> schema;
     ASSERT_TRUE(reader->get_schema(&schema).ok());
     ASSERT_EQ(schema.size(), 2);
-    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_STRING);
+    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_VARBINARY);
 
     auto request = std::make_shared<format::FileScanRequest>();
     request->predicate_columns = {field_projection(0)};
@@ -9326,7 +9331,7 @@ TEST_F(NewOrcReaderTest, SargExceptionsFallBackToResidualScan) {
         if (add_real_residual_filter) {
             request->conjuncts.push_back(
                     VExprContext::create_shared(std::make_shared<NullableStringEqualsExpr>(
-                            0, std::make_shared<DataTypeString>(), "aaa_1050", "value")));
+                            0, remove_nullable(schema[0].type), "aaa_1050", "value")));
         }
         *open_status = reader->open(request);
         if (!open_status->ok()) {
@@ -9344,7 +9349,7 @@ TEST_F(NewOrcReaderTest, SargExceptionsFallBackToResidualScan) {
             const auto& values_nullable =
                     assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
             const auto& values =
-                    assert_cast<const ColumnString&>(values_nullable.get_nested_column());
+                    assert_cast<const ColumnVarbinary&>(values_nullable.get_nested_column());
             for (size_t row = 0; row < rows; ++row) {
                 ASSERT_FALSE(values_nullable.is_null_at(row));
                 result_values->push_back(values.get_data_at(row).to_string());
@@ -9437,7 +9442,7 @@ TEST_F(NewOrcReaderTest, SargBinaryCastFromVarbinaryToStringConjunctPrunesRowGro
     std::vector<format::ColumnDefinition> schema;
     ASSERT_TRUE(reader->get_schema(&schema).ok());
     ASSERT_EQ(schema.size(), 2);
-    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_STRING);
+    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), TYPE_VARBINARY);
 
     auto request = std::make_shared<format::FileScanRequest>();
     request->predicate_columns = {field_projection(0)};
@@ -11729,7 +11734,7 @@ TEST_F(NewOrcReaderTest, ReadPrimitiveTypesWithNulls) {
     EXPECT_EQ(remove_nullable(schema[5].type)->get_primitive_type(), TYPE_FLOAT);
     EXPECT_EQ(remove_nullable(schema[6].type)->get_primitive_type(), TYPE_DOUBLE);
     EXPECT_EQ(remove_nullable(schema[7].type)->get_primitive_type(), TYPE_STRING);
-    EXPECT_EQ(remove_nullable(schema[8].type)->get_primitive_type(), TYPE_STRING);
+    EXPECT_EQ(remove_nullable(schema[8].type)->get_primitive_type(), TYPE_VARBINARY);
     EXPECT_EQ(remove_nullable(schema[9].type)->get_primitive_type(), TYPE_VARCHAR);
     EXPECT_EQ(remove_nullable(schema[10].type)->get_primitive_type(), TYPE_CHAR);
     EXPECT_EQ(remove_nullable(schema[11].type)->get_primitive_type(), TYPE_DATEV2);
@@ -11784,7 +11789,7 @@ TEST_F(NewOrcReaderTest, ReadPrimitiveTypesWithNulls) {
     const auto& string_values = assert_cast<const ColumnString&>(
             assert_cast<const ColumnNullable&>(*block.get_by_position(7).column)
                     .get_nested_column());
-    const auto& binary_values = assert_cast<const ColumnString&>(
+    const auto& binary_values = assert_cast<const ColumnVarbinary&>(
             assert_cast<const ColumnNullable&>(*block.get_by_position(8).column)
                     .get_nested_column());
     const auto& varchar_values = assert_cast<const ColumnString&>(
@@ -13131,8 +13136,9 @@ TEST_F(NewOrcReaderTest, ReadProjectedNestedStructChildFromHiveOrcFixture) {
     ASSERT_TRUE(std::filesystem::exists(archive)) << archive;
     const auto extract_dir = _test_dir / "orc_nested_types";
     std::filesystem::create_directories(extract_dir);
+    // Restoring archived ownership requires CAP_CHOWN, which isolated test containers lack.
     const std::string extract_cmd =
-            "tar -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
+            "tar --no-same-owner -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
     ASSERT_EQ(std::system(extract_cmd.c_str()), 0);
     const auto file_path =
             extract_dir /
@@ -13194,8 +13200,9 @@ TEST_F(NewOrcReaderTest, ReadLazyProjectedNestedStructChildFromHiveOrcFixture) {
     ASSERT_TRUE(std::filesystem::exists(archive)) << archive;
     const auto extract_dir = _test_dir / "lazy_orc_nested_types";
     std::filesystem::create_directories(extract_dir);
+    // Restoring archived ownership requires CAP_CHOWN, which isolated test containers lack.
     const std::string extract_cmd =
-            "tar -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
+            "tar --no-same-owner -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
     ASSERT_EQ(std::system(extract_cmd.c_str()), 0);
     const auto file_path =
             extract_dir /

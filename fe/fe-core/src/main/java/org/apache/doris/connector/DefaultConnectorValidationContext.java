@@ -21,8 +21,10 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorValidationContext;
 import org.apache.doris.datasource.CatalogProperty;
+import org.apache.doris.foundation.security.JdbcDriverUrlSecurity;
 import org.apache.doris.proto.InternalService.PJdbcTestConnectionRequest;
 import org.apache.doris.proto.InternalService.PJdbcTestConnectionResult;
 import org.apache.doris.rpc.BackendServiceProxy;
@@ -33,6 +35,7 @@ import org.apache.doris.thrift.TStatusCode;
 
 import com.google.protobuf.ByteString;
 
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
@@ -80,6 +83,33 @@ public class DefaultConnectorValidationContext implements ConnectorValidationCon
     @Override
     public String validateAndResolveDriverPath(String driverUrl) throws Exception {
         return JdbcResource.getFullDriverUrl(driverUrl);
+    }
+
+    /** Applies mandatory and operator JDBC driver policies to a connector's declared active URLs. */
+    public static void validateJdbcDriverUrls(ConnectorSecuritySurface surface,
+            Map<String, String> properties) throws DdlException {
+        String flavorKey = surface.jdbcDriverUrlFlavorKey();
+        if (flavorKey != null) {
+            String flavor = properties.get(flavorKey);
+            // Property binding trims strings; policy selection must recognize the same JDBC flavor.
+            if (flavor == null || !"jdbc".equalsIgnoreCase(flavor.trim())) {
+                return;
+            }
+        }
+        for (String key : surface.jdbcDriverUrlKeys()) {
+            String driverUrl = properties.get(key);
+            if (driverUrl == null || driverUrl.trim().isEmpty()) {
+                continue;
+            }
+            try {
+                String normalizedUrl = driverUrl.trim();
+                // The mandatory rule still applies when the operator's secure path is a wildcard.
+                JdbcDriverUrlSecurity.check(normalizedUrl);
+                JdbcResource.getFullDriverUrl(normalizedUrl);
+            } catch (Exception e) {
+                throw new DdlException(e.getMessage(), e);
+            }
+        }
     }
 
     @Override

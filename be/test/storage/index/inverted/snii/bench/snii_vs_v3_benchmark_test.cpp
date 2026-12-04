@@ -122,6 +122,7 @@
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/tablet.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 #include "util/time.h"
@@ -396,6 +397,9 @@ struct PhaseResult {
 };
 
 class DISABLED_SniiVsV3BenchmarkTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     static constexpr int kDefaultQueryIterations = 30;
     // build_rowsets() asserts num_segments == num_rows / max_rows_per_segment, so this must divide
@@ -481,7 +485,7 @@ protected:
         paths.emplace_back(std::string(kTmpDir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         doris::EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -876,6 +880,8 @@ protected:
         // enters disk resource limit mode: its background thread then evicts everything as fast as
         // the write path caches it, so the cache stays empty no matter what write_file_cache says.
         // The repo checkout sits on a 98%-full disk, which is what silently disabled caching here.
+        // doris_be_test now simulates a half-full disk for every cache (run_all_tests.cpp), so the
+        // mode no longer kicks in, but the cache files still need that space.
         const char* cache_root = std::getenv("SNII_BENCH_CACHE_DIR");
         _file_cache_dir = (cache_root != nullptr && *cache_root != '\0')
                                   ? std::string(cache_root) + "/" + kCacheDirPrefix +

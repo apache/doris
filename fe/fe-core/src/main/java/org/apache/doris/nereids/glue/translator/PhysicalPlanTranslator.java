@@ -492,7 +492,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         PlanFragment planFragment = physicalResultSink.child().accept(this, context);
         TResultSinkType resultSinkType = context.getConnectContext() != null
                 ? context.getConnectContext().getResultSinkType() : null;
-        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType));
+        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType,
+                context.getConnectContext() != null && context.getSessionVariable().isArrowFlightSqlMapAsList()));
         return planFragment;
     }
 
@@ -3061,6 +3062,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         SlotDescriptor smallest = getSmallestSlot(scanNode.getTupleDesc().getSlots());
         scanNode.getTupleDesc().getSlots().removeIf(s -> !requiredWithVirtualColumns.contains(s.getId()));
         if (scanNode.getTupleDesc().getSlots().isEmpty()) {
+            // COUNT(*) hides source types from expression checks, but BE still constructs this scan slot.
+            if (smallest == null) {
+                TableIf table = scanNode.getTupleDesc().getTable();
+                throw new AnalysisException("No supported columns available to scan "
+                        + (table == null ? "tuple " + scanNode.getTupleDesc().getId()
+                                : "table '" + table.getName() + "'"));
+            }
             scanNode.getTupleDesc().getSlots().add(smallest);
         }
         if (context.getSessionVariable() != null
@@ -3208,30 +3216,26 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
 
-        if (!wrapper.getOriginTable().getChangelogConfig().getNeedHistoricalValue()) {
-            // Changelog schemas without historical values have no before-image columns, so there
-            // are no before-image storage dependencies to preserve.
-            return;
-        }
+        Map<Integer, SlotDescriptor> slotByUid = scanSlots.stream()
+                .filter(slot -> slot.getColumn() != null)
+                .collect(Collectors.toMap(slot -> slot.getColumn().getUniqueId(), slot -> slot));
         boolean preserveCompleteRow = scanType == TChangelogScanType.MIN_DELTA;
-        for (SlotDescriptor slot : scanSlots) {
-            Column column = slot.getColumn();
-            if (column == null || column.isKey() || isChangelogInternalColumn(column)
-                    || (!preserveCompleteRow && !requiredSlotIds.contains(slot.getId()))) {
+        for (Pair<Column, Column> pair : wrapper.getChangelogReadColumnPairs()) {
+            SlotDescriptor current = slotByUid.get(pair.first.getUniqueId());
+            SlotDescriptor before = slotByUid.get(pair.second.getUniqueId());
+            // A preceding lazy-materialization projection may already have removed an
+            // unrelated DETAIL pair. MIN_DELTA must retain every pair at each pruning pass.
+            if (!preserveCompleteRow && current == null && before == null) {
                 continue;
             }
-            preserveStorageSlot(slot, requiredSlotIds);
-            preserveStorageSlot(slotByName.get(Column.generateBeforeColName(column.getName())),
-                    requiredSlotIds);
+            Preconditions.checkState(current != null && before != null,
+                    "Changelog semantic slots must exist before physical pruning");
+            if (preserveCompleteRow || requiredSlotIds.contains(current.getId())
+                    || requiredSlotIds.contains(before.getId())) {
+                preserveStorageSlot(current, requiredSlotIds);
+                preserveStorageSlot(before, requiredSlotIds);
+            }
         }
-    }
-
-    private boolean isChangelogInternalColumn(Column column) {
-        String columnName = column.getName();
-        return Column.isChangelogBeforeColumn(columnName)
-                || columnName.equals(Column.CHANGELOG_LSN_COL)
-                || columnName.equals(Column.CHANGELOG_OP_COL)
-                || columnName.equals(Column.CHANGELOG_TSO_COL);
     }
 
     /**
@@ -3300,10 +3304,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     }
 
     /**
-     * Get the smallest slot in the slot list.
+     * Get the smallest slot whose type has no unsupported fields.
      *
      * @param slots slot list
-     * @return the smallest slot
+     * @return the smallest eligible slot, or null if none is available
      */
     @VisibleForTesting
     @Nullable
@@ -3311,7 +3315,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (slots == null || slots.isEmpty()) {
             return null;
         }
-        return Collections.min(slots, new SlotSizeComparator());
+        // Scan tuples still expose unused schema columns after logical expression validation.
+        return slots.stream()
+                .filter(slot -> !slot.getType().typeContainsUnsupported())
+                .min(new SlotSizeComparator())
+                .orElse(null);
     }
 
     /**

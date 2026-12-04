@@ -69,6 +69,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -328,6 +329,9 @@ private:
 } // namespace collection_statistics
 
 class CollectionStatisticsTest : public ::testing::Test {
+    // Puts back the TmpFileDirs write_legacy_v3_segment replaces; first member, destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         stats_ = std::make_unique<CollectionStatistics>(
@@ -472,7 +476,7 @@ protected:
         paths.emplace_back(test_dir_, 1024);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         RETURN_IF_ERROR(tmp_file_dirs->init());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         const std::string index_path_prefix {
                 segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(segment_path)};

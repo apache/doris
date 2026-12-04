@@ -66,6 +66,7 @@
 #include "storage/segment/column_writer.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/faststring.h"
 #include "util/slice.h"
@@ -158,6 +159,9 @@ public:
 };
 
 class InvertedIndexWriterTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
     using ExpectedDocMap = std::map<std::string, std::vector<int>>;
 
 public:
@@ -390,7 +394,7 @@ public:
             std::cout << "init tmp file dirs error:" << st.to_string() << std::endl;
             return;
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
@@ -2269,8 +2273,7 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
                                         &field_pattern_default))
             << "a field_pattern index must write .nrm by default too";
 
-    // the config drops norms for a variant path index whatever its property says, and leaves every
-    // other index alone
+    // The config supplies the default for variant paths; an explicit property takes precedence.
     config::inverted_index_skip_norms_for_variant = true;
 
     create_tokenized_index("variant_subcolumn_skipped", 5, true, "v.s_host");
@@ -2279,12 +2282,11 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
                                          &subcolumn_skipped))
             << "the config must drop .nrm for a variant subcolumn index";
 
-    create_tokenized_index("variant_subcolumn_norms_on_skipped", 6, true, "v.s_host",
-                           {{"norms", "true"}});
-    TabletIndex subcolumn_norms_on_skipped = make_index_meta("v.s_host", {{"norms", "true"}});
-    EXPECT_FALSE(check_norms_file_exists(path_prefix("variant_subcolumn_norms_on_skipped", 6),
-                                         &subcolumn_norms_on_skipped))
-            << "the config must win over norms = true on a variant subcolumn index";
+    create_tokenized_index("variant_subcolumn_norms_on", 6, true, "v.s_host", {{"norms", "true"}});
+    TabletIndex subcolumn_norms_on = make_index_meta("v.s_host", {{"norms", "true"}});
+    EXPECT_TRUE(check_norms_file_exists(path_prefix("variant_subcolumn_norms_on", 6),
+                                        &subcolumn_norms_on))
+            << "norms = true must win over the config on a variant subcolumn index";
 
     create_tokenized_index("field_pattern_skipped", 7, true, "", {{"field_pattern", "s_*"}});
     TabletIndex field_pattern_skipped = make_index_meta("", {{"field_pattern", "s_*"}});
@@ -2297,6 +2299,18 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
     EXPECT_TRUE(
             check_norms_file_exists(path_prefix("plain_column_not_skipped", 8), &plain_not_skipped))
             << "the config must leave an ordinary column index alone";
+
+    create_tokenized_index("field_pattern_norms_on", 9, true, "",
+                           {{"field_pattern", "s_*"}, {"norms", "true"}});
+    TabletIndex field_pattern_norms_on =
+            make_index_meta("", {{"field_pattern", "s_*"}, {"norms", "true"}});
+    EXPECT_TRUE(check_norms_file_exists(path_prefix("field_pattern_norms_on", 9),
+                                        &field_pattern_norms_on));
+
+    create_tokenized_index("variant_subcolumn_norms_off_config", 10, true, "v.s_host",
+                           {{"norms", "false"}});
+    EXPECT_FALSE(check_norms_file_exists(path_prefix("variant_subcolumn_norms_off_config", 10),
+                                         &subcolumn_norms_off));
 
     config::inverted_index_skip_norms_for_variant = original_skip_norms_for_variant;
 }

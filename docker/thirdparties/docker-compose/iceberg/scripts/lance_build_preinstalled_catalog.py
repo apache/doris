@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Rebuild the vector-search and full-text-search datasets of the preinstalled Lance catalog.
+"""Rebuild the vector-search, full-text-search and index-inspection datasets of the preinstalled Lance catalog.
 
 This offline generator writes part of docker-compose/iceberg/scripts/preinstalled_data/lance,
 the fixture that the iceberg docker environment copies into MinIO at s3://warehouse/lance.
@@ -26,6 +26,9 @@ It builds and self-checks:
   - The `doris` namespace's search tables: one indexed vector table per cell of the
     algorithm x element type x metric matrix, listed in VECTOR_TABLES below; BREADTH_TABLE,
     one table carrying the remaining cells at plan level; and the two full-text-search tables.
+  - NESTED_TABLE, a BTREE index on a nested field whose name needs backtick quoting, plus the
+    __lance_frag_reuse system entry of a deferred-remap compaction, for the SHOW INDEX and
+    lance_index_entries suites.
   - The root-level multi-vector datasets of lance_build_multivector.py (multivector*.lance),
     which Doris finds by listing the catalog root, without a __manifest entry.
 
@@ -84,6 +87,9 @@ from datetime import timedelta
 from pathlib import Path
 
 import lance
+from lance_build_legacy_vector_index import LEGACY_DIR, check as check_legacy_vector_index
+from lance_build_search_snapshot import check as check_search_snapshot
+from lance_build_unicode_branch import UNICODE_BRANCH_DIR, check as check_unicode_branch
 import lance_namespace
 import pyarrow as pa
 import pyarrow.ipc as ipc
@@ -468,6 +474,17 @@ FTS_INDEX_PARAMS = {
 }
 
 
+# Nested-field scalar index fixture for the SHOW INDEX / lance_index_entries suites.
+# The indexed child name deliberately contains a dot so the canonical field path can only
+# be written with backtick quoting; the table also carries a __lance_frag_reuse system
+# entry (deferred-remap compaction) so every inspection surface proves it filters reserved
+# system indexes instead of bricking on them.
+NESTED_TABLE = "nested_index"
+NESTED_INDEX_NAME = "nested_label_btree"
+NESTED_COLUMN = "attributes.`child.with.dot`"
+NESTED_ROWS = 16
+
+
 def buildable_combos():
     """Every (element type, metric, algorithm) cell the embedded Lance actually accepts.
 
@@ -790,9 +807,68 @@ def create_fts_table(namespace, table_name: str, rows, *, indexed_rows: int,
     return location
 
 
-# The tables this script builds, by their name in the doris namespace. Each one is committed in
-# the directory that lance_build_predicate_pushdown.COMMITTED_TABLES names for it.
+def make_nested_fragment_table(row_offset_start: int, row_offset_end: int) -> pa.Table:
+    offsets = list(range(row_offset_start, row_offset_end))
+    attributes = pa.StructArray.from_arrays(
+        [
+            pa.array(["even" if offset % 2 == 0 else "odd" for offset in offsets]),
+            pa.array([f"item-{offset + 1:04d}" for offset in offsets]),
+        ],
+        fields=[
+            pa.field("source", pa.string(), nullable=False),
+            pa.field("child.with.dot", pa.string(), nullable=False),
+        ],
+    )
+    table = pa.Table.from_arrays(
+        [
+            pa.array([offset + 1 for offset in offsets], type=pa.int64()),
+            attributes,
+        ],
+        schema=pa.schema(
+            [
+                pa.field("row_id", pa.int64(), nullable=False),
+                pa.field(
+                    "attributes",
+                    pa.struct(list(attributes.type)),
+                    nullable=False,
+                ),
+            ]
+        ),
+    )
+    return table
+
+
+def create_nested_index_table(namespace) -> str:
+    first = make_nested_fragment_table(0, NESTED_ROWS // 2)
+    buffer = io.BytesIO()
+    with ipc.new_stream(buffer, first.schema) as writer:
+        writer.write_table(first)
+    response = namespace.create_table(
+        CreateTableRequest(id=[NAMESPACE, NESTED_TABLE]), buffer.getvalue()
+    )
+    location = response.location
+    lance.write_dataset(
+        make_nested_fragment_table(NESTED_ROWS // 2, NESTED_ROWS), location, mode="append"
+    )
+    dataset = lance.dataset(location)
+    # Same physical-dataset indexing detour as the vector tables: the Directory namespace
+    # does not implement create_table_index. The dotted child name only resolves with
+    # backtick quoting (NESTED_COLUMN); a plain dotted path raises KeyError.
+    dataset.create_scalar_index(NESTED_COLUMN, "BTREE", name=NESTED_INDEX_NAME)
+    # Deferred-remap compaction merges the two fragments but leaves a reserved
+    # __lance_frag_reuse system index entry behind, which is exactly what the inspection
+    # surfaces must learn to skip.
+    lance.dataset(location).optimize.compact_files(
+        target_rows_per_fragment=NESTED_ROWS, defer_index_remap=True
+    )
+    return location
+
+
+# The tables the search suites read, and every table this script builds, by their name in the
+# doris namespace. Each one is committed in the directory that
+# lance_build_predicate_pushdown.COMMITTED_TABLES names for it.
 SEARCH_TABLES = (*VECTOR_TABLES, BREADTH_TABLE, FTS_TABLE, FTS_PARTIAL_TABLE)
+BUILT_TABLES = (*SEARCH_TABLES, NESTED_TABLE)
 # The root-level datasets that lance_build_multivector.build writes next to multivector.lance.
 MULTIVECTOR_DIRS = (
     "multivector.lance",
@@ -844,6 +920,7 @@ def build(staging: Path) -> None:
             **spec["params"],
         )
     create_breadth_table(namespace)
+    create_nested_index_table(namespace)
 
 
 def promote(staging: Path, output: Path) -> None:
@@ -853,7 +930,7 @@ def promote(staging: Path, output: Path) -> None:
     namespace = lance_namespace.connect("dir", {"root": str(staging)})
     moves = [(Path(namespace.describe_table(
         DescribeTableRequest(id=[NAMESPACE, table_name])).location.removeprefix("file://")),
-        output / COMMITTED_TABLES[table_name]) for table_name in SEARCH_TABLES]
+        output / COMMITTED_TABLES[table_name]) for table_name in BUILT_TABLES]
     moves += [(staging / name, output / name) for name in MULTIVECTOR_DIRS]
     for source, target in moves:
         if target.exists():
@@ -1481,7 +1558,7 @@ def check_search_tables(root: Path) -> None:
     check_data_shapes()
     namespace = lance_namespace.connect("dir", {"root": str(root)})
     tables = namespace.list_tables(ListTablesRequest(id=[NAMESPACE]))
-    missing = sorted(set(SEARCH_TABLES) - set(tables.tables))
+    missing = sorted(set(BUILT_TABLES) - set(tables.tables))
     assert not missing, f"{NAMESPACE} lacks tables {missing}: {tables.tables}"
 
     for table_name, spec in VECTOR_TABLES.items():
@@ -1526,13 +1603,47 @@ def check_search_tables(root: Path) -> None:
         expected_rows=len(FTS_PARTIAL_ROWS),
         expected_indexed_fragments=1,
     )
+    nested = namespace.describe_table(DescribeTableRequest(id=[NAMESPACE, NESTED_TABLE]))
+    check_nested_dataset(nested.location)
+
+
+def check_nested_dataset(location: str):
+    dataset = lance.dataset(location)
+    assert dataset.count_rows() == NESTED_ROWS, f"{NESTED_TABLE}: expected {NESTED_ROWS} rows"
+    fragments = dataset.get_fragments()
+    assert len(fragments) == 1, f"{NESTED_TABLE}: deferred compaction must leave 1 fragment"
+    schema = dataset.schema
+    assert schema.field("row_id").type == pa.int64(), f"{NESTED_TABLE}: row_id type"
+    attributes = schema.field("attributes")
+    assert pa.types.is_struct(attributes.type), f"{NESTED_TABLE}: attributes type"
+    child_names = [field.name for field in attributes.type]
+    assert child_names == ["source", "child.with.dot"], (
+        f"{NESTED_TABLE}: attributes children {child_names}"
+    )
+    indices = {index["name"]: index["type"] for index in dataset.list_indices()}
+    assert indices.get(NESTED_INDEX_NAME) == "BTree", (
+        f"{NESTED_TABLE}: missing BTREE {NESTED_INDEX_NAME}: {indices}"
+    )
+    # The reserved system entry is part of the contract: the Doris FE must filter it out of
+    # SHOW INDEX and lance_index_entries instead of failing the whole read on it.
+    assert "__lance_frag_reuse" in indices, (
+        f"{NESTED_TABLE}: deferred-remap compaction left no __lance_frag_reuse: {indices}"
+    )
+    # The BTREE must be usable, not just present: one exact-match lookup through it.
+    probe = (
+        dataset.scanner(filter="attributes.`child.with.dot` = 'item-0007'")
+        .to_table()
+        .column("row_id")
+        .to_pylist()
+    )
+    assert probe == [7], f"{NESTED_TABLE}: BTREE probe returned {probe}"
 
 
 def check_catalog(root: Path) -> None:
     # The committed root: every table must be registered at its committed directory, or a
     # rebuild would replace a dataset that the catalog does not read.
     namespace = lance_namespace.connect("dir", {"root": str(root)})
-    for table_name in SEARCH_TABLES:
+    for table_name in BUILT_TABLES:
         location = namespace.describe_table(
             DescribeTableRequest(id=[NAMESPACE, table_name])).location
         assert Path(location.removeprefix("file://")).name == COMMITTED_TABLES[table_name], (
@@ -1540,6 +1651,9 @@ def check_catalog(root: Path) -> None:
             f"{COMMITTED_TABLES[table_name]}; see lance_build_predicate_pushdown.py"
         )
     check_search_tables(root)
+    check_search_snapshot(root)
+    check_legacy_vector_index(root / LEGACY_DIR)
+    check_unicode_branch(root / UNICODE_BRANCH_DIR)
     print(f"self-check OK: {root}")
 
 
@@ -1579,7 +1693,7 @@ def main() -> int:
     # an opaque API error, never reaching the diagnostic below.
     check_pinned_writer()
 
-    unregistered = sorted(set(SEARCH_TABLES) - set(COMMITTED_TABLES))
+    unregistered = sorted(set(BUILT_TABLES) - set(COMMITTED_TABLES))
     if unregistered:
         print(f"no committed directory for {unregistered}: add them to COMMITTED_TABLES in "
               "lance_build_predicate_pushdown.py first", file=sys.stderr)
