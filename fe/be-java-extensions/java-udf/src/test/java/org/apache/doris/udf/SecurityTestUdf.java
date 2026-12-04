@@ -21,9 +21,17 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
+import java.net.ProxySelector;
+import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
@@ -68,6 +76,39 @@ public class SecurityTestUdf {
                 return "connected";
             }
         }
+        if (operation.startsWith("connectTo:")) {
+            URI target = URI.create("socket://" + operation.substring(10));
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(target.getHost(), target.getPort()), 3000);
+                return "connected";
+            }
+        }
+        if (operation.startsWith("http:")) {
+            HttpURLConnection connection = (HttpURLConnection) new URL(operation.substring(5)).openConnection();
+            connection.setConnectTimeout(3000);
+            connection.setReadTimeout(3000);
+            try (InputStream in = connection.getInputStream()) {
+                return new String(readAll(in), StandardCharsets.UTF_8);
+            } finally {
+                connection.disconnect();
+            }
+        }
+        if (operation.startsWith("httpClient:") || operation.startsWith("httpAsync:")
+                || operation.startsWith("httpProxy:")) {
+            String target = operation.substring(operation.indexOf(':') + 1);
+            HttpClient.Builder builder = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.ALWAYS);
+            if (operation.startsWith("httpProxy:")) {
+                String[] parts = target.split(":", 3);
+                builder.proxy(ProxySelector.of(new InetSocketAddress(parts[0], Integer.parseInt(parts[1]))));
+                target = parts[2];
+            }
+            HttpClient client = builder.build();
+            HttpRequest request = HttpRequest.newBuilder(URI.create(target))
+                    .timeout(java.time.Duration.ofSeconds(5)).build();
+            return operation.startsWith("httpAsync:")
+                    ? client.sendAsync(request, HttpResponse.BodyHandlers.ofString()).join().body()
+                    : client.send(request, HttpResponse.BodyHandlers.ofString()).body();
+        }
         if (operation.startsWith("lyingChild:")) {
             String[] parts = operation.substring(11).split(":", 2);
             byte[] bytes = Base64.getDecoder().decode(parts[1]);
@@ -96,6 +137,10 @@ public class SecurityTestUdf {
             }
         }
         switch (operation) {
+            case "listen":
+                try (ServerSocket server = new ServerSocket(0)) {
+                    return "listening";
+                }
             case "resource":
                 try (InputStream in = getClass().getClassLoader().getResourceAsStream("udf-config.txt")) {
                     return in == null ? "missing" : new String(readAll(in), StandardCharsets.UTF_8);
