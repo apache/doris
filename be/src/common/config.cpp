@@ -1244,10 +1244,13 @@ DEFINE_Validator(variant_storage_parse_mode,
 // can be shared by all Lance dataset readers.
 DEFINE_Int64(lance_index_cache_size_bytes, "10737418240");   // 10 GiB
 DEFINE_Int64(lance_metadata_cache_size_bytes, "1073741824"); // 1GB
+DEFINE_Bool(enable_lance_scalar_index_auto_selection, "true");
 DEFINE_Bool(enable_lance_data_cache, "true");
 DEFINE_String(lance_data_cache_path, "${DORIS_HOME}/lance_data_cache");
 DEFINE_Int64(lance_data_cache_disk_capacity_bytes, "107374182400"); // 100GB
 DEFINE_Int64(lance_data_cache_read_block_size_bytes, "1048576");    // 1MB
+// Zero preserves the existing one-block Foyer memory tier, including custom block sizes.
+DEFINE_Int64(lance_data_cache_memory_capacity_bytes, "0");
 
 // I/O buffering budget per Lance scanner, not a cap on its total memory usage.
 // Runtime changes apply to newly created scanners.
@@ -1295,6 +1298,7 @@ DEFINE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent, "85");
 DEFINE_mInt32(file_cache_evict_in_advance_interval_ms, "1000");
 DEFINE_mInt64(file_cache_evict_in_advance_batch_bytes, "31457280"); // 30MB
 DEFINE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold, "1000");
+DEFINE_mInt64(file_cache_evict_max_scan_entries, "4096");
 
 DEFINE_mBool(enable_read_cache_file_directly, "true");
 DEFINE_mBool(file_cache_enable_evict_from_other_queue_by_size, "true");
@@ -1558,6 +1562,9 @@ DEFINE_Validator(s3_write_buffer_size, [](int64_t value) {
 // Log interval when doing s3 upload task
 DEFINE_mInt32(s3_file_writer_log_interval_second, "60");
 DEFINE_mInt64(file_cache_max_file_reader_cache_size, "1000000");
+// 0 disables the FD cache. A negative capacity would never be reached, so the cache would keep
+// every reader and its open file.
+DEFINE_Validator(file_cache_max_file_reader_cache_size, [](int64_t value) { return value >= 0; });
 // When file cache is enabled, the configured bytes must be divisible by
 // file_cache_each_block_size so every non-EOF HDFS cache block is canonical.
 DEFINE_mInt64(hdfs_write_batch_buffer_size_mb, "1"); // 1MB
@@ -1901,10 +1908,11 @@ DEFINE_String(jni_plugin_fs_dir, "${DORIS_HOME}/plugins/jni_fs");
 DEFINE_Bool(java_plugin_warmup, "false");
 
 // ca_cert_file is in this path by default, Normally no modification is required
-// ca cert default path is different from different OS
+// ca cert default path is different from different OS: RHEL/CentOS, Debian/Ubuntu, SUSE, then
+// macOS (also Alpine and the BSDs). The first existing file is used.
 DEFINE_mString(ca_cert_file_paths,
                "/etc/pki/tls/certs/ca-bundle.crt;/etc/ssl/certs/ca-certificates.crt;"
-               "/etc/ssl/ca-bundle.pem");
+               "/etc/ssl/ca-bundle.pem;/etc/ssl/cert.pem");
 
 /** Table sink configurations(currently contains only external table types) **/
 // Minimum data processed to scale writers in exchange when non partition writing
@@ -1929,6 +1937,12 @@ DEFINE_mInt64(iceberg_sink_max_file_size, "1073741824"); // 1GB
 DEFINE_mInt64(paimon_jni_writer_memory_pool_limit_bytes, "536870912"); // 512MB
 DEFINE_Validator(paimon_jni_writer_memory_pool_limit_bytes,
                  [](int64_t bytes) -> bool { return bytes > 0; });
+DEFINE_mInt64(paimon_rust_writer_memory_limit_bytes, "67108864"); // 64MB
+DEFINE_Validator(paimon_rust_writer_memory_limit_bytes,
+                 [](int64_t bytes) -> bool { return bytes > 0; });
+DEFINE_mInt32(paimon_rust_writer_max_concurrency, "8");
+DEFINE_Validator(paimon_rust_writer_max_concurrency,
+                 [](int32_t writers) -> bool { return writers > 0; });
 
 DEFINE_mInt32(thrift_client_open_num_tries, "1");
 

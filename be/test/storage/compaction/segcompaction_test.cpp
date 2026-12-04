@@ -21,9 +21,11 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/config.h"
@@ -50,6 +52,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -64,6 +67,9 @@ static const std::string lTestDir = "./data_test/data/segcompaction_test";
 constexpr static std::string_view tmp_dir = "./data_test/tmp";
 
 class SegCompactionTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     SegCompactionTest() = default;
 
@@ -92,7 +98,7 @@ public:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 0;
@@ -135,6 +141,8 @@ public:
         l_engine = nullptr;
         exec_env->set_storage_engine(nullptr);
         exec_env->set_inverted_index_searcher_cache(nullptr);
+        config::segcompaction_batch_size = _saved_batch_size;
+        config::segcompaction_candidate_max_rows = _saved_candidate_max_rows;
     }
 
 protected:
@@ -432,6 +440,8 @@ protected:
     }
 
 private:
+    const int32_t _saved_batch_size = config::segcompaction_batch_size;
+    const int32_t _saved_candidate_max_rows = config::segcompaction_candidate_max_rows;
     std::unique_ptr<DataDir> _data_dir;
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
 };
@@ -477,9 +487,16 @@ TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
         ASSERT_TRUE(rowset_writer->flush().ok());
     }
 
+    // build() cancels a segcompaction that has not started yet, and a cancelled one never hits
+    // the injected failure, so wait until the job has run and recorded it.
+    auto* beta_rowset_writer = dynamic_cast<BetaRowsetWriter*>(rowset_writer.get());
+    ASSERT_NE(beta_rowset_writer, nullptr);
+    for (int i = 0; i < 10000 && beta_rowset_writer->_segcompaction_status.load() == OK; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_NE(beta_rowset_writer->_segcompaction_status.load(), OK) << "segcompaction never ran";
+
     RowsetSharedPtr rowset;
-    // build() waits for the inflight segcompaction, so the failure is visible by the time it
-    // returns; no polling is needed.
     const auto status = rowset_writer->build(rowset);
     EXPECT_FALSE(status.ok()) << "expected the fatal segcompaction to fail the build";
     EXPECT_EQ(status.code(), SEGCOMPACTION_FAILED) << status;
@@ -620,6 +637,8 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
     RowsetSharedPtr rowset;
     config::segcompaction_candidate_max_rows = 6000; // set threshold above
                                                      // rows_per_segment
+    // Use the batch size assumed by the expected segment layout below.
+    config::segcompaction_batch_size = 10;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
         create_rowset_writer_context(10048, tablet_schema, &writer_context);
@@ -1400,12 +1419,6 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
 // as its schema has a variant column, so a variant rowset keeps every segment it flushed. The
 // variant-free rowset is the control: same rows, same thresholds, and that one does get merged.
 TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
-    const auto saved_candidate_max_rows = config::segcompaction_candidate_max_rows;
-    const auto saved_batch_size = config::segcompaction_batch_size;
-    Defer restore_config([&] {
-        config::segcompaction_candidate_max_rows = saved_candidate_max_rows;
-        config::segcompaction_batch_size = saved_batch_size;
-    });
     config::enable_segcompaction = true;
     config::segcompaction_candidate_max_rows = kVariantRowsPerSegment * 2;
     config::segcompaction_batch_size = 5;

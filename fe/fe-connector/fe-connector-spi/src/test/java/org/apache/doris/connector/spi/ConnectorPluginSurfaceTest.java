@@ -93,8 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 43 adds saved view defaults to the existing view definition.
-        Assertions.assertEquals("43.0", version.getProperty("api.version"));
+        // Major 44 adds saved view defaults after the transaction API changes in major 43.
+        Assertions.assertEquals("44.0", version.getProperty("api.version"));
     }
 
     @Test
@@ -140,6 +140,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorScanRequest.Builder.class,
             org.apache.doris.connector.spi.scan.ConnectorScanContext.class,
             ConnectorWriteHandle.class,
+            org.apache.doris.connector.spi.handle.ConnectorTransaction.class,
             ConnectorChangelogMode.class,
             ConnectorRowLevelDmlRequest.class,
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,

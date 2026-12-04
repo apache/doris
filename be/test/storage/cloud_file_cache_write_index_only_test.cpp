@@ -45,6 +45,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/segment_index_file_cache_loader.h"
 #include "storage/storage_engine.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/threadpool.h"
 #include "util/time.h"
 
@@ -125,6 +126,9 @@ private:
 };
 
 class CloudFileCacheWriteIndexOnlyTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         _origin_index_only = config::enable_file_cache_write_index_file_only;
@@ -162,7 +166,7 @@ protected:
         paths.emplace_back(std::string(kTmpDir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         if (ExecEnv::GetInstance()->obj_storage_upload_thread_pool() == nullptr) {
             std::unique_ptr<ThreadPool> pool;
@@ -206,7 +210,7 @@ protected:
         if (_created_upload_pool) {
             ExecEnv::GetInstance()->_obj_storage_upload_thread_pool.reset();
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
 
         _owned_file_cache_factory.reset();
         ExecEnv::GetInstance()->_file_cache_factory = _origin_file_cache_factory;
