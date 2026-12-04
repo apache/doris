@@ -143,7 +143,8 @@ public class IcebergSnapshotCacheValue {
     }
 
     public boolean isValidRelatedTable() {
-        return legacyRelatedTable || getPartitionInfo().isValidRelatedTable();
+        // Spec compatibility alone cannot admit bounds outside the engine calendar.
+        return getPartitionInfo().isValidRelatedTable();
     }
 
     IcebergSnapshotCacheValue withLegacyRelatedTable(boolean valid) {

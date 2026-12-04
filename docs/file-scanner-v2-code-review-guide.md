@@ -135,8 +135,10 @@ format-specific checklist when reviewing Parquet or ORC.
   statistics conversion, and min/max pruning must use the same timezone rule.
 - Route plain, dictionary, and decoded timestamp inputs through one checked conversion contract.
   Validate INT96 nanos-of-day before widened Julian-day arithmetic, reject unit scaling overflow,
-  and enforce Doris year 0001-9999 before materialization. Conversion failures must follow the same
-  strict/non-strict and dictionary-ID propagation rules as other direct types.
+  and enforce Doris years 0000-9999 plus target-calendar validity before materialization. Timestamp
+  statistics retain the year-0001 lower limit: valid year-zero bounds can enclose Gregorian February 29,
+  whose permissive conversion produces NULL. Conversion failures must follow the same strict/non-strict
+  and dictionary-ID propagation rules as other direct types.
 - Verify schema-change routing separately from physical decode. The reader must emit the projected
   file type, while `ColumnMapper`/`TableReader` perform file-to-table casts after file predicates.
   Any different requested type at the native reader boundary must fail as an invariant violation;

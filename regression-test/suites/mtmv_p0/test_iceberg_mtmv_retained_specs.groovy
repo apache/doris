@@ -126,6 +126,11 @@ suite("test_iceberg_mtmv_retained_specs", "p0,external,iceberg,external_docker,e
     sql "refresh materialized view mv_hour_events complete"
     waitingMTMVTaskFinishedByMvName("mv_hour_events", database)
     compareWithSource("mv_hour_events", "hour_events")
+    // Independent literal expectations catch a writer/read-path calendar error shared by source and MV.
+    def hourRows = sql "select id, date_format(event_date, '%Y-%m-%d %H:%i:%s') from mv_hour_events order by id"
+    assertEquals([["1", null], ["2", "0000-01-01 12:00:00"],
+                  ["3", "0000-01-01 00:00:00"]],
+                 hourRows.collect { row -> row.collect { value -> value == null ? null : value.toString() } })
 
     // Remove members of merged identity/day ranges, including the NULL range, without a complete refresh.
     overwriteAll """insert overwrite table ${catalog}.${sourceDatabase}.identity_events
@@ -133,4 +138,44 @@ suite("test_iceberg_mtmv_retained_specs", "p0,external,iceberg,external_docker,e
     sql "refresh materialized view mv_identity_events auto"
     waitingMTMVTaskFinishedByMvName("mv_identity_events", database)
     compareWithSource("mv_identity_events", "identity_events")
+
+    // An incompatible layout must not make an empty saved PCT mapping look fresh.
+    sql """create table join_days (id int, event_date date) duplicate key(id)
+        partition by range(event_date) (
+            partition p_first values less than ('2024-03-02'),
+            partition p_second values less than ('2024-03-03'))
+        distributed by hash(id) buckets 1 properties ('replication_num'='1')"""
+    sql "insert into join_days values (1, '2024-03-01'), (2, '2024-03-02')"
+    sql """create table ${catalog}.${sourceDatabase}.join_events (id int, event_date date)
+        engine=iceberg partition by list(event_date) () properties ('format-version'='2')"""
+    sql "insert into ${catalog}.${sourceDatabase}.join_events values (2, '2024-03-02')"
+    String joinQuery = """select o.id, o.event_date from join_days o
+        inner join ${catalog}.${sourceDatabase}.join_events i on o.event_date = i.event_date"""
+    sql """create materialized view mv_incompatible_join build deferred refresh auto on manual
+        partition by(event_date) distributed by random buckets 1
+        properties ('replication_num'='1', 'grace_period'='0') as ${joinQuery}"""
+    sql "refresh materialized view mv_incompatible_join complete"
+    waitingMTMVTaskFinishedByMvName("mv_incompatible_join", database)
+    // Disable compensation so empty-partition handling cannot mask the freshness eligibility check.
+    String hintedJoin = joinQuery.replaceFirst("select", """select /*+ USE_MV(mv_incompatible_join)
+        SET_VAR(enable_sql_cache=false, enable_materialized_view_rewrite=true,
+        enable_materialized_view_union_rewrite=false,
+        materialized_view_rewrite_enable_contain_external_table=true) */""")
+    // Range filters preserve the join equality on branches that fold point filters into a cross join.
+    explain {
+        sql "${hintedJoin} where o.event_date >= '2024-03-02'"
+        contains "mv_incompatible_join(mv_incompatible_join)"
+    }
+    sql "alter table ${catalog}.${sourceDatabase}.join_events drop partition key event_date"
+    sql "insert into ${catalog}.${sourceDatabase}.join_events values (1, '2024-03-01')"
+    sql "refresh table ${catalog}.${sourceDatabase}.join_events"
+    String firstDayQuery = "${hintedJoin} where o.event_date < '2024-03-02'"
+    explain {
+        sql firstDayQuery
+        notContains "mv_incompatible_join(mv_incompatible_join)"
+    }
+    def joinedRows = sql firstDayQuery
+    assertEquals([["1", "2024-03-01"]],
+                 joinedRows.collect { row -> row.collect { value -> value == null ? null : value.toString() } })
+
 }

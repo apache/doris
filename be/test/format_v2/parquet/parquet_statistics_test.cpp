@@ -35,12 +35,14 @@
 
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_time.h"
+#include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/field.h"
 #include "exprs/create_predicate_function.h"
@@ -370,6 +372,29 @@ private:
     const std::string _expr_name = "MetadataInt32GreaterThanExpr";
 };
 
+class MetadataIsNullExpr final : public VExpr {
+public:
+    MetadataIsNullExpr() : VExpr(std::make_shared<DataTypeUInt8>(), false) {}
+
+    const std::string& expr_name() const override { return _expr_name; }
+    Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
+                               ColumnPtr&) const override {
+        return Status::InternalError("MetadataIsNullExpr is metadata-only");
+    }
+    bool can_evaluate_zonemap_filter() const override { return true; }
+    void collect_slot_column_ids(std::set<int>& column_ids) const override { column_ids.insert(0); }
+    ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override {
+        const auto zone_map = ctx.zone_map(0);
+        if (zone_map == nullptr) {
+            return unsupported_zonemap_filter(ctx);
+        }
+        return zone_map->has_null ? ZoneMapFilterResult::kMayMatch : ZoneMapFilterResult::kNoMatch;
+    }
+
+private:
+    const std::string _expr_name = "MetadataIsNullExpr";
+};
+
 class MetadataSlotInt32GreaterThanExpr final : public VExpr {
 public:
     MetadataSlotInt32GreaterThanExpr(int slot_index, int32_t value)
@@ -595,6 +620,95 @@ TEST(NativeParquetStatisticsTest, InvalidNullableDateBoundsDisableMinMax) {
     const auto result = format::parquet::ParquetStatisticsUtils::TransformColumnStatistics(
             column_schema, &statistics, 1, nullptr);
     EXPECT_FALSE(result.has_min_max);
+}
+
+TEST(NativeParquetStatisticsTest, YearZeroTimestampStatisticsCannotHideConvertedNulls) {
+    const auto encode = [](int64_t value) {
+        return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    for (bool adjusted : {false, true}) {
+        for (bool zoned : {false, true}) {
+            for (auto unit : {format::parquet::ParquetTimeUnit::MILLIS,
+                              format::parquet::ParquetTimeUnit::MICROS}) {
+                auto column = std::make_unique<format::parquet::ParquetColumnSchema>();
+                column->kind = format::parquet::ParquetColumnSchemaKind::PRIMITIVE;
+                column->local_id = 0;
+                column->leaf_column_id = 0;
+                column->type =
+                        make_nullable(zoned ? DataTypePtr(std::make_shared<DataTypeTimeStampTz>(6))
+                                            : DataTypePtr(std::make_shared<DataTypeDateTimeV2>(6)));
+                column->type_descriptor.doris_type = column->type;
+                column->type_descriptor.physical_type = tparquet::Type::INT64;
+                column->type_descriptor.is_timestamp = true;
+                column->type_descriptor.timestamp_is_adjusted_to_utc = adjusted;
+                column->type_descriptor.time_unit = unit;
+                const int64_t divisor = unit == format::parquet::ParquetTimeUnit::MILLIS ? 1000 : 1;
+                // Valid endpoints enclose Gregorian 0000-02-29, which may decode as NULL.
+                const auto low = encode(-62162208000000000LL / divisor);
+                const auto high = encode(-62162035200000000LL / divisor);
+                tparquet::Statistics statistics;
+                statistics.__set_min_value(low);
+                statistics.__set_max_value(high);
+                statistics.__set_null_count(0);
+                const auto footer =
+                        format::parquet::ParquetStatisticsUtils::TransformColumnStatistics(
+                                *column, &statistics, 3, nullptr);
+                EXPECT_FALSE(footer.has_min_max);
+                EXPECT_FALSE(footer.has_null_count);
+
+                std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> schema;
+                schema.push_back(std::move(column));
+                tparquet::ColumnMetaData column_metadata;
+                column_metadata.__set_type(tparquet::Type::INT64);
+                column_metadata.__set_num_values(3);
+                column_metadata.__set_statistics(statistics);
+                tparquet::ColumnChunk chunk;
+                chunk.__set_meta_data(column_metadata);
+                tparquet::RowGroup row_group;
+                row_group.__set_columns({chunk});
+                row_group.__set_num_rows(3);
+                tparquet::ColumnOrder order;
+                order.__set_TYPE_ORDER(tparquet::TypeDefinedOrder());
+                tparquet::FileMetaData metadata;
+                metadata.__set_column_orders({order});
+                metadata.__set_created_by("parquet-mr version 1.13.1 (build test)");
+                metadata.__set_row_groups({row_group});
+                format::FileScanRequest request;
+                request.local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+                request.predicate_columns = {
+                        format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+                request.conjuncts = {
+                        VExprContext::create_shared(std::make_shared<MetadataIsNullExpr>())};
+                std::vector<int> selected_groups;
+                ASSERT_TRUE(format::parquet::select_row_groups_by_metadata(
+                                    metadata, schema, request, nullptr, &selected_groups, false,
+                                    nullptr)
+                                    .ok());
+                EXPECT_EQ(selected_groups, std::vector<int>({0}));
+                format::parquet::NativeParquetPageIndex page;
+                page.column_index.__set_min_values({low});
+                page.column_index.__set_max_values({high});
+                page.column_index.__set_null_pages({false});
+                page.column_index.__set_null_counts({0});
+                tparquet::PageLocation location;
+                location.__set_offset(0);
+                location.__set_compressed_page_size(10);
+                location.__set_first_row_index(0);
+                page.offset_index.__set_page_locations({location});
+                std::unordered_map<int, format::parquet::NativeParquetPageIndex> pages;
+                pages.emplace(0, std::move(page));
+                std::vector<format::parquet::RowRange> selected_ranges;
+                std::map<int, format::parquet::ParquetPageSkipPlan> skip_plans;
+                ASSERT_TRUE(format::parquet::select_row_group_ranges_by_native_page_index(
+                                    metadata, row_group, pages, schema, request, 3,
+                                    &selected_ranges, &skip_plans, nullptr)
+                                    .ok());
+                ASSERT_EQ(selected_ranges.size(), 1);
+                EXPECT_EQ(selected_ranges[0].start, 0);
+                EXPECT_EQ(selected_ranges[0].length, 3);
+            }
+        }
+    }
 }
 
 TEST(NativeParquetStatisticsTest, FloatingNanEqualityKeepsFiniteOnlyFooterAndPageRanges) {

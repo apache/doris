@@ -42,6 +42,7 @@ import org.apache.doris.mtmv.MTMVRefreshContext;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mtmv.MTMVSnapshotIdSnapshot;
 import org.apache.doris.mtmv.MTMVSnapshotIf;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.commands.info.SortFieldInfo;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.cache.SqlCacheVersion;
@@ -377,7 +378,12 @@ public class IcebergExternalTable extends ExternalTable
 
     @Override
     public boolean supportInternalPartitionPruned() {
-        return !isView();
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        // Native Iceberg plans files with its own predicates. MV and partition-policy consumers still
+        // need this range view to preserve freshness, compensation coverage, and partition checks.
+        return !isView() && (statement == null || !statement.getCandidateMTMVs().isEmpty()
+                || context.getEnv().getSqlBlockRuleMgr().hasPartitionMetadataRules());
     }
 
     @Override

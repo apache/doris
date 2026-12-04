@@ -87,6 +87,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -576,6 +577,14 @@ public class MTMVTask extends AbstractTask {
      * @throws DdlException
      */
     private void beforeMTMVRefresh() throws AnalysisException, DdlException {
+        Set<MTMVRelatedTableIf> pctTables =
+                mtmv.getMvPartitionInfo().getPartitionType() == MTMVPartitionType.SELF_MANAGE
+                ? Collections.emptySet() : mtmv.getMvPartitionInfo().getPctTables();
+        // Schema reanalysis can discover additional PCT candidates through an altered view. Warm those
+        // candidates before table locks too; ordinary refreshes still materialize only persisted PCT inputs.
+        boolean analyzePartitionCandidates =
+                mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.SELF_MANAGE
+                && MTMVState.SCHEMA_CHANGE.equals(mtmv.getStatus().getState());
         for (BaseTableInfo tableInfo : relation.getBaseTablesOneLevelAndFromView()) {
             TableIf tableIf = MTMVUtil.getTable(tableInfo);
             if (tableIf instanceof MTMVBaseTableIf) {
@@ -585,7 +594,10 @@ public class MTMVTask extends AbstractTask {
             if (tableIf instanceof MvccTable) {
                 MvccTable mvccTable = (MvccTable) tableIf;
                 MvccSnapshot mvccSnapshot = mvccTable.loadSnapshot(Optional.empty(), Optional.empty());
-                mvccSnapshot = mvccTable.materializePartitionViewForMtmv(mvccSnapshot);
+                // Non-PCT dependencies need only table freshness; projection can read every manifest.
+                if (pctTables.contains(tableIf) || analyzePartitionCandidates) {
+                    mvccSnapshot = mvccTable.materializePartitionViewForMtmv(mvccSnapshot);
+                }
                 snapshots.put(new MvccTableInfo(mvccTable), mvccSnapshot);
             }
         }

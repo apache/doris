@@ -2386,6 +2386,9 @@ public class IcebergUtils {
             retainedPayloadBytes = MetaCacheWeightUtils.saturatedAdd(
                     retainedPayloadBytes, partition.getRetainedPayloadBytes());
             String transform = partition.getTransforms().get(0);
+            if (!IcebergMvPartitionSnapshot.hasRepresentableRange(partition.getPartitionValues().get(0), transform)) {
+                return IcebergPartitionInfo.empty();
+            }
             Range<PartitionKey> partitionRange = getPartitionRange(
                     partition.getPartitionValues().get(0), transform, partitionColumns);
             PartitionItem item = new RangePartitionItem(partitionRange);

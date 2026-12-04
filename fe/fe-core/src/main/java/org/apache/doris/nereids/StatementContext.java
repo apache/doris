@@ -1374,6 +1374,11 @@ public class StatementContext implements Closeable {
         key.append(text.length()).append(':').append(text);
     }
 
+    /** Borrow captured metadata pins without transferring the caller's statement-resource ownership. */
+    public void inheritMvccSnapshots(StatementContext source) {
+        source.snapshots.forEach(this::setSnapshot);
+    }
+
     /**
      * Obtain snapshot information of mvcc
      *

@@ -17,13 +17,20 @@
 
 package org.apache.doris.datasource.iceberg;
 
+import org.apache.doris.blockrule.SqlBlockRule;
+import org.apache.doris.blockrule.SqlBlockRuleMgr;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.iceberg.source.IcebergTableQueryInfo;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.qe.ConnectContext;
 
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -87,6 +94,44 @@ class IcebergMvPartitionEvolutionTest {
         generation.bindAuthenticator(AUTHENTICATOR);
         return IcebergUtils.newExplicitSnapshotValue(
                 new IcebergTableQueryInfo(snapshotId, "main", table.schema().schemaId()), table, generation);
+    }
+
+    @Test
+    void ordinaryBindingDoesNotLoadTheMvPartitionView() {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = Mockito.mock(StatementContext.class);
+        Mockito.when(statement.getCandidateMTMVs()).thenReturn(Collections.emptySet());
+        context.setStatementContext(statement);
+        Env env = Mockito.mock(Env.class);
+        InternalCatalog internal = Mockito.mock(InternalCatalog.class);
+        Mockito.when(internal.getName()).thenReturn("internal");
+        Mockito.when(env.getInternalCatalog()).thenReturn(internal);
+        SqlBlockRuleMgr policies = new SqlBlockRuleMgr();
+        Mockito.when(env.getSqlBlockRuleMgr()).thenReturn(policies);
+        context.setEnv(env);
+        context.setThreadLocalInfo();
+        IcebergExternalTable table = Mockito.mock(IcebergExternalTable.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(false).when(table).isView();
+        try {
+            Assertions.assertFalse(table.supportInternalPartitionPruned());
+            table.initSelectedPartitions(Optional.empty());
+            Mockito.verify(table, Mockito.never()).getPartitionColumns(Mockito.any());
+            Mockito.verify(table, Mockito.never()).getNameToPartitionItems(Mockito.any());
+            policies.getNameToSqlBlockRuleMap().put("partition_policy", new SqlBlockRule(
+                    "partition_policy", "NULL", "NULL", 1L, 0L, 0L, false, true, true));
+            Assertions.assertTrue(table.supportInternalPartitionPruned());
+            policies.getNameToSqlBlockRuleMap().clear();
+            // A candidate needs the full projection to detect new source partitions outside the MV.
+            Mockito.when(statement.getCandidateMTMVs()).thenReturn(Collections.singleton(Mockito.mock(MTMV.class)));
+            Assertions.assertTrue(table.supportInternalPartitionPruned());
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
     }
 
     @Test

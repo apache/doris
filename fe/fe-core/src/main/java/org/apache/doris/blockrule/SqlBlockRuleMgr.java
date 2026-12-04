@@ -291,6 +291,12 @@ public class SqlBlockRuleMgr implements Writable {
         return rule.getEnable() && (rule.getPartitionNum() != 0 || rule.getTabletNum() != 0);
     }
 
+    /** Partition policies require the engine partition view even when there are no MV candidates. */
+    public boolean hasPartitionMetadataRules() {
+        return nameToSqlBlockRuleMap.values().stream().anyMatch(rule -> rule.getEnable()
+                && (rule.getPartitionNum() > 0 || Boolean.TRUE.equals(rule.getRequirePartitionFilter())));
+    }
+
     /**
      * Check number whether legal by user.
      **/

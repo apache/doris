@@ -294,6 +294,15 @@ bool timestamp_min_max_is_safe(const ParquetColumnSchema& column_schema, int64_t
     if (min_value > max_value) {
         return false;
     }
+    // Row conversion may turn Gregorian 0000-02-29 into NULL even when valid bounds enclose it.
+    // Keep the historical statistics domain so min/max and physical null_count cannot hide that row.
+    static constexpr int64_t MIN_TIMESTAMP_STATISTICS_SECONDS = -62135596800LL;
+    if (column_schema.type_descriptor.is_timestamp &&
+        (column_schema.type_descriptor.time_unit == ParquetTimeUnit::UNKNOWN ||
+         floor_timestamp_seconds(min_value, column_schema.type_descriptor.time_unit) <
+                 MIN_TIMESTAMP_STATISTICS_SECONDS)) {
+        return false;
+    }
     if (!column_schema.type_descriptor.is_timestamp ||
         !column_schema.type_descriptor.timestamp_is_adjusted_to_utc || timezone == nullptr ||
         remove_nullable(column_schema.type)->get_primitive_type() == TYPE_TIMESTAMPTZ) {

@@ -112,7 +112,18 @@ Status append_datetimev2_from_epoch_micros(ColumnDateTimeV2::Container& data,
         --days_since_epoch;
     }
 
-    const int64_t daynr = EPOCH_DAYNR + days_since_epoch;
+    int64_t daynr = EPOCH_DAYNR + days_since_epoch;
+    // Parquet uses Gregorian leap day 0000-02-29, while Doris daynr() omits it. Before
+    // March, shift into the Doris calendar; reject the leap day rather than decode it as February 28.
+    static const int64_t FIRST_SHARED_DAYNR = calc_daynr(0, 3, 1);
+    if (daynr == FIRST_SHARED_DAYNR - 1) {
+        return Status::DataQualityError(
+                "Decoded DATETIMEV2 timestamp has no calendar representation: micros={}",
+                timestamp_micros);
+    }
+    if (daynr < FIRST_SHARED_DAYNR) {
+        ++daynr;
+    }
     if (daynr <= 0) {
         return Status::DataQualityError(
                 "Decoded DATETIMEV2 timestamp is out of range: micros={}, daynr={}",

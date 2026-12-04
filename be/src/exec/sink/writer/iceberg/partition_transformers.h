@@ -83,6 +83,13 @@ public:
         return value.to_datetime();
     }
 
+    static int32_t epoch_day(const auto& value) {
+        // Iceberg and Parquet include Gregorian leap day 0000-02-29. Doris daynr() omits it,
+        // shifting January/February partitions by one day relative to their file payload.
+        return value.date_diff_in_days(epoch_datetime()) -
+               (value.year() == 0 && value.month() <= 2);
+    }
+
     static std::string human_year(int year_ordinal) {
         auto ymd = std::chrono::year_month_day {EPOCH} + std::chrono::years(year_ordinal);
         return std::to_string(static_cast<int>(ymd.year()));
@@ -1246,7 +1253,7 @@ public:
                 continue;
             }
             auto value = PartitionColumnTransformUtils::timestamp_value(*p_in);
-            *p_out = value.date_diff_in_days(PartitionColumnTransformUtils::epoch_datetime());
+            *p_out = PartitionColumnTransformUtils::epoch_day(value);
             ++p_in;
             ++p_out;
         }
@@ -1324,8 +1331,7 @@ public:
             }
             auto value = PartitionColumnTransformUtils::timestamp_value(*p_in);
             // Calendar partitions floor to the containing hour rather than truncate toward zero.
-            *p_out = value.date_diff_in_days(PartitionColumnTransformUtils::epoch_datetime()) * 24 +
-                     value.hour();
+            *p_out = PartitionColumnTransformUtils::epoch_day(value) * 24 + value.hour();
             ++p_in;
             ++p_out;
         }
