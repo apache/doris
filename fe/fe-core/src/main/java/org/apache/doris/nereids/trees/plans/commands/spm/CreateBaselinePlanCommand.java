@@ -230,7 +230,11 @@ public class CreateBaselinePlanCommand extends Command implements Forward {
                 .build();
         ShowResultSet resultSet = new ShowResultSet(metaData,
                 ImmutableList.of(Lists.newArrayList(String.valueOf(id))));
-        executor.sendResultSet(resultSet);
+        if (executor.isProxy()) {
+            executor.setProxyShowResultSet(resultSet);
+        } else {
+            executor.sendResultSet(resultSet);
+        }
     }
 
     @Override

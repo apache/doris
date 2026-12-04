@@ -34,6 +34,9 @@ import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.spm.BaselinePlan;
+import org.apache.doris.nereids.spm.SPMPlanner;
+import org.apache.doris.nereids.spm.manager.BaselineManager;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel;
@@ -49,6 +52,8 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.nio.ByteBuffer;
@@ -65,6 +70,49 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class ProtocolCapabilityWiringTest extends TestWithFeService {
     private static final String DB_NAME = "protocol_capability_wiring_db";
+
+    @Test
+    public void testGlobalCreateBaselineReturnsStructuredIdToFlightFollower() throws Exception {
+        String sql = "CREATE GLOBAL BASELINE PLAN 'SELECT 1'";
+        TMasterOpRequest request = new TMasterOpRequest();
+        request.setDb(DB_NAME);
+        request.setUser("root");
+        request.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
+        request.setSql(sql);
+        ConnectContext proxy = ConnectContext.forMysqlProxy("spm-create-proxy");
+        BaselineManager manager = Mockito.mock(BaselineManager.class);
+        Mockito.when(manager.createBaseline(Mockito.any(BaselinePlan.class))).thenReturn(123L);
+        TMasterOpResult result;
+        try (MockedStatic<BaselineManager> managers = Mockito.mockStatic(BaselineManager.class);
+                MockedConstruction<SPMPlanner> planners = Mockito.mockConstruction(SPMPlanner.class,
+                        (planner, construction) -> Mockito.when(planner.buildBaselineFromSql(
+                                Mockito.any(), Mockito.anyString(), Mockito.anyString(), Mockito.eq(true)))
+                                .thenReturn(new BaselinePlan()))) {
+            managers.when(BaselineManager::getInstance).thenReturn(manager);
+            result = new MysqlConnectProcessor(proxy).proxyExecute(request);
+            Mockito.verify(manager).createBaseline(Mockito.any(BaselinePlan.class));
+            Assertions.assertEquals(0, result.getStatusCode(), proxy.getState().getErrorMessage());
+            Assertions.assertTrue(result.isSetResultSet());
+            Assertions.assertEquals(0, result.getQueryResultBufListSize());
+            Assertions.assertEquals(List.of(List.of("123")), result.getResultSet().getResultRows());
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+        ConnectContext flight = ConnectContext.forFlight("spm-create-follower");
+        try {
+            StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+            Mockito.when(executor.hasForwardedToMaster()).thenReturn(true);
+            Mockito.when(executor.getProxyStatusCode()).thenReturn(result.getStatusCode());
+            ShowResultSet id = new ShowResultSet(result.getResultSet());
+            Mockito.when(executor.getShowResultSet()).thenReturn(id);
+            Assertions.assertTrue(FlightProtocolAdapter.of(flight).finishStatement(flight, executor, 0, 1));
+            Assertions.assertNotEquals(MysqlStateType.ERR, flight.getState().getStateType());
+            Mockito.verify(executor).sendResultSet(id);
+        } finally {
+            flight.getFlightSqlChannel().close();
+            connectContext.setThreadLocalInfo();
+        }
+    }
 
     @Test
     public void testForwardedInvalidCountReturnsVariableError() throws Exception {

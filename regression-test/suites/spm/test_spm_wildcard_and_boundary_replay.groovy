@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.JdbcUtils
 
 suite("test_spm_wildcard_and_boundary_replay", "spm") {
     sql "SET enable_sql_cache=false"
@@ -53,16 +54,31 @@ suite("test_spm_wildcard_and_boundary_replay", "spm") {
         sql "DROP BASELINE PLAN ${id}"
     }
 
-    // A qualified base-column reference cannot be shadowed by the changed
-    // output label. It should still hit the raw baseline with caller values.
+    // The qualified ORDER BY still binds to the base column, but s.* exposes
+    // the changed derived header. An unexpanded raw star cannot realign it.
     String qualified = bind.replace("ORDER BY `k + 1`", "ORDER BY u.`k + 1`")
     String qualifiedCaller = qualified.replace("id, k + 1", "id, k + 2")
     long qualifiedId = create(qualified)
     try {
-        hit(qualifiedCaller, qualifiedId)
+        hit(qualified, qualifiedId)
+        assertFalse(sql("EXPLAIN " + qualifiedCaller).toString().contains("SPM baseline hit:"))
+        def (rows, meta) = JdbcUtils.executeToList(context.getConnection(), qualifiedCaller)
+        assertEquals("k + 2", meta.getColumnLabel(2))
         qt_qualified_raw_star qualifiedCaller
     } finally {
         sql "DROP BASELINE PLAN ${qualifiedId}"
+    }
+
+    // With a stable explicit output label, the same qualified ordering remains matchable.
+    String stable = qualified.replace("id, k + 1", "id, k + 1 AS v")
+    String stableCaller = stable.replace("id, k + 1", "id, k + 2")
+    long stableId = create(stable)
+    try {
+        hit(stableCaller, stableId)
+        def (rows, meta) = JdbcUtils.executeToList(context.getConnection(), stableCaller)
+        assertEquals("v", meta.getColumnLabel(2))
+    } finally {
+        sql "DROP BASELINE PLAN ${stableId}"
     }
 
     // Exercise the complete capture and replay path, not merely the AST's

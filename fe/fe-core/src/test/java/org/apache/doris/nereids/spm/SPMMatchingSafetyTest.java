@@ -1614,6 +1614,33 @@ public class SPMMatchingSafetyTest {
     }
 
     @Test
+    public void testSortConsumesLabelBelowOrdinaryProjection() {
+        String bind = "SELECT s.id FROM (SELECT id, k + 1 FROM t INDEX t) s ORDER BY s.`k + 1`";
+        Assertions.assertTrue(SPMPlanTreeSupport.check(param(bind), parse(bind), new HashMap<>()));
+        Assertions.assertFalse(SPMPlanTreeSupport.check(param(bind),
+                parse(bind.replace("id, k + 1", "id, k + 2")), new HashMap<>()));
+        String independent = bind.replace("s.`k + 1`", "s.id");
+        Assertions.assertTrue(SPMPlanTreeSupport.check(param(independent),
+                parse(independent.replace("id, k + 1", "id, k + 2")), new HashMap<>()));
+    }
+
+    @Test
+    public void testRawStarCannotExposeCapturedDerivedLabel() {
+        String bind = "SELECT s.* FROM (SELECT id, k + 1 FROM t INDEX t) s";
+        String caller = bind.replace("k + 1", "k + 2");
+        Assertions.assertThrows(SPMPlanTreeSupport.UnalignableOutputLabelsException.class,
+                () -> SPMPlanTreeSupport.alignRootOutputLabels(parse(bind), parse(caller)));
+        Assertions.assertDoesNotThrow(() -> SPMPlanTreeSupport.alignRootOutputLabels(parse(bind), parse(bind)));
+        String stable = bind.replace("k + 1", "k + 1 AS v");
+        Assertions.assertDoesNotThrow(() -> SPMPlanTreeSupport.alignRootOutputLabels(
+                parse(stable), parse(stable.replace("k + 1", "k + 2"))));
+        String openTail = "SELECT * FROM u CROSS JOIN (SELECT id, k + 1 FROM t INDEX t) s";
+        Assertions.assertThrows(SPMPlanTreeSupport.UnalignableOutputLabelsException.class,
+                () -> SPMPlanTreeSupport.alignRootOutputLabels(
+                        parse(openTail), parse(openTail.replace("k + 1", "k + 2"))));
+    }
+
+    @Test
     public void testConsumedCteDerivedLabelIsPartOfMatch() {
         String query = "WITH c AS (SELECT k + 1 FROM t INDEX t) SELECT c.`k + 1` FROM c";
         Assertions.assertTrue(SPMPlanTreeSupport.check(param(query), parse(query), new HashMap<>()));

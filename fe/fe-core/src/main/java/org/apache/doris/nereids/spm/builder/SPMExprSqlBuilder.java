@@ -244,7 +244,7 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
     public String visitLambda(Lambda lambda, SQLRelation context) {
         List<String> names = lambda.getLambdaArgumentNames().stream()
                 .map(SPMPlan2SQLBuilder::quoteIdentifier).collect(Collectors.toList());
-        // A bare captured column must not bind to a newly introduced lambda parameter.
+        // A bare column or its leading qualifier must not bind to a lambda parameter.
         // Item slots bind in the lambda scope, not in the enclosing SQLRelation.
         if (lambda.getLambdaFunction().anyMatch(expr -> {
             if (!(expr instanceof SlotReference) || expr instanceof ArrayItemReference.ArrayItemSlot) {
@@ -252,7 +252,8 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
             }
             SlotReference slot = (SlotReference) expr;
             String mapped = context.getColumnNames().getOrDefault(slot.getExprId(), slot.toSql());
-            return names.stream().anyMatch(name -> name.equalsIgnoreCase(mapped));
+            return names.stream().anyMatch(name -> name.equalsIgnoreCase(mapped)
+                    || mapped.regionMatches(true, 0, name + ".", 0, name.length() + 1));
         })) {
             throw new UnsupportedOperationException("SPM decompile: lambda shadows a captured column");
         }

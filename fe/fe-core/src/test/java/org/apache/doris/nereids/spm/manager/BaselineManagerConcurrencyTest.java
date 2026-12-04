@@ -4878,6 +4878,72 @@ public class BaselineManagerConcurrencyTest {
         }
     }
 
+    @Test
+    public void testReversedForwardedStatusCallbacksKeepNewestFence() {
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        doubles.durableOverride = true;
+        BaselinePlan enabled = withId(baseline("reversed-reply", "select 1"), 7L);
+        enabled.setUpdateTime(2000L);
+        BaselinePlan disabled = enabled.copyPersistedScalars();
+        disabled.setUpdateTime(3000L);
+        disabled.setStatus(BaselineStatus.DISABLED);
+        doubles.snapshotReader = () -> Map.of(7L, enabled);
+        try {
+            manager.applyRefreshedBaselines(Map.of(7L, enabled));
+            gateway.forwardedDdlSync = () -> {
+                throw new IllegalStateException("journal sync failed");
+            };
+            Assertions.assertThrows(IllegalStateException.class, () -> manager.refreshAfterForwardedDdl(null,
+                    BaselineManager.ForwardedDdlExpectation.status(7L, BaselineStatus.DISABLED, 3000L)));
+            Assertions.assertThrows(IllegalStateException.class, () -> manager.refreshAfterForwardedDdl(null,
+                    BaselineManager.ForwardedDdlExpectation.status(7L, BaselineStatus.ENABLED, 2000L)));
+            manager.applyRefreshedBaselines(Map.of(7L, enabled));
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            // An older callback can also successfully confirm T2 after T3 was fenced.
+            gateway.forwardedDdlSync = null;
+            manager.refreshAfterForwardedDdl(null,
+                    BaselineManager.ForwardedDdlExpectation.status(7L, BaselineStatus.ENABLED, 2000L));
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            doubles.snapshotReader = () -> Map.of(7L, disabled);
+            manager.applyRefreshedBaselines(Map.of(7L, disabled));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            Assertions.assertEquals(BaselineStatus.DISABLED, manager.getBaseline(7L).getStatus());
+        } finally {
+            gateway.forwardedDdlSync = null;
+            doubles.snapshotReader = null;
+            BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
+    @Test
+    public void testForwardedDropSettlesOlderCommittedStatusFence() {
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        doubles.durableOverride = true;
+        BaselinePlan row = withId(baseline("drop-after-status", "select 1"), 7L);
+        row.setUpdateTime(1000L);
+        doubles.snapshotReader = () -> Map.of(7L, row);
+        try {
+            manager.applyRefreshedBaselines(Map.of(7L, row));
+            gateway.forwardedDdlSync = () -> {
+                throw new IllegalStateException("journal sync failed");
+            };
+            Assertions.assertThrows(IllegalStateException.class, () -> manager.refreshAfterForwardedDdl(null,
+                    BaselineManager.ForwardedDdlExpectation.status(7L, BaselineStatus.DISABLED, 2000L)));
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            gateway.forwardedDdlSync = null;
+            doubles.snapshotReader = Map::of;
+            manager.refreshAfterForwardedDdl(null, BaselineManager.ForwardedDdlExpectation.absent(7L));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            Assertions.assertNull(manager.getBaseline(7L));
+        } finally {
+            gateway.forwardedDdlSync = null;
+            doubles.snapshotReader = null;
+            BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
     // ==================== comment 1: the mutation window is observable ====================
 
     /**

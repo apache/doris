@@ -5234,13 +5234,13 @@ public class BaselineManager {
                             + " the forwarded DDL (please retry later): " + t.getMessage(), t);
                 }
                 if (expected == null || expected.isSatisfiedBy(snapshot)) {
-                    // The outcome the caller CONFIRMED supersedes any earlier mutation
-                    // fence of the same id: an older fenced write carries a strictly
-                    // earlier stored instant, so pickDurableWinner keeps this outcome - and
-                    // leaving the id masked would hold the local cache at the pre-DDL
-                    // state until the fence's own bound expired.
-                    if (expected != null) {
-                        retireSupersededMutationFence(expected.getId(), snapshot);
+                    // Resolve fences against the actual snapshot, not the order in which
+                    // forwarded callbacks arrived. A newer committed write may still be invisible.
+                    // Merge a confirmed DROP as an absence expectation too: that terminal
+                    // outcome supersedes any older status fence, which cannot be satisfied
+                    // by an absent row on its own.
+                    if (expected != null && pendingMutationFences.containsKey(expected.getId())) {
+                        recordForwardedDdlFence(expected);
                     }
                     applyRefreshedBaselines(snapshot, true, epochAtRead);
                     return;
@@ -5623,43 +5623,20 @@ public class BaselineManager {
      */
     private void recordConfirmedMutationFence(long id, BaselineStatus expectedStatus,
             long attemptedUpdateTimeMicros) {
-        pendingMutationFences.put(id, new PendingMutationFence(expectedStatus,
-                System.currentTimeMillis(), attemptedUpdateTimeMicros, null, true));
-    }
-
-    /**
-     * Removes the mutation fence of one id once a LATER statement's outcome was confirmed
-     * (see refreshAfterForwardedDdl): the fence described a write whose publication was
-     * still unresolved, but the confirmed statement ran AFTER it and its stored instant is
-     * strictly later, so the fence can no longer win the durable pick - keeping it would
-     * only mask the id (and hold the published cache at the pre-DDL state) until the
-     * fence's own bound expired.
-     *
-     * Parameter id: the id the confirmed expectation belongs to (0 = none)
-     * Parameter snapshot: the snapshot that satisfied the expectation (not modified)
-     */
-    private void retireSupersededMutationFence(long id, Map<Long, BaselinePlan> snapshot) {
-        if (id <= 0) {
-            return;
-        }
-        PendingMutationFence fence = pendingMutationFences.get(id);
-        if (fence == null) {
-            return;
-        }
-        if (fence.isSatisfiedBy(snapshot.get(id))) {
-            // Satisfied fences are resolved by applyRefreshedBaselines below, which also
-            // appends a withheld drop tombstone - retiring them here would lose it.
-            return;
-        }
-        if (fence.droppedIdentity != null) {
-            // The absence fence still OWES its tombstone proof and the snapshot contradicts
-            // it: the load path keeps it masked (bounded) and appends the marker once the
-            // absence is proven. A later forwarded DDL does not satisfy that proof.
-            return;
-        }
-        retireMutationFence(id, fence);
-        LOG.info("SPM mutation fence of baseline {} superseded by the confirmed outcome of a"
-                + " later forwarded DDL", id);
+        PendingMutationFence next = new PendingMutationFence(expectedStatus,
+                System.currentTimeMillis(), attemptedUpdateTimeMicros, null, true);
+        pendingMutationFences.merge(id, next, (previous, current) -> {
+            // DROP is terminal for this id. Otherwise keep the newest known committed
+            // status, even if the older master reply arrived last.
+            if (previous.expectedStatus == null && (previous.confirmed || previous.droppedIdentity != null)) {
+                return previous;
+            }
+            if (current.expectedStatus != null && previous.confirmed
+                    && previous.attemptedUpdateTimeMicros > current.attemptedUpdateTimeMicros) {
+                return previous;
+            }
+            return current;
+        });
     }
 
     /**

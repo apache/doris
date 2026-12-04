@@ -63,6 +63,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
+import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeJsonArrayInt;
 import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbExtractBigint;
@@ -139,6 +140,7 @@ import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.NullType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.qe.SqlModeHelper;
@@ -242,6 +244,39 @@ public class SPMPlan2SQLBuilderTest {
             Assertions.assertFalse(result.isExplicitType());
             Assertions.assertFalse(result.isSpmSemanticCast());
         }
+    }
+
+    @Test
+    public void testTypedJsonGeneratorKeepsBothConversions() {
+        SlotReference input = new SlotReference("v", StringType.INSTANCE);
+        Cast json = new Cast(input, JsonType.INSTANCE);
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class, Mockito.CALLS_REAL_METHODS)) {
+            capture.when(SPMOptimizer::isFreezeCaptureInProgress).thenReturn(true);
+            Expression lowered = new ExplodeJsonArrayInt(json).rewriteWhenAnalyze();
+            Cast array = (Cast) lowered.child(0);
+            Assertions.assertTrue(array.isSpmSemanticCast());
+            Assertions.assertTrue(((Cast) array.child()).isSpmSemanticCast());
+            String sql = new SPMExprSqlBuilder().print(lowered, new SQLRelation());
+            Assertions.assertEquals("explode(CAST(CAST(v AS " + JsonType.INSTANCE.toSql()
+                    + ") AS " + ArrayType.of(BigIntType.INSTANCE).toSql() + "))", sql);
+        }
+        Expression lowered = new ExplodeJsonArrayInt(json).rewriteWhenAnalyze();
+        Assertions.assertFalse(((Cast) lowered.child(0)).isSpmSemanticCast());
+        Assertions.assertFalse(((Cast) lowered.child(0).child(0)).isSpmSemanticCast());
+    }
+
+    @Test
+    public void testLambdaRejectsShadowedRelationQualifier() {
+        SlotReference array = new SlotReference("arr", ArrayType.of(IntegerType.INSTANCE));
+        SlotReference column = new SlotReference("a", IntegerType.INSTANCE);
+        ArrayItemReference item = new ArrayItemReference("t_0", array);
+        Lambda lambda = new Lambda(List.of("t_0"), new EqualTo(column, item.toSlot()), List.of(item));
+        SQLRelation relation = new SQLRelation();
+        relation.registerRef(column.getExprId(), "t_0.a");
+        SPMExprSqlBuilder builder = new SPMExprSqlBuilder();
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> builder.print(lambda, relation));
+        relation.registerRef(column.getExprId(), "t_1.a");
+        Assertions.assertTrue(builder.print(lambda, relation).contains("t_1.a"));
     }
 
     @Test

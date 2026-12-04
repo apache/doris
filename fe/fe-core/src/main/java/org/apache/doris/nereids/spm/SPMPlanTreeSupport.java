@@ -2756,7 +2756,8 @@ public final class SPMPlanTreeSupport {
         }
         Set<List<String>> changedNames = new HashSet<>();
         for (int i = 0; i < bind.children().size(); i++) {
-            collectChangedDerivedOutputNames(bind.child(i), user.child(i), null, null, changedNames);
+            collectChangedDerivedOutputNames(bind.child(i), user.child(i), null, null, changedNames,
+                    bind instanceof LogicalSort);
         }
         if (changedNames.isEmpty()) {
             return true;
@@ -2782,7 +2783,7 @@ public final class SPMPlanTreeSupport {
             List<LogicalSubQueryAlias<Plan>> bindAliases, List<LogicalSubQueryAlias<Plan>> userAliases) {
         Set<List<String>> changed = new HashSet<>();
         for (int i = 0; i < bindAliases.size(); i++) {
-            collectChangedDerivedOutputNames(bindAliases.get(i), userAliases.get(i), null, null, changed);
+            collectChangedDerivedOutputNames(bindAliases.get(i), userAliases.get(i), null, null, changed, false);
         }
         if (changed.isEmpty()) {
             return true;
@@ -2799,9 +2800,10 @@ public final class SPMPlanTreeSupport {
 
     /** Collects changed derived labels exposed through wrappers, set outputs or join inputs. */
     private static void collectChangedDerivedOutputNames(Plan bind, Plan user,
-            String bindQualifier, String userQualifier, Set<List<String>> names) {
+            String bindQualifier, String userQualifier, Set<List<String>> names, boolean sortInput) {
         while (bind.getClass() == user.getClass()) {
             if (bind instanceof LogicalSubQueryAlias) {
+                sortInput = false;
                 LogicalSubQueryAlias<?> bindAlias = (LogicalSubQueryAlias<?>) bind;
                 LogicalSubQueryAlias<?> userAlias = (LogicalSubQueryAlias<?>) user;
                 if (bindAlias.getColumnAliases().isPresent()) {
@@ -2821,13 +2823,13 @@ public final class SPMPlanTreeSupport {
                 collectChangedDerivedNames(bindItems, userItems, bindQualifier, userQualifier, names);
                 // A wildcard forwards input names rather than declaring its own labels.
                 // ORDER BY can also fall back to the project input when a name disappears
-                // from the expanded star. Inspect the inputs conservatively, even for a
-                // qualified star / EXCEPT / REPLACE, instead of stopping at the projection.
-                if (bindItems.stream().anyMatch(item -> item instanceof UnboundStar)
+                // from an ordinary projection or expanded star. Inspect the input scope
+                // reachable by ORDER BY as well as qualified star / EXCEPT / REPLACE.
+                if ((sortInput || bindItems.stream().anyMatch(item -> item instanceof UnboundStar))
                         && bind.children().size() == user.children().size()) {
                     for (int i = 0; i < bind.children().size(); i++) {
                         collectChangedDerivedOutputNames(bind.child(i), user.child(i),
-                                bindQualifier, userQualifier, names);
+                                bindQualifier, userQualifier, names, false);
                     }
                 }
                 return;
@@ -2848,7 +2850,7 @@ public final class SPMPlanTreeSupport {
                 if (bind instanceof LogicalJoin || bind instanceof LogicalUsingJoin) {
                     for (int i = 0; i < bind.children().size(); i++) {
                         collectChangedDerivedOutputNames(bind.child(i), user.child(i),
-                                bindQualifier, userQualifier, names);
+                                bindQualifier, userQualifier, names, false);
                     }
                 }
                 return;
@@ -3330,6 +3332,7 @@ public final class SPMPlanTreeSupport {
         Plan rewrittenNode = rewritten;
         Plan userNode = userPlan;
         CteScope cteScope = null;
+        CteScope replayCteScope = null;
         while (true) {
             while (rewrittenNode.getClass() == userNode.getClass()
                     && !carriesOutputList(rewrittenNode)
@@ -3341,6 +3344,7 @@ public final class SPMPlanTreeSupport {
                 // descend together.
                 if (userNode instanceof LogicalCTE) {
                     cteScope = collectCteQueries((LogicalCTE<?>) userNode, cteScope);
+                    replayCteScope = collectCteQueries((LogicalCTE<?>) rewrittenNode, replayCteScope);
                 }
                 rewrittenAncestors.push(rewrittenNode);
                 rewrittenNode = rewrittenNode.child(0);
@@ -3498,6 +3502,22 @@ public final class SPMPlanTreeSupport {
         }
         List<NamedExpression> rewrittenItems = outputItemsOf(rewrittenNode);
         List<NamedExpression> userItems = outputItemsOf(userNode);
+        // Raw replay can still carry an unexpanded star. Its eventual labels come
+        // from the replay relation, not from this projection's item list. A changed
+        // derived label cannot be renamed on the star itself.
+        for (int i = 0; i < rewrittenItems.size() && i < userItems.size(); i++) {
+            NamedExpression replayItem = rewrittenItems.get(i);
+            NamedExpression userItem = userItems.get(i);
+            if (replayItem instanceof UnboundStar && userItem instanceof UnboundStar) {
+                List<String> replayLabels = expandedOutputLabels(List.of(replayItem), rewrittenNode, replayCteScope);
+                List<String> callerLabels = expandedOutputLabels(List.of(userItem), userNode, cteScope);
+                if (!Objects.equals(replayLabels, callerLabels)
+                        || (callerLabels != null && callerLabels.contains(OPEN_TAIL_LABEL)
+                                && hasChangedRawStarInputLabels(rewrittenNode, userNode, replayCteScope, cteScope))) {
+                    throw new UnalignableOutputLabelsException("raw replay star exposes changed derived labels");
+                }
+            }
+        }
         // The caller's list may still hold a STAR while the rewritten (frozen) list is the
         // EXPANDED projection: the capture-time plan was analyzed, so its sink pinned one
         // item per derived column, while a raw parse keeps * as ONE item. Expand the
@@ -3781,6 +3801,23 @@ public final class SPMPlanTreeSupport {
     private static String unqualifiedTail(String label) {
         int dot = label.lastIndexOf('.');
         return dot >= 0 ? label.substring(dot + 1) : label;
+    }
+
+    /** An open star tail may hide a changed derived name behind an unknown-width base table. */
+    private static boolean hasChangedRawStarInputLabels(Plan replay, Plan caller,
+            CteScope replayScope, CteScope callerScope) {
+        Set<List<String>> changed = new HashSet<>();
+        collectChangedDerivedOutputNames(replay.child(0), caller.child(0), null, null, changed, false);
+        if (replayScope != null && callerScope != null) {
+            for (String alias : callerScope.queries.keySet()) {
+                CteBinding captured = replayScope.queries.get(alias);
+                if (captured != null) {
+                    collectChangedDerivedOutputNames(captured.query, callerScope.queries.get(alias).query,
+                            null, null, changed, false);
+                }
+            }
+        }
+        return !changed.isEmpty();
     }
 
     /**
