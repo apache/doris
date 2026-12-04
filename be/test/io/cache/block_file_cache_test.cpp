@@ -8920,6 +8920,12 @@ TEST_F(BlockFileCacheTest, evict_in_advance) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
+    // Run cleanup after the cache destructor joins its eviction workers.
+    Defer remove_cache_directory([] {
+        std::error_code error;
+        fs::remove_all(cache_base_path, error);
+        EXPECT_FALSE(error) << error.message();
+    });
     auto sp = SyncPoint::get_instance();
     SyncPoint::CallbackGuard guard1;
     sp->set_call_back(
@@ -9033,14 +9039,12 @@ TEST_F(BlockFileCacheTest, evict_in_advance) {
     config::file_cache_evict_in_advance_batch_bytes = 200000;     // evict 2 200000 blocks
     config::enable_evict_file_cache_in_advance = true;            // enable evict in advance
     std::this_thread::sleep_for(std::chrono::milliseconds(2000)); // wait for clear
-    ASSERT_EQ(cache.get_stats_unsafe()["disposable_queue_curr_size"], 0);
-    ASSERT_EQ(cache.get_stats_unsafe()["ttl_queue_curr_size"], 0);
-    ASSERT_EQ(cache.get_stats_unsafe()["index_queue_curr_size"], 0);
-    ASSERT_LE(cache.get_stats_unsafe()["normal_queue_curr_size"], cache_max - 400000);
-
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
+    std::lock_guard lock(cache._mutex);
+    const auto stats = cache.get_stats_unsafe();
+    ASSERT_EQ(stats.at("disposable_queue_curr_size"), 0);
+    ASSERT_EQ(stats.at("ttl_queue_curr_size"), 0);
+    ASSERT_EQ(stats.at("index_queue_curr_size"), 0);
+    ASSERT_LE(stats.at("normal_queue_curr_size"), cache_max - 400000);
 }
 
 TEST_F(BlockFileCacheTest, evict_in_advance_skip_warmup_blocks) {
