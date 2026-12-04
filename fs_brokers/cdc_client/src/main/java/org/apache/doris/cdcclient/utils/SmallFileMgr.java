@@ -100,6 +100,9 @@ public class SmallFileMgr {
         try {
             URL url = SmallFileMgr.class.getProtectionDomain().getCodeSource().getLocation();
             LOG.info("Get code source URL: {}", url);
+            // Boot uses jar:file:/app.jar!/BOOT-INF/classes!/ or
+            // jar:nested:/app.jar/!BOOT-INF/classes/!/
+            // Resolve the physical archive through JarURLConnection rather than parsing either URL.
             URLConnection connection = url.openConnection();
             File file;
             if (connection instanceof JarURLConnection jarConnection) {
