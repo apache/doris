@@ -313,6 +313,13 @@ Status collect_hidden_docs(const RowsetSharedPtr& rowset, const RowsetSegmentVie
     // queries filter it out by predicate.
     if (tablet_schema.delete_sign_idx() >= 0) {
         OlapReaderStatistics stats;
+        // Collection can populate SegmentCache before the reader sees these segments.
+        // Charge successful opens even if a subsequent column/index read fails.
+        Defer report_opens {[&] {
+            if (hidden_rows.reader_stats != nullptr) {
+                hidden_rows.reader_stats->segment_open_count += stats.segment_open_count;
+            }
+        }};
         SegmentCacheHandle cache_handle;
         // The delete sign is column data, read as the query reads its columns.
         io::IOContext data_io_ctx;

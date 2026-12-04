@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/data_type/primitive_type.h"
@@ -56,6 +57,8 @@
 #include "io/io_common.h"
 #include "json2pb/json_to_pb.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "storage/data_dir.h"
 #include "storage/field_type.h"
 #include "storage/olap_common.h"
@@ -79,6 +82,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "util/defer_op.h"
 
 namespace Aws {
 namespace S3 {
@@ -220,11 +224,12 @@ protected:
     void write_overlapping_rowset(StorageEngine& engine, TabletSchemaSPtr tablet_schema,
                                   int64_t rowset_id,
                                   const std::vector<std::vector<std::array<int32_t, 3>>>& segments,
-                                  RowsetSharedPtr* rowset) {
+                                  RowsetSharedPtr* rowset, bool enable_mow = false) {
         RowsetWriterContext context;
         create_rowset_writer_context(tablet_schema, &context);
         context.rowset_id.init(rowset_id);
         context.segments_overlap = OVERLAPPING;
+        context.enable_unique_key_merge_on_write = enable_mow;
         auto writer = RowsetFactory::create_rowset_writer(engine, context, false);
         ASSERT_TRUE(writer.has_value()) << writer.error();
         for (const auto& rows : segments) {
@@ -940,11 +945,13 @@ protected:
         config::segments_key_bounds_truncation_threshold = -1;
         schema = std::make_shared<TabletSchema>();
         create_tablet_schema(schema);
+        schema->_keys_type = UNIQUE_KEYS;
         meta = std::make_shared<RowsetMeta>();
         init_rs_meta(meta, 1, 1);
         persist_schema();
         context.read_schema = std::make_shared<ReadSchema>(schema->columns());
         context.stats = &_stats;
+        context.enable_unique_key_merge_on_write = true;
         context.lower_bound_keys = &lower;
         context.upper_bound_keys = &upper;
         context.is_lower_keys_included = &include_lower;
@@ -1146,6 +1153,9 @@ TEST_F(SegmentKeyPruningTest, ConservativeMetadataAndReaderFallbacks) {
     segments({b});
     range(key({9}), key({9}));
     expect_ids({});
+    context.enable_unique_key_merge_on_write = false;
+    expect_ids({0});
+    context.enable_unique_key_merge_on_write = true;
     meta->set_segments_key_bounds_aggregated(true);
     expect_ids({0});
     meta->set_segments_key_bounds_aggregated(false);
@@ -1207,6 +1217,130 @@ TEST_F(SegmentKeyPruningTest, ConservativeMetadataAndReaderFallbacks) {
     clear_ranges();
     range(key({9}), key({9, 0}));
     expect_ids({0});
+}
+
+TEST_F(SegmentKeyPruningTest, LinkedBoundsWithNewSchemaSurviveMetadataReload) {
+    context.enable_unique_key_merge_on_write = false;
+    // A linked DROP removes the integer key from the schema, not from the old bounds.
+    TabletSchemaPB pb;
+    schema->to_schema_pb(&pb);
+    pb.set_keys_type(DUP_KEYS);
+    pb.set_num_short_key_columns(1);
+    pb.mutable_column(0)->set_type("VARCHAR");
+    pb.mutable_column(0)->set_length(22);
+    schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
+    RowCursor old;
+    ASSERT_TRUE(old.init_scan_key(schema, {Field::create_field<TYPE_STRING>("a"),
+                                           Field::create_field<TYPE_INT>(1)})
+                        .ok());
+    segments({bounds(old, old)});
+    pb.mutable_column()->DeleteSubrange(1, 1);
+    schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
+    persist_schema();
+    context.read_schema = std::make_shared<ReadSchema>(schema->columns());
+    range(std::nullopt, string_key("a"));
+    auto reload_and_check = [&] {
+        RowsetMetaPB saved;
+        meta->to_rowset_pb(&saved);
+        meta = std::make_shared<RowsetMeta>();
+        ASSERT_TRUE(meta->init_from_pb(saved));
+        expect_ids({0});
+    };
+    reload_and_check();
+
+    // Linked ADD inserts a default key before a key outside the short-key prefix.
+    pb.Clear();
+    pb.set_keys_type(DUP_KEYS);
+    pb.set_num_short_key_columns(3);
+    for (int i = 0; i < 5; ++i) {
+        auto* col = pb.add_column();
+        col->set_unique_id(i + 1);
+        col->set_name("c" + std::to_string(i));
+        col->set_type("INT");
+        col->set_length(4);
+        col->set_index_length(4);
+        col->set_is_key(i < 4);
+        col->set_is_nullable(false);
+    }
+    schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
+    segments({bounds(key({1, 2, 3, 100}), key({1, 2, 3, 100}))});
+    auto* added = pb.add_column();
+    *added = pb.column(3);
+    added->set_unique_id(6);
+    added->set_name("new_key");
+    added->set_default_value("0");
+    pb.mutable_column()->SwapElements(3, 5);
+    pb.mutable_column()->SwapElements(4, 5);
+    schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
+    persist_schema();
+    context.read_schema = std::make_shared<ReadSchema>(schema->columns());
+    clear_ranges();
+    range(key({1, 2, 3, 0}), key({1, 2, 3, 0}));
+    reload_and_check();
+}
+
+TEST_F(SegmentKeyPruningTest, LongEndpointsChargeLimiterAndReleaseOnEveryExit) {
+    TabletSchemaPB pb;
+    schema->to_schema_pb(&pb);
+    pb.mutable_column(0)->set_type("VARCHAR");
+    pb.mutable_column(0)->set_length(32770);
+    pb.mutable_column(1)->set_is_key(false);
+    pb.set_num_short_key_columns(1);
+    schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
+    persist_schema();
+    context.read_schema = std::make_shared<ReadSchema>(schema->columns());
+    segments({bounds(string_key("a"), string_key("b"))});
+    for (int i = 0; i < 64; ++i) {
+        std::string value(32768, 'x');
+        value.back() = static_cast<char>(i);
+        range(string_key(value), string_key(value));
+    }
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "segment-endpoint-test");
+    const auto old_consume_min = config::mem_tracker_consume_min_size_bytes;
+    config::mem_tracker_consume_min_size_bytes = 1;
+    Defer restore_consume_min {
+            [&] { config::mem_tracker_consume_min_size_bytes = old_consume_min; }};
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore_catch {[] { --enable_thread_catch_bad_alloc; }};
+    const auto consumed = [&] {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        return tracker->consumption();
+    };
+    const auto baseline = consumed();
+    expect_ids({});
+    EXPECT_EQ(baseline, consumed());
+    EXPECT_GE(tracker->peak_consumption() - baseline, 128 * 32769);
+    // Reject the first payload, then reject after multiple endpoints have been encoded.
+    for (int64_t allowance : {int64_t {8192}, int64_t {2 << 20}}) {
+        tracker->set_limit(baseline + allowance);
+        try {
+            expect_ids({});
+            FAIL() << "Endpoint copies must respect the query limit";
+        } catch (const Exception& exception) {
+            EXPECT_EQ(exception.code(), ErrorCode::MEM_ALLOC_FAILED);
+        }
+        tracker->set_limit(-1);
+        EXPECT_EQ(baseline, consumed());
+    }
+    // A late unsupported OR endpoint must discard all earlier encoded buffers.
+    pb.mutable_column(0)->set_unique_id(99);
+    auto unsupported_schema = std::make_shared<TabletSchema>();
+    unsupported_schema->init_from_pb(pb);
+    RowCursor unsupported;
+    ASSERT_TRUE(unsupported
+                        .init_scan_key(unsupported_schema,
+                                       {Field::create_field<TYPE_STRING>("fallback")})
+                        .ok());
+    lower.back() = std::move(unsupported);
+    expect_ids({0});
+    EXPECT_EQ(baseline, consumed());
 }
 
 TEST_F(SegmentKeyPruningTest, VarcharFullKeyAndUnsupportedStringPrefix) {
@@ -1366,7 +1500,8 @@ TEST_F(SegmentKeyPruningTest, ColdReaderOnOffAndEmptyMergeUnion) {
     RowsetSharedPtr rowset;
     ASSERT_NO_FATAL_FAILURE(write_overlapping_rowset(
             engine, schema, 10201,
-            {{{-2, 0, 0}, {-2, 4, 4}}, {{1, 1, 1}, {1, 4, 4}}, {{3, 1, 1}, {3, 5, 5}}}, &rowset));
+            {{{-2, 0, 0}, {-2, 4, 4}}, {{1, 1, 1}, {1, 4, 4}}, {{3, 1, 1}, {3, 5, 5}}}, &rowset,
+            true));
     ASSERT_EQ(3, rowset->num_segments());
     ASSERT_EQ(3, rowset->rowset_meta()->get_segments_key_bounds().size());
     ASSERT_FALSE(rowset->rowset_meta()->is_segments_key_bounds_aggregated());

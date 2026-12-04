@@ -33,7 +33,10 @@
 #include <variant>
 #include <vector>
 
+#include "common/config.h"
+#include "common/consts.h"
 #include "common/exception.h"
+#include "core/block/block.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/primitive_type.h"
 #include "exec/common/variant_util.h"
@@ -62,9 +65,17 @@
 #include "storage/index/inverted/snii/snii_query_test_util.h"
 #include "storage/index/inverted/snii/stats/snii_stats_provider.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
+#include "storage/olap_common.h"
+#include "storage/options.h"
+#include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
+#include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_reader.h"
+#include "storage/rowset/rowset_writer.h"
+#include "storage/rowset/rowset_writer_context.h"
+#include "storage/segment/segment_loader.h"
+#include "storage/storage_engine.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -1053,6 +1064,116 @@ TEST_F(CollectionStatisticsTest, HiddenRowsAreCollectedLikeCompactedAway) {
                         .ok());
     expect_collected_stats(kMatchField, 3, 50);
     expect_collected_term(kMatchField, L"alpha", 2);
+}
+
+TEST_F(CollectionStatisticsTest, ColdCollectionOpensBelongToOneReader) {
+    auto schema = create_legacy_v3_schema();
+    TabletSchemaPB pb;
+    schema->to_schema_pb(&pb);
+    pb.set_keys_type(UNIQUE_KEYS);
+    pb.set_num_short_key_columns(1);
+    pb.set_delete_sign_idx(2);
+    pb.mutable_column(0)->set_aggregation("REPLACE");
+    auto* id = pb.add_column();
+    id->set_unique_id(2);
+    id->set_name("id");
+    id->set_type("INT");
+    id->set_length(4);
+    id->set_index_length(4);
+    id->set_is_key(true);
+    id->set_is_nullable(false);
+    pb.mutable_column()->SwapElements(0, 1);
+    auto* sign = pb.add_column();
+    sign->set_unique_id(3);
+    sign->set_name(DELETE_SIGN);
+    sign->set_type("TINYINT");
+    sign->set_length(1);
+    sign->set_is_nullable(false);
+    sign->set_aggregation("REPLACE");
+    schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
+    auto dirs = std::make_unique<segment_v2::TmpFileDirs>(
+            std::vector<StorePath> {StorePath(test_dir_, 1024)});
+    ASSERT_TRUE(dirs->init().ok());
+    _tmp_file_dirs_scope.install(std::move(dirs));
+    EngineOptions options;
+    StorageEngine engine(options);
+    RowsetWriterContext context;
+    context.rowset_id.init(12051);
+    context.tablet_id = 12051;
+    context.rowset_state = VISIBLE;
+    context.rowset_type = BETA_ROWSET;
+    context.tablet_path = test_dir_;
+    context.tablet_schema = schema;
+    context.version = {2, 2};
+    context.enable_unique_key_merge_on_write = true;
+    context.allow_packed_file = false;
+    auto writer = RowsetFactory::create_rowset_writer(engine, context, false);
+    ASSERT_TRUE(writer.has_value()) << writer.error();
+    for (int32_t i = 0; i < 3; ++i) {
+        auto block = schema->create_storage_block();
+        {
+            auto guard = block.mutate_columns_scoped();
+            auto& columns = guard.mutable_columns();
+            columns[0]->insert_data(reinterpret_cast<const char*>(&i), sizeof(i));
+            columns[1]->insert_data("alpha beta", 10);
+            const int8_t sign_value = 0;
+            columns[2]->insert_data(reinterpret_cast<const char*>(&sign_value), sizeof(sign_value));
+        }
+        ASSERT_TRUE(writer.value()->add_block(&block).ok());
+        ASSERT_TRUE(writer.value()->flush().ok());
+    }
+    RowsetSharedPtr rowset;
+    ASSERT_TRUE(writer.value()->build(rowset).ok());
+    ASSERT_EQ(3, rowset->num_segments());
+    // The test runner's 1000-byte global cache cannot retain these real segments.
+    auto* old_loader = SegmentLoader::instance();
+    SegmentLoader loader(64 << 20, 1024);
+    ExecEnv::GetInstance()->set_segment_loader(&loader);
+    const bool old_disable = config::disable_segment_cache;
+    config::disable_segment_cache = false;
+    Defer restore_cache {[&] {
+        SegmentLoader::instance()->erase_segments(*rowset->rowset_meta());
+        config::disable_segment_cache = old_disable;
+        ExecEnv::GetInstance()->set_segment_loader(old_loader);
+    }};
+    const auto exprs = create_match_expr_contexts("alpha");
+    OlapReaderStatistics first;
+    OlapReaderStatistics second;
+    MowHiddenRows hidden {.delete_bitmap = std::make_shared<DeleteBitmap>(12051),
+                          .version = 2,
+                          .reader_stats = &first};
+    SegmentLoader::instance()->erase_segments(*rowset->rowset_meta());
+    RowsetReaderSharedPtr reader;
+    ASSERT_TRUE(rowset->create_reader(&reader).ok());
+    ASSERT_TRUE(stats_->collect(runtime_state_.get(), {RowSetSplits(reader)}, schema, exprs,
+                                nullptr, &hidden)
+                        .ok());
+    EXPECT_EQ(3, first.segment_open_count);
+    EXPECT_EQ(3, stats_->get_doc_num());
+    // A later reader uses the segments collection cached, so it must not count new opens.
+    for (auto seg : rowset->segments()) {
+        SegmentCacheHandle handle;
+        ASSERT_TRUE(SegmentLoader::instance()
+                            ->load_segment(std::static_pointer_cast<BetaRowset>(rowset), seg.ref(),
+                                           &handle, true, false, &second)
+                            .ok());
+    }
+    EXPECT_EQ(0, second.segment_open_count);
+
+    SegmentLoader::instance()->erase_segments(*rowset->rowset_meta());
+    first = {};
+    second = {};
+    TabletCollectionStatistics shared({rowset}, nullptr);
+    CollectionStatistics copy;
+    ASSERT_TRUE(shared.copy_to(runtime_state_.get(), schema, exprs, nullptr, &hidden, &copy).ok());
+    EXPECT_EQ(3, first.segment_open_count);
+    // Even with a cold cache, copying collected scoring values performs no second collection.
+    SegmentLoader::instance()->erase_segments(*rowset->rowset_meta());
+    hidden.reader_stats = &second;
+    ASSERT_TRUE(shared.copy_to(runtime_state_.get(), schema, exprs, nullptr, &hidden, &copy).ok());
+    EXPECT_EQ(0, second.segment_open_count);
+    EXPECT_EQ(3, copy.get_doc_num());
 }
 
 // A tablet whose rows were all deleted or overwritten still has segments to collect from, but no

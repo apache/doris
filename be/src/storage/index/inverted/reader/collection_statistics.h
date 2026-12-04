@@ -81,6 +81,9 @@ struct MowHiddenRows {
     int64_t version = -1;
     bool use_segment_cache = true;
     bool use_page_cache = true;
+    // Borrowed only during synchronous collection; shared tablet collection charges its
+    // first caller, not every scanner that later copies the collected statistics.
+    OlapReaderStatistics* reader_stats = nullptr;
 };
 
 // The `limit` smallest terms, in dictionary order, that a prefix expanded to in the segments seen

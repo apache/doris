@@ -33,9 +33,14 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/consts.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/custom_allocator.h"
+#include "core/data_type/primitive_type.h"
+#include "core/data_type/storage_field_type.h"
+#include "core/field.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/query_context.h"
@@ -45,6 +50,7 @@
 #include "storage/field_type.h"
 #include "storage/iterator/vgeneric_iterators.h"
 #include "storage/iterators.h"
+#include "storage/key_coder.h"
 #include "storage/olap_define.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
@@ -54,6 +60,7 @@
 #include "storage/schema.h"
 #include "storage/segment/lazy_init_segment_iterator.h"
 #include "storage/segment/segment.h"
+#include "storage/storage_layout.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 
@@ -65,13 +72,60 @@ namespace {
 // Bound work for large IN lists: at most 64 range comparisons per candidate segment.
 constexpr size_t MAX_SEGMENT_PRUNING_KEY_RANGES = 64;
 
+using SegmentKeyBuffer = std::basic_string<char, std::char_traits<char>, CustomStdAllocator<char>>;
+
 struct EncodedSegmentKeyRange {
-    std::optional<std::string> lower;
-    std::optional<std::string> upper;
+    std::optional<SegmentKeyBuffer> lower;
+    std::optional<SegmentKeyBuffer> upper;
     bool include_lower;
     bool include_upper;
     bool full_varchar_key;
 };
+
+// Called only after comparable_key has checked the supported types. Unlike std::string,
+// these buffers check and charge the query's limiter, including long VARCHAR IN endpoints.
+void encode_segment_key(const RowCursor& key, SegmentKeyBuffer* bytes) {
+    const auto width = key.schema()->num_read_columns();
+    size_t size = width; // One NULL/normal marker per column.
+    for (uint32_t i = 0; i < width; ++i) {
+        if (!key.field(i).is_null()) {
+            size += key.column(i)->type() == FieldType::OLAP_FIELD_TYPE_VARCHAR
+                            ? key.field(i).get<TYPE_STRING>().size()
+                            : key.column(i)->length();
+        }
+    }
+    bytes->reserve(size);
+    for (uint32_t i = 0; i < width; ++i) {
+        const auto& field = key.field(i);
+        if (field.is_null()) {
+            bytes->push_back(KeyConsts::KEY_NULL_FIRST_MARKER);
+            continue;
+        }
+        bytes->push_back(KeyConsts::KEY_NORMAL_MARKER);
+        switch (key.column(i)->type()) {
+#define ENCODE_INTEGER(FT)                                                         \
+    case FieldType::FT: {                                                          \
+        const auto value = StorageLayout<FieldType::FT>::to_storage(               \
+                field.get<storage_field_type_to_primitive_type(FieldType::FT)>()); \
+        KeyCoderTraits<FieldType::FT>::full_encode_ascending_to(&value, bytes);    \
+        break;                                                                     \
+    }
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_TINYINT)
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_SMALLINT)
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_INT)
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_BIGINT)
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_LARGEINT)
+#undef ENCODE_INTEGER
+        case FieldType::OLAP_FIELD_TYPE_VARCHAR: {
+            const auto& value = field.get<TYPE_STRING>();
+            bytes->append(value.data(), value.size());
+            break;
+        }
+        default:
+            DORIS_CHECK(false) << "Unsupported segment pruning key";
+        }
+    }
+}
 
 // VARCHAR full encoding has no terminator. Only a final physical key column can be
 // compared by length; e.g. ("a", 1) cannot be distinguished from ("a\\x01...", ...).
@@ -112,12 +166,15 @@ std::optional<bool> comparable_key(const RowCursor& key, const TabletSchema& wri
     return full_varchar_key;
 }
 
-std::vector<EncodedSegmentKeyRange> prepare_segment_key_ranges(const RowsetMeta& meta,
+DorisVector<EncodedSegmentKeyRange> prepare_segment_key_ranges(const RowsetMeta& meta,
                                                                const RowsetReaderContext& context,
                                                                const StorageReadOptions& options) {
     const auto& written_schema = meta.tablet_schema();
+    // Non-MoW linked schema changes keep bounds with the old key layout but save the new
+    // schema: dropping b from (a VARCHAR, b INT) leaves b's bytes in a's apparent bounds.
+    // MoW forbids dropping keys and rewrites rowsets when adding/reordering keys.
     // Z-order first/last keys are not lexicographic extrema, just as its prefix seek is disabled.
-    if (!config::enable_segment_key_range_pruning ||
+    if (!context.enable_unique_key_merge_on_write || !config::enable_segment_key_range_pruning ||
         context.reader_type != ReaderType::READER_QUERY || context.read_changelog ||
         context.rowid_conversion != nullptr || context.ann_topn_runtime || context.score_runtime ||
         context.collection_statistics || !written_schema ||
@@ -133,7 +190,7 @@ std::vector<EncodedSegmentKeyRange> prepare_segment_key_ranges(const RowsetMeta&
                      [](const TabletColumnPtr& col) { return col && col->is_key(); })) {
         return {};
     }
-    std::vector<EncodedSegmentKeyRange> ranges;
+    DorisVector<EncodedSegmentKeyRange> ranges;
     ranges.reserve(options.key_ranges.size());
     for (const auto& range : options.key_ranges) {
         if ((range.lower_key == nullptr && range.upper_key == nullptr) ||
@@ -147,7 +204,7 @@ std::vector<EncodedSegmentKeyRange> prepare_segment_key_ranges(const RowsetMeta&
                                         .include_lower = range.include_lower,
                                         .include_upper = range.include_upper,
                                         .full_varchar_key = false};
-        auto encode = [&](const RowCursor* key, std::optional<std::string>& bytes) {
+        auto encode = [&](const RowCursor* key, std::optional<SegmentKeyBuffer>& bytes) {
             if (key == nullptr) {
                 return true;
             }
@@ -157,7 +214,7 @@ std::vector<EncodedSegmentKeyRange> prepare_segment_key_ranges(const RowsetMeta&
             }
             encoded.full_varchar_key = *mode;
             bytes.emplace();
-            key->encode_key<true>(&*bytes, key->schema()->num_read_columns());
+            encode_segment_key(*key, &*bytes);
             return true;
         };
         // Ranges are ORed: an unsupported endpoint must keep the entire candidate set.
@@ -192,7 +249,7 @@ std::optional<int> compare_segment_key(std::string_view segment, std::string_vie
 }
 
 bool segment_key_ranges_disjoint(const KeyBoundsPB& bounds,
-                                 const std::vector<EncodedSegmentKeyRange>& ranges,
+                                 const DorisVector<EncodedSegmentKeyRange>& ranges,
                                  bool truncated) {
     // Old or incomplete metadata cannot prove disjointness.
     if (bounds.min_key().empty() || bounds.max_key().empty() ||

@@ -94,6 +94,12 @@ public:
     using UnsignedCppType = typename StorageTypeTraits<field_type>::UnsignedStorageType;
 
     static void full_encode_ascending(const void* value, std::string* buf) {
+        full_encode_ascending_to(value, buf);
+    }
+
+    // Preserve the same integer encoding for buffers with a query-tracked allocator.
+    template <typename Buffer>
+    static void full_encode_ascending_to(const void* value, Buffer* buf) {
         UnsignedCppType unsigned_val;
         memcpy(&unsigned_val, value, sizeof(unsigned_val));
         // swap MSB to encode integer
