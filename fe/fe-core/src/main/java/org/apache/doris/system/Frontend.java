@@ -47,7 +47,7 @@ public class Frontend implements Writable {
     @SerializedName("editLogPort")
     private int editLogPort;
     @SerializedName("cloudUniqueId")
-    private String cloudUniqueId;
+    private volatile String cloudUniqueId;
 
     private String version;
     private transient String localResourceGroup = "";
