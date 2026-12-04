@@ -19,6 +19,7 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -42,6 +43,7 @@ import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
@@ -114,6 +116,8 @@ class IvmJoinDeltaHandler {
     private static final String NULL_SIDE_KEY_NEGATIVE_ALIAS = "__DORIS_IVM_NULL_SIDE_KEY_NEGATIVE__";
     private static final String NULL_SIDE_PRE_SNAPSHOT_ALIAS = "__DORIS_IVM_NULL_SIDE_PRE_SNAPSHOT__";
     private static final String NULL_SIDE_POST_SNAPSHOT_ALIAS = "__DORIS_IVM_NULL_SIDE_POST_SNAPSHOT__";
+    private static final String NULL_SIDE_RETAINED_SNAPSHOT_ALIAS = "__DORIS_IVM_NULL_SIDE_RETAINED_SNAPSHOT__";
+    private static final String NULL_SIDE_KEY_CTE_ALIAS = "__DORIS_IVM_NULL_SIDE_KEY_CTE__";
 
     private final IvmDeltaRewriteHelper helper = IvmDeltaRewriteHelper.INSTANCE;
 
@@ -125,7 +129,7 @@ class IvmJoinDeltaHandler {
             Optional<IvmDeltaRewriteResult> delta = join.child(i).accept(visitor, context);
             if (delta.isPresent()) {
                 contributions.add(rewriteJoinContribution(join, i == 0,
-                        rebindDeltaToSource(join.child(i), delta.get()), rewriteState));
+                        rebindDeltaToSource(join.child(i), delta.get()), rewriteState, context));
             }
         }
         return helper.combineDeltaResults(contributions, join.getOutput());
@@ -147,7 +151,8 @@ class IvmJoinDeltaHandler {
     }
 
     private IvmDeltaRewriteResult rewriteJoinContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
-            boolean deltaOnLeft, IvmDeltaRewriteResult delta, IvmDeltaRewriteState rewriteState) {
+            boolean deltaOnLeft, IvmDeltaRewriteResult delta, IvmDeltaRewriteState rewriteState,
+            IvmIncrRefreshContext context) {
         if (join.getJoinType().isOuterJoin()) {
             SideInput leftInput = deltaOnLeft
                     ? sideInput(join.left(), delta.plan)
@@ -155,7 +160,10 @@ class IvmJoinDeltaHandler {
             SideInput rightInput = deltaOnLeft
                     ? sideInput(join.right(), helper.preSnapshot(join.right(), rewriteState))
                     : sideInput(join.right(), delta.plan);
-            return rewriteOuterContribution(join, deltaOnLeft, delta, leftInput, rightInput, rewriteState);
+            StatementContext statementContext = context != null && context.getConnectContext() != null
+                    ? context.getConnectContext().getStatementContext() : null;
+            return rewriteOuterContribution(join, deltaOnLeft, delta, leftInput, rightInput,
+                    rewriteState, statementContext);
         } else if (deltaOnLeft) {
             Pair<Plan, Map<Slot, Slot>> rightPreSnapshot = helper.preSnapshot(join.right(), rewriteState);
             return rewriteInnerJoinContribution(join, true, delta.plan,
@@ -171,7 +179,7 @@ class IvmJoinDeltaHandler {
 
     private IvmDeltaRewriteResult rewriteOuterContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
             boolean deltaOnLeft, IvmDeltaRewriteResult delta, SideInput leftInput, SideInput rightInput,
-            IvmDeltaRewriteState rewriteState) {
+            IvmDeltaRewriteState rewriteState, StatementContext statementContext) {
         // Keep the current OUTER and repair ANTI join directions for now.
         // 1. With join reordering enabled, SemiJoinCommute can turn RIGHT joins back into LEFT joins
         //    and recover broadcast of a small snapshot.
@@ -186,7 +194,7 @@ class IvmJoinDeltaHandler {
         }
         Plan deltaSideChild = deltaOnLeft ? join.left() : join.right();
         return rewriteNullSideDelta(new NullSideDeltaContext(join, deltaOnLeft, delta, leftInput, rightInput,
-                deltaSideChild, rewriteState, delta.maxDeltaIndex));
+                deltaSideChild, rewriteState, statementContext, delta.maxDeltaIndex));
     }
 
     private IvmDeltaRewriteResult rewriteInnerJoinContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
@@ -301,12 +309,18 @@ class IvmJoinDeltaHandler {
         JoinType joinType = join.getJoinType().isFullOuterJoin()
                 ? (deltaContext.isDeltaOnLeft ? JoinType.LEFT_OUTER_JOIN : JoinType.RIGHT_OUTER_JOIN)
                 : JoinType.INNER_JOIN;
-        Map<Slot, Slot> slotMapping = new HashMap<>(deltaContext.leftInput.mapping);
-        slotMapping.putAll(deltaContext.rightInput.mapping);
+        Pair<Plan, Map<Slot, Slot>> deltaInput = deltaContext.consumeDeltaPlan(NULL_SIDE_DETAIL_DELTA_ALIAS);
+        Pair<Plan, Map<Slot, Slot>> retainedInput = deltaContext.consumeRetainedSnapshot(
+                NULL_SIDE_RETAINED_SNAPSHOT_ALIAS);
+        Plan leftPlan = deltaContext.isDeltaOnLeft ? deltaInput.first : retainedInput.first;
+        Plan rightPlan = deltaContext.isDeltaOnLeft ? retainedInput.first : deltaInput.first;
+        Map<Slot, Slot> slotMapping = new HashMap<>(
+                deltaContext.isDeltaOnLeft ? deltaInput.second : retainedInput.second);
+        slotMapping.putAll(deltaContext.isDeltaOnLeft ? retainedInput.second : deltaInput.second);
         LogicalJoin<?, ?> newJoin = helper.withDeltaOnRight(new LogicalJoin<>(joinType,
                 ExpressionUtils.replace(join.getHashJoinConjuncts(), slotMapping),
                 ExpressionUtils.replace(join.getOtherJoinConjuncts(), slotMapping), join.getDistributeHint(),
-                deltaContext.leftInput.plan, deltaContext.rightInput.plan, JoinReorderContext.EMPTY),
+                leftPlan, rightPlan, JoinReorderContext.EMPTY),
                 deltaContext.isDeltaOnLeft, deltaContext.rewriteState);
         // The joined-row branch changes the join type, so its output slots/schema are not the same as the
         // original outer join output. Project it back before unioning with the repair branches.
@@ -331,8 +345,8 @@ class IvmJoinDeltaHandler {
      * Its sign gives one repair per original retained row, independent of multiplicity or row-id.
      */
     private Plan buildMatchedTupleRepair(NullSideDeltaContext context, Set<Slot> retainedInputs) {
-        Pair<Plan, Map<Slot, Slot>> retained = freshSideInput(context.nonDeltaSideInput());
-        Pair<Plan, Map<Slot, Slot>> delta = helper.freshPlan(context.deltaSideResult().plan);
+        Pair<Plan, Map<Slot, Slot>> retained = context.consumeRetainedSnapshot(NULL_SIDE_RETAINED_SNAPSHOT_ALIAS);
+        Pair<Plan, Map<Slot, Slot>> delta = context.consumeDeltaPlan(NULL_SIDE_KEY_DELTA_ALIAS);
         Map<Slot, Slot> mapping = new HashMap<>(retained.second);
         // The delta contribution was rebound to the source output ExprIds before rewriting this join.
         mapping.putAll(delta.second);
@@ -340,7 +354,7 @@ class IvmJoinDeltaHandler {
                 ExpressionUtils.replace(context.join.getHashJoinConjuncts(), mapping),
                 ExpressionUtils.replace(context.join.getOtherJoinConjuncts(), mapping),
                 context.join.getDistributeHint(), retained.first, delta.first, JoinReorderContext.EMPTY);
-        Pair<Plan, Map<Slot, Slot>> payload = freshSideInput(context.nonDeltaSideInput());
+        Pair<Plan, Map<Slot, Slot>> payload = context.consumeRetainedSnapshot(NULL_SIDE_RETAINED_SNAPSHOT_ALIAS);
         ImmutableList.Builder<Slot> groupBy = ImmutableList.builder();
         ImmutableList.Builder<Expression> lookup = ImmutableList.builder();
         for (Slot input : retainedInputs) {
@@ -370,12 +384,10 @@ class IvmJoinDeltaHandler {
      */
     private List<Plan> buildNullSideRepairProjects(
             NullSideDeltaContext deltaContext) {
-        Pair<Plan, Map<Slot, Slot>> insertedNullSideDelta = helper.remapOutputs(helper.aliasPlan(
-                helper.freshPlan(deltaContext.deltaSideResult().plan), NULL_SIDE_INSERT_DELTA_ALIAS));
+        Pair<Plan, Map<Slot, Slot>> insertedNullSideDelta = deltaContext.consumeDeltaPlan(NULL_SIDE_INSERT_DELTA_ALIAS);
         Slot insertedNullSideDmlFactor = findSlotByName(insertedNullSideDelta.first.getOutput(),
                 Column.IVM_DML_FACTOR_COL);
-        Pair<Plan, Map<Slot, Slot>> deletedNullSideDelta = helper.remapOutputs(helper.aliasPlan(
-                helper.freshPlan(deltaContext.deltaSideResult().plan), NULL_SIDE_DELETE_DELTA_ALIAS));
+        Pair<Plan, Map<Slot, Slot>> deletedNullSideDelta = deltaContext.consumeDeltaPlan(NULL_SIDE_DELETE_DELTA_ALIAS);
         Slot deletedNullSideDmlFactor = findSlotByName(deletedNullSideDelta.first.getOutput(),
                 Column.IVM_DML_FACTOR_COL);
         Plan nullSideInserts = new LogicalFilter<>(ImmutableSet.of(
@@ -394,11 +406,11 @@ class IvmJoinDeltaHandler {
         Pair<Plan, Map<Slot, Slot>> nullSidePostSnapshot = helper.remapOutputs(helper.aliasPlan(
                 freshSnapshot(deltaContext.deltaSideSnapshot(true)), NULL_SIDE_POST_SNAPSHOT_ALIAS));
         LogicalProject<Plan> preNullProject = buildNullSideRepairProject(deltaContext,
-                freshSideInput(deltaContext.nonDeltaSideInput()),
+                deltaContext.consumeRetainedSnapshot(NULL_SIDE_RETAINED_SNAPSHOT_ALIAS),
                 insertedNullSideDelta.second, nullSideInserts, nullSidePreSnapshot,
                 new TinyIntLiteral((byte) -1));
         LogicalProject<Plan> postNullProject = buildNullSideRepairProject(deltaContext,
-                freshSideInput(deltaContext.nonDeltaSideInput()),
+                deltaContext.consumeRetainedSnapshot(NULL_SIDE_RETAINED_SNAPSHOT_ALIAS),
                 deletedNullSideDelta.second, nullSideDeletes, nullSidePostSnapshot,
                 new TinyIntLiteral((byte) 1));
         return ImmutableList.of(preNullProject, postNullProject);
@@ -414,7 +426,9 @@ class IvmJoinDeltaHandler {
         // unmatched delta rows, so its detail branch uses an outer join and only repairs use this probe.
         boolean fullOuter = join.getJoinType().isFullOuterJoin();
         List<Slot> targetOutputs = buildOuterDeltaOutputs(deltaContext);
-        Pair<Plan, Map<Slot, Slot>> retainedSnapshot = freshSideInput(deltaContext.nonDeltaSideInput());
+        Pair<Plan, Map<Slot, Slot>> retainedSnapshot = fullOuter
+                ? deltaContext.consumeRetainedSnapshot(NULL_SIDE_RETAINED_SNAPSHOT_ALIAS)
+                : freshSideInput(deltaContext.nonDeltaSideInput());
         NullSideEventPlan nullSideEvents = buildNullSideEventPlan(deltaContext, equiJoinKeys, fullOuter);
 
         // Join retained rows with the event relation by the extracted equality keys. A detail event produces a
@@ -547,9 +561,15 @@ class IvmJoinDeltaHandler {
         if (hasUniqueNullSideKeys(deltaContext, equiJoinKeys)) {
             events.add(buildUniqueKeyRepairEvent(deltaContext, equiJoinKeys));
         } else {
-            Plan preNullEvent = buildNullSideRepairEvent(deltaContext, equiJoinKeys, false,
+            // Compute the delta-key aggregate once and share it between the pre- and post-snapshot
+            // repair branches via an explicit CTE instead of aggregating the same delta twice.
+            NullSideDeltaKeyPlan sharedDeltaKeys = buildNullSideDeltaKeyPlan(deltaContext, equiJoinKeys);
+            LogicalCTEProducer<Plan> deltaKeyProducer = deltaContext.registerCteProducer(sharedDeltaKeys.plan);
+            Plan preNullEvent = buildNullSideRepairEvent(deltaContext, equiJoinKeys,
+                    consumeDeltaKeyPlan(deltaContext, deltaKeyProducer, sharedDeltaKeys), false,
                     new TinyIntLiteral((byte) -1));
-            Plan postNullEvent = buildNullSideRepairEvent(deltaContext, equiJoinKeys, true,
+            Plan postNullEvent = buildNullSideRepairEvent(deltaContext, equiJoinKeys,
+                    consumeDeltaKeyPlan(deltaContext, deltaKeyProducer, sharedDeltaKeys), true,
                     new TinyIntLiteral((byte) 1));
             events.add(preNullEvent);
             events.add(postNullEvent);
@@ -593,8 +613,7 @@ class IvmJoinDeltaHandler {
      * -(post - pre), without querying either snapshot. Detail changes remain in their own UNION branch.
      */
     private Plan buildUniqueKeyRepairEvent(NullSideDeltaContext context, EquiJoinKeys keys) {
-        Pair<Plan, Map<Slot, Slot>> delta = helper.remapOutputs(helper.aliasPlan(
-                helper.freshPlan(context.deltaSideResult().plan), NULL_SIDE_KEY_DELTA_ALIAS));
+        Pair<Plan, Map<Slot, Slot>> delta = context.consumeDeltaPlan(NULL_SIDE_KEY_DELTA_ALIAS);
         ImmutableList.Builder<Expression> groupBy = ImmutableList.builder();
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builder();
         ImmutableSet.Builder<Expression> nonNullKeys = ImmutableSet.builder();
@@ -630,8 +649,7 @@ class IvmJoinDeltaHandler {
      * probing the retained-side snapshot.
      */
     private Plan buildNullSideDetailEvent(NullSideDeltaContext deltaContext, EquiJoinKeys equiJoinKeys) {
-        Pair<Plan, Map<Slot, Slot>> nullSideDelta = helper.remapOutputs(helper.aliasPlan(
-                helper.freshPlan(deltaContext.deltaSideResult().plan), NULL_SIDE_DETAIL_DELTA_ALIAS));
+        Pair<Plan, Map<Slot, Slot>> nullSideDelta = deltaContext.consumeDeltaPlan(NULL_SIDE_DETAIL_DELTA_ALIAS);
         ImmutableList.Builder<NamedExpression> projects = ImmutableList.builder();
         List<Expression> nullSideKeyExpressions = deltaContext.deltaSideKeyExpressions(equiJoinKeys);
         for (int i = 0; i < nullSideKeyExpressions.size(); i++) {
@@ -655,10 +673,9 @@ class IvmJoinDeltaHandler {
      * postSnapshot branch: null-side deletes with no remaining match emit dml_factor = +1.
      */
     private Plan buildNullSideRepairEvent(
-            NullSideDeltaContext deltaContext, EquiJoinKeys equiJoinKeys, boolean postSnapshot,
-            Expression dmlFactor) {
+            NullSideDeltaContext deltaContext, EquiJoinKeys equiJoinKeys, NullSideDeltaKeyPlan deltaKeys,
+            boolean postSnapshot, Expression dmlFactor) {
         LogicalJoin<? extends Plan, ? extends Plan> join = deltaContext.join;
-        NullSideDeltaKeyPlan deltaKeys = buildNullSideDeltaKeyPlan(deltaContext, equiJoinKeys);
         Slot flagSlot = postSnapshot ? deltaKeys.negativeSlot : deltaKeys.positiveSlot;
         Plan affectedKeys = new LogicalFilter<>(ImmutableSet.of(
                 new GreaterThan(flagSlot, new TinyIntLiteral((byte) 0))), deltaKeys.plan);
@@ -695,14 +712,29 @@ class IvmJoinDeltaHandler {
         return new LogicalProject<>(projects.build(), source);
     }
 
+    private NullSideDeltaKeyPlan consumeDeltaKeyPlan(NullSideDeltaContext deltaContext,
+            LogicalCTEProducer<Plan> deltaKeyProducer, NullSideDeltaKeyPlan source) {
+        Map<Slot, Slot> identity = new HashMap<>();
+        for (Slot slot : source.plan.getOutput()) {
+            identity.put(slot, slot);
+        }
+        Pair<Plan, Map<Slot, Slot>> consumer = deltaContext.consumeCte(
+                deltaKeyProducer, identity, NULL_SIDE_KEY_CTE_ALIAS);
+        ImmutableList.Builder<Slot> mappedKeys = ImmutableList.builderWithExpectedSize(source.keySlots.size());
+        for (Slot keySlot : source.keySlots) {
+            mappedKeys.add(consumer.second.get(keySlot));
+        }
+        return new NullSideDeltaKeyPlan(consumer.first, mappedKeys.build(),
+                consumer.second.get(source.positiveSlot), consumer.second.get(source.negativeSlot));
+    }
+
     /**
      * Aggregate null-side delta rows by join key and mark whether each key has positive and/or negative delta
      * rows. NULL-row repair event branches use these flags to avoid multiplying one key by all matching delta rows.
      */
     private NullSideDeltaKeyPlan buildNullSideDeltaKeyPlan(NullSideDeltaContext deltaContext,
             EquiJoinKeys equiJoinKeys) {
-        Pair<Plan, Map<Slot, Slot>> nullSideDelta = helper.remapOutputs(helper.aliasPlan(
-                helper.freshPlan(deltaContext.deltaSideResult().plan), NULL_SIDE_KEY_DELTA_ALIAS));
+        Pair<Plan, Map<Slot, Slot>> nullSideDelta = deltaContext.consumeDeltaPlan(NULL_SIDE_KEY_DELTA_ALIAS);
         List<Expression> nullSideKeyExpressions = deltaContext.deltaSideKeyExpressions(equiJoinKeys);
         ImmutableList.Builder<Expression> groupBy = ImmutableList.builderWithExpectedSize(
                 nullSideKeyExpressions.size());
@@ -925,7 +957,12 @@ class IvmJoinDeltaHandler {
         private final SideInput rightInput;
         private final Plan deltaSideSource;
         private final IvmDeltaRewriteState rewriteState;
+        private final StatementContext statementContext;
         private final int maxDeltaIndex;
+        private LogicalCTEProducer<Plan> sharedDeltaProducer;
+        private Map<Slot, Slot> sharedDeltaSourceToProducer;
+        private LogicalCTEProducer<Plan> sharedRetainedProducer;
+        private Map<Slot, Slot> sharedRetainedSourceToProducer;
 
         /**
          * Map physical left/right results to rewrite-local delta and non-delta roles.
@@ -934,7 +971,7 @@ class IvmJoinDeltaHandler {
                 boolean deltaOnLeft, IvmDeltaRewriteResult deltaSideResult,
                 SideInput leftInput, SideInput rightInput,
                 Plan deltaSideSource, IvmDeltaRewriteState rewriteState,
-                int maxDeltaIndex) {
+                StatementContext statementContext, int maxDeltaIndex) {
             this.join = join;
             this.isDeltaOnLeft = deltaOnLeft;
             this.deltaSideResult = deltaSideResult;
@@ -942,7 +979,40 @@ class IvmJoinDeltaHandler {
             this.rightInput = rightInput;
             this.deltaSideSource = deltaSideSource;
             this.rewriteState = rewriteState;
+            this.statementContext = statementContext;
             this.maxDeltaIndex = maxDeltaIndex;
+        }
+
+        private LogicalCTEProducer<Plan> registerCteProducer(Plan childPlan) {
+            return rewriteState.registerCteProducer(childPlan, statementContext);
+        }
+
+        private Pair<Plan, Map<Slot, Slot>> consumeCte(LogicalCTEProducer<Plan> producer,
+                Map<Slot, Slot> sourceToProducer, String cteName) {
+            return rewriteState.newCteConsumer(producer, sourceToProducer, cteName, statementContext);
+        }
+
+        private Pair<Plan, Map<Slot, Slot>> consumeDeltaPlan(String cteName) {
+            if (sharedDeltaProducer == null) {
+                Pair<Plan, Map<Slot, Slot>> freshDelta = IvmDeltaRewriteHelper.INSTANCE.freshPlan(deltaSideResult.plan);
+                sharedDeltaProducer = registerCteProducer(freshDelta.first);
+                sharedDeltaSourceToProducer = freshDelta.second;
+            }
+            return consumeCte(sharedDeltaProducer, sharedDeltaSourceToProducer, cteName);
+        }
+
+        private Pair<Plan, Map<Slot, Slot>> consumeRetainedSnapshot(String cteName) {
+            if (sharedRetainedProducer == null) {
+                SideInput retained = nonDeltaSideInput();
+                Pair<Plan, Map<Slot, Slot>> freshRetained = IvmDeltaRewriteHelper.INSTANCE.freshPlan(retained.plan);
+                Map<Slot, Slot> sourceToProducer = new HashMap<>();
+                for (Map.Entry<Slot, Slot> entry : retained.mapping.entrySet()) {
+                    sourceToProducer.put(entry.getKey(), freshRetained.second.get(entry.getValue()));
+                }
+                sharedRetainedProducer = registerCteProducer(freshRetained.first);
+                sharedRetainedSourceToProducer = sourceToProducer;
+            }
+            return consumeCte(sharedRetainedProducer, sharedRetainedSourceToProducer, cteName);
         }
 
         /**
