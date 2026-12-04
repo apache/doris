@@ -50,6 +50,21 @@ suite("test_spm_match_identity", "spm") {
     } finally {
         sql "DROP BASELINE PLAN ${cteId}"
     }
+    for (String modifier : ["EXCEPT (`k + 1`)", "REPLACE (0 AS `k + 1`)"]) {
+        String consumed = "WITH c AS (SELECT k AS id, k + 1 FROM spm_cte_label_t INDEX spm_cte_label_t)" +
+            " SELECT d.id FROM (SELECT * ${modifier} FROM c) d"
+        long id = sql("CREATE SESSION BASELINE PLAN '${consumed}'")[0][0] as Long
+        try {
+            assertTrue(hit(consumed, id))
+            quickTest("cte_modifier_" + modifier.split(" ")[0].toLowerCase(), consumed, true)
+            test {
+                sql consumed.replace("id, k + 1", "id, k + 2")
+                exception "k + 1"
+            }
+        } finally {
+            sql "DROP BASELINE PLAN ${id}"
+        }
+    }
     def savedNested = sql("SELECT @@global.enable_nested_namespace")[0][0]
     try {
         sql "SET GLOBAL enable_nested_namespace=true"

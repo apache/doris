@@ -30,7 +30,6 @@ import org.apache.doris.nereids.trees.TableSample;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
-import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -2002,10 +2001,8 @@ public class SPMPlan2SQLBuilder extends PlanVisitor<SQLRelation, Void> {
         // SEMI/ANTI join stays parseable; the parser keeps hash / other empty and the
         // translator turns the mark-key-only join into the null-aware operator for BE.
         // ASOF joins are LEFT-direction only (ASOF RIGHT has no SQL keyword and the
-        // optimizer never generates it). The pure-filter NULL_AWARE_LEFT_ANTI (the
-        // WHERE x NOT IN (sub) filter) with residual conjuncts or no key equality keeps
-        // the NOT IN rewrite (decompileNullAwareAnti); the clean equi-key shape is the
-        // native LEFT NULL_AWARE ANTI JOIN.
+        // optimizer never generates it). NULL_AWARE_LEFT_ANTI uses the native keyword
+        // even with residual conjuncts, to retain the hash operator's NULL semantics.
         SQLRelation left = process(join.left());
         SQLRelation right = process(join.right());
         boolean nativeMarkJoin = isMarkJoin && (joinType == JoinType.LEFT_SEMI_JOIN
@@ -2032,22 +2029,13 @@ public class SPMPlan2SQLBuilder extends PlanVisitor<SQLRelation, Void> {
             throw new UnsupportedOperationException(
                     "SPM decompile mark join: unsupported join type " + joinType);
         }
-        if (joinType == JoinType.NULL_AWARE_LEFT_ANTI_JOIN
-                && (!join.getOtherJoinConjuncts().isEmpty()
-                || join.getHashJoinConjuncts().isEmpty())) {
-            // The NOT IN scalarization can carry at most ONE hash key: every other hash
-            // conjunct would move into the subquery's WHERE, where a NULL key is an
-            // ordinary FALSE instead of a NULL-aware hash miss - NAAJ(hash=[a=c, b=d],
-            // other=[f>z]) froze "a NOT IN (SELECT c FROM r WHERE b=d AND f>z)",
-            // rejected the NULL-d build row, saw an empty subquery and returned rows
-            // the native join had filtered out. A MULTI-KEY hash stays on the NATIVE
-            // keyword rendering: its ON clause carries every key and the residual, so
-            // the null-aware operator keeps its semantics and no key ordering (which
-            // key is "the" IN key) remains. Only single-key shapes keep the rewrite.
-            if (countCrossSideHashKeys(join, left) < 2) {
-                return decompileNullAwareAnti(join, left, right);
-            }
+        if (joinType == JoinType.NULL_AWARE_LEFT_ANTI_JOIN && join.getHashJoinConjuncts().isEmpty()) {
+            // A key in the residual cannot be promoted into a NOT IN subquery without changing
+            // the executor's build-side NULL handling. Keep such unsupported shapes on raw replay.
+            throw new UnsupportedOperationException("SPM decompile NULL_AWARE anti: missing hash equality");
         }
+        // Keep residuals in the native ON clause: the null-aware hash operator observes build
+        // NULLs before evaluating them, unlike filtering the build side of a NOT IN subquery.
 
         // Materialize BOTH FROM fragments BEFORE any qualified reference is built, but
         // AFTER the same-alias force-wrap below: toRelationSQL allocates the FINAL
@@ -2245,250 +2233,6 @@ public class SPMPlan2SQLBuilder extends PlanVisitor<SQLRelation, Void> {
     }
 
     /**
-     * How many hash conjuncts are cross-side equalities usable as the NOT IN key (see
-     * the NULL_AWARE_LEFT_ANTI gate in visitPhysicalJoin): two or more make the
-     * single-key scalarization lossy, so the native keyword rendering is kept.
-     */
-    private static int countCrossSideHashKeys(
-            AbstractPhysicalJoin<? extends Plan, ? extends Plan> join, SQLRelation left) {
-        int count = 0;
-        for (Expression conjunct : join.getHashJoinConjuncts()) {
-            if (isCrossSideEquality(conjunct, left)) {
-                count++;
-            }
-        }
-        return count;
-    }
-
-    /**
-     * Decompiles a plain (non-mark) NULL-AWARE LEFT ANTI join: a pure NOT IN filter
-     * join with no mark slot. It appears for a WHERE x NOT IN (sub) predicate that is
-     * not correlated; the anti join itself drops every left row whose NOT IN result is
-     * not TRUE, i.e. it implements the three-valued semantics of NOT IN.
-     *
-     * A standard LEFT ANTI JOIN cannot express the NULL-aware behaviour, so the filter
-     * is re-expressed as the original three-valued predicate on the preserved side:
-     *
-     *   plan:  PhysicalHashJoin NULL_AWARE_LEFT_ANTI, no mark slot, no mark conjuncts
-     *          hashCondition=[(t1.k1 = t2.k2)], otherCondition=[],
-     *          left = t1, right = t2
-     *          source query: select * from t1 where k1 not in (select k2 from t2)
-     *   sql:   select t1.k1, t1.k2, t1.k3 from t1
-     *          where (t1.k1) not in (select t2.k2 from t2)
-     *
-     * The WHERE clause keeps the three-valued NOT IN semantics: a row is kept only when
-     * the predicate is TRUE. A row whose probe is NULL, or whose build side contains a
-     * NULL value without a match, evaluates to NULL and is dropped, exactly like the
-     * original WHERE filter (for example t2.k2 holds NULL and covers t1.k1 - the row
-     * disappears instead of being wrongly emitted as with a plain anti join).
-     *
-     * A correlated NOT IN filter is NOT rewritten here: Doris folds its NULL logic into
-     * a plain LEFT_ANTI join whose residual predicate already carries the NULL tests
-     * (for example ((k1 = k2) OR k1 IS NULL) OR k2 IS NULL), so the regular join
-     * decompiler handles that shape without this method.
-     *
-     * The equi key (probe = build) is read from the hash conjuncts; any other conjunct
-     * becomes the WHERE clause of the NOT IN subquery. ONLY single-key shapes reach this
-     * method: a multi-key hash keeps the native rendering (see the gate in
-     * visitPhysicalJoin) because a secondary hash key moved into the subquery's WHERE
-     * loses its NULL-aware hash semantics.
-     *
-     * Fallback-only entry (see visitPhysicalJoin): the clean equi-key shape (no residual
-     * conjuncts, one hash key equality) now decompiles to the native LEFT NULL_AWARE
-     * ANTI JOIN keyword, so this method is only reached when the build side carries
-     * residual conjuncts or the hash conjuncts hold no key equality - shapes whose
-     * conjuncts must stay inside the NOT IN subquery to preserve the three-valued
-     * semantics.
-     */
-    private SQLRelation decompileNullAwareAnti(AbstractPhysicalJoin<? extends Plan, ? extends Plan> join,
-            SQLRelation left, SQLRelation right) {
-        List<Expression> hash = join.getHashJoinConjuncts();
-        List<Expression> other = join.getOtherJoinConjuncts();
-        if (!join.getMarkJoinConjuncts().isEmpty()) {
-            throw new UnsupportedOperationException(
-                    "SPM decompile NULL_AWARE anti: unexpected mark conjuncts");
-        }
-
-        // locate the single IN key equality (probe on the preserved left side, build on
-        // the right side); every other conjunct becomes a subquery filter
-        Expression key = null;
-        List<Expression> subWhere = Lists.newArrayList();
-        for (Expression e : hash) {
-            if (key == null && isCrossSideEquality(e, left)) {
-                key = e;
-            } else {
-                subWhere.add(e);
-            }
-        }
-        if (key == null) {
-            for (Expression e : other) {
-                if (key == null && isCrossSideEquality(e, left)) {
-                    key = e;
-                } else {
-                    subWhere.add(e);
-                }
-            }
-        } else {
-            // The key was found among the hash conjuncts: the other conjuncts STILL have
-            // to become the subquery filter. The old if (key == null) guard skipped
-            // this loop entirely and silently DROPPED every residual other conjunct -
-            // NULL_AWARE_LEFT_ANTI(hash=[l.a = r.b], other=[r.b > 5]) froze as
-            // "l.a NOT IN (SELECT r.b FROM r)" without r.b > 5, so with both keys 2 the
-            // original anti join kept the row (r.b > 5 is FALSE and the NOT IN is
-            // evaluated on the join output) while the replay dropped it.
-            subWhere.addAll(other);
-        }
-        if (key == null) {
-            throw new UnsupportedOperationException(
-                    "SPM decompile NULL_AWARE anti: no IN key equality found");
-        }
-
-        // probe belongs to the left (preserved) side, build to the right subquery side
-        Expression mk0 = key.child(0);
-        Expression mk1 = key.child(1);
-        Expression probe;
-        Expression build;
-        if (exprOnlyUsesColumnsOf(mk0, left) && !exprOnlyUsesColumnsOf(mk1, left)) {
-            probe = mk0;
-            build = mk1;
-        } else if (exprOnlyUsesColumnsOf(mk1, left) && !exprOnlyUsesColumnsOf(mk0, left)) {
-            probe = mk1;
-            build = mk0;
-        } else {
-            throw new UnsupportedOperationException(
-                    "SPM decompile NULL_AWARE anti: cannot split the IN key sides");
-        }
-
-        // A SELF join must not render the preserved input unaliased: with both
-        // sides being the SAME relation occurrence text, the residual predicate's outer
-        // reference and the subquery's own FROM share one qualifier (internal.db.t.v), so
-        // BOTH bind to the INNER occurrence - the NOT IN degenerates and the anti join keeps
-        // every left row. The ordinary join path forces fresh aliases for exactly this case
-        // (see visitPhysicalJoin).
-        if (left.isSameRelation(right)
-                || StringUtils.equalsIgnoreCase(left.getRelationAlias(), right.getRelationAlias())) {
-            left.newAlias();
-            right.newAlias();
-        }
-        // Materialize BOTH fragments BEFORE the qualifier below is taken: toRelationSQL
-        // allocates the FINAL wrapper alias when the relation needs one (a left / right
-        // relation carrying its own ORDER BY / LIMIT block, a FROM-less relation), and the
-        // qualifier must be the alias that is VISIBLE in these fragments (mirrors
-        // visitPhysicalJoin).
-        String leftSql = left.toRelationSQL();
-        String rightSql = right.toRelationSQL();
-
-        // every column must be resolvable: preserved columns in the outer scope of the
-        // subquery, subquery columns inside it
-        Set<ExprId> knownIds = new HashSet<>(left.getColumnNames().keySet());
-        knownIds.addAll(right.getColumnNames().keySet());
-        for (Expression condition : subWhere) {
-            Set<ExprId> used = new HashSet<>();
-            collectAllSlotIds(condition, used);
-            for (ExprId usedId : used) {
-                if (!knownIds.contains(usedId)) {
-                    throw new UnsupportedOperationException(
-                            "SPM decompile NULL_AWARE anti: condition references an unknown column");
-                }
-            }
-        }
-        Set<ExprId> buildIds = new HashSet<>();
-        collectAllSlotIds(build, buildIds);
-        if (!right.getColumnNames().keySet().containsAll(buildIds)) {
-            throw new UnsupportedOperationException(
-                    "SPM decompile NULL_AWARE anti: build value not on the right side");
-        }
-
-        // inside the NOT IN subquery a bare name binds to the right side first, so a
-        // left column sharing a name with a right column must be qualified by the left
-        // relation alias to stay resolvable in the outer scope
-        boolean nameConflict = intersectsIgnoreCase(
-                left.getColumnNames().values(), right.getColumnNames().values());
-        String leftQualifier = null;
-        if (nameConflict) {
-            // The qualifier must be the alias VISIBLE in leftSql. Materialization above
-            // already allocated the FINAL wrapper alias for a relation carrying its own
-            // ORDER BY / LIMIT block or an aliased set relation, so that alias is read
-            // back here. A COMPOSITE FROM that materialized INLINE - a scan carrying
-            // PARTITION / TABLESAMPLE (the row form of a pinned left scan), a TVF call -
-            // still has to be WRAPPED, and that allocation CHANGES leftSql: the emitted
-            // NOT IN probe would reference the fresh t_N while the outer FROM kept the
-            // bare scan, so the frozen SQL could not analyze. Re-render it.
-            String visibleBefore = left.getRelationAlias();
-            leftQualifier = left.ensureQualifierAlias();
-            if (leftQualifier == null || leftQualifier.isEmpty()) {
-                throw new UnsupportedOperationException(
-                        "SPM decompile NULL_AWARE anti: cannot qualify the left side columns");
-            }
-            if (!leftQualifier.equals(visibleBefore)) {
-                leftSql = left.toRelationSQL();
-            }
-        }
-
-        // mapping used only to print the probe, the build value and the WHERE clause
-        SQLRelation printRelation = new SQLRelation();
-        for (Map.Entry<ExprId, String> entry : left.getColumnNames().entrySet()) {
-            String value = entry.getValue();
-            String ref = value;
-            if (leftQualifier != null && !hasUnquotedDot(ref)) {
-                ref = leftQualifier + "." + ref;
-            }
-            printRelation.registerRef(entry.getKey(), ref);
-        }
-        for (Map.Entry<ExprId, String> entry : right.getColumnNames().entrySet()) {
-            String value = entry.getValue();
-            if (value == null || value.isEmpty()
-                    || value.indexOf(' ') >= 0 || value.indexOf('(') >= 0) {
-                throw new UnsupportedOperationException(
-                        "SPM decompile NULL_AWARE anti: non-trivial right column " + value);
-            }
-            printRelation.registerRef(entry.getKey(), value);
-        }
-
-        String buildSql = exprSqlBuilder.print(build, printRelation);
-        String whereSql = subWhere.isEmpty() ? "" : " WHERE " + subWhere.stream()
-                .map(e -> exprSqlBuilder.print(e, printRelation))
-                .collect(Collectors.joining(" AND "));
-        String notInPredicate = "(" + exprSqlBuilder.print(probe, printRelation)
-                + ") NOT IN (SELECT " + buildSql + " FROM " + rightSql + whereSql + ")";
-
-        // the anti join keeps the left rows whose NOT IN result is TRUE; the predicate
-        // becomes the WHERE clause of this relation, and the left columns are re-exported
-        SQLRelation joinRelation = new SQLRelation();
-        joinRelation.setFrom(leftSql);
-        List<Pair<ExprId, String>> selects = new ArrayList<>();
-        appendLivePreservedColumns(join, left, joinRelation, selects);
-        joinRelation.setSelects(selects);
-        joinRelation.setWhere(notInPredicate);
-        joinRelation.newAlias();
-        return joinRelation;
-    }
-
-    /**
-     * Re-exports the preserved-side columns of a mark / NULL-AWARE anti / IN-subquery
-     * rewrite onto the new join relation, pruned to the join's live output columns (a
-     * dead preserved column that no upper layer references is dropped from the SELECT
-     * list; the correlated subquery still resolves its own conditions inside the FROM
-     * scope).
-     */
-    private void appendLivePreservedColumns(AbstractPhysicalJoin<? extends Plan, ? extends Plan> join,
-            SQLRelation preserved, SQLRelation joinRelation, List<Pair<ExprId, String>> selects) {
-        Set<ExprId> need = neededOutputs.get(join);
-        for (Map.Entry<ExprId, String> entry : preserved.getColumnNames().entrySet().stream()
-                .sorted(Map.Entry.comparingByValue()).toList()) {
-            String value = entry.getValue();
-            if (isSystemColumnName(value)) {
-                continue;
-            }
-            if (need != null && !need.contains(entry.getKey())) {
-                continue;
-            }
-            selects.add(Pair.of(entry.getKey(), value));
-            joinRelation.registerRef(entry.getKey(), value);
-        }
-    }
-
-    /**
      * Case-insensitive intersection test over column references: Doris binds column
      * identifiers case-insensitively, so a and A are the SAME name and two join sides
      * exposing them must take the qualification / renaming path. A case-sensitive check
@@ -2520,63 +2264,6 @@ public class SPMPlan2SQLBuilder extends PlanVisitor<SQLRelation, Void> {
             normalized = normalized.substring(1, normalized.length() - 1).replace("``", "`");
         }
         return normalized.toLowerCase(Locale.ROOT);
-    }
-
-    /**
-     * Whether a rendered column reference already carries a RELATION qualifier, i.e. contains a
-     * dot that is NOT inside an identifier's backticks.
-     *
-     * A plain indexOf('.') test cannot tell t.k from a single column literally named
-     * a.b (rendered with backticks as one component). The residual of a NULL-AWARE anti join
-     * therefore left the preserved side's column BARE because of that false positive, and the
-     * frozen NOT IN subquery filtered its own inner relation with a.b < a.b - both sides bound
-     * to r, the subquery was empty and the replay KEPT the row the native join removes
-     * . The frozen SQL still parsed, so neither the CREATE probe nor the metadata
-     * checks noticed.
-     *
-     * Parameter reference: the rendered reference
-     * Returns: true when the reference is relation-qualified
-     */
-    private static boolean hasUnquotedDot(String reference) {
-        if (reference == null) {
-            return false;
-        }
-        boolean quoted = false;
-        for (int i = 0; i < reference.length(); i++) {
-            char c = reference.charAt(i);
-            if (c == '`') {
-                if (quoted && i + 1 < reference.length() && reference.charAt(i + 1) == '`') {
-                    i++; // a doubled backtick is an escaped character inside the identifier
-                    continue;
-                }
-                quoted = !quoted;
-                continue;
-            }
-            if (!quoted && c == '.') {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** True when expr is an equality with exactly one side on the left relation. */
-    private static boolean isCrossSideEquality(Expression expr, SQLRelation left) {
-        if (!(expr instanceof EqualTo)) {
-            return false;
-        }
-        boolean c0Left = exprOnlyUsesColumnsOf(expr.child(0), left);
-        boolean c1Left = exprOnlyUsesColumnsOf(expr.child(1), left);
-        return c0Left != c1Left;
-    }
-
-    /** True when every slot of expr belongs to the given relation's output columns. */
-    private static boolean exprOnlyUsesColumnsOf(Expression expr, SQLRelation relation) {
-        Set<ExprId> used = new HashSet<>();
-        collectAllSlotIds(expr, used);
-        if (used.isEmpty()) {
-            return false;
-        }
-        return relation.getColumnNames().keySet().containsAll(used);
     }
 
     /** Collects every slot exprId used by an expression. */

@@ -285,6 +285,49 @@ class InternalSchemaInitializerTest {
     }
 
     @Test
+    public void testSpmInitializationStartsWhileLegacyAlterIsBlocked() throws Exception {
+        boolean previous = FeConstants.enableInternalSchemaDb;
+        FeConstants.enableInternalSchemaDb = true;
+        Database db = Mockito.mock(Database.class);
+        java.util.concurrent.CountDownLatch legacyEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseLegacy = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch spmReady = new java.util.concurrent.CountDownLatch(1);
+        InternalSchemaInitializer initializer = new InternalSchemaInitializer() {
+            @Override
+            Optional<Database> findInternalDatabase() {
+                return Optional.of(db);
+            }
+
+            @Override
+            void initializeSpmTables(Database database) {
+                Assertions.assertSame(db, database);
+                spmReady.countDown();
+            }
+
+            @Override
+            void initializeLegacyTables() {
+                legacyEntered.countDown();
+                try {
+                    releaseLegacy.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        initializer.start();
+        try {
+            Assertions.assertTrue(legacyEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            Assertions.assertTrue(spmReady.await(5, java.util.concurrent.TimeUnit.SECONDS),
+                    "the SPM worker cannot wait for the legacy ALTER retry");
+            Assertions.assertTrue(initializer.isAlive());
+        } finally {
+            releaseLegacy.countDown();
+            initializer.join(5000);
+            FeConstants.enableInternalSchemaDb = previous;
+        }
+    }
+
+    @Test
     public void testLegacyCompletionDoesNotDependOnSpmTables() throws Exception {
         Env env = Mockito.mock(Env.class);
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);

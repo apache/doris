@@ -838,6 +838,12 @@ public class ConnectContext {
         this.currentUserIdentity = currentUserIdentity;
     }
 
+    /** COM_CHANGE_USER starts a new SESSION baseline lifetime after authentication succeeds. */
+    public void changeUserIdentity(UserIdentity identity) {
+        sessionBaselineStore.clear();
+        setCurrentUserIdentity(identity);
+    }
+
     public SessionVariable getSessionVariable() {
         return sessionVariable;
     }

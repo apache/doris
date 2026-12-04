@@ -245,6 +245,16 @@ suite("test_spm_r65_review", "spm") {
     // the NULL key row of r marks the probe matched: the anti join returns NO row
     order_qt_r65_null_aware_anti naajSql
 
+    // The native hash join observes a build NULL before evaluating the residual.
+    // Changing f to zero distinguishes it from an incorrect NOT IN subquery rewrite.
+    sql "DELETE FROM spm_r65b_r WHERE f = 2"
+    sql "INSERT INTO spm_r65b_r VALUES (NULL, NULL, 0)"
+    sql "SET enable_spm_rewrite=false"
+    order_qt_r65_naaj_failed_residual_native naajSql
+    sql "SET enable_spm_rewrite=true"
+    assertTrue(explainOf(naajSql).contains("SPM baseline hit: id=${naajId}"))
+    order_qt_r65_naaj_failed_residual_replay naajSql
+
     // ==================== #9: nonmovable evaluation above a child LIMIT ====================
     sql """set disable_nereids_rules = 'PUSH_DOWN_PROJECT_THROUGH_LIMIT'"""
     String nonMovableSql = "SELECT bitmap_to_string(to_bitmap_with_check(v)) AS b" +

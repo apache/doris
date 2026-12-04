@@ -23,6 +23,10 @@
 
 -- !r65_null_aware_anti --
 
+-- !r65_naaj_failed_residual_native --
+
+-- !r65_naaj_failed_residual_replay --
+
 -- !r65_nonmovable_above_limit --
 1
 

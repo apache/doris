@@ -393,9 +393,8 @@ public class SPMPlan2SQLBuilderTest {
     //  1. correlation in ON, no mark key : SEMI/ANTI MARK JOIN ... MARK_SLOT m ON <conds>
     //  2. only a mark key                : SEMI/ANTI MARK JOIN ... MARK_CONDITION(<key>) MARK_SLOT m ON true
     //  3. correlation in ON + mark key   : SEMI/ANTI MARK JOIN ... MARK_CONDITION(<key>) MARK_SLOT m ON <conds>
-    // ASOF is LEFT-direction only. The non-mark NULL_AWARE_LEFT_ANTI (WHERE NOT IN
-    // filter) with residual conjuncts / no key equality stays on the NOT IN rewrite
-    // (decompileNullAwareAnti).
+    // ASOF is LEFT-direction only. NULL_AWARE_LEFT_ANTI retains its native keyword
+    // and residual ON conditions (keyless shapes are unsupported).
 
     @Test
     public void testDecompileNativeSemiMarkJoin() {
@@ -555,8 +554,8 @@ public class SPMPlan2SQLBuilderTest {
         stubAccept(join);
 
         String sql = new SPMPlan2SQLBuilder().toSQL(join);
-        Assertions.assertTrue(sql.contains("NOT IN (SELECT"),
-                "a residual conjunct keeps the subquery rewrite: " + sql);
+        Assertions.assertTrue(sql.contains("LEFT NULL_AWARE ANTI JOIN"),
+                "retain the native join with residual: " + sql);
         Assertions.assertTrue(sql.contains("(SELECT * FROM"),
                 "the SAME table on both sides must be wrapped under distinct aliases, or the"
                         + " residual predicate binds both references to the inner occurrence: "
@@ -568,15 +567,14 @@ public class SPMPlan2SQLBuilderTest {
     }
 
     @Test
-    public void testDecompileNullAwareAntiResidualStaysInSubquery() {
-        // NULL-AWARE anti whose build side carries a residual conjunct: the conjunct
-        // must stay INSIDE the NOT IN subquery (three-valued), so this corner case
-        // still uses the subquery rewrite instead of the native keyword.
+    public void testDecompileNullAwareAntiResidualStaysInOn() {
+        // Moving residuals into a NOT IN subquery can remove a build-side NULL
+        // before the null-aware hash operator observes it.
         SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
         SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
 
         PhysicalOlapScan left = mockScan("t1", List.of(a));
-        PhysicalOlapScan right = mockScan("t2", List.of(a, b));
+        PhysicalOlapScan right = mockScan("t2", List.of(b));
         PhysicalHashJoin<?, ?> join = Mockito.mock(PhysicalHashJoin.class);
         Mockito.when(join.getHashJoinConjuncts()).thenReturn(List.of(new EqualTo(a, b)));
         Mockito.when(join.getOtherJoinConjuncts()).thenReturn(List.of(new GreaterThan(b, new IntegerLiteral(1))));
@@ -589,14 +587,10 @@ public class SPMPlan2SQLBuilderTest {
         stubAccept(join);
 
         String sql = new SPMPlan2SQLBuilder().toSQL(join);
-        Assertions.assertTrue(sql.contains("NOT IN (SELECT"),
-                "residual conjunct forces the NOT IN subquery rewrite: " + sql);
-        Assertions.assertTrue(sql.contains("b > CAST(1 AS INT)"),
-                "the OTHER conjunct must be carried INTO the subquery filter - finding the"
-                        + " key in the hash conjuncts used to skip the whole other loop and"
-                        + " silently drop it (with both keys 2 the original anti join keeps"
-                        + " the row while the replay dropped it): " + sql);
-        Assertions.assertFalse(sql.contains("NULL_AWARE"), sql);
+        Assertions.assertTrue(sql.contains("LEFT NULL_AWARE ANTI JOIN"), sql);
+        Assertions.assertTrue(sql.contains("b > CAST(1 AS INT)"), sql);
+        Assertions.assertFalse(sql.contains("NOT IN (SELECT"), sql);
+        Assertions.assertNotNull(new NereidsParser().parseSingle(sql));
     }
 
     /**
@@ -628,16 +622,14 @@ public class SPMPlan2SQLBuilderTest {
         stubAccept(join);
 
         String sql = new SPMPlan2SQLBuilder().toSQL(join);
-        Assertions.assertTrue(sql.contains("NOT IN (SELECT"),
-                "the residual conjunct forces the NOT IN subquery rewrite: " + sql);
+        Assertions.assertTrue(sql.contains("LEFT NULL_AWARE ANTI JOIN"), sql);
         java.util.regex.Matcher wrapped = java.util.regex.Pattern
                 .compile("FROM \\(SELECT \\* FROM t1 PARTITION\\(p1\\)\\) (t_\\d+)")
                 .matcher(sql);
         Assertions.assertTrue(wrapped.find(),
                 "the outer FROM must be the WRAPPED pinned scan: " + sql);
-        Assertions.assertTrue(sql.contains("(" + wrapped.group(1) + ".id) NOT IN (SELECT"),
-                "the probe must use the alias visible in the outer FROM ("
-                        + wrapped.group(1) + "): " + sql);
+        Assertions.assertTrue(sql.contains(wrapped.group(1) + ".id"),
+                "the native ON clause must reference the wrapped input: " + sql);
     }
 
     @Test
@@ -1199,7 +1191,7 @@ public class SPMPlan2SQLBuilderTest {
     }
 
     /**
-     * Same for the NULL-AWARE anti path: the NOT IN predicate qualifies the preserved
+     * Same for the NULL-AWARE anti path: the native ON predicate qualifies the preserved
      * (left) columns, so the qualifier must be allocated AFTER the wrapped operand's
      * final alias exists.
      */
@@ -1226,19 +1218,20 @@ public class SPMPlan2SQLBuilderTest {
         stubAccept(join);
 
         String sql = new SPMPlan2SQLBuilder().toSQL(join);
-        String leftOperand = sql.substring(sql.indexOf(" FROM ") + 6, sql.indexOf(" WHERE "))
+        String leftOperand = sql.substring(sql.indexOf(" FROM ") + 6, sql.indexOf(" LEFT NULL_AWARE ANTI JOIN"))
                 .trim();
         List<String> aliases = tableAliases(leftOperand);
         Assertions.assertTrue(aliases.size() >= 2,
                 "the preserved set operand must be wrapped: " + sql);
         String inner = aliases.get(0);
         String exposed = aliases.get(aliases.size() - 1);
-        String where = sql.substring(sql.indexOf(" WHERE "));
-        Assertions.assertTrue(where.contains(exposed + ".k"),
-                "the NOT IN probe must use the EXPOSED alias " + exposed + ": " + sql);
-        Assertions.assertFalse(where.contains(inner + ".k"),
-                "the NOT IN probe must not use the hidden inner alias " + inner + ": " + sql);
-        Assertions.assertTrue(where.contains("NOT IN"), sql);
+        String on = sql.substring(sql.indexOf(" ON ") + 4);
+        Assertions.assertTrue(on.contains(exposed + ".k"),
+                "the native ON predicate must use the EXPOSED alias " + exposed + ": " + sql);
+        Assertions.assertFalse(on.contains(inner + ".k"),
+                "the native ON predicate must not use the hidden inner alias " + inner + ": " + sql);
+        Assertions.assertTrue(on.contains(" > CAST(5 AS INT)"), sql);
+        Assertions.assertDoesNotThrow(() -> new NereidsParser().parseSingle(sql), sql);
     }
 
     // ==================== generated c_N vs preserved output names ====================

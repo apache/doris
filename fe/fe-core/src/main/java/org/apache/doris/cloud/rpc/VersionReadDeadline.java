@@ -19,7 +19,7 @@ package org.apache.doris.cloud.rpc;
 
 import java.util.function.Supplier;
 
-/** Scoped budget for authoritative version reads performed by a foreground internal statement. */
+/** Scoped budget for foreground internal reads, including planning locks and authoritative version RPCs. */
 public final class VersionReadDeadline {
     private static final ThreadLocal<Long> READ_DEADLINE = new ThreadLocal<>();
 

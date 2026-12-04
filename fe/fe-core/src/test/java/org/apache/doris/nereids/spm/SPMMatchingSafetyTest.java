@@ -1633,6 +1633,17 @@ public class SPMMatchingSafetyTest {
                 parse(display.replace("k + 1", "k + 2")), new HashMap<>()));
     }
 
+    @Test
+    public void testConsumedCteStarModifierLabelIsPartOfMatch() {
+        for (String modifier : List.of("EXCEPT (`k + 1`)", "REPLACE (0 AS `k + 1`)")) {
+            String query = "WITH c AS (SELECT id, k + 1 FROM t INDEX t)"
+                    + " SELECT d.id FROM (SELECT * " + modifier + " FROM c) d";
+            Assertions.assertTrue(SPMPlanTreeSupport.check(param(query), parse(query), new HashMap<>()));
+            Assertions.assertFalse(SPMPlanTreeSupport.check(param(query),
+                    parse(query.replace("id, k + 1", "id, k + 2")), new HashMap<>()));
+        }
+    }
+
     /**
      * TableScanParams has no value-based equals / toString and every parse builds a fresh
      * instance: a baseline using @branch / @options syntax could never hit unless the type

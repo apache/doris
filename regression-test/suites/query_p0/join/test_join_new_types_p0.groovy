@@ -90,6 +90,12 @@ suite("test_join_new_types_p0", "p0") {
         exception "NULL_AWARE ANTI JOIN supports only one hash equality"
     }
 
+    test {
+        sql """SELECT l.a, l.b, m FROM t1 l LEFT SEMI MARK JOIN t3 r
+            MARK_CONDITION((l.a = r.a AND l.b = r.b)) MARK_SLOT m ON TRUE"""
+        exception "MARK-only hash join supports only one cross-input equality"
+    }
+
     sql "SET disable_join_reorder=true"
     order_qt_right_semi_mark_only """
         SELECT a,b,m FROM t2 RIGHT SEMI MARK JOIN t1

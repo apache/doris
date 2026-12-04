@@ -611,7 +611,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             ctx.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, "Authentication failed.");
             return;
         }
-        ctx.setCurrentUserIdentity(currentUserIdentity.get(0));
+        ctx.changeUserIdentity(currentUserIdentity.get(0));
 
         // Change default db if set.
         if (Strings.isNullOrEmpty(db)) {

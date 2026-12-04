@@ -282,6 +282,11 @@ public class FEOpExecutor {
         return result.getStatusCode();
     }
 
+    public long getSpmCommittedUpdateTimeMicros() {
+        return result != null && result.isSetSpmCommittedUpdateTimeMicros()
+                ? result.getSpmCommittedUpdateTimeMicros() : 0;
+    }
+
     public String getErrMsg() {
         if (result == null) {
             return ErrorCode.ERR_UNKNOWN_ERROR.getErrorMsg();

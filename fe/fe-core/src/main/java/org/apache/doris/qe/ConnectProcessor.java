@@ -744,6 +744,10 @@ public abstract class ConnectProcessor {
         result.setPacket(mysqlAdapter.responsePacket(ctx));
         result.setClientDeprecatedEofApplied(mysqlAdapter.getChannel().clientDeprecatedEOF());
         result.setStatus(ctx.getState().toString());
+        if (ctx.getState().getStateType() == MysqlStateType.OK && ctx.getStatementContext() != null
+                && ctx.getStatementContext().getSpmCommittedUpdateTimeMicros() > 0) {
+            result.setSpmCommittedUpdateTimeMicros(ctx.getStatementContext().getSpmCommittedUpdateTimeMicros());
+        }
         if (ctx.getState().getStateType() == MysqlStateType.OK) {
             result.setStatusCode(0);
             result.setAffectedRows(ctx.getState().getAffectedRows());

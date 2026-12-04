@@ -110,7 +110,8 @@ public class AlterBaselinePlanCommand extends Command implements Forward {
     @Override
     public void afterForwardToMaster(ConnectContext ctx) {
         BaselineManager.getInstance().refreshAfterForwardedDdl(ctx,
-                BaselineManager.ForwardedDdlExpectation.status(baselineId, status));
+                BaselineManager.ForwardedDdlExpectation.status(baselineId, status,
+                        ctx.getStatementContext().getSpmCommittedUpdateTimeMicros()));
     }
 
     @Override
@@ -124,9 +125,16 @@ public class AlterBaselinePlanCommand extends Command implements Forward {
         // ids are self-describing: a session-range id can only exist in this
         // connection's own store (a miss is final - it is never resolved against the
         // shared store), a global-range id only in the shared manager
-        boolean updated = BaselineScope.ofId(baselineId) == BaselineScope.SESSION
-                ? ctx.getSessionBaselineStore().updateStatus(baselineId, status)
-                : BaselineManager.getInstance().updateStatus(baselineId, status);
+        boolean updated;
+        if (BaselineScope.ofId(baselineId) == BaselineScope.SESSION) {
+            updated = ctx.getSessionBaselineStore().updateStatus(baselineId, status);
+        } else {
+            long committedTime = BaselineManager.getInstance().updateStatusAndGetUpdateTime(baselineId, status);
+            updated = committedTime >= 0;
+            if (updated) {
+                ctx.getStatementContext().setSpmCommittedUpdateTimeMicros(committedTime);
+            }
+        }
         if (!updated) {
             throw new AnalysisException("Baseline plan " + baselineId + " does not exist");
         }

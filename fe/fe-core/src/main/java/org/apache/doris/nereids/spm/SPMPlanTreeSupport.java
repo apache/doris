@@ -2891,7 +2891,17 @@ public final class SPMPlanTreeSupport {
             }
         }
         if (expression instanceof UnboundStar) {
-            for (NamedExpression replacement : ((UnboundStar) expression).getReplacedAlias()) {
+            UnboundStar star = (UnboundStar) expression;
+            for (NamedExpression excluded : star.getExceptedSlots()) {
+                collectOutputReferences(excluded, out);
+            }
+            for (NamedExpression replacement : star.getReplacedAlias()) {
+                String target = outputLabelOf(replacement);
+                if (target != null) {
+                    // REPLACE names an input column even when its replacement expression is constant.
+                    addOutputReference(out, star.getQualifier().isEmpty() ? null
+                            : star.getQualifier().get(star.getQualifier().size() - 1), target);
+                }
                 collectOutputReferences(replacement, out);
             }
         }

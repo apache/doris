@@ -1764,7 +1764,11 @@ public class StmtExecutor {
                 // while confirming - a failed statement must not run them: a failed ALTER
                 // would record a mutation fence, clear the follower's whole baseline cache
                 // and replace the master's precise error.
-                if (masterOpExecutor.getStatusCode() == 0) {
+                String proxyStatus = masterOpExecutor.getProxyStatus();
+                if (MysqlStateType.OK.name().equalsIgnoreCase(proxyStatus)
+                        || MysqlStateType.EOF.name().equalsIgnoreCase(proxyStatus)) {
+                    statementContext.setSpmCommittedUpdateTimeMicros(
+                            masterOpExecutor.getSpmCommittedUpdateTimeMicros());
                     forward.afterForwardToMaster(context);
                 }
             }

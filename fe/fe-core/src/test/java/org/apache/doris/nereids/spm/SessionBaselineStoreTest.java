@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.spm;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.spm.manager.BaselineManager;
@@ -310,6 +311,16 @@ public class SessionBaselineStoreTest {
         ctx.resetConnection();
         Assertions.assertTrue(ctx.getSessionBaselineStore().isEmpty(),
                 "COM_RESET_CONNECTION must not leak the prior session's baselines");
+    }
+
+    @Test
+    public void testChangeUserStartsNewSessionBaselineLifetime() {
+        ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("first_user", "%"));
+        ctx.getSessionBaselineStore().createBaseline(frozenBaseline("SELECT 1", "SELECT _spm_const_var(1)"));
+        Assertions.assertFalse(ctx.getSessionBaselineStore().isEmpty());
+        ctx.changeUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("second_user", "%"));
+        Assertions.assertTrue(ctx.getSessionBaselineStore().isEmpty());
     }
 
     // ==================== helpers ====================

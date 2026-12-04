@@ -3145,6 +3145,11 @@ public class BaselineManager {
      * Returns: whether the update succeeded
      */
     public boolean updateStatus(long id, BaselineStatus status) {
+        return updateStatusAndGetUpdateTime(id, status) >= 0;
+    }
+
+    /** Returns the committed ordering token while still holding writerLock, or -1 if absent. */
+    public long updateStatusAndGetUpdateTime(long id, BaselineStatus status) {
         ensureLoadedOrThrow();
         // Two-phase status change: the INSERT(new) + DELETE(old) pair is internal-table I/O
         // and runs under writerLock, never under stateLock. Matching tolerates a status
@@ -3152,7 +3157,7 @@ public class BaselineManager {
         // (see findCandidateBaselines); on failure the in-memory flip is reverted.
         synchronized (writerLock) {
             if (hasObservedDropAwaitingTombstones(id)) {
-                return false;
+                return -1;
             }
             BaselinePlan plan = baselineCache.getById(id);
             if (plan == null) {
@@ -3162,7 +3167,7 @@ public class BaselineManager {
                 // "does not exist" for a durable baseline.
                 plan = adoptDurableRowIfAbsentFromCache(id);
                 if (plan == null) {
-                    return false;
+                    return -1;
                 }
             }
             BaselineStatus previousStatus = plan.getStatus();
@@ -3208,7 +3213,7 @@ public class BaselineManager {
                     LOG.warn("SPM status update of baseline {}: the row is gone durably;"
                             + " dropping it from the cache", id);
                     retireStaleInMemory(List.of(plan));
-                    return false;
+                    return -1;
                 }
                 if (probe.outcome == DurableStatusProbe.MATCHES) {
                     // The requested status may also be an artifact of a fence: an earlier
@@ -3228,7 +3233,7 @@ public class BaselineManager {
                     if (previousStatus != status) {
                         publishStatusAndFence(plan, status, intentTime);
                     }
-                    return true;
+                    return intentTime;
                 }
                 // DIFFERS: the durable row carries the OTHER status. Treat that as the
                 // real previous status so the INSERT(new) / DELETE(old) pair lands on the
@@ -3247,7 +3252,7 @@ public class BaselineManager {
             } else if (previousStatus == status) {
                 // nothing durable to reconcile (unit tests / disabled persistence) and
                 // the status is already the requested one
-                return true;
+                return plan.getUpdateTime();
             }
             // A REAL flip must pass the same gate as the no-op path. The durable
             // read that produced DIFFERS saw the OLD row because a NEWER write of this id - a
@@ -3362,7 +3367,7 @@ public class BaselineManager {
                 // the row may stay unreadable for a while: the CONFIRMED fence installed
                 // with the publication (see publishStatusAndFence) keeps a stale snapshot
                 // from reverting the committed flip
-                return true;
+                return newUpdateTime;
             } catch (AmbiguousInsertException e) {
                 // The conditional INSERT reported an ERROR that may have been raised AFTER
                 // a commit: the outcome is UNPROVEN, so an unobserved status is never
@@ -3383,17 +3388,20 @@ public class BaselineManager {
                 // be durable now: ANOTHER writer can have completed the very SAME flip
                 // between our probe and our INSERT, in which case the ALTER is a no-op
                 // success. Re-resolve before reporting the conflict.
-                if (probeDurableStatus(id, status).outcome == DurableStatusProbe.MATCHES) {
+                DurableStatus concurrent = probeDurableStatus(id, status);
+                if (concurrent.outcome == DurableStatusProbe.MATCHES) {
                     // same fence guard as the reconciliation above: a MATCHING read while
                     // an unresolved write of this id may still publish is not the final
                     // state (the fenced write can land later and win)
                     requireNoContradictingStatusFence(id, status);
+                    // A count-only substituted persistence seam has no stored token.
+                    long committedTime = concurrent.winner == null ? 0 : concurrent.winner.getUpdateTime();
                     if (plan.getStatus() != status) {
-                        publishStatus(plan, status, newUpdateTime);
+                        publishStatus(plan, status, committedTime);
                     }
                     LOG.warn("SPM status update of baseline {}: the requested status is already"
                             + " durable (a concurrent flip won the race); reporting success", id);
-                    return true;
+                    return committedTime;
                 }
                 reconcileCacheToDurableWinner(id, plan);
                 throw statusConflict(id, previousStatus);
@@ -3428,10 +3436,10 @@ public class BaselineManager {
                 LOG.warn("SPM status update of baseline {} kept the new-status row after its"
                         + " old-row delete failed ({}); the stale row is cleaned up by the"
                         + " next flip", id, e.getMessage());
-                return true;
+                return newUpdateTime;
             }
             publishStatusAndFence(plan, status, newUpdateTime);
-            return true;
+            return newUpdateTime;
         }
     }
 
@@ -4075,10 +4083,8 @@ public class BaselineManager {
             }
             List<BaselinePlan> rows;
             try {
-                rows = persistence.usesCloudVersions()
-                        ? VersionReadDeadline.withReadDeadline(deadlineMillis,
-                                () -> readPersistedRowsByHash(hash, deadlineMillis))
-                        : readPersistedRowsByHash(hash, deadlineMillis);
+                rows = VersionReadDeadline.withReadDeadline(deadlineMillis,
+                        () -> readPersistedRowsByHash(hash, deadlineMillis));
             } catch (RuntimeException e) {
                 LOG.warn("SPM cannot load the baselines of one bindSql for matching (the query"
                         + " runs without SPM): {}", e.getMessage());
@@ -4867,6 +4873,7 @@ public class BaselineManager {
      */
     public static final class ForwardedDdlExpectation {
         private final long id;
+        private final long committedUpdateTimeMicros;
         private final BaselineStatus status; // null = the row must be GONE (DROP)
         private final String createdBindSql; // non-null = presence of this identity
         private final String createdPlanSql;
@@ -4937,7 +4944,15 @@ public class BaselineManager {
         private ForwardedDdlExpectation(long id, BaselineStatus status, String createdBindSql,
                 String createdPlanSql, String createdQueryId, String createdBindDigest,
                 String createdPlanDigest, String createdSchemaFingerprint) {
+            this(id, status, createdBindSql, createdPlanSql, createdQueryId, createdBindDigest,
+                    createdPlanDigest, createdSchemaFingerprint, 0);
+        }
+
+        private ForwardedDdlExpectation(long id, BaselineStatus status, String createdBindSql,
+                String createdPlanSql, String createdQueryId, String createdBindDigest,
+                String createdPlanDigest, String createdSchemaFingerprint, long committedUpdateTimeMicros) {
             this.id = id;
+            this.committedUpdateTimeMicros = committedUpdateTimeMicros;
             this.status = status;
             this.createdBindSql = createdBindSql;
             this.createdPlanSql = createdPlanSql;
@@ -4955,7 +4970,12 @@ public class BaselineManager {
 
         /** The expected outcome of a forwarded ALTER: the id's row carries the status. */
         public static ForwardedDdlExpectation status(long id, BaselineStatus status) {
-            return new ForwardedDdlExpectation(id, status);
+            return status(id, status, 0);
+        }
+
+        public static ForwardedDdlExpectation status(long id, BaselineStatus status, long committedUpdateTimeMicros) {
+            return new ForwardedDdlExpectation(id, status, null, null, "", "", "", "",
+                    committedUpdateTimeMicros);
         }
 
         /**
@@ -5107,7 +5127,9 @@ public class BaselineManager {
                 return false;
             }
             BaselinePlan row = snapshot.get(id);
-            return status == null ? row == null : row != null && row.getStatus() == status;
+            return status == null ? row == null : row != null
+                    && (committedUpdateTimeMicros > 0
+                        ? row.getUpdateTime() >= committedUpdateTimeMicros : row.getStatus() == status);
         }
 
         /**
@@ -5812,7 +5834,7 @@ public class BaselineManager {
      */
     private void recordForwardedDdlFence(ForwardedDdlExpectation expected) {
         if (expected != null && expected.getId() > 0) {
-            recordConfirmedMutationFence(expected.getId(), expected.getStatus(), 0);
+            recordConfirmedMutationFence(expected.getId(), expected.getStatus(), expected.committedUpdateTimeMicros);
         }
     }
 

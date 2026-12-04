@@ -79,6 +79,12 @@ public class InternalSchemaInitializer extends Thread {
         if (!FeConstants.enableInternalSchemaDb) {
             return;
         }
+        // Start independently even when a legacy ALTER is still retrying.
+        startSpmSchemaInitializer();
+        initializeLegacyTables();
+    }
+
+    void initializeLegacyTables() {
         modifyColumnStatsTblSchema();
         while (!created()) {
             try {
@@ -109,12 +115,6 @@ public class InternalSchemaInitializer extends Thread {
             return;
         }
         Database database = op.get();
-        // SPM allocation may stay unavailable while legacy tables are usable. Its retry
-        // loop must not prevent the audit/statistics replica upgrades, and the latter may
-        // themselves wait for more backends. Initialize SPM independently.
-        Thread spmInitializer = new Thread(() -> initializeSpmTables(database), "SpmSchemaInitializer");
-        spmInitializer.setDaemon(true);
-        spmInitializer.start();
         for (String tblName : REPLICA_UPGRADED_INTERNAL_TABLES) {
             if (!SPM_INTERNAL_TABLES.containsKey(tblName)) {
                 modifyTblReplicaCount(database, tblName);
@@ -122,7 +122,29 @@ public class InternalSchemaInitializer extends Thread {
         }
     }
 
-    private static void initializeSpmTables(Database database) {
+    /** Starts the independent SPM initializer before any legacy ALTER or replica retry. */
+    void startSpmSchemaInitializer() {
+        Thread spmInitializer = new Thread(() -> {
+            Optional<Database> db;
+            while (!(db = findInternalDatabase()).isPresent()) {
+                try {
+                    Thread.sleep(Config.resource_not_ready_sleep_seconds * 1000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            initializeSpmTables(db.get());
+        }, "SpmSchemaInitializer");
+        spmInitializer.setDaemon(true);
+        spmInitializer.start();
+    }
+
+    Optional<Database> findInternalDatabase() {
+        return Env.getCurrentEnv().getInternalCatalog().getDb(StatisticConstants.DB_NAME);
+    }
+
+    void initializeSpmTables(Database database) {
         while (!ensureSpmTablesSchema()) {
             if (!isSpmBaselinesTableMissing(database) && !isSpmBaselinesSeqTableMissing(database)
                     && !isSpmBaselinesHwmTableMissing(database)) {

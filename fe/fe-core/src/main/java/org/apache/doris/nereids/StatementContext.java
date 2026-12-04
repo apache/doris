@@ -32,6 +32,8 @@ import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.cloud.rpc.VersionHelper;
+import org.apache.doris.cloud.rpc.VersionReadDeadline;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
@@ -104,6 +106,7 @@ import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.system.Backend;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Stopwatch;
 import com.google.common.base.Strings;
@@ -480,6 +483,7 @@ public class StatementContext implements Closeable {
     private boolean spmBaselineApplied = false;
     /** The baseline id used by the SPM rewrite (-1 when none). */
     private long spmUsedBaselineId = -1;
+    private long spmCommittedUpdateTimeMicros;
     /**
      * The baseline OBJECT the match used: the post-plan replay validation must keep the
      * fingerprint of the SAME incarnation, which a concurrent DROP / refresh could
@@ -896,6 +900,14 @@ public class StatementContext implements Closeable {
         Preconditions.checkState(beExecVersion != null,
                 "BE execution version must be initialized at the execution entry point");
         return beExecVersion;
+    }
+
+    public long getSpmCommittedUpdateTimeMicros() {
+        return spmCommittedUpdateTimeMicros;
+    }
+
+    public void setSpmCommittedUpdateTimeMicros(long timeMicros) {
+        spmCommittedUpdateTimeMicros = timeMicros;
     }
 
     public void setSpmBaselineApplied(boolean spmBaselineApplied) {
@@ -1902,7 +1914,19 @@ public class StatementContext implements Closeable {
         tableIfs.addAll(mtmvRelatedTables.values());
         tableIfs.addAll(insertTargetTables.values());
         while (!tableIfs.isEmpty()) {
-            lockTableForPlanning(tableIfs.poll(), 1, TimeUnit.MINUTES);
+            long deadline = VersionReadDeadline.currentReadDeadline();
+            if (deadline == Long.MAX_VALUE) {
+                lockTableForPlanning(tableIfs.poll(), 1, TimeUnit.MINUTES);
+            } else {
+                long timeout;
+                try {
+                    timeout = Math.min(TimeUnit.MINUTES.toMillis(1), VersionHelper.remainingMillis(deadline));
+                } catch (RuntimeException e) {
+                    close();
+                    throw e;
+                }
+                lockTableForPlanning(tableIfs.poll(), timeout, TimeUnit.MILLISECONDS);
+            }
         }
     }
 
