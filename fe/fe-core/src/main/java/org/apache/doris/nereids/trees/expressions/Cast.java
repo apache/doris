@@ -57,6 +57,9 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     protected final DataType targetType;
 
+    // Capture-only function-result conversion: part of the user-level expression semantics.
+    private final boolean spmSemanticCast;
+
     // Capture-only comparison coercion: retain the pre-coercion operand for frozen SQL.
     private final boolean spmComparisonCoercion;
     // A literal can be replaced during type inference without creating a CAST.
@@ -80,17 +83,28 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     }
 
     protected Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict) {
-        this(child, targetType, isExplicitType, isStrict, false, null);
+        this(child, targetType, isExplicitType, isStrict, false, false, null);
     }
 
     private Cast(List<Expression> child, DataType targetType, boolean isExplicitType, boolean isStrict,
-            boolean spmComparisonCoercion, Literal spmComparisonSourceLiteral) {
+            boolean spmSemanticCast, boolean spmComparisonCoercion, Literal spmComparisonSourceLiteral) {
         super(child);
+        this.spmSemanticCast = spmSemanticCast;
         this.spmComparisonCoercion = spmComparisonCoercion;
         this.spmComparisonSourceLiteral = spmComparisonSourceLiteral;
         this.targetType = Objects.requireNonNull(targetType, "targetType can not be null");
         this.isExplicitType = isExplicitType;
         this.isStrict = isStrict;
+    }
+
+    /** Preserve a function's result conversion without changing the execution attributes of the cast. */
+    public Cast withSpmSemanticCast() {
+        return new Cast(children, targetType, isExplicitType, isStrict,
+                true, spmComparisonCoercion, spmComparisonSourceLiteral);
+    }
+
+    public boolean isSpmSemanticCast() {
+        return spmSemanticCast;
     }
 
     /** Preserve a comparison conversion without changing its execution attributes. */
@@ -101,7 +115,7 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     /** Also preserve a literal replaced by comparison-specific type inference. */
     public Cast withSpmComparisonCoercion(Literal sourceLiteral) {
         Preconditions.checkState(!isExplicitType, "comparison coercion must be implicit");
-        return new Cast(children, targetType, isExplicitType, isStrict, true, sourceLiteral);
+        return new Cast(children, targetType, isExplicitType, isStrict, spmSemanticCast, true, sourceLiteral);
     }
 
     /** The operand before comparison-specific type inference and alignment. */
@@ -112,6 +126,11 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     public boolean isSpmComparisonCoercion() {
         return spmComparisonCoercion;
+    }
+
+    /** Capture must not evaluate or simplify away a protected cast. */
+    public boolean isSpmProtectedCast() {
+        return spmSemanticCast || spmComparisonCoercion;
     }
 
     @Override
@@ -153,7 +172,7 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     @Override
     public boolean foldable() {
-        return !spmComparisonCoercion && isDeterministic();
+        return !isSpmProtectedCast() && isDeterministic();
     }
 
     public boolean isExplicitType() {
@@ -390,14 +409,14 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     public Cast withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1);
         return new Cast(children, targetType, isExplicitType, isStrict,
-                spmComparisonCoercion, spmComparisonSourceLiteral);
+                spmSemanticCast, spmComparisonCoercion, spmComparisonSourceLiteral);
     }
 
     /** Return this cast with a different immutable target type. */
     public Cast withTargetType(DataType targetType) {
         return this.targetType.equals(targetType)
                 ? this : new Cast(children, targetType, isExplicitType, isStrict,
-                        spmComparisonCoercion, spmComparisonSourceLiteral);
+                        spmSemanticCast, spmComparisonCoercion, spmComparisonSourceLiteral);
     }
 
     @Override
@@ -432,7 +451,8 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
             return false;
         }
         Cast cast = (Cast) o;
-        return isStrict == cast.isStrict && spmComparisonCoercion == cast.spmComparisonCoercion
+        return isStrict == cast.isStrict && spmSemanticCast == cast.spmSemanticCast
+                && spmComparisonCoercion == cast.spmComparisonCoercion
                 && Objects.equals(targetType, cast.targetType)
                 && Objects.equals(spmComparisonSourceLiteral, cast.spmComparisonSourceLiteral)
                 && (spmComparisonSourceLiteral == null
@@ -443,6 +463,9 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
     @Override
     public int computeHashCode() {
         int hash = Objects.hash(super.computeHashCode(), targetType, isStrict);
+        if (spmSemanticCast) {
+            hash = ~hash;
+        }
         return spmComparisonCoercion
                 ? Objects.hash(~hash, spmComparisonSourceLiteral,
                         spmComparisonSourceLiteral == null ? null : spmComparisonSourceLiteral.getDataType())
@@ -461,7 +484,8 @@ public class Cast extends Expression implements UnaryExpression, Monotonic {
 
     @Override
     public Expression withConstantArgs(Expression literal) {
-        return new Cast(literal, targetType, isExplicitType, isStrict);
+        return new Cast(ImmutableList.of(literal), targetType, isExplicitType, isStrict,
+                spmSemanticCast, false, null);
     }
 
     @Override

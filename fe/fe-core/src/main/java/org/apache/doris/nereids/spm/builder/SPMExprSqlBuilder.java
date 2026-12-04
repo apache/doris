@@ -686,14 +686,14 @@ public class SPMExprSqlBuilder extends ExpressionVisitor<String, SQLRelation> {
             // (e.g. hash join keys). Replay must infer the comparison type again.
             return renderValueOperand(cast.getSpmComparisonOperand(), context);
         }
-        if (!cast.isExplicitType() && !preservesTypeConstructorFallback(cast)) {
+        if (!cast.isExplicitType() && !cast.isSpmSemanticCast() && !preservesTypeConstructorFallback(cast)) {
             // analyzer / optimizer inserted coercion CAST (type alignment, DECIMAL scale
             // adjustment for division, placeholder typing,...) - an execution
             // detail that would otherwise pin the result type/scale in the frozen planSql.
             // Strip it so the replayed SQL analyzes the user-level expression and derives the
             // same types/coercions as the original query (e.g. DECIMAL division keeps its full
             // scale: "0.0286487413" instead of the coerced "0.02864874"). Explicit user
-            // CAST (isExplicitType = true) is preserved verbatim. The LOWERING's accumulator
+            // CAST (isExplicitType = true) and semantic result conversions are preserved. The LOWERING's accumulator
             // widening is preserved by renderArgument, which is the only place that knows the
             // cast is the ROOT of an aggregate argument (see preservesLoweredAccumulator).
             if (cast.child() instanceof StringLikeLiteral && cast.getDataType().isDateLikeType()) {

@@ -57,6 +57,7 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
+import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
@@ -64,6 +65,12 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.generator.ExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbExtractBigint;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbExtractBool;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbExtractDouble;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbExtractInt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbExtractLargeint;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonbExtractString;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
@@ -130,6 +137,7 @@ import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
@@ -138,6 +146,7 @@ import org.apache.doris.qe.SqlModeHelper;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.math.BigDecimal;
@@ -203,6 +212,37 @@ public class SPMPlan2SQLBuilderTest {
     }
 
     // ==================== SPMExprSqlBuilder tests ====================
+
+    @Test
+    public void testTypedJsonExtractionPreservesSemanticCast() {
+        SlotReference json = new SlotReference("j", JsonType.INSTANCE);
+        StringLiteral path = new StringLiteral("$.v");
+        List<RewriteWhenAnalyze> functions = List.of(
+                new JsonbExtractBigint(json, path), new JsonbExtractBool(json, path),
+                new JsonbExtractDouble(json, path), new JsonbExtractInt(json, path),
+                new JsonbExtractLargeint(json, path), new JsonbExtractString(json, path));
+        SPMExprSqlBuilder builder = new SPMExprSqlBuilder();
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class, Mockito.CALLS_REAL_METHODS)) {
+            capture.when(SPMOptimizer::isFreezeCaptureInProgress).thenReturn(true);
+            for (RewriteWhenAnalyze function : functions) {
+                Cast result = (Cast) function.rewriteWhenAnalyze();
+                Assertions.assertFalse(result.isExplicitType());
+                Assertions.assertTrue(result.isSpmSemanticCast());
+                Assertions.assertTrue(result.withChildren(result.children()).isSpmSemanticCast());
+                Assertions.assertNotEquals(new Cast(result.child(), result.getDataType()), result);
+                String sql = builder.print(result, new SQLRelation());
+                Assertions.assertTrue(sql.startsWith("CAST(jsonb_extract("), sql);
+                Assertions.assertTrue(sql.endsWith(" AS " + result.getDataType().toSql() + ")"), sql);
+                // The surrounding ordinary type coercion must still be stripped.
+                Assertions.assertEquals(sql, builder.print(new Cast(result, DoubleType.INSTANCE), new SQLRelation()));
+            }
+        }
+        for (RewriteWhenAnalyze function : functions) {
+            Cast result = (Cast) function.rewriteWhenAnalyze();
+            Assertions.assertFalse(result.isExplicitType());
+            Assertions.assertFalse(result.isSpmSemanticCast());
+        }
+    }
 
     @Test
     public void testLambdaUsesSpmExpressionRendering() {

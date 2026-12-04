@@ -68,7 +68,7 @@ public class SimplifyCastRule implements ExpressionPatternRuleFactory {
 
     /** simplifyCast */
     public static Expression simplifyCast(Cast cast) {
-        if (cast.isSpmComparisonCoercion()) {
+        if (cast.isSpmProtectedCast()) {
             return cast;
         }
         Expression child = cast.child();

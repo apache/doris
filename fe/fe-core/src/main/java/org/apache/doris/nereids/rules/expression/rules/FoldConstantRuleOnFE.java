@@ -586,7 +586,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
             return cast;
         }
         cast = rewriteChildren(cast, context);
-        if (cast.isSpmComparisonCoercion()) {
+        if (cast.isSpmProtectedCast()) {
             return cast;
         }
         Optional<Expression> checkedExpr = preProcess(cast);

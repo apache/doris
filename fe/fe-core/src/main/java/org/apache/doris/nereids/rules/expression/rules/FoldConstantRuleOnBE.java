@@ -249,7 +249,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             return true;
         }
         if (SPMOptimizer.shouldPreserveConditionalStructure(expr)
-                || (expr instanceof Cast && ((Cast) expr).isSpmComparisonCoercion())
+                || (expr instanceof Cast && ((Cast) expr).isSpmProtectedCast())
                 || SPMContextFunctions.shouldPreserve(expr)) {
             return true;
         }
