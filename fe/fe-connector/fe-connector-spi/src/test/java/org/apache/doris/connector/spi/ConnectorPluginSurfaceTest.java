@@ -93,8 +93,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 42 adds endpoint default ports after API 41 index listing and metadata table functions.
-        Assertions.assertEquals("43.0", version.getProperty("api.version"));
+        // Major 44 adds the versioned view metadata read API.
+        Assertions.assertEquals("44.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -122,6 +122,10 @@ public class ConnectorPluginSurfaceTest {
             Connector.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
+            ConnectorViewOps.class,
+            ConnectorViewMetadata.class,
+            ConnectorViewMetadata.Representation.class,
+            ConnectorViewMetadata.Version.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
@@ -147,6 +151,7 @@ public class ConnectorPluginSurfaceTest {
     private static final List<Class<? extends Enum<?>>> FROZEN_ENUM_TYPES =
             Arrays.asList(ConnectorCapability.class, ConnectorTaskScheduler.Stage.class,
                     ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
+                    ConnectorViewMetadata.Kind.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);

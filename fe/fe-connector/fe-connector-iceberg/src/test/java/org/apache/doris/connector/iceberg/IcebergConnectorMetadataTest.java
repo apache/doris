@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -891,6 +892,28 @@ public class IcebergConnectorMetadataTest {
 
         Assertions.assertEquals("SELECT 1 AS trino_value", definition.getSql());
         Assertions.assertEquals("trino", definition.getDialect());
+    }
+
+    @Test
+    public void standardViewSnapshotPreservesTheCurrentSchemaAndRepresentations() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ViewVersion version = ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 7"))
+                .defaultNamespace(Namespace.of("parent", "db.with.dot"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("DoRiS").build())
+                .build();
+        ops.view = viewWithMetadata(version, idNameSchema());
+        ConnectorViewMetadata snapshot = metadataWith(ops, Map.of("iceberg.catalog.type", "rest"))
+                .getViewMetadata(null, "db1", "v1");
+
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.ICEBERG_VIEW, snapshot.kind());
+        Assertions.assertEquals(List.of("spark", "DoRiS"), snapshot.representations().stream()
+                .map(ConnectorViewMetadata.Representation::dialect).toList());
+        Assertions.assertEquals(List.of("parent", "db.with.dot"), snapshot.defaultNamespace());
+        Assertions.assertEquals(List.of("id", "name"), snapshot.columns().stream().map(ConnectorColumn::getName)
+                .toList());
+        Assertions.assertEquals("Spark", snapshot.version().summary().get("engine-name"));
+        Assertions.assertNull(snapshot.legacyDefinition());
     }
 
     @Test
