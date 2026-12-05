@@ -142,8 +142,8 @@ public:
     const std::string& enumeration_prefix() const { return _enumeration_prefix; }
 
     // Text every matching term holds, or empty. A format skips the terms without it before decoding
-    // them: kSuffix and kContains take their text, and a glob that enumerates the whole dictionary
-    // takes its longest literal run ("cache" for "*cache*").
+    // them: kSuffix and kContains take their text, and a glob or regular expression that enumerates
+    // the whole dictionary takes its longest literal ("cache" for "*cache*" and for "cache.*").
     const std::string& required_text() const { return _text; }
 
     // False when no term can match, as for a regular expression Hyperscan cannot compile.
