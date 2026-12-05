@@ -2297,11 +2297,8 @@ TEST(LanceTableReaderFilterTest, CombinesStaticSubstraitFilterWithRuntimeFilter)
 }
 
 TEST(LanceTableReaderScalarSegmentTest, FiltersIndexedAndUncoveredDomainsWithoutLosingRows) {
-    const auto previous_auto_selection = config::enable_lance_scalar_index_auto_selection;
-    Defer restore_config {
-            [&] { config::enable_lance_scalar_index_auto_selection = previous_auto_selection; }};
     for (const bool auto_selection : {false, true}) {
-        config::enable_lance_scalar_index_auto_selection = auto_selection;
+        test::set_config(config::enable_lance_scalar_index_auto_selection, auto_selection);
         const auto unique_suffix = std::chrono::steady_clock::now().time_since_epoch().count();
         for (const auto index_type : {LANCE_SCALAR_BTREE, LANCE_SCALAR_BITMAP}) {
             SCOPED_TRACE(index_type == LANCE_SCALAR_BTREE ? "BTREE" : "BITMAP");
