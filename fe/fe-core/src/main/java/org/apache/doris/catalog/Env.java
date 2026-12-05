@@ -1900,6 +1900,7 @@ public class Env {
             // but we are sure that all metadata is replayed if we get here.
             // so no need to check 'isReady' flag in this method
             postProcessAfterMetadataReplayed(false);
+            routineLoadManager.checkKafkaPropertiesAfterReplay();
 
             // Replicate legacy type mapping markers before queries/checkpoints can expose a local-only
             // upgrade. Followers consume the ordinary ALTER records even on older binaries.

@@ -899,6 +899,14 @@ public class RoutineLoadManager implements Writable {
         }
     }
 
+    public void checkKafkaPropertiesAfterReplay() throws UserException {
+        for (RoutineLoadJob job : idToRoutineLoadJob.values()) {
+            if (job instanceof KafkaRoutineLoadJob && !job.getState().isFinalState()) {
+                ((KafkaRoutineLoadJob) job).checkPropertiesAfterReplay();
+            }
+        }
+    }
+
     public void updateRoutineLoadJob() throws UserException {
         for (RoutineLoadJob routineLoadJob : idToRoutineLoadJob.values()) {
             if (!routineLoadJob.state.isFinalState()) {
