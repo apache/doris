@@ -20,6 +20,7 @@ package org.apache.doris.filesystem.oss;
 import org.apache.doris.filesystem.UploadPartResult;
 import org.apache.doris.filesystem.spi.ObjStorage;
 import org.apache.doris.filesystem.spi.ObjectListOptions;
+import org.apache.doris.filesystem.spi.ObjectStorageEndpoint;
 import org.apache.doris.filesystem.spi.ObjectStorageUri;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
@@ -192,7 +193,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
     }
 
     protected OSS buildOssClient(boolean pathStyle) throws IOException {
-        String endpoint = properties.getEndpoint();
+        String endpoint = ObjectStorageEndpoint.resolve(properties.getEndpoint());
         String accessKey = properties.getAccessKey();
         String secretKey = properties.getSecretKey();
         if (!hasText(accessKey)) {
