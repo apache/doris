@@ -27,6 +27,7 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -57,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 
@@ -933,7 +935,11 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     private AggRewriteResult rewriteAggPlanWithMvKeys(Plan plan, List<Slot> identityKeys, String... mvKeyCols) {
-        ConnectContext connectContext = newConnectContext();
+        return rewriteAggPlanWithMvKeys(newConnectContext(), plan, identityKeys, mvKeyCols);
+    }
+
+    private AggRewriteResult rewriteAggPlanWithMvKeys(ConnectContext connectContext, Plan plan,
+            List<Slot> identityKeys, String... mvKeyCols) {
         JobContext jobContext = newJobContextForRoot(plan, connectContext);
         Plan normalizedPlan = new IvmNormalizeUniqKeysMTMV().normalize(plan, jobContext);
         IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedPlan);
@@ -1084,6 +1090,34 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "transformed key must not match distinct Unicode column under toLowerCase: "
                         + join.getHashJoinConjuncts());
         Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testApplyJoinSkipsVarcharKeyWhenInsertStrictDisabled() {
+        LogicalOlapScan scan = buildScan();
+        Slot nameSlot = scan.getOutput().get(1);
+        Alias vcAlias = new Alias(new Cast(nameSlot, VarcharType.createVarcharType(16)), "vc");
+        LogicalProject<LogicalOlapScan> inputProject = new LogicalProject<>(ImmutableList.of(vcAlias), scan);
+        Slot vcSlot = vcAlias.toSlot();
+        Assertions.assertTrue(vcSlot.getDataType().isVarcharType());
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(vcSlot),
+                ImmutableList.of(vcSlot, countAlias),
+                true, Optional.empty(), inputProject);
+
+        ConnectContext strictCtx = newConnectContext();
+        strictCtx.getSessionVariable().setEnableInsertStrict(true);
+        LogicalJoin<?, ?> strictJoin = getJoin(rewriteAggPlanWithMvKeys(strictCtx, agg, null, "vc"));
+        Assertions.assertEquals(2, strictJoin.getHashJoinConjuncts().size(),
+                "strict mode should keep VARCHAR visible MV key conjunct: " + strictJoin.getHashJoinConjuncts());
+
+        ConnectContext nonStrictCtx = newConnectContext();
+        nonStrictCtx.getSessionVariable().setEnableInsertStrict(false);
+        LogicalJoin<?, ?> nonStrictJoin = getJoin(rewriteAggPlanWithMvKeys(nonStrictCtx, agg, null, "vc"));
+        Assertions.assertEquals(1, nonStrictJoin.getHashJoinConjuncts().size(),
+                "non-strict mode must skip VARCHAR visible MV key conjunct: " + nonStrictJoin.getHashJoinConjuncts());
+        Assertions.assertTrue(nonStrictJoin.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
     }
 
     private static final class AggRewriteResult {

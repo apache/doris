@@ -454,6 +454,9 @@ class IvmAggDeltaHandler {
         // sides are non-nullable and use EqualTo) even without ivm_use_full_keys.
         Set<String> visibleMvKeyNames = collectVisibleMvKeyColumnNames(ctx.getMtmv());
         if (!visibleMvKeyNames.isEmpty()) {
+            boolean enableInsertStrict = ctx.getConnectContext() == null
+                    || ctx.getConnectContext().getSessionVariable() == null
+                    || ctx.getConnectContext().getSessionVariable().getEnableInsertStrict();
             Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
                     rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta, visibleMvKeyNames);
             for (String keyColName : visibleMvKeyNames) {
@@ -463,7 +466,8 @@ class IvmAggDeltaHandler {
                 }
                 Slot mvKey = helper.findSlotByNameOrNull(rawMvScan.getOutput(), keyColName);
                 Slot deltaKey = delta.deltaGroupKeySlots.get(groupKeyIndex);
-                if (mvKey == null || !isApplyKeyTypeCompatible(mvKey.getDataType(), deltaKey.getDataType())
+                if (mvKey == null
+                        || !isApplyKeyTypeCompatible(mvKey.getDataType(), deltaKey.getDataType(), enableInsertStrict)
                         || !addedMvSlots.add(mvKey.getExprId())) {
                     continue;
                 }
@@ -481,10 +485,16 @@ class IvmAggDeltaHandler {
     }
 
     private boolean isApplyKeyTypeCompatible(org.apache.doris.nereids.types.DataType mvType,
-            org.apache.doris.nereids.types.DataType deltaType) {
+            org.apache.doris.nereids.types.DataType deltaType, boolean enableInsertStrict) {
         // Skip CHAR: storage CHAR decoding truncates at embedded NUL bytes (strnlen), which can
         // differ from a computed CHAR value in the delta and miss an existing MV group.
         if (mvType.isCharType() || deltaType.isCharType()) {
+            return false;
+        }
+        // Under enable_insert_strict=false, non-strict writes can silently truncate an overlong
+        // computed VARCHAR key to the MV column's length while the delta keeps the untruncated
+        // value, so adding a VARCHAR key conjunct could miss an existing MV group.
+        if (!enableInsertStrict && (mvType.isVarcharType() || deltaType.isVarcharType())) {
             return false;
         }
         if (mvType.equals(deltaType)) {
