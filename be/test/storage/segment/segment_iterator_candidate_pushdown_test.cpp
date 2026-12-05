@@ -52,6 +52,7 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/condition_cache.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -321,7 +322,6 @@ VExprContextSPtr make_virtual_slot_ctx(const VExprSPtr& virtual_expr) {
 class SegmentIteratorCandidatePushdownTest : public testing::Test {
 protected:
     void SetUp() override {
-        _saved_ratio = config::get_inverted_index_candidate_pushdown_ratio();
         _tablet_schema = make_tablet_schema();
         _segment = make_stub_segment(100, _tablet_schema);
         _read_schema = std::make_shared<ReadSchema>(_tablet_schema->columns());
@@ -343,11 +343,8 @@ protected:
         _iter->_common_expr_ctxs_push_down = {make_capturing_ctx(_expr)};
     }
 
-    void TearDown() override { set_ratio(std::to_string(_saved_ratio)); }
-
-    void set_ratio(const std::string& ratio) {
-        auto st = config::set_config("inverted_index_candidate_pushdown_ratio", ratio);
-        ASSERT_TRUE(st.ok()) << st;
+    static void set_ratio(const std::string& ratio) {
+        test::set_config_by_name("inverted_index_candidate_pushdown_ratio", ratio);
     }
 
     void add_shrinking_predicate(std::initializer_list<uint32_t> rows) {
@@ -371,7 +368,6 @@ protected:
         _iter->_opts.col_id_to_predicates.emplace(0, std::move(block_predicate));
     }
 
-    double _saved_ratio = 0;
     std::shared_ptr<Segment> _segment;
     std::shared_ptr<TabletSchema> _tablet_schema;
     ReadSchemaSPtr _read_schema;
@@ -725,14 +721,18 @@ TEST_F(SegmentIteratorCandidatePushdownTest, non_finite_runtime_ratio_is_not_pub
     EXPECT_EQ(_iter->_index_query_context->candidate_rows, nullptr);
 }
 
+// Persisting fails: be_custom.conf cannot be created under /dev/null.
+DORIS_TEST_CONFIG(SegmentIteratorCandidatePushdownTest,
+                  failed_persistent_ratio_update_is_not_published) {
+    config::custom_config_dir = "/dev/null";
+}
+
 TEST_F(SegmentIteratorCandidatePushdownTest, failed_persistent_ratio_update_is_not_published) {
     set_ratio("0.2");
     const std::string field = "inverted_index_candidate_pushdown_ratio";
     std::map<std::string, std::string> conf_map {{field, "0.2"}};
     auto* saved_conf_map = std::exchange(config::full_conf_map, &conf_map);
-    std::string saved_conf_dir = std::exchange(config::custom_config_dir, "/dev/null");
     const Status status = config::set_config(field, "0.4", true);
-    config::custom_config_dir = std::move(saved_conf_dir);
     config::full_conf_map = saved_conf_map;
 
     EXPECT_FALSE(status.ok());
@@ -743,6 +743,7 @@ TEST_F(SegmentIteratorCandidatePushdownTest, failed_persistent_ratio_update_is_n
 
 TEST_F(SegmentIteratorCandidatePushdownTest, concurrent_updates_reject_non_finite_ratio) {
     set_ratio("0.2");
+    test::expect_config_change(config::inverted_index_candidate_pushdown_ratio);
     std::atomic<bool> start {false};
     std::atomic<bool> invalid_accepted {false};
     std::atomic<bool> valid_rejected {false};

@@ -51,6 +51,7 @@
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_metrics.h"
 #include "runtime/workload_management/io_throttle.h"
+#include "testutil/test_config.h"
 #include "util/brpc_client_cache.h"
 #include "util/debug/leak_annotations.h"
 #include "util/debug_points.h"
@@ -590,8 +591,16 @@ private:
     bool _owned_internal_client_cache = false;
 };
 
+DORIS_TEST_SUITE_CONFIG(CachedRemoteFileReaderPeerTest) {
+    declare_block_file_cache_test_config();
+}
+
 class PeerFileCacheLazyRestoreTest : public CachedRemoteFileReaderPeerTest,
                                      public testing::WithParamInterface<bool> {};
+
+DORIS_TEST_SUITE_CONFIG(PeerFileCacheLazyRestoreTest) {
+    declare_block_file_cache_test_config();
+}
 
 // The remote file holds lowercase bytes and async-write mock peers serve uppercase bytes, so a
 // result shows which source served each byte.
@@ -798,6 +807,10 @@ private:
     bool _server_started = false;
     std::optional<AsyncWriteConfigGuard> _async_config;
 };
+
+DORIS_TEST_SUITE_CONFIG(CachedRemoteFileReaderAsyncPeerTest) {
+    declare_block_file_cache_test_config();
+}
 
 } // namespace
 
@@ -2913,6 +2926,10 @@ private:
     SyncPoint::CallbackGuard _peer_wait_guard;
 };
 
+DORIS_TEST_SUITE_CONFIG(CrossCGWinnerRaceTest) {
+    declare_block_file_cache_test_config();
+}
+
 // Async-write reads through the default peer/S3 winner race.
 class CrossCGAsyncWinnerRaceTest : public CrossCGWinnerRaceTest {
 protected:
@@ -3012,6 +3029,10 @@ protected:
 private:
     std::optional<AsyncWriteConfigGuard> _async_config;
 };
+
+DORIS_TEST_SUITE_CONFIG(CrossCGAsyncWinnerRaceTest) {
+    declare_block_file_cache_test_config();
+}
 
 } // namespace
 

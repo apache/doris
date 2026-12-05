@@ -38,6 +38,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema_cache.h"
 #include "testutil/http_utils.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
 #include "util/cpu_info.h"
 #include "util/disk_info.h"
@@ -121,6 +122,9 @@ int main(int argc, char** argv) {
 
     ::testing::TestEventListeners& listeners = ::testing::UnitTest::GetInstance()->listeners();
     listeners.Append(new TestListener);
+    // Starts every test from the same config (testutil/test_config.h). After TestListener: gtest
+    // wants the listeners that print test part results before the ones that add failures.
+    listeners.Append(doris::test::create_config_listener());
     doris::ExecEnv::set_tracking_memory(false);
 
     google::ParseCommandLineFlags(&argc, &argv, false);
