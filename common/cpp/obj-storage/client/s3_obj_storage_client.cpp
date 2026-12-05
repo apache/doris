@@ -540,6 +540,7 @@ ObjStorageResponse S3ObjStorageClient::delete_objects(const ObjStoragePath& opts
                                            delete_outcome.GetResult().GetRequestId())},
                     .request_id = delete_outcome.GetResult().GetRequestId()};
         }
+        client_bvar::s3_deleted_objects_total << end - begin;
     }
     return ObjStorageResponse::OK();
 }
