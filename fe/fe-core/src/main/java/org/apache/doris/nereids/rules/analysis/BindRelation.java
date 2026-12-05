@@ -46,10 +46,13 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.ExternalView;
+import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.datasource.mvcc.MvccReadSelector;
+import org.apache.doris.datasource.plugin.ExternalViewDialect;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSysExternalTable;
 import org.apache.doris.datasource.systable.SysTableResolver;
@@ -102,6 +105,7 @@ import org.apache.doris.nereids.trees.plans.PreAggStatus;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
+import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
@@ -119,7 +123,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalTestScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.logical.LogicalView;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWorkTableReference;
-import org.apache.doris.nereids.util.RelationUtil;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.qe.AutoCloseSessionVariable;
@@ -142,6 +146,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -181,7 +186,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 return bind(ctx.cascadesContext, ctx.root);
             }
             default:
-                throw new IllegalStateException("Table name [" + ctx.root.getTableName() + "] is invalid.");
+                return bind(ctx.cascadesContext, ctx.root);
         }
     }
 
@@ -221,8 +226,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
                     cascadesContext.getRecursiveCteContext().get().getCteId(),
                     cascadesContext.getRecursiveCteOutputs(), unboundRelation.getNameParts());
         } else {
-            List<String> tableQualifier = RelationUtil.getQualifierName(
-                    cascadesContext.getConnectContext(), unboundRelation.getNameParts());
+            List<String> tableQualifier = cascadesContext.getStatementContext()
+                    .qualifyViewRelation(unboundRelation.getNameParts());
             TableIf table = cascadesContext.getStatementContext().getAndCacheTable(tableQualifier, TableFrom.QUERY,
                     Optional.of(unboundRelation));
 
@@ -244,8 +249,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
     }
 
     private LogicalPlan bind(CascadesContext cascadesContext, UnboundRelation unboundRelation) {
-        List<String> tableQualifier = RelationUtil.getQualifierName(cascadesContext.getConnectContext(),
-                unboundRelation.getNameParts());
+        List<String> tableQualifier = cascadesContext.getStatementContext()
+                .qualifyViewRelation(unboundRelation.getNameParts());
         TableIf table = cascadesContext.getStatementContext().getAndCacheTable(tableQualifier, TableFrom.QUERY,
                 Optional.of(unboundRelation));
         return getLogicalPlan(table, unboundRelation, tableQualifier, cascadesContext);
@@ -904,11 +909,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                                 "view not supported with snapshot time/version travel");
                         }
                         isView = true;
-                        String pluginCatalog = pluginViewTable.getCatalog().getName();
-                        String pluginDb = pluginViewTable.getDatabase().getFullName();
-                        String ddlSql = pluginViewTable.getViewText();
-                        Plan pluginViewPlan = parseAndAnalyzeExternalView(pluginViewTable,
-                                pluginCatalog, pluginDb, ddlSql, cascadesContext);
+                        Plan pluginViewPlan = analyzeConnectorView(pluginViewTable, cascadesContext);
                         return new LogicalSubQueryAlias<>(qualifiedTableName, pluginViewPlan);
                     }
                     return new LogicalFileScan(unboundRelation.getRelationId(), (ExternalTable) table,
@@ -1027,6 +1028,74 @@ public class BindRelation extends OneAnalysisRuleFactory {
         }
     }
 
+    private Plan analyzeConnectorView(PluginDrivenExternalTable table, CascadesContext context) {
+        ConnectorViewMetadata view = table.getViewMetadata();
+        ExternalViewDialect.Selection selection = ExternalViewDialect.select(view, Set.of());
+        if (selection.diagnostic() != null) {
+            throw new AnalysisException(selection.diagnostic());
+        }
+        if (view.requiresDefinerRights()) {
+            throw new AnalysisException("External view " + view.name() + " requires definer rights");
+        }
+        StatementContext statement = context.getStatementContext();
+        statement.getSqlCacheContext().ifPresent(cache -> cache.setHasUnsupportedTables(true));
+        String currentCatalog = table.getCatalog().getName();
+        String qualifiedName = Utils.qualifiedNameWithBackquote(
+                List.of(currentCatalog, table.getRemoteDbName(), table.getRemoteName()));
+        String identity = view.version() == null ? qualifiedName : view.version().uuid();
+        if (!statement.enterExternalView(identity)) {
+            throw new AnalysisException("Circular external view reference: " + qualifiedName);
+        }
+        Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(
+                view.legacyDefinition() == null ? names -> qualifyConnectorView(view, currentCatalog, names) : null);
+        try {
+            if (view.legacyDefinition() != null) {
+                return parseAndAnalyzeExternalView(table, currentCatalog,
+                        table.getDatabase().getFullName(), selection.sql(), context);
+            }
+            Plan body = parseAndAnalyzeView(table, selection.sql(), context);
+            List<Slot> slots = body.getOutput();
+            List<Column> columns = ConnectorColumnConverter.convertColumns(view.columns());
+            if (slots.size() != columns.size()) {
+                throw new AnalysisException("Schema drift in view " + view.name() + ": expected " + columns.size()
+                        + " columns, found " + slots.size());
+            }
+            List<NamedExpression> projects = new ArrayList<>(columns.size());
+            for (int i = 0; i < columns.size(); i++) {
+                Column column = columns.get(i);
+                Slot slot = slots.get(i);
+                if (!DataType.fromCatalogType(column.getType()).equals(slot.getDataType())) {
+                    throw new AnalysisException("Schema drift in view " + view.name() + " at column "
+                            + column.getName() + ": expected " + column.getType() + ", found " + slot.getDataType());
+                }
+                projects.add(new Alias(slot, column.getName()));
+            }
+            Plan projected = new LogicalProject<>(projects, body);
+            return new LogicalView<>(new ExternalView(table, selection.sql(), true), projected);
+        } finally {
+            statement.exchangeExternalViewQualifier(previous);
+            statement.leaveExternalView(identity);
+        }
+    }
+
+    static List<String> qualifyConnectorView(ConnectorViewMetadata view, String currentCatalog, List<String> name) {
+        int last = name.size() - 1;
+        String sourceCatalog = name.size() > 2 ? name.get(0) : view.defaultCatalog();
+        String catalog = currentCatalog;
+        if (sourceCatalog != null && !sourceCatalog.isEmpty()
+                && !sourceCatalog.equals(view.backendCatalog()) && !sourceCatalog.equals(currentCatalog)) {
+            catalog = view.catalogMapping().get(sourceCatalog);
+            if (catalog == null) {
+                throw new AnalysisException("Missing catalog mapping for " + sourceCatalog + " in view " + view.name());
+            }
+        }
+        List<String> namespace = last == 0 ? view.defaultNamespace() : name.subList(last == 1 ? 0 : 1, last);
+        if (namespace.isEmpty()) {
+            throw new AnalysisException("No default namespace in external view " + view.name());
+        }
+        return List.of(catalog, ConnectorViewMetadata.namespaceName(namespace), name.get(last));
+    }
+
     private Plan parseAndAnalyzeExternalView(
             ExternalTable table, String externalCatalog, String externalDb,
             String ddlSql, CascadesContext cascadesContext) {
@@ -1054,7 +1123,13 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 parentContext.getConnectContext().getSessionVariable().getAffectQueryResultInPlanVariables();
         try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(parentContext.getConnectContext(),
                 viewInfo.second)) {
-            analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext);
+            StatementContext statement = parentContext.getStatementContext();
+            Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(null);
+            try {
+                analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext);
+            } finally {
+                statement.exchangeExternalViewQualifier(previous);
+            }
             if (!SessionVarGuardRewriter.checkSessionVariablesMatch(currentSessionVars, viewInfo.second)) {
                 SessionVarGuardRewriter exprRewriter = new SessionVarGuardRewriter(viewInfo.second, parentContext);
                 analyzedPlan = SessionVarGuardRewriter.rewritePlanTree(exprRewriter, analyzedPlan);
@@ -1083,6 +1158,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
             }
         }
         LogicalPlan parsedViewPlan = new NereidsParser().parseSingle(ddlSql);
+        if (parsedViewPlan instanceof Command) {
+            throw new AnalysisException("View " + view.getName() + " must contain a query");
+        }
         // TODO: use a good to do this, such as eliminate UnboundResultSink
         if (parsedViewPlan instanceof UnboundResultSink) {
             parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();

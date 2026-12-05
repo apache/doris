@@ -28,6 +28,9 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
+import org.apache.doris.datasource.plugin.ExternalViewDialect;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
@@ -39,6 +42,8 @@ import org.apache.doris.qe.StmtExecutor;
 import com.google.common.collect.Lists;
 
 import java.util.List;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Represents the command for SHOW CREATE VIEW.
@@ -52,11 +57,27 @@ public class ShowCreateViewCommand extends ShowCommand {
                     .addColumn(new Column("collation_connection", ScalarType.createVarchar(30)))
                     .build();
 
+    private static final ShowResultSetMetaData DIALECT_META_DATA =
+            ShowResultSetMetaData.builder()
+                    .addColumn(new Column("View", ScalarType.createVarchar(256)))
+                    .addColumn(new Column("Kind", ScalarType.createVarchar(32)))
+                    .addColumn(new Column("Version", ScalarType.createVarchar(16)))
+                    .addColumn(new Column("Dialects", ScalarType.createVarchar(256)))
+                    .addColumn(new Column("Selected", ScalarType.createVarchar(32)))
+                    .addColumn(new Column("Diagnostic", ScalarType.createVarchar(1024)))
+                    .build();
+
     private final TableNameInfo tblNameInfo;
+    private final boolean showDialects;
 
     public ShowCreateViewCommand(TableNameInfo tableNameInfo) {
+        this(tableNameInfo, false);
+    }
+
+    public ShowCreateViewCommand(TableNameInfo tableNameInfo, boolean showDialects) {
         super(PlanType.SHOW_CREATE_VIEW_COMMAND);
         this.tblNameInfo = tableNameInfo;
+        this.showDialects = showDialects;
     }
 
     private void validate(ConnectContext ctx) throws AnalysisException {
@@ -94,7 +115,7 @@ public class ShowCreateViewCommand extends ShowCommand {
 
     @Override
     public ShowResultSetMetaData getMetaData() {
-        return VIEW_META_DATA;
+        return showDialects ? DIALECT_META_DATA : VIEW_META_DATA;
     }
 
     @Override
@@ -105,6 +126,28 @@ public class ShowCreateViewCommand extends ShowCommand {
                         .getDbOrMetaException(tblNameInfo.getDb());
         TableIf view = db.getTableOrMetaException(tblNameInfo.getTbl());
 
+        if (view instanceof PluginDrivenExternalTable external && external.isView()) {
+            ConnectorViewMetadata metadata = external.getViewMetadata();
+            ExternalViewDialect.Selection selection = ExternalViewDialect.select(metadata, Set.of());
+            if (showDialects) {
+                String dialects = metadata.representations().stream()
+                        .map(rep -> rep.dialect() == null ? "<" + rep.type() + ">" : rep.dialect())
+                        .collect(Collectors.joining(","));
+                return new ShowResultSet(getMetaData(), List.of(List.of(view.getName(), metadata.kind().name(),
+                        metadata.version() == null ? "" : Integer.toString(metadata.version().versionId()),
+                        dialects, selection.label() == null ? "" : selection.label(),
+                        selection.diagnostic() == null ? "" : selection.diagnostic())));
+            }
+            if (selection.diagnostic() != null) {
+                throw new AnalysisException(selection.diagnostic());
+            }
+            return new ShowResultSet(getMetaData(), List.of(List.of(view.getName(),
+                    "CREATE VIEW `" + view.getName().replace("`", "``") + "` AS " + selection.sql(),
+                    "utf8mb4", "utf8mb4_0900_bin")));
+        }
+        if (showDialects) {
+            throw new AnalysisException("SHOW VIEW DIALECTS requires an external view");
+        }
         if (!(view instanceof View)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_WRONG_OBJECT, tblNameInfo.getDb(), tblNameInfo.getTbl(),
                         "VIEW", "Use 'SHOW CREATE TABLE '" + tblNameInfo.getTbl());

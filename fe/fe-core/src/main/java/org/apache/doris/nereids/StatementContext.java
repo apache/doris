@@ -36,7 +36,9 @@ import org.apache.doris.common.Id;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
+import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.datasource.ExternalTable;
@@ -137,7 +139,9 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.Stack;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.GuardedBy;
 
@@ -328,6 +332,11 @@ public class StatementContext implements Closeable {
     private final Map<List<String>, TableIf> insertTargetTables = Maps.newHashMap();
     // save view's def and sql mode to avoid them change before lock
     private final Map<List<String>, Pair<String, Map<String, String>>> viewInfos = Maps.newHashMap();
+    private volatile Map<ExternalViewLookup, ConnectorViewMetadata> externalViews = new ConcurrentHashMap<>();
+
+    private final Set<String> activeExternalViews = new HashSet<>();
+    private Function<List<String>, List<String>> externalViewQualifier;
+
     // save insert into schema to avoid schema changed between two read locks
     private final List<Column> insertTargetSchema = new ArrayList<>();
     // Execution-scoped connector writer schemas. These are resolved before DEFAULT/omitted-column expansion,
@@ -527,6 +536,38 @@ public class StatementContext implements Closeable {
         next.isShortCircuitQuery = isShortCircuitQuery;
         next.hasNondeterministic = hasNondeterministic;
         return next;
+    }
+
+    /** Returns the first view definition read within this statement. */
+    public ConnectorViewMetadata getOrLoadExternalView(ConnectorSession session, String dbName, String viewName,
+            java.util.function.Supplier<ConnectorViewMetadata> loader) {
+        ExternalViewLookup lookup = new ExternalViewLookup(
+                session.getCatalogId(), session.getUser(), session.getQueryId(), dbName, viewName);
+        return externalViews.computeIfAbsent(lookup, ignored -> loader.get());
+    }
+
+    /** Installs the namespace resolver for the current view body. */
+    public Function<List<String>, List<String>> exchangeExternalViewQualifier(
+            Function<List<String>, List<String>> qualifier) {
+        Function<List<String>, List<String>> previous = externalViewQualifier;
+        externalViewQualifier = qualifier;
+        return previous;
+    }
+
+    /** Resolves a relation against the active view scope, when present. */
+    public List<String> qualifyViewRelation(List<String> name) {
+        return externalViewQualifier == null
+                ? RelationUtil.getQualifierName(connectContext, name) : externalViewQualifier.apply(name);
+    }
+
+    /** Returns false when analysis encounters the same view on its current expansion path. */
+    public boolean enterExternalView(String identity) {
+        return activeExternalViews.add(identity);
+    }
+
+    /** Releases the identity after analysis of a view body. */
+    public void leaveExternalView(String identity) {
+        activeExternalViews.remove(identity);
     }
 
     /**
@@ -1272,6 +1313,7 @@ public class StatementContext implements Closeable {
         invalidatePartitionPolicy(true);
         closeConnectorStatementScope();
         this.connectorStatementScope = null;
+        this.externalViews = new ConcurrentHashMap<>();
         this.connectorSessionProperties = null;
         this.connectorSessionPropertySource = null;
         this.connectorWriteSchemas.clear();
@@ -2554,5 +2596,8 @@ public class StatementContext implements Closeable {
 
     public void setIsDelete(boolean del) {
         isDelete = del;
+    }
+
+    private record ExternalViewLookup(long catalogId, String user, String queryId, String dbName, String name) {
     }
 }

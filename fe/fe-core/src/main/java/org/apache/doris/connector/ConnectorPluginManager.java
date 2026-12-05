@@ -89,7 +89,7 @@ public class ConnectorPluginManager {
      * initialization loudly rather than degrading into a check that admits everything.
      */
     private static final ApiVersionGate API_VERSION_GATE =
-            ApiVersionGate.forFamily("connector", ConnectorProvider.class);
+            ApiVersionGate.forFamilyWithCompatibleMajor("connector", ConnectorProvider.class, 44, 43);
 
     // Connector SPI and filesystem SPI classes must be parent-first so that all
     // instances of shared interfaces/classes are loaded by a single ClassLoader.

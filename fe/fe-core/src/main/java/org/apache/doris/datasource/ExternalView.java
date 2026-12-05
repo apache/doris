@@ -34,12 +34,22 @@ import java.util.Optional;
 import java.util.Set;
 
 public class ExternalView implements ViewIf {
-    private String viewText;
-    private ExternalTable externalTable;
+    private final String viewText;
+    private final ExternalTable externalTable;
+    private final boolean invokerPrivileges;
 
     public ExternalView(ExternalTable externalTable, String viewText) {
+        this(externalTable, viewText, false);
+    }
+
+    public ExternalView(ExternalTable externalTable, String viewText, boolean invokerPrivileges) {
         this.viewText = viewText;
         this.externalTable = externalTable;
+        this.invokerPrivileges = invokerPrivileges;
+    }
+
+    public boolean usesInvokerPrivileges() {
+        return invokerPrivileges;
     }
 
     @Override

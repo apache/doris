@@ -22,10 +22,15 @@ import org.apache.doris.connector.hms.HmsClientException;
 import org.apache.doris.connector.hms.HmsDatabaseInfo;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
+import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.DorisConnectorException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -40,25 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
-/**
- * Tests the hive connector VIEW SPI (§4.2 read-side SPI): {@link HiveConnectorMetadata#viewExists},
- * {@link HiveConnectorMetadata#getViewDefinition}, {@link HiveConnectorMetadata#dropView}, the empty
- * {@code listViewNames} default, and {@link HiveConnector}'s {@code SUPPORTS_VIEW} declaration.
- *
- * <p>WHY these assertions matter:
- * <ul>
- *   <li>{@code viewExists} keys off the PRESENCE OF VIEW TEXT (legacy {@code HMSExternalTable.isView}), not the
- *       {@code tableType}. It drives both {@code PluginDrivenExternalTable.isView()} AND the unconditional
- *       {@code PluginDrivenExternalCatalog.dropTable -> viewExists -> dropView} routing, so it MUST return
- *       {@code false} for a base table — otherwise every hive DROP TABLE would misroute into dropView.</li>
- *   <li>{@code getViewDefinition} reproduces legacy {@code getViewText} bit-for-bit (expanded-first; skip the
- *       bare {@code /* Presto View *}{@code /} sentinel; else base64-decode the Presto/Trino {@code originalSql};
- *       raw-original fallback on any decode failure) and supplies the view's columns — fe-core builds a flipped
- *       view's schema SOLELY from here, so the column list must be non-empty.</li>
- *   <li>{@code listViewNames} MUST stay empty: hive {@code listTableNames} already includes views, and the
- *       fe-core SHOW TABLES merge is a plain {@code addAll} with no dedup, so a non-empty value double-lists.</li>
- * </ul>
- */
+/** Tests relation classification and the Hive connector's view SPI entry points. */
 public class HiveConnectorMetadataViewTest {
 
     private static final String DB = "db";
@@ -113,13 +100,97 @@ public class HiveConnectorMetadataViewTest {
         FakeHmsClient client = new FakeHmsClient();
         client.put(plainView("v", "SELECT 1"));
         client.put(baseTable("t"));
+        client.put(HmsTableInfo.builder().dbName(DB).tableName("iceberg_table").tableType("EXTERNAL_TABLE")
+                .parameters(Map.of("table_type", "ICEBERG")).build());
         HiveConnectorMetadata metadata = metadataOf(client);
 
         Assertions.assertTrue(metadata.viewExists(null, DB, "v"), "a table with view text is a view");
         Assertions.assertFalse(metadata.viewExists(null, DB, "t"),
                 "a base table must NOT be a view (else DROP TABLE misroutes to dropView)");
+        Assertions.assertFalse(metadata.viewExists(null, DB, "iceberg_table"));
         Assertions.assertFalse(metadata.viewExists(null, DB, "missing"),
-                "a missing table is not a view (getTable throws HmsClientException -> false)");
+                "only confirmed metastore absence returns false for a missing table");
+    }
+
+    @Test
+    public void viewExistsPropagatesMetastoreFailure() {
+        FakeHmsClient client = new FakeHmsClient();
+        HmsClientException failure = new HmsClientException("Metastore transport failed");
+        client.failure = failure;
+
+        Assertions.assertSame(failure, Assertions.assertThrows(HmsClientException.class,
+                () -> metadataOf(client).viewExists(null, DB, "v")));
+    }
+
+    @Test
+    public void icebergViewsUseTheSiblingWithOrWithoutMirrorText() {
+        FakeHmsClient client = new FakeHmsClient();
+        client.put(icebergView("with_mirror", VIRTUAL_VIEW, "hdfs://warehouse/views/metadata.json", "SELECT 7"));
+        client.put(icebergView("without_mirror", VIRTUAL_VIEW, "hdfs://warehouse/views/metadata.json", null));
+        RecordingViewSibling sibling = new RecordingViewSibling();
+        HiveConnectorMetadata metadata = new HiveConnectorMetadata(
+                client, HiveTestProperties.minimal(), new FakeConnectorContext(), () -> sibling,
+                () -> {
+                    throw new AssertionError("An Iceberg view must use the Iceberg sibling");
+                }, handle -> {
+                    throw new AssertionError("View operations do not need a scan handle");
+                });
+
+        ConnectorSession session = new ScopeSession(1L, "query", new TestStatementScope());
+        for (String view : List.of("with_mirror", "without_mirror")) {
+            Assertions.assertTrue(metadata.viewExists(session, DB, view));
+            Assertions.assertTrue(metadata.getTableHandle(session, DB, view).isEmpty());
+            Assertions.assertSame(sibling.definition, metadata.getViewDefinition(session, DB, view));
+            metadata.dropView(session, DB, view);
+        }
+
+        Assertions.assertEquals(2, client.getTableCalls, "each HMS relation is read once per statement");
+        Assertions.assertEquals(1, sibling.metadataCalls, "both views share the sibling's statement metadata");
+        Assertions.assertEquals(List.of("db.with_mirror", "db.without_mirror"), sibling.loaded);
+        Assertions.assertEquals(sibling.loaded, sibling.dropped);
+        Assertions.assertTrue(client.droppedTables.isEmpty());
+    }
+
+    @Test
+    public void conflictingAndIncompleteIcebergMetadataFailBeforeRouting() {
+        FakeHmsClient client = new FakeHmsClient();
+        client.put(icebergView("wrong_hms_type", "EXTERNAL_TABLE", "hdfs://warehouse/views/metadata.json", "SELECT 7"));
+        client.put(icebergView("missing_location", VIRTUAL_VIEW, null, "SELECT 7"));
+        client.put(HmsTableInfo.builder().dbName(DB).tableName("table_marked_as_view").tableType(VIRTUAL_VIEW)
+                .parameters(Map.of("table_type", "ICEBERG")).build());
+
+        HiveConnectorMetadata metadata = metadataOf(client);
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.viewExists(null, DB, "wrong_hms_type")).getMessage().contains("Conflicting HMS types"));
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.getViewDefinition(null, DB, "missing_location")).getMessage()
+                .contains("metadata_location"));
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.dropView(null, DB, "table_marked_as_view")).getMessage().contains("Conflicting HMS"));
+        Assertions.assertTrue(client.droppedTables.isEmpty());
+    }
+
+    @Test
+    public void traditionalViewCanBeIdentifiedBeforeReadingItsText() {
+        FakeHmsClient client = new FakeHmsClient();
+        client.put(HmsTableInfo.builder().dbName(DB).tableName("incomplete").tableType(VIRTUAL_VIEW).build());
+        client.put(HmsTableInfo.builder().dbName(DB).tableName("text_only").viewOriginalText("SELECT 1").build());
+        HiveConnectorMetadata metadata = metadataOf(client);
+
+        Assertions.assertTrue(metadata.viewExists(null, DB, "incomplete"));
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.getViewDefinition(null, DB, "incomplete")).getMessage().contains("no view definition"));
+        Assertions.assertEquals("SELECT 1", metadata.getViewDefinition(null, DB, "text_only").getSql());
+    }
+
+    private static HmsTableInfo icebergView(String name, String hmsType, String metadataLocation, String mirror) {
+        Map<String, String> parameters = new HashMap<>();
+        parameters.put("table_type", "IcEbErG-ViEw");
+        if (metadataLocation != null) {
+            parameters.put("metadata_location", metadataLocation);
+        }
+        return HmsTableInfo.builder().dbName(DB).tableName(name).tableType(hmsType)
+                .parameters(parameters).viewExpandedText(mirror).build();
     }
 
     @Test
@@ -192,6 +263,35 @@ public class HiveConnectorMetadataViewTest {
                 "the hive connector must declare SUPPORTS_VIEW so the generic view path lights up post-flip");
     }
 
+    private static final class RecordingViewSibling implements Connector, ConnectorMetadata {
+        private final ConnectorViewDefinition definition =
+                new ConnectorViewDefinition("SELECT 42", "doris", List.of(col("value", "INT")));
+        private final List<String> loaded = new ArrayList<>();
+        private final List<String> dropped = new ArrayList<>();
+        private int metadataCalls;
+
+        @Override
+        public ConnectorMetadata getMetadata(ConnectorSession session) {
+            metadataCalls++;
+            return this;
+        }
+
+        @Override
+        public ConnectorViewDefinition getViewDefinition(ConnectorSession session, String dbName, String viewName) {
+            loaded.add(dbName + "." + viewName);
+            return definition;
+        }
+
+        @Override
+        public void dropView(ConnectorSession session, String dbName, String viewName) {
+            dropped.add(dbName + "." + viewName);
+        }
+
+        @Override
+        public void close() {
+        }
+    }
+
     /**
      * Recording fake {@link HmsClient}: serves prebuilt {@link HmsTableInfo}s by name (throwing
      * {@link HmsClientException} for an unknown name, like the real client) and records dropTable calls. All
@@ -200,6 +300,8 @@ public class HiveConnectorMetadataViewTest {
     private static final class FakeHmsClient implements HmsClient {
         private final Map<String, HmsTableInfo> tables = new HashMap<>();
         private final List<String> droppedTables = new ArrayList<>();
+        private int getTableCalls;
+        private HmsClientException failure;
 
         void put(HmsTableInfo info) {
             tables.put(info.getTableName(), info);
@@ -207,9 +309,14 @@ public class HiveConnectorMetadataViewTest {
 
         @Override
         public HmsTableInfo getTable(String dbName, String tableName) {
+            getTableCalls++;
+            if (failure != null) {
+                throw failure;
+            }
             HmsTableInfo info = tables.get(tableName);
             if (info == null) {
-                throw new HmsClientException("table not found: " + dbName + "." + tableName);
+                throw new HmsClientException("Table not found",
+                        new ConnectorTableNotFoundException(dbName, tableName, null));
             }
             return info;
         }

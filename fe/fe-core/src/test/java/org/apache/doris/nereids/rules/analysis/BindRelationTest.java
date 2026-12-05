@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.pattern.GeneratedPlanPatterns;
@@ -42,6 +43,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -65,6 +67,22 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
                 + "DISTRIBUTED BY random BUCKETS 3\n"
                 + "PROPERTIES (\"replication_num\"= \"1\");");
         connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+    }
+
+    @Test
+    void connectorViewQualifiesNamesInItsCreationScope() {
+        ConnectorViewMetadata view = new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v",
+                List.of("where_view_is_registered"), List.of(), List.of(), null, "spark",
+                List.of("nested", "db.with.dot"), "spark", Map.of("warehouse", "mapped"),
+                List.of("spark"), null, false);
+        Assertions.assertEquals(List.of("current", "nested.db\\.with\\.dot", "t"),
+                BindRelation.qualifyConnectorView(view, "current", List.of("t")));
+        Assertions.assertEquals(List.of("current", "db\\.with\\.dot", "t"),
+                BindRelation.qualifyConnectorView(view, "current", List.of("db.with.dot", "t")));
+        Assertions.assertEquals(List.of("mapped", "parent.child", "t"),
+                BindRelation.qualifyConnectorView(view, "current", List.of("warehouse", "parent", "child", "t")));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> BindRelation.qualifyConnectorView(view, "current", List.of("unmapped", "db", "t")));
     }
 
     @Test

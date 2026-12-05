@@ -26,6 +26,7 @@ import org.apache.iceberg.aws.HttpClientProperties;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -101,6 +102,46 @@ public final class IcebergCatalogProperties {
             description = "The catalog level of a 3-level REST namespace.")
     private String externalCatalogName;
 
+    private static final String VIEW_DIALECT_MODE = "iceberg.view.dialect-mode";
+    private static final String VIEW_COMPATIBLE_DIALECTS = "iceberg.view.compatible-dialects";
+    private static final String VIEW_CATALOG_MAPPING_PREFIX = "iceberg.view.catalog-mapping.";
+    private static final String HMS_HIVE_VIEW_ENABLED = "iceberg.hms.hive-view.enabled";
+
+    boolean legacyViewDialect() {
+        return "legacy".equalsIgnoreCase(raw.get(VIEW_DIALECT_MODE));
+    }
+
+    boolean hiveViewsEnabled() {
+        return Boolean.parseBoolean(raw.get(HMS_HIVE_VIEW_ENABLED));
+    }
+
+    List<String> compatibleViewDialects() {
+        return java.util.Arrays.stream(raw.getOrDefault(VIEW_COMPATIBLE_DIALECTS, "spark").split(","))
+                .map(String::strip).filter(dialect -> !dialect.isEmpty())
+                .map(dialect -> dialect.toLowerCase(Locale.ROOT)).distinct().toList();
+    }
+
+    Map<String, String> viewCatalogMapping() {
+        Map<String, String> aliases = new LinkedHashMap<>();
+        raw.forEach((key, value) -> {
+            if (key.startsWith(VIEW_CATALOG_MAPPING_PREFIX)) {
+                aliases.put(key.substring(VIEW_CATALOG_MAPPING_PREFIX.length()), value);
+            }
+        });
+        return aliases;
+    }
+
+    private void checkViewProperties() {
+        String mode = raw.getOrDefault(VIEW_DIALECT_MODE, "compatible");
+        if (!"compatible".equalsIgnoreCase(mode) && !"legacy".equalsIgnoreCase(mode)) {
+            throw new IllegalArgumentException(VIEW_DIALECT_MODE + " must be compatible or legacy");
+        }
+        if (compatibleViewDialects().stream().anyMatch(dialect -> !"spark".equals(dialect))) {
+            throw new IllegalArgumentException(VIEW_COMPATIBLE_DIALECTS + " currently accepts only spark");
+        }
+        CacheSpec.checkBooleanProperty(raw.get(HMS_HIVE_VIEW_ENABLED), HMS_HIVE_VIEW_ENABLED);
+    }
+
     private final Map<String, String> raw;
     private String flavor;
 
@@ -142,6 +183,7 @@ public final class IcebergCatalogProperties {
 
     public IcebergCatalogProperties checkCreateTimeOnlyRules(Map<String, String> submittedProperties) {
         checkMetaCacheProperties(raw, submittedProperties);
+        checkViewProperties();
         // DLF only exposes two-level namespaces; applying a synthetic root would make every lookup miss.
         if (TYPE_DLF.equals(flavor) && externalCatalogName != null) {
             throw new IllegalArgumentException("external_catalog.name is not supported for Iceberg DLF catalogs");
