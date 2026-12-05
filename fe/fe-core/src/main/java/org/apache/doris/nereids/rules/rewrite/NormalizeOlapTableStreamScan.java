@@ -187,15 +187,12 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         scanParams.put(OlapScanNode.OLAP_INCREMENT_TYPE, streamScanType.toString());
         // For IVM incremental MIN_DELTA scans (never historical snapshot rebuild), only compare
         // projected/filtered columns so wide tables can prune unreferenced columns and skip
-        // UPDATEs that only touch unreferenced columns. Gate on be_exec_version so rolling/smooth
-        // upgrades fall back to full MIN_DELTA whenever an eligible BE predates projected support.
-        // Also keep full MIN_DELTA when the view allows/contains volatile expressions (e.g. UUID())
-        // so updates to unprojected columns still refresh the volatile output.
+        // UPDATEs that only touch unreferenced columns. Keep full MIN_DELTA when the view
+        // allows/contains volatile expressions (e.g. UUID()) so updates to unprojected columns
+        // still refresh the volatile output.
         if (isIncremental && streamScanType == BaseTableStream.StreamScanType.MIN_DELTA
                 && cascadesContext.getStatementContext().isIvmMTMVRewrite()
-                && !isNondeterministicIvmRefresh(cascadesContext)
-                && cascadesContext.getStatementContext().getBeExecVersion()
-                        >= org.apache.doris.common.Config.PROJECTED_MIN_DELTA_MIN_BE_EXEC_VERSION) {
+                && !isNondeterministicIvmRefresh(cascadesContext)) {
             scanParams.put(OlapScanNode.OLAP_PROJECTED_MIN_DELTA, "true");
         }
         LogicalOlapScan newScan = new LogicalOlapScan(cascadesContext.getStatementContext().getNextRelationId(),
