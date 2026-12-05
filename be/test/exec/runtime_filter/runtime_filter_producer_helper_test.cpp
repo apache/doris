@@ -64,6 +64,25 @@ public:
     }
 };
 
+TEST_F(RuntimeFilterProducerHelperTest, complete_broadcast_requires_hash_join_plan) {
+    VExprContextSPtr ctx;
+    ASSERT_TRUE(VExpr::create_expr_tree(TRuntimeFilterDescBuilder::get_default_expr(), ctx).ok());
+    RowDescriptor row_desc;
+    for (int hash_broadcast : {0, 1}) {
+        auto desc = TRuntimeFilterDescBuilder(hash_broadcast).set_is_broadcast_join(true).build();
+        RuntimeFilterProducerHelper helper(true, true);
+        ASSERT_TRUE(
+                helper.init(_runtime_states[0].get(), {ctx}, {desc}, row_desc, hash_broadcast != 0)
+                        .ok());
+        ASSERT_EQ(helper._producers.size(), 1);
+        EXPECT_EQ(helper._producers[0]->_is_broadcast_hash_join, hash_broadcast != 0);
+    }
+    auto desc = TRuntimeFilterDescBuilder(2).set_is_broadcast_join(true).build();
+    RuntimeFilterProducerHelper generic(true, true);
+    ASSERT_TRUE(generic.init(_runtime_states[0].get(), {ctx}, {desc}).ok());
+    EXPECT_FALSE(generic._producers[0]->_is_broadcast_hash_join);
+}
+
 TEST_F(RuntimeFilterProducerHelperTest, basic) {
     auto helper = RuntimeFilterProducerHelper(true, false);
 
