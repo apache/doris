@@ -41,6 +41,7 @@ import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.protobuf.ByteString;
+import io.grpc.Deadline;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -66,6 +67,9 @@ public class MultiFragmentsPipelineTask extends AbstractRuntimeTask<Integer, Sin
     private ByteString serializeFragments;
     private final AtomicBoolean hasCancelled;
     private final AtomicBoolean cancelInProcess;
+    private boolean dispatchCancelled;
+    private Future<PExecPlanFragmentResult> phaseOne;
+    private Future<PExecPlanFragmentResult> phaseTwo;
 
     public MultiFragmentsPipelineTask(
             CoordinatorContext coordinatorContext, Backend backend, BackendServiceProxy backendClientProxy,
@@ -109,14 +113,41 @@ public class MultiFragmentsPipelineTask extends AbstractRuntimeTask<Integer, Sin
         target.remove();
     }
 
-    public Future<PExecPlanFragmentResult> sendPhaseOneRpc(boolean twoPhaseExecution) {
-        return execRemoteFragmentsAsync(
-                serializeFragments, twoPhaseExecution
-        );
+    public synchronized Future<PExecPlanFragmentResult> sendPhaseOneRpc(boolean twoPhaseExecution) {
+        return sendPhaseOneRpc(twoPhaseExecution, null);
     }
 
-    public Future<PExecPlanFragmentResult> sendPhaseTwoRpc() {
-        return execPlanFragmentStartAsync();
+    public synchronized Future<PExecPlanFragmentResult> sendPhaseOneRpc(boolean twoPhaseExecution, Deadline deadline) {
+        if (dispatchCancelled) {
+            return Futures.immediateCancelledFuture();
+        }
+        phaseOne = execRemoteFragmentsAsync(serializeFragments, twoPhaseExecution, deadline);
+        return phaseOne;
+    }
+
+    public synchronized Future<PExecPlanFragmentResult> sendPhaseTwoRpc() {
+        return sendPhaseTwoRpc(null);
+    }
+
+    public synchronized Future<PExecPlanFragmentResult> sendPhaseTwoRpc(Deadline deadline) {
+        if (dispatchCancelled) {
+            return Futures.immediateCancelledFuture();
+        }
+        phaseTwo = execPlanFragmentStartAsync(deadline);
+        return phaseTwo;
+    }
+
+    public synchronized void cancelPendingRpcs() {
+        // A BE cancel may arrive before admission creates its query context. Stop the
+        // FE continuation first, otherwise it could prepare/start work after that cancel.
+        dispatchCancelled = true;
+        serializeFragments = null;
+        if (phaseOne != null) {
+            phaseOne.cancel(true);
+        }
+        if (phaseTwo != null) {
+            phaseTwo.cancel(true);
+        }
     }
 
     @Override
@@ -131,6 +162,7 @@ public class MultiFragmentsPipelineTask extends AbstractRuntimeTask<Integer, Sin
     }
 
     public synchronized void cancelExecute(Status cancelReason) {
+        cancelPendingRpcs();
         TUniqueId queryId = coordinatorContext.queryId;
         if (LOG.isDebugEnabled()) {
             LOG.debug("cancelRemoteFragments backend: {}, query={}, reason: {}",
@@ -191,14 +223,15 @@ public class MultiFragmentsPipelineTask extends AbstractRuntimeTask<Integer, Sin
 
     private Future<InternalService.PExecPlanFragmentResult> execRemoteFragmentsAsync(
             ByteString serializedFragments,
-            boolean twoPhaseExecution) {
+            boolean twoPhaseExecution, Deadline deadline) {
         Preconditions.checkNotNull(serializedFragments);
         try {
             // Serialization can precede a failed heartbeat or backend replacement; recheck at the send boundary.
             if (needsFileEncryption) {
                 target.requireFileEncryption(backend.getId());
             }
-            return target.prepare(serializedFragments, twoPhaseExecution);
+            return deadline == null ? target.prepare(serializedFragments, twoPhaseExecution)
+                    : target.prepare(serializedFragments, twoPhaseExecution, deadline);
         } catch (RpcException | IllegalStateException e) {
             // DO NOT throw exception here, return a complete future with error code,
             // so that the following logic will cancel the fragment.
@@ -209,13 +242,17 @@ public class MultiFragmentsPipelineTask extends AbstractRuntimeTask<Integer, Sin
         }
     }
 
-    public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync() {
+    public synchronized Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync() {
+        return sendPhaseTwoRpc();
+    }
+
+    private Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(Deadline deadline) {
         TUniqueId queryId = coordinatorContext.queryId;
         try {
             PExecPlanFragmentStartRequest.Builder builder = PExecPlanFragmentStartRequest.newBuilder();
             PUniqueId qid = PUniqueId.newBuilder().setHi(queryId.hi).setLo(queryId.lo).build();
             builder.setQueryId(qid);
-            return target.start(builder.build());
+            return deadline == null ? target.start(builder.build()) : target.start(builder.build(), deadline);
         } catch (RpcException e) {
             // DO NOT throw exception here, return a complete future with error code,
             // so that the following logic will cancel the fragment.

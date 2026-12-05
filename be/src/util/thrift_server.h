@@ -90,6 +90,7 @@ public:
     ~ThriftServer();
 
     int port() const { return _port; }
+    void set_max_message_size(int size);
 
     void stop();
     // Blocks until the server stops and exits its main thread.
@@ -125,6 +126,7 @@ private:
 
     // The port on which the server interface is exposed
     int _port;
+    int _max_message_size;
 
     // How many worker threads to use to serve incoming requests
     // (requests are queued if no thread is immediately available)

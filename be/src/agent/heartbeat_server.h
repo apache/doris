@@ -60,6 +60,8 @@ private:
     // Not owned. Point to the ExecEnv::_cluster_info
     ClusterInfo* _cluster_info = nullptr;
     int64_t _fe_epoch;
+    int64_t _rpc_authority_epoch = 0;
+    int64_t _rpc_authority_version = 0;
 
     DISALLOW_COPY_AND_ASSIGN(HeartbeatServer);
 }; // class HeartBeatServer

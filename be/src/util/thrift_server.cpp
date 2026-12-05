@@ -112,9 +112,9 @@ class ImprovedServerSocket final : public apache::thrift::transport::TServerSock
     };
 
 public:
-    ImprovedServerSocket(const std::string& address, int port)
+    ImprovedServerSocket(const std::string& address, int port, int max_message_size)
             : TServerSocket(address, port),
-              _config(std::make_shared<TConfiguration>(config::thrift_max_message_size)) {}
+              _config(std::make_shared<TConfiguration>(max_message_size)) {}
     ~ImprovedServerSocket() override = default;
 
 protected:
@@ -168,8 +168,8 @@ class ImprovedBufferedTransportFactory
     using TBufferedTransport = apache::thrift::transport::TBufferedTransport;
 
 public:
-    ImprovedBufferedTransportFactory()
-            : config(std::make_shared<TConfiguration>(config::thrift_max_message_size)) {}
+    explicit ImprovedBufferedTransportFactory(int max_message_size)
+            : config(std::make_shared<TConfiguration>(max_message_size)) {}
     ~ImprovedBufferedTransportFactory() override = default;
 
     std::shared_ptr<TTransport> getTransport(std::shared_ptr<TTransport> trans) override {
@@ -407,6 +407,7 @@ ThriftServer::ThriftServer(const std::string& name,
                            int num_worker_threads, ServerType server_type)
         : _started(false),
           _port(port),
+          _max_message_size(config::thrift_max_message_size),
           _num_worker_threads(num_worker_threads),
           _server_type(server_type),
           _name(name),
@@ -424,6 +425,11 @@ ThriftServer::~ThriftServer() {
     join();
 }
 
+void ThriftServer::set_max_message_size(int size) {
+    DCHECK(!_started);
+    _max_message_size = size;
+}
+
 void ThriftServer::set_server_socket(
         std::shared_ptr<apache::thrift::transport::TServerSocket> socket) {
     DCHECK(!_started);
@@ -435,7 +441,7 @@ std::shared_ptr<apache::thrift::transport::TServerSocket> ThriftServer::create_s
         return _server_socket;
     }
     return std::make_shared<ImprovedServerSocket>(
-            BackendOptions::get_service_bind_address_without_bracket(), _port);
+            BackendOptions::get_service_bind_address_without_bracket(), _port, _max_message_size);
 }
 
 Status ThriftServer::start() {
@@ -446,8 +452,10 @@ Status ThriftServer::start() {
     std::shared_ptr<apache::thrift::protocol::TProtocolFactory> protocol_factory(
             new apache::thrift::protocol::TBinaryProtocolFactory());
     std::shared_ptr<apache::thrift::concurrency::ThreadManager> thread_mgr;
+    // A rejected TLS/scanner client can notify disconnection before its final deleter
+    // accesses the server monitor. Join THREADED workers before destroying that monitor.
     std::shared_ptr<apache::thrift::concurrency::ThreadFactory> thread_factory =
-            std::make_shared<apache::thrift::concurrency::ThreadFactory>();
+            std::make_shared<apache::thrift::concurrency::ThreadFactory>(_server_type != THREADED);
     std::shared_ptr<apache::thrift::transport::TServerTransport> fe_server_transport;
     std::shared_ptr<apache::thrift::transport::TTransportFactory> transport_factory;
     std::shared_ptr<apache::thrift::transport::TNonblockingServerSocket> socket;
@@ -478,7 +486,8 @@ Status ThriftServer::start() {
         fe_server_transport = create_server_socket();
 
         if (transport_factory == nullptr) {
-            transport_factory = std::make_shared<ImprovedBufferedTransportFactory>();
+            transport_factory =
+                    std::make_shared<ImprovedBufferedTransportFactory>(_max_message_size);
         }
 
         _server = std::make_unique<apache::thrift::server::TThreadPoolServer>(
@@ -491,7 +500,8 @@ Status ThriftServer::start() {
         server_socket->setKeepAlive(true);
 
         if (transport_factory == nullptr) {
-            transport_factory = std::make_shared<ImprovedBufferedTransportFactory>();
+            transport_factory =
+                    std::make_shared<ImprovedBufferedTransportFactory>(_max_message_size);
         }
 
         _server = std::make_unique<apache::thrift::server::TThreadedServer>(

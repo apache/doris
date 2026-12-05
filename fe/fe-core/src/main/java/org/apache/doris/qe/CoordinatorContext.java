@@ -25,6 +25,7 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
@@ -122,11 +123,23 @@ public class CoordinatorContext {
     // query or load processor
     private volatile JobProcessor jobProcessor;
     private final Map<DistributedPlanWorker, BackendRpcTarget> rpcTargets = new ConcurrentHashMap<>();
+    private final Map<Long, Supplier<Integer>> remoteClusterIds = new ConcurrentHashMap<>();
 
     public BackendRpcTarget getBackendRpcTarget(DistributedPlanWorker worker) {
         // Execution and result fetching must share one policy and shard, including failure eviction.
-        return rpcTargets.computeIfAbsent(worker, target -> BackendServiceProxy.bindTarget(
-                new TNetworkAddress(target.host(), target.brpcPort()), target.getCatalogId()));
+        BackendRpcTarget existing = rpcTargets.get(worker);
+        if (existing != null) {
+            return existing;
+        }
+        // Cache even an unknown identity once per catalog/query, rather than fetching the full topology
+        // for each worker. The next query can discover an upgrade; RPC runs outside map mutation locks.
+        int clusterId = worker.getCatalogId() == InternalCatalog.INTERNAL_CATALOG_ID ? 0
+                : remoteClusterIds.computeIfAbsent(worker.getCatalogId(),
+                        catalogId -> Suppliers.memoize(() -> BackendServiceProxy.getRemoteClusterId(catalogId))).get();
+        BackendRpcTarget target = BackendServiceProxy.bindTarget(
+                new TNetworkAddress(worker.host(), worker.brpcPort()), worker.getCatalogId(), worker.id(), clusterId);
+        existing = rpcTargets.putIfAbsent(worker, target);
+        return existing == null ? target : existing;
     }
 
     // for sql execution

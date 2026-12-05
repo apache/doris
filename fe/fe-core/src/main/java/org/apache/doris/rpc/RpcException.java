@@ -17,7 +17,13 @@
 
 package org.apache.doris.rpc;
 
+import org.apache.doris.thrift.TStatusCode;
+
 import com.google.common.base.Strings;
+import io.grpc.Status;
+
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
 
 public class RpcException extends Exception {
 
@@ -31,6 +37,35 @@ public class RpcException extends Exception {
     public RpcException(String host, String message, Exception e) {
         super(message, e);
         this.host = host;
+    }
+
+    public static final class AuthorityException extends RuntimeException {
+        public AuthorityException(String message) {
+            super(message);
+        }
+
+        public AuthorityException(Exception cause) {
+            super("Frontend authority publication failed", cause);
+        }
+    }
+
+    public static TStatusCode classifyFailure(Throwable failure) {
+        // FE publication failures must not evict a healthy BE channel, even when
+        // their cause is a transport error from contacting the master FE.
+        boolean authorityFailure = false;
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            authorityFailure |= cause instanceof AuthorityException;
+            if (cause instanceof TimeoutException) {
+                return TStatusCode.TIMEOUT;
+            }
+            if (cause instanceof RejectedExecutionException) {
+                return TStatusCode.INTERNAL_ERROR;
+            }
+        }
+        if (Status.fromThrowable(failure).getCode() == Status.Code.DEADLINE_EXCEEDED) {
+            return TStatusCode.TIMEOUT;
+        }
+        return authorityFailure ? TStatusCode.INTERNAL_ERROR : TStatusCode.THRIFT_RPC_ERROR;
     }
 
     @Override

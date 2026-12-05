@@ -94,7 +94,11 @@ public interface JdbcTypeHandler {
      * (e.g., Oracle: "SELECT 1 FROM DUAL", DB2: "SELECT 1 FROM SYSIBM.SYSDUMMY1").
      */
     default void setValidationQuery(HikariDataSource ds) {
-        ds.setConnectionTestQuery("SELECT 1");
+        ds.setConnectionTestQuery(getValidationQuery());
+    }
+
+    default String getValidationQuery() {
+        return "SELECT 1";
     }
 
     /**

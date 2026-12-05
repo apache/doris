@@ -139,6 +139,8 @@ import org.apache.doris.qe.TimeBasedChangeVisibleWaiter;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.resource.BackendSelectionManager;
+import org.apache.doris.rpc.FrontendRpcAuthority;
+import org.apache.doris.rpc.InternalRpcRequestSigner;
 import org.apache.doris.statistics.analysis.AnalysisManager;
 import org.apache.doris.statistics.analysis.TableStatsMeta;
 import org.apache.doris.statistics.cache.InvalidateStatsTarget;
@@ -202,6 +204,8 @@ import org.apache.doris.thrift.TFrontendPingFrontendResult;
 import org.apache.doris.thrift.TFrontendPingFrontendStatusCode;
 import org.apache.doris.thrift.TFrontendReportAliveSessionRequest;
 import org.apache.doris.thrift.TFrontendReportAliveSessionResult;
+import org.apache.doris.thrift.TFrontendRpcRegistrationRequest;
+import org.apache.doris.thrift.TFrontendRpcRegistrationResult;
 import org.apache.doris.thrift.TFrontendSyncCloudVersionRequest;
 import org.apache.doris.thrift.TGetBackendMetaRequest;
 import org.apache.doris.thrift.TGetBackendMetaResult;
@@ -3382,6 +3386,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     @Override
+    public TFrontendRpcRegistrationResult registerFrontendRpcIdentity(TFrontendRpcRegistrationRequest request) {
+        return FrontendRpcAuthority.register(request);
+    }
+
+    @Override
     public TFrontendPingFrontendResult ping(TFrontendPingFrontendRequest request) throws TException {
         boolean isReady = Env.getCurrentEnv().isReady();
         TFrontendPingFrontendResult result = new TFrontendPingFrontendResult();
@@ -3419,6 +3428,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 }
             }
 
+            if (result.getStatus() == TFrontendPingFrontendStatusCode.OK
+                    && (request.isSetExpectedNodeName()
+                            && !request.getExpectedNodeName().equals(Env.getCurrentEnv().getNodeName())
+                    || request.isSetExpectedEditLogPort()
+                            && request.getExpectedEditLogPort() != Env.getCurrentEnv().getSelfNode().getPort())) {
+                result.setStatus(TFrontendPingFrontendStatusCode.FAILED);
+                result.setMsg("Frontend identity mismatch");
+            }
             if (result.status == TFrontendPingFrontendStatusCode.OK) {
                 // cluster id and token are valid, return replayed journal id
                 long replayedJournalId = Env.getCurrentEnv().getReplayedJournalId();
@@ -3431,6 +3448,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 result.setLocalResourceGroup(Config.local_resource_group);
                 result.setLastStartupTime(exeEnv.getStartupTime());
                 result.setProcessUUID(exeEnv.getProcessUUID());
+                result.setRpcPublicKey(InternalRpcRequestSigner.getInstance().getPublicKey());
+                result.setNodeName(Env.getCurrentEnv().getNodeName());
+                result.setEditLogPort(Env.getCurrentEnv().getSelfNode().getPort());
                 if (exeEnv.getDiskInfos() != null) {
                     result.setDiskInfos(FeDiskInfo.toThrifts(exeEnv.getDiskInfos()));
                 }
@@ -5714,6 +5734,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         try {
             TGetBackendMetaResult result = new TGetBackendMetaResult();
             result.setStatus(new TStatus(TStatusCode.OK));
+            result.setClusterId(Env.getCurrentEnv().getClusterId());
 
             final SystemInfoService systemInfoService = Env.getCurrentSystemInfo();
             List<Backend> backends = systemInfoService.getAllBackendsByAllCluster().values().asList();

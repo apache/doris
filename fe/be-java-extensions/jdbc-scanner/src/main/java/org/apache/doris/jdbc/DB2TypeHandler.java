@@ -19,8 +19,6 @@ package org.apache.doris.jdbc;
 
 import org.apache.doris.jni.spi.vec.ColumnType;
 
-import com.zaxxer.hikari.HikariDataSource;
-
 import java.math.BigDecimal;
 import java.sql.Date;
 import java.sql.ResultSet;
@@ -73,7 +71,7 @@ public class DB2TypeHandler extends DefaultTypeHandler {
     }
 
     @Override
-    public void setValidationQuery(HikariDataSource ds) {
-        ds.setConnectionTestQuery("select 1 from sysibm.sysdummy1");
+    public String getValidationQuery() {
+        return "select 1 from sysibm.sysdummy1";
     }
 }

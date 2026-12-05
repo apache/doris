@@ -462,6 +462,8 @@ public class PointQueryExecutor implements CoordInterface {
         }
         long currentTs = System.currentTimeMillis();
         if (currentTs >= timeoutTs) {
+            // The request may still be waiting for authority when its caller has already expired.
+            futureResponse.cancel(true);
             LOG.warn("fetch result timeout {}", backend.getBrpcAddress());
             status.updateStatus(TStatusCode.INTERNAL_ERROR, "query request timeout");
             return null;
@@ -484,11 +486,13 @@ public class PointQueryExecutor implements CoordInterface {
             return null;
         } catch (ExecutionException e) {
             LOG.warn("query fetch execution exception {}, addr {}", e, backend.getBrpcAddress());
-            if (e.getMessage() != null && e.getMessage().contains("time out")) {
-                // if timeout, we set error code to TIMEOUT, and it will not retry querying.
-                status.updateStatus(TStatusCode.TIMEOUT, e.getMessage());
-            } else {
-                status.updateStatus(TStatusCode.THRIFT_RPC_ERROR, e.getMessage());
+            TStatusCode code = RpcException.classifyFailure(e);
+            // Keep legacy peers' textual timeout handling after classifying typed FE failures.
+            if (code == TStatusCode.THRIFT_RPC_ERROR && e.getMessage() != null && e.getMessage().contains("time out")) {
+                code = TStatusCode.TIMEOUT;
+            }
+            status.updateStatus(code, e.getMessage());
+            if (code == TStatusCode.THRIFT_RPC_ERROR) {
                 SimpleScheduler.addToBlacklist(backend.getId(), e.getMessage());
             }
             return null;
