@@ -19,23 +19,51 @@ package org.apache.doris.udf;
 
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.security.AccessController;
+import java.security.CodeSource;
+import java.security.PermissionCollection;
+import java.security.PrivilegedAction;
+import java.util.Arrays;
 
 /**
- * A user function's own jars, with {@link UdfContractClassLoader} behind them.
+ * Loads self-contained user jars, with {@link UdfContractClassLoader} providing shared API types.
  *
- * <p>Ordinary {@link URLClassLoader} behaviour plus one thing: the class that could not be found
- * anywhere is reported with what the search covered. This is the loader that has to say it -
+ * <p>User permissions come from the BE's local configuration. Lazy dependency resolution uses
+ * those permissions plus the loader's own bootstrap permissions, rather than the executor's full
+ * privileges.
+ *
+ * <p>A class that could not be found anywhere is reported with what the search covered. This is the
+ * loader that has to say it -
  * {@code ClassLoader.loadClass} discards whatever the parent threw and reports its own miss, so a
  * message attached further up never reaches anyone.
  */
+@SuppressWarnings("removal")
 final class UserFunctionClassLoader extends URLClassLoader {
 
     static {
         registerAsParallelCapable();
     }
 
-    UserFunctionClassLoader(URL[] urls, ClassLoader contract) {
+    private final PermissionCollection userPermissions;
+
+    private UserFunctionClassLoader(URL[] urls, ClassLoader contract, PermissionCollection userPermissions) {
         super(urls, contract);
+        this.userPermissions = userPermissions;
+    }
+
+    static UserFunctionClassLoader create(URL[] urls, ClassLoader contract) {
+        UdfSecurity.initialize();
+        PermissionCollection permissions = UdfSecurity.functionPermissions(urls);
+        return AccessController.doPrivileged(
+                (PrivilegedAction<UserFunctionClassLoader>) () ->
+                        new UserFunctionClassLoader(urls, contract, permissions),
+                UdfSecurity.loaderContext(urls, permissions));
+    }
+
+    @Override
+    protected PermissionCollection getPermissions(CodeSource source) {
+        // Do not inherit URLClassLoader's automatic file/socket grants or java.policy grants.
+        return userPermissions;
     }
 
     @Override
@@ -43,10 +71,10 @@ final class UserFunctionClassLoader extends URLClassLoader {
         try {
             return super.findClass(name);
         } catch (ClassNotFoundException e) {
-            throw new ClassNotFoundException(name + ". A Java function runs in isolation: it sees the"
-                    + " JDK, the jar it was created from, and the Hive UDF and joda date classes Doris"
-                    + " publishes, and nothing else Doris happens to ship. Bundle this class into that"
-                    + " jar.", e);
+            throw new ClassNotFoundException("Cannot load Java UDF class or dependency [" + name + "] from "
+                    + Arrays.toString(getURLs()) + ". Bundle this class into that jar. "
+                    + "Include required third-party dependencies. Doris provides only the JDK, "
+                    + "shared Hive UDF APIs, Joda types and ReflectASM accessor bases.", e);
         }
     }
 }

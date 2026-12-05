@@ -20,38 +20,20 @@ package org.apache.doris.udf;
 import java.util.Objects;
 
 /**
- * The parent classloader of every user function, exposing the JDK plus exactly two things out of
- * this plugin.
+ * Exposes the JDK and the shared Hive/Joda API types and ReflectASM accessor bases to user functions.
  *
- * <h2>Why a user function does not simply see the plugin</h2>
+ * <p>Each user jar must bundle its own third-party dependencies, such as Jackson, Gson and Hutool.
+ * They must not resolve against unrelated Doris plugin or system libraries.
  *
- * <p>A user function is code Doris did not write, and it should depend on nothing Doris happens to
- * ship. Before plugins, it was loaded against BE's whole system classpath and could reach guava,
- * jackson, netty, hadoop and everything else two fat jars dragged along - not by design, but
- * because they were there. Every one of those became a compatibility surface nobody chose, and the
- * versions on it changed whenever an unrelated dependency did.
- *
- * <p>So the rule is that a user function ships what it uses. What it cannot ship is the handful of
- * classes that have to be <em>the same class object</em> on both sides:
- *
- * <ul>
- *   <li>{@code org.joda.time.LocalDate}, {@code DateTime} and {@code LocalDateTime}, because
- *       {@code Type.DATE_SUPPORTED_JAVA_TYPE} and its siblings are sets of {@code Class} objects
- *       and a function's declared parameter type is matched against them by identity. A second
- *       copy of joda does not match, and the function is rejected as having no usable
- *       {@code evaluate}.</li>
- *   <li>{@code org.apache.hadoop.hive.ql.exec.UDF} and the classes that load with it, which a user
- *       function may extend. Nothing in this plugin refers to them; they are here so that such a
- *       function links.</li>
- * </ul>
- *
- * <p>Everything else resolves against the JDK or against the user's own jar, and a name that is in
- * neither fails here rather than binding to whatever BE happens to have.
+ * <p>Hive UDF base classes and Joda date types are shared because the framework and user code must
+ * agree on their class identity. In particular, the supported Joda parameter/return types are
+ * matched as Class objects, so a private copy would not match the framework's types.
  */
 public final class UdfContractClassLoader extends ClassLoader {
 
     /**
-     * The only names delegated into the plugin. Prefixes rather than exact names because the Hive
+     * API packages delegated into the plugin, alongside the exact ReflectASM bases below.
+     * Prefixes rather than exact names because the Hive
      * UDF base class drags a small closure with it and joda's date classes reference the rest of
      * joda; listing the leaves would break on the first library upgrade.
      */
@@ -113,6 +95,15 @@ public final class UdfContractClassLoader extends ClassLoader {
     }
 
     static boolean isContractClass(String name) {
+        // ReflectASM may define its generated accessor directly in the user loader when BE's
+        // java.lang module opening is present. Its base must retain the executor's identity,
+        // even if a user fat JAR bundles another ReflectASM copy.
+        if (name.equals("com.esotericsoftware.reflectasm.MethodAccess")
+                || name.equals("com.esotericsoftware.reflectasm.FieldAccess")
+                || name.equals("com.esotericsoftware.reflectasm.ConstructorAccess")
+                || name.equals("com.esotericsoftware.reflectasm.PublicConstructorAccess")) {
+            return true;
+        }
         for (String prefix : CONTRACT_PREFIXES) {
             if (name.startsWith(prefix)) {
                 return true;

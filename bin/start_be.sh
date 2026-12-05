@@ -596,6 +596,9 @@ add_java_opt_if_missing "-Djol.skipHotspotSAAttach=true"
 add_java_opt_if_missing "-Djavax.security.auth.useSubjectCredsOnly=false"
 add_java_opt_if_missing "-Dsun.security.krb5.debug=true"
 add_java_opt_if_missing "-Dfile.encoding=UTF-8"
+# UDF resource checks must not make JDK 17 replace common-pool workers with innocuous workers,
+# which cannot install the context classloaders that JNI scanner plugins require.
+add_java_opt_if_missing "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=org.apache.doris.jni.bootstrap.DorisForkJoinWorkerThreadFactory"
 add_java_opt_if_missing "--add-opens=java.base/java.lang=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED"
 add_java_opt_if_missing "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED"
