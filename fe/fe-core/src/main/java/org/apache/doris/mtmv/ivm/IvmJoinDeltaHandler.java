@@ -127,30 +127,16 @@ class IvmJoinDeltaHandler {
         // pre-snapshot branch's delta child first so sequence numbers are assigned in the exact
         // order required by both detail (MOW) and aggregate MVs. Outer joins depend on fixed
         // pre/post pairing and stay on the default orientation.
-        boolean putPostSnapshotOnRight = !join.getJoinType().isOuterJoin()
-                && rewriteState.preferPostSnapshotOnRight(join.left(), join.right());
+        int firstChildIndex = (!join.getJoinType().isOuterJoin()
+                && rewriteState.preferPostSnapshotOnRight(join.left(), join.right())) ? 1 : 0;
         List<IvmDeltaRewriteResult> contributions = Lists.newArrayListWithExpectedSize(2);
-        if (putPostSnapshotOnRight) {
-            Optional<IvmDeltaRewriteResult> rightDelta = join.right().accept(visitor, context);
-            if (rightDelta.isPresent()) {
-                contributions.add(rewriteJoinContribution(join, false,
-                        rebindDeltaToSource(join.right(), rightDelta.get()), rewriteState, true));
-            }
-            Optional<IvmDeltaRewriteResult> leftDelta = join.left().accept(visitor, context);
-            if (leftDelta.isPresent()) {
-                contributions.add(rewriteJoinContribution(join, true,
-                        rebindDeltaToSource(join.left(), leftDelta.get()), rewriteState, false));
-            }
-        } else {
-            Optional<IvmDeltaRewriteResult> leftDelta = join.left().accept(visitor, context);
-            if (leftDelta.isPresent()) {
-                contributions.add(rewriteJoinContribution(join, true,
-                        rebindDeltaToSource(join.left(), leftDelta.get()), rewriteState, true));
-            }
-            Optional<IvmDeltaRewriteResult> rightDelta = join.right().accept(visitor, context);
-            if (rightDelta.isPresent()) {
-                contributions.add(rewriteJoinContribution(join, false,
-                        rebindDeltaToSource(join.right(), rightDelta.get()), rewriteState, false));
+        for (int deltaChildIndex : new int[] {firstChildIndex, 1 - firstChildIndex}) {
+            Plan deltaSource = join.child(deltaChildIndex);
+            Optional<IvmDeltaRewriteResult> childDelta = deltaSource.accept(visitor, context);
+            if (childDelta.isPresent()) {
+                contributions.add(rewriteJoinContribution(join, deltaChildIndex == 0,
+                        rebindDeltaToSource(deltaSource, childDelta.get()), rewriteState,
+                        deltaChildIndex == firstChildIndex));
             }
         }
         return helper.combineDeltaResults(contributions, join.getOutput());
