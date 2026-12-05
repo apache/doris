@@ -115,6 +115,10 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
     _analyzer_ctx->char_filter_map = std::move(config.char_filter_map);
     _analyzer_ctx->analyzer = _analyzer;
     _analyzer_ctx->analyzer_provider = _analyzer_provider;
+
+    // SniiIndexColumnWriter::add_array_values leaves one empty position after each element.
+    _snii_analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>(*_analyzer_ctx);
+    _snii_analyzer_ctx->array_element_position_gap = 1;
 }
 
 VMatchPredicate::~VMatchPredicate() = default;
@@ -291,8 +295,16 @@ Status VMatchPredicate::execute_column_impl(VExprContext* context, const Block* 
     // prepare a column to save result
     temp_block.insert({nullptr, _data_type, _expr_name});
 
-    RETURN_IF_ERROR(_function->execute(context->fn_context(_fn_context_index), temp_block,
-                                       arguments, num_columns_without_result, temp_block.rows()));
+    // Rows match as the index of their tablet would, inside the segment and in the scanner alike.
+    // Above the scanner the tablet is unknown, and the rows keep the CLucene element spacing.
+    auto* fn_context = context->fn_context(_fn_context_index);
+    const bool snii_rows =
+            context->inverted_index_storage_format() == InvertedIndexStorageFormatPB::SNII;
+    fn_context->set_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL,
+                                   snii_rows ? _snii_analyzer_ctx : _analyzer_ctx);
+
+    RETURN_IF_ERROR(_function->execute(fn_context, temp_block, arguments,
+                                       num_columns_without_result, temp_block.rows()));
     result_column = temp_block.get_by_position(num_columns_without_result).column;
     DCHECK_EQ(result_column->size(), count);
     return Status::OK();

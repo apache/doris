@@ -169,6 +169,8 @@ protected:
 
     Status _do_projections(Block* origin_block, Block* output_block);
 
+    void _set_inverted_index_storage_format(const VExprContextSPtrs& ctxs) const;
+
 private:
     void _start_scan_cpu_timer() {
         _cpu_watch.reset();
@@ -283,6 +285,9 @@ protected:
     VExprContextSPtrs _projections;
     // Used in common subexpression elimination to compute intermediate results.
     std::vector<VExprContextSPtrs> _intermediate_projections;
+    // Inverted index storage format of the tablet this scanner reads; unset when it reads none.
+    // The conjuncts and projections carry it so that MATCH matches as the index does.
+    std::optional<InvertedIndexStorageFormatPB> _inverted_index_storage_format;
     Block _origin_block;
     Block _padding_block;
 

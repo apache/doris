@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -264,6 +265,16 @@ public:
 
     std::shared_ptr<IndexExecContext> get_index_context() const { return _index_context; }
 
+    // Inverted index storage format of the tablet whose rows this context evaluates. The OLAP
+    // scanner, the segment iterator, and short-circuit point queries set it; it stays unset where
+    // rows can come from several tablets. A clone does not keep it.
+    void set_inverted_index_storage_format(InvertedIndexStorageFormatPB format) {
+        _inverted_index_storage_format = format;
+    }
+    std::optional<InvertedIndexStorageFormatPB> inverted_index_storage_format() const {
+        return _inverted_index_storage_format;
+    }
+
     LambdaExecutionContext& lambda_execution_context();
 
     /// Creates a FunctionContext, and returns the index that's passed to fn_context() to
@@ -427,6 +438,7 @@ private:
     int _depth_num = 0;
 
     std::shared_ptr<IndexExecContext> _index_context;
+    std::optional<InvertedIndexStorageFormatPB> _inverted_index_storage_format;
     size_t _memory_usage = 0;
 
     segment_v2::AnnRangeSearchRuntime _ann_range_search_runtime;

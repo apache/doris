@@ -24,6 +24,8 @@
 #include "core/data_type/data_type_number.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
+#include "runtime/descriptors.h"
+#include "runtime/runtime_state.h"
 #include "storage/olap_common.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
@@ -33,9 +35,11 @@
 namespace doris::segment_v2 {
 namespace {
 
-TabletSchemaSPtr make_tablet_schema() {
+TabletSchemaSPtr make_tablet_schema(
+        InvertedIndexStorageFormatPB index_format = InvertedIndexStorageFormatPB::V2) {
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    schema_pb.set_inverted_index_storage_format(index_format);
     auto* column = schema_pb.add_column();
     column->set_unique_id(0);
     column->set_name("virtual_column");
@@ -72,6 +76,35 @@ TEST(SegmentIteratorVirtualColumnTest, MaterializationExpandsConstNullableResult
     ASSERT_NE(nullable, nullptr);
     EXPECT_EQ(nullable->size(), 4);
     EXPECT_TRUE(nullable->only_null());
+}
+
+// The iterator evaluates its pushed-down and virtual column expressions on the rows of its
+// segment, so their contexts carry the segment's index format, which MATCH by rows follows.
+TEST(SegmentIteratorVirtualColumnTest, ExprContextsCarryTheSegmentIndexFormat) {
+    auto tablet_schema = make_tablet_schema(InvertedIndexStorageFormatPB::SNII);
+    auto segment = std::make_shared<Segment>(0, RowsetId(), tablet_schema, InvertedIndexFileInfo());
+    auto read_schema = std::make_shared<::doris::ReadSchema>(tablet_schema->columns());
+    RuntimeState state;
+    auto make_ctx = [&state]() {
+        auto type = std::make_shared<DataTypeNullable>(std::make_shared<DataTypeFloat64>());
+        auto ctx = std::make_shared<VExprContext>(std::make_shared<VLiteral>(type, Field()));
+        EXPECT_TRUE(ctx->prepare(&state, RowDescriptor {}).ok());
+        EXPECT_TRUE(ctx->open(&state).ok());
+        return ctx;
+    };
+    OlapReaderStatistics stats;
+    StorageReadOptions read_options(stats);
+    read_options.runtime_state = &state;
+    read_options.common_expr_ctxs_push_down = {make_ctx()};
+    SegmentIterator iterator(segment, read_schema, read_options);
+    iterator._virtual_column_exprs[0] = make_ctx();
+
+    ASSERT_TRUE(iterator._construct_compound_expr_context().ok());
+    ASSERT_EQ(iterator._common_expr_ctxs_push_down.size(), 1);
+    EXPECT_EQ(iterator._common_expr_ctxs_push_down.front()->inverted_index_storage_format(),
+              InvertedIndexStorageFormatPB::SNII);
+    EXPECT_EQ(iterator._virtual_column_exprs[0]->inverted_index_storage_format(),
+              InvertedIndexStorageFormatPB::SNII);
 }
 
 } // namespace doris::segment_v2

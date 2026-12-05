@@ -26,9 +26,15 @@
 #include <thread>
 
 #include "common/object_pool.h"
+#include "core/column/column_array.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "exec/operator/meta_scan_operator.h"
 #include "exec/operator/mock_scan_operator.h"
 #include "exec/operator/olap_scan_operator.h"
@@ -44,6 +50,9 @@
 #include "exec/scan/scanner_scheduler.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vliteral.h"
+#include "exprs/vmatch_predicate.h"
+#include "exprs/vslot_ref.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "storage/iterator/block_reader.h"
@@ -101,8 +110,9 @@ private:
 
 class FakeTablet final : public BaseTablet {
 public:
-    FakeTablet(int64_t partition_id, int64_t tablet_id)
-            : BaseTablet(create_meta(partition_id, tablet_id)) {}
+    FakeTablet(int64_t partition_id, int64_t tablet_id,
+               InvertedIndexStorageFormatPB index_format = InvertedIndexStorageFormatPB::V1)
+            : BaseTablet(create_meta(partition_id, tablet_id, index_format)) {}
 
     std::string tablet_path() const override { return ""; }
 
@@ -145,8 +155,11 @@ public:
     size_t tablet_footprint() override { return 0; }
 
 private:
-    static TabletMetaSharedPtr create_meta(int64_t partition_id, int64_t tablet_id) {
-        auto meta = std::make_shared<TabletMeta>(std::make_shared<TabletSchema>());
+    static TabletMetaSharedPtr create_meta(int64_t partition_id, int64_t tablet_id,
+                                           InvertedIndexStorageFormatPB index_format) {
+        auto schema = std::make_shared<TabletSchema>();
+        schema->_inverted_index_storage_format = index_format;
+        auto meta = std::make_shared<TabletMeta>(schema);
         meta->_partition_id = partition_id;
         meta->_tablet_id = tablet_id;
         return meta;
@@ -512,6 +525,59 @@ TEST_F(ScannerLateArrivalRfTest, applied_rf_num_advances_after_late_arrival) {
     ASSERT_TRUE(scanner->try_append_late_arrival_runtime_filter().ok());
     ASSERT_EQ(scanner->_applied_rf_num, 2);
     ASSERT_TRUE(scanner->_conjuncts.empty());
+}
+
+// A late runtime filter makes the scanner clone its conjuncts again. They keep the index format
+// of its tablet, so MATCH among them keeps matching as the index does.
+TEST_F(ScannerLateArrivalRfTest, late_arrival_conjuncts_keep_tablet_index_format) {
+    std::vector<TRuntimeFilterDesc> rf_descs = {
+            TRuntimeFilterDescBuilder().add_planId_to_target_expr(0).build()};
+
+    SlotDescriptor slot_desc;
+    slot_desc._type = DataTypeFactory::instance().create_data_type(PrimitiveType::TYPE_INT, false);
+    TupleDescriptor tuple_desc;
+    tuple_desc.add_slot(&slot_desc);
+    RowDescriptor row_desc;
+    _tbl._slot_desc_map[0] = &slot_desc;
+    const_cast<std::vector<TupleDescriptor*>&>(row_desc._tuple_desc_map).push_back(&tuple_desc);
+
+    auto op = std::make_shared<MockScanOperatorX>();
+    op->_runtime_filter_descs = rf_descs;
+    op->_row_descriptor = row_desc;
+    auto local_state = std::make_shared<MockScanLocalState>(_runtime_states[0].get(), op.get());
+    std::vector<std::shared_ptr<Dependency>> rf_dependencies;
+    ASSERT_TRUE(local_state->_helper.init(_runtime_states[0].get(), true, 0, 0, rf_dependencies, "")
+                        .ok());
+
+    // A conjunct from the SQL, which the scanner clones again when the filter arrives.
+    size_t cost_calls = 0;
+    auto conjunct =
+            VExprContext::create_shared(std::make_shared<CountingScanConjunct>(1.0, cost_calls));
+    ASSERT_TRUE(conjunct->prepare(_runtime_states[0].get(), row_desc).ok());
+    ASSERT_TRUE(conjunct->open(_runtime_states[0].get()).ok());
+    local_state->_conjuncts.push_back(conjunct);
+
+    auto scanner = std::make_unique<TestScanner>(_runtime_states[0].get(), local_state.get(),
+                                                 -1 /*limit*/, &_profile);
+    scanner->_inverted_index_storage_format = InvertedIndexStorageFormatPB::SNII;
+    ASSERT_TRUE(scanner->init(_runtime_states[0].get(), local_state->_conjuncts).ok());
+    ASSERT_EQ(scanner->_conjuncts.size(), 1);
+    const auto initial_conjunct = scanner->_conjuncts.front();
+    EXPECT_EQ(initial_conjunct->inverted_index_storage_format(),
+              InvertedIndexStorageFormatPB::SNII);
+
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), rf_descs.data(), &producer).ok());
+    producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    local_state->_helper._consumers[0]->signal(producer.get());
+
+    ASSERT_TRUE(scanner->try_append_late_arrival_runtime_filter().ok());
+    ASSERT_EQ(scanner->_applied_rf_num, 1);
+    ASSERT_FALSE(scanner->_conjuncts.empty());
+    EXPECT_NE(scanner->_conjuncts.front(), initial_conjunct);
+    for (const auto& ctx : scanner->_conjuncts) {
+        EXPECT_EQ(ctx->inverted_index_storage_format(), InvertedIndexStorageFormatPB::SNII);
+    }
 }
 
 TEST_F(ScannerLateArrivalRfTest, bucket_pruning_after_probe_tasks_start) {
@@ -973,6 +1039,112 @@ TEST_F(ScannerLateArrivalRfTest, olap_scanner_releases_resources_before_open) {
     EXPECT_TRUE(prepared_scanner->_tablet_reader_params.rs_splits.empty());
     EXPECT_EQ(prepared_scanner->_tablet_reader_params.tablet, nullptr);
     prepared_scanner->update_realtime_counters();
+}
+
+namespace {
+
+// MATCH_PHRASE 'hello world' on slot 0, an ARRAY<STRING> column with an english index.
+VExprContextSPtr make_array_match_phrase_ctx(RuntimeState* state, const DataTypePtr& array_type) {
+    const DataTypePtr string_type = std::make_shared<DataTypeString>();
+    TMatchPredicate match_predicate;
+    match_predicate.__set_parser_type("english");
+    match_predicate.__set_parser_mode("");
+    TFunctionName name;
+    name.__set_function_name("match_phrase");
+    TFunction function;
+    function.__set_name(name);
+    function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+    function.__set_arg_types({array_type->to_thrift(), string_type->to_thrift()});
+    function.__set_ret_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    function.__set_has_var_args(false);
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_PRED);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_num_children(2);
+    node.__set_match_predicate(match_predicate);
+    node.__set_fn(function);
+    node.__set_is_nullable(false);
+
+    auto predicate = VMatchPredicate::create_shared(node);
+    predicate->add_child(VSlotRef::create_shared(0, 0, 0, array_type, "arr"));
+    predicate->add_child(
+            VLiteral::create_shared(string_type, Field::create_field<TYPE_STRING>("hello world")));
+    auto ctx = VExprContext::create_shared(predicate);
+    EXPECT_TRUE(ctx->prepare(state, RowDescriptor {}).ok());
+    EXPECT_TRUE(ctx->open(state).ok());
+    return ctx;
+}
+
+// Two rows: ["hello", "world"], where the phrase spans two elements, and ["hello world"].
+ColumnPtr make_hello_world_arrays() {
+    auto strings = ColumnString::create();
+    for (const std::string value : {"hello", "world", "hello world"}) {
+        strings->insert_data(value.data(), value.size());
+    }
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->get_data().push_back(2);
+    offsets->get_data().push_back(3);
+    return ColumnArray::create(
+            ColumnNullable::create(std::move(strings), ColumnUInt8::create(3, 0)),
+            std::move(offsets));
+}
+
+} // namespace
+
+// The scanner runs MATCH in its conjuncts and projections by rows, outside any segment, for
+// example NOT(arr MATCH_PHRASE ...) next to a MATCH projection that runs as a virtual column in
+// the segment. Phrases must span ARRAY elements there as the index of the tablet does: SNII leaves
+// a gap between elements, CLucene does not.
+TEST_F(ScannerLateArrivalRfTest, olap_scanner_match_follows_tablet_index_format) {
+    ObjectPool pool;
+    DescriptorTblBuilder desc_builder(&pool);
+    desc_builder.declare_tuple() << TupleDescBuilder::SlotType {std::make_shared<DataTypeInt32>(),
+                                                                "dist_col"};
+    DescriptorTbl* desc_tbl = desc_builder.build();
+    ASSERT_NE(desc_tbl, nullptr);
+    TOlapScanNode olap_scan_node;
+    olap_scan_node.__set_tuple_id(0);
+    olap_scan_node.__set_keyType(TKeysType::DUP_KEYS);
+    TPlanNode plan_node;
+    plan_node.__set_node_id(0);
+    plan_node.__set_node_type(TPlanNodeType::OLAP_SCAN_NODE);
+    plan_node.__set_num_children(0);
+    plan_node.__set_limit(-1);
+    plan_node.__set_row_tuples({0});
+    plan_node.__set_olap_scan_node(olap_scan_node);
+    auto op = std::make_shared<OlapScanOperatorX>(&pool, plan_node, 0, *desc_tbl, 1,
+                                                  TQueryCacheParam {});
+    auto* state = _runtime_states[0].get();
+    state->set_desc_tbl(desc_tbl);
+    auto local_state = OlapScanLocalState::create_shared(state, op.get());
+    RuntimeProfile profile("match by rows in scanner");
+    const DataTypePtr array_type =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeString>()));
+
+    for (const auto& [format, spans_elements] :
+         {std::pair {InvertedIndexStorageFormatPB::SNII, false},
+          std::pair {InvertedIndexStorageFormatPB::V2, true}}) {
+        SCOPED_TRACE(InvertedIndexStorageFormatPB_Name(format));
+        local_state->_projections = {make_array_match_phrase_ctx(state, array_type)};
+        OlapScanner::Params params;
+        params.state = state;
+        params.profile = &profile;
+        params.tablet = std::make_shared<FakeTablet>(1, 20, format);
+        params.version = 1;
+        params.limit = -1;
+        params.aggregation = true;
+        auto scanner = OlapScanner::create_shared(local_state.get(), std::move(params));
+        ASSERT_TRUE(scanner->init(state, {make_array_match_phrase_ctx(state, array_type)}).ok());
+
+        Block block;
+        block.insert({make_hello_world_arrays(), array_type, "arr"});
+        for (const auto& ctx : {scanner->_conjuncts.front(), scanner->_projections.front()}) {
+            ColumnPtr result;
+            ASSERT_TRUE(ctx->execute(&block, result).ok());
+            EXPECT_EQ(result->get_bool(0), spans_elements);
+            EXPECT_TRUE(result->get_bool(1));
+        }
+    }
 }
 
 // Admission does not look at the shared LIMIT, so a pending scanner is still scheduled after its

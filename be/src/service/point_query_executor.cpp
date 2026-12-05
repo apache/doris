@@ -165,7 +165,11 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
         i->clear_names();
     }
 
+    _inverted_index_storage_format = schema.get_inverted_index_storage_format();
     RETURN_IF_ERROR(VExpr::create_expr_trees(output_exprs, _output_exprs_ctxs));
+    for (const auto& expr_ctx : _output_exprs_ctxs) {
+        expr_ctx->set_inverted_index_storage_format(_inverted_index_storage_format);
+    }
     RowDescriptor row_desc(tuple_desc());
     // Prepare the exprs to run.
     RETURN_IF_ERROR(VExpr::prepare(_output_exprs_ctxs, _runtime_state.get(), row_desc));
@@ -343,11 +347,15 @@ Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
     const auto& lc_time_names = request->lc_time_names();
     _binary_row_format = request->is_binary_row();
     _tablet = DORIS_TRY(ExecEnv::get_tablet(request->tablet_id()));
-    // SET time_zone or lc_time_names can reuse the same prepared UUID, but expressions
-    // capture these settings at open (e.g. monthname changes from zh_CN to en_US).
-    // Rebuild on changes; existing requests retain their original contexts.
+    auto tablet_schema = _tablet->tablet_schema();
+    // SET time_zone or lc_time_names can reuse the same prepared UUID, and partitions created
+    // under different inverted index storage formats (e.g. V2 vs SNII) can also share it.
+    // Expressions capture timezone/locale at open and read the tablet's index format from
+    // VExprContext, so rebuild on changes while existing requests retain their original contexts.
     if (cache_handle != nullptr &&
-        cache_handle->matches_timezone_and_locale(timezone, lc_time_names)) {
+        cache_handle->matches_timezone_and_locale(timezone, lc_time_names) &&
+        cache_handle->inverted_index_storage_format() ==
+                tablet_schema->get_inverted_index_storage_format()) {
         _reusable = cache_handle;
         _profile_metrics.hit_lookup_cache = true;
     } else {
@@ -391,7 +399,7 @@ Status PointQueryExecutor::init(const PTabletKeyLookupRequest* request,
                     &t_query_options));
         }
         RETURN_IF_ERROR(reusable_ptr->init(t_desc_tbl, t_output_exprs.exprs, t_query_options,
-                                           timezone, lc_time_names, *_tablet->tablet_schema(), 1));
+                                           timezone, lc_time_names, *tablet_schema, 1));
         if (uuid != 0) {
             LookupConnectionCache::instance()->add(uuid, reusable_ptr);
         }

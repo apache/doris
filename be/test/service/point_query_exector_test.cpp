@@ -17,6 +17,9 @@
 
 #include <gen_cpp/AgentService_types.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/Exprs_types.h>
+#include <gen_cpp/Opcodes_types.h>
+#include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest.h>
@@ -32,10 +35,15 @@
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_string.h"
 #include "core/field.h"
 #include "cpp/sync_point.h"
 #include "exprs/vexpr.h"
+#include "exprs/vexpr_context.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/descriptor_helper.h"
@@ -54,6 +62,7 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "util/thrift_util.h"
@@ -1051,5 +1060,440 @@ TEST_P(PointQuerySegmentReuseTest, PartialRowStoreFiltersDeleteSign) {
 }
 
 INSTANTIATE_TEST_SUITE_P(SegmentLayouts, PointQuerySegmentReuseTest, testing::Bool());
+
+namespace {
+
+TFunction make_builtin_fn(const std::string& name, std::vector<TTypeDesc> arg_types,
+                          const TTypeDesc& ret_type, bool has_var_args = false) {
+    TFunctionName fn_name;
+    fn_name.__set_function_name(name);
+    TFunction fn;
+    fn.__set_name(fn_name);
+    fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
+    fn.__set_arg_types(std::move(arg_types));
+    fn.__set_ret_type(ret_type);
+    fn.__set_has_var_args(has_var_args);
+    return fn;
+}
+
+TExprNode make_string_literal_node(const TTypeDesc& string_thrift, const std::string& value) {
+    TStringLiteral str_lit;
+    str_lit.__set_value(value);
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::STRING_LITERAL);
+    node.__set_type(string_thrift);
+    node.__set_is_nullable(false);
+    node.__set_num_children(0);
+    node.__set_string_literal(str_lit);
+    return node;
+}
+
+// Builds NOT(array(s, 'world') MATCH_PHRASE 'hello world') with an English index analyzer on s.
+TExpr make_not_computed_array_match_phrase_texpr(TSlotId string_slot_id) {
+    const DataTypePtr string_type = std::make_shared<DataTypeString>();
+    const DataTypePtr array_type = std::make_shared<DataTypeArray>(make_nullable(string_type));
+    const TTypeDesc bool_type = create_type_desc(PrimitiveType::TYPE_BOOLEAN);
+    const TTypeDesc string_thrift = string_type->to_thrift();
+    const TTypeDesc array_thrift = array_type->to_thrift();
+
+    TExpr expr;
+    // 0: NOT(...)
+    TExprNode not_node;
+    not_node.__set_node_type(TExprNodeType::COMPOUND_PRED);
+    not_node.__set_opcode(TExprOpcode::COMPOUND_NOT);
+    not_node.__set_type(bool_type);
+    not_node.__set_is_nullable(false);
+    not_node.__set_num_children(1);
+    not_node.__set_fn(make_builtin_fn("not", {bool_type}, bool_type));
+    expr.nodes.push_back(not_node);
+
+    // 1: array(s, 'world') MATCH_PHRASE 'hello world'
+    TMatchPredicate match_pred;
+    match_pred.__set_parser_type("english");
+    match_pred.__set_parser_mode("");
+    TExprNode match_node;
+    match_node.__set_node_type(TExprNodeType::MATCH_PRED);
+    match_node.__set_type(bool_type);
+    match_node.__set_is_nullable(false);
+    match_node.__set_num_children(2);
+    match_node.__set_match_predicate(match_pred);
+    match_node.__set_fn(make_builtin_fn("match_phrase", {array_thrift, string_thrift}, bool_type));
+    expr.nodes.push_back(match_node);
+
+    // 2: array(s, 'world')
+    TExprNode array_node;
+    array_node.__set_node_type(TExprNodeType::FUNCTION_CALL);
+    array_node.__set_type(array_thrift);
+    array_node.__set_is_nullable(false);
+    array_node.__set_num_children(2);
+    array_node.__set_fn(
+            make_builtin_fn("array", {string_thrift, string_thrift}, array_thrift, true));
+    expr.nodes.push_back(array_node);
+
+    // 3: slot s
+    TSlotRef slot_ref;
+    slot_ref.__set_slot_id(string_slot_id);
+    slot_ref.__set_tuple_id(0);
+    TExprNode slot_node;
+    slot_node.__set_node_type(TExprNodeType::SLOT_REF);
+    slot_node.__set_type(string_thrift);
+    slot_node.__set_is_nullable(false);
+    slot_node.__set_num_children(0);
+    slot_node.__set_slot_ref(slot_ref);
+    expr.nodes.push_back(slot_node);
+
+    // 4..5: literals 'world' and 'hello world'
+    expr.nodes.push_back(make_string_literal_node(string_thrift, "world"));
+    expr.nodes.push_back(make_string_literal_node(string_thrift, "hello world"));
+    return expr;
+}
+
+TDescriptorTable make_point_query_match_desc_tbl() {
+    TDescriptorTableBuilder dtb;
+    TTupleDescriptorBuilder tuple_builder;
+    auto key_slot = TSlotDescriptorBuilder()
+                            .type(TYPE_INT)
+                            .column_name("k")
+                            .column_pos(0)
+                            .nullable(false)
+                            .build();
+    key_slot.__set_col_unique_id(0);
+    auto str_slot = TSlotDescriptorBuilder()
+                            .string_type(65533)
+                            .column_name("s")
+                            .column_pos(1)
+                            .nullable(false)
+                            .build();
+    str_slot.__set_col_unique_id(1);
+    auto delete_slot = TSlotDescriptorBuilder()
+                               .type(TYPE_TINYINT)
+                               .column_name(DELETE_SIGN)
+                               .column_pos(2)
+                               .nullable(false)
+                               .build();
+    delete_slot.__set_col_unique_id(2);
+    tuple_builder.add_slot(key_slot);
+    tuple_builder.add_slot(str_slot);
+    tuple_builder.add_slot(delete_slot);
+    tuple_builder.build(&dtb);
+    return dtb.desc_tbl();
+}
+
+TabletMetaSharedPtr make_point_query_match_tablet_meta(int64_t tablet_id,
+                                                       InvertedIndexStorageFormatPB format) {
+    TabletMetaPB meta_pb;
+    meta_pb.set_tablet_id(tablet_id);
+    meta_pb.set_enable_unique_key_merge_on_write(true);
+    meta_pb.set_tablet_state(PB_RUNNING);
+    auto* schema_pb = meta_pb.mutable_schema();
+    schema_pb->set_keys_type(UNIQUE_KEYS);
+    schema_pb->set_num_short_key_columns(1);
+    schema_pb->set_num_rows_per_row_block(1024);
+    schema_pb->set_next_column_unique_id(4);
+    schema_pb->set_delete_sign_idx(2);
+    schema_pb->set_store_row_column(true);
+    schema_pb->set_inverted_index_storage_format(format);
+    auto add_column = [&](int uid, const std::string& name, const std::string& type, int length) {
+        auto* column = schema_pb->add_column();
+        column->set_unique_id(uid);
+        column->set_name(name);
+        column->set_type(type);
+        column->set_length(length);
+        column->set_index_length(type == "STRING" ? 20 : length);
+        column->set_is_key(uid == 0);
+        column->set_is_nullable(false);
+        column->set_aggregation("NONE");
+    };
+    add_column(0, "k", "INT", 4);
+    add_column(1, "s", "STRING", 65533);
+    add_column(2, DELETE_SIGN, "TINYINT", 1);
+    add_column(3, BeConsts::ROW_STORE_COL, "STRING", 2147483643);
+    auto meta = std::make_shared<TabletMeta>();
+    meta->init_from_pb(meta_pb);
+    return meta;
+}
+
+} // namespace
+
+// Reusable::init builds the output VExprContexts that PointQueryExecutor::_output_data evaluates.
+// Carrying the tablet's inverted index storage format lets row-evaluated MATCH expressions such as
+// NOT(array(s, 'world') MATCH_PHRASE 'hello world') apply SNII's element gap as normal scans do.
+TEST(ReusableTest, OutputExprsFollowTabletInvertedIndexFormat) {
+    const TDescriptorTable desc_tbl = make_point_query_match_desc_tbl();
+    const std::vector<TExpr> output_exprs {
+            make_not_computed_array_match_phrase_texpr(desc_tbl.slotDescriptors[1].id)};
+
+    for (const auto& [format, expected_not_cross_element] :
+         {std::pair {InvertedIndexStorageFormatPB::SNII, true},
+          std::pair {InvertedIndexStorageFormatPB::V2, false}}) {
+        SCOPED_TRACE(InvertedIndexStorageFormatPB_Name(format));
+        const auto meta = make_point_query_match_tablet_meta(990001, format);
+        Reusable reusable;
+        ASSERT_EQ(Status::OK(), reusable.init(desc_tbl, output_exprs, TQueryOptions {}, "+08:00",
+                                              "", *meta->tablet_schema(), 1));
+        ASSERT_EQ(reusable.output_exprs().size(), 1);
+        EXPECT_EQ(reusable.output_exprs().front()->inverted_index_storage_format(), format);
+
+        auto input_block = reusable.get_block();
+        {
+            auto guard = input_block->mutate_columns_scoped();
+            auto& cols = guard.mutable_columns();
+            // Row 0: s='hello' -> array('hello', 'world') spans two elements.
+            cols[0]->insert(Field::create_field<TYPE_INT>(1));
+            cols[1]->insert(Field::create_field<TYPE_STRING>("hello"));
+            cols[2]->insert(Field::create_field<TYPE_TINYINT>(0));
+            // Row 1: s='hello world' -> phrase matches inside the first element on both formats.
+            cols[0]->insert(Field::create_field<TYPE_INT>(2));
+            cols[1]->insert(Field::create_field<TYPE_STRING>("hello world"));
+            cols[2]->insert(Field::create_field<TYPE_TINYINT>(0));
+        }
+
+        Block output_block;
+        ASSERT_EQ(Status::OK(), VExprContext::get_output_block_after_execute_exprs(
+                                        reusable.output_exprs(), *input_block, &output_block));
+        ASSERT_EQ(output_block.rows(), 2);
+        EXPECT_EQ(output_block.get_by_position(0).column->get_bool(0), expected_not_cross_element);
+        EXPECT_FALSE(output_block.get_by_position(0).column->get_bool(1));
+        reusable.return_block(input_block);
+    }
+}
+
+class PointQueryIndexFormatTest : public testing::Test {
+protected:
+    void SetUp() override {
+        _saved_disable_row_cache = config::disable_storage_row_cache;
+        config::disable_storage_row_cache = true;
+        auto* env = ExecEnv::GetInstance();
+        _saved_cache_manager = env->get_cache_manager();
+        _cache_manager.reset(CacheManager::create_global_instance());
+        env->set_cache_manager(_cache_manager.get());
+        _saved_row_cache = env->get_row_cache();
+        _saved_segment_loader = env->segment_loader();
+        _saved_lookup_cache = env->get_lookup_connection_cache();
+        _saved_storage_engine = std::move(env->_storage_engine);
+        _row_cache.reset(new RowCache(1024 * 1024, 1));
+        _segment_loader = std::make_unique<SegmentLoader>(64 * 1024 * 1024, 1024);
+        _lookup_cache.reset(new LookupConnectionCache(1024));
+        env->_row_cache = _row_cache.get();
+        env->set_segment_loader(_segment_loader.get());
+        env->_lookup_connection_cache = _lookup_cache.get();
+        EngineOptions options;
+        options.backend_uid = UniqueId::gen_uid();
+        auto engine = std::make_unique<StorageEngine>(options);
+        _engine = engine.get();
+        env->set_storage_engine(std::move(engine));
+        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(kTestDir).ok());
+    }
+
+    void TearDown() override {
+        for (const auto& rowset : _rowsets) {
+            SegmentLoader::instance()->erase_segments(*rowset->rowset_meta());
+        }
+        _rowsets.clear();
+        _v2_tablet.reset();
+        _snii_tablet.reset();
+        auto* env = ExecEnv::GetInstance();
+        env->_storage_engine = std::move(_saved_storage_engine);
+        _engine = nullptr;
+        env->_lookup_connection_cache = _saved_lookup_cache;
+        env->_row_cache = _saved_row_cache;
+        env->set_segment_loader(_saved_segment_loader);
+        _lookup_cache.reset();
+        _row_cache.reset();
+        _segment_loader.reset();
+        env->set_cache_manager(_saved_cache_manager);
+        _cache_manager.reset();
+        config::disable_storage_row_cache = _saved_disable_row_cache;
+        EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
+    }
+
+    Status create_and_seed_tablet(int64_t tablet_id, InvertedIndexStorageFormatPB format,
+                                  TabletSharedPtr* out_tablet) {
+        auto meta = make_point_query_match_tablet_meta(tablet_id, format);
+        auto tablet = std::make_shared<Tablet>(*_engine, meta, nullptr);
+        const std::string tablet_dir = std::string(kTestDir) + "/" + std::to_string(tablet_id);
+        RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tablet_dir));
+
+        RowsetWriterContext context;
+        context.rowset_id = _engine->next_rowset_id();
+        context.tablet_id = tablet_id;
+        context.tablet_schema = tablet->tablet_schema();
+        context.tablet_path = tablet_dir;
+        context.rowset_state = VISIBLE;
+        context.version = {2, 2};
+        context.enable_unique_key_merge_on_write = true;
+        context.enable_segcompaction = false;
+        context.write_type = DataWriteType::TYPE_DIRECT;
+        BetaRowsetWriter writer(*_engine);
+        RETURN_IF_ERROR(writer.init(context));
+
+        Block block = context.tablet_schema->create_storage_block();
+        {
+            auto guard = block.mutate_columns_scoped();
+            auto& columns = guard.mutable_columns();
+            columns[0]->insert(Field::create_field<TYPE_INT>(1));
+            columns[1]->insert(Field::create_field<TYPE_STRING>("hello"));
+            columns[2]->insert(Field::create_field<TYPE_TINYINT>(0));
+            columns[3]->insert_default();
+
+            columns[0]->insert(Field::create_field<TYPE_INT>(2));
+            columns[1]->insert(Field::create_field<TYPE_STRING>("hello world"));
+            columns[2]->insert(Field::create_field<TYPE_TINYINT>(0));
+            columns[3]->insert_default();
+        }
+        RETURN_IF_ERROR(writer.flush_single_block(&block));
+        RowsetSharedPtr rowset;
+        RETURN_IF_ERROR(writer.build(rowset));
+        {
+            std::unique_lock lock(tablet->get_header_lock());
+            tablet->_rs_version_map.emplace(rowset->version(), rowset);
+        }
+        _rowsets.push_back(std::move(rowset));
+        {
+            std::unique_lock shard_lock(
+                    _engine->tablet_manager()->_get_tablets_shard_lock(tablet_id));
+            _engine->tablet_manager()->_get_tablet_map(tablet_id)[tablet_id] = tablet;
+        }
+        *out_tablet = std::move(tablet);
+        return Status::OK();
+    }
+
+    static Status build_lookup_request(int64_t tablet_id, int64_t uuid_low,
+                                       const std::vector<int32_t>& keys, bool include_query_context,
+                                       PTabletKeyLookupRequest* request) {
+        TDescriptorTable desc_tbl = make_point_query_match_desc_tbl();
+        request->Clear();
+        request->set_tablet_id(tablet_id);
+        request->set_is_binary_row(false);
+        request->set_time_zone("+08:00");
+        request->set_lc_time_names("");
+        if (uuid_low != 0) {
+            auto* uuid = request->mutable_uuid();
+            uuid->set_uuid_high(0);
+            uuid->set_uuid_low(uuid_low);
+        }
+        ThriftSerializer serializer(false, 512);
+        if (include_query_context) {
+            TExprList expr_list;
+            expr_list.__set_exprs(
+                    {make_not_computed_array_match_phrase_texpr(desc_tbl.slotDescriptors[1].id)});
+            TQueryOptions query_options;
+            RETURN_IF_ERROR(serializer.serialize(&desc_tbl, request->mutable_desc_tbl()));
+            RETURN_IF_ERROR(serializer.serialize(&expr_list, request->mutable_output_expr()));
+            RETURN_IF_ERROR(serializer.serialize(&query_options, request->mutable_query_options()));
+        }
+        for (int32_t key : keys) {
+            TExprNode literal;
+            literal.__set_node_type(TExprNodeType::INT_LITERAL);
+            literal.__set_type(desc_tbl.slotDescriptors[0].slotType);
+            literal.__set_is_nullable(false);
+            literal.__set_num_children(0);
+            TIntLiteral int_literal;
+            int_literal.__set_value(key);
+            literal.__set_int_literal(int_literal);
+            RETURN_IF_ERROR(serializer.serialize(
+                    &literal, request->add_key_tuples()->add_key_column_literals()));
+        }
+        return Status::OK();
+    }
+
+    static std::vector<std::string> decode_mysql_rows(const PTabletKeyLookupResponse& response) {
+        TResultBatch batch;
+        auto length = static_cast<uint32_t>(response.row_batch().size());
+        EXPECT_TRUE(deserialize_thrift_msg(
+                            reinterpret_cast<const uint8_t*>(response.row_batch().data()), &length,
+                            false, &batch)
+                            .ok());
+        return batch.rows;
+    }
+
+    static constexpr const char* kTestDir = "./point_query_index_format_test";
+    StorageEngine* _engine = nullptr;
+    std::unique_ptr<BaseStorageEngine> _saved_storage_engine;
+    TabletSharedPtr _v2_tablet;
+    TabletSharedPtr _snii_tablet;
+    std::vector<RowsetSharedPtr> _rowsets;
+    std::unique_ptr<RowCache> _row_cache;
+    std::unique_ptr<SegmentLoader> _segment_loader;
+    std::unique_ptr<LookupConnectionCache> _lookup_cache;
+    std::unique_ptr<CacheManager> _cache_manager;
+    CacheManager* _saved_cache_manager = nullptr;
+    RowCache* _saved_row_cache = nullptr;
+    SegmentLoader* _saved_segment_loader = nullptr;
+    LookupConnectionCache* _saved_lookup_cache = nullptr;
+    bool _saved_disable_row_cache = true;
+};
+
+// A prepared short-circuit point query can hit tablets in V2 and SNII partitions under the same
+// UUID. PointQueryExecutor must rebuild the cached Reusable on format mismatch (asking FE to
+// resend the query context when omitted) without mutating an in-flight V2 Reusable.
+TEST_F(PointQueryIndexFormatTest, PreparedLookupRebuildsReusableAcrossV2AndSniiTablets) {
+    ASSERT_EQ(Status::OK(),
+              create_and_seed_tablet(990010, InvertedIndexStorageFormatPB::V2, &_v2_tablet));
+    ASSERT_EQ(Status::OK(),
+              create_and_seed_tablet(990011, InvertedIndexStorageFormatPB::SNII, &_snii_tablet));
+    constexpr int64_t kPreparedUuid = 777;
+
+    // 1. Seed LookupConnectionCache on the V2 tablet: cross-element phrase matches, so NOT is 0.
+    {
+        PTabletKeyLookupRequest request;
+        PTabletKeyLookupResponse response;
+        ASSERT_EQ(Status::OK(), build_lookup_request(_v2_tablet->tablet_id(), kPreparedUuid, {1, 2},
+                                                     true, &request));
+        PointQueryExecutor executor;
+        ASSERT_EQ(Status::OK(), executor.init(&request, &response));
+        EXPECT_FALSE(response.need_resend_query_context());
+        ASSERT_EQ(Status::OK(), executor.lookup_up());
+        EXPECT_EQ(decode_mysql_rows(response), (std::vector<std::string> {"\0010", "\0010"}));
+    }
+
+    auto retained_v2 = _lookup_cache->get(kPreparedUuid);
+    ASSERT_NE(retained_v2, nullptr);
+    ASSERT_EQ(retained_v2->output_exprs().size(), 1);
+    EXPECT_EQ(retained_v2->output_exprs().front()->inverted_index_storage_format(),
+              InvertedIndexStorageFormatPB::V2);
+
+    // 2. Lightweight prepared lookup on the SNII tablet must request a full query-context resend.
+    {
+        PTabletKeyLookupRequest lightweight_request;
+        PTabletKeyLookupResponse lightweight_response;
+        ASSERT_EQ(Status::OK(), build_lookup_request(_snii_tablet->tablet_id(), kPreparedUuid,
+                                                     {1, 2}, false, &lightweight_request));
+        PointQueryExecutor executor;
+        ASSERT_EQ(Status::OK(), executor.init(&lightweight_request, &lightweight_response));
+        EXPECT_TRUE(lightweight_response.need_resend_query_context());
+    }
+
+    // 3. Resent full request on the SNII tablet evaluates with SNII gap (NOT is 1 for key 1) and
+    // leaves the retained in-flight V2 Reusable untouched.
+    {
+        PTabletKeyLookupRequest full_request;
+        PTabletKeyLookupResponse full_response;
+        ASSERT_EQ(Status::OK(), build_lookup_request(_snii_tablet->tablet_id(), kPreparedUuid,
+                                                     {1, 2}, true, &full_request));
+        PointQueryExecutor executor;
+        ASSERT_EQ(Status::OK(), executor.init(&full_request, &full_response));
+        EXPECT_FALSE(full_response.need_resend_query_context());
+        ASSERT_EQ(Status::OK(), executor.lookup_up());
+        EXPECT_EQ(decode_mysql_rows(full_response), (std::vector<std::string> {"\0011", "\0010"}));
+    }
+    EXPECT_EQ(retained_v2->output_exprs().front()->inverted_index_storage_format(),
+              InvertedIndexStorageFormatPB::V2);
+
+    // 4. Subsequent lightweight lookup on the SNII tablet hits the updated SNII cache entry.
+    {
+        PTabletKeyLookupRequest warm_request;
+        PTabletKeyLookupResponse warm_response;
+        ASSERT_EQ(Status::OK(), build_lookup_request(_snii_tablet->tablet_id(), kPreparedUuid, {1},
+                                                     false, &warm_request));
+        PointQueryExecutor executor;
+        ASSERT_EQ(Status::OK(), executor.init(&warm_request, &warm_response));
+        EXPECT_FALSE(warm_response.need_resend_query_context());
+        EXPECT_TRUE(executor._profile_metrics.hit_lookup_cache);
+        ASSERT_EQ(Status::OK(), executor.lookup_up());
+        EXPECT_EQ(decode_mysql_rows(warm_response), (std::vector<std::string> {"\0011"}));
+    }
+}
 
 } // namespace doris
