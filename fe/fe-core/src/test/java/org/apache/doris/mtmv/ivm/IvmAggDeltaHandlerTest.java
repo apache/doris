@@ -919,7 +919,7 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     @Test
-    void testResolveAffectedMvPartitionIdsPrunesAndGuardsEdgeCases() {
+    void testResolveAffectedMvPartitionIdsPrunesAndGuardsEdgeCases() throws Exception {
         LogicalOlapScan factScan = buildScanForTableWithTwoPartitions(1401L, "fact_pct");
         OlapTable factTable = (OlapTable) factScan.getTable();
         addTestPartition(factTable, "p3", 140103L);
@@ -972,7 +972,20 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 mtmv, ImmutableMap.of(factTable, ImmutableSet.of(140104L)), mappings);
         Assertions.assertFalse(unsynced.isPresent());
 
-        // 5. SELF_MANAGE MV -> never prune.
+        // 5. Default LIST catch-all partition -> conservatively skip pruning.
+        org.apache.doris.catalog.ListPartitionInfo listPartInfo = new org.apache.doris.catalog.ListPartitionInfo(
+                ImmutableList.of(factTable.getBaseSchema().get(0)));
+        org.apache.doris.catalog.ListPartitionItem defaultItem = new org.apache.doris.catalog.ListPartitionItem(
+                ImmutableList.of(org.apache.doris.catalog.PartitionKey.createInfinityPartitionKey(
+                        ImmutableList.of(factTable.getBaseSchema().get(0)), true)));
+        defaultItem.setDefaultPartition(true);
+        listPartInfo.setItem(factP2, false, defaultItem);
+        factTable.setPartitionInfo(listPartInfo);
+        Optional<List<Long>> defaultListPart = org.apache.doris.mtmv.MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                mtmv, ImmutableMap.of(factTable, ImmutableSet.of(factP2)), mappings);
+        Assertions.assertFalse(defaultListPart.isPresent());
+
+        // 6. SELF_MANAGE MV -> never prune.
         mtmv.setMvPartitionInfo(new org.apache.doris.mtmv.MTMVPartitionInfo(
                 org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType.SELF_MANAGE));
         Optional<List<Long>> selfManage = org.apache.doris.mtmv.MTMVPartitionUtil.resolveAffectedMvPartitionIds(
@@ -1002,8 +1015,36 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         IvmDeltaRewriteState singleState = IvmDeltaRewriteState.forUniqueKeys(
                 scan, refreshCtx, 1L, java.util.Collections.emptyMap());
         Assertions.assertFalse(singleState.hasDuplicateBaseTable());
-        Assertions.assertTrue(singleState.createDeltaScan(scan).isPresent());
-        Assertions.assertEquals(ImmutableSet.of(p1Id), singleState.getDeltaPartitionsByTable().get(table));
+        Optional<org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan> deltaScanOpt =
+                singleState.createDeltaScan(scan);
+        Assertions.assertTrue(deltaScanOpt.isPresent());
+        Assertions.assertEquals(ImmutableSet.of(p1Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(deltaScanOpt.get()).get(table));
+
+        // Cloud pinned read state: if p2 also received a concurrent commit in the pinned snapshot,
+        // collectDeltaPartitionsFromPlan must include both p1 and p2 from the same pinned snapshot.
+        org.apache.doris.catalog.stream.OlapTableStreamWrapper wrapper = deltaScanOpt.get().getTable();
+        org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB p1CloudState =
+                org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                        .setPartitionId(p1Id)
+                        .setVisibleVersion(2L)
+                        .setEndTso(100L)
+                        .setOffsetState(org.apache.doris.cloud.proto.Cloud.TableStreamOffsetStatePB
+                                .TABLE_STREAM_OFFSET_CONSUMED)
+                        .setOffsetTso(50L)
+                        .build();
+        org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB p2CloudState =
+                org.apache.doris.cloud.proto.Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                        .setPartitionId(p2Id)
+                        .setVisibleVersion(2L)
+                        .setEndTso(200L)
+                        .setOffsetState(org.apache.doris.cloud.proto.Cloud.TableStreamOffsetStatePB
+                                .TABLE_STREAM_OFFSET_CONSUMED)
+                        .setOffsetTso(100L)
+                        .build();
+        wrapper.installCloudReadStates(ImmutableMap.of(p1Id, p1CloudState, p2Id, p2CloudState));
+        Assertions.assertEquals(ImmutableSet.of(p1Id, p2Id),
+                IvmAggDeltaHandler.collectDeltaPartitionsFromPlan(deltaScanOpt.get()).get(table));
 
         // Self-join on the same base table must mark hasDuplicateBaseTable = true.
         LogicalOlapScan scanCopy = new LogicalOlapScan(

@@ -37,10 +37,8 @@ import com.google.common.base.Preconditions;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -68,8 +66,6 @@ class IvmDeltaRewriteState {
     private final Map<OlapTable, List<Long>> windowPartitionIdsByTable;
     /** True if any base table appears in more than one scan (self-join). */
     private final boolean hasDuplicateBaseTable;
-    /** Base-table partition IDs that produced incremental delta rows in this rewrite. */
-    private final Map<OlapTable, Set<Long>> deltaPartitionsByTable = new HashMap<>();
     private int nextDeltaScanIndex;
 
     /**
@@ -153,10 +149,6 @@ class IvmDeltaRewriteState {
 
     boolean hasDuplicateBaseTable() {
         return hasDuplicateBaseTable;
-    }
-
-    Map<OlapTable, Set<Long>> getDeltaPartitionsByTable() {
-        return Collections.unmodifiableMap(deltaPartitionsByTable);
     }
 
     boolean keepJoinOrder() {
@@ -260,7 +252,6 @@ class IvmDeltaRewriteState {
         if (!includeExhaustedStreams && !hasPendingData(stream, partitionIds)) {
             return Optional.empty();
         }
-        recordDeltaPartitions(originTable, stream, partitionIds);
         List<Long> tabletIds = scan.getSelectedTabletIds();
         if (!tabletIds.isEmpty() && !partitionIds.equals(scan.getSelectedPartitionIds())) {
             // The partition selection was narrowed by the window; narrow the tablet
@@ -343,21 +334,5 @@ class IvmDeltaRewriteState {
             }
         }
         return false;
-    }
-
-    private void recordDeltaPartitions(OlapTable table, OlapTableStream stream, List<Long> selectedPartitionIds) {
-        List<Long> candidateIds = selectedPartitionIds.isEmpty()
-                ? new ArrayList<>(table.getPartitionIds())
-                : selectedPartitionIds;
-        Set<Long> recorded = deltaPartitionsByTable.computeIfAbsent(table, k -> new LinkedHashSet<>());
-        for (Long partitionId : candidateIds) {
-            Partition partition = table.getPartition(partitionId);
-            if (partition == null) {
-                continue;
-            }
-            if (includeExhaustedStreams || stream.hasData(partition)) {
-                recorded.add(partitionId);
-            }
-        }
     }
 }
