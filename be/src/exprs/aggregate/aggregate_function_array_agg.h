@@ -27,6 +27,7 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/primitive_type.h"
 #include "core/string_buffer.hpp"
 #include "core/string_ref.h"
 #include "core/types.h"
@@ -54,7 +55,15 @@ struct AggregateFunctionArrayAggData {
                 assert_cast<ColumnNullable&>(*column_data).get_nested_column_ptr().get());
     }
 
+    void reserve_for_first_append(size_t rows) {
+        // Reserve both the nullable value and null-map leaves before a small group's first row.
+        if (rows != 0 && column_data->empty()) {
+            column_data->reserve(rows);
+        }
+    }
+
     void add(const IColumn& column, size_t row_num) {
+        reserve_for_first_append(1);
         const auto& col = assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(column);
         const auto& vec =
                 assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(col.get_nested_column())
@@ -71,6 +80,7 @@ struct AggregateFunctionArrayAggData {
         const auto& vec = assert_cast<const ColVecType&>(col_null->get_nested_column()).get_data();
         auto start = to_arr.get_offsets()[row_num - 1];
         auto end = start + to_arr.get_offsets()[row_num] - to_arr.get_offsets()[row_num - 1];
+        reserve_for_first_append(end - start);
         for (auto i = start; i < end; ++i) {
             null_map->push_back(col_null->get_null_map_data()[i]);
             nested_column->get_data().push_back(vec[i]);
@@ -130,6 +140,7 @@ struct AggregateFunctionArrayAggData {
     }
 
     void merge(const Self& rhs) {
+        reserve_for_first_append(rhs.column_data->size());
         column_data->insert_range_from(*rhs.column_data, 0, rhs.column_data->size());
     }
 };
@@ -154,7 +165,17 @@ struct AggregateFunctionArrayAggData<T> {
                 assert_cast<ColumnNullable&>(*column_data).get_nested_column_ptr().get());
     }
 
+    void reserve_for_first_append(size_t rows) {
+        // Empty strings need offsets and null bits, but no chars. Reserving the whole
+        // column for 128 empty strings would retain an unused chars buffer per group.
+        if (rows != 0 && column_data->empty()) {
+            null_map->reserve(rows);
+            nested_column->get_offsets().reserve(rows);
+        }
+    }
+
     void add(const IColumn& column, size_t row_num) {
+        reserve_for_first_append(1);
         const auto& col = assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(column);
         const auto& vec = assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(
                 col.get_nested_column());
@@ -170,6 +191,7 @@ struct AggregateFunctionArrayAggData<T> {
         const auto& vec = assert_cast<const ColVecType&>(col_null->get_nested_column());
         auto start = to_arr.get_offsets()[row_num - 1];
         auto end = start + to_arr.get_offsets()[row_num] - to_arr.get_offsets()[row_num - 1];
+        reserve_for_first_append(end - start);
         for (auto i = start; i < end; ++i) {
             null_map->push_back(col_null->get_null_map_data()[i]);
             nested_column->insert_from(vec, i);
@@ -225,6 +247,7 @@ struct AggregateFunctionArrayAggData<T> {
     }
 
     void merge(const Self& rhs) {
+        reserve_for_first_append(rhs.column_data->size());
         column_data->insert_range_from(*rhs.column_data, 0, rhs.column_data->size());
     }
 };
@@ -242,13 +265,29 @@ struct AggregateFunctionArrayAggData<T> {
     AggregateFunctionArrayAggData(const DataTypes& argument_types)
             : column_data(argument_types[0]->create_column()) {}
 
-    void add(const IColumn& column, size_t row_num) { column_data->insert_from(column, row_num); }
+    void reserve_for_first_append(size_t rows) {
+        // An empty serialized range or a nonempty target has no first-append work.
+        if (rows == 0 || !column_data->empty()) {
+            return;
+        }
+        if constexpr (T != INVALID_TYPE && !is_complex_type(T) && T != TYPE_VARIANT) {
+            // The factory maps complex arguments to INVALID_TYPE, so this tag cannot prove
+            // that the physical column has no recursively allocated descendants.
+            column_data->reserve(rows);
+        }
+    }
+
+    void add(const IColumn& column, size_t row_num) {
+        reserve_for_first_append(1);
+        column_data->insert_from(column, row_num);
+    }
 
     void deserialize_and_merge(const IColumn& column, size_t row_num) {
         const auto& to_arr = assert_cast<const ColumnArray&>(column);
         const auto& to_nested_col = to_arr.get_data();
         auto start = to_arr.get_offsets()[row_num - 1];
         auto end = start + to_arr.get_offsets()[row_num] - to_arr.get_offsets()[row_num - 1];
+        reserve_for_first_append(end - start);
         column_data->insert_range_from(to_nested_col, start, end - start);
     }
 
@@ -292,6 +331,7 @@ struct AggregateFunctionArrayAggData<T> {
     }
 
     void merge(const Self& rhs) {
+        reserve_for_first_append(rhs.column_data->size());
         column_data->insert_range_from(*rhs.column_data, 0, rhs.column_data->size());
     }
 };
