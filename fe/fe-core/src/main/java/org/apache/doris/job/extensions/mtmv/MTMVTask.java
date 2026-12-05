@@ -30,7 +30,6 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.StreamReadMode;
-import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -438,16 +437,14 @@ public class MTMVTask extends AbstractTask {
                         if (ivmResult == AttemptResultType.FALLBACK_TO_COMPLETE) {
                             disablePartitionRefresh = true;
                         } else if (isPartialPartitionFallback()) {
-                            // Refresh cloud partition versions from Meta Service and rebuild
-                            // refreshContext so the PARTITIONS fallback sees every commit the
-                            // failed delta observed (including commits not yet in FE cache).
-                            // If refreshing metadata fails, escalate to COMPLETE instead of
-                            // failing a fallback-enabled refresh.
+                            // Rebuild refreshContext so the PARTITIONS fallback sees any base-table
+                            // commits that arrived after the initial context build and triggered IVM
+                            // fallback. If rebuilding fails, escalate to COMPLETE instead of failing
+                            // a fallback-enabled refresh.
                             try {
-                                refreshCloudBasePartitionVersions(tableIfs);
                                 refreshContext = buildRefreshContext(tableIfs);
                             } catch (Exception e) {
-                                LOG.warn("Failed to refresh fallback context for mv={}, taskId={}. "
+                                LOG.warn("Failed to rebuild fallback context for mv={}, taskId={}. "
                                         + "Continuing with COMPLETE refresh.",
                                         mtmv.getName(), getTaskId(), e);
                                 disablePartitionRefresh = true;
@@ -1335,25 +1332,6 @@ public class MTMVTask extends AbstractTask {
                 mtmv.getName(), ivmResult.getFailureReason(),
                 ivmResult.getDetailMessage(), getTaskId());
         return AttemptResultType.FALLBACK_ALLOWED;
-    }
-
-    private void refreshCloudBasePartitionVersions(Collection<TableIf> tableIfs) throws Exception {
-        if (Config.isNotCloudMode() || tableIfs == null) {
-            return;
-        }
-        List<CloudPartition> cloudPartitions = Lists.newArrayList();
-        for (TableIf table : tableIfs) {
-            if (table instanceof OlapTable) {
-                for (Partition partition : ((OlapTable) table).getPartitions()) {
-                    if (partition instanceof CloudPartition) {
-                        cloudPartitions.add((CloudPartition) partition);
-                    }
-                }
-            }
-        }
-        if (!cloudPartitions.isEmpty()) {
-            CloudPartition.getSnapshotVisibleVersionFromMs(cloudPartitions);
-        }
     }
 
     private boolean isPartialPartitionFallback() {
