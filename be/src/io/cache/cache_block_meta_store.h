@@ -134,6 +134,9 @@ private:
         std::string value; // Only used for PUT operations
     };
     moodycamel::ConcurrentQueue<WriteOperation> _write_queue;
+    // Shared explicit producer serialized by _queue_mutex so PUT and DELETE operations from
+    // different threads (e.g. background GC vs. refill/writeback) are applied in global FIFO order.
+    moodycamel::ProducerToken _producer_token;
     std::atomic<bool> _stop_worker {false};
     std::thread _write_thread;
     std::mutex _queue_mutex;

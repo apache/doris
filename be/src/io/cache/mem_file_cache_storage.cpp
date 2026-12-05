@@ -39,7 +39,8 @@ MemFileCacheStorage::~MemFileCacheStorage() = default;
 
 Status MemFileCacheStorage::init(BlockFileCache* _mgr) {
     LOG_INFO("init in-memory file cache storage");
-    _mgr->_async_open_done = true; // no data to load for memory storage
+    _mgr->_async_open_state.store(BlockFileCache::AsyncOpenState::SUCCEEDED,
+                                  std::memory_order_release); // no data to load for memory storage
 
     _shard_nums = config::file_cache_mem_storage_shard_num;
     if ((_shard_nums & (_shard_nums - 1)) != 0) {

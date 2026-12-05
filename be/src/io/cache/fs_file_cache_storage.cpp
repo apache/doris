@@ -162,6 +162,7 @@ Status FSFileCacheStorage::init(BlockFileCache* mgr) {
     _mgr = mgr;
     _meta_store = std::make_unique<CacheBlockMetaStore>(_cache_base_path + "/meta", 10000);
     _cache_background_load_thread = std::thread([this, mgr]() {
+        bool async_open_succeeded = false;
         try {
             auto mem_tracker = MemTrackerLimiter::create_shared(
                     MemTrackerLimiter::Type::OTHER, fmt::format("FileCacheVersionReader"));
@@ -185,13 +186,17 @@ Status FSFileCacheStorage::init(BlockFileCache* mgr) {
                 }
             }
             load_cache_info_into_memory(mgr);
-            mgr->_async_open_done = true;
+            mgr->mark_async_open_done();
+            async_open_succeeded = true;
             LOG_INFO("file cache {} lazy load done.", _cache_base_path);
             start_leak_cleaner(mgr);
         } catch (const std::exception& e) {
             LOG(ERROR) << "Background cache loading thread failed with exception: " << e.what();
         } catch (...) {
             LOG(ERROR) << "Background cache loading thread failed with unknown exception";
+        }
+        if (!async_open_succeeded) {
+            mgr->mark_async_open_failed();
         }
     });
     return Status::OK();
@@ -813,6 +818,10 @@ void FSFileCacheStorage::load_cache_info_into_memory_from_fs(BlockFileCache* mgr
         SCOPED_CACHE_LOCK(mgr->_mutex, mgr);
 
         auto f = [&](const BatchLoadArgs& args) {
+            if (!args.is_tmp &&
+                mgr->is_removed_during_async_open(args.hash, args.offset, cache_lock)) {
+                return;
+            }
             // in async load mode, a cell may be added twice.
             if (handle_already_loaded_block(_mgr, args.hash, args.offset, args.size,
                                             args.ctx.tablet_id, cache_lock)) {
@@ -1004,6 +1013,9 @@ void FSFileCacheStorage::load_cache_info_into_memory_from_db(BlockFileCache* mgr
         SCOPED_CACHE_LOCK(mgr->_mutex, mgr);
 
         auto f = [&](const BatchLoadArgs& args) {
+            if (mgr->is_removed_during_async_open(args.hash, args.offset, cache_lock)) {
+                return;
+            }
             // in async load mode, a cell may be added twice.
             if (handle_already_loaded_block(_mgr, args.hash, args.offset, args.size,
                                             args.ctx.tablet_id, cache_lock)) {
@@ -1022,6 +1034,8 @@ void FSFileCacheStorage::load_cache_info_into_memory_from_db(BlockFileCache* mgr
         LOG(WARNING) << "Failed to create iterator for meta store";
         return;
     }
+    TEST_SYNC_POINT_CALLBACK(
+            "FSFileCacheStorage::load_cache_info_into_memory_from_db:after_snapshot");
 
     while (iterator->valid()) {
         BlockMetaKey meta_key = iterator->key();
@@ -1182,6 +1196,33 @@ void FSFileCacheStorage::load_file_blocks_directly_unlocked(
                          << "key_error=" << iterator->get_last_key_error().to_string()
                          << ", value_error=" << iterator->get_last_value_error().to_string();
             continue;
+        }
+        if (mgr->is_removed_during_async_open(hash, meta_key.offset, cache_lock) ||
+            mgr->has_pending_async_remove(hash, meta_key.offset)) {
+            continue;
+        }
+        if (mgr->is_async_open_failed()) {
+            // After bulk restore fails, tombstones are cleared to stay bounded while lazy recovery
+            // stays available for intact persisted blocks. FSFileCacheStorage::remove() unlinks
+            // the backing file synchronously before enqueuing the async RocksDB delete, so verify
+            // the file still exists on disk before restoring.
+            bool block_exists = false;
+            const std::string v3_dir = get_path_in_local_cache_v3(hash);
+            const std::string v3_file = get_path_in_local_cache_v3(v3_dir, meta_key.offset);
+            if (!fs->exists(v3_file, &block_exists).ok()) {
+                block_exists = false;
+            }
+            if (!block_exists) {
+                const std::string v2_dir = get_path_in_local_cache_v2(hash, block_meta.ttl);
+                const std::string v2_file =
+                        get_path_in_local_cache_v2(v2_dir, meta_key.offset, block_meta.type);
+                if (!fs->exists(v2_file, &block_exists).ok()) {
+                    block_exists = false;
+                }
+            }
+            if (!block_exists) {
+                continue;
+            }
         }
 
         CacheContext context_original;
