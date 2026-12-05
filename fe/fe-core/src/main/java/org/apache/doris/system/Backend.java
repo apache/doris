@@ -55,6 +55,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -158,6 +159,7 @@ public class Backend implements Writable {
     // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
+    private transient volatile long paimonRustWriterHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -274,6 +276,15 @@ public class Backend implements Writable {
         return supportsPaimonRustReader;
     }
 
+    public boolean isPaimonRustWriterSupported() {
+        long heartbeatTimeMs = paimonRustWriterHeartbeatTimeMs;
+        if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
+            return false;
+        }
+        return Math.abs(System.currentTimeMillis() - heartbeatTimeMs)
+                <= 3_000L * Config.heartbeat_interval_second;
+    }
+
     public boolean isNativeFileEncryptionSupported() {
         long heartbeatTimeMs = fileEncryptionHeartbeatTimeMs;
         if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
@@ -294,12 +305,30 @@ public class Backend implements Writable {
 
     /** Connector-facing capabilities reported by this backend. */
     public Set<String> getConnectorCapabilities() {
-        if (isLanceApproxModeSupported()) {
-            return supportsPaimonRustReader ? Set.of("paimon-rust-reader", "lance-approx-mode")
-                    : Collections.singleton("lance-approx-mode");
+        Set<String> capabilities = new HashSet<>();
+        if (supportsPaimonRustReader) {
+            capabilities.add("paimon-rust-reader");
         }
-        return supportsPaimonRustReader
-                ? Collections.singleton("paimon-rust-reader") : Collections.emptySet();
+        if (isPaimonRustWriterSupported()) {
+            capabilities.add("paimon-rust-writer");
+        }
+        if (isLanceApproxModeSupported()) {
+            capabilities.add("lance-approx-mode");
+        }
+        return capabilities;
+    }
+
+    /** Capabilities shared by every eligible backend; an empty fleet grants nothing. */
+    public static Set<String> commonConnectorCapabilities(Iterable<Backend> backends) {
+        Set<String> common = null;
+        for (Backend backend : backends) {
+            if (common == null) {
+                common = new HashSet<>(backend.getConnectorCapabilities());
+            } else {
+                common.retainAll(backend.getConnectorCapabilities());
+            }
+        }
+        return common == null ? Collections.emptySet() : common;
     }
 
     public int getBePort() {
@@ -925,6 +954,11 @@ public class Backend implements Writable {
         lanceApproxModeHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isLanceApproxModeSupported() ? hbResponse.getHbTime() : 0;
         isChanged |= previousLanceCapabilityTime != 0 || lanceApproxModeHeartbeatTimeMs != 0;
+        long previousWriterCapabilityTime = paimonRustWriterHeartbeatTimeMs;
+        // A failed/legacy heartbeat revokes FFI selection even during the liveness grace period.
+        paimonRustWriterHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isPaimonRustWriterSupported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousWriterCapabilityTime != 0 || paimonRustWriterHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
@@ -1045,6 +1079,7 @@ public class Backend implements Writable {
                     backendStatus.currentFragmentNum, backendStatus.lastFragmentUpdateTime,
                     backendStatus.isShutdown, arrowFlightSqlPort, beMemory);
             snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
+            snapshot.setPaimonRustWriterSupported(false);
             snapshot.setNativeFileEncryptionSupported(false);
             snapshot.setLanceApproxModeSupported(false);
             return snapshot;

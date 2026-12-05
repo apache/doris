@@ -18,6 +18,7 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.common.Status;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.thrift.TIcebergCommitData;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPaimonCommitMessage;
@@ -27,6 +28,9 @@ import org.apache.doris.thrift.TReportExecStatusResult;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
+import org.apache.doris.transaction.CommitDataSerializer;
+import org.apache.doris.transaction.PluginDrivenTransactionManager;
+import org.apache.doris.transaction.Transaction;
 
 import com.google.common.cache.Cache;
 import org.junit.jupiter.api.AfterEach;
@@ -84,6 +88,34 @@ class QeProcessorImplReportAckTest {
         Status cancelReason = verifyCancelled(coordinator);
         Assertions.assertEquals(TStatusCode.INTERNAL_ERROR, cancelReason.getErrorCode());
         Assertions.assertTrue(cancelReason.getErrorMsg().contains("injected acceptance failure"));
+    }
+
+    @Test
+    void latePaimonReportThroughFinishedEngineTransactionIsRejected() throws Exception {
+        ConnectorTransaction connector = Mockito.mock(ConnectorTransaction.class);
+        Mockito.when(connector.getTransactionId()).thenReturn(90007L);
+        PluginDrivenTransactionManager manager = new PluginDrivenTransactionManager();
+        long transactionId = manager.begin(connector);
+        Transaction inFlightTransaction = manager.getTransaction(transactionId);
+        manager.rollback(transactionId);
+        TUniqueId queryId = new TUniqueId(12345, 9);
+        Coordinator coordinator = register(queryId);
+        Mockito.when(coordinator.updateFragmentExecStatus(Mockito.any())).thenAnswer(invocation -> {
+            CommitDataSerializer.feed(inFlightTransaction, (TReportExecStatusParams) invocation.getArgument(0));
+            return true;
+        });
+        TReportExecStatusParams params = params(queryId);
+        params.unsetIcebergCommitDatas();
+        params.setPaimonCommitMessages(Collections.singletonList(
+                new TPaimonCommitMessage().setPayload(new byte[] {1})));
+
+        TReportExecStatusResult result = report(params);
+
+        Assertions.assertEquals(TStatusCode.INTERNAL_ERROR, result.getStatus().getStatusCode());
+        Assertions.assertFalse(result.isExternalFileCommitDataAccepted());
+        Mockito.verify(connector, Mockito.never()).addCommitData(Mockito.any());
+        Mockito.verify(connector).rollback();
+        Assertions.assertTrue(verifyCancelled(coordinator).getErrorMsg().contains("already finished"));
     }
 
     @Test

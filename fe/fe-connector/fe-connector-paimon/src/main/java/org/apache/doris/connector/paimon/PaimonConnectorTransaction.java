@@ -105,16 +105,15 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
         Preconditions.checkState(message.isSetPayload(), "Paimon commit message payload is missing");
         byte[] payload = message.getPayload();
         Preconditions.checkState(payload.length > 0, "Paimon commit message payload is empty");
-        List<byte[]> aborted = Collections.emptyList();
         synchronized (this) {
+            // The engine wrapper rejects late reports before reaching the connector. FE owns only
+            // acknowledged fragments; BE aborts prepared files when its report is explicitly rejected.
+            Preconditions.checkState(state == CommitState.PREPARED,
+                    "Cannot add Paimon commit data after transaction completion");
             if (commitPayloadSet.add(new CommitPayloadKey(payload))) {
                 commitPayloads.add(payload);
             }
-            if (state == CommitState.ABORTED) {
-                aborted = drainPayloads();
-            }
         }
-        abortPayloads(aborted);
     }
 
     @Override

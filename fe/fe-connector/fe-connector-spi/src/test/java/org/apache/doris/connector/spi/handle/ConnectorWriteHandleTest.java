@@ -64,6 +64,13 @@ public class ConnectorWriteHandleTest {
     }
 
     @Test
+    public void unknownBackendCapabilitiesCannotEnableAWriter() {
+        ConnectorWriteHandle handle = new BareWriteHandle();
+        Assertions.assertTrue(handle.getBackendCapabilities().isEmpty());
+        Assertions.assertFalse(handle.allBackendsSupport("test-writer"));
+    }
+
+    @Test
     public void writeOperationDefaultsToInsert() {
         Assertions.assertEquals(WriteOperation.INSERT, new BareWriteHandle().getWriteOperation(),
                 "a write handle that does not declare an operation must default to INSERT so existing "
