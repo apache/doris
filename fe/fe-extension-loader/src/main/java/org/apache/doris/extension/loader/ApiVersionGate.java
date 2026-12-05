@@ -80,10 +80,11 @@ public final class ApiVersionGate {
     private final String legacyUnversionedVersion;
     private final int legacyUnversionedMajor;
     private final ClassLoader kernelClassLoader;
+    private final int compatibleMajor;
 
     private ApiVersionGate(String familyLabel, String manifestAttribute, String expectedVersion,
             int expectedMajor, String legacyUnversionedVersion, int legacyUnversionedMajor,
-            ClassLoader kernelClassLoader) {
+            ClassLoader kernelClassLoader, int compatibleMajor) {
         this.familyLabel = familyLabel;
         this.manifestAttribute = manifestAttribute;
         this.expectedVersion = expectedVersion;
@@ -91,6 +92,7 @@ public final class ApiVersionGate {
         this.legacyUnversionedVersion = legacyUnversionedVersion;
         this.legacyUnversionedMajor = legacyUnversionedMajor;
         this.kernelClassLoader = kernelClassLoader;
+        this.compatibleMajor = compatibleMajor;
     }
 
     /**
@@ -107,7 +109,7 @@ public final class ApiVersionGate {
      *         degrading into a check that admits everything.
      */
     public static ApiVersionGate forFamily(String family, Class<?> spiAnchor) {
-        return forFamily(family, spiAnchor, null);
+        return forFamily(family, spiAnchor, null, -1, -1);
     }
 
     /**
@@ -125,11 +127,18 @@ public final class ApiVersionGate {
     public static ApiVersionGate forFamilyAllowingUnversioned(
             String family, Class<?> spiAnchor, String legacyUnversionedVersion) {
         Objects.requireNonNull(legacyUnversionedVersion, "legacyUnversionedVersion");
-        return forFamily(family, spiAnchor, legacyUnversionedVersion);
+        return forFamily(family, spiAnchor, legacyUnversionedVersion, -1, -1);
+    }
+
+    /** Admits one older declared major for a specific additive upgrade. Later majors revert to strict matching. */
+    public static ApiVersionGate forFamilyWithCompatibleMajor(
+            String family, Class<?> spiAnchor, int kernelMajor, int compatibleMajor) {
+        return forFamily(family, spiAnchor, null, kernelMajor, compatibleMajor);
     }
 
     private static ApiVersionGate forFamily(
-            String family, Class<?> spiAnchor, String legacyUnversionedVersion) {
+            String family, Class<?> spiAnchor, String legacyUnversionedVersion,
+            int compatibleKernelMajor, int compatibleMajor) {
         Objects.requireNonNull(family, "family");
         Objects.requireNonNull(spiAnchor, "spiAnchor");
         String resource = versionResourceOf(family);
@@ -152,7 +161,7 @@ public final class ApiVersionGate {
         }
         return new ApiVersionGate(family.toUpperCase(Locale.ROOT), manifestAttributeOf(family),
                 declared.trim(), major.getAsInt(), legacyUnversionedVersion, legacyMajor,
-                spiAnchor.getClassLoader());
+                spiAnchor.getClassLoader(), major.getAsInt() == compatibleKernelMajor ? compatibleMajor : -1);
     }
 
     /** Kernel-side resource path for a family, by convention. */
@@ -225,7 +234,7 @@ public final class ApiVersionGate {
                     + "' in the plugin jar MANIFEST (expected major[.minor[.patch]]); this FE serves "
                     + familyLabel + " plugin API " + expectedVersion + ".";
         }
-        if (major.getAsInt() != expectedMajor) {
+        if (major.getAsInt() != expectedMajor && major.getAsInt() != compatibleMajor) {
             return "incompatible " + manifestAttribute + "='" + declaredVersion.trim() + "': major "
                     + major.getAsInt() + " but this FE serves " + familyLabel + " plugin API "
                     + expectedVersion + " (major " + expectedMajor + "). Rebuild the plugin against this"

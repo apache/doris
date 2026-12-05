@@ -694,6 +694,7 @@ showStatement
     | SHOW STORAGE POLICY (USING (FOR policy=identifierOrText)?)?                   #showStoragePolicy   
     | SHOW SQL_BLOCK_RULE (FOR ruleName=identifier)?                                #showSqlBlockRule
     | SHOW CREATE VIEW name=multipartIdentifier                                     #showCreateView
+    | SHOW VIEW DIALECTS FROM name=multipartIdentifier                              #showViewDialects
     | SHOW CREATE STORAGE VAULT identifier                                          #showCreateStorageVault
     | SHOW DATA TYPES                                                               #showDataTypes
     | SHOW DATA (ALL)? (FROM tableName=multipartIdentifier)?
@@ -2715,6 +2716,7 @@ nonReserved
     | VERSIONS
     | VIEW
     | VIEWS
+    | DIALECTS
     | WARM
     | WARNINGS
     | WEEK

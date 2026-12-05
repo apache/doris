@@ -17,6 +17,10 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.hms.HmsTableInfo;
+import org.apache.doris.connector.hms.HmsTypeMapping;
+import org.apache.doris.connector.hms.ThriftHmsClient;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
@@ -26,6 +30,8 @@ import org.apache.doris.connector.spi.ddl.PartitionFieldChange;
 import org.apache.doris.connector.spi.ddl.TagChange;
 
 import com.google.common.base.Splitter;
+import org.apache.hadoop.hive.metastore.TableType;
+import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.iceberg.ManageSnapshots;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -45,6 +51,7 @@ import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Term;
 import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -54,6 +61,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -118,6 +126,26 @@ public interface IcebergCatalogOps {
      * seam does not).
      */
     View loadView(String dbName, String viewName);
+
+    default boolean supportsHmsRelations() {
+        return false;
+    }
+
+    default Optional<HmsTableInfo> hmsRelation(String dbName, String name) {
+        throw new UnsupportedOperationException("Not an HMS catalog");
+    }
+
+    default List<String> hmsHiveViews(String dbName) {
+        return List.of();
+    }
+
+    default List<String> viewNamespace(String dbName) {
+        return List.of(dbName);
+    }
+
+    default String viewBackendCatalog() {
+        return null;
+    }
 
     /** Drops the view {@code dbName.viewName}. Requires a (view-enabled) {@link ViewCatalog}; else fails loud. */
     void dropView(String dbName, String viewName);
@@ -357,7 +385,8 @@ public interface IcebergCatalogOps {
                         .flatMap(childNs -> {
                             try {
                                 List<String> descendants = listNestedNamespaces(childNs);
-                                return Stream.concat(Stream.of(childNs.toString()), descendants.stream());
+                                String name = ConnectorViewMetadata.namespaceName(Arrays.asList(childNs.levels()));
+                                return Stream.concat(Stream.of(name), descendants.stream());
                             } catch (NoSuchNamespaceException e) {
                                 // A child can be dropped after its parent was listed. Skip that branch,
                                 // including the stale child name, without hiding failures to list the root.
@@ -368,7 +397,7 @@ public interface IcebergCatalogOps {
                         .collect(Collectors.toList());
             }
             return nsCatalog.listNamespaces(parentNs).stream()
-                    .map(ns -> ns.level(ns.length() - 1))
+                    .map(ns -> ConnectorViewMetadata.namespaceName(List.of(ns.level(ns.length() - 1))))
                     .collect(Collectors.toList());
         }
 
@@ -949,10 +978,62 @@ public interface IcebergCatalogOps {
             // Use the SAME Guava splitter as legacy IcebergMetadataOps.getNamespace so splitting is
             // byte-faithful — including trimResults()==CharMatcher.whitespace(), which trims Unicode
             // whitespace above U+0020 (e.g. U+3000) that String.trim() would leave behind.
-            List<String> levels = new ArrayList<>(
-                    Splitter.on('.').omitEmptyStrings().trimResults().splitToList(dbName));
+            List<String> levels = dbName.indexOf('\\') >= 0
+                    ? new ArrayList<>(ConnectorViewMetadata.namespaceParts(dbName))
+                    : new ArrayList<>(Splitter.on('.').omitEmptyStrings().trimResults().splitToList(dbName));
             externalCatalogName.ifPresent(levels::add);
             return Namespace.of(levels.toArray(new String[0]));
+        }
+
+        @Override
+        public boolean supportsHmsRelations() {
+            return catalog instanceof HiveCatalog;
+        }
+
+        @Override
+        public Optional<HmsTableInfo> hmsRelation(String dbName, String name) {
+            try {
+                return Optional.of(ThriftHmsClient.toTableInfo(IcebergHmsClientPool.clients((HiveCatalog) catalog)
+                        .run(client -> client.getTable(dbName, name), true), HmsTypeMapping.Options.DEFAULT));
+            } catch (NoSuchObjectException e) {
+                return Optional.empty();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DorisConnectorException("Interrupted reading HMS relation " + dbName + "." + name, e);
+            } catch (shade.doris.hive.org.apache.thrift.TException e) {
+                throw new DorisConnectorException("Failed to read HMS relation " + dbName + "." + name, e);
+            }
+        }
+
+        @Override
+        public List<String> hmsHiveViews(String dbName) {
+            try {
+                return IcebergHmsClientPool.clients((HiveCatalog) catalog).run(client -> {
+                    List<String> names = client.getTables(dbName, ".*", TableType.VIRTUAL_VIEW);
+                    if (names.isEmpty()) {
+                        return List.of();
+                    }
+                    return client.getTableObjectsByName(dbName, names).stream()
+                            .map(table -> ThriftHmsClient.toTableInfo(table, HmsTypeMapping.Options.DEFAULT))
+                            .filter(table -> table.getRelationKind() == HmsTableInfo.RelationKind.HIVE_VIEW)
+                            .map(HmsTableInfo::getTableName).toList();
+                }, true);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new DorisConnectorException("Interrupted listing HMS views in " + dbName, e);
+            } catch (shade.doris.hive.org.apache.thrift.TException e) {
+                throw new DorisConnectorException("Failed to list HMS views in " + dbName, e);
+            }
+        }
+
+        @Override
+        public List<String> viewNamespace(String dbName) {
+            return Arrays.asList(toNamespace(dbName).levels());
+        }
+
+        @Override
+        public String viewBackendCatalog() {
+            return catalog.name();
         }
 
         private TableIdentifier toTableIdentifier(String dbName, String tableName) {

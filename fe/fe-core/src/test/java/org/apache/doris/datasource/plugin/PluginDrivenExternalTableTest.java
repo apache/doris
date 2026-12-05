@@ -29,6 +29,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
@@ -885,6 +886,36 @@ public class PluginDrivenExternalTableTest {
     }
 
     @Test
+    public void externalViewSnapshotIsScopedToCallerAndExecution() {
+        StatementContext statement = new StatementContext(new ConnectContext(), null);
+        ConnectorSession reader = noneScopedSession();
+        Mockito.when(reader.getUser()).thenReturn("reader");
+        ConnectorSession otherReader = noneScopedSession();
+        Mockito.when(otherReader.getUser()).thenReturn("other_reader");
+        ConnectorViewMetadata first = ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY,
+                "db", "v", new ConnectorViewDefinition("SELECT 1", "doris", List.of()));
+        ConnectorViewMetadata second = ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY,
+                "db", "v", new ConnectorViewDefinition("SELECT 2", "doris", List.of()));
+
+        Assertions.assertSame(first, statement.getOrLoadExternalView(reader, "db", "v", () -> first));
+        Assertions.assertSame(first, statement.getOrLoadExternalView(reader, "db", "v", () -> second));
+        Assertions.assertSame(second, statement.getOrLoadExternalView(otherReader, "db", "v", () -> second));
+        statement.resetConnectorStatementScope();
+        Assertions.assertSame(second, statement.getOrLoadExternalView(reader, "db", "v", () -> second));
+    }
+
+    @Test
+    public void failedViewResolutionCanBeRetried() {
+        PluginDrivenExternalTable table = pluginViewTable(EnumSet.of(ConnectorCapability.SUPPORTS_VIEW), true);
+        DorisConnectorException failure = new DorisConnectorException("Could not load view metadata");
+        Mockito.doThrow(failure).doCallRealMethod().when(table).resolveIsView();
+
+        Assertions.assertSame(failure, Assertions.assertThrows(DorisConnectorException.class, table::isView));
+        Assertions.assertTrue(table.isView());
+        Mockito.verify(table, Mockito.times(2)).resolveIsView();
+    }
+
+    @Test
     public void isViewSurfacesResolvedFlagThroughRealInit() {
         // WHY: isView() must run makeSureInitialized (which resolves+caches the flag) and surface it.
         // MUTATION: hard-coding isView() to the base false, or not triggering makeSureInitialized -> the
@@ -902,11 +933,12 @@ public class PluginDrivenExternalTableTest {
         // returning getDialect() instead of getSql() -> body becomes "spark" -> red; passing wrong db/view
         // names -> the eq-stub misses -> null -> NPE -> red.
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
-        Mockito.when(metadata.getViewDefinition(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1")))
-                .thenReturn(new ConnectorViewDefinition("SELECT 1", "spark",
+        Mockito.when(metadata.getViewMetadata(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1")))
+                .thenReturn(ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, "db1", "v1",
+                        new ConnectorViewDefinition("SELECT 1", "spark",
                         ImmutableList.of(
                                 new ConnectorColumn("vid", ConnectorType.of("INT"), "", true, null, true),
-                                new ConnectorColumn("vname", ConnectorType.of("STRING"), "", true, null, true))));
+                                new ConnectorColumn("vname", ConnectorType.of("STRING"), "", true, null, true)))));
         ConnectorSession session = Mockito.mock(ConnectorSession.class);
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         Connector connector = Mockito.mock(Connector.class);
@@ -926,7 +958,7 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertEquals("SELECT 1", table.getViewText());
         // Make the verbatim-names contract explicit (not just implicit via the eq-stub -> null -> NPE):
         // getViewText must ask the connector for THIS table's remote (db, view) pair, exactly once.
-        Mockito.verify(metadata).getViewDefinition(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1"));
+        Mockito.verify(metadata).getViewMetadata(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1"));
     }
 
     /**
@@ -938,8 +970,8 @@ public class PluginDrivenExternalTableTest {
      */
     private static PluginDrivenExternalTable initSchemaViewTable(ConnectorViewDefinition viewDef, boolean isView) {
         ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
-        Mockito.when(metadata.getViewDefinition(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1")))
-                .thenReturn(viewDef);
+        Mockito.when(metadata.getViewMetadata(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1")))
+                .thenReturn(ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, "db1", "v1", viewDef));
         // Identity column-name mapping (the 4th arg is the column name); the Mockito default would return null
         // and NPE in toSchemaCacheValue.
         Mockito.when(metadata.fromRemoteColumnName(Mockito.any(), Mockito.any(), Mockito.any(),
@@ -1031,7 +1063,7 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertEquals(1, result.get().getSchema().size());
         Assertions.assertEquals("id", result.get().getSchema().get(0).getName());
         Mockito.verify(metadata, Mockito.never())
-                .getViewDefinition(Mockito.any(), Mockito.anyString(), Mockito.anyString());
+                .getViewMetadata(Mockito.any(), Mockito.anyString(), Mockito.anyString());
     }
 
     @Test

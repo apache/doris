@@ -71,6 +71,19 @@ public interface ConnectorViewOps {
     }
 
     /**
+     * Loads a coherent view snapshot. Connectors which implement the original SPI retain their
+     * definition and name-resolution behavior.
+     */
+    default ConnectorViewMetadata getViewMetadata(ConnectorSession session, String dbName, String viewName) {
+        return ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, dbName, viewName,
+                getViewDefinition(session, dbName, viewName));
+    }
+
+    /** Reports a connector-specific reason a named view is unavailable after a relation lookup misses. */
+    default void checkViewLookupMiss(ConnectorSession session, String dbName, String viewName) {
+    }
+
+    /**
      * Drops the named view. Connectors that expose views (declaring {@link ConnectorCapability#SUPPORTS_VIEW})
      * override this; callers route a DROP through {@link #viewExists} so the default — for view-less
      * connectors — is unreachable and fails loud as a guard.

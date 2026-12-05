@@ -61,7 +61,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.util.ExpressionUtils;
-import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.AutoCloseSessionVariable;
 
 import com.google.common.collect.ImmutableList;
@@ -177,22 +176,9 @@ public class CollectRelation implements AnalysisRuleFactory {
     }
 
     private Plan collectFromUnboundRelation(MatchingContext<UnboundRelation> ctx) {
-        List<String> nameParts = ctx.root.getNameParts();
-        switch (nameParts.size()) {
-            case 1:
-                // table
-                // Use current database name from catalog.
-            case 2:
-                // db.table
-                // Use database name from table name parts.
-            case 3:
-                // catalog.db.table
-                // Use catalog and database name from name parts.
-                collectFromUnboundRelation(ctx.cascadesContext, nameParts, TableFrom.QUERY, Optional.of(ctx.root));
-                return null;
-            default:
-                throw new IllegalStateException("Table name [" + ctx.root.getTableName() + "] is invalid.");
-        }
+        collectFromUnboundRelation(ctx.cascadesContext, ctx.root.getNameParts(),
+                TableFrom.QUERY, Optional.of(ctx.root));
+        return null;
     }
 
     private void collectFromUnboundRelation(CascadesContext cascadesContext,
@@ -215,7 +201,7 @@ public class CollectRelation implements AnalysisRuleFactory {
             }
         }
 
-        List<String> tableQualifier = RelationUtil.getQualifierName(cascadesContext.getConnectContext(), nameParts);
+        List<String> tableQualifier = cascadesContext.getStatementContext().qualifyViewRelation(nameParts);
         TableIf table;
         if (cascadesContext.getRewritePlan() instanceof UnboundDictionarySink) {
             table = ((UnboundDictionarySink) cascadesContext.getRewritePlan()).getDictionary();
@@ -423,7 +409,7 @@ public class CollectRelation implements AnalysisRuleFactory {
             }
             if (context.getConnectContext().getCurrentUserIdentity().isSystemUser()) {
                 TableIf table = context.getStatementContext().getTables().get(
-                        RelationUtil.getQualifierName(context.getConnectContext(), relation.getNameParts()));
+                        context.getStatementContext().qualifyViewRelation(relation.getNameParts()));
                 if (table instanceof PluginDrivenExternalTable) {
                     context.getStatementContext().registerSystemPartitionFilter(
                             relation.getRelationId(), context.getConnectContext().getCurrentUserIdentity());
@@ -431,7 +417,7 @@ public class CollectRelation implements AnalysisRuleFactory {
                 return true;
             }
             TableIf table = context.getStatementContext().getTables().get(
-                    RelationUtil.getQualifierName(context.getConnectContext(), relation.getNameParts()));
+                    context.getStatementContext().qualifyViewRelation(relation.getNameParts()));
             return table != null && context.getStatementContext().proveInitialPartitionValues(relation, table);
         }
         if (plan instanceof LogicalSubQueryAlias || plan instanceof LogicalFilter) {

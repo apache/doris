@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.plugin;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
@@ -25,6 +26,8 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.qe.ConnectContext;
 
 /**
  * Generic {@link ExternalDatabase} for plugin-driven catalogs.
@@ -42,6 +45,27 @@ public class PluginDrivenExternalDatabase extends ExternalDatabase<PluginDrivenE
     public PluginDrivenExternalDatabase(ExternalCatalog extCatalog, long id,
             String name, String remoteName) {
         super(extCatalog, id, name, remoteName);
+    }
+
+    @Override
+    public PluginDrivenExternalTable getTableNullable(String tableName) {
+        PluginDrivenExternalTable table = super.getTableNullable(tableName);
+        if (table != null || !(extCatalog instanceof PluginDrivenExternalCatalog catalog)) {
+            return table;
+        }
+        Connector connector = catalog.getConnector();
+        ConnectContext context = ConnectContext.get();
+        if (connector != null && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_VIEW)
+                && context != null && Env.getCurrentEnv().getAccessManager()
+                        .checkTblPriv(context, catalog.getName(), getFullName(), tableName, PrivPredicate.SHOW)) {
+            ConnectorSession session = catalog.buildConnectorSession();
+            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+            PluginDrivenExternalTable.withPluginContextClassLoader(metadata, () -> {
+                metadata.checkViewLookupMiss(session, getRemoteName(), tableName);
+                return null;
+            });
+        }
+        return null;
     }
 
     @Override
