@@ -31,7 +31,7 @@
 #include "common/defer.h"
 #include "common/stats.h"
 #include "cpp/sync_point.h"
-#include "meta-service/delete_bitmap_lock_white_list.h"
+#include "meta-service/delete_bitmap_lock.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-service/txn_lazy_committer.h"
 #include "meta-store/txn_kv.h"
@@ -78,7 +78,6 @@ static void* run_bthread_work(void* arg) {
                                          FinishTabletJobResponse* response,
                                          std::string& instance_id,
                                          std::unique_ptr<Transaction>& txn, TxnKv* txn_kv,
-                                         DeleteBitmapLockWhiteList* delete_bitmap_lock_white_list,
                                          ResourceManager* resource_mgr, MetaServiceCode& code,
                                          std::string& msg, std::stringstream& ss);
 
@@ -457,38 +456,8 @@ private:
     bool get_mow_tablet_stats_and_meta(MetaServiceCode& code, std::string& msg,
                                        const GetDeleteBitmapUpdateLockRequest* request,
                                        GetDeleteBitmapUpdateLockResponse* response,
-                                       std::string& instance_id, std::string& lock_key,
-                                       std::string lock_use_version, KVStats& stats);
-
-    void get_delete_bitmap_update_lock_v2(google::protobuf::RpcController* controller,
-                                          const GetDeleteBitmapUpdateLockRequest* request,
-                                          GetDeleteBitmapUpdateLockResponse* response,
-                                          ::google::protobuf::Closure* done,
-                                          std::string& instance_id, MetaServiceCode& code,
-                                          std::string& msg, std::stringstream& ss, KVStats& stats);
-
-    void get_delete_bitmap_update_lock_v1(google::protobuf::RpcController* controller,
-                                          const GetDeleteBitmapUpdateLockRequest* request,
-                                          GetDeleteBitmapUpdateLockResponse* response,
-                                          ::google::protobuf::Closure* done,
-                                          std::string& instance_id, MetaServiceCode& code,
-                                          std::string& msg, std::stringstream& ss, KVStats& stats);
-
-    void remove_delete_bitmap_update_lock_v2(google::protobuf::RpcController* controller,
-                                             const RemoveDeleteBitmapUpdateLockRequest* request,
-                                             RemoveDeleteBitmapUpdateLockResponse* response,
-                                             ::google::protobuf::Closure* done,
-                                             std::string& instance_id, MetaServiceCode& code,
-                                             std::string& msg, std::stringstream& ss,
-                                             KVStats& stats);
-
-    void remove_delete_bitmap_update_lock_v1(google::protobuf::RpcController* controller,
-                                             const RemoveDeleteBitmapUpdateLockRequest* request,
-                                             RemoveDeleteBitmapUpdateLockResponse* response,
-                                             ::google::protobuf::Closure* done,
-                                             std::string& instance_id, MetaServiceCode& code,
-                                             std::string& msg, std::stringstream& ss,
-                                             KVStats& stats);
+                                       std::string& instance_id,
+                                       DeleteBitmapLockProtocol lock_protocol, KVStats& stats);
 
     void update_table_version(Transaction* txn, std::string_view instance_id, int64_t db_id,
                               int64_t table_id);
@@ -549,7 +518,6 @@ private:
     std::shared_ptr<ResourceManager> resource_mgr_;
     std::shared_ptr<RateLimiter> rate_limiter_;
     std::shared_ptr<TxnLazyCommitter> txn_lazy_committer_;
-    std::shared_ptr<DeleteBitmapLockWhiteList> delete_bitmap_lock_white_list_;
     std::shared_ptr<SnapshotManager> snapshot_manager_;
 };
 

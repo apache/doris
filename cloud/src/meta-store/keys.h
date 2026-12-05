@@ -418,6 +418,8 @@ void meta_delete_bitmap_update_lock_key(const MetaDeleteBitmapUpdateLockInfo& in
 void meta_pending_delete_bitmap_key(const MetaPendingDeleteBitmapInfo& in, std::string* out);
 void meta_schema_pb_dictionary_key(const MetaSchemaPBDictionaryInfo& in, std::string* out);
 void mow_tablet_job_key(const MowTabletJobInfo& in, std::string* out);
+std::pair<std::string, std::string> mow_tablet_job_key_range(const std::string& instance_id,
+                                                            int64_t table_id);
 void packed_file_key(const PackedFileKeyInfo& in, std::string* out);
 void table_stream_offset_key(const TableStreamOffsetKeyInfo& in, std::string* out);
 static inline std::string meta_rowset_key(const MetaRowsetKeyInfo& in) { std::string s; meta_rowset_key(in, &s); return s; }
