@@ -530,10 +530,12 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         }
         return cascadesContext.getStatementContext().getIvmRewriteContext()
                 .map(ctx -> ctx.getMtmv() != null
-                        && ctx.getMtmv().getMvProperties() != null
-                        && Boolean.parseBoolean(ctx.getMtmv().getMvProperties().get(
-                                org.apache.doris.common.util.PropertyAnalyzer
-                                        .PROPERTIES_ENABLE_NONDETERMINISTIC_FUNCTION)))
+                        && ((ctx.getMtmv().getMvProperties() != null
+                                && Boolean.parseBoolean(ctx.getMtmv().getMvProperties().get(
+                                        org.apache.doris.common.util.PropertyAnalyzer
+                                                .PROPERTIES_ENABLE_NONDETERMINISTIC_FUNCTION)))
+                                || !org.apache.commons.collections4.CollectionUtils.isEmpty(
+                                        ctx.getMtmv().getExcludedTriggerTables())))
                 .orElse(false);
     }
 }
