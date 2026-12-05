@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -55,6 +56,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.collect.ImmutableList;
@@ -197,22 +199,72 @@ class IvmAggDeltaHandler {
     }
 
     boolean isSnapshotSwapSafeAggregate(LogicalAggregate<? extends Plan> agg) {
+        for (Expression groupExpr : agg.getGroupByExpressions()) {
+            if (!(groupExpr instanceof Slot) && !(groupExpr instanceof Literal)) {
+                return false;
+            }
+        }
         for (AggregateFunction fn : agg.getAggregateFunctions()) {
             if (fn.isDistinct()) {
                 return false;
             }
+            for (Expression arg : fn.children()) {
+                if (!(arg instanceof Slot) && !(arg instanceof Literal)) {
+                    return false;
+                }
+            }
             if (fn instanceof Count) {
                 continue;
             }
-            if ((fn instanceof Sum || fn instanceof Avg) && fn.arity() == 1) {
+            if (fn instanceof Sum && fn.arity() == 1) {
                 DataType argType = fn.child(0).getDataType();
                 if (argType.isIntegralType() || argType.isDecimalV2Type() || argType.isDecimalV3Type()) {
                     continue;
                 }
             }
+            if (fn instanceof Avg && fn.arity() == 1) {
+                DataType argType = fn.child(0).getDataType();
+                // Exclude AVG(BIGINT): Doris computes visible AVG(BIGINT) with a LARGEINT
+                // accumulator, whereas IVM hidden state stores 64-bit SUM(BIGINT) which could
+                // overflow on an existing group if a net-zero transient delta triggers apply.
+                if (argType.isTinyIntType() || argType.isSmallIntType() || argType.isIntegerType()
+                        || argType.isLargeIntType() || argType.isDecimalV2Type() || argType.isDecimalV3Type()) {
+                    continue;
+                }
+            }
             return false;
         }
-        return true;
+        return isSafeAboveInnerJoin(agg.child());
+    }
+
+    /**
+     * Ensures no computed expression (such as {@code assert_true} or division) or non-equi join
+     * filter sits above an inner join where transient canceling join rows could be evaluated.
+     */
+    private boolean isSafeAboveInnerJoin(Plan plan) {
+        if (!plan.anyMatch(LogicalJoin.class::isInstance)) {
+            return true;
+        }
+        if (plan instanceof LogicalSubQueryAlias) {
+            return isSafeAboveInnerJoin(plan.child(0));
+        }
+        if (plan instanceof LogicalProject) {
+            LogicalProject<?> project = (LogicalProject<?>) plan;
+            for (NamedExpression expr : project.getProjects()) {
+                Expression inner = expr instanceof Alias ? ((Alias) expr).child() : expr;
+                if (!(inner instanceof Slot) && !(inner instanceof Literal)) {
+                    return false;
+                }
+            }
+            return isSafeAboveInnerJoin(project.child());
+        }
+        if (plan instanceof LogicalJoin) {
+            LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
+            return join.getOtherJoinConjuncts().isEmpty()
+                    && isSafeAboveInnerJoin(join.left())
+                    && isSafeAboveInnerJoin(join.right());
+        }
+        return false;
     }
 
     /**
