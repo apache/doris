@@ -150,6 +150,7 @@ import org.apache.doris.statistics.query.QueryStats;
 import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
+import org.apache.doris.system.HeartbeatFlags;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.tablefunction.MetadataGenerator;
 import org.apache.doris.thrift.FrontendService;
@@ -392,6 +393,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     private MasterImpl masterImpl;
     private ExecuteEnv exeEnv;
+    private final HeartbeatFlags heartbeatFlags = new HeartbeatFlags();
     // key is txn id,value is index of plan fragment instance, it's used by multi
     // table request plan
     private ConcurrentHashMap<Long, AtomicInteger> multiTableFragmentInstanceIdIndexMap =
@@ -2612,6 +2614,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             result.setMasterAddress(new TNetworkAddress(Env.getCurrentEnv().getMasterHost(),
                     Env.getCurrentEnv().getMasterRpcPort()));
+            // An upgraded Follower can redirect to an old Master. Only the successful
+            // Master response can establish the destination's partition boundary mode.
+            if (status.getStatusCode() == TStatusCode.OK) {
+                result.setHeartbeatFlags(heartbeatFlags.getHeartbeatFlags());
+            }
         } catch (AuthenticationException e) {
             status.setStatusCode(TStatusCode.NOT_AUTHORIZED);
             status.addToErrorMsgs(e.getMessage());
@@ -4834,10 +4841,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             partitionValues.add(request.partitionValues.get(i));
         }
-        Map<String, AddPartitionOp> addPartitionClauseMap;
+        PartitionExprUtil.AutoPartitionPlan partitionPlan;
         try {
-            addPartitionClauseMap = PartitionExprUtil.getAddPartitionClauseFromPartitionValues(olapTable,
-                    partitionValues, partitionInfo);
+            partitionPlan = PartitionExprUtil.planAutomaticPartitions(olapTable, partitionValues, partitionInfo);
         } catch (AnalysisException ex) {
             errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
             result.setStatus(errorStatus);
@@ -4845,6 +4851,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return result;
         }
 
+        Map<String, AddPartitionOp> addPartitionClauseMap = partitionPlan.getAddPartitionOps();
         olapTable.readLock();
         try {
             int partitionNum = olapTable.getPartitionNum();
@@ -4916,8 +4923,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
 
             try {
-                partitionSnapshots.addAll(snapshotPartitionResultsByName(olapTable, addPartitionClauseMap.keySet(),
-                        loadToSingleTablet, enableAdaptiveRandomBucket, "auto partition"));
+                partitionSnapshots.addAll(snapshotPartitionResultsById(olapTable,
+                        partitionPlan.getPartitionIds(olapTable), loadToSingleTablet,
+                        enableAdaptiveRandomBucket, "auto partition"));
             } catch (UserException ex) {
                 errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
                 result.setStatus(errorStatus);
@@ -5432,25 +5440,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             return location;
         }
-    }
-
-    private static List<PartitionResultSnapshot> snapshotPartitionResultsByName(OlapTable olapTable,
-            Collection<String> partitionNames, boolean loadToSingleTablet, boolean enableAdaptiveRandomBucket,
-            String resultName) throws UserException {
-        PartitionInfo partitionInfo = olapTable.getPartitionInfo();
-        int partColNum = partitionInfo.getPartitionColumns().size();
-        List<PartitionResultSnapshot> partitionSnapshots = new ArrayList<>();
-        for (String partitionName : partitionNames) {
-            Partition partition = olapTable.getPartition(partitionName);
-            if (partition == null) {
-                throw new UserException(String.format(
-                        "partition %s was dropped concurrently while building %s result, please retry",
-                        partitionName, resultName));
-            }
-            partitionSnapshots.add(snapshotPartitionResult(partitionInfo, partColNum, partition, partitionName,
-                    loadToSingleTablet, enableAdaptiveRandomBucket, resultName));
-        }
-        return partitionSnapshots;
     }
 
     private static List<PartitionResultSnapshot> snapshotPartitionResultsById(OlapTable olapTable,

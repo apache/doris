@@ -501,7 +501,11 @@ struct DateTrunc {
                        [](unsigned char c) { return std::tolower(c); });
 
         std::shared_ptr<State> state = std::make_shared<State>();
-        state->timezone = context->state()->timezone_obj();
+        // Keep the boundary mode captured when the partition expression was opened.
+        // Before the Master upgrades, its RANGE creation still requires local buckets.
+        state->timezone = context->use_utc_partition_boundaries()
+                                  ? cctz::utc_time_zone()
+                                  : context->state()->timezone_obj();
         state->clamp_to_timestamp_ns_min = context->is_auto_partition_boundary_context();
         if (lower_str == "year") {
             state->callback_function = &execute_impl_right_const<TimeUnit::YEAR>;
@@ -563,7 +567,8 @@ private:
         auto& res = result_column.get_data();
         for (size_t i = 0; i < input_rows_count; ++i) {
             auto dt = data[i];
-            // TimestampTz truncation is evaluated in the session time zone. Other date values use
+            // TimestampTz truncation uses the selected session or automatic-partition zone.
+            // Other date values use
             // their civil representation directly; nano values may additionally fail when the
             // truncated result is outside the signed epoch-nanosecond range.
             if constexpr (PType == TYPE_TIMESTAMPTZ) {

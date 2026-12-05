@@ -43,6 +43,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.tablefunction.BackendsTableValuedFunction;
+import org.apache.doris.thrift.HeartbeatServiceConstants;
 import org.apache.doris.thrift.TBackendsMetadataParams;
 import org.apache.doris.thrift.TCheckAuthRequest;
 import org.apache.doris.thrift.TCheckAuthResult;
@@ -59,6 +60,8 @@ import org.apache.doris.thrift.TListTableStatusResult;
 import org.apache.doris.thrift.TLoadTxnBeginRequest;
 import org.apache.doris.thrift.TLoadTxnCommitRequest;
 import org.apache.doris.thrift.TLoadTxnRollbackRequest;
+import org.apache.doris.thrift.TMasterAddressRequest;
+import org.apache.doris.thrift.TMasterAddressResult;
 import org.apache.doris.thrift.TMaxComputeBlockIdRequest;
 import org.apache.doris.thrift.TMaxComputeBlockIdResult;
 import org.apache.doris.thrift.TMetadataTableRequestParams;
@@ -113,6 +116,31 @@ import java.util.stream.Collectors;
 public class FrontendServiceImplTest extends TestWithFeService {
 
     private ExecuteEnv exeEnv = Mockito.mock(ExecuteEnv.class);
+
+    @Test
+    public void testOnlyMasterReturnsPartitionBoundaryCapabilities() throws Exception {
+        Env currentEnv = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doReturn("master.example").when(currentEnv).getMasterHost();
+        Mockito.doReturn(9020).when(currentEnv).getMasterRpcPort();
+        FrontendServiceImpl service = Mockito.spy(new FrontendServiceImpl(exeEnv));
+        Mockito.doReturn(true).when(service).checkToken("test-token");
+        TMasterAddressRequest request = new TMasterAddressRequest().setToken("test-token");
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            env.when(Env::getCurrentEnv).thenReturn(currentEnv);
+            Mockito.doReturn(false).when(currentEnv).isMaster();
+            TMasterAddressResult follower = service.getMasterAddress(request);
+            Assertions.assertEquals(TStatusCode.NOT_MASTER, follower.getStatus().getStatusCode());
+            Assertions.assertEquals("master.example", follower.getMasterAddress().hostname);
+            Assertions.assertFalse(follower.isSetHeartbeatFlags());
+
+            Mockito.doReturn(true).when(currentEnv).isMaster();
+            TMasterAddressResult master = service.getMasterAddress(request);
+            Assertions.assertEquals(TStatusCode.OK, master.getStatus().getStatusCode());
+            Assertions.assertTrue(master.isSetHeartbeatFlags());
+            Assertions.assertNotEquals(0, master.getHeartbeatFlags()
+                    & HeartbeatServiceConstants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT);
+        }
+    }
 
     @Override
     protected void beforeCreatingConnectContext() throws Exception {
@@ -795,12 +823,12 @@ public class FrontendServiceImplTest extends TestWithFeService {
         AtomicBoolean hideResultPartition = new AtomicBoolean(true);
         Mockito.doAnswer(invocation -> {
             Partition partition = (Partition) invocation.callRealMethod();
-            // Model the lookup result after a concurrent retention drop without timing-dependent test threads.
+            // Model a retention drop before formal-partition validation without timing-dependent threads.
             if (partition != null && hideResultPartition.compareAndSet(true, false)) {
                 return null;
             }
             return partition;
-        }).when(spyTable).getPartition(partitionName);
+        }).when(spyTable).getPartition(partitionName, false);
 
         db.unregisterTable(table.getName());
         db.registerTable(spyTable);
@@ -814,10 +842,11 @@ public class FrontendServiceImplTest extends TestWithFeService {
 
             TCreatePartitionResult result = new FrontendServiceImpl(exeEnv).createPartition(request);
 
+            Assertions.assertFalse(hideResultPartition.get(), "The formal partition lookup must inject the failure");
             Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
             Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0)
-                    .contains("was dropped concurrently while building auto partition result, please retry"));
-            Assertions.assertFalse(hideResultPartition.get());
+                    .contains("Formal partition " + partitionName + " of table " + spyTable.getId()
+                            + " was not found after automatic partition creation; retry the load"));
         } finally {
             db.unregisterTable(spyTable.getName());
             db.registerTable(table);

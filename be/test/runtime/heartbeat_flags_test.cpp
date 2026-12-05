@@ -39,4 +39,14 @@ TEST_F(HeartbeatFlagsTest, normal) {
     EXPECT_FALSE(_flags.is_set_default_rowset_type_to_beta());
 }
 
+TEST_F(HeartbeatFlagsTest, TimestampTzPartitionsWaitForMasterUpgrade) {
+    EXPECT_FALSE(_flags.use_utc_timestamptz_auto_partition());
+    _flags.update(g_HeartbeatService_constants.IS_SET_DEFAULT_ROWSET_TO_BETA_BIT);
+    EXPECT_FALSE(_flags.use_utc_timestamptz_auto_partition());
+    _flags.update(g_HeartbeatService_constants.IS_SET_DEFAULT_ROWSET_TO_BETA_BIT |
+                  g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT);
+    EXPECT_TRUE(_flags.use_utc_timestamptz_auto_partition());
+    EXPECT_TRUE(_flags.is_set_default_rowset_type_to_beta());
+}
+
 } // namespace doris

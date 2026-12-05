@@ -17,6 +17,7 @@
 
 #include "exec/sink/vrow_distribution.h"
 
+#include <cctz/time_zone.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/Status_types.h>
@@ -38,6 +39,7 @@
 #include "exec/sink/writer/vtablet_writer.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "runtime/heartbeat_flags.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
@@ -46,6 +48,17 @@
 #include "util/thrift_rpc_helper.h"
 
 namespace doris {
+
+bool VRowDistribution::_use_utc_partition_boundaries() const {
+    // Remote INSERT uses the destination Master's flags returned with its address.
+    // This cluster's upgrade state says nothing about the destination cluster.
+    if (_vpartition->get_master_address() != nullptr) {
+        return _vpartition->get_master_heartbeat_flags() &
+               g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT;
+    }
+    // A query may be planned by an upgraded Follower while the Master is still old.
+    return ExecEnv::GetInstance()->heartbeat_flags()->use_utc_timestamptz_auto_partition();
+}
 
 std::pair<VExprContextSPtrs, VExprSPtrs> VRowDistribution::_get_partition_function() {
     return {_vpartition->get_part_func_ctx(), _vpartition->get_partition_function()};
@@ -151,6 +164,13 @@ Status VRowDistribution::automatic_create_partition() {
     Status status(Status::create(result.status));
     VLOG_NOTICE << "automatic partition rpc end response " << result;
     if (result.status.status_code == TStatusCode::OK) {
+        // Filling gaps in a UTC bucket can also return existing shifted partitions. They
+        // must not become "new" during overwrite or be re-added after replacement.
+        // Consecutive buckets can also return the same partition learned by an earlier RPC.
+        std::erase_if(result.partitions, [this](const auto& partition) {
+            return _initial_partition_ids.contains(partition.id) ||
+                   _new_partition_ids.contains(partition.id);
+        });
         // Add new partitions before incremental open because adaptive random bucket builds
         // sender/receiver routing params from _vpartition.
         RETURN_IF_ERROR(_vpartition->add_partitions(result.partitions));
@@ -402,7 +422,11 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     col_null_maps.reserve(part_col_num);
 
     auto format_options = DataTypeSerDe::get_default_format_options();
-    format_options.timezone = &_state->timezone_obj();
+    // UTC year-zero midnight would become year -1 in -08:00 and fail serialization.
+    // Preserve session-zone text for LIST names and old-Master RANGE requests.
+    const auto utc = cctz::utc_time_zone();
+    format_options.timezone =
+            _is_timestamptz_auto_range && _use_utc_boundaries ? &utc : &_state->timezone_obj();
 
     for (int i = 0; i < part_col_num; ++i) {
         auto return_type = part_exprs[i]->data_type();
@@ -585,8 +609,16 @@ Status VRowDistribution::generate_rows_distribution(
             partition_cols_idx.push_back(cast_set<uint16_t>(result_idx));
         }
 
-        // change the column to compare to transformed.
-        _vpartition->set_transformed_slots(partition_cols_idx);
+        if (_is_timestamptz_auto_range) {
+            DORIS_CHECK(part_funcs.size() == 1);
+            // Persisted ranges and scan pruning describe the original instant. For an old
+            // [Jan 3 16:00Z, Jan 4 16:00Z) range, Jan 4 20:00Z must not match merely
+            // because its new UTC day boundary (Jan 4 00:00Z) lies inside that range.
+            // Keep the projection only for requesting missing partition ranges.
+            _vpartition->set_transformed_slots({});
+        } else {
+            _vpartition->set_transformed_slots(partition_cols_idx);
+        }
     }
 
     Status st = Status::OK();
