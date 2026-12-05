@@ -1881,6 +1881,36 @@ public class MTMVTaskTest {
         }
     }
 
+    @Test
+    public void testCanUsePartialPartitionFallbackRequiresMultiPartitionPctSubset() {
+        MTMVTask task = new MTMVTask(mtmv, relation, MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null,
+                RefreshMode.INCREMENTAL, true, null));
+        MTMVPartitionInfo followInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE);
+        Mockito.when(mtmv.getMvPartitionInfo()).thenReturn(followInfo);
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1", "p2", "p3"));
+
+        // Strict subset on multi-partition FOLLOW_BASE_TABLE MV -> allowed.
+        Assertions.assertTrue((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p2")));
+        // All partitions (e.g. non-PCT base table changed) -> escalate to COMPLETE.
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1", "p2", "p3")));
+        // Empty (NOT_REFRESH) -> escalate to COMPLETE.
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList()));
+
+        // Single-partition FOLLOW_BASE_TABLE MV -> escalate to COMPLETE.
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1"));
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1")));
+
+        // SELF_MANAGE MV -> escalate to COMPLETE.
+        Mockito.when(mtmv.getMvPartitionInfo()).thenReturn(new MTMVPartitionInfo(MTMVPartitionType.SELF_MANAGE));
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1", "p2"));
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1")));
+    }
+
     /** A request that may not fall back fails instead, with the reason it would have fallen back for. */
     @Test
     public void testExpiredOffsetInTheRebuildBeforeTheDeltaFailsAStrictRequest() {

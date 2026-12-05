@@ -1322,6 +1322,21 @@ public class MTMVTask extends AbstractTask {
                 || IvmFailureReason.BITMAP_AGG_DELETE.name().equals(reason);
     }
 
+    private boolean canUsePartialPartitionFallback(List<String> plannedPartitions) {
+        if (mtmv.getMvPartitionInfo() == null
+                || mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE) {
+            return false;
+        }
+        Set<String> allPartitions = mtmv.getPartitionNames();
+        if (allPartitions.size() <= 1 || plannedPartitions.isEmpty()) {
+            return false;
+        }
+        // Only allow PARTITIONS fallback when a strict subset of MV partitions needs refresh.
+        // Any non-PCT base table change causes getMTMVNeedRefreshPartitions to return all MV
+        // partitions, so strict-subset guarantees only PCT base partitions changed.
+        return plannedPartitions.size() < allPartitions.size();
+    }
+
     private boolean executePartitionBasedRefresh(MTMVRefreshContext refreshContext,
             RefreshRequest request, ConnectContext ctx) throws JobException, AnalysisException {
         PartitionRefreshPlan partitionPlan = planPartitionRefresh(refreshContext, request);
@@ -1332,6 +1347,14 @@ public class MTMVTask extends AbstractTask {
                 return false;
             }
             throw new JobException(partitionPlan.fallbackReason);
+        }
+        if (fallingBack && mtmv.isIvm() && isRowLevelAggFallbackReason(ivmFallbackReason)
+                && request.allowFallback && !canUsePartialPartitionFallback(partitionPlan.partitions)) {
+            LOG.warn("IVM {} fallback cannot narrow to a strict subset of MV partitions "
+                    + "(planned={}, total={}), mv={}, taskId={}. Continuing with COMPLETE refresh.",
+                    ivmFallbackReason, partitionPlan.partitions.size(), mtmv.getPartitionNames().size(),
+                    mtmv.getName(), getTaskId());
+            return false;
         }
         recordRefreshScope(partitionPlan.partitions);
         this.refreshMode = generateRefreshMode(partitionPlan.partitions);
@@ -1353,13 +1376,6 @@ public class MTMVTask extends AbstractTask {
             return false;
         }
         if (refreshMode == MTMVTaskRefreshMode.NOT_REFRESH) {
-            if (fallingBack && mtmv.isIvm() && isRowLevelAggFallbackReason(ivmFallbackReason)
-                    && request.allowFallback) {
-                LOG.warn("IVM partition fallback planned NOT_REFRESH after {}, mv={}, taskId={}. "
-                        + "Continuing with COMPLETE refresh to avoid skipping pending stream data.",
-                        ivmFallbackReason, mtmv.getName(), getTaskId());
-                return false;
-            }
             return true;
         }
         try {
