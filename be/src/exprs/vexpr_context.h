@@ -266,8 +266,8 @@ public:
     std::shared_ptr<IndexExecContext> get_index_context() const { return _index_context; }
 
     // Inverted index storage format of the tablet whose rows this context evaluates. The OLAP
-    // scanner and the segment iterator set it; it stays unset where rows can come from several
-    // tablets. A clone does not keep it.
+    // scanner, the segment iterator, and short-circuit point queries set it; it stays unset where
+    // rows can come from several tablets. A clone does not keep it.
     void set_inverted_index_storage_format(InvertedIndexStorageFormatPB format) {
         _inverted_index_storage_format = format;
     }

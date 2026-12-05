@@ -79,6 +79,10 @@ public:
     bool matches_timezone_and_locale(const std::string& timezone,
                                      const std::string& lc_time_names) const;
 
+    InvertedIndexStorageFormatPB inverted_index_storage_format() const {
+        return _inverted_index_storage_format;
+    }
+
     std::unique_ptr<Block> get_block();
 
     const DataTypeSerDeSPtrs& get_data_type_serdes() const { return _data_type_serdes; }
@@ -137,6 +141,7 @@ private:
     std::vector<size_t> _unmaterialized_slot_indices;
     // delete sign idx in block
     int32_t _delete_sign_idx = -1;
+    InvertedIndexStorageFormatPB _inverted_index_storage_format = InvertedIndexStorageFormatPB::V1;
 };
 
 // RowCache is a LRU cache for row store
