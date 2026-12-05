@@ -49,6 +49,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/transform/block_transform.h"
 #include "storage/transform/partial_update_fill.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -92,10 +93,10 @@ protected:
     // requires real visible rowsets), restoring the config afterwards.
     static Status run_stage(TransformExecContext& ctx, Block* block) {
         auto saved = config::enable_merge_on_write_correctness_check;
-        config::enable_merge_on_write_correctness_check = false;
+        test::set_config(config::enable_merge_on_write_correctness_check, false);
         FixedPartialUpdateFillStage stage;
         auto st = stage.apply(ctx, block);
-        config::enable_merge_on_write_correctness_check = saved;
+        test::set_config(config::enable_merge_on_write_correctness_check, saved);
         return st;
     }
 
@@ -370,10 +371,10 @@ TEST_F(FixedPartialUpdateTest, SentinelMarkAddedWhenCorrectnessCheckOn) {
     // run WITH the correctness check on -- the sentinel only needs the snapshot's
     // rowset ids, which the fixture populates
     auto saved = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = true;
+    test::set_config(config::enable_merge_on_write_correctness_check, true);
     FixedPartialUpdateFillStage stage;
     auto st = stage.apply(ctx, &block);
-    config::enable_merge_on_write_correctness_check = saved;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved);
     ASSERT_TRUE(st.ok()) << st;
 
     EXPECT_TRUE(mow->delete_bitmap->contains({rowset->rowset_id(), DeleteBitmap::INVALID_SEGMENT_ID,
@@ -731,12 +732,12 @@ TEST_F(FixedPartialUpdateTest, VerticalWriterPersistsFilledRows) {
     }
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     PartialUpdateStats flushed_stats;
     const auto flush_status = flush_partial_rowset(schema, 3702, 3, tablet, mow, pui, &block,
                                                    &output, &flushed_stats);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
     ASSERT_EQ(output->rowset_meta()->num_rows(), 2);
@@ -797,11 +798,11 @@ TEST_F(FixedPartialUpdateTest, VerticalWriterPersistsRebuiltRowStore) {
     }
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     const auto flush_status =
             flush_partial_rowset(schema, 3732, 3, tablet, mow, pui, &block, &output);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
 
