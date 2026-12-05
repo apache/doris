@@ -109,9 +109,7 @@ private:
     void _apply_gram_family_scheme(const inverted_index::AnalyzerProviderPtr& analyzer_provider);
     Status _add_value_tokens(const Slice& value, uint32_t docid, uint32_t position_base,
                              uint32_t* max_position, uint32_t* token_count);
-    // Mirrors _null_docids' capacity into _memory_reporter (delta-charged);
-    // release_all zeroes the charge (finish() handoff / close_on_error()).
-    void _report_null_docids_capacity(bool release_all = false);
+    Status _reserve_null_docids_for_append(size_t count);
     void _report_encoded_norms_capacity(bool release_all = false);
     // Mirrors what the analysis keeps between rows -- the stream's buffers and the batch -- into
     // _memory_reporter (delta-charged), same shape as the one above. A no-op for a writer that
@@ -173,15 +171,10 @@ private:
     // be set on it before it cuts the first row; null otherwise.
     inverted_index::GramTokenizer* _gram_tokenizer = nullptr;
     std::unique_ptr<::doris::snii::writer::MemoryReporter> _memory_reporter;
+    ::doris::snii::writer::MemoryReporter::Reservation _null_docids_reservation;
     std::unique_ptr<::doris::snii::writer::SpimiTermBuffer> _term_buffer;
     std::vector<uint32_t> _null_docids;
     std::vector<uint8_t> _encoded_norms;
-    // Bytes of _null_docids capacity currently mirrored into _memory_reporter
-    // (and through it the SNII index-build observation tracker). Re-charged on
-    // growth in add_nulls / add_array_nulls, released in finish() / close_on_error() --
-    // without it a large interleaved-null segment accumulates untracked RSS the
-    // G09 limiter cannot see.
-    int64_t _null_docids_charged_bytes = 0;
     int64_t _encoded_norms_charged_bytes = 0;
     int64_t _analysis_charged_bytes = 0;
     Status _failure_status = Status::OK();
