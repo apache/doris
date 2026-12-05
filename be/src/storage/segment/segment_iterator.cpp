@@ -762,6 +762,9 @@ void SegmentIterator::_prepare_scan_read_ahead() {
     const bool need_predicate_eval = _is_need_vec_eval || _is_need_short_eval;
     if (need_predicate_eval) {
         prepare_columns(_predicate_ordinals, ColumnReadAheadRole::EAGER);
+        // Deferred short-circuit columns are fetched after vectorized filtering, so prefetch
+        // them lazily like the expression and output columns.
+        prepare_columns(_short_circuit_ordinals, ColumnReadAheadRole::LAZY);
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::LAZY);
     } else if (_is_need_expr_eval) {
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::EAGER);
@@ -2474,8 +2477,36 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
         }
     }
 
+    std::vector<bool> vec_pred_columns(_schema->num_read_columns(), false);
+    std::vector<bool> short_pred_columns(_schema->num_read_columns(), false);
+    for (const auto& predicate : _pre_eval_block_predicate) {
+        vec_pred_columns[predicate->column_id()] = true;
+    }
+    for (const auto& predicate : _short_cir_eval_predicate) {
+        short_pred_columns[predicate->column_id()] = true;
+    }
+
+    // A short-circuit predicate whose column is also used by a vectorized predicate or a
+    // delete condition stays on the sparse (batch-indexed) path: it shares the column and
+    // selector with those evaluations, so deferring it would change its selector domain.
+    // The remaining predicates are short-circuit-only and can run on dense, batch-local
+    // columns read after vectorized filtering has shrunk the row set.
+    {
+        std::vector<std::shared_ptr<ColumnPredicate>> short_circuit_predicates;
+        short_circuit_predicates.swap(_short_cir_eval_predicate);
+        for (const auto& predicate : short_circuit_predicates) {
+            auto cid = predicate->column_id();
+            if (vec_pred_columns[cid] || _column_states[cid].has_delete_pred) {
+                _short_cir_eval_predicate.push_back(predicate);
+            } else {
+                _dense_short_circuit_predicates.push_back(predicate);
+            }
+        }
+    }
+
     _is_need_vec_eval = !_pre_eval_block_predicate.empty();
     _is_need_short_eval = !_short_cir_eval_predicate.empty() ||
+                          !_dense_short_circuit_predicates.empty() ||
                           _opts.delete_condition_predicates->num_of_column_predicate() > 0;
 
     // Step2: extract columns that can execute expr context
@@ -2517,8 +2548,12 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
 
     // Step 3: assign every Block column to its earliest materialization role.
     for (uint32_t cid = 0; cid < _schema->num_block_columns(); ++cid) {
-        if (_column_states[cid].has_predicate()) {
+        if (vec_pred_columns[cid] || _column_states[cid].has_delete_pred) {
             _predicate_ordinals.push_back(cid);
+        } else if (short_pred_columns[cid]) {
+            // Short-circuit-only column: skipped in the first read and fetched later by
+            // surviving rowids, so its predicate evaluates on dense batch-local positions.
+            _short_circuit_ordinals.push_back(cid);
         } else if (_column_states[cid].has_common_expr) {
             _common_expr_ordinals.push_back(cid);
         } else {
@@ -2934,6 +2969,27 @@ uint16_t SegmentIterator::_evaluate_short_circuit_predicate(uint16_t* vec_sel_ro
     return selected_size;
 }
 
+// Evaluate the deferred short-circuit predicates against the dense, batch-local columns
+// produced by the second rowid-based read. Unlike the sparse path, which indexes columns
+// by the original row positions, these columns use local positions, so the caller passes
+// an identity selector and maps the survivors back afterwards. short_circuit_cond_input_rows
+// is charged here only when no sparse predicate also ran, to avoid double-counting.
+uint16_t SegmentIterator::_evaluate_dense_short_circuit_predicate(uint16_t* sel_rowid_idx,
+                                                                  uint16_t selected_size) {
+    SCOPED_RAW_TIMER(&_opts.stats->short_cond_ns);
+    uint16_t original_size = selected_size;
+    if (_short_cir_eval_predicate.empty()) {
+        _opts.stats->short_circuit_cond_input_rows += original_size;
+    }
+    for (auto predicate : _dense_short_circuit_predicates) {
+        auto column_id = predicate->column_id();
+        auto& short_cir_column = _current_columns[column_id];
+        selected_size = predicate->evaluate(*short_cir_column, sel_rowid_idx, selected_size);
+    }
+    _opts.stats->rows_short_circuit_cond_filtered += original_size - selected_size;
+    return selected_size;
+}
+
 static void shrink_materialized_block_columns(Block* block, size_t rows) {
     for (auto& entry : *block) {
         if (entry.column && entry.column->size() > rows) {
@@ -3271,24 +3327,64 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
         _sel_rowid_idx.resize(_selected_size);
 
         if (need_predicate_eval) {
-            _convert_dict_code_for_predicate_if_necessary();
+            _convert_dict_code_for_predicate_if_necessary(_pre_eval_block_predicate);
+            _convert_dict_code_for_predicate_if_necessary(_short_cir_eval_predicate);
+            {
+                std::set<std::shared_ptr<const ColumnPredicate>> delete_predicates;
+                _opts.delete_condition_predicates->get_all_column_predicate(delete_predicates);
+                for (const auto& predicate : delete_predicates) {
+                    _convert_dict_code_for_predicate_if_necessary_impl(*predicate);
+                }
+            }
 
             // step 1: evaluate vectorization predicate
             _selected_size =
                     _evaluate_vectorization_predicate(_sel_rowid_idx.data(), _selected_size);
 
-            // step 2: evaluate short circuit predicate
-            // todo(wb) research whether need to read short predicate after vectorization evaluation
-            //          to reduce cost of read short circuit columns.
-            //          In SSB test, it make no difference; So need more scenarios to test
             _selected_size =
                     _evaluate_short_circuit_predicate(_sel_rowid_idx.data(), _selected_size);
+
+            if (_selected_size > 0 && !_short_circuit_ordinals.empty()) {
+                // Read the deferred short-circuit-only columns for the surviving rowids.
+                // These columns were skipped in the first read, so the predicates below run
+                // on dense, batch-local columns instead of the batch-indexed first read.
+                // TODO: _read_columns_by_rowids always gathers by rowid, even when the
+                // surviving rowids form a long contiguous run (e.g. a low-selectivity filter
+                // that keeps most rows). Falling back to seek + next_batch for contiguous
+                // runs would avoid the per-page seek overhead and reduce the regression on
+                // such workloads.
+                RETURN_IF_ERROR(_read_columns_by_rowids(_short_circuit_ordinals, _block_rowids,
+                                                        _sel_rowid_idx.data(), _selected_size,
+                                                        &_current_columns, false, true));
+            }
+
+            if (_selected_size > 0 && !_dense_short_circuit_predicates.empty()) {
+                _convert_dict_code_for_predicate_if_necessary(_dense_short_circuit_predicates);
+                // The dense columns are indexed by batch-local positions, not by the original
+                // row positions. Evaluate with an identity selector, then map the surviving
+                // dense positions back to the original row positions so downstream expression,
+                // output and limit handling keep using _sel_rowid_idx.
+                _short_circuit_sel_idx.resize(_selected_size);
+                for (uint16_t i = 0; i < _selected_size; ++i) {
+                    _short_circuit_sel_idx[i] = i;
+                }
+                uint16_t dense_selected = _evaluate_dense_short_circuit_predicate(
+                        _short_circuit_sel_idx.data(), _selected_size);
+                for (uint16_t i = 0; i < dense_selected; ++i) {
+                    _sel_rowid_idx[i] = _sel_rowid_idx[_short_circuit_sel_idx[i]];
+                }
+                _selected_size = dense_selected;
+            }
+
             VLOG_DEBUG << fmt::format("After evaluate predicates, selected size: {} ",
                                       _selected_size);
             if (_selected_size > 0) {
                 // step 3.1: output short circuit and predicate column
                 RETURN_IF_ERROR(_output_column_by_sel_idx(block, _predicate_ordinals,
                                                           _sel_rowid_idx.data(), _selected_size));
+                RETURN_IF_ERROR(_output_column_by_sel_idx(block, _short_circuit_ordinals,
+                                                          _short_circuit_sel_idx.data(),
+                                                          _selected_size));
 
                 // step 3.2: read remaining expr column and evaluate it.
                 if (_is_need_expr_eval) {
@@ -3473,13 +3569,20 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
         }
     }
 
+    // The block already holds the predicate, short-circuit and common-expr columns, so an
+    // expression filter must shrink all of them, not just the common-expr ones.
     std::vector<uint32_t> materialized_block_ordinals;
-    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size());
+    materialized_block_ordinals.reserve(_predicate_ordinals.size() +
+                                        _short_circuit_ordinals.size() +
+                                        _common_expr_ordinals.size());
     for (auto ordinal : _predicate_ordinals) {
         if (ordinal < _schema->num_block_columns()) {
             materialized_block_ordinals.push_back(ordinal);
         }
     }
+    materialized_block_ordinals.insert(materialized_block_ordinals.end(),
+                                       _short_circuit_ordinals.begin(),
+                                       _short_circuit_ordinals.end());
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
     RETURN_IF_CATCH_EXCEPTION(
@@ -3598,14 +3701,9 @@ void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_
 // <=, >, or >= and therefore require this conversion. IN/NOT IN predicates do not: they build a
 // membership bitmap indexed by the existing dictionary codes. Bloom-filter predicates instead need
 // hash values initialized for dictionary entries.
-void SegmentIterator::_convert_dict_code_for_predicate_if_necessary() {
-    for (const auto& predicate : _col_predicates) {
-        _convert_dict_code_for_predicate_if_necessary_impl(*predicate);
-    }
-
-    std::set<std::shared_ptr<const ColumnPredicate>> delete_predicates;
-    _opts.delete_condition_predicates->get_all_column_predicate(delete_predicates);
-    for (const auto& predicate : delete_predicates) {
+void SegmentIterator::_convert_dict_code_for_predicate_if_necessary(
+        const std::vector<std::shared_ptr<ColumnPredicate>>& predicates) {
+    for (const auto& predicate : predicates) {
         _convert_dict_code_for_predicate_if_necessary_impl(*predicate);
     }
 }
