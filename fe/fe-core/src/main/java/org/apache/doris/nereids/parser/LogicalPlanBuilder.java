@@ -1867,8 +1867,8 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public LogicalPlan visitExplainRefreshMTMV(ExplainRefreshMTMVContext ctx) {
         List<String> nameParts = visitMultipartIdentifier(ctx.mvName);
-        boolean incremental = ctx.explainRefreshPolicy().INCREMENTAL() != null;
-        RefreshMode refreshMode = incremental ? RefreshMode.INCREMENTAL : RefreshMode.COMPLETE;
+        RefreshMode refreshMode = RefreshMode.valueOf(ctx.explainRefreshPolicy().getStart()
+                .getText().toUpperCase(Locale.ROOT));
         boolean includeExhaustedStreams = ctx.explainRefreshPolicy().ALL() != null;
         RefreshMTMVInfo refreshMTMVInfo = new RefreshMTMVInfo(
                 new TableNameInfo(nameParts), ImmutableList.of(), refreshMode);

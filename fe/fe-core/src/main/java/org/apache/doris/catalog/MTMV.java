@@ -318,6 +318,16 @@ public class MTMV extends OlapTable {
         return getIvmInfo().isEnableIvm();
     }
 
+    public boolean isIvmCostBasedAutoRefreshEnabled() {
+        readMvLock();
+        try {
+            return mvProperties != null
+                    && Boolean.parseBoolean(mvProperties.get(PropertyAnalyzer.PROPERTIES_IVM_COST_BASED_AUTO_REFRESH));
+        } finally {
+            readMvUnlock();
+        }
+    }
+
     public IvmRefreshSummary.MetricValues getIvmRefreshMetricValues() {
         readMvLock();
         try {

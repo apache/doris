@@ -31,6 +31,7 @@ import org.apache.doris.mtmv.BaseColInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVUtil;
+import org.apache.doris.mtmv.ivm.IvmAutoRefreshCost;
 import org.apache.doris.mtmv.ivm.IvmDryRunLimit;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
@@ -206,6 +207,15 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         explainCtx.setStatementContext(statementContext);
         statementContext.setConnectContext(explainCtx);
         return explainCtx;
+    }
+
+    @Override
+    public Optional<String> getExplainText(ConnectContext ctx) throws Exception {
+        if (refreshMTMVInfo.getRefreshMode() != RefreshMode.AUTO) {
+            return Optional.empty();
+        }
+        MTMV mtmv = getMtmv();
+        return Optional.of(IvmAutoRefreshCost.explain(mtmv, ctx));
     }
 
     @Override
