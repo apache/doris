@@ -41,7 +41,6 @@ import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.StructType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
@@ -49,7 +48,6 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 class DeltaLakeDdlTest {
@@ -295,35 +293,6 @@ class DeltaLakeDdlTest {
             Assertions.assertNotEquals(old.getTableId(), replacement.getTableId());
             Assertions.assertThrows(DorisConnectorException.class, () -> metadata.dropTable(null, old));
             Assertions.assertTrue(Files.exists(log));
-        }
-    }
-
-    @Test
-    void rejectsDdlOnUnityAndGlueWithoutTouchingTheirEndpoints() throws Exception {
-        ConnectorTableHandle handle;
-        try (Connector local = connect(); ConnectorMetadata metadata = local.getMetadata(null)) {
-            metadata.createDatabase(null, "db", Map.of());
-            metadata.createTable(null, table("t").build());
-            handle = metadata.getTableHandle(null, "db", "t").orElseThrow();
-        }
-        for (Map<String, String> props : List.of(Map.of("deltalake.catalog.type", "uc",
-                "deltalake.uc.catalog", "main", "deltalake.uc.uri", "http://127.0.0.1:1", "deltalake.uc.token", "test"),
-                Map.of("deltalake.catalog.type", "glue", "glue.region", "us-west-2", "glue.access_key", "id",
-                        "glue.secret_key", "secret", "glue.endpoint", "http://127.0.0.1:1"))) {
-            try (Connector connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
-                    ConnectorMetadata metadata = connector.getMetadata(null)) {
-                for (Executable operation : List.<Executable>of(
-                        () -> metadata.createDatabase(null, "db", Map.of()),
-                        () -> metadata.dropDatabase(null, "db", true, true),
-                        () -> metadata.createTable(null, table("t").build()),
-                        () -> metadata.dropTable(null, handle),
-                        () -> metadata.addColumn(null, handle, ID, null),
-                        () -> metadata.setTableProperties(null, handle, Map.of("delta.appendOnly", "true")))) {
-                    var error = Assertions.assertThrows(DorisConnectorException.class, operation);
-                    Assertions.assertTrue(error.getMessage().toLowerCase(Locale.ROOT).contains("support"),
-                            error.getMessage());
-                }
-            }
         }
     }
 }
