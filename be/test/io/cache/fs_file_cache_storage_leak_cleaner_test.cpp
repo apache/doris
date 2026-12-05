@@ -38,6 +38,7 @@
 #include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_test_common.h"
 #include "io/cache/fs_file_cache_storage.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::io {
@@ -152,6 +153,10 @@ protected:
         ASSERT_TRUE(std::filesystem::exists(path));
     }
 };
+
+DORIS_TEST_SUITE_CONFIG(FSFileCacheLeakCleanerTest) {
+    declare_block_file_cache_test_config();
+}
 
 TEST_F(FSFileCacheLeakCleanerTest, disable_when_interval_non_positive) {
     ScopedLeakCleanerConfig guard;

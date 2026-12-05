@@ -70,7 +70,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -111,7 +111,6 @@ static void set_up() {
     auto engine = std::make_unique<StorageEngine>(options);
     engine_ref = engine.get();
     Status s = engine->open();
-    ASSERT_TRUE(s.ok()) << s;
     ASSERT_TRUE(s.ok()) << s;
 
     ExecEnv* exec_env = doris::ExecEnv::GetInstance();
@@ -273,6 +272,12 @@ public:
     static void TearDownTestSuite() { tear_down(); }
 };
 
+// No file cache is set up here, so it is off: with it on, removing a rowset looks one up in
+// Rowset::clear_cache().
+DORIS_TEST_SUITE_CONFIG(SnapshotLoaderTest) {
+    config::enable_file_cache = false;
+}
+
 TEST_F(SnapshotLoaderTest, NormalCase) {
     StorageEngine engine({});
     SnapshotLoader loader(engine, ExecEnv::GetInstance(), 1L, 2L);
@@ -333,6 +338,8 @@ TEST_F(SnapshotLoaderTest, NormalCase) {
 }
 
 TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPath) {
+    // The engine records broken paths in config::broken_storage_path.
+    test::expect_config_change(config::broken_storage_path);
     SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 1L, 2L);
     auto snapshot_path =
             fmt::format("{}/snapshot/20260311120000.0.86400/10001/12345", storage_root_path);
@@ -356,6 +363,7 @@ TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPath) {
 }
 
 TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPathAfterCanonicalize) {
+    test::expect_config_change(config::broken_storage_path);
     SnapshotLoader loader(*engine_ref, ExecEnv::GetInstance(), 1L, 2L);
     auto snapshot_path =
             fmt::format("{}/snapshot/20260311120001.0.86400/10001/12345", storage_root_path);
@@ -380,10 +388,6 @@ TEST_F(SnapshotLoaderTest, RejectBrokenSnapshotPathAfterCanonicalize) {
 }
 
 TEST_F(SnapshotLoaderTest, DirMoveTaskIsIdempotent) {
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
-    config::enable_file_cache = false;
-
     // 1. create a tablet
     int64_t tablet_id = 111;
     int32_t schema_hash = 222;
@@ -439,11 +443,6 @@ TEST_F(SnapshotLoaderTest, DirMoveTaskIsIdempotent) {
     ASSERT_EQ(version.second, last_version.second);
 }
 TEST_F(SnapshotLoaderTest, TestLinkSameRowsetFiles) {
-    // Converting rowset IDs clears cached files, but this fixture has no file cache.
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
-    config::enable_file_cache = false;
-
     // 1. Create a tablet
     int64_t tablet_id = 222;
     int32_t schema_hash = 333;

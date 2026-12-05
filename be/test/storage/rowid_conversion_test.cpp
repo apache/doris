@@ -68,6 +68,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -518,17 +519,13 @@ private:
     std::string absolute_dir;
 };
 
-TEST_F(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
-    const bool old_enabled = config::enable_compressed_rowid_conversion;
-    const int64_t old_threshold = config::compressed_rowid_conversion_threshold_bytes;
-    const bool old_debug = config::debug_inverted_index_compaction;
-    Defer restore {[&] {
-        config::enable_compressed_rowid_conversion = old_enabled;
-        config::compressed_rowid_conversion_threshold_bytes = old_threshold;
-        config::debug_inverted_index_compaction = old_debug;
-    }};
+DORIS_TEST_CONFIG(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
     config::enable_compressed_rowid_conversion = true;
     config::debug_inverted_index_compaction = false;
+}
+
+TEST_F(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
+    test::expect_config_change(config::compressed_rowid_conversion_threshold_bytes);
     ASSERT_TRUE(config::set_config("compressed_rowid_conversion_threshold_bytes", "16").ok());
     EXPECT_FALSE(config::set_config("compressed_rowid_conversion_threshold_bytes", "-1").ok());
     EXPECT_EQ(config::compressed_rowid_conversion_threshold_bytes, 16);
@@ -562,16 +559,16 @@ TEST_F(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
     EXPECT_EQ(select({1}), Mode::DENSE);
     EXPECT_EQ(select({1, 1}), Mode::DENSE);      // Exactly 16 bytes does not exceed the threshold.
     EXPECT_EQ(select({1, 2}), Mode::COMPRESSED); // Sum all data rowsets before allocating.
-    config::compressed_rowid_conversion_threshold_bytes = 23;
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, 23);
     EXPECT_EQ(select({3}), Mode::COMPRESSED); // Threshold need not be divisible by eight.
-    config::compressed_rowid_conversion_threshold_bytes = 24;
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, 24);
     EXPECT_EQ(select({3}), Mode::DENSE);
-    config::compressed_rowid_conversion_threshold_bytes = 0;
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, 0);
     EXPECT_EQ(select({0}), Mode::DENSE);
     EXPECT_EQ(select({1}), Mode::COMPRESSED);
-    config::compressed_rowid_conversion_threshold_bytes = INT64_MAX;
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, INT64_MAX);
     EXPECT_EQ(select({INT64_MAX}), Mode::COMPRESSED); // Do not multiply rows by eight.
-    config::enable_compressed_rowid_conversion = false;
+    test::set_config(config::enable_compressed_rowid_conversion, false);
     EXPECT_EQ(select({INT64_MAX}), Mode::DENSE);
 }
 
