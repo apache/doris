@@ -1857,6 +1857,30 @@ public class MTMVTaskTest {
                 Deencapsulation.getField(task, "ivmFallbackReason"));
     }
 
+    @Test
+    public void testMinMaxAndBitmapDeleteFallbackAllowsPartitionRefresh() throws Exception {
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.getName()).thenReturn("test_mv");
+        MTMVRefreshContext refreshContext = mockIvmIncrRefreshContext();
+
+        for (IvmFailureReason reason : Lists.newArrayList(
+                IvmFailureReason.MIN_MAX_BOUNDARY_HIT, IvmFailureReason.BITMAP_AGG_DELETE)) {
+            MTMVTask task = new MTMVTask(mtmv, relation, MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null,
+                    RefreshMode.INCREMENTAL, true, null));
+            try (MockedConstruction<IvmIncrRefreshManager> ignored = Mockito.mockConstruction(
+                    IvmIncrRefreshManager.class,
+                    (mock, context) -> Mockito.when(mock.doRefresh(Mockito.any()))
+                            .thenReturn(IvmIncrRefreshResult.fallback(reason, "boundary delete")))) {
+                Object request = Deencapsulation.invoke(task, "resolveRefreshRequest");
+                Object result = Deencapsulation.invoke(task, "executeIvmAttempt", refreshContext, request,
+                        new ConnectContext(), Lists.newArrayList());
+                Assertions.assertEquals("FALLBACK_ALLOWED", result.toString(),
+                        reason + " should allow PARTITIONS fallback before COMPLETE");
+                Assertions.assertEquals(reason.name(), Deencapsulation.getField(task, "ivmFallbackReason"));
+            }
+        }
+    }
+
     /** A request that may not fall back fails instead, with the reason it would have fallen back for. */
     @Test
     public void testExpiredOffsetInTheRebuildBeforeTheDeltaFailsAStrictRequest() {

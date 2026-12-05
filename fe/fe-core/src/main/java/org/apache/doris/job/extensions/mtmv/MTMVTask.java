@@ -436,6 +436,11 @@ public class MTMVTask extends AbstractTask {
                         fallingBack = givingUpTheIncrementalAttemptIsAFallback();
                         if (ivmResult == AttemptResultType.FALLBACK_TO_COMPLETE) {
                             disablePartitionRefresh = true;
+                        } else {
+                            // Rebuild refreshContext so the PARTITIONS fallback sees any base-table
+                            // commits that arrived after the initial context build and triggered IVM
+                            // fallback (e.g. MIN_MAX_BOUNDARY_HIT / BITMAP_AGG_DELETE).
+                            refreshContext = buildRefreshContext(tableIfs);
                         }
                         break;
                     case PARTITIONS:
@@ -1312,6 +1317,11 @@ public class MTMVTask extends AbstractTask {
         return AttemptResultType.FALLBACK_ALLOWED;
     }
 
+    private static boolean isRowLevelAggFallbackReason(String reason) {
+        return IvmFailureReason.MIN_MAX_BOUNDARY_HIT.name().equals(reason)
+                || IvmFailureReason.BITMAP_AGG_DELETE.name().equals(reason);
+    }
+
     private boolean executePartitionBasedRefresh(MTMVRefreshContext refreshContext,
             RefreshRequest request, ConnectContext ctx) throws JobException, AnalysisException {
         PartitionRefreshPlan partitionPlan = planPartitionRefresh(refreshContext, request);
@@ -1343,6 +1353,13 @@ public class MTMVTask extends AbstractTask {
             return false;
         }
         if (refreshMode == MTMVTaskRefreshMode.NOT_REFRESH) {
+            if (fallingBack && mtmv.isIvm() && isRowLevelAggFallbackReason(ivmFallbackReason)
+                    && request.allowFallback) {
+                LOG.warn("IVM partition fallback planned NOT_REFRESH after {}, mv={}, taskId={}. "
+                        + "Continuing with COMPLETE refresh to avoid skipping pending stream data.",
+                        ivmFallbackReason, mtmv.getName(), getTaskId());
+                return false;
+            }
             return true;
         }
         try {
