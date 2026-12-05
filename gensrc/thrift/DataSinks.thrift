@@ -19,6 +19,7 @@ namespace cpp doris
 namespace java org.apache.doris.thrift
 
 include "Exprs.thrift"
+include "ExternalTableSchema.thrift"
 include "Types.thrift"
 include "Descriptors.thrift"
 include "Partitions.thrift"
@@ -47,6 +48,7 @@ enum TDataSinkType {
     ICEBERG_DELETE_SINK = 19,
     ICEBERG_MERGE_SINK = 20,
     PAIMON_TABLE_SINK = 21,
+    DELTALAKE_TABLE_SINK = 22,
 }
 
 enum TResultSinkType {
@@ -706,6 +708,49 @@ struct TPaimonTableSink {
     7: optional string commit_user
 }
 
+struct TDeltaLakeColumnStats {
+    1: optional map<string, i64> null_counts
+    2: optional map<string, string> min_values
+    3: optional map<string, string> max_values
+}
+
+struct TDeltaLakeCommitData {
+    1: optional string file_path
+    2: optional i64 row_count
+    3: optional i64 file_size
+    4: optional i64 modification_time
+    5: optional list<string> partition_values
+    // Parallel to partition_values, distinguishing SQL NULL from an empty string.
+    6: optional list<bool> partition_null_mask
+    7: optional TDeltaLakeColumnStats column_stats
+}
+
+struct TDeltaLakeTableSink {
+    1: optional string db_name
+    2: optional string tb_name
+    3: optional ExternalTableSchema.TSchema write_schema
+    4: optional PlanNodes.TDeltaLakeColumnMappingMode column_mapping_mode
+    5: optional list<i32> partition_column_indices
+    6: optional list<string> partition_column_physical_names
+    7: optional list<string> partition_column_logical_names
+    8: optional bool materialize_partition_columns
+    9: optional string output_path
+    10: optional string original_output_path
+    11: optional Types.TFileType file_type
+    12: optional map<string, string> hadoop_config
+    13: optional list<Types.TNetworkAddress> broker_addresses
+    14: optional PlanNodes.TFileCompressType compression_type
+    15: optional i64 target_file_size_bytes
+    16: optional map<string, string> static_partition_values
+    17: optional set<string> static_partition_null_keys
+    18: optional bool collect_column_stats
+    19: optional list<string> stats_min_max_paths
+    20: optional list<string> stats_null_count_paths
+    21: optional i32 stats_string_prefix_length
+    22: optional bool enable_variant_shredding
+    23: optional map<string, string> variant_shredding_schemas
+}
+
 struct TDataSink {
   1: required TDataSinkType type
   2: optional TDataStreamSink stream_sink
@@ -727,4 +772,5 @@ struct TDataSink {
   19: optional TIcebergDeleteSink iceberg_delete_sink
   20: optional TIcebergMergeSink iceberg_merge_sink
   21: optional TPaimonTableSink paimon_table_sink
+  22: optional TDeltaLakeTableSink deltalake_table_sink
 }

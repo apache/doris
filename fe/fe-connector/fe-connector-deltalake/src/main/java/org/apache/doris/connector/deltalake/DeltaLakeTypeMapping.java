@@ -28,6 +28,7 @@ import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DateType;
 import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.DoubleType;
+import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.FloatType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
@@ -61,7 +62,63 @@ final class DeltaLakeTypeMapping {
     private DeltaLakeTypeMapping() {
     }
 
+    /** CREATE/ALTER types follow Doris write semantics, independent of the catalog's read-mapping options. */
+    static DataType toDeltaType(ConnectorType type) {
+        return switch (type.getTypeName().toUpperCase(Locale.ROOT)) {
+            case "BOOLEAN" -> BooleanType.BOOLEAN;
+            case "TINYINT" -> ByteType.BYTE;
+            case "SMALLINT" -> ShortType.SHORT;
+            case "INT", "INTEGER" -> IntegerType.INTEGER;
+            case "BIGINT" -> LongType.LONG;
+            case "FLOAT" -> FloatType.FLOAT;
+            case "DOUBLE" -> DoubleType.DOUBLE;
+            case "DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128" -> {
+                int precision = type.getPrecision();
+                int scale = type.getScale();
+                if (precision < 1 || precision > 38 || scale < 0 || scale > precision) {
+                    throw new DorisConnectorException("Invalid Delta decimal (" + precision + ", " + scale
+                            + "): precision must be 1..38 and scale must be 0..precision");
+                }
+                yield new DecimalType(precision, scale);
+            }
+            case "CHAR", "VARCHAR", "STRING" -> StringType.STRING;
+            case "VARBINARY" -> BinaryType.BINARY;
+            case "DATE", "DATEV2" -> DateType.DATE;
+            case "TIMESTAMPTZ", "DATETIME", "DATETIMEV2" -> {
+                if (type.getPrecision() > 6) {
+                    throw new DorisConnectorException("Delta timestamps support at most 6 fractional digits: " + type);
+                }
+                yield "TIMESTAMPTZ".equalsIgnoreCase(type.getTypeName())
+                        ? TimestampType.TIMESTAMP : TimestampNTZType.TIMESTAMP_NTZ;
+            }
+            case "VARIANT", "VARIANT_COMPUTE_V2" -> VariantType.VARIANT;
+            case "ARRAY" -> new ArrayType(toDeltaType(type.getChildren().get(0)), type.isChildNullable(0));
+            case "MAP" -> new MapType(toDeltaType(type.getChildren().get(0)), toDeltaType(type.getChildren().get(1)),
+                    type.isChildNullable(1));
+            case "STRUCT" -> {
+                List<StructField> fields = new ArrayList<>();
+                for (int i = 0; i < type.getChildren().size(); i++) {
+                    fields.add(toDeltaField(type.getFieldNames().get(i), type.getChildren().get(i),
+                            type.isChildNullable(i), type.getChildComment(i)));
+                }
+                yield new StructType(fields);
+            }
+            default -> throw new DorisConnectorException("Unsupported Doris type for Delta Lake writes: " + type);
+        };
+    }
+
+    static StructField toDeltaField(String name, ConnectorType type, boolean nullable, String comment) {
+        FieldMetadata metadata = comment == null || comment.isEmpty() ? FieldMetadata.empty()
+                : FieldMetadata.builder().putString("comment", comment).build();
+        return new StructField(name, toDeltaType(type), nullable, metadata);
+    }
+
     static ConnectorType toConnectorType(DataType type, boolean mapTimestampTz, boolean mapVarbinary) {
+        return toConnectorType(type, mapTimestampTz, mapVarbinary, false);
+    }
+
+    static ConnectorType toConnectorType(DataType type, boolean mapTimestampTz, boolean mapVarbinary,
+            boolean nullableStructFields) {
         String primitive = PRIMITIVES.get(type);
         if (primitive != null) {
             return ConnectorType.of(primitive);
@@ -84,13 +141,15 @@ final class DeltaLakeTypeMapping {
         }
         if (type instanceof ArrayType) {
             ArrayType array = (ArrayType) type;
-            return ConnectorType.arrayOf(toConnectorType(array.getElementType(), mapTimestampTz, mapVarbinary),
+            return ConnectorType.arrayOf(
+                    toConnectorType(array.getElementType(), mapTimestampTz, mapVarbinary, nullableStructFields),
                     array.containsNull());
         }
         if (type instanceof MapType) {
             MapType map = (MapType) type;
-            return ConnectorType.mapOf(toConnectorType(map.getKeyType(), mapTimestampTz, mapVarbinary),
-                    toConnectorType(map.getValueType(), mapTimestampTz, mapVarbinary),
+            return ConnectorType.mapOf(
+                    toConnectorType(map.getKeyType(), mapTimestampTz, mapVarbinary, nullableStructFields),
+                    toConnectorType(map.getValueType(), mapTimestampTz, mapVarbinary, nullableStructFields),
                     map.getValueField().isNullable());
         }
         if (type instanceof StructType) {
@@ -100,8 +159,8 @@ final class DeltaLakeTypeMapping {
             List<String> comments = new ArrayList<>();
             for (StructField field : ((StructType) type).fields()) {
                 names.add(field.getName().toLowerCase(Locale.ROOT));
-                types.add(toConnectorType(field.getDataType(), mapTimestampTz, mapVarbinary));
-                nullable.add(field.isNullable());
+                types.add(toConnectorType(field.getDataType(), mapTimestampTz, mapVarbinary, nullableStructFields));
+                nullable.add(nullableStructFields || field.isNullable());
                 comments.add(field.getMetadata().contains("comment")
                         ? field.getMetadata().getString("comment") : "");
             }

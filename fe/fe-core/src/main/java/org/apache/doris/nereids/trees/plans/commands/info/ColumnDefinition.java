@@ -229,6 +229,11 @@ public class ColumnDefinition {
         return defaultValue.map(DefaultValue::getValue).orElse(null);
     }
 
+    /** Preserves an explicit DEFAULT NULL across the connector DDL boundary. */
+    public String getExplicitNullDefaultSql() {
+        return hasDefaultValue() && getDefaultValueString() == null ? "NULL" : null;
+    }
+
     public boolean isVisible() {
         return isVisible;
     }

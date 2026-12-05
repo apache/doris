@@ -80,7 +80,7 @@ class DeltaLakePartitionFreshnessTest {
         owner = CatalogMetaCache.unmanaged();
         freshness = new DeltaLakePartitionFreshness(owner, Map.of());
         metadata = new DeltaLakeConnectorMetadata(runtime, properties, new DeltaLakeSnapshotCache(owner, Map.of()),
-                new DeltaLakeStatisticsCache(owner, Map.of()), freshness);
+                new DeltaLakeStatisticsCache(owner, Map.of()), freshness, owner);
     }
 
     @AfterEach

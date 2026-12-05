@@ -22,6 +22,8 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
+import io.delta.kernel.Snapshot;
+
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -32,6 +34,7 @@ final class DeltaLakeStatementScope {
     static final String EXPLICIT_VERSION_NAMESPACE = "deltalake.time-travel-version";
     static final String TIMESTAMP_NAMESPACE = "deltalake.snapshot-timestamp";
 
+    static final String DATA_SNAPSHOT_NAMESPACE = "deltalake.data-snapshot";
     static final String FILE_COUNT_NAMESPACE = "deltalake.file-count";
 
     /** Observed only at this statement's fixed table identity/version; never a cross-query cache. */
@@ -45,6 +48,12 @@ final class DeltaLakeStatementScope {
     }
 
     private DeltaLakeStatementScope() {
+    }
+
+    static Snapshot dataSnapshot(ConnectorSession session, DeltaLakeTableHandle handle, Supplier<Snapshot> loader) {
+        // Ordinary reads and writes choose one base. Explicit historical reads have separate coordinates.
+        return ConnectorStatementScopes.resolveInStatement(session, DATA_SNAPSHOT_NAMESPACE,
+                handle.getDatabase(), handle.getTable(), loader);
     }
 
     static Optional<DeltaLakeTableHandle> resolve(ConnectorSession session, String database, String table,

@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 
 import java.util.Map;
+import java.util.Set;
 
 public final class DeltaLakeConnectorProvider implements ConnectorProvider {
     @Override
@@ -35,8 +36,8 @@ public final class DeltaLakeConnectorProvider implements ConnectorProvider {
     }
 
     @Override
-    public String displayEngineName() {
-        return "Delta Lake";
+    public Set<String> acceptedCreateTableEngineNames() {
+        return Set.of(getType());
     }
 
     @Override

@@ -64,10 +64,6 @@ class DeltaLakeFileIOTest {
                 stream.readFully(bytes, 0, bytes.length);
                 Assertions.assertEquals("cdef", new String(bytes, StandardCharsets.UTF_8));
             }
-            Assertions.assertThrows(UnsupportedOperationException.class, () -> io.mkdirs(path));
-            Assertions.assertThrows(UnsupportedOperationException.class, () -> io.delete(path));
-            Assertions.assertThrows(UnsupportedOperationException.class, () -> io.newOutputFile(path));
-            Assertions.assertThrows(UnsupportedOperationException.class, () -> io.copyFileAtomically(path, path, true));
         }
     }
 

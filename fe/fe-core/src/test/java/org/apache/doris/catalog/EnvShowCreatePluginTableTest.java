@@ -126,6 +126,21 @@ public class EnvShowCreatePluginTableTest {
     }
 
     @Test
+    public void omitsAbsentLocationAndPropertiesForManagedConnectorTables() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class, Mockito.CALLS_REAL_METHODS);
+        stubLeadIn(table);
+        Mockito.doReturn(true).when(table).supportsShowCreateDdl();
+        Mockito.doReturn("").when(table).getShowSortClause();
+        Mockito.doReturn("PARTITION BY LIST (`id`) ()").when(table).getShowPartitionClause();
+        Mockito.doReturn("").when(table).getShowLocation();
+        Mockito.doReturn(Map.of()).when(table).getTableProperties();
+        String ddl = renderDdl(table);
+        Assertions.assertTrue(ddl.contains("PARTITION BY LIST (`id`) ()"), ddl);
+        Assertions.assertFalse(ddl.contains("LOCATION"), ddl);
+        Assertions.assertFalse(ddl.contains("PROPERTIES"), ddl);
+    }
+
+    @Test
     public void suppressesPartitionClauseForSystemTable() {
         // A system table ($snapshots etc.) renders its SOURCE table's DDL but NOT a PARTITION BY clause
         // (mirroring the legacy arm, which gated partitions on the table being the data table). The sort clause

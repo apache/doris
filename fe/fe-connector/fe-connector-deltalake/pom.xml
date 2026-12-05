@@ -185,6 +185,13 @@ under the License.
             <artifactId>apache-client</artifactId>
         </dependency>
 
+        <!-- Keep ApplyUserAgentInterceptor and its execution.interceptors resource in the same
+             child-first loader as the plugin's S3 client and sdk-core ExecutionInterceptor. -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>s3-transfer-manager</artifactId>
+        </dependency>
+
         <!-- Glue signs catalog requests with the plugin's own BOM-managed SDK and HTTP transport. -->
         <dependency>
             <groupId>software.amazon.awssdk</groupId>

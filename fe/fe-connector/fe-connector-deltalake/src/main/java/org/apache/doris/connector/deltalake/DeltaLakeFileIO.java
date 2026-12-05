@@ -31,6 +31,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
@@ -42,11 +43,12 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 
 /**
- * Read-only DefaultEngine IO with catalog-owned Hadoop clients.
+ * DefaultEngine IO with catalog-owned Hadoop clients.
  *
  * <p>Kernel's default HadoopFileIO obtains a filesystem for each operation but never closes it.
  * With fs.hdfs.impl.disable.cache=true that creates a new client on each read. Instead, retain one
@@ -54,6 +56,8 @@ import java.util.concurrent.FutureTask;
  * global Hadoop cache entries. Directory discovery borrows the same instances.
  */
 class DeltaLakeFileIO implements FileIO, AutoCloseable {
+    static final String S3_CONDITIONAL_CREATE_ENABLED = "fs.s3a.create.conditional.enabled";
+
     private final Configuration configuration;
     private final ConnectorContext context;
     // Publish the task under this monitor, then initialize outside it: different authorities and
@@ -63,6 +67,7 @@ class DeltaLakeFileIO implements FileIO, AutoCloseable {
 
     DeltaLakeFileIO(Configuration configuration, ConnectorContext context) {
         this.configuration = new Configuration(configuration);
+        this.configuration.setBoolean(S3_CONDITIONAL_CREATE_ENABLED, true);
         this.configuration.setClassLoader(DeltaLakeFileIO.class.getClassLoader());
         this.context = context;
     }
@@ -154,23 +159,53 @@ class DeltaLakeFileIO implements FileIO, AutoCloseable {
     }
 
     @Override
-    public boolean mkdirs(String path) {
-        throw new UnsupportedOperationException("Delta Lake connector is read-only");
+    public boolean mkdirs(String path) throws IOException {
+        Path directory = new Path(path);
+        return fileSystem(directory).mkdirs(directory);
+    }
+
+    DeltaLakeOutputFile.PendingWrite openWrite(String path, boolean atomic, boolean overwrite, boolean deferred)
+            throws IOException {
+        return new DeltaLakeOutputFile(this, path).open(atomic, overwrite, () -> { }, deferred);
     }
 
     @Override
     public OutputFile newOutputFile(String path) {
-        throw new UnsupportedOperationException("Delta Lake connector is read-only");
+        return new DeltaLakeOutputFile(this, path);
     }
 
     @Override
-    public boolean delete(String path) {
-        throw new UnsupportedOperationException("Delta Lake connector is read-only");
+    public boolean delete(String path) throws IOException {
+        Path file = new Path(path);
+        FileSystem fs = fileSystem(file);
+        try {
+            if (fs.getFileStatus(file).isDirectory()) {
+                throw new IOException("Cannot delete a Delta directory as a file: " + path);
+            }
+        } catch (FileNotFoundException missing) {
+            return false;
+        }
+        return fs.delete(file, false);
     }
 
     @Override
-    public void copyFileAtomically(String source, String destination, boolean overwrite) {
-        throw new UnsupportedOperationException("Delta Lake connector is read-only");
+    public void copyFileAtomically(String source, String destination, boolean overwrite) throws IOException {
+        Path file = new Path(source);
+        new DeltaLakeOutputFile(this, destination).copyFrom(fileSystem(file).open(file), overwrite);
+    }
+
+    // Local hard links and atomic moves have no Hadoop FileSystem equivalent.
+    <T> T authenticated(Callable<T> action) throws IOException {
+        try {
+            return context.executeAuthenticated(action);
+        } catch (IOException | RuntimeException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted during Delta filesystem operation", e);
+        } catch (Exception e) {
+            throw new IOException("Failed authenticated Delta filesystem operation", e);
+        }
     }
 
     @Override

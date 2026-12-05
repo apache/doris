@@ -185,6 +185,11 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
                 pinned.getVersion(), pinned, kind, null);
     }
 
+    DeltaLakeTableHandle withSnapshot(Snapshot pinned) {
+        verifyId(tableId, DeltaKernelCompat.tableId(pinned));
+        return wrap(pinned);
+    }
+
     Snapshot snapshot(DeltaLakeRuntime runtime) {
         return snapshot == null ? snapshot(runtime.engine(reference), runtime.resolver) : snapshot;
     }
