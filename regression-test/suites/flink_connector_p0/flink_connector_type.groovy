@@ -148,7 +148,7 @@ VALUES
     logger.info("Runtime java version: ${javaVersion}")
 
     def addOpens = ""
-    if (javaVersion.startsWith("17")) {
+    if (Runtime.version().feature() >= 17) {
         addOpens = "--add-opens=java.base/java.nio=ALL-UNNAMED  --add-opens=java.base/java.lang=ALL-UNNAMED"
     }
 
