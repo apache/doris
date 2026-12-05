@@ -328,7 +328,12 @@ class IvmAggDeltaHandler {
             DeltaPlanParts delta, IvmAggMeta aggMeta, IvmIncrRefreshContext ctx,
             IvmDeltaRewriteState rewriteState, int maxDeltaIndex) {
         LogicalOlapScan rawMvScan = buildMvScan(ctx.getMtmv(), ctx);
-        if (!aggMeta.isScalarAgg() && !rewriteState.hasDuplicateBaseTable()) {
+        boolean isDryRun = ctx.getConnectContext() != null
+                && ctx.getConnectContext().getStatementContext() != null
+                && ctx.getConnectContext().getStatementContext().getIvmRewriteContext()
+                        .map(IvmRewriteContext::isDryRun)
+                        .orElse(false);
+        if (!aggMeta.isScalarAgg() && !rewriteState.hasDuplicateBaseTable() && !isDryRun) {
             if (Config.isNotCloudMode()) {
                 rawMvScan = pruneMvScanPartitions(rawMvScan, delta.topDeltaProject, ctx.getMtmv());
             } else if (ctx.getRewriteResult() != null) {

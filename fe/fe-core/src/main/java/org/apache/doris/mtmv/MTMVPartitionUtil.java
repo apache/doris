@@ -389,22 +389,7 @@ public class MTMVPartitionUtil {
             return Optional.empty();
         }
 
-        Map<Pair<BaseTableInfo, String>, Set<Long>> basePartToMvPartIds = Maps.newHashMap();
-        for (Entry<String, Map<MTMVRelatedTableIf, Set<String>>> mvEntry : partitionMappings.entrySet()) {
-            Partition mvPartition = mtmv.getPartition(mvEntry.getKey());
-            if (mvPartition == null) {
-                continue;
-            }
-            for (Entry<MTMVRelatedTableIf, Set<String>> tableEntry : mvEntry.getValue().entrySet()) {
-                BaseTableInfo baseInfo = new BaseTableInfo(tableEntry.getKey());
-                for (String basePartName : tableEntry.getValue()) {
-                    basePartToMvPartIds.computeIfAbsent(Pair.of(baseInfo, basePartName),
-                            k -> Sets.newLinkedHashSet()).add(mvPartition.getId());
-                }
-            }
-        }
-
-        Set<Long> affectedMvPartIds = Sets.newLinkedHashSet();
+        Set<Pair<BaseTableInfo, String>> changedBaseParts = Sets.newHashSet();
         for (Entry<OlapTable, Set<Long>> entry : deltaPartitionsByTable.entrySet()) {
             if (CollectionUtils.isEmpty(entry.getValue())) {
                 continue;
@@ -416,14 +401,31 @@ public class MTMVPartitionUtil {
                 if (basePart == null) {
                     return Optional.empty();
                 }
-                Set<Long> mappedMvPartIds = basePartToMvPartIds.get(Pair.of(baseInfo, basePart.getName()));
-                if (CollectionUtils.isEmpty(mappedMvPartIds)) {
-                    return Optional.empty();
-                }
-                affectedMvPartIds.addAll(mappedMvPartIds);
+                changedBaseParts.add(Pair.of(baseInfo, basePart.getName()));
             }
         }
-        if (affectedMvPartIds.isEmpty() || affectedMvPartIds.size() >= mtmv.getPartitionIds().size()) {
+
+        Set<Long> affectedMvPartIds = Sets.newLinkedHashSet();
+        Set<Pair<BaseTableInfo, String>> matchedBaseParts = Sets.newHashSetWithExpectedSize(changedBaseParts.size());
+        for (Entry<String, Map<MTMVRelatedTableIf, Set<String>>> mvEntry : partitionMappings.entrySet()) {
+            Partition mvPartition = mtmv.getPartition(mvEntry.getKey());
+            if (mvPartition == null) {
+                continue;
+            }
+            for (Entry<MTMVRelatedTableIf, Set<String>> tableEntry : mvEntry.getValue().entrySet()) {
+                BaseTableInfo baseInfo = new BaseTableInfo(tableEntry.getKey());
+                for (String basePartName : tableEntry.getValue()) {
+                    Pair<BaseTableInfo, String> key = Pair.of(baseInfo, basePartName);
+                    if (changedBaseParts.contains(key)) {
+                        affectedMvPartIds.add(mvPartition.getId());
+                        matchedBaseParts.add(key);
+                    }
+                }
+            }
+        }
+        if (matchedBaseParts.size() < changedBaseParts.size()
+                || affectedMvPartIds.isEmpty()
+                || affectedMvPartIds.size() >= mtmv.getPartitionIds().size()) {
             return Optional.empty();
         }
         List<Long> sorted = Lists.newArrayList(affectedMvPartIds);
