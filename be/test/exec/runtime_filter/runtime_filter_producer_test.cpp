@@ -21,12 +21,19 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <map>
+#include <memory>
 #include <numeric>
 #include <string>
+#include <vector>
 
 #include "core/data_type/data_type_number.h"
+#include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_merger.h"
+#include "exec/runtime_filter/runtime_filter_mgr.h"
+#include "exec/runtime_filter/runtime_filter_producer_helper.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exprs/bloom_filter_func.h"
 #include "exprs/hybrid_set.h"
@@ -34,7 +41,85 @@
 
 namespace doris {
 
-class RuntimeFilterProducerTest : public RuntimeFilterTest {};
+class RuntimeFilterProducerTest : public RuntimeFilterTest {
+protected:
+    std::shared_ptr<PipelineFragmentContext> bind_direct_route() {
+        auto context = PipelineFragmentContext::create_shared(
+                TUniqueId(), TPipelineFragmentParams(), _query_ctx, ExecEnv::GetInstance(),
+                [](RuntimeState*, Status*) {});
+        context->_local_broadcast_rf_merge_bypass_ids.insert(0);
+        for (auto& state : _runtime_states) {
+            state->set_task_execution_context(context);
+        }
+        return context;
+    }
+
+    void check_direct_publish(TRuntimeFilterType::type type, bool shared) {
+        auto context = bind_direct_route();
+        auto desc = TRuntimeFilterDescBuilder()
+                            .set_type(type)
+                            .set_build_bf_by_runtime_size(false)
+                            .set_bloom_filter_size_bytes(1024)
+                            .set_is_broadcast_join(true)
+                            .add_planId_to_target_expr(0)
+                            .build();
+        std::shared_ptr<RuntimeFilterProducer> p0, p1;
+        ASSERT_TRUE(_runtime_states[0]->register_producer_runtime_filter(desc, &p0).ok());
+        ASSERT_TRUE(_runtime_states[1]->register_producer_runtime_filter(desc, &p1).ok());
+        std::shared_ptr<RuntimeFilterConsumer> c0, c1;
+        ASSERT_TRUE(_runtime_states[0]->register_consumer_runtime_filter(desc, true, 0, &c0).ok());
+        desc.__set_force_local_merge(true);
+        ASSERT_TRUE(_runtime_states[1]->register_consumer_runtime_filter(desc, false, 0, &c1).ok());
+        ASSERT_TRUE(_query_ctx->runtime_filter_mgr()->get_consume_filters(0).empty());
+        ASSERT_EQ(_local_mgrs[0]->get_consume_filters(0).size(), 1);
+        ASSERT_EQ(_local_mgrs[1]->get_consume_filters(0).size(), 1);
+        std::shared_ptr<LocalMergeContext> merge;
+        ASSERT_TRUE(_query_ctx->runtime_filter_mgr()->get_local_merge_context(0, 0, &merge).ok());
+        ASSERT_EQ(merge->merger->get_expected_producer_num(), 2);
+        auto initial_wrapper = merge->merger->_wrapper;
+        ASSERT_TRUE(p0->init(2).ok());
+        ASSERT_TRUE(p0->insert(ColumnHelper::create_column<DataTypeInt32>({5, 6}), 0).ok());
+        auto w0 = p0->wrapper();
+        if (shared) {
+            p1->set_wrapper(w0);
+        } else {
+            ASSERT_TRUE(p1->init(2).ok());
+            ASSERT_TRUE(p1->insert(ColumnHelper::create_column<DataTypeInt32>({5, 6}), 0).ok());
+        }
+        auto w1 = p1->wrapper();
+        p0->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+        p1->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+        EXPECT_EQ(p0->detect_local_in_filter(_runtime_states[0].get()), nullptr);
+        EXPECT_FALSE(w0->disable_always_true_logic());
+        ASSERT_TRUE(p0->publish(_runtime_states[0].get(), true).ok());
+        ASSERT_EQ(c0->_rf_state, RuntimeFilterConsumer::State::READY);
+        ASSERT_EQ(c1->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+        ASSERT_TRUE(p1->publish(_runtime_states[1].get(), !shared).ok());
+        ASSERT_EQ(c1->_rf_state, RuntimeFilterConsumer::State::READY);
+        EXPECT_EQ(c0->_wrapper, w0);
+        EXPECT_EQ(c1->_wrapper, w1);
+        EXPECT_EQ(merge->merger->_received_producer_num, 0);
+        EXPECT_FALSE(merge->merger->ready());
+        EXPECT_EQ(merge->merger->_wrapper, initial_wrapper);
+        EXPECT_EQ(initial_wrapper->get_state(), RuntimeFilterWrapper::State::UNINITED);
+        for (auto& wrapper : {w0, w1}) {
+            if (type == TRuntimeFilterType::IN) {
+                int32_t five = 5, six = 6, absent = 12345;
+                ASSERT_EQ(wrapper->hybrid_set()->size(), 2);
+                EXPECT_TRUE(wrapper->hybrid_set()->find(&five));
+                EXPECT_TRUE(wrapper->hybrid_set()->find(&six));
+                EXPECT_FALSE(wrapper->hybrid_set()->find(&absent));
+            } else {
+                auto values = ColumnHelper::create_column<DataTypeInt32>({5, 6, 12345});
+                std::vector<uint8_t> matches(3);
+                wrapper->bloom_filter_func()->find_fixed_len(values, matches.data());
+                EXPECT_TRUE(matches[0]);
+                EXPECT_TRUE(matches[1]);
+                EXPECT_FALSE(matches[2]);
+            }
+        }
+    }
+};
 
 TEST_F(RuntimeFilterProducerTest, basic) {
     std::shared_ptr<RuntimeFilterProducer> producer;
@@ -712,6 +797,164 @@ TEST_F(RuntimeFilterProducerTest, publish_release_wrapper) {
     producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::DISABLED);
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(producer->publish(_runtime_states[0].get(), true));
     ASSERT_EQ(producer->_wrapper, nullptr);
+}
+
+TEST_F(RuntimeFilterProducerTest, direct_broadcast_shared_in) {
+    check_direct_publish(TRuntimeFilterType::IN, true);
+}
+
+TEST_F(RuntimeFilterProducerTest, direct_broadcast_private_in) {
+    check_direct_publish(TRuntimeFilterType::IN, false);
+}
+
+TEST_F(RuntimeFilterProducerTest, direct_broadcast_shared_bloom) {
+    check_direct_publish(TRuntimeFilterType::BLOOM, true);
+}
+
+TEST_F(RuntimeFilterProducerTest, direct_broadcast_private_bloom) {
+    check_direct_publish(TRuntimeFilterType::BLOOM, false);
+}
+
+TEST_F(RuntimeFilterProducerTest, direct_broadcast_disabled_instance_is_private) {
+    auto context = bind_direct_route();
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_type(TRuntimeFilterType::IN)
+                        .set_build_bf_by_runtime_size(false)
+                        .set_is_broadcast_join(true)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    std::shared_ptr<RuntimeFilterProducer> p0, p1;
+    ASSERT_TRUE(_runtime_states[0]->register_producer_runtime_filter(desc, &p0).ok());
+    ASSERT_TRUE(_runtime_states[1]->register_producer_runtime_filter(desc, &p1).ok());
+    std::shared_ptr<RuntimeFilterConsumer> c0, c1;
+    ASSERT_TRUE(_runtime_states[0]->register_consumer_runtime_filter(desc, true, 0, &c0).ok());
+    ASSERT_TRUE(_runtime_states[1]->register_consumer_runtime_filter(desc, true, 0, &c1).ok());
+    ASSERT_TRUE(p0->init(1).ok());
+    ASSERT_TRUE(p0->insert(ColumnHelper::create_column<DataTypeInt32>({5}), 0).ok());
+    p0->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    auto complete = p0->wrapper();
+    ASSERT_TRUE(p0->publish(_runtime_states[0].get(), true).ok());
+
+    RuntimeFilterProducerHelper skipped(false, true);
+    skipped._producers = {p1};
+    ASSERT_TRUE(skipped.skip_process(_runtime_states[1].get()).ok());
+    ASSERT_TRUE(skipped.skip_process(_runtime_states[1].get()).ok());
+    EXPECT_EQ(c0->_wrapper, complete);
+    EXPECT_EQ(complete->get_state(), RuntimeFilterWrapper::State::READY);
+    int32_t five = 5;
+    EXPECT_TRUE(complete->hybrid_set()->find(&five));
+    ASSERT_EQ(c1->_rf_state, RuntimeFilterConsumer::State::READY);
+    EXPECT_NE(c1->_wrapper, complete);
+    EXPECT_EQ(c1->_wrapper->get_state(), RuntimeFilterWrapper::State::DISABLED);
+    std::vector<RuntimeFilterExprPtr> exprs;
+    ASSERT_TRUE(c1->acquire_expr(exprs).ok());
+    EXPECT_TRUE(exprs.empty());
+    std::shared_ptr<LocalMergeContext> merge;
+    ASSERT_TRUE(_query_ctx->runtime_filter_mgr()->get_local_merge_context(0, 0, &merge).ok());
+    EXPECT_EQ(merge->merger->_received_producer_num, 0);
+}
+
+TEST_F(RuntimeFilterProducerTest, original_direct_in_remains_available_for_left_semi) {
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_type(TRuntimeFilterType::IN)
+                        .set_build_bf_by_runtime_size(false)
+                        .set_is_broadcast_join(true)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    ASSERT_TRUE(_runtime_states[0]->register_producer_runtime_filter(desc, &producer).ok());
+    std::shared_ptr<RuntimeFilterConsumer> consumer;
+    ASSERT_TRUE(
+            _runtime_states[0]->register_consumer_runtime_filter(desc, false, 0, &consumer).ok());
+    ASSERT_TRUE(producer->init(1).ok());
+    ASSERT_TRUE(producer->insert(ColumnHelper::create_column<DataTypeInt32>({5}), 0).ok());
+    producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    EXPECT_EQ(producer->detect_local_in_filter(_runtime_states[0].get()), producer->wrapper());
+}
+
+TEST_F(RuntimeFilterProducerTest, uncovered_instance_keeps_global_publish) {
+    auto context = bind_direct_route();
+    context->_local_broadcast_rf_merge_bypass_ids.clear();
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_type(TRuntimeFilterType::IN)
+                        .set_build_bf_by_runtime_size(false)
+                        .set_is_broadcast_join(true)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    ASSERT_TRUE(_runtime_states[0]->register_producer_runtime_filter(desc, &producer).ok());
+    std::shared_ptr<RuntimeFilterConsumer> consumer;
+    ASSERT_TRUE(
+            _runtime_states[1]->register_consumer_runtime_filter(desc, true, 0, &consumer).ok());
+    EXPECT_TRUE(_local_mgrs[1]->get_consume_filters(0).empty());
+    ASSERT_EQ(_query_ctx->runtime_filter_mgr()->get_consume_filters(0).size(), 1);
+    ASSERT_TRUE(producer->init(1).ok());
+    ASSERT_TRUE(producer->insert(ColumnHelper::create_column<DataTypeInt32>({5}), 0).ok());
+    producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    EXPECT_EQ(producer->detect_local_in_filter(_runtime_states[0].get()), nullptr);
+    ASSERT_TRUE(producer->publish(_runtime_states[0].get(), true).ok());
+    ASSERT_EQ(consumer->_rf_state, RuntimeFilterConsumer::State::READY);
+    int32_t five = 5;
+    EXPECT_TRUE(consumer->_wrapper->hybrid_set()->find(&five));
+}
+
+TEST_F(RuntimeFilterProducerTest, remote_target_cannot_use_local_route_marker) {
+    auto context = bind_direct_route();
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_is_broadcast_join(true)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    desc.__set_has_remote_targets(true);
+    desc.__set_has_local_targets(false);
+    std::shared_ptr<RuntimeFilterConsumer> consumer;
+    ASSERT_TRUE(
+            _runtime_states[0]->register_consumer_runtime_filter(desc, false, 0, &consumer).ok());
+    EXPECT_TRUE(_local_mgrs[0]->get_consume_filters(0).empty());
+    EXPECT_EQ(_query_ctx->runtime_filter_mgr()->get_consume_filters(0).size(), 1);
+}
+
+TEST_F(RuntimeFilterProducerTest, direct_broadcast_empty_build) {
+    auto context = bind_direct_route();
+    for (auto type : {TRuntimeFilterType::IN, TRuntimeFilterType::BLOOM}) {
+        int id = static_cast<int>(type);
+        context->_local_broadcast_rf_merge_bypass_ids.insert(id);
+        auto desc = TRuntimeFilterDescBuilder(id)
+                            .set_type(type)
+                            .set_build_bf_by_runtime_size(false)
+                            .set_bloom_filter_size_bytes(1024)
+                            .set_is_broadcast_join(true)
+                            .add_planId_to_target_expr(0)
+                            .build();
+        std::shared_ptr<RuntimeFilterProducer> p0, p1;
+        ASSERT_TRUE(_runtime_states[0]->register_producer_runtime_filter(desc, &p0).ok());
+        ASSERT_TRUE(_runtime_states[1]->register_producer_runtime_filter(desc, &p1).ok());
+        std::shared_ptr<RuntimeFilterConsumer> c0, c1;
+        ASSERT_TRUE(_runtime_states[0]->register_consumer_runtime_filter(desc, true, 0, &c0).ok());
+        ASSERT_TRUE(_runtime_states[1]->register_consumer_runtime_filter(desc, true, 0, &c1).ok());
+        RuntimeFilterProducerHelper builder(true, true), follower(false, true);
+        builder._producers = {p0};
+        follower._producers = {p1};
+        std::map<int, std::shared_ptr<RuntimeFilterWrapper>> shared;
+        ASSERT_TRUE(builder.build(_runtime_states[0].get(), nullptr, true, shared).ok());
+        ASSERT_TRUE(follower.build(_runtime_states[1].get(), nullptr, true, shared).ok());
+        ASSERT_TRUE(builder.publish(_runtime_states[0].get()).ok());
+        ASSERT_TRUE(follower.publish(_runtime_states[1].get()).ok());
+        EXPECT_EQ(c0->_rf_state, RuntimeFilterConsumer::State::READY);
+        EXPECT_EQ(c1->_rf_state, RuntimeFilterConsumer::State::READY);
+        EXPECT_EQ(c0->_wrapper, shared.at(id));
+        EXPECT_EQ(c1->_wrapper, shared.at(id));
+        if (type == TRuntimeFilterType::IN) {
+            EXPECT_EQ(shared.at(id)->hybrid_set()->size(), 0);
+        } else {
+            auto values = ColumnHelper::create_column<DataTypeInt32>({5, 6});
+            std::vector<uint8_t> matches(2);
+            shared.at(id)->bloom_filter_func()->find_fixed_len(values, matches.data());
+            EXPECT_EQ(matches, (std::vector<uint8_t> {0, 0}));
+        }
+        std::shared_ptr<LocalMergeContext> merge;
+        ASSERT_TRUE(_query_ctx->runtime_filter_mgr()->get_local_merge_context(id, 0, &merge).ok());
+        EXPECT_EQ(merge->merger->_received_producer_num, 0);
+    }
 }
 
 } // namespace doris

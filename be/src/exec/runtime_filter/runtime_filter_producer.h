@@ -140,7 +140,9 @@ public:
         // need merge mean this filter not pure local
         // the data not directly colocated with scan node
         // so that can not enable local in filter optimization
-        if (_need_do_merge(state)) {
+        // Routing a formerly merged RF directly must not enable left-semi direct return:
+        // e.g. a serial scan still feeds several probe tasks through a local exchange.
+        if (_local_merge_bypassed || _need_do_merge(state)) {
             return nullptr;
         }
         if (_wrapper->is_ready_in_filter()) {
@@ -148,6 +150,9 @@ public:
         }
         return nullptr;
     }
+
+    // Set only during registration, before pipeline tasks can execute.
+    void set_local_merge_bypassed(bool bypassed) { _local_merge_bypassed = bypassed; }
 
 private:
     RuntimeFilterProducer(const QueryContext* query_ctx, const TRuntimeFilterDesc* desc)
@@ -182,6 +187,7 @@ private:
 
     const bool _is_broadcast_join;
     bool _need_sync_filter_size = false;
+    bool _local_merge_bypassed = false;
 
     int64_t _synced_size = -1;
     std::shared_ptr<CountedFinishDependency> _dependency;

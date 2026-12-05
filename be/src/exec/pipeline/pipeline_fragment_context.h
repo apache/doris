@@ -80,6 +80,10 @@ public:
 
     Status prepare(ThreadPool* thread_pool);
 
+    bool bypasses_local_broadcast_rf_merge(int filter_id) const {
+        return _local_broadcast_rf_merge_bypass_ids.contains(filter_id);
+    }
+
     Status submit();
 
     void set_is_report_success(bool is_report_success) { _is_report_success = is_report_success; }
@@ -230,6 +234,11 @@ private:
     bool _submitted = false;
 
     Pipelines _pipelines;
+
+    size_t _task_instance_count(const Pipeline& pipeline) const;
+    void _plan_local_broadcast_rf_routes();
+    // Finalized before parallel task preparation, then read-only for this fragment.
+    std::set<int> _local_broadcast_rf_merge_bypass_ids;
     PipelineId _next_pipeline_id = 0;
     std::mutex _task_mutex;
     int _closed_tasks = 0;

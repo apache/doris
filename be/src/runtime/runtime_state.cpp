@@ -699,6 +699,8 @@ Status RuntimeState::register_producer_runtime_filter(
                 get_task_execution_context().lock());
         DORIS_CHECK(pfc);
         (*producer_filter)->set_stage(pfc->rec_cte_stage());
+        (*producer_filter)
+                ->set_local_merge_bypassed(pfc->bypasses_local_broadcast_rf_merge(desc.filter_id));
     }
     RETURN_IF_ERROR(global_runtime_filter_mgr()->register_local_merge_producer_filter(
             _query_ctx, desc, *producer_filter));
@@ -709,8 +711,22 @@ Status RuntimeState::register_consumer_runtime_filter(
         const TRuntimeFilterDesc& desc, bool need_local_merge, int node_id,
         std::shared_ptr<RuntimeFilterConsumer>* consumer_filter) {
     _registered_runtime_filter_ids.insert(desc.filter_id);
-    bool need_merge = desc.has_remote_targets || need_local_merge ||
-                      (desc.__isset.force_local_merge && desc.force_local_merge);
+    std::shared_ptr<PipelineFragmentContext> pfc;
+    // Acquire the finalized routing table before registration. As with stage stamping below,
+    // the context must remain alive during task preparation; standalone UTs have no context.
+    if (task_execution_context_inited()) {
+        pfc = std::static_pointer_cast<PipelineFragmentContext>(
+                get_task_execution_context().lock());
+        DORIS_CHECK(pfc);
+    }
+    const bool bypass_local_merge = desc.is_broadcast_join && !desc.has_remote_targets && pfc &&
+                                    pfc->bypasses_local_broadcast_rf_merge(desc.filter_id);
+    // A serial or force-local-merge scan can use its own complete broadcast producer only
+    // when the final layout proves coverage for every target. Remote consumers never bypass.
+    const bool need_merge =
+            desc.has_remote_targets ||
+            ((need_local_merge || (desc.__isset.force_local_merge && desc.force_local_merge)) &&
+             !bypass_local_merge);
     RuntimeFilterMgr* mgr = need_merge ? global_runtime_filter_mgr() : local_runtime_filter_mgr();
     RETURN_IF_ERROR(mgr->register_consumer_filter(this, desc, node_id, consumer_filter));
     // Stamp the consumer with the current recursive CTE stage so that incoming publish RPCs
@@ -719,10 +735,7 @@ Status RuntimeState::register_consumer_runtime_filter(
     // cannot have expired yet.
     // In unit-test scenarios the task execution context is never set (no PipelineFragmentContext
     // exists), so skip the stage stamping — the default stage (0) is correct.
-    if (task_execution_context_inited()) {
-        auto pfc = std::static_pointer_cast<PipelineFragmentContext>(
-                get_task_execution_context().lock());
-        DORIS_CHECK(pfc);
+    if (pfc) {
         (*consumer_filter)->set_stage(pfc->rec_cte_stage());
     }
     return Status::OK();

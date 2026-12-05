@@ -877,6 +877,11 @@ public:
         throw doris::Exception(ErrorCode::NOT_IMPLEMENTED_ERROR, _op_name);
     }
 
+    // Only scan operators opt in to instance-local broadcast RF routing.
+    virtual const std::vector<TRuntimeFilterDesc>* scan_runtime_filter_descs() const {
+        return nullptr;
+    }
+
     // Per-fragment shared partition-boundary parse result, used for
     // runtime-filter partition pruning. Returns nullptr for operators that
     // don't support this feature (default). Scan operators override to expose

@@ -348,6 +348,8 @@ Status PipelineFragmentContext::_build_and_prepare_full_pipeline(ThreadPool* thr
         RETURN_IF_ERROR(pipeline->prepare(_runtime_state.get()));
     }
 
+    _plan_local_broadcast_rf_routes();
+
     {
         SCOPED_TIMER(_build_tasks_timer);
         // 6. Build pipeline tasks and initialize local state.
@@ -355,6 +357,87 @@ Status PipelineFragmentContext::_build_and_prepare_full_pipeline(ThreadPool* thr
     }
 
     return Status::OK();
+}
+
+size_t PipelineFragmentContext::_task_instance_count(const Pipeline& pipeline) const {
+    const auto instances = _params.local_params.size();
+    return pipeline.num_tasks() > 1 ? instances : std::min(instances, size_t {1});
+}
+
+void PipelineFragmentContext::_plan_local_broadcast_rf_routes() {
+    _local_broadcast_rf_merge_bypass_ids.clear();
+    // A recursive fragment may be rebuilt with a different task layout in a later round.
+    // Use the original request: notify_close() can clear the runtime flag before a rerun.
+    if (_params.__isset.need_notify_close && _params.need_notify_close) {
+        return;
+    }
+
+    struct Candidate {
+        const TRuntimeFilterDesc* desc;
+        size_t build_instances;
+        std::set<int> targets;
+        bool needs_merge = false;
+        bool invalid = false;
+    };
+    std::map<int, Candidate> candidates;
+    for (const auto& pipeline : _pipelines) {
+        auto* build = dynamic_cast<HashJoinBuildSinkOperatorX*>(pipeline->sink());
+        if (!build || !build->is_broadcast_join()) {
+            continue;
+        }
+        for (const auto& desc : build->runtime_filter_descs()) {
+            // Only a complete broadcast input can replace a union of producer payloads.
+            if (!desc.is_broadcast_join || !desc.has_local_targets || desc.has_remote_targets ||
+                desc.planId_to_target_expr.empty() || _task_instance_count(*pipeline) == 0) {
+                continue;
+            }
+            auto [it, inserted] = candidates.try_emplace(
+                    desc.filter_id, Candidate {&desc, _task_instance_count(*pipeline), {}});
+            if (!inserted) {
+                // Multiple build definitions do not establish one instance coverage relation.
+                it->second.invalid = true;
+            }
+        }
+    }
+    if (candidates.empty()) {
+        return;
+    }
+
+    for (const auto& pipeline : _pipelines) {
+        for (const auto& op : pipeline->operators()) {
+            const auto* descriptors = op->scan_runtime_filter_descs();
+            if (!descriptors) {
+                continue;
+            }
+            for (const auto& desc : *descriptors) {
+                auto it = candidates.find(desc.filter_id);
+                if (it == candidates.end()) {
+                    continue;
+                }
+                auto& candidate = it->second;
+                const auto node_id = op->node_id();
+                // Actual task instance sets are prefixes of local_params, not [0, num_tasks).
+                // Build={0,1,2,3}, Scan={0} is covered; Build={0}, Scan={0,1,2,3} is not.
+                if (!desc.is_broadcast_join || !desc.has_local_targets || desc.has_remote_targets ||
+                    !desc.planId_to_target_expr.contains(node_id) ||
+                    !candidate.desc->planId_to_target_expr.contains(node_id) ||
+                    !candidate.targets.insert(node_id).second ||
+                    _task_instance_count(*pipeline) > candidate.build_instances) {
+                    candidate.invalid = true;
+                }
+                candidate.needs_merge |= op->is_serial_operator() ||
+                                         (desc.__isset.force_local_merge && desc.force_local_merge);
+            }
+        }
+    }
+    for (const auto& [id, candidate] : candidates) {
+        // Missing targets include scans in another fragment and non-scan consumers (e.g. CTE).
+        // Keep already-direct filters unchanged, including their left-semi optimization boundary.
+        if (!candidate.invalid && candidate.needs_merge &&
+            candidate.targets.size() == candidate.desc->planId_to_target_expr.size()) {
+            _local_broadcast_rf_merge_bypass_ids.insert(id);
+        }
+    }
 }
 
 Status PipelineFragmentContext::prepare(ThreadPool* thread_pool) {
@@ -469,7 +552,7 @@ Status PipelineFragmentContext::_build_pipeline_tasks_for_instance(
 
     for (size_t pip_idx = 0; pip_idx < _pipelines.size(); pip_idx++) {
         auto& pipeline = _pipelines[pip_idx];
-        if (pipeline->num_tasks() > 1 || instance_idx == 0) {
+        if (static_cast<size_t>(instance_idx) < _task_instance_count(*pipeline)) {
             auto task_runtime_state = RuntimeState::create_unique(
                     local_params.fragment_instance_id, _params.query_id, _params.fragment_id,
                     _params.query_options, _query_ctx->query_globals, _exec_env, _query_ctx.get());
