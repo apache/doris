@@ -39,7 +39,10 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_struct.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
 #include "runtime/runtime_state.h"
 #include "storage/changelog.h"
@@ -133,15 +136,43 @@ uint32_t BlockReader::_resolve_source_column_ordinal(uint32_t ordinal, bool use_
 
 namespace {
 
+// Returns true if a nested/complex type may contain FLOAT/DOUBLE/VARIANT/JSONB sub-values where
+// compare_at cannot distinguish signed zeros or exact representation. Complex types with only
+// exact scalar elements (e.g. ARRAY<INT>) return false so compare_at can suppress identical updates.
+bool complex_type_needs_conservative_retention(const DataTypePtr& raw_type) {
+    const DataTypePtr type = remove_nullable(raw_type);
+    const PrimitiveType pt = type->get_primitive_type();
+    if (pt == TYPE_FLOAT || pt == TYPE_DOUBLE || pt == TYPE_VARIANT || pt == TYPE_JSONB) {
+        return true;
+    }
+    if (const auto* arr = check_and_get_data_type<DataTypeArray>(type.get())) {
+        return complex_type_needs_conservative_retention(arr->get_nested_type());
+    }
+    if (const auto* map = check_and_get_data_type<DataTypeMap>(type.get())) {
+        return complex_type_needs_conservative_retention(map->get_key_type()) ||
+               complex_type_needs_conservative_retention(map->get_value_type());
+    }
+    if (const auto* st = check_and_get_data_type<DataTypeStruct>(type.get())) {
+        for (const auto& elem : st->get_elements()) {
+            if (complex_type_needs_conservative_retention(elem)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 // In projected MIN_DELTA, check types with special comparison semantics before calling
 // compare_at:
-// - Non-NULL complex/VARIANT/JSONB values are always retained conservatively without paying
-//   for a recursive compare_at walk.
+// - Non-NULL VARIANT/JSONB and complex types containing FLOAT/DOUBLE/VARIANT/JSONB sub-values
+//   are retained conservatively without paying for a recursive compare_at walk.
 // - FLOAT/DOUBLE values require bitwise equality (distinguishing +0.0 vs -0.0).
-// Returns std::nullopt when normal compare_at should decide equality.
+// Returns std::nullopt when normal compare_at should decide equality (including exact complex
+// types such as ARRAY<INT>).
 std::optional<bool> projected_min_delta_precheck(const IColumn& before_col,
                                                  const IColumn& after_col, size_t after_row,
-                                                 PrimitiveType primitive_type) {
+                                                 const DataTypePtr& data_type) {
     const IColumn* b_nested = &before_col;
     const IColumn* a_nested = &after_col;
     if (const auto* b_null = check_and_get_column<ColumnNullable>(before_col)) {
@@ -157,6 +188,8 @@ std::optional<bool> projected_min_delta_precheck(const IColumn& before_col,
         b_nested = &b_null->get_nested_column();
         a_nested = &a_null->get_nested_column();
     }
+    const DataTypePtr nested_type = remove_nullable(data_type);
+    const PrimitiveType primitive_type = nested_type->get_primitive_type();
     if (primitive_type == TYPE_FLOAT) {
         const float b = assert_cast<const ColumnFloat32*>(b_nested)->get_data()[0];
         const float a = assert_cast<const ColumnFloat32*>(a_nested)->get_data()[after_row];
@@ -167,8 +200,9 @@ std::optional<bool> projected_min_delta_precheck(const IColumn& before_col,
         const double a = assert_cast<const ColumnFloat64*>(a_nested)->get_data()[after_row];
         return std::memcmp(&b, &a, sizeof(double)) == 0;
     }
-    if (is_complex_type(primitive_type) || primitive_type == TYPE_VARIANT ||
-        primitive_type == TYPE_JSONB) {
+    if (primitive_type == TYPE_VARIANT || primitive_type == TYPE_JSONB ||
+        (is_complex_type(primitive_type) &&
+         complex_type_needs_conservative_retention(nested_type))) {
         return false;
     }
     return std::nullopt;
@@ -196,9 +230,9 @@ bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row)
             before_image_available = true;
         }
         if (_changelog_projected_min_delta) {
-            auto precheck = projected_min_delta_precheck(
-                    *_stored_data_columns[before_idx], *_stored_data_columns[after_idx], last_row,
-                    remove_nullable(_read_schema->data_type(after_idx))->get_primitive_type());
+            auto precheck = projected_min_delta_precheck(*_stored_data_columns[before_idx],
+                                                         *_stored_data_columns[after_idx], last_row,
+                                                         _read_schema->data_type(after_idx));
             if (precheck.has_value()) {
                 if (!*precheck) {
                     return false;
