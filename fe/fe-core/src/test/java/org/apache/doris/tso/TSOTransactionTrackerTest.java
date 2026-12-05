@@ -124,6 +124,96 @@ public class TSOTransactionTrackerTest {
     }
 
     @Test
+    public void testLiveCommittedTsosPerTableAndFencedReplacement() {
+        List<Pair<Long, Long>> targets = List.of(
+                Pair.of(1L, 1000L),
+                Pair.of(1L, 2000L),
+                Pair.of(2L, 1000L));
+
+        // No pending commits -> all requested tables see currentTso.
+        lock.lock();
+        try {
+            Map<Pair<Long, Long>, Long> emptyRes = tracker.liveCommittedTsos(200L, targets);
+            Assertions.assertEquals(200L, emptyRes.get(Pair.of(1L, 1000L)));
+            Assertions.assertEquals(200L, emptyRes.get(Pair.of(1L, 2000L)));
+            Assertions.assertEquals(200L, emptyRes.get(Pair.of(2L, 1000L)));
+        } finally {
+            lock.unlock();
+        }
+
+        // Pending txn on (1, 1000) at tso=100 and (1, 2000) at tso=120; (2, 1000) has no pending commit.
+        register(1, 10, 100, 1000);
+        register(1, 20, 120, 1000, 2000);
+        lock.lock();
+        try {
+            Map<Pair<Long, Long>, Long> activeRes = tracker.liveCommittedTsos(200L, targets);
+            Assertions.assertEquals(99L, activeRes.get(Pair.of(1L, 1000L)));
+            Assertions.assertEquals(119L, activeRes.get(Pair.of(1L, 2000L)));
+            Assertions.assertEquals(200L, activeRes.get(Pair.of(2L, 1000L)));
+        } finally {
+            lock.unlock();
+        }
+
+        // Finishing txn 10 advances (1, 1000)'s watermark to txn 20's tso - 1.
+        tracker.markTxnFinished(1, 10);
+        lock.lock();
+        try {
+            Map<Pair<Long, Long>, Long> afterFinish = tracker.liveCommittedTsos(200L, targets);
+            Assertions.assertEquals(119L, afterFinish.get(Pair.of(1L, 1000L)));
+            Assertions.assertEquals(119L, afterFinish.get(Pair.of(1L, 2000L)));
+            Assertions.assertEquals(200L, afterFinish.get(Pair.of(2L, 1000L)));
+        } finally {
+            lock.unlock();
+        }
+
+        // Replacing a fenced TSO advances the bound to newTso - 1.
+        lock.lock();
+        try {
+            tracker.replaceFenced(Pair.of(1L, 20L), 120L, 140L, 150L,
+                    System.nanoTime(), Collections.singleton(1000L));
+            Map<Pair<Long, Long>, Long> afterFence = tracker.liveCommittedTsos(200L, targets);
+            Assertions.assertEquals(149L, afterFence.get(Pair.of(1L, 1000L)));
+            Assertions.assertEquals(149L, afterFence.get(Pair.of(1L, 2000L)));
+        } finally {
+            lock.unlock();
+        }
+
+        // Repeated registration for the same txn binds newly added tables to its earliest TSO.
+        register(1, 20, 180, 3000);
+        lock.lock();
+        try {
+            Map<Pair<Long, Long>, Long> afterAddTable = tracker.liveCommittedTsos(200L, List.of(Pair.of(1L, 3000L)));
+            Assertions.assertEquals(149L, afterAddTable.get(Pair.of(1L, 3000L)));
+        } finally {
+            lock.unlock();
+        }
+        tracker.markTxnFinished(1, 20);
+
+        // Large unrelated pending set does not affect monitored tables' watermarks and clears cleanly on reset().
+        for (int i = 0; i < 1000; i++) {
+            register(1, 10_000L + i, 500L + i, 50_000L + i);
+        }
+        List<Pair<Long, Long>> monitored = new java.util.ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            monitored.add(Pair.of(1L, 1000L + i));
+        }
+        lock.lock();
+        try {
+            Map<Pair<Long, Long>, Long> unrelatedRes = tracker.liveCommittedTsos(2000L, monitored);
+            for (Pair<Long, Long> pair : monitored) {
+                Assertions.assertEquals(2000L, unrelatedRes.get(pair));
+            }
+            Map<Pair<Long, Long>, Long> hotRes = tracker.liveCommittedTsos(2000L, List.of(Pair.of(1L, 50_000L)));
+            Assertions.assertEquals(499L, hotRes.get(Pair.of(1L, 50_000L)));
+            tracker.reset();
+            Map<Pair<Long, Long>, Long> afterReset = tracker.liveCommittedTsos(2000L, List.of(Pair.of(1L, 50_000L)));
+            Assertions.assertEquals(2000L, afterReset.get(Pair.of(1L, 50_000L)));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Test
     public void testWaitUsesFixedRegistrationSnapshot() throws Exception {
         register(1, 10, 100, 1000);
         Future<TSOTransactionTracker.WaitResult> waiting = executor.submit(() -> await(1, 1000, 150, 5000));

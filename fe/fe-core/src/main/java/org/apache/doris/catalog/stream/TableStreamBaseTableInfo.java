@@ -91,6 +91,14 @@ public class TableStreamBaseTableInfo {
     }
 
     public TableIf getTableNullable() {
+        return getTableNullable(true);
+    }
+
+    public TableIf getTableNullableQuiet() {
+        return getTableNullable(false);
+    }
+
+    private TableIf getTableNullable(boolean logWarning) {
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlId);
         if (catalog != null) {
             if (isInternalTable()) {
@@ -111,7 +119,11 @@ public class TableStreamBaseTableInfo {
                 }
             }
         }
-        LOG.warn("invalid base table: {}", this);
+        if (logWarning) {
+            LOG.warn("invalid base table: {}", this);
+        } else if (LOG.isDebugEnabled()) {
+            LOG.debug("invalid base table: {}", this);
+        }
         return null;
     }
 

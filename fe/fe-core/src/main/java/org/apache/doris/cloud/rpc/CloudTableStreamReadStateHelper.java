@@ -32,6 +32,20 @@ public final class CloudTableStreamReadStateHelper {
     private CloudTableStreamReadStateHelper() {
     }
 
+    /** Preserves the structured MetaService response code when getTableStreamOffset returns non-OK. */
+    public static class MetaServiceStatusException extends UserException {
+        private final Cloud.MetaServiceCode statusCode;
+
+        public MetaServiceStatusException(Cloud.MetaServiceCode statusCode, String message) {
+            super(message);
+            this.statusCode = statusCode;
+        }
+
+        public Cloud.MetaServiceCode getStatusCode() {
+            return statusCode;
+        }
+    }
+
     public static Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>>
             getReadStates(Map<Cloud.TableStreamIdentityPB, Set<Long>> requestedPartitions)
             throws UserException {
@@ -51,8 +65,8 @@ public final class CloudTableStreamReadStateHelper {
             throw new UserException("Failed to get Cloud Table Stream read state: " + e.getMessage(), e);
         }
         if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-            throw new UserException("Failed to get Cloud Table Stream read state: "
-                    + response.getStatus().getMsg());
+            throw new MetaServiceStatusException(response.getStatus().getCode(),
+                    "Failed to get Cloud Table Stream read state: " + response.getStatus().getMsg());
         }
         return validateResponse(requestedPartitions, response);
     }

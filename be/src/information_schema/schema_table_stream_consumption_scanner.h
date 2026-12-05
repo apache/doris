@@ -28,6 +28,7 @@ namespace doris {
 class RuntimeState;
 class Block;
 class TFetchSchemaTableDataRequest;
+class TFetchSchemaTableDataResult;
 
 class SchemaTableStreamConsumptionScanner : public SchemaScanner {
     ENABLE_FACTORY_CREATOR(SchemaTableStreamConsumptionScanner);
@@ -40,7 +41,9 @@ public:
     Status get_next_block_internal(Block* block, bool* eos) override;
 
 private:
+    bool _needs_monitoring_columns() const;
     TFetchSchemaTableDataRequest _build_fetch_request() const;
+    Status _process_table_stream_consumption_result(const TFetchSchemaTableDataResult& result);
     Status _get_table_stream_consumption_block_from_fe();
     int _block_rows_limit = 4096;
     int _row_idx = 0;

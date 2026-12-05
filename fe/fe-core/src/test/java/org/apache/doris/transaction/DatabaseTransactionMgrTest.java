@@ -1628,6 +1628,119 @@ public class DatabaseTransactionMgrTest {
         }
     }
 
+    @Test
+    public void testHasCommittedTxnForTableIndexHandlesOrdinarySubTxnAndStateTransitions() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        long targetTableId = 900_050L;
+        long unrelatedTableId = 900_999L;
+        Assertions.assertFalse(dbTxnMgr.hasCommittedTxnForTable(targetTableId));
+        Assertions.assertFalse(dbTxnMgr.hasCommittedTxnForTable(unrelatedTableId));
+
+        // 1. PREPARE transaction must not be indexed as COMMITTED.
+        TransactionState prepareTxn = new TransactionState(
+                CatalogTestUtil.testDbId1, Lists.newArrayList(targetTableId), 800_001L, "lbl_prepare",
+                null, TransactionState.LoadJobSourceType.FRONTEND, transactionSource, -1L, 60_000L);
+        dbTxnMgr.unprotectUpdateInMemoryState(prepareTxn, false);
+        Assertions.assertFalse(dbTxnMgr.hasCommittedTxnForTable(targetTableId));
+
+        // 2. Ordinary COMMITTED transaction on unrelated table (subTxnIds == null) must not throw NPE
+        //    and must not affect targetTableId.
+        TransactionState unrelatedTxn = new TransactionState(
+                CatalogTestUtil.testDbId1, Lists.newArrayList(unrelatedTableId), 800_002L, "lbl_unrelated",
+                null, TransactionState.LoadJobSourceType.FRONTEND, transactionSource, -1L, 60_000L);
+        Assertions.assertNull(unrelatedTxn.getSubTxnIds());
+        unrelatedTxn.setTransactionStatus(TransactionStatus.COMMITTED);
+        dbTxnMgr.unprotectUpdateInMemoryState(unrelatedTxn, false);
+        Assertions.assertTrue(dbTxnMgr.hasCommittedTxnForTable(unrelatedTableId));
+        Assertions.assertFalse(dbTxnMgr.hasCommittedTxnForTable(targetTableId));
+
+        // 3. Ordinary COMMITTED transaction on targetTableId (with duplicate replay upsert) and VISIBLE cleanup.
+        TransactionState targetTxn = new TransactionState(
+                CatalogTestUtil.testDbId1, Lists.newArrayList(targetTableId), 800_003L, "lbl_target",
+                null, TransactionState.LoadJobSourceType.FRONTEND, transactionSource, -1L, 60_000L);
+        Assertions.assertNull(targetTxn.getSubTxnIds());
+        targetTxn.setTransactionStatus(TransactionStatus.COMMITTED);
+        dbTxnMgr.unprotectUpdateInMemoryState(targetTxn, false);
+        dbTxnMgr.unprotectUpdateInMemoryState(targetTxn, true);
+        Assertions.assertTrue(dbTxnMgr.hasCommittedTxnForTable(targetTableId));
+
+        targetTxn.setTransactionStatus(TransactionStatus.VISIBLE);
+        dbTxnMgr.unprotectUpdateInMemoryState(targetTxn, false);
+        Assertions.assertFalse(dbTxnMgr.hasCommittedTxnForTable(targetTableId));
+
+        // 4. Sub-transaction with empty tableIdList and subTxnIdToTableCommitInfo targeting targetTableId.
+        TransactionState subTxn = new TransactionState(
+                CatalogTestUtil.testDbId1, Lists.newArrayList(), 800_004L, "lbl_sub",
+                null, TransactionState.LoadJobSourceType.FRONTEND, transactionSource, -1L, 60_000L);
+        Table mockTargetTable = Mockito.mock(Table.class);
+        Mockito.when(mockTargetTable.getId()).thenReturn(targetTableId);
+        SubTransactionState subState = new SubTransactionState(800_005L, mockTargetTable, Lists.newArrayList(),
+                SubTransactionState.SubTransactionType.INSERT);
+        subTxn.addSubTxnTableCommitInfo(subState, new TableCommitInfo(targetTableId));
+        subTxn.setTransactionStatus(TransactionStatus.COMMITTED);
+        dbTxnMgr.unprotectUpdateInMemoryState(subTxn, false);
+        Assertions.assertTrue(dbTxnMgr.hasCommittedTxnForTable(targetTableId));
+
+        subTxn.setTransactionStatus(TransactionStatus.VISIBLE);
+        dbTxnMgr.unprotectUpdateInMemoryState(subTxn, false);
+        Assertions.assertFalse(dbTxnMgr.hasCommittedTxnForTable(targetTableId));
+
+        // Clean up unrelated COMMITTED txn so shared test fixture stays clean.
+        unrelatedTxn.setTransactionStatus(TransactionStatus.VISIBLE);
+        dbTxnMgr.unprotectUpdateInMemoryState(unrelatedTxn, false);
+        Assertions.assertFalse(dbTxnMgr.hasCommittedTxnForTable(unrelatedTableId));
+    }
+
+    @Test
+    public void testHasCommittedTxnForTableIndexConcurrentCommitsAndPublishes() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(CatalogTestUtil.testDbId1);
+        int workerCount = 8;
+        int txnsPerWorker = 200;
+        long baseTableId = 950_000L;
+        long baseTxnId = 950_000L;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(workerCount + 1);
+        java.util.concurrent.atomic.AtomicBoolean stopReader = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+        try {
+            futures.add(pool.submit(() -> {
+                while (!stopReader.get()) {
+                    for (int w = 0; w < workerCount; w++) {
+                        dbTxnMgr.hasCommittedTxnForTable(baseTableId + w);
+                    }
+                }
+            }));
+            for (int w = 0; w < workerCount; w++) {
+                final int worker = w;
+                futures.add(pool.submit(() -> {
+                    long tableId = baseTableId + worker;
+                    for (int i = 0; i < txnsPerWorker; i++) {
+                        long txnId = baseTxnId + (long) worker * 1000L + i;
+                        TransactionState txn = new TransactionState(
+                                CatalogTestUtil.testDbId1, Lists.newArrayList(tableId), txnId,
+                                "lbl_conc_" + worker + "_" + i, null,
+                                TransactionState.LoadJobSourceType.FRONTEND, transactionSource, -1L, 60_000L);
+                        txn.setTransactionStatus(TransactionStatus.COMMITTED);
+                        dbTxnMgr.unprotectUpdateInMemoryState(txn, false);
+                        Assertions.assertTrue(dbTxnMgr.hasCommittedTxnForTable(tableId));
+                        txn.setTransactionStatus(TransactionStatus.VISIBLE);
+                        dbTxnMgr.unprotectUpdateInMemoryState(txn, false);
+                    }
+                }));
+            }
+            for (int i = 1; i < futures.size(); i++) {
+                futures.get(i).get(30, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            stopReader.set(true);
+            futures.get(0).get(10, java.util.concurrent.TimeUnit.SECONDS);
+            for (int w = 0; w < workerCount; w++) {
+                Assertions.assertFalse(dbTxnMgr.hasCommittedTxnForTable(baseTableId + w));
+            }
+        } finally {
+            stopReader.set(true);
+            pool.shutdownNow();
+        }
+    }
+
     private static void setEnvTSOService(Env env, TSOService service) throws Exception {
         Field f = Env.class.getDeclaredField("tsoService");
         f.setAccessible(true);

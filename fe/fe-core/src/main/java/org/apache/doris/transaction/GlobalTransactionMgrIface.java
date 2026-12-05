@@ -150,6 +150,10 @@ public interface GlobalTransactionMgrIface extends Writable {
 
     public List<TransactionState> getCommittedTransactions(long dbId) throws AnalysisException;
 
+    default boolean hasCommittedTxnForTable(long dbId, long tableId) throws AnalysisException {
+        return false;
+    }
+
     public boolean existCommittedTxns(Long dbId, Long tableId, Long partitionId);
 
     public void finishTransaction(long dbId, long transactionId, Map<Long, Long> partitionVisibleVersions,
