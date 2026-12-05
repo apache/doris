@@ -38,11 +38,14 @@ import org.apache.doris.nereids.trees.SuperClassId;
 import org.apache.doris.nereids.trees.TreeNode;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference.ArrayItemSlot;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.CompoundPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -76,6 +79,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode
 import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplodeOuter;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
@@ -127,6 +131,7 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -741,6 +746,48 @@ public class ExpressionUtils {
             }
         }
         return true;
+    }
+
+    /**
+     * Whether {@code expr} mentions a lambda argument that no lambda inside {@code expr} binds.
+     *
+     * <p>A lambda binds its parameter references for its body only, so the walk carries the set of
+     * bound argument ids: entering a lambda adds its parameters, and an array item slot is free
+     * when its id is not in that set.
+     */
+    public static boolean hasFreeArrayItem(Expression expr) {
+        return expr.containsType(ArrayItemSlot.class) && hasFreeArrayItem(expr, ImmutableSet.of());
+    }
+
+    private static boolean hasFreeArrayItem(Expression expr, Set<ExprId> bound) {
+        if (expr instanceof Lambda) {
+            Set<ExprId> inner = new LinkedHashSet<>(bound);
+            for (Expression child : expr.children()) {
+                if (child instanceof ArrayItemReference) {
+                    // Inputs are evaluated outside this lambda's binding scope and can capture
+                    // an enclosing lambda's parameter even when the body itself does not.
+                    if (hasFreeArrayItem(((ArrayItemReference) child).getArrayExpression(), bound)) {
+                        return true;
+                    }
+                    inner.add(((ArrayItemReference) child).getExprId());
+                }
+            }
+            for (Expression child : expr.children()) {
+                if (!(child instanceof ArrayItemReference) && hasFreeArrayItem(child, inner)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (expr instanceof ArrayItemSlot) {
+            return !bound.contains(((ArrayItemSlot) expr).getExprId());
+        }
+        for (Expression child : expr.children()) {
+            if (hasFreeArrayItem(child, bound)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** hasNullLiteral */

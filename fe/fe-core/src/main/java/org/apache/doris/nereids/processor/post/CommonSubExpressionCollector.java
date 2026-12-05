@@ -19,13 +19,13 @@ package org.apache.doris.nereids.processor.post;
 
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference.ArrayItemSlot;
-import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import java.util.HashMap;
 import java.util.LinkedHashSet;
@@ -97,54 +97,12 @@ public class CommonSubExpressionCollector extends ExpressionVisitor<Integer, Boo
                 && !(expr instanceof Lambda)
                 && !(expr instanceof ArrayItemReference)
                 && !(inLambda && expr.containsType(ArrayItemSlot.class, ArrayItemReference.class))
-                && !hasFreeArrayItem(expr)) {
+                && !ExpressionUtils.hasFreeArrayItem(expr)) {
             Set<Expression> commonExpression = getExpressionsFromDepthMap(depth, commonExprByDepth);
             commonExpression.add(expr);
         }
         expressions.add(expr);
         return depth;
-    }
-
-    /**
-     * Whether {@code expr} mentions a lambda argument that no lambda inside {@code expr} binds.
-     *
-     * <p>A lambda binds its parameter references for its body only, so the walk carries the set of
-     * bound argument ids: entering a lambda adds its parameters, and an array item slot is free
-     * when its id is not in that set.
-     */
-    private static boolean hasFreeArrayItem(Expression expr) {
-        return hasFreeArrayItem(expr, new LinkedHashSet<>());
-    }
-
-    private static boolean hasFreeArrayItem(Expression expr, Set<ExprId> bound) {
-        if (expr instanceof Lambda) {
-            Set<ExprId> inner = new LinkedHashSet<>(bound);
-            for (Expression child : expr.children()) {
-                if (child instanceof ArrayItemReference) {
-                    // Inputs are evaluated outside this lambda's binding scope and can capture
-                    // an enclosing lambda's parameter even when the body itself does not.
-                    if (hasFreeArrayItem(((ArrayItemReference) child).getArrayExpression(), bound)) {
-                        return true;
-                    }
-                    inner.add(((ArrayItemReference) child).getExprId());
-                }
-            }
-            for (Expression child : expr.children()) {
-                if (!(child instanceof ArrayItemReference) && hasFreeArrayItem(child, inner)) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (expr instanceof ArrayItemSlot) {
-            return !bound.contains(((ArrayItemSlot) expr).getExprId());
-        }
-        for (Expression child : expr.children()) {
-            if (hasFreeArrayItem(child, bound)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     public static Set<Expression> getExpressionsFromDepthMap(
