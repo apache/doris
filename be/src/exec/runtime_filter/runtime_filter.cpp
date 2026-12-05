@@ -18,6 +18,8 @@
 #include "exec/runtime_filter/runtime_filter.h"
 
 #include "common/status.h"
+#include "exec/runtime_filter/runtime_filter_consumer.h"
+#include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_state.h"
@@ -25,6 +27,14 @@
 #include "util/brpc_closure.h"
 
 namespace doris {
+
+Status RuntimeFilter::_push_to_local(RuntimeFilterMgr* mgr) {
+    auto filters = mgr->get_consume_filters(_wrapper->filter_id());
+    for (const auto& filter : filters) {
+        filter->signal(this);
+    }
+    return Status::OK();
+}
 
 Status RuntimeFilter::_push_to_remote(RuntimeState* state, const TNetworkAddress* addr) {
     std::shared_ptr<PBackendService_Stub> stub(

@@ -154,7 +154,6 @@ private:
             : RuntimeFilter(desc), _is_broadcast_join(desc->is_broadcast_join) {}
 
     Status _send_to_remote_targets(RuntimeState* state, RuntimeFilter* merger_filter);
-    Status _send_to_local_targets(RuntimeState* state, RuntimeFilter* merger_filter, bool global);
 
     void _check_state(std::vector<State> assumed_states) {
         if (!check_state_impl<RuntimeFilterProducer>(_rf_state, assumed_states)) {

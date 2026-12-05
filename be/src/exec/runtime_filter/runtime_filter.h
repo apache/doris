@@ -30,6 +30,7 @@
 
 namespace doris {
 class PMergeFilterResponse;
+class RuntimeFilterMgr;
 class RuntimeFilterWrapper;
 class RuntimeProfile;
 template <typename Response>
@@ -119,6 +120,7 @@ protected:
     }
 
     Status _push_to_remote(RuntimeState* state, const TNetworkAddress* addr);
+    Status _push_to_local(RuntimeFilterMgr* mgr);
 
     std::string _debug_string() const;
 

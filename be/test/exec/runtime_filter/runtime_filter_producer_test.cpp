@@ -27,6 +27,7 @@
 #include "core/data_type/data_type_number.h"
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_merger.h"
+#include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exprs/bloom_filter_func.h"
 #include "exprs/hybrid_set.h"
@@ -219,9 +220,23 @@ TEST_F(RuntimeFilterProducerTest, publish_mixed_targets_local_consumer_gets_priv
             producer2->insert(ColumnHelper::create_column<DataTypeInt32>({6}), 0));
     producer2->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
 
+    auto wrapper = producer->wrapper();
+    auto wrapper2 = producer2->wrapper();
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(producer->publish(_runtime_states[0].get(), true));
+    ASSERT_EQ(producer->wrapper(), nullptr);
     ASSERT_EQ(local_consumer->_rf_state, RuntimeFilterConsumer::State::READY);
+    ASSERT_EQ(local_consumer->_wrapper, wrapper);
+    ASSERT_EQ(local_consumer2->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
     ASSERT_EQ(merge_consumer->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+
+    std::shared_ptr<LocalMergeContext> context;
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(_query_ctx->runtime_filter_mgr()->get_local_merge_context(
+            desc.filter_id, producer->stage(), &context));
+    ASSERT_NE(context, nullptr);
+    ASSERT_FALSE(context->merger->ready());
+    auto merged_wrapper = context->merger->_wrapper;
+    ASSERT_NE(merged_wrapper, wrapper);
+    ASSERT_NE(merged_wrapper, wrapper2);
 
     // The local consumer builds its bucket prune cache before the merger receives producer2.
     std::vector<RuntimeFilterExprPtr> exprs;
@@ -231,8 +246,12 @@ TEST_F(RuntimeFilterProducerTest, publish_mixed_targets_local_consumer_gets_priv
     ASSERT_EQ(hashes->size(), 1);
 
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(producer2->publish(_runtime_states[1].get(), true));
+    ASSERT_EQ(producer2->wrapper(), nullptr);
+    ASSERT_TRUE(context->merger->ready());
     ASSERT_EQ(merge_consumer->_rf_state, RuntimeFilterConsumer::State::READY);
+    ASSERT_EQ(merge_consumer->_wrapper, merged_wrapper);
     ASSERT_EQ(local_consumer2->_rf_state, RuntimeFilterConsumer::State::READY);
+    ASSERT_EQ(local_consumer2->_wrapper, wrapper2);
 
     int32_t five = 5;
     int32_t six = 6;
@@ -696,6 +715,48 @@ TEST_F(RuntimeFilterProducerTest, publish_mixed_targets_in_or_bloom_merge_copies
     ASSERT_EQ(bloom_len, merged_len);
     ASSERT_EQ(snapshot, std::string(bloom_data, bloom_len));
     ASSERT_NE(snapshot, std::string(merged_data, merged_len));
+}
+
+TEST_F(RuntimeFilterProducerTest, publish_local_only_uses_producer_wrapper) {
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_build_bf_by_runtime_size(false)
+                        .set_is_broadcast_join(false)
+                        .add_planId_to_target_expr(0)
+                        .add_planId_to_target_expr(1)
+                        .build();
+
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
+            _runtime_states[0]->register_producer_runtime_filter(desc, &producer));
+    std::shared_ptr<RuntimeFilterConsumer> consumer;
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
+            _runtime_states[0]->register_consumer_runtime_filter(desc, false, 0, &consumer));
+    std::shared_ptr<RuntimeFilterConsumer> consumer2;
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
+            _runtime_states[0]->register_consumer_runtime_filter(desc, false, 1, &consumer2));
+
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(producer->init(1));
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
+            producer->insert(ColumnHelper::create_column<DataTypeInt32>({5}), 0));
+    producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    auto wrapper = producer->wrapper();
+    std::shared_ptr<LocalMergeContext> context;
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(_query_ctx->runtime_filter_mgr()->get_local_merge_context(
+            desc.filter_id, producer->stage(), &context));
+    ASSERT_NE(context, nullptr);
+    ASSERT_FALSE(context->merger->ready());
+
+    FAIL_IF_ERROR_OR_CATCH_EXCEPTION(producer->publish(_runtime_states[0].get(), true));
+    ASSERT_EQ(consumer->_rf_state, RuntimeFilterConsumer::State::READY);
+    ASSERT_EQ(consumer2->_rf_state, RuntimeFilterConsumer::State::READY);
+    ASSERT_EQ(consumer->_wrapper, wrapper);
+    ASSERT_EQ(consumer2->_wrapper, wrapper);
+    int32_t five = 5;
+    ASSERT_EQ(consumer->_wrapper->hybrid_set()->size(), 1);
+    ASSERT_TRUE(consumer->_wrapper->hybrid_set()->find(&five));
+    ASSERT_FALSE(context->merger->ready());
+    ASSERT_EQ(producer->_rf_state, RuntimeFilterProducer::State::PUBLISHED);
+    ASSERT_EQ(producer->wrapper(), nullptr);
 }
 
 TEST_F(RuntimeFilterProducerTest, publish_release_wrapper) {
