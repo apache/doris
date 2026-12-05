@@ -464,6 +464,8 @@ public class HeartbeatMgr extends MasterDaemon {
                             fragmentNum, lastFragmentUpdateTime, isShutDown, arrowFlightSqlPort, beMemory);
                     response.setPaimonRustReaderSupported(tBackendInfo.isSetSupportsPaimonRustReader()
                             && tBackendInfo.isSupportsPaimonRustReader());
+                    response.setAdaptiveDecimalAggV1Supported(tBackendInfo.isSetSupportsAdaptiveDecimalAggV1()
+                            && tBackendInfo.isSupportsAdaptiveDecimalAggV1());
                     response.setNativeFileEncryptionSupported(tBackendInfo.isSetSupportsNativeFileEncryption()
                             && tBackendInfo.isSupportsNativeFileEncryption());
                     response.setLanceApproxModeSupported(tBackendInfo.isSetSupportsLanceApproxMode()

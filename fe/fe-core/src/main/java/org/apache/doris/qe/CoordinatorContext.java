@@ -22,6 +22,7 @@ import org.apache.doris.analysis.DescriptorToThriftConverter;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.TimeUtils;
@@ -36,10 +37,12 @@ import org.apache.doris.nereids.trees.plans.distribute.worker.job.DefaultScanSou
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.ScanRanges;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.ScanSource;
 import org.apache.doris.nereids.trees.plans.physical.TopnFilter;
+import org.apache.doris.planner.AggregationNode;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.RuntimeFilter;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.proto.Types.PStatus;
 import org.apache.doris.qe.runtime.LoadProcessor;
 import org.apache.doris.qe.runtime.QueryProcessor;
 import org.apache.doris.resource.workloadgroup.QueryQueue;
@@ -60,6 +63,7 @@ import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.thrift.TResourceLimit;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeParams;
+import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.base.Suppliers;
@@ -81,9 +85,15 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class CoordinatorContext {
+    // Status::to_protobuf wraps the legacy BE's diagnostic as "(host)[code]message".
+    private static final Pattern MISSING_ADAPTIVE_AGGREGATE = Pattern.compile("\\([^()\\r\\n]+\\)\\[INTERNAL_ERROR\\]"
+            + "Agg Function (__doris_adaptive_decimal_(?:sum|avg)) is not implemented");
+
     private static final Logger LOG = LogManager.getLogger(CoordinatorContext.class);
 
     // these are some constant parameters
@@ -215,6 +225,28 @@ public class CoordinatorContext {
                 .map(ConnectContext::getExecutor)
                 .map(StmtExecutor::getSummaryProfile)
                 .ifPresent(profileAction);
+    }
+
+    public void validateAdaptiveDecimalBackend() throws UserException {
+        Coordinator.validateAdaptiveDecimalBackend(fragments, id -> Env.getCurrentSystemInfo().getBackend(id));
+    }
+
+    public void checkAdaptiveDecimalPrepareFailure(long backendId, PStatus status) throws UserException {
+        if (status.getStatusCode() != TStatusCode.INTERNAL_ERROR.getValue() || status.getErrorMsgsCount() != 1) {
+            return;
+        }
+        Matcher missing = MISSING_ADAPTIVE_AGGREGATE.matcher(status.getErrorMsgs(0));
+        if (!missing.matches()) {
+            return;
+        }
+        for (PlanFragment fragment : fragments) {
+            PlanFragment.AdaptiveDecimalBackend planned = fragment.getAdaptiveDecimalBackend();
+            if (planned != null && planned.id() == backendId
+                    && fragment.getPlanRoot() instanceof AggregationNode aggregation
+                    && aggregation.sendsAdaptiveDecimalFunction(missing.group(1))) {
+                throw new Coordinator.AdaptiveDecimalReplanException(backendId);
+            }
+        }
     }
 
     public boolean twoPhaseExecution() {

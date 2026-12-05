@@ -83,6 +83,7 @@ import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanFragmentId;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
+import org.apache.doris.qe.protocol.ProtocolAdapter;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.rpc.RpcException;
@@ -766,6 +767,39 @@ public class StmtExecutorTest extends TestWithFeService {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,2", "false,1"})
+    @ResourceLock("global")
+    public void adaptiveDecimalReplansAtMostOnceBeforeClientOutput(boolean canRetry, int expectedAttempts)
+            throws Exception {
+        ConnectContext context = Mockito.spy(connectContext);
+        ProtocolAdapter adapter = Mockito.mock(ProtocolAdapter.class);
+        Mockito.doReturn(adapter).when(context).getProtocolAdapter();
+        Mockito.when(adapter.canRetryQuery(context)).thenReturn(canRetry);
+        StmtExecutor executor = Mockito.spy(new StmtExecutor(context, "select 1"));
+        AtomicInteger attempts = new AtomicInteger();
+        Mockito.doAnswer(invocation -> {
+            context.setQueryId(invocation.getArgument(0));
+            if (attempts.getAndIncrement() == 0) {
+                // Raw/proxy SQL parsing installs a new context on the connection.
+                context.setStatementContext(new StatementContext());
+                Assertions.assertFalse(context.getStatementContext().isAdaptiveDecimalReplan());
+            } else {
+                Assertions.assertTrue(context.getStatementContext().isAdaptiveDecimalReplan());
+            }
+            throw new Coordinator.AdaptiveDecimalReplanException(7);
+        }).when(executor).execute(Mockito.any(TUniqueId.class));
+        int savedRetries = Config.max_query_retry_time;
+        try {
+            Config.max_query_retry_time = 3;
+            Assertions.assertThrows(Coordinator.AdaptiveDecimalReplanException.class,
+                    () -> executor.queryRetry(new TUniqueId(7, 42)));
+            Assertions.assertEquals(expectedAttempts, attempts.get());
+        } finally {
+            Config.max_query_retry_time = savedRetries;
+        }
+    }
+
     @Test
     @ResourceLock("global")
     public void outerReplanRetryReplacesClosedConnectorScope() throws Exception {
@@ -911,7 +945,7 @@ public class StmtExecutorTest extends TestWithFeService {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"SUCCESS", "EXHAUSTED", "PLANNING_FAILURE", "RPC", "DIRECT",
+    @ValueSource(strings = {"SUCCESS", "EXHAUSTED", "PLANNING_FAILURE", "RPC", "DIRECT", "ADAPTIVE_DECIMAL",
             "FLIGHT_SUCCESS", "FLIGHT_DEFERRED", "FETCH_FAILURE_SAME_ID", "FETCH_FAILURE_NEW_ID", "FETCH_FAILURE_PLANNING"})
     @ResourceLock("global")
     public void testCloudReplanDispatchProfileLifecycle(String outcome) throws Exception {
@@ -950,6 +984,7 @@ public class StmtExecutorTest extends TestWithFeService {
         profile.getSummaryProfile().setQueryBeginTime(context.getStartTime());
         ProfileManager manager = ProfileManager.getInstance();
         boolean fetchFailure = outcome.startsWith("FETCH_FAILURE_");
+        boolean adaptiveDecimal = "ADAPTIVE_DECIMAL".equals(outcome);
         Planner planner = fetchFailure ? Mockito.mock(NereidsPlanner.class) : Mockito.mock(Planner.class);
         SlotReference failedColumn = new SlotReference("abandoned-plan-column-statistics", IntegerType.INSTANCE);
         SlotReference successfulColumn = new SlotReference("successful-plan-column-statistics", IntegerType.INSTANCE);
@@ -1072,6 +1107,9 @@ public class StmtExecutorTest extends TestWithFeService {
                     if (fetchFailure) {
                         return null;
                     }
+                    if (adaptiveDecimal) {
+                        throw new Coordinator.AdaptiveDecimalReplanException(7);
+                    }
                     if ("RPC".equals(outcome)) {
                         throw new RpcException("test-be", SystemInfoService.NO_SCAN_NODE_BACKEND_AVAILABLE_MSG);
                     }
@@ -1095,10 +1133,10 @@ public class StmtExecutorTest extends TestWithFeService {
 
         try (MockedStatic<EnvFactory> factories = Mockito.mockStatic(EnvFactory.class)) {
             factories.when(EnvFactory::getInstance).thenReturn(factory);
-            Config.cloud_unique_id = "profile-replan-test";
+            Config.cloud_unique_id = adaptiveDecimal ? "" : "profile-replan-test";
             Config.max_query_retry_time = "EXHAUSTED".equals(outcome) ? 0 : 1;
             context.setThreadLocalInfo();
-            if ("SUCCESS".equals(outcome) || flight
+            if ("SUCCESS".equals(outcome) || adaptiveDecimal || flight
                     || (fetchFailure && !"FETCH_FAILURE_PLANNING".equals(outcome))) {
                 executor.queryRetry(firstQueryId);
                 Assertions.assertEquals(2, attempts.get());

@@ -22,6 +22,7 @@
 
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
+#include "exprs/aggregate/aggregate_function_promoting_decimal.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/helpers.h"
 
@@ -66,5 +67,7 @@ void register_aggregate_function_avg(AggregateFunctionSimpleFactory& factory) {
         }
     };
     factory.register_function_both("avg", creator);
+    factory.register_function_both("__doris_adaptive_decimal_avg",
+                                   PromotingDecimalFactory<true>::create);
 }
 } // namespace doris

@@ -108,6 +108,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         // Reader enum support cannot be inferred from a release version during rolling upgrades.
         heartbeat_result.backend_info.__set_supports_paimon_rust_reader(true);
         heartbeat_result.backend_info.__set_supports_lance_approx_mode(true);
+        heartbeat_result.backend_info.__set_supports_adaptive_decimal_agg_v1(true);
         heartbeat_result.backend_info.__set_supports_native_file_encryption(
                 rpc_tls::supports_native_file_encryption());
     }
