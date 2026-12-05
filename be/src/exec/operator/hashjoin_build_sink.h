@@ -120,12 +120,6 @@ public:
 
     Status prepare(RuntimeState* state) override;
 
-    bool is_broadcast_join() const { return _is_broadcast_join; }
-
-    const std::vector<TRuntimeFilterDesc>& runtime_filter_descs() const {
-        return _runtime_filter_descs;
-    }
-
     Status sink_impl(RuntimeState* state, Block* in_block, bool eos) override;
 
     size_t get_reserve_mem_size(RuntimeState* state, bool eos) override;

@@ -379,10 +379,6 @@ public:
         return _runtime_filter_descs;
     }
 
-    const std::vector<TRuntimeFilterDesc>* scan_runtime_filter_descs() const override {
-        return &_runtime_filter_descs;
-    }
-
     // Expose this operator's per-fragment shared partition-boundary parse
     // result to the non-templated ScanLocalStateBase so it can drive runtime
     // filter partition pruning without down-casting to a specific scan type.

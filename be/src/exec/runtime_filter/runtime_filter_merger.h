@@ -93,6 +93,31 @@ public:
         return Status::OK();
     }
 
+    // Complete broadcast replicas need only arrival coordination. Keep waiting for every
+    // producer: e.g. READY {5}, then DISABLED must publish DISABLED, just like merge_from().
+    // Adopt a reference without modifying any wrapper, since instance-local consumers may
+    // already be probing it. The LocalMergeContext owns this merger separately for each stage.
+    Status arrive_complete_broadcast(const RuntimeFilter* other, bool* ready) {
+        std::unique_lock<std::recursive_mutex> l(_rmtx);
+        *ready = false;
+        if (_expected_producer_num <= _received_producer_num) {
+            return Status::InternalError(
+                    "runtime filter merger input product more than expected, {}", debug_string());
+        }
+        other->_wrapper->check_state(
+                {RuntimeFilterWrapper::State::READY, RuntimeFilterWrapper::State::DISABLED});
+        if (_received_producer_num == 0 ||
+            other->_wrapper->get_state() == RuntimeFilterWrapper::State::DISABLED) {
+            _wrapper = other->_wrapper;
+        }
+        ++_received_producer_num;
+        *ready = _received_producer_num == _expected_producer_num;
+        if (*ready) {
+            _rf_state = State::READY;
+        }
+        return Status::OK();
+    }
+
     // Only raise the expected producer count. RuntimeFilterMgr may compute the
     // count under its own lock and apply it after releasing that lock, so
     // concurrent registrations can update the merger out of order.

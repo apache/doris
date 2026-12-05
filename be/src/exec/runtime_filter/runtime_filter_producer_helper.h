@@ -51,7 +51,7 @@ public:
                 const std::vector<TRuntimeFilterDesc>& runtime_filter_descs);
     Status init(RuntimeState* state, const VExprContextSPtrs& build_expr_ctxs,
                 const std::vector<TRuntimeFilterDesc>& runtime_filter_descs,
-                const RowDescriptor& row_desc);
+                const RowDescriptor& row_desc, bool is_broadcast_hash_join = false);
 
     // send local size to remote to sync global rf size if needed
     MOCK_FUNCTION Status
@@ -77,7 +77,7 @@ protected:
                               const std::vector<TRuntimeFilterDesc>& runtime_filter_descs);
     Status _init(RuntimeState* state, const VExprContextSPtrs& build_expr_ctxs,
                  const std::vector<TRuntimeFilterDesc>& runtime_filter_descs,
-                 const RowDescriptor* row_desc);
+                 const RowDescriptor* row_desc, bool is_broadcast_hash_join = false);
     Status _init_filters(RuntimeState* state, uint64_t local_hash_table_size);
     Status _insert(const Block* block, size_t start);
     Status _publish(RuntimeState* state);
