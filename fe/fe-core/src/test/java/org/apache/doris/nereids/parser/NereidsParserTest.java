@@ -23,6 +23,7 @@ import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.mtmv.MTMVRefreshEnum.BuildMode;
 import org.apache.doris.mtmv.ivm.IvmDryRunLimit;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
@@ -62,6 +63,7 @@ import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel
 import org.apache.doris.nereids.trees.plans.commands.RefreshMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.UpdateCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.AddColumnOp;
+import org.apache.doris.nereids.trees.plans.commands.info.AlterTableOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
@@ -1661,6 +1663,70 @@ public class NereidsParserTest extends ParserTestBase {
         IndexDefinition indexDefinition = createIndexOp.getIndexDef();
         Assertions.assertDoesNotThrow(indexDefinition::validate);
         Assertions.assertEquals("0.05", indexDefinition.getProperties().get("bloom_filter_fpp"));
+    }
+
+    private static CreateIndexOp parseCreateIndexOp(String sql) {
+        Plan plan = new NereidsParser().parseSingle(sql);
+        Assertions.assertInstanceOf(AlterTableCommand.class, plan);
+        List<AlterTableOp> ops = ((AlterTableCommand) plan).getOps();
+        Assertions.assertEquals(1, ops.size());
+        Assertions.assertInstanceOf(CreateIndexOp.class, ops.get(0));
+        return (CreateIndexOp) ops.get(0);
+    }
+
+    @Test
+    public void testAddIndexBuildMode() {
+        String sql = "ALTER TABLE docs ADD INDEX idx_content (content) USING INVERTED "
+                + "PROPERTIES (\"parser\" = \"english\") COMMENT 'full text'";
+        Assertions.assertEquals(Optional.empty(), parseCreateIndexOp(sql).getBuildMode());
+        Assertions.assertEquals(Optional.of(BuildMode.DEFERRED),
+                parseCreateIndexOp(sql + " BUILD DEFERRED").getBuildMode());
+        Assertions.assertEquals(Optional.of(BuildMode.IMMEDIATE),
+                parseCreateIndexOp(sql + " BUILD IMMEDIATE").getBuildMode());
+
+        String twoIndexes = "ALTER TABLE docs ADD INDEX idx_a (a) USING INVERTED BUILD DEFERRED,"
+                + " ADD INDEX idx_b (b) USING INVERTED BUILD IMMEDIATE";
+        List<AlterTableOp> ops = ((AlterTableCommand) new NereidsParser().parseSingle(twoIndexes)).getOps();
+        Assertions.assertEquals(Optional.of(BuildMode.DEFERRED), ((CreateIndexOp) ops.get(0)).getBuildMode());
+        Assertions.assertEquals(Optional.of(BuildMode.IMMEDIATE), ((CreateIndexOp) ops.get(1)).getBuildMode());
+    }
+
+    @Test
+    public void testCreateIndexBuildMode() {
+        String sql = "CREATE INDEX idx_content ON docs (content) USING NGRAM_BF "
+                + "PROPERTIES (\"gram_size\" = \"3\", \"bf_size\" = \"256\") COMMENT 'ngram'";
+        Assertions.assertEquals(Optional.empty(), parseCreateIndexOp(sql).getBuildMode());
+        Assertions.assertEquals(Optional.of(BuildMode.DEFERRED),
+                parseCreateIndexOp(sql + " BUILD DEFERRED").getBuildMode());
+        Assertions.assertEquals(Optional.of(BuildMode.IMMEDIATE),
+                parseCreateIndexOp(sql + " BUILD IMMEDIATE").getBuildMode());
+    }
+
+    @Test
+    public void testIndexBuildModeToSqlRoundTrip() {
+        CreateIndexOp addIndex = parseCreateIndexOp(
+                "ALTER TABLE docs ADD INDEX idx_content (content) USING INVERTED BUILD DEFERRED");
+        Assertions.assertTrue(addIndex.toSql().endsWith(" BUILD DEFERRED"), addIndex.toSql());
+        Assertions.assertEquals(Optional.of(BuildMode.DEFERRED),
+                parseCreateIndexOp("ALTER TABLE docs ADD " + addIndex.toSql()).getBuildMode());
+
+        CreateIndexOp createIndex = parseCreateIndexOp(
+                "CREATE INDEX idx_content ON docs (content) USING INVERTED BUILD IMMEDIATE");
+        Assertions.assertTrue(createIndex.toSql().endsWith(" BUILD IMMEDIATE"), createIndex.toSql());
+        Assertions.assertEquals(Optional.of(BuildMode.IMMEDIATE),
+                parseCreateIndexOp(createIndex.toSql()).getBuildMode());
+
+        CreateIndexOp noClause = parseCreateIndexOp("CREATE INDEX idx_content ON docs (content) USING INVERTED");
+        Assertions.assertFalse(noClause.toSql().contains("BUILD"), noClause.toSql());
+    }
+
+    @Test
+    public void testCreateTableIndexRejectsBuildMode() {
+        NereidsParser parser = new NereidsParser();
+        String sql = "CREATE TABLE docs (id BIGINT, content TEXT, "
+                + "INDEX idx_content (content) USING INVERTED BUILD DEFERRED"
+                + ") DISTRIBUTED BY HASH(id) BUCKETS 1";
+        Assertions.assertThrows(ParseException.class, () -> parser.parseSingle(sql));
     }
 
     @Test

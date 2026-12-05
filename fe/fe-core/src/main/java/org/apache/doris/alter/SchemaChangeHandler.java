@@ -81,6 +81,7 @@ import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableNameInfoUtils;
+import org.apache.doris.mtmv.MTMVRefreshEnum.BuildMode;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.plans.commands.AlterCommand;
@@ -136,6 +137,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
@@ -2352,7 +2354,7 @@ public class SchemaChangeHandler extends AlterHandler {
             // index id -> index schema
             Map<Long, LinkedList<Column>> indexSchemaMap = new HashMap<>();
 
-            // Check if the index supports light index change and session variable is enabled
+            // The deprecated session variable decides how an ADD INDEX without a BUILD clause runs.
             boolean enableAddIndexForNewData = true;
             try {
                 ConnectContext context = ConnectContext.get();
@@ -2413,12 +2415,18 @@ public class SchemaChangeHandler extends AlterHandler {
                 throw new DdlException(PropertyAnalyzer.ROW_TTL_SEQUENCE_COLUMN_CONFLICT);
             }
 
+            // Resolve how each ADD INDEX runs before any clause below touches table metadata.
+            Map<CreateIndexOp, AddIndexPath> addIndexPaths = resolveAddIndexPaths(alterOps, olapTable,
+                    enableAddIndexForNewData);
+            List<Index> indexesToBuild = new ArrayList<>();
+
             boolean addsValuesIndex = alterOps.stream().anyMatch(op -> op instanceof CreateIndexOp
                     && ((CreateIndexOp) op).getIndex().isVariantValuesIndex());
             if (addsValuesIndex) {
-                if (!Config.enable_light_index_change || !enableAddIndexForNewData) {
+                if (addIndexPaths.entrySet().stream().anyMatch(entry -> entry.getKey().getIndex().isVariantValuesIndex()
+                        && entry.getValue() != AddIndexPath.LIGHT)) {
                     throw new DdlException("ADD VARIANT values index requires enable_light_index_change=true"
-                            + " and enable_add_index_for_new_data=true");
+                            + " and either BUILD DEFERRED or enable_add_index_for_new_data=true");
                 }
                 // A heavy change rewrites historical data. Keep new-data-only ADD on the light index path,
                 // and reject before other clauses can mutate table metadata (for example bloom filter columns).
@@ -2430,7 +2438,9 @@ public class SchemaChangeHandler extends AlterHandler {
             // A light DROP INDEX publishes the index metadata before it submits its delete jobs. Run the checks
             // that can reject those jobs before any clause below touches table metadata (processDropColumn
             // updates the bloom filter columns in place), so a rejected statement leaves the table unchanged.
-            checkLightDropIndexPreconditions(db, olapTable, alterOps, enableAddIndexForNewData);
+            checkLightDropIndexPreconditions(db, olapTable, alterOps, enableAddIndexForNewData,
+                    addIndexPaths.containsValue(AddIndexPath.LIGHT)
+                            || addIndexPaths.containsValue(AddIndexPath.LIGHT_AND_BUILD));
             // DROP INDEX ... PARTITION only submits partition scoped index jobs: that path ignores every other
             // clause, and both the light index path and other partition scoped drops would apply its index to
             // the wrong partitions. So it has to be the only clause of its statement.
@@ -2609,15 +2619,17 @@ public class SchemaChangeHandler extends AlterHandler {
                     }
                     lightSchemaChange = false;
 
-                    // BfIndex and NGRAM_BF use light schema change only when new-data-only indexing is enabled.
-                    // Local mode also supports INVERTED and ANN; cloud mode supports non-tokenized INVERTED.
-                    if (index.isLightAddIndexSupported(enableAddIndexForNewData)) {
+                    AddIndexPath addIndexPath = addIndexPaths.get(createIndexOp);
+                    if (addIndexPath == AddIndexPath.HEAVY) {
+                        // The index has to be built for the existing data as well.
+                        requiresHeavyChange = true;
+                    } else {
                         alterIndexes.add(index);
                         isDropIndex = false;
                         lightIndexChange = true;
-                    } else {
-                        // The index has to be built for the existing data as well.
-                        requiresHeavyChange = true;
+                        if (addIndexPath == AddIndexPath.LIGHT_AND_BUILD) {
+                            indexesToBuild.add(index);
+                        }
                     }
                 } else if (alterOp instanceof BuildIndexOp) {
                     // SNII BUILD can rebuild resident indexes from the same container.
@@ -2767,6 +2779,9 @@ public class SchemaChangeHandler extends AlterHandler {
                 // For light index changes, directly modify table metadata first.
                 modifyTableLightSchemaChange(rawSql, db, olapTable, indexSchemaMap, newIndexes,
                         alterIndexes, isDropIndex, jobId, false, propertyMap);
+                if (!indexesToBuild.isEmpty()) {
+                    submitBuildJobs(db, olapTable, indexSchemaMap, indexesToBuild);
+                }
             } else if (buildIndexChange) {
                 if (alterIndexes.isEmpty()) {
                     throw new DdlException("Altered index is empty. please check your alter stmt.");
@@ -3944,6 +3959,114 @@ public class SchemaChangeHandler extends AlterHandler {
         return clusterName;
     }
 
+    // How one ADD INDEX runs: LIGHT only changes metadata, so only data written afterwards gets the index;
+    // LIGHT_AND_BUILD also builds the existing data of every partition through index change jobs;
+    // HEAVY rewrites the existing data in a schema change job.
+    private enum AddIndexPath { LIGHT, LIGHT_AND_BUILD, HEAVY }
+
+    // Resolves the path of every ADD INDEX in alterOps. An index added with BUILD DEFERRED keeps the existing
+    // data unindexed, so it can not share a statement with a clause that rewrites or changes that data.
+    private static Map<CreateIndexOp, AddIndexPath> resolveAddIndexPaths(List<AlterOp> alterOps,
+            OlapTable olapTable, boolean enableAddIndexForNewData) throws DdlException {
+        boolean onlyAddIndex = alterOps.stream().allMatch(alterOp -> alterOp instanceof CreateIndexOp);
+        Map<CreateIndexOp, AddIndexPath> paths = new IdentityHashMap<>();
+        for (AlterOp alterOp : alterOps) {
+            // IF NOT EXISTS skips an index that already exists, so nothing is resolved or built for it.
+            if (alterOp instanceof CreateIndexOp && !isSkippedByIfNotExists((CreateIndexOp) alterOp, olapTable)) {
+                CreateIndexOp createIndexOp = (CreateIndexOp) alterOp;
+                paths.put(createIndexOp, resolveAddIndexPath(createIndexOp.getIndex(),
+                        createIndexOp.getBuildMode().orElse(null), enableAddIndexForNewData, onlyAddIndex));
+            }
+        }
+        boolean hasDeferred = paths.keySet().stream()
+                .anyMatch(createIndexOp -> createIndexOp.getBuildMode().orElse(null) == BuildMode.DEFERRED);
+        if (hasDeferred && (!onlyAddIndex || paths.containsValue(AddIndexPath.HEAVY))) {
+            throw new DdlException("BUILD DEFERRED can not be combined with other schema changes or with an index"
+                    + " that rewrites the existing data, please run them in separate statements.");
+        }
+        // One heavy schema change runs the whole statement and indexes all existing data, so it submits no BUILD
+        // INDEX jobs and their checks apply only when no index of the statement needs it.
+        boolean heavy = paths.containsValue(AddIndexPath.HEAVY);
+        for (Map.Entry<CreateIndexOp, AddIndexPath> entry : paths.entrySet()) {
+            if (entry.getValue() == AddIndexPath.LIGHT_AND_BUILD) {
+                if (heavy) {
+                    entry.setValue(AddIndexPath.HEAVY);
+                } else {
+                    checkBuildIndexSupported(entry.getKey().getIndex(), olapTable);
+                }
+            }
+        }
+        return paths;
+    }
+
+    private static boolean isSkippedByIfNotExists(CreateIndexOp createIndexOp, OlapTable olapTable) {
+        IndexDefinition indexDef = createIndexOp.getIndexDef();
+        return indexDef.isSetIfNotExists() && olapTable.getIndexes().stream()
+                .anyMatch(index -> index.getIndexName().equalsIgnoreCase(indexDef.getIndexName()));
+    }
+
+    // Where BUILD IMMEDIATE submits BUILD INDEX jobs, it gives exactly the guarantees of BUILD INDEX, which for
+    // example builds only the base tablets. LIGHT_AND_BUILD is checked later against the whole statement.
+    private static AddIndexPath resolveAddIndexPath(Index index, BuildMode buildMode,
+            boolean enableAddIndexForNewData, boolean onlyAddIndex) throws DdlException {
+        boolean lightEnabled = Config.enable_light_index_change;
+        if (buildMode == null) {
+            return lightEnabled && index.isLightAddIndexSupported(enableAddIndexForNewData)
+                    ? AddIndexPath.LIGHT : AddIndexPath.HEAVY;
+        }
+        if (buildMode == BuildMode.DEFERRED) {
+            if (!lightEnabled) {
+                throw new DdlException("BUILD DEFERRED requires enable_light_index_change=true");
+            }
+            if (!index.isLightAddIndexSupported(true)) {
+                throw new DdlException("BUILD DEFERRED is not supported for " + index.getIndexType() + " index "
+                        + index.getIndexName() + " in " + (Config.isCloudMode() ? "cloud" : "local") + " mode");
+            }
+            return AddIndexPath.LIGHT;
+        }
+        if (index.isVariantValuesIndex()) {
+            throw new DdlException("VARIANT values index supports only BUILD DEFERRED");
+        }
+        // Where adding the index is heavy by default, it runs the heavy schema change, as without the clause.
+        // Next to other clauses, the statement runs as one heavy schema change as well.
+        if (!lightEnabled || !index.isLightAddIndexSupported(false) || !onlyAddIndex) {
+            return AddIndexPath.HEAVY;
+        }
+        return AddIndexPath.LIGHT_AND_BUILD;
+    }
+
+    // Rejects, before any metadata change, an index whose BUILD INDEX jobs would fail.
+    private static void checkBuildIndexSupported(Index index, OlapTable olapTable) throws DdlException {
+        boolean sniiTable = olapTable.getInvertedIndexFileStorageFormat() == TInvertedIndexFileStorageFormat.SNII;
+        Preconditions.checkState(index.isBuildIndexSupported(sniiTable), index.getIndexName());
+        if (olapTable.getIndexes().stream().anyMatch(Index::isVariantValuesIndex)) {
+            throw new DdlException("BUILD IMMEDIATE is not supported on a table with a VARIANT values index,"
+                    + " because BUILD INDEX is not supported on it");
+        }
+        // BUILD INDEX can not build an index on a VARIANT column, see the BuildIndexOp branch of process.
+        Optional<Column> variantColumn = olapTable.getBaseSchema().stream()
+                .filter(column -> column.getType().isVariantType())
+                .filter(column -> index.getColumns().stream().anyMatch(column.getName()::equalsIgnoreCase))
+                .findFirst();
+        if (variantColumn.isPresent()) {
+            throw new DdlException("BUILD IMMEDIATE is not supported for index " + index.getIndexName()
+                    + " on VARIANT column " + variantColumn.get().getName()
+                    + ", because BUILD INDEX can not build it; use BUILD DEFERRED instead");
+        }
+    }
+
+    // BUILD IMMEDIATE: index the existing data of every partition, as BUILD INDEX does.
+    private void submitBuildJobs(Database db, OlapTable olapTable, Map<Long, LinkedList<Column>> indexSchemaMap,
+            List<Index> indexes) throws UserException {
+        Map<Long, Set<String>> indexOnPartitions = new HashMap<>();
+        for (Index index : indexes) {
+            indexOnPartitions.put(index.getIndexId(), olapTable.getPartitionNames());
+        }
+        // buildOrDeleteTableInvertedIndices removes the entries of the map it gets that are not the base index.
+        buildOrDeleteTableInvertedIndices(db, olapTable, new HashMap<>(indexSchemaMap), indexes,
+                indexOnPartitions, false);
+    }
+
     public void buildOrDeleteTableInvertedIndices(Database db, OlapTable olapTable,
             Map<Long, LinkedList<Column>> indexSchemaMap, List<Index> alterIndexes,
             Map<Long, Set<String>> invertedIndexOnPartitions, boolean isDropOp) throws UserException {
@@ -4046,7 +4169,7 @@ public class SchemaChangeHandler extends AlterHandler {
     // Also rejects a light DROP INDEX together with a light ADD INDEX: their delete jobs carry one direction
     // for all altered indexes, so the added index would be deleted or the dropped one would be kept.
     private void checkLightDropIndexPreconditions(Database db, OlapTable olapTable, List<AlterOp> alterOps,
-            boolean enableAddIndexForNewData) throws UserException {
+            boolean enableAddIndexForNewData, boolean addsLightIndex) throws UserException {
         if (!Config.enable_light_index_change) {
             return;
         }
@@ -4065,8 +4188,7 @@ public class SchemaChangeHandler extends AlterHandler {
         if (droppedIndexes.isEmpty()) {
             return;
         }
-        if (alterOps.stream().anyMatch(alterOp -> alterOp instanceof CreateIndexOp
-                && ((CreateIndexOp) alterOp).getIndex().isLightAddIndexSupported(enableAddIndexForNewData))) {
+        if (addsLightIndex) {
             throw new DdlException("Can not add and drop indexes in one ALTER statement,"
                     + " please run them in separate statements.");
         }
