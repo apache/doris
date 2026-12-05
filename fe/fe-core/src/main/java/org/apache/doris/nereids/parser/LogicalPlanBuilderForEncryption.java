@@ -250,7 +250,7 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
         return super.visitCreateResource(ctx);
     }
 
-    private void encryptProperty(Map<String, String> properties, int start, int stop) {
+    protected void encryptProperty(Map<String, String> properties, int start, int stop) {
         if (MapUtils.isNotEmpty(properties)) {
             PrintableMap<String, String> printableMap = new PrintableMap<>(properties, "=",
                     true, false, true);
