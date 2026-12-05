@@ -44,6 +44,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.connector.spi.mvcc.ConnectorTableFreshness;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -221,12 +222,12 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                     : (PluginDrivenSchemaCacheValue) getLatestSchemaCacheValue().orElseThrow(
                             () -> new IllegalStateException("Missing schema for pinned table " + getName()));
             return new PluginDrivenMvccSnapshot(connectorSnapshot, schema,
-                    () -> materializePartitionView(read, metadata, session, pinnedHandle, connectorSnapshot, schema,
-                            schema.getPartitionColumns()));
+                    () -> materializePartitionView(connector, read, metadata, session, pinnedHandle,
+                            connectorSnapshot, schema, schema.getPartitionColumns()));
         }
         List<Column> partitionColumns = pinnedSchema == null
                 ? getPartitionColumns() : pinnedSchema.getPartitionColumns();
-        return materializePartitionView(read, metadata, session, pinnedHandle, connectorSnapshot,
+        return materializePartitionView(connector, read, metadata, session, pinnedHandle, connectorSnapshot,
                 pinnedSchema, partitionColumns);
     }
 
@@ -241,8 +242,8 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                 && !ctx.getEnv().getSqlBlockRuleMgr().hasPartitionMetadataRules();
     }
 
-    private PluginDrivenMvccSnapshot materializePartitionView(MetadataRead read, ConnectorMetadata metadata,
-            ConnectorSession session,
+    private PluginDrivenMvccSnapshot materializePartitionView(Connector connector, MetadataRead read,
+            ConnectorMetadata metadata, ConnectorSession session,
             ConnectorTableHandle pinnedHandle, ConnectorMvccSnapshot connectorSnapshot,
             PluginDrivenSchemaCacheValue pinnedSchema, List<Column> partitionColumns) {
         // Partition-aware consumers must enumerate the same pinned generation that the data scan reads,
@@ -254,12 +255,6 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                 read.execute(() -> metadata.getMvccPartitionView(session, pinnedHandle));
         if (viewOpt.isPresent()) {
             ConnectorMvccPartitionView view = viewOpt.get();
-            if (connectorSnapshot.getSnapshotId() < 0) {
-                // A negative query-begin pin is the connector's resolved-empty generation. Falling through to
-                // a live LIST read would mix partitions committed after the data scan's empty boundary.
-                return buildFromRangeView(
-                        connectorSnapshot, view, pinnedSchema, partitionColumns, partitionViewVersion);
-            }
             // A non-RANGE (UNPARTITIONED) view is the connector's "not RANGE / not MTMV-range-eligible" verdict
             // (iceberg's range view only covers single time-transform specs). If the table nonetheless declares
             // partition columns (e.g. iceberg identity / bucket / truncate partitions), enumerate them via the
@@ -270,13 +265,20 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
             // A RANGE view (range items) and a genuinely unpartitioned table (no partition columns) are
             // unaffected. Freshness matches the legacy LIST path (timestamps / 0), harmless here because the
             // UNPARTITIONED verdict keeps this table out of the snapshot-id MTMV path.
-            if (view.getStyle() != ConnectorMvccPartitionView.Style.RANGE && !partitionColumns.isEmpty()) {
+            // A resolved-empty pin must never fall through to a live LIST read.
+            if (connectorSnapshot.getSnapshotId() >= 0 && view.getStyle() != ConnectorMvccPartitionView.Style.RANGE
+                    && !partitionColumns.isEmpty()) {
                 PluginDrivenPartitionView viewItems = listPartitions(read, metadata, session, partitionHandle,
                         partitionColumns);
                 return new PluginDrivenMvccSnapshot(connectorSnapshot, viewItems,
                         pinnedSchema, PartitionType.UNPARTITIONED, false, 0L, 0L);
             }
-            return buildFromRangeView(connectorSnapshot, view, pinnedSchema, partitionColumns, partitionViewVersion);
+            ConnectorScanPlanProvider scanProvider = view.getStyle() == ConnectorMvccPartitionView.Style.RANGE
+                    ? connector.getScanPlanProvider(pinnedHandle) : null;
+            boolean enforcesSelection = scanProvider != null
+                    && !onPluginClassLoader(scanProvider, scanProvider::ignorePartitionPruneShortCircuit);
+            return buildFromRangeView(connectorSnapshot, view, pinnedSchema, partitionColumns, partitionViewVersion,
+                    enforcesSelection);
         }
 
         PluginDrivenPartitionView viewItems =
@@ -295,7 +297,7 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
      */
     private PluginDrivenMvccSnapshot buildFromRangeView(ConnectorMvccSnapshot connectorSnapshot,
             ConnectorMvccPartitionView view, PluginDrivenSchemaCacheValue pinnedSchema, List<Column> partitionColumns,
-            Optional<String> version) {
+            Optional<String> version, boolean filePlannerEnforcesSelection) {
         PartitionType partitionType = view.getStyle() == ConnectorMvccPartitionView.Style.RANGE
                 ? PartitionType.RANGE : PartitionType.UNPARTITIONED;
         boolean snapshotIdFreshness =
@@ -318,13 +320,14 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         });
         return new PluginDrivenMvccSnapshot(connectorSnapshot, converted,
                 pinnedSchema, partitionType, snapshotIdFreshness, view.getNewestUpdateMonotonicMarker(),
-                view.getNewestUpdateWallClockMillis());
+                view.getNewestUpdateWallClockMillis(), filePlannerEnforcesSelection);
     }
 
     private PluginDrivenPartitionView buildRangePartitionView(List<ConnectorMvccPartition> partitions,
             List<Column> partitionColumns, boolean buildSortedRanges) {
         Map<String, PartitionItem> nameToPartitionItem = Maps.newHashMap();
         Map<String, Long> nameToFreshnessValue = Maps.newHashMap();
+        Map<String, Long> rowCounts = Maps.newHashMap();
         for (ConnectorMvccPartition partition : partitions) {
             try {
                 nameToPartitionItem.put(partition.getName(),
@@ -336,8 +339,11 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                         + partition.getName() + ", partitionColumns: " + partitionColumns, e);
             }
             nameToFreshnessValue.put(partition.getName(), partition.getFreshnessValue());
+            if (partition.getRowCount() != ConnectorPartitionInfo.UNKNOWN) {
+                rowCounts.put(partition.getName(), partition.getRowCount());
+            }
         }
-        return new PluginDrivenPartitionView(nameToPartitionItem, nameToFreshnessValue, buildSortedRanges);
+        return new PluginDrivenPartitionView(nameToPartitionItem, nameToFreshnessValue, rowCounts, buildSortedRanges);
     }
 
     /**
