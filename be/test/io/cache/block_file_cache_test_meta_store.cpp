@@ -26,6 +26,7 @@
 #include <tuple>
 
 #include "io/cache/block_file_cache_test_common.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 #if defined(__clang__)
@@ -849,6 +850,10 @@ protected:
     SyncPoint::CallbackGuard guard;
     std::unique_ptr<BlockFileCache> cache;
 };
+
+DORIS_TEST_SUITE_CONFIG(FileCacheLazyRestoreTest) {
+    declare_block_file_cache_test_config();
+}
 
 TEST_P(FileCacheLazyRestoreTest, RestoreAllFileBlocksBeforeBackgroundLoad) {
     const auto [lookup, unaligned] = GetParam();

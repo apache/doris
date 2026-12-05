@@ -38,6 +38,7 @@
 #include "runtime/query_context.h"
 #include "storage/iterators.h"
 #include "testutil/mock/mock_query_context.h"
+#include "testutil/test_config.h"
 #include "util/time.h"
 
 namespace doris::io {
@@ -211,6 +212,10 @@ private:
     int64_t _old_block_size = 0;
     int64_t _old_wait_timeout_ms = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(AsyncCachedRemoteFileReaderTest) {
+    declare_block_file_cache_test_config();
+}
 
 } // namespace
 
@@ -2258,6 +2263,10 @@ protected:
         }
     }
 };
+
+DORIS_TEST_SUITE_CONFIG(AdaptiveCachedRemoteFileReaderTest) {
+    declare_block_file_cache_test_config();
+}
 
 TEST_F(AdaptiveCachedRemoteFileReaderTest, remote_calls_are_sampled_individually_at_actual_sizes) {
     create_cache("adaptive_remote_call_samples");
