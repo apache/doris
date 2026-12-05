@@ -356,7 +356,11 @@ class IvmJoinDeltaHandler {
                 ExpressionUtils.replace(context.join.getHashJoinConjuncts(), mapping),
                 ExpressionUtils.replace(context.join.getOtherJoinConjuncts(), mapping),
                 context.join.getDistributeHint(), retained.first, delta.first, JoinReorderContext.EMPTY);
-        Pair<Plan, Map<Slot, Slot>> payload = context.consumeRetainedSnapshot(NULL_SIDE_RETAINED_SNAPSHOT_ALIAS);
+        // Keep the payload probe inline rather than sharing the retained CTE with `matches`:
+        // `changedRows` probes `payload` against the blocking `aggregate` built from `matches`,
+        // so sharing a MultiCastDataStreamer CTE would buffer the entire retained side while
+        // `payload` waits for `aggregate` to finish.
+        Pair<Plan, Map<Slot, Slot>> payload = context.freshRetainedSnapshot();
         ImmutableList.Builder<Slot> groupBy = ImmutableList.builder();
         ImmutableList.Builder<Expression> lookup = ImmutableList.builder();
         for (Slot input : retainedInputs) {
@@ -1031,15 +1035,20 @@ class IvmJoinDeltaHandler {
             return consumeCte(sharedDeltaProducer, sharedDeltaSourceToProducer, cteName);
         }
 
+        private Pair<Plan, Map<Slot, Slot>> freshRetainedSnapshot() {
+            SideInput retained = nonDeltaSideInput();
+            Pair<Plan, Map<Slot, Slot>> fresh = IvmDeltaRewriteHelper.INSTANCE.freshPlan(retained.plan);
+            Map<Slot, Slot> mapping = new HashMap<>();
+            for (Map.Entry<Slot, Slot> entry : retained.mapping.entrySet()) {
+                mapping.put(entry.getKey(), fresh.second.get(entry.getValue()));
+            }
+            return Pair.of(fresh.first, mapping);
+        }
+
         private Pair<Plan, Map<Slot, Slot>> consumeRetainedSnapshot(String cteName) {
             SideInput retained = nonDeltaSideInput();
             if (!shouldShareViaCte(retained.plan)) {
-                Pair<Plan, Map<Slot, Slot>> fresh = IvmDeltaRewriteHelper.INSTANCE.freshPlan(retained.plan);
-                Map<Slot, Slot> mapping = new HashMap<>();
-                for (Map.Entry<Slot, Slot> entry : retained.mapping.entrySet()) {
-                    mapping.put(entry.getKey(), fresh.second.get(entry.getValue()));
-                }
-                return Pair.of(fresh.first, mapping);
+                return freshRetainedSnapshot();
             }
             if (sharedRetainedProducer == null) {
                 Pair<Plan, Map<Slot, Slot>> freshRetained = IvmDeltaRewriteHelper.INSTANCE.freshPlan(retained.plan);

@@ -979,6 +979,26 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
         Plan body = unwrapCteAnchors(result.plan);
         Assertions.assertTrue(body.collectToList(LogicalCTEAnchor.class::isInstance).isEmpty(),
                 "All CTE anchors should be placed at the rewrite root");
+        // Walk anchors from outermost to innermost: every producer may only reference CTEs that
+        // were already anchored before it so physical translation builds dependencies first.
+        Set<CTEId> anchoredSoFar = new HashSet<>();
+        int producerDependencies = 0;
+        Plan cursor = result.plan;
+        while (cursor instanceof LogicalCTEAnchor) {
+            LogicalCTEAnchor<?, ?> anchor = (LogicalCTEAnchor<?, ?>) cursor;
+            LogicalCTEProducer<?> producer = (LogicalCTEProducer<?>) anchor.child(0);
+            List<LogicalCTEConsumer> deps = producer.child().collectToList(LogicalCTEConsumer.class::isInstance);
+            for (LogicalCTEConsumer dep : deps) {
+                Assertions.assertTrue(anchoredSoFar.contains(dep.getCteId()),
+                        "CTE producer " + producer.getCteId() + " depends on CTE " + dep.getCteId()
+                                + " which is not anchored before it");
+                producerDependencies++;
+            }
+            anchoredSoFar.add(producer.getCteId());
+            cursor = anchor.child(1);
+        }
+        Assertions.assertTrue(producerDependencies > 0,
+                "Expected fixture to exercise at least one inter-CTE dependency");
         List<LogicalCTEConsumer> consumers = result.plan.collectToList(LogicalCTEConsumer.class::isInstance);
         Assertions.assertFalse(consumers.isEmpty());
         for (LogicalCTEConsumer consumer : consumers) {
