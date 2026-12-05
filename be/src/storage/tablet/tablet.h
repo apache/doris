@@ -31,7 +31,6 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -229,8 +228,9 @@ public:
     std::shared_timed_mutex& get_migration_lock() { return _migration_lock; }
 
     std::mutex& get_build_inverted_index_lock() { return _build_inverted_index_lock; }
-    // Records job_id as the newest index change job on index_ids, and fails without recording
-    // when a newer job has already run on one of them. The caller holds the build index lock.
+    // Records job_id as the newest index change job on index_ids for this tablet_id in
+    // TabletManager, and fails without recording when a newer job has already run on one of
+    // them. The caller holds the build index lock.
     Status record_index_change_job(int64_t job_id, const std::set<int64_t>& index_ids);
 
     // operation for compaction
@@ -594,9 +594,6 @@ private:
     std::mutex _cumulative_compaction_lock;
     std::shared_timed_mutex _migration_lock;
     std::mutex _build_inverted_index_lock;
-    // Index id to the newest index change job that has run on it, in memory only.
-    // Guarded by _build_inverted_index_lock.
-    std::unordered_map<int64_t, int64_t> _index_change_job_ids;
 
     // In unique key table with MoW, we should guarantee that only one
     // writer can update rowset and delete bitmap at the same time.

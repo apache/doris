@@ -169,6 +169,11 @@ public:
     Status register_transition_tablet(int64_t tablet_id, std::string reason);
     void unregister_transition_tablet(int64_t tablet_id, std::string reason);
 
+    // Records job_id as the newest index change job on index_ids for tablet_id, and fails
+    // without recording when a newer job has already run on one of them.
+    Status record_index_change_job(TTabletId tablet_id, int64_t job_id,
+                                   const std::set<int64_t>& index_ids);
+
     void get_tablets_distribution_on_different_disks(
             std::map<int64_t, std::map<DataDir*, int64_t>>& tablets_num_on_disk,
             std::map<int64_t, std::map<DataDir*, std::vector<TabletSize>>>& tablets_info_on_disk);
@@ -243,6 +248,7 @@ private:
         tablets_shard(tablets_shard&& shard) {
             tablet_map = std::move(shard.tablet_map);
             tablets_under_transition = std::move(shard.tablets_under_transition);
+            index_change_job_ids = std::move(shard.index_change_job_ids);
         }
         mutable std::shared_mutex lock;
         tablet_map_t tablet_map;
@@ -251,6 +257,12 @@ private:
         // tablet <reason, thread_id, lock_times>
         std::map<int64_t, std::tuple<std::string, std::thread::id, int64_t>>
                 tablets_under_transition;
+        std::mutex lock_for_index_change_jobs;
+        // tablet_id -> (index_id -> newest index change job id that has run on it), in memory
+        // only. Kept in the shard rather than on Tablet so disk migration, header/snapshot
+        // reload, and replica re-cloning on the same BE keep the fence; cleared only when the
+        // table or partition is dropped.
+        std::unordered_map<int64_t, std::unordered_map<int64_t, int64_t>> index_change_job_ids;
     };
 
     struct Partition {
