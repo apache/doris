@@ -160,19 +160,34 @@ class IvmDupDeltaRewriter extends PlanVisitor<Optional<Plan>, Void> {
         // detail normalize accepts.
         IvmNormalizeCommonChecker.checkJoin(join, IvmNormalizeCommonChecker.DETAIL_JOIN_TYPES);
         List<Plan> contributions = new ArrayList<>(join.children().size());
-        Optional<Plan> leftDelta = join.left().accept(this, context);
-        if (leftDelta.isPresent()) {
-            // The left delta joins the right as it was before the window, so it matches the rows both
-            // sides already agreed on.
-            contributions.add(rewriteInnerJoinContribution(join, true, leftDelta.get(),
-                    helper.preSnapshot(join.right(), rewriteState)));
-        }
-        Optional<Plan> rightDelta = join.right().accept(this, context);
-        if (rightDelta.isPresent()) {
-            // The right delta joins the left as it is after the window, which is the side carrying the
-            // rows the left appended in the same window.
-            contributions.add(rewriteInnerJoinContribution(join, false, rightDelta.get(),
-                    helper.postSnapshot(join.left(), rewriteState)));
+        // Prefer reading the larger side via postSnapshot (plain OlapScan) instead of preSnapshot
+        // (stream@snapshot reconstruction).
+        if (rewriteState.preferPostSnapshotOnRight(join.left(), join.right())) {
+            Optional<Plan> rightDelta = join.right().accept(this, context);
+            if (rightDelta.isPresent()) {
+                contributions.add(rewriteInnerJoinContribution(join, false, rightDelta.get(),
+                        helper.preSnapshot(join.left(), rewriteState)));
+            }
+            Optional<Plan> leftDelta = join.left().accept(this, context);
+            if (leftDelta.isPresent()) {
+                contributions.add(rewriteInnerJoinContribution(join, true, leftDelta.get(),
+                        helper.postSnapshot(join.right(), rewriteState)));
+            }
+        } else {
+            Optional<Plan> leftDelta = join.left().accept(this, context);
+            if (leftDelta.isPresent()) {
+                // The left delta joins the right as it was before the window, so it matches the rows both
+                // sides already agreed on.
+                contributions.add(rewriteInnerJoinContribution(join, true, leftDelta.get(),
+                        helper.preSnapshot(join.right(), rewriteState)));
+            }
+            Optional<Plan> rightDelta = join.right().accept(this, context);
+            if (rightDelta.isPresent()) {
+                // The right delta joins the left as it is after the window, which is the side carrying the
+                // rows the left appended in the same window.
+                contributions.add(rewriteInnerJoinContribution(join, false, rightDelta.get(),
+                        helper.postSnapshot(join.left(), rewriteState)));
+            }
         }
         return helper.combineDeltaPlans(contributions, join.getOutput());
     }

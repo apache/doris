@@ -37,14 +37,10 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
-import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
-import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
-import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -56,8 +52,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
-import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
-import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -149,23 +143,7 @@ class IvmAggDeltaHandler {
      */
     Optional<IvmDeltaRewriteResult> rewriteAggregate(LogicalAggregate<? extends Plan> agg,
             IvmDeltaRewriteVisitor visitor, IvmIncrRefreshContext context) {
-        Optional<IvmDeltaRewriteResult> childResult;
-        // Swapping (deltaL JOIN R_pre) U (L_post JOIN deltaR) to (deltaL JOIN R_post) U (L_pre JOIN deltaR)
-        // can introduce canceling (+x, -x) pairs when a deleted left row matches an inserted right row.
-        // Only enable the swap when every aggregate function is invariant to extra canceling pairs
-        // (COUNT, or SUM/AVG over exact integer/decimal types; never FLOAT/DOUBLE where +Inf + -Inf = NaN,
-        // and never MIN/MAX/BITMAP/HLL/ARRAY_AGG where transient pairs can alter bounds or trigger fallback).
-        boolean swapSafe = isSnapshotSwapSafeAggregate(agg);
-        if (swapSafe) {
-            visitor.enterAggregate();
-        }
-        try {
-            childResult = agg.child().accept(visitor, context);
-        } finally {
-            if (swapSafe) {
-                visitor.exitAggregate();
-            }
-        }
+        Optional<IvmDeltaRewriteResult> childResult = agg.child().accept(visitor, context);
         if (!childResult.isPresent()) {
             return Optional.empty();
         }
@@ -196,75 +174,6 @@ class IvmAggDeltaHandler {
                 .collect(Collectors.toSet());
         return Optional.of(new IvmDeltaRewriteResult(applyProject, dmlFactorSlot, sequenceSlot,
                 childResult.get().maxDeltaIndex, ownedHiddenStateNames));
-    }
-
-    boolean isSnapshotSwapSafeAggregate(LogicalAggregate<? extends Plan> agg) {
-        for (Expression groupExpr : agg.getGroupByExpressions()) {
-            if (!(groupExpr instanceof Slot) && !(groupExpr instanceof Literal)) {
-                return false;
-            }
-        }
-        for (AggregateFunction fn : agg.getAggregateFunctions()) {
-            if (fn.isDistinct()) {
-                return false;
-            }
-            for (Expression arg : fn.children()) {
-                if (!(arg instanceof Slot) && !(arg instanceof Literal)) {
-                    return false;
-                }
-            }
-            if (fn instanceof Count) {
-                continue;
-            }
-            if (fn instanceof Sum && fn.arity() == 1) {
-                DataType argType = fn.child(0).getDataType();
-                if (argType.isIntegralType() || argType.isDecimalV2Type() || argType.isDecimalV3Type()) {
-                    continue;
-                }
-            }
-            if (fn instanceof Avg && fn.arity() == 1) {
-                DataType argType = fn.child(0).getDataType();
-                // Exclude AVG(BIGINT): Doris computes visible AVG(BIGINT) with a LARGEINT
-                // accumulator, whereas IVM hidden state stores 64-bit SUM(BIGINT) which could
-                // overflow on an existing group if a net-zero transient delta triggers apply.
-                if (argType.isTinyIntType() || argType.isSmallIntType() || argType.isIntegerType()
-                        || argType.isLargeIntType() || argType.isDecimalV2Type() || argType.isDecimalV3Type()) {
-                    continue;
-                }
-            }
-            return false;
-        }
-        return isSafeAboveInnerJoin(agg.child());
-    }
-
-    /**
-     * Ensures no computed expression (such as {@code assert_true} or division) or non-equi join
-     * filter sits above an inner join where transient canceling join rows could be evaluated.
-     */
-    private boolean isSafeAboveInnerJoin(Plan plan) {
-        if (!plan.anyMatch(LogicalJoin.class::isInstance)) {
-            return true;
-        }
-        if (plan instanceof LogicalSubQueryAlias) {
-            return isSafeAboveInnerJoin(plan.child(0));
-        }
-        if (plan instanceof LogicalProject) {
-            LogicalProject<?> project = (LogicalProject<?>) plan;
-            for (NamedExpression expr : project.getProjects()) {
-                Expression inner = expr instanceof Alias ? ((Alias) expr).child() : expr;
-                if (!(inner instanceof Slot) && !(inner instanceof Literal)) {
-                    return false;
-                }
-            }
-            return isSafeAboveInnerJoin(project.child());
-        }
-        if (plan instanceof LogicalJoin) {
-            LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) plan;
-            return join.getOtherJoinConjuncts().isEmpty()
-                    && isSafeAboveInnerJoin(join.left())
-                    && isSafeAboveInnerJoin(join.right());
-        }
-        return false;
     }
 
     /**

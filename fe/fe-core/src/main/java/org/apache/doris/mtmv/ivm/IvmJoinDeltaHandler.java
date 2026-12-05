@@ -120,28 +120,38 @@ class IvmJoinDeltaHandler {
     Optional<IvmDeltaRewriteResult> rewriteJoin(LogicalJoin<? extends Plan, ? extends Plan> join,
             IvmDeltaRewriteVisitor visitor, IvmIncrRefreshContext context) {
         IvmDeltaRewriteState rewriteState = visitor.getRewriteState();
-        Optional<IvmDeltaRewriteResult> leftDelta = join.left().accept(visitor, context);
-        Optional<IvmDeltaRewriteResult> rightDelta = join.right().accept(visitor, context);
-        // For INNER/CROSS JOIN below an aggregate when both sides have deltas,
-        // (deltaL JOIN R_pre) UNION ALL (L_post JOIN deltaR) is algebraically equivalent to
-        // (deltaL JOIN R_post) UNION ALL (L_pre JOIN deltaR). Prefer reading the larger side via
-        // postSnapshot (plain OlapScan) instead of preSnapshot (stream@snapshot reconstruction).
-        // Non-aggregate MVs depend on sequence ordering across branches and Outer Joins depend on
-        // fixed pre/post pairing, so both stay on the default orientation.
-        boolean swapInnerSnapshotSides = !join.getJoinType().isOuterJoin()
-                && leftDelta.isPresent()
-                && rightDelta.isPresent()
-                && visitor.isInsideAggregate()
-                && rewriteState.estimatePreSnapshotRebuildRows(join.right())
-                        > rewriteState.estimatePreSnapshotRebuildRows(join.left());
+        // For INNER/CROSS JOIN, (deltaL JOIN R_pre) U (L_post JOIN deltaR) is algebraically
+        // equivalent to (L_pre JOIN deltaR) U (deltaL JOIN R_post), provided the pre-snapshot
+        // branch receives the smaller sequence range and the post-snapshot branch receives the
+        // larger sequence range. Decide orientation before recursing into children and visit the
+        // pre-snapshot branch's delta child first so sequence numbers are assigned in the exact
+        // order required by both detail (MOW) and aggregate MVs. Outer joins depend on fixed
+        // pre/post pairing and stay on the default orientation.
+        boolean putPostSnapshotOnRight = !join.getJoinType().isOuterJoin()
+                && rewriteState.preferPostSnapshotOnRight(join.left(), join.right());
         List<IvmDeltaRewriteResult> contributions = Lists.newArrayListWithExpectedSize(2);
-        if (leftDelta.isPresent()) {
-            contributions.add(rewriteJoinContribution(join, true,
-                    rebindDeltaToSource(join.left(), leftDelta.get()), rewriteState, !swapInnerSnapshotSides));
-        }
-        if (rightDelta.isPresent()) {
-            contributions.add(rewriteJoinContribution(join, false,
-                    rebindDeltaToSource(join.right(), rightDelta.get()), rewriteState, swapInnerSnapshotSides));
+        if (putPostSnapshotOnRight) {
+            Optional<IvmDeltaRewriteResult> rightDelta = join.right().accept(visitor, context);
+            if (rightDelta.isPresent()) {
+                contributions.add(rewriteJoinContribution(join, false,
+                        rebindDeltaToSource(join.right(), rightDelta.get()), rewriteState, true));
+            }
+            Optional<IvmDeltaRewriteResult> leftDelta = join.left().accept(visitor, context);
+            if (leftDelta.isPresent()) {
+                contributions.add(rewriteJoinContribution(join, true,
+                        rebindDeltaToSource(join.left(), leftDelta.get()), rewriteState, false));
+            }
+        } else {
+            Optional<IvmDeltaRewriteResult> leftDelta = join.left().accept(visitor, context);
+            if (leftDelta.isPresent()) {
+                contributions.add(rewriteJoinContribution(join, true,
+                        rebindDeltaToSource(join.left(), leftDelta.get()), rewriteState, true));
+            }
+            Optional<IvmDeltaRewriteResult> rightDelta = join.right().accept(visitor, context);
+            if (rightDelta.isPresent()) {
+                contributions.add(rewriteJoinContribution(join, false,
+                        rebindDeltaToSource(join.right(), rightDelta.get()), rewriteState, false));
+            }
         }
         return helper.combineDeltaResults(contributions, join.getOutput());
     }

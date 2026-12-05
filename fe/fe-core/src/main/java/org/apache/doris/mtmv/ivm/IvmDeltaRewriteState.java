@@ -328,6 +328,10 @@ class IvmDeltaRewriteState {
         return false;
     }
 
+    boolean preferPostSnapshotOnRight(Plan left, Plan right) {
+        return estimatePreSnapshotRebuildRows(right) > estimatePreSnapshotRebuildRows(left);
+    }
+
     /**
      * Estimates the number of base-table rows that would require pre-snapshot reconstruction if
      * {@code plan} is read as a pre-refresh snapshot. Only non-excluded tables with pending delta
