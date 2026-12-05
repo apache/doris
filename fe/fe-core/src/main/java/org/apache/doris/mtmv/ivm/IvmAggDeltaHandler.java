@@ -463,7 +463,7 @@ class IvmAggDeltaHandler {
                 }
                 Slot mvKey = helper.findSlotByNameOrNull(rawMvScan.getOutput(), keyColName);
                 Slot deltaKey = delta.deltaGroupKeySlots.get(groupKeyIndex);
-                if (mvKey == null || !mvKey.getDataType().equals(deltaKey.getDataType())
+                if (mvKey == null || !isApplyKeyTypeCompatible(mvKey.getDataType(), deltaKey.getDataType())
                         || !addedMvSlots.add(mvKey.getExprId())) {
                     continue;
                 }
@@ -478,6 +478,27 @@ class IvmAggDeltaHandler {
             conjuncts.add(new NullSafeEqual(mvRowId, delta.rowIdSlot));
         }
         return conjuncts.build();
+    }
+
+    private boolean isApplyKeyTypeCompatible(org.apache.doris.nereids.types.DataType mvType,
+            org.apache.doris.nereids.types.DataType deltaType) {
+        // Skip CHAR: storage CHAR decoding truncates at embedded NUL bytes (strnlen), which can
+        // differ from a computed CHAR value in the delta and miss an existing MV group.
+        if (mvType.isCharType() || deltaType.isCharType()) {
+            return false;
+        }
+        if (mvType.equals(deltaType)) {
+            return true;
+        }
+        // MV creation may widen a forwarded VARCHAR column (e.g. under
+        // use_max_length_of_varchar_in_ctas); widening preserves value equality and hash routing.
+        if (mvType instanceof org.apache.doris.nereids.types.VarcharType
+                && deltaType instanceof org.apache.doris.nereids.types.VarcharType) {
+            int mvLen = ((org.apache.doris.nereids.types.VarcharType) mvType).getLen();
+            int deltaLen = ((org.apache.doris.nereids.types.VarcharType) deltaType).getLen();
+            return mvLen < 0 || (deltaLen >= 0 && mvLen >= deltaLen);
+        }
+        return false;
     }
 
     private Set<String> collectVisibleMvKeyColumnNames(MTMV mtmv) {
