@@ -56,6 +56,7 @@
 #include "io/fs/local_file_system.h"
 #include "io/fs/read_ahead_io_resources.h"
 #include "io/fs/read_ahead_metrics.h"
+#include "storage/cache/page_cache.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
 #include "storage/segment/column_read_ahead_controller.h"
@@ -67,6 +68,7 @@
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 #include "util/threadpool.h"
@@ -1370,6 +1372,86 @@ TEST_F(ColumnReaderTest, FileColumnIteratorConsumesSubmittedReadAheadPage) {
 
 TEST_F(ColumnReaderTest, FileColumnIteratorFallsBackAfterReadAheadChecksumFailure) {
     check_exact_row_read_ahead(true);
+}
+
+TEST_F(ColumnReaderTest, FileColumnIteratorRereadsMalformedPageCacheEntry) {
+    constexpr size_t num_rows = 64;
+    ColumnMetaPB meta;
+    io::FileReaderSPtr source;
+    auto status = create_int_column_file("malformed_page_cache_entry", num_rows,
+                                         sizeof(int32_t) * 16, &meta, &source);
+    ASSERT_TRUE(status.ok()) << status;
+    std::shared_ptr<ColumnReader> reader;
+    status = ColumnReader::create({}, meta, num_rows, source, &reader);
+    ASSERT_TRUE(status.ok()) << status;
+    auto* cache = StoragePageCache::instance();
+    ASSERT_NE(cache, nullptr);
+
+    // A plain iterator: retry_on_error is not armed by read-ahead.
+    auto read_all = [&](OlapReaderStatistics* stats, MutableColumnPtr* column) -> Status {
+        ColumnIteratorUPtr iterator;
+        RETURN_IF_ERROR(reader->new_iterator(&iterator, nullptr));
+        RETURN_IF_ERROR(iterator->init({.use_page_cache = true,
+                                        .file_reader = source.get(),
+                                        .stats = stats,
+                                        .io_ctx = {}}));
+        RETURN_IF_ERROR(iterator->seek_to_ordinal(0));
+        *column = ColumnInt32::create();
+        size_t count = num_rows;
+        RETURN_IF_ERROR(iterator->next_batch(&count, *column));
+        EXPECT_EQ(count, num_rows);
+        return Status::OK();
+    };
+    {
+        OlapReaderStatistics stats;
+        MutableColumnPtr column;
+        status = read_all(&stats, &column);
+        ASSERT_TRUE(status.ok()) << status;
+    }
+
+    OlapReaderStatistics index_stats;
+    OrdinalIndexReader* index = nullptr;
+    ASSERT_TRUE(reader->get_ordinal_index_reader(index, &index_stats).ok());
+    const auto first_page = index->begin().page();
+    StoragePageCache::CacheKey key(source->path().native(), source->size(), first_page.offset);
+
+    // Replace the cached first page with a copy whose body has 18 trailing bytes (#71131).
+    // The footer stays intact, so the entry parses in PageIO and fails only in the decoder.
+    constexpr size_t extra = 18;
+    size_t malformed_size = 0;
+    {
+        PageCacheHandle valid;
+        ASSERT_TRUE(cache->lookup(key, &valid, DATA_PAGE));
+        const Slice page = valid.data();
+        const uint32_t footer_size =
+                decode_fixed32_le(reinterpret_cast<const uint8_t*>(page.data) + page.size - 4);
+        const size_t body_size = page.size - 4 - footer_size;
+        malformed_size = page.size + extra;
+        auto* malformed = new DataPage(malformed_size, true, DATA_PAGE);
+        memcpy(malformed->data(), page.data, body_size);
+        memset(malformed->data() + body_size, 0, extra);
+        memcpy(malformed->data() + body_size + extra, page.data + body_size, footer_size + 4);
+        malformed->reset_size(malformed_size);
+        PageCacheHandle inserted;
+        cache->insert(key, malformed, &inserted, DATA_PAGE, false);
+    }
+    {
+        PageCacheHandle cached;
+        ASSERT_TRUE(cache->lookup(key, &cached, DATA_PAGE));
+        ASSERT_EQ(cached.data().size, malformed_size);
+    }
+
+    OlapReaderStatistics stats;
+    MutableColumnPtr column;
+    status = read_all(&stats, &column);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& values = assert_cast<const ColumnInt32&>(*column).get_data();
+    for (size_t row = 0; row < num_rows; ++row) {
+        EXPECT_EQ(values[row], static_cast<int32_t>(row));
+    }
+    // The malformed entry was evicted; the retry read the page without re-caching it.
+    PageCacheHandle after;
+    EXPECT_FALSE(cache->lookup(key, &after, DATA_PAGE));
 }
 
 TEST_F(ColumnReaderTest, StructReadAheadKeepsChildrenOnOriginalPath) {
