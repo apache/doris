@@ -17,6 +17,7 @@
 
 #include "storage/task/index_builder.h"
 
+#include <gen_cpp/AgentService_types.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -50,9 +51,12 @@
 #include "storage/storage_engine.h"
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_fwd.h"
+#include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
+#include "storage/task/engine_storage_migration_task.h"
 #include "storage/utils.h"
+#include "testutil/creators.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -1068,6 +1072,215 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
 
     //auto tablet_schema = _tablet->tablet_schema();
     //EXPECT_FALSE(tablet_schema->has_inverted_index_with_index_id(1));
+}
+
+// A request of an index change job that arrives after a newer job on the same index has run on the
+// tablet, such as a late DROP of a cancelled job, must not undo the newer job.
+TEST_F(IndexBuilderTest, RejectsRequestOfOlderIndexChangeJob) {
+    auto tablet_path = _absolute_dir + "/" + std::to_string(15676);
+    _tablet->_tablet_path = tablet_path;
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
+
+    // One rowset with an inverted index (id 1) on k1.
+    TabletIndex k1_index;
+    k1_index._index_id = 1;
+    k1_index._index_name = "k1_index";
+    k1_index._index_type = IndexType::INVERTED;
+    k1_index._col_unique_ids.push_back(1);
+    _tablet_schema->append_index(std::move(k1_index));
+
+    RowsetWriterContext writer_context;
+    writer_context.rowset_id.init(15676);
+    writer_context.tablet_id = 15676;
+    writer_context.tablet_schema_hash = 567997577;
+    writer_context.partition_id = 10;
+    writer_context.rowset_type = BETA_ROWSET;
+    writer_context.tablet_path = tablet_path;
+    writer_context.rowset_state = VISIBLE;
+    writer_context.tablet_schema = _tablet_schema;
+    writer_context.version.first = 10;
+    writer_context.version.second = 10;
+    auto res = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    auto rowset_writer = std::move(res).value();
+    RowsetSharedPtr rowset;
+    {
+        Block block = _tablet_schema->create_storage_block();
+        auto columns = std::move(block).mutate_columns();
+        for (int i = 0; i < 1000; ++i) {
+            int32_t k1 = i * 10;
+            columns[0]->insert_data((const char*)&k1, sizeof(k1));
+            int32_t k2 = i % 100;
+            columns[1]->insert_data((const char*)&k2, sizeof(k2));
+        }
+        block.set_columns(std::move(columns));
+        ASSERT_TRUE(rowset_writer->add_block(&block).ok());
+        ASSERT_TRUE(rowset_writer->flush().ok());
+        ASSERT_TRUE(rowset_writer->build(rowset).ok());
+        ASSERT_TRUE(_tablet->add_rowset(rowset).ok());
+    }
+
+    auto run_job = [&](int64_t job_id, int64_t index_id, const std::string& column,
+                       bool is_drop_op) {
+        TOlapTableIndex index;
+        index.index_type = TIndexType::INVERTED;
+        index.index_id = index_id;
+        index.columns.emplace_back(column);
+        IndexBuilder builder(*_engine_ref, _tablet, _columns, {index}, is_drop_op, job_id);
+        EXPECT_TRUE(builder.init().ok());
+        return builder.do_build_inverted_index();
+    };
+    auto rowsets_with_k1_index = [&]() {
+        return _tablet->pick_candidate_rowsets_to_build_inverted_index({1}, true).size();
+    };
+    ASSERT_EQ(rowsets_with_k1_index(), 1);
+
+    // BUILD job 20 finds the index there already.
+    auto status = run_job(20, 1, "k1", false);
+    EXPECT_TRUE(status.ok()) << status;
+
+    // The DROP of the older job 10 comes late: it is rejected and the index stays.
+    status = run_job(10, 1, "k1", true);
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    EXPECT_EQ(rowsets_with_k1_index(), 1);
+
+    // Job 20 ran on another index only, so job 10 may still run on k2.
+    status = run_job(10, 2, "k2", true);
+    EXPECT_TRUE(status.ok()) << status;
+
+    // A newer DROP removes the index, and a resent request of the same job is accepted.
+    status = run_job(30, 1, "k1", true);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(rowsets_with_k1_index(), 0);
+    status = run_job(30, 1, "k1", true);
+    EXPECT_TRUE(status.ok()) << status;
+}
+
+static Status seed_migration_rowset(StorageEngine& engine, const TabletSharedPtr& tablet) {
+    RowsetWriterContext writer_context;
+    writer_context.rowset_id = engine.next_rowset_id();
+    writer_context.tablet_id = tablet->tablet_id();
+    writer_context.tablet_schema_hash = tablet->schema_hash();
+    writer_context.partition_id = tablet->partition_id();
+    writer_context.rowset_type = BETA_ROWSET;
+    writer_context.tablet_path = tablet->tablet_path();
+    writer_context.rowset_state = VISIBLE;
+    writer_context.tablet_schema = tablet->tablet_schema();
+    writer_context.version = Version(2, 2);
+    auto rowset_writer =
+            DORIS_TRY(RowsetFactory::create_rowset_writer(engine, writer_context, false));
+    Block block = tablet->tablet_schema()->create_storage_block();
+    auto columns = std::move(block).mutate_columns();
+    for (int i = 0; i < 100; ++i) {
+        int32_t k1 = i * 10;
+        int32_t k2 = i;
+        columns[0]->insert_data(reinterpret_cast<const char*>(&k1), sizeof(k1));
+        columns[1]->insert_data(reinterpret_cast<const char*>(&k2), sizeof(k2));
+    }
+    block.set_columns(std::move(columns));
+    RETURN_IF_ERROR(rowset_writer->add_block(&block));
+    RETURN_IF_ERROR(rowset_writer->flush());
+    RowsetSharedPtr rowset;
+    RETURN_IF_ERROR(rowset_writer->build(rowset));
+    return tablet->add_inc_rowset(rowset);
+}
+
+// Local disk migration reloads the tablet from disk into a fresh Tablet object in TabletManager.
+// A cancelled job's request that was converted before the cancel and arrives after a newer BUILD
+// and disk migration must still be rejected on the replacement Tablet.
+TEST_F(IndexBuilderTest, RejectsRequestOfOlderIndexChangeJobAfterTabletMigration) {
+    const bool saved_enable_file_cache = config::enable_file_cache;
+    config::enable_file_cache = false;
+    Defer restore_file_cache {[&]() { config::enable_file_cache = saved_enable_file_cache; }};
+
+    const std::string src_store_path = _absolute_dir + "/migration_src_store";
+    const std::string dst_store_path = _absolute_dir + "/migration_dst_store";
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(src_store_path).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(dst_store_path).ok());
+    auto src_store = std::make_unique<DataDir>(*_engine_ref, src_store_path);
+    auto dst_store = std::make_unique<DataDir>(*_engine_ref, dst_store_path);
+    ASSERT_TRUE(src_store->init(true).ok());
+    ASSERT_TRUE(dst_store->init(true).ok());
+
+    constexpr int64_t tablet_id = 15677;
+    constexpr int32_t schema_hash = 567997577;
+    TabletSharedPtr orig_tablet;
+    TabletSharedPtr migrated_tablet;
+    Defer cleanup {[&]() {
+        orig_tablet.reset();
+        migrated_tablet.reset();
+        static_cast<void>(_engine_ref->tablet_manager()->drop_tablet(tablet_id, 0, true));
+        static_cast<void>(_engine_ref->tablet_manager()->start_trash_sweep());
+    }};
+
+    TCreateTabletReq create_req = testutil::create_tablet_request(
+            tablet_id, schema_hash, /*partition_id=*/10, /*short_key_column_count=*/1,
+            TKeysType::DUP_KEYS,
+            {{"k1", TPrimitiveType::INT, true}, {"k2", TPrimitiveType::INT, false}});
+    create_req.__set_inverted_index_file_storage_format(TInvertedIndexFileStorageFormat::V2);
+    RuntimeProfile profile("CreateTablet");
+    ASSERT_TRUE(_engine_ref->tablet_manager()
+                        ->create_tablet(create_req, {src_store.get()}, &profile)
+                        .ok());
+    orig_tablet = _engine_ref->tablet_manager()->get_tablet(tablet_id);
+    ASSERT_NE(orig_tablet, nullptr);
+    ASSERT_TRUE(seed_migration_rowset(*_engine_ref, orig_tablet).ok());
+
+    auto run_index_change_task = [&](int64_t job_id, bool is_drop_op) {
+        TOlapTableIndex index;
+        index.__set_index_id(1);
+        index.__set_index_name("k1_index");
+        index.__set_index_type(TIndexType::INVERTED);
+        index.__set_columns({"k1"});
+        index.__set_column_unique_ids({0});
+
+        TAlterInvertedIndexReq req;
+        req.__set_tablet_id(tablet_id);
+        req.__set_schema_hash(schema_hash);
+        req.__set_job_id(job_id);
+        req.__set_is_drop_op(is_drop_op);
+        req.__set_columns(create_req.tablet_schema.columns);
+        req.__set_alter_inverted_indexes({index});
+        return _engine_ref->process_index_change_task(req);
+    };
+    auto rowsets_with_k1_index = [&](const TabletSharedPtr& tablet) {
+        return tablet->pick_candidate_rowsets_to_build_inverted_index({1}, true).size();
+    };
+    ASSERT_EQ(rowsets_with_k1_index(orig_tablet), 0);
+
+    // 1. BUILD job 20 builds index 1 on the original tablet ([0-1] and [2-2]).
+    Status status = run_index_change_task(20, false);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rowsets_with_k1_index(orig_tablet), 2);
+
+    // 2. Local disk migration reloads the tablet on dst_store as a fresh Tablet instance.
+    EngineStorageMigrationTask migration_task(*_engine_ref, orig_tablet, dst_store.get());
+    status = migration_task.execute();
+    ASSERT_TRUE(status.ok()) << status;
+    migrated_tablet = _engine_ref->tablet_manager()->get_tablet(tablet_id);
+    ASSERT_NE(migrated_tablet, nullptr);
+    ASSERT_NE(migrated_tablet.get(), orig_tablet.get());
+    ASSERT_EQ(migrated_tablet->data_dir(), dst_store.get());
+    ASSERT_EQ(rowsets_with_k1_index(migrated_tablet), 2);
+
+    // 3. A late DROP of older job 10 reaches the replacement tablet and must be rejected.
+    status = run_index_change_task(10, true);
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    EXPECT_EQ(rowsets_with_k1_index(migrated_tablet), 2);
+
+    // 4. A newer DROP job 30 is accepted on the replacement tablet and removes index 1.
+    status = run_index_change_task(30, true);
+    EXPECT_TRUE(status.ok()) << status;
+    EXPECT_EQ(rowsets_with_k1_index(migrated_tablet), 0);
+
+    // 5. Replica-only drop keeps the fence for possible re-cloning; table/partition drop clears it.
+    ASSERT_TRUE(_engine_ref->tablet_manager()->drop_tablet(tablet_id, 0, false).ok());
+    EXPECT_TRUE(_engine_ref->tablet_manager()
+                        ->record_index_change_job(tablet_id, 20, {1})
+                        .is<ErrorCode::CANCELLED>());
+    ASSERT_TRUE(_engine_ref->tablet_manager()->drop_tablet(tablet_id, 0, true).ok());
+    EXPECT_TRUE(_engine_ref->tablet_manager()->record_index_change_job(tablet_id, 20, {1}).ok());
 }
 
 TEST_F(IndexBuilderTest, DropAnnIndexTest) {

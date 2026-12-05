@@ -473,6 +473,9 @@ public class IndexChangeJob implements Writable {
     }
 
     private void cancelInternal() {
+        // Stop sending the tasks. A BE rejects a request it has already received once a newer job on the same index
+        // has run on the tablet.
+        invertedIndexBatchTask.getAllTasks().forEach(AgentTask::cancel);
         // clear tasks if has
         AgentTaskQueue.removeBatchTask(invertedIndexBatchTask, TTaskType.ALTER_INVERTED_INDEX);
         // TODO maybe delete already build index files

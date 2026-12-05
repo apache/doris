@@ -49,7 +49,13 @@ import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.task.AgentBatchTask;
+import org.apache.doris.task.AgentTask;
+import org.apache.doris.task.AgentTaskQueue;
+import org.apache.doris.task.AlterInvertedIndexTask;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
+import org.apache.doris.thrift.TAgentTaskRequest;
+import org.apache.doris.thrift.TTaskType;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Lists;
@@ -64,6 +70,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
@@ -1539,6 +1546,87 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Assertions.assertTrue(tbl.getIndexes().stream().noneMatch(idx -> idx.getIndexName().equals("idx_v1")));
         } finally {
             handler.getIndexChangeJobs().remove(jobId);
+        }
+    }
+
+    @Test
+    public void testCancelledIndexChangeJobSendsNoTask() throws Exception {
+        String tableName = "sc_cancelled_partition_drop";
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = true;
+        try {
+            IndexChangeJob job = runPartitionDropIndexJob(tableName);
+            List<AgentTask> tasks = job.invertedIndexBatchTask.getAllTasks();
+            Assertions.assertEquals(2, tasks.size());
+            Assertions.assertEquals(job.getJobId(), ((AlterInvertedIndexTask) tasks.get(0)).toThrift().getJobId());
+
+            // A sender that holds the tasks from before the cancel, like a queued batch or a resend.
+            Assertions.assertTrue(Env.getCurrentSystemInfo().getBackend(tasks.get(0).getBackendId()).isAlive());
+            List<AgentTask> sent = Lists.newArrayList();
+            AgentBatchTask sender = new AgentBatchTask() {
+                @Override
+                protected TAgentTaskRequest toAgentTaskRequest(AgentTask task) {
+                    sent.add(task);
+                    return super.toAgentTaskRequest(task);
+                }
+            };
+            tasks.forEach(sender::addTask);
+
+            Assertions.assertTrue(job.cancel("user cancelled"));
+            Assertions.assertTrue(tasks.stream().noneMatch(AgentTaskQueue::contains));
+            sender.run();
+            Assertions.assertEquals(Collections.emptyList(), sent);
+
+            // BUILD may start at once: it gets a newer job id, and a BE rejects a late DROP request of the
+            // cancelled job once the BUILD has run on the tablet.
+            executeNereidsSql("BUILD INDEX idx_v1 ON test." + tableName + " PARTITION (p1)");
+            List<IndexChangeJob> buildJobs = handler.getIndexChangeJobs().values().stream()
+                    .filter(j -> j.getTableName().equals(tableName) && j.getJobId() != job.getJobId())
+                    .collect(Collectors.toList());
+            Assertions.assertEquals(1, buildJobs.size());
+            Assertions.assertTrue(buildJobs.get(0).getJobId() > job.getJobId());
+        } finally {
+            FeConstants.runningUnitTest = runningUnitTest;
+            removeIndexChangeJobs(tableName);
+        }
+    }
+
+    // Creates a table whose p1 has two tablets, and runs a DROP INDEX idx_v1 job on p1 until its tasks are
+    // queued. The job is only registered in indexChangeJobs, so the job scheduler does not run it; the
+    // caller sets runningUnitTest so that its tasks are not sent.
+    private IndexChangeJob runPartitionDropIndexJob(String tableName) throws Exception {
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING, INDEX idx_v1 (v1) USING INVERTED)"
+                + " ENGINE=OLAP DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 2\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        MaterializedIndexMeta baseMeta = tbl.getIndexMetaByIndexId(tbl.getBaseIndexId());
+        IndexChangeJob job = new IndexChangeJob(Env.getCurrentEnv().getNextId(), db.getId(), tbl.getId(),
+                tbl.getName(), 3600 * 1000L, baseMeta.getSchemaVersion(), baseMeta.getSchema(true),
+                baseMeta.getIndexes());
+        job.setOriginIndexId(tbl.getBaseIndexId());
+        job.setPartitionId(tbl.getPartition("p1").getId());
+        job.setPartitionName("p1");
+        job.setAlterInvertedIndexInfo(true, Lists.newArrayList(tbl.getIndexes()));
+        Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().put(job.getJobId(), job);
+        job.run();
+        Assertions.assertEquals(IndexChangeJob.JobState.RUNNING, job.getJobState());
+        return job;
+    }
+
+    private void removeIndexChangeJobs(String tableName) {
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        for (IndexChangeJob job : Lists.newArrayList(handler.getIndexChangeJobs().values())) {
+            if (job.getTableName().equals(tableName)) {
+                AgentTaskQueue.removeBatchTask(job.invertedIndexBatchTask, TTaskType.ALTER_INVERTED_INDEX);
+                handler.getIndexChangeJobs().remove(job.getJobId());
+                handler.runnableIndexChangeJob.remove(job.getJobId());
+            }
         }
     }
 

@@ -1445,6 +1445,10 @@ std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_build_inverted_in
     return candidate_rowsets;
 }
 
+Status Tablet::record_index_change_job(int64_t job_id, const std::set<int64_t>& index_ids) {
+    return _engine.tablet_manager()->record_index_change_job(tablet_id(), job_id, index_ids);
+}
+
 std::tuple<int64_t, int64_t> Tablet::get_visible_version_and_time(bool allow_unknown) const {
     // some old tablet has bug, its partition_id is 0, fe couldn't update its visible version.
     // so let this tablet's visible version become int64 max.

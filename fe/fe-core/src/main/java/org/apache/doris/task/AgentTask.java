@@ -43,6 +43,8 @@ public abstract class AgentTask {
     // so whether the task is finished depends on caller's logic, not the value of this member.
     protected boolean isFinished = false;
     protected long createTime;
+    // Set when the job of this task is cancelled, so that senders skip the task.
+    protected volatile boolean isCancelled = false;
 
     public AgentTask(TResourceInfo resourceInfo, long backendId, TTaskType taskType,
             long dbId, long tableId, long partitionId, long indexId, long tabletId, long signature, long createTime) {
@@ -143,6 +145,14 @@ public abstract class AgentTask {
 
     public boolean isFinished() {
         return isFinished;
+    }
+
+    public void cancel() {
+        isCancelled = true;
+    }
+
+    public boolean isCancelled() {
+        return isCancelled;
     }
 
     public boolean isNeedResendType() {

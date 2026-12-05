@@ -565,22 +565,33 @@ Status TabletManager::_drop_tablet(TTabletId tablet_id, TReplicaId replica_id, b
             wlock.lock();
         }
         to_drop_tablet = _get_tablet_unlocked(tablet_id);
-        if (to_drop_tablet == nullptr) {
-            LOG(WARNING) << "fail to drop tablet because it does not exist. "
-                         << "tablet_id=" << tablet_id;
-            return Status::OK();
-        }
+        if (to_drop_tablet != nullptr) {
+            // We should compare replica id to avoid dropping new cloned tablet.
+            // Iff request replica id is 0, FE may be an older release, then we drop this tablet as before.
+            if (to_drop_tablet->replica_id() != replica_id && replica_id != 0) {
+                return Status::Aborted("replica_id not match({} vs {})",
+                                       to_drop_tablet->replica_id(), replica_id);
+            }
 
-        // We should compare replica id to avoid dropping new cloned tablet.
-        // Iff request replica id is 0, FE may be an older release, then we drop this tablet as before.
-        if (to_drop_tablet->replica_id() != replica_id && replica_id != 0) {
-            return Status::Aborted("replica_id not match({} vs {})", to_drop_tablet->replica_id(),
-                                   replica_id);
+            _remove_tablet_from_partition(to_drop_tablet);
+            tablet_map_t& tablet_map = _get_tablet_map(tablet_id);
+            tablet_map.erase(tablet_id);
         }
+    }
 
-        _remove_tablet_from_partition(to_drop_tablet);
-        tablet_map_t& tablet_map = _get_tablet_map(tablet_id);
-        tablet_map.erase(tablet_id);
+    if (is_drop_table_or_partition) {
+        // Replacement drops (disk migration, snapshot/header reload) and replica rebalance drops
+        // pass is_drop_table_or_partition=false so the fence survives across replacement or
+        // re-cloning on this BE; only table/partition deletion retires tablet_id permanently.
+        tablets_shard& shard = _get_tablets_shard(tablet_id);
+        std::lock_guard<std::mutex> job_lock(shard.lock_for_index_change_jobs);
+        shard.index_change_job_ids.erase(tablet_id);
+    }
+
+    if (to_drop_tablet == nullptr) {
+        LOG(WARNING) << "fail to drop tablet because it does not exist. "
+                     << "tablet_id=" << tablet_id;
+        return Status::OK();
     }
 
     to_drop_tablet->clear_cache();
@@ -1875,6 +1886,26 @@ void TabletManager::get_topn_tablet_delete_bitmap_score(
               << ", max_base_rowset_delete_bitmap_score=" << *max_base_rowset_delete_bitmap_score
               << ", max_base_rowset_delete_bitmap_score_tablet_id="
               << max_base_rowset_delete_bitmap_score_tablet_id << ", tablets=[" << ss.str() << "]";
+}
+
+Status TabletManager::record_index_change_job(TTabletId tablet_id, int64_t job_id,
+                                              const std::set<int64_t>& index_ids) {
+    tablets_shard& shard = _get_tablets_shard(tablet_id);
+    std::lock_guard<std::mutex> lock(shard.lock_for_index_change_jobs);
+    auto& tablet_jobs = shard.index_change_job_ids[tablet_id];
+    for (int64_t index_id : index_ids) {
+        auto it = tablet_jobs.find(index_id);
+        if (it != tablet_jobs.end() && it->second > job_id) {
+            return Status::Cancelled(
+                    "index change job {} is older than job {} that already ran on index {} of "
+                    "tablet {}",
+                    job_id, it->second, index_id, tablet_id);
+        }
+    }
+    for (int64_t index_id : index_ids) {
+        tablet_jobs[index_id] = job_id;
+    }
+    return Status::OK();
 }
 
 } // end namespace doris

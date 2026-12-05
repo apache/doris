@@ -228,6 +228,10 @@ public:
     std::shared_timed_mutex& get_migration_lock() { return _migration_lock; }
 
     std::mutex& get_build_inverted_index_lock() { return _build_inverted_index_lock; }
+    // Records job_id as the newest index change job on index_ids for this tablet_id in
+    // TabletManager, and fails without recording when a newer job has already run on one of
+    // them. The caller holds the build index lock.
+    Status record_index_change_job(int64_t job_id, const std::set<int64_t>& index_ids);
 
     // operation for compaction
     bool can_do_compaction(size_t path_hash, CompactionType compaction_type);
