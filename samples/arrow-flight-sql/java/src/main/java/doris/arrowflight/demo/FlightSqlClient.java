@@ -73,10 +73,10 @@ public class FlightSqlClient {
 
     /**
      * Use the correct Bearertoken and the correct Ticket, and the expected return result is normal.
-     * An endpoint with no location is a result the FE holds itself (a SHOW, a SET, ... under the FE config
-     * arrow_flight_fe_result_empty_location): it is read on the FE client that issued the ticket, because a new
-     * connection to the same address can reach another FE (behind a load balancer, say), where the session and
-     * its bearer token do not exist.
+     * An endpoint with no location is a result the FE holds itself (a SHOW, a SET, ... while the FE config
+     * arrow_flight_fe_result_empty_location is on, the default): it is read on the FE client that issued the
+     * ticket, because a new connection to the same address can reach another FE (behind a load balancer, say),
+     * where the session and its bearer token do not exist.
      */
     public static void getResultFromDorisBe(FlightInfo info, Ticket ticket, CredentialCallOption credentialCallOption,
             org.apache.arrow.flight.sql.FlightSqlClient sqlClientFE) throws Exception {
