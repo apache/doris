@@ -37,6 +37,7 @@
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "variant_test_utils.h"
 
@@ -2086,8 +2087,7 @@ TEST(VariantBatchBuilderTest, ReleasesScratchWhenAllocationsAreRejected) {
     object.finish();
     row.finish();
 
-    const bool old_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     constexpr auto point = "VariantBatchBuilder.before_release_scratch";
     bool injected = false;
     DebugPoints::instance()->add_with_callback(point, std::function<void()>([&] {
@@ -2096,7 +2096,6 @@ TEST(VariantBatchBuilderTest, ReleasesScratchWhenAllocationsAreRejected) {
                                                }));
     Defer cleanup {[&] {
         DebugPoints::instance()->remove(point);
-        config::enable_debug_points = old_debug_points;
         tracker->set_limit(-1);
     }};
     ++enable_thread_catch_bad_alloc;

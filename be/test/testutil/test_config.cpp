@@ -36,6 +36,7 @@
 #include "common/status.h"
 #include "gtest/gtest.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config_report.h"
 
 // DORIS_CHECK expands to an if with braces and an else without them (its streaming failure
 // branch), which readability-inconsistent-ifelse-braces reports at every use.
@@ -358,6 +359,12 @@ bool in_death_test_child() {
     return !GTEST_FLAG_GET(internal_run_death_test).empty();
 }
 
+// The report lines of this process, for config_report_exit_code().
+std::vector<std::string>& reported_writes() {
+    static auto* writes = new std::vector<std::string>();
+    return *writes;
+}
+
 ConfigIsolation::Sink report_sink() {
     // The child would report the parent's writes once more: it runs the same test up to the
     // statement expected to die.
@@ -371,7 +378,8 @@ ConfigIsolation::Sink report_sink() {
         DORIS_CHECK(out != nullptr) << "cannot open DORIS_UT_CONFIG_REPORT " << path;
     }
     return [out](const ConfigWrite& write) {
-        const std::string line = format_config_write(write) + "\n";
+        reported_writes().push_back(format_config_write(write));
+        const std::string line = reported_writes().back() + "\n";
         std::fwrite(line.data(), 1, line.size(), out);
         std::fflush(out);
     };
@@ -676,6 +684,11 @@ void on_config_reset(std::function<void()> fn) {
     return listener;
 }
 
+int config_report_exit_code() {
+    return detail::config_report_exit_code(reported_writes(), std::getenv("DORIS_UT_CONFIG_STRICT"),
+                                           stderr);
+}
+
 ConfigDeclaration::ConfigDeclaration(const char* suite, const char* test, void (*apply)(),
                                      const char* file, int line) {
     declarations().push_back(
@@ -688,6 +701,22 @@ std::string format_config_write(const ConfigWrite& write) {
 }
 
 namespace detail {
+
+int config_report_exit_code(const std::vector<std::string>& writes, const char* strict,
+                            std::FILE* out) {
+    if (writes.empty()) {
+        return 0;
+    }
+    // Unset, empty or anything but "0" fails the run (D-24): what a test leaves in the config
+    // reaches whichever test the same process runs next.
+    const bool fail = strict == nullptr || std::string_view(strict) != "0";
+    fmt::print(out, "{} config write(s) that no declaration or test::set_config() covers{}:\n{}\n",
+               writes.size(),
+               fail ? " (the run fails; DORIS_UT_CONFIG_STRICT=0 only reports them)"
+                    : " (DORIS_UT_CONFIG_STRICT=0: reported only)",
+               fmt::join(writes, "\n"));
+    return fail ? 1 : 0;
+}
 
 std::string declared_suite_name(std::string_view name, bool typed) {
     if (typed) {

@@ -73,6 +73,7 @@
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
@@ -463,28 +464,20 @@ public:
 protected:
     void SetUp() override {
         mock_store().reset();
-        _saved_part_size = config::spill_file_part_size_bytes;
-        _saved_buffer_size = config::s3_write_buffer_size;
-        _saved_limit = config::spill_storage_limit_bytes;
-        _saved_inflight = config::spill_remote_max_inflight_upload_bytes;
-        _saved_check_after_upload = config::enable_s3_object_check_after_upload;
-        _saved_read_coalesce = config::spill_remote_read_coalesce_bytes;
-        _saved_enable_file_cache = config::enable_file_cache;
         // The manager talks to meta-service through the cloud storage engine only in cloud
         // mode; there is no engine in this test, so pin the mode regardless of earlier tests.
-        _saved_deploy_mode = config::deploy_mode;
-        _saved_cloud_unique_id = config::cloud_unique_id;
-        config::deploy_mode = "";
-        config::cloud_unique_id = "";
+        test::set_config(config::deploy_mode, "");
+        test::set_config(config::cloud_unique_id, "");
         // Tests bind the filesystem explicitly; no cloud storage engine is initialized here.
         _saved_localhost = BackendOptions::get_localhost();
         BackendOptions::set_localhost("");
+        // Spill bypasses file cache. Turning it off also lets the small test buffer pass
+        // the cache block alignment validator.
+        test::set_config(config::enable_file_cache, false);
         // Small buffers so that a few KB of data exercise multipart uploads and part rotation.
-        config::s3_write_buffer_size = 8 * 1024;
-        config::spill_file_part_size_bytes = 32 * 1024;
-        config::spill_storage_limit_bytes = 0;
-        // The mock S3 fixture has no FileCacheFactory; S3 spill explicitly bypasses file cache.
-        config::enable_file_cache = false;
+        test::set_config(config::s3_write_buffer_size, 8 * 1024);
+        test::set_config(config::spill_file_part_size_bytes, 32 * 1024);
+        test::set_config(config::spill_storage_limit_bytes, 0);
 
         _runtime_state = std::make_unique<MockRuntimeState>();
         _profile = std::make_unique<RuntimeProfile>("test");
@@ -515,15 +508,6 @@ protected:
         }
         _runtime_state.reset();
         mock_store().set_block_uploads(false);
-        config::spill_file_part_size_bytes = _saved_part_size;
-        config::s3_write_buffer_size = _saved_buffer_size;
-        config::spill_storage_limit_bytes = _saved_limit;
-        config::spill_remote_max_inflight_upload_bytes = _saved_inflight;
-        config::enable_s3_object_check_after_upload = _saved_check_after_upload;
-        config::spill_remote_read_coalesce_bytes = _saved_read_coalesce;
-        config::enable_file_cache = _saved_enable_file_cache;
-        config::deploy_mode = _saved_deploy_mode;
-        config::cloud_unique_id = _saved_cloud_unique_id;
         BackendOptions::set_localhost(_saved_localhost);
     }
 
@@ -810,15 +794,6 @@ protected:
     SpillFileManager* _manager = nullptr;
     RemoteSpillDataDir* _data_dir = nullptr;
     std::string _local_test_path;
-    int64_t _saved_part_size = 0;
-    int64_t _saved_buffer_size = 0;
-    int64_t _saved_limit = 0;
-    int64_t _saved_inflight = 0;
-    bool _saved_check_after_upload = true;
-    int64_t _saved_read_coalesce = 0;
-    bool _saved_enable_file_cache = true;
-    std::string _saved_deploy_mode;
-    std::string _saved_cloud_unique_id;
     std::string _saved_localhost;
 };
 
@@ -900,11 +875,9 @@ TEST_F(SpillFileRemoteTest, RemoteRootsAreOpaqueAndStableAcrossVaultRebinding) {
 }
 
 TEST_F(SpillFileRemoteTest, RemoteStorageTypeSelectsRemoteBackend) {
-    const auto saved_type = config::spill_storage_type;
-    Defer restore_type {[&]() { config::spill_storage_type = saved_type; }};
-    config::deploy_mode = "cloud";
-    config::cloud_unique_id = "";
-    config::spill_storage_type = spill_storage_type::REMOTE;
+    test::set_config(config::deploy_mode, "cloud");
+    test::set_config(config::cloud_unique_id, "");
+    test::set_config(config::spill_storage_type, spill_storage_type::REMOTE);
     _manager = new SpillFileManager(std::vector<StorePath> {});
     ExecEnv::GetInstance()->_spill_file_mgr = _manager;
     ASSERT_TRUE(_manager->init().ok());
@@ -916,6 +889,9 @@ TEST_F(SpillFileRemoteTest, RemoteStorageTypeSelectsRemoteBackend) {
 }
 
 TEST_F(SpillFileRemoteTest, RemoteConfigRegistrationAndValidation) {
+    test::expect_config_change(config::spill_remote_max_inflight_upload_bytes);
+    test::expect_config_change(config::spill_remote_read_coalesce_bytes);
+
     const auto& fields = *config::Register::_s_field_map;
     const auto& vault = fields.at("spill_remote_storage_vault_id");
     EXPECT_EQ(vault.storage, &config::spill_remote_storage_vault_id);
@@ -945,17 +921,17 @@ TEST_F(SpillFileRemoteTest, RemoteConfigRegistrationAndValidation) {
 }
 
 TEST_F(SpillFileRemoteTest, StorageTypeValidatorAcceptsOnlyLocalAndRemote) {
-    const auto saved_type = config::spill_storage_type;
-    Defer restore_type {[&]() { config::spill_storage_type = saved_type; }};
     const auto& validate =
             config::RegisterConfValidator::_s_field_validator->at("spill_storage_type");
-    config::spill_storage_type = spill_storage_type::LOCAL;
+    test::set_config(config::spill_storage_type, spill_storage_type::LOCAL);
     EXPECT_TRUE(validate());
     EXPECT_FALSE(spill_storage_type::is_remote(config::spill_storage_type));
-    config::spill_storage_type = spill_storage_type::REMOTE;
+    test::set_config(config::spill_storage_type, spill_storage_type::REMOTE);
     EXPECT_TRUE(validate());
     EXPECT_TRUE(spill_storage_type::is_remote(config::spill_storage_type));
     // Remote spill has not been released; there is no legacy "s3" value to support.
+    // Feed the rejected value directly to the production validator.
+    test::expect_config_change(config::spill_storage_type);
     config::spill_storage_type = "s3";
     EXPECT_FALSE(validate());
     EXPECT_FALSE(spill_storage_type::is_remote(config::spill_storage_type));
@@ -1200,14 +1176,11 @@ TEST_F(SpillFileRemoteTest, PendingRemoteDeleteBacklogIsRequeuedInBulk) {
     ASSERT_EQ(_manager->pending_delete_dir_count(), kFiles);
 
     // While the pass runs, a queued directory is queued once more and a new one arrives.
-    const bool previous_enable_debug_points = config::enable_debug_points;
     constexpr auto after_drain_debug_point_name =
             "fault_inject::spill_file_manager::retry_pending_spill_directories_after_drain";
-    Defer restore_debug_points([&] {
-        DebugPoints::instance()->remove(after_drain_debug_point_name);
-        config::enable_debug_points = previous_enable_debug_points;
-    });
-    config::enable_debug_points = true;
+    Defer restore_debug_points(
+            [&] { DebugPoints::instance()->remove(after_drain_debug_point_name); });
+    test::set_config(config::enable_debug_points, true);
     auto after_drain_debug_point = std::make_shared<DebugPoint>();
     after_drain_debug_point->execute_limit = 1;
     after_drain_debug_point->callback = std::function<void()>([&]() {
@@ -1344,11 +1317,11 @@ TEST_F(SpillFileRemoteTest, NotReadyUntilVaultResolved) {
     // Cloud mode but the configured vault has not been discovered yet.
     auto saved_deploy_mode = config::deploy_mode;
     auto saved_cloud_unique_id = config::cloud_unique_id;
-    config::deploy_mode = "cloud";
-    config::cloud_unique_id = "";
+    test::set_config(config::deploy_mode, "cloud");
+    test::set_config(config::cloud_unique_id, "");
     st = _manager->create_spill_file("q/not_ready", spill_file);
-    config::deploy_mode = saved_deploy_mode;
-    config::cloud_unique_id = saved_cloud_unique_id;
+    test::set_config(config::deploy_mode, saved_deploy_mode);
+    test::set_config(config::cloud_unique_id, saved_cloud_unique_id);
     ASSERT_FALSE(st.ok());
     ASSERT_TRUE(st.to_string().find("storage vault 'vault-1' not found") != std::string::npos)
             << st;
@@ -1453,7 +1426,7 @@ TEST_F(SpillFileRemoteTest, RoundtripAcrossParts) {
 // with a HEAD when enable_s3_object_check_after_upload is set.
 TEST_F(SpillFileRemoteTest, SmallPartIsOnePutObject) {
     for (bool check_after_upload : {true, false}) {
-        config::enable_s3_object_check_after_upload = check_after_upload;
+        test::set_config(config::enable_s3_object_check_after_upload, check_after_upload);
         _create_manager();
         mock_store().reset();
         const int64_t bytes_before = _counter(profile::SPILL_REMOTE_UPLOAD_BYTES);
@@ -1513,7 +1486,7 @@ TEST_F(SpillFileRemoteTest, SeekAcrossParts) {
 // coalesced into reads of at most spill_remote_read_coalesce_bytes, a block larger than that is
 // read alone, and a window covering the whole part fetches it in one GET.
 TEST_F(SpillFileRemoteTest, ReadCoalescesAdjacentBlocks) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     std::mt19937 rng(11);
     std::vector<Block> blocks;
@@ -1541,7 +1514,7 @@ TEST_F(SpillFileRemoteTest, ReadCoalescesAdjacentBlocks) {
     const auto expected_values = _values_of(blocks);
     for (int64_t window : {int64_t(1024), int64_t(40 * 1024), int64_t(object.size())}) {
         SCOPED_TRACE(fmt::format("window {}", window));
-        config::spill_remote_read_coalesce_bytes = window;
+        test::set_config(config::spill_remote_read_coalesce_bytes, window);
         _reset_get_stats();
         int64_t read_bytes_before = io_ctx->spill_read_bytes_from_remote_storage();
         int64_t requests_before = io_ctx->spill_remote_read_requests();
@@ -1582,8 +1555,8 @@ TEST_F(SpillFileRemoteTest, ReadCoalescesAdjacentBlocks) {
 
 TEST_F(SpillFileRemoteTest, ReadCoalesceClampedBySpillBufferSize) {
     constexpr int64_t kWindow = 1024 * 1024;
-    config::spill_file_part_size_bytes = 8 * kWindow;
-    config::spill_remote_read_coalesce_bytes = 8 * kWindow;
+    test::set_config(config::spill_file_part_size_bytes, 8 * kWindow);
+    test::set_config(config::spill_remote_read_coalesce_bytes, 8 * kWindow);
     auto query_options = _runtime_state->query_options();
     query_options.__set_spill_buffer_size_bytes(kWindow);
     _runtime_state->set_query_options(query_options);
@@ -1616,7 +1589,7 @@ TEST_F(SpillFileRemoteTest, ReadCoalesceClampedBySpillBufferSize) {
 // A read size smaller than the block offset array: the probe reads only its tail and one
 // more GET fetches the rest of the footer, then every block is read alone.
 TEST_F(SpillFileRemoteTest, FooterLargerThanProbe) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     std::mt19937 rng(59);
     std::vector<Block> blocks;
@@ -1634,7 +1607,7 @@ TEST_F(SpillFileRemoteTest, FooterLargerThanProbe) {
     constexpr size_t kWindow = 64;
     ASSERT_GT(footer_size, kWindow);
 
-    config::spill_remote_read_coalesce_bytes = kWindow;
+    test::set_config(config::spill_remote_read_coalesce_bytes, kWindow);
     _reset_get_stats();
     ASSERT_EQ(_read_all(spill_file), _values_of(blocks));
     std::vector<size_t> expected_gets {kWindow, footer_size - kWindow};
@@ -1647,7 +1620,7 @@ TEST_F(SpillFileRemoteTest, FooterLargerThanProbe) {
 // spill_remote_read_coalesce_bytes = 0 falls back to exact reads: the footer of every part (block
 // count and max sub block size, then the offsets) and one GET per block.
 TEST_F(SpillFileRemoteTest, ReadCoalesceDisabled) {
-    config::spill_remote_read_coalesce_bytes = 0;
+    test::set_config(config::spill_remote_read_coalesce_bytes, 0);
     _create_manager();
     std::mt19937 rng(13);
     std::vector<Block> blocks;
@@ -1688,7 +1661,7 @@ TEST_F(SpillFileRemoteTest, ReadCoalesceDisabled) {
 
 // Seeking inside the part that is already buffered issues no request.
 TEST_F(SpillFileRemoteTest, SeekWithinBufferedPart) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     std::mt19937 rng(17);
     std::vector<Block> blocks;
@@ -1777,7 +1750,7 @@ TEST_F(SpillFileRemoteTest, FailedDeletionKeepsCapacityCharged) {
     ASSERT_EQ(_manager->pending_delete_dir_count(), 1);
 
     // The limit still counts the retained objects.
-    config::spill_storage_limit_bytes = charged;
+    test::set_config(config::spill_storage_limit_bytes, charged);
     ASSERT_TRUE(_data_dir->update_capacity().ok());
     ASSERT_TRUE(_data_dir->reach_capacity_limit(1));
 
@@ -1802,7 +1775,7 @@ TEST_F(SpillFileRemoteTest, FailedDeletionKeepsCapacityCharged) {
 }
 
 TEST_F(SpillFileRemoteTest, StorageLimitIsEnforced) {
-    config::spill_storage_limit_bytes = 4 * 1024;
+    test::set_config(config::spill_storage_limit_bytes, 4 * 1024);
     _create_manager();
     ASSERT_TRUE(_data_dir->reach_capacity_limit(8 * 1024));
     ASSERT_FALSE(_data_dir->reach_capacity_limit(1024));
@@ -1820,14 +1793,14 @@ TEST_F(SpillFileRemoteTest, StorageLimitIsEnforced) {
     ASSERT_TRUE(_query_objects("query_5").empty());
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
 
-    config::spill_storage_limit_bytes = 0;
+    test::set_config(config::spill_storage_limit_bytes, 0);
     ASSERT_TRUE(_data_dir->update_capacity().ok());
     spill_file = _write_blocks("query_5/sort-1-0-2", {_random_string_block(rng, 64, 200)}, &st);
     ASSERT_TRUE(st.ok()) << st;
 }
 
 TEST_F(SpillFileRemoteTest, TryReserveIsAtomic) {
-    config::spill_storage_limit_bytes = 1000;
+    test::set_config(config::spill_storage_limit_bytes, 1000);
     _create_manager();
     std::atomic<int> granted {0};
     std::vector<std::thread> threads;
@@ -1856,8 +1829,9 @@ TEST_F(SpillFileRemoteTest, TryReserveIsAtomic) {
 // queue drains.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SpillFileRemoteTest, UploadQueueBoundsWriter) {
-    config::spill_remote_max_inflight_upload_bytes = 2 * config::s3_write_buffer_size;
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_remote_max_inflight_upload_bytes,
+                     2 * config::s3_write_buffer_size);
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     auto* upload_pool = ExecEnv::GetInstance()->obj_storage_upload_thread_pool();
 
@@ -1923,8 +1897,9 @@ TEST_F(SpillFileRemoteTest, UploadQueueBoundsWriter) {
 // hold all of it and block every other writer forever.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SpillFileRemoteTest, PendingBuffersDoNotBlockWriters) {
-    config::spill_remote_max_inflight_upload_bytes = 3 * config::s3_write_buffer_size;
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_remote_max_inflight_upload_bytes,
+                     3 * config::s3_write_buffer_size);
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
 
     std::mt19937 rng(23);
@@ -2013,8 +1988,9 @@ TEST_F(SpillFileRemoteTest, PendingBuffersDoNotBlockWriters) {
 // not published and its incomplete multipart upload is left to the bucket lifecycle rule.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SpillFileRemoteTest, UploadQueueWaitIsCancellable) {
-    config::spill_remote_max_inflight_upload_bytes = 2 * config::s3_write_buffer_size;
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_remote_max_inflight_upload_bytes,
+                     2 * config::s3_write_buffer_size);
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     auto* upload_pool = ExecEnv::GetInstance()->obj_storage_upload_thread_pool();
 
@@ -2083,7 +2059,7 @@ TEST_F(SpillFileRemoteTest, UploadQueueWaitIsCancellable) {
 // GoogleTest assertions inflate the metric; retain the checks across the upload lifecycle.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SpillFileRemoteTest, CancelledQueryCloseLeavesIncompleteMultipart) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     std::mt19937 rng(43);
     SpillFileSPtr spill_file;
@@ -2124,7 +2100,7 @@ TEST_F(SpillFileRemoteTest, CancelledQueryCloseLeavesIncompleteMultipart) {
 // GoogleTest assertions inflate the metric; retain the checks across file and writer teardown.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SpillFileRemoteTest, SpillFileDestroyedBeforeWriterDiscardsPart) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     std::mt19937 rng(47);
     SpillFileSPtr spill_file;
@@ -2157,7 +2133,7 @@ TEST_F(SpillFileRemoteTest, SpillFileDestroyedBeforeWriterDiscardsPart) {
 // afterwards must neither touch the writer's (already reconciled) state nor leak capacity, and
 // the writer destroyed first must not leave a dangling registration behind.
 TEST_F(SpillFileRemoteTest, FailedCloseThenSpillFileDestroyed) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     std::mt19937 rng(53);
     for (bool writer_first : {false, true}) {
@@ -2191,7 +2167,7 @@ TEST_F(SpillFileRemoteTest, FailedCloseThenSpillFileDestroyed) {
 // A query cancelled before close() must not start a new upload for its last buffer: the part
 // is refused and nothing is put.
 TEST_F(SpillFileRemoteTest, CancelledQueryCloseIssuesNoUpload) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     std::mt19937 rng(37);
     SpillFileSPtr spill_file;
@@ -2282,7 +2258,7 @@ TEST_F(SpillFileRemoteTest, FailedRotationDoesNotFinishFile) {
 // turns failed, the footer write is refused, and destruction drains the uploads in flight
 // without publishing the part. The incomplete upload is left to the bucket lifecycle rule.
 TEST_F(SpillFileRemoteTest, LateUploadFailureDrainsPart) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     // Uploads 1 and 2 hang in the mock; upload 3 fails immediately while they are in flight.
     mock_store().fail_put_index = 3;
@@ -2325,7 +2301,7 @@ TEST_F(SpillFileRemoteTest, LateUploadFailureDrainsPart) {
 // without counting it, so another append (the footer of close()) would overflow it: the part
 // must refuse every append after a failed one, and no upload may be issued.
 TEST_F(SpillFileRemoteTest, CreateMultipartFailureIsSafe) {
-    config::spill_file_part_size_bytes = 1024 * 1024;
+    test::set_config(config::spill_file_part_size_bytes, 1024 * 1024);
     _create_manager();
     mock_store().fail_create_multipart = true;
 

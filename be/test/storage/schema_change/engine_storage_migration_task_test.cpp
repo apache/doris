@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <set>
@@ -61,6 +62,7 @@
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -78,8 +80,6 @@ static void set_up() {
     EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
     path1 = std::string(buffer) + "/data_test_1";
     path2 = std::string(buffer) + "/data_test_2";
-    config::storage_root_path = path1 + ";" + path2;
-    config::min_file_descriptor_number = 1000;
     auto st = io::global_local_filesystem()->delete_directory(path1);
     ASSERT_TRUE(st.ok()) << st;
     st = io::global_local_filesystem()->create_directory(path1);
@@ -177,10 +177,7 @@ class TestEngineStorageMigrationTask : public ::testing::Test {
 public:
     TestEngineStorageMigrationTask() = default;
     ~TestEngineStorageMigrationTask() override = default;
-    static void SetUpTestSuite() {
-        config::min_file_descriptor_number = 100;
-        set_up();
-    }
+    static void SetUpTestSuite() { set_up(); }
 
     static void TearDownTestSuite() { tear_down(); }
 
@@ -383,11 +380,19 @@ protected:
     }
 };
 
-TEST_F(TestEngineStorageMigrationTask, changelog_publish_reports_final_mow_rows) {
+// The two data dirs set_up() creates and builds the engine on, in SetUpTestSuite().
+DORIS_TEST_SUITE_CONFIG(TestEngineStorageMigrationTask) {
+    const std::string cwd = std::filesystem::current_path().string();
+    config::storage_root_path = cwd + "/data_test_1;" + cwd + "/data_test_2";
+    config::min_file_descriptor_number = 1000;
+}
+
+DORIS_TEST_CONFIG(TestEngineStorageMigrationTask, changelog_publish_reports_final_mow_rows) {
     // This fixture opens local stores without initializing the file cache.
-    const bool saved_enable_file_cache = config::enable_file_cache;
     config::enable_file_cache = false;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+}
+
+TEST_F(TestEngineStorageMigrationTask, changelog_publish_reports_final_mow_rows) {
     ASSERT_TRUE(ThreadPoolBuilder("PublishChangelogRowCount")
                         .set_min_threads(1)
                         .set_max_threads(1)

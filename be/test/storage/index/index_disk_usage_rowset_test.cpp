@@ -41,6 +41,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 
@@ -188,9 +189,7 @@ TEST_F(IndexDiskUsageRowsetTest, RowCountFallsBackToSegmentFooters) {
 // would keep getting it.
 TEST_F(IndexDiskUsageRowsetTest, RowCountFailureIsNotCachedInRowset) {
     // The corruption test uses local files without a file cache.
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    config::enable_file_cache = false;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+    test::set_config(config::enable_file_cache, false);
 
     RowsetSharedPtr rowset;
     const Status write_status = write_rowset(create_schema(), 20002, 8, &rowset);
