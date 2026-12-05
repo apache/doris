@@ -170,6 +170,32 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         }
     }
 
+    @Test
+    public void testDropIndexOnPartitionRejectsVariantColumnIndexes() throws Exception {
+        createTable("CREATE TABLE test.variant_partition_drop (id INT, v VARIANT<MATCH_NAME 'a':STRING>, s STRING, "
+                + "INDEX v_idx(v) USING INVERTED, "
+                + "INDEX a_idx(v) USING INVERTED PROPERTIES('field_pattern'='a', 'parser'='english'), "
+                + "INDEX s_idx(s) USING INVERTED) "
+                + "DUPLICATE KEY(id) PARTITION BY RANGE(id) "
+                + "(PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test")
+                .getTableOrMetaException("variant_partition_drop", Table.TableType.OLAP);
+        for (String indexName : Lists.newArrayList("v_idx", "a_idx")) {
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(
+                    "DROP INDEX " + indexName + " ON test.variant_partition_drop PARTITION (p1)"));
+            Assertions.assertTrue(error.getMessage().contains("DROP INDEX ON PARTITION is not supported for index "
+                    + indexName + " on VARIANT column v"), error.getMessage());
+        }
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .noneMatch(job -> job.getTableId() == table.getId()));
+        // An index on a non-VARIANT column of the same table can still be dropped from a partition.
+        executeNereidsSql("DROP INDEX s_idx ON test.variant_partition_drop PARTITION (p1)");
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .anyMatch(job -> job.getTableId() == table.getId()));
+        Assertions.assertEquals(3, table.getIndexes().size());
+    }
+
     // In this test we should cover this following cases:
     //  Positive Test Case
     //    3.1 add sub-column
@@ -932,6 +958,54 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
     }
 
     @Test
+    public void testIndexChangeConflictFollowsRenamedPartition() throws Exception {
+        String tableName = "sc_index_change_renamed_partition";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Index index = tbl.getIndexes().stream()
+                .filter(idx -> idx.getIndexName().equals("idx_v1"))
+                .findFirst().get();
+
+        // An unfinished BUILD INDEX idx_v1 on p1 keeps the partition name it was created with.
+        long jobId = Env.getCurrentEnv().getNextId();
+        IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
+                Lists.newArrayList(), Lists.newArrayList());
+        job.setOriginIndexId(tbl.getBaseIndexId());
+        job.setPartitionId(tbl.getPartition("p1").getId());
+        job.setPartitionName("p1");
+        job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
+        handler.getIndexChangeJobs().put(jobId, job);
+        try {
+            alterTable("ALTER TABLE test." + tableName + " RENAME PARTITION p1 p1_renamed", connectContext);
+            String[][] clauseAndError = {
+                    {"DROP INDEX idx_v1 PARTITION (p1_renamed)", "has an unfinished index change job"},
+                    {"DROP INDEX idx_v1", "has an unfinished index change job"}};
+            for (String[] ce : clauseAndError) {
+                String sql = "ALTER TABLE test." + tableName + " " + ce[0];
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+                Assertions.assertTrue(e.getMessage().contains(ce[1]), e.getMessage());
+                Assertions.assertTrue(e.getMessage().contains("p1_renamed"), e.getMessage());
+            }
+            Assertions.assertTrue(tbl.getIndexes().stream().anyMatch(idx -> idx.getIndexName().equals("idx_v1")));
+        } finally {
+            handler.getIndexChangeJobs().remove(jobId);
+        }
+    }
+
+    @Test
     public void testDropIndexOnPartitionsMustBeTheOnlyClause() throws Exception {
         String tableName = "sc_drop_index_on_partitions_alone";
         dropTable("test." + tableName, false);
@@ -1008,6 +1082,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
                 Lists.newArrayList(), Lists.newArrayList());
         job.setOriginIndexId(tbl.getBaseIndexId());
+        job.setPartitionId(tbl.getPartition("p1").getId());
         job.setPartitionName("p1");
         job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
         handler.getIndexChangeJobs().put(jobId, job);
