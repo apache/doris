@@ -19,8 +19,8 @@
 
 #include <glog/logging.h>
 
-#include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_merger.h"
+#include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exec/runtime_filter/runtime_filter_wrapper.h"
 #include "exec/runtime_filter/sync_size_callback.h"
 #include "util/brpc_client_cache.h"
@@ -35,17 +35,6 @@ Status RuntimeFilterProducer::_send_to_remote_targets(RuntimeState* state,
     return merger_filter->_push_to_remote(state, &addr);
 };
 
-Status RuntimeFilterProducer::_send_to_local_targets(RuntimeState* state, RuntimeFilter* source,
-                                                     bool global) {
-    std::vector<std::shared_ptr<RuntimeFilterConsumer>> filters =
-            global ? state->global_runtime_filter_mgr()->get_consume_filters(_wrapper->filter_id())
-                   : state->local_runtime_filter_mgr()->get_consume_filters(_wrapper->filter_id());
-    for (auto filter : filters) {
-        filter->signal(source);
-    }
-    return Status::OK();
-};
-
 // Pre-existing complexity debt from the target/broadcast/remote branching below is not addressed
 // here to keep this change focused.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -55,7 +44,7 @@ Status RuntimeFilterProducer::publish(RuntimeState* state, bool build_hash_table
 
     auto do_merge = [&]() {
         if (!_need_do_merge(state)) {
-            // when global consumer not exist, send_to_local_targets will do nothing, so merge rf is useless
+            // Without query-level consumers or remote targets, no merged filter is needed.
             return Status::OK();
         }
         std::shared_ptr<LocalMergeContext> context;
@@ -71,7 +60,8 @@ Status RuntimeFilterProducer::publish(RuntimeState* state, bool build_hash_table
             if (_has_remote_target) {
                 RETURN_IF_ERROR(_send_to_remote_targets(state, context->merger.get()));
             } else {
-                RETURN_IF_ERROR(_send_to_local_targets(state, context->merger.get(), true));
+                RETURN_IF_ERROR(
+                        context->merger->_push_to_local(state->global_runtime_filter_mgr()));
             }
         }
         return Status::OK();
@@ -83,7 +73,7 @@ Status RuntimeFilterProducer::publish(RuntimeState* state, bool build_hash_table
         // The merger copies this wrapper before later merges, so plain local consumers can read
         // the producer wrapper independently, including with mixed local and merge targets.
         RETURN_IF_ERROR(do_merge());
-        RETURN_IF_ERROR(_send_to_local_targets(state, this, false));
+        RETURN_IF_ERROR(_push_to_local(state->local_runtime_filter_mgr()));
     } else if (build_hash_table) {
         if (_is_broadcast_join) {
             RETURN_IF_ERROR(_send_to_remote_targets(state, this));
