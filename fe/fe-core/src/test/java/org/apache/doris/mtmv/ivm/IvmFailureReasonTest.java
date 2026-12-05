@@ -34,6 +34,12 @@ public class IvmFailureReasonTest {
         // partitions without rebuilding unchanged MV partitions.
         Assertions.assertFalse(IvmFailureReason.MIN_MAX_BOUNDARY_HIT.requiresCompleteRefresh());
         Assertions.assertFalse(IvmFailureReason.BITMAP_AGG_DELETE.requiresCompleteRefresh());
+        Assertions.assertTrue(IvmFailureReason.MIN_MAX_BOUNDARY_HIT.allowsPartialPartitionFallback());
+        Assertions.assertTrue(IvmFailureReason.BITMAP_AGG_DELETE.allowsPartialPartitionFallback());
+        Assertions.assertTrue(IvmFailureReason.allowsPartialPartitionFallback(
+                IvmFailureReason.MIN_MAX_BOUNDARY_HIT.name()));
+        Assertions.assertFalse(IvmFailureReason.CHANGELOG_BROKEN.allowsPartialPartitionFallback());
+        Assertions.assertFalse(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED.allowsPartialPartitionFallback());
         Assertions.assertFalse(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED.requiresCompleteRefresh());
     }
 }

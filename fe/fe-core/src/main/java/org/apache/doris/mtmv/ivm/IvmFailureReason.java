@@ -59,4 +59,17 @@ public enum IvmFailureReason {
                 || this == NEGATIVE_AGGREGATE_COUNT
                 || this == PLAN_SIGNATURE_MISMATCH;
     }
+
+    /**
+     * Whether this failure can be repaired by a strict-subset {@code PARTITIONS} fallback on a
+     * multi-partition {@code FOLLOW_BASE_TABLE} MV instead of always requiring {@code COMPLETE}.
+     */
+    public boolean allowsPartialPartitionFallback() {
+        return this == MIN_MAX_BOUNDARY_HIT || this == BITMAP_AGG_DELETE;
+    }
+
+    public static boolean allowsPartialPartitionFallback(String reasonName) {
+        return MIN_MAX_BOUNDARY_HIT.name().equals(reasonName)
+                || BITMAP_AGG_DELETE.name().equals(reasonName);
+    }
 }

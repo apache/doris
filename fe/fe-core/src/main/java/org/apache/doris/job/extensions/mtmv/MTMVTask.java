@@ -452,7 +452,12 @@ public class MTMVTask extends AbstractTask {
                                 return;
                             }
                         } finally {
-                            recordRebuiltPartitions(request);
+                            // Record rebuilt partitions only for the row-level agg fallback route
+                            // (which previously reported via COMPLETE), preserving existing
+                            // accounting for direct PARTITIONS and PLAN_PATTERN_UNSUPPORTED paths.
+                            if (fallingBack && IvmFailureReason.allowsPartialPartitionFallback(ivmFallbackReason)) {
+                                recordRebuiltPartitions(request);
+                            }
                         }
                         break;
                     case COMPLETE:
@@ -1321,11 +1326,6 @@ public class MTMVTask extends AbstractTask {
         return AttemptResultType.FALLBACK_ALLOWED;
     }
 
-    private static boolean isRowLevelAggFallbackReason(String reason) {
-        return IvmFailureReason.MIN_MAX_BOUNDARY_HIT.name().equals(reason)
-                || IvmFailureReason.BITMAP_AGG_DELETE.name().equals(reason);
-    }
-
     private boolean canUsePartialPartitionFallback(List<String> plannedPartitions) {
         if (mtmv.getMvPartitionInfo() == null
                 || mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE) {
@@ -1358,7 +1358,8 @@ public class MTMVTask extends AbstractTask {
             }
             throw new JobException(partitionPlan.fallbackReason);
         }
-        if (fallingBack && mtmv.isIvm() && isRowLevelAggFallbackReason(ivmFallbackReason)
+        if (fallingBack && mtmv.isIvm()
+                && IvmFailureReason.allowsPartialPartitionFallback(ivmFallbackReason)
                 && request.allowFallback && !canUsePartialPartitionFallback(partitionPlan.partitions)) {
             LOG.warn("IVM {} fallback cannot narrow to a strict subset of MV partitions "
                     + "(planned={}, total={}), mv={}, taskId={}. Continuing with COMPLETE refresh.",
@@ -1407,8 +1408,9 @@ public class MTMVTask extends AbstractTask {
             }
             ivmFallbackReason = reasonName;
             fallingBack = true;
-            LOG.warn("IVM partition refresh signature mismatch for mv={}, taskId={}. Continuing with COMPLETE refresh.",
-                    mtmv.getName(), getTaskId());
+            LOG.warn("IVM partition refresh fell back for mv={}, reason={}, taskId={}. "
+                    + "Continuing with COMPLETE refresh.",
+                    mtmv.getName(), reasonName, getTaskId());
             return false;
         }
     }
