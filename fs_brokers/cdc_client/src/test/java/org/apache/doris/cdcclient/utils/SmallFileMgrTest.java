@@ -65,6 +65,11 @@ class SmallFileMgrTest {
     // -------------------------------------------------------------------------
 
     @Test
+    void testLocalDirFromClassesDirectory() {
+        assertEquals(Paths.get("target/classes").toAbsolutePath().toString(), SmallFileMgr.getLocalDir());
+    }
+
+    @Test
     void testInvalidPrefix() {
         assertThrows(
                 IllegalArgumentException.class,
@@ -385,7 +390,7 @@ class SmallFileMgrTest {
     // PKCS12 truststore conversion
     // -------------------------------------------------------------------------
 
-    private static final String CA_PEM =
+    static final String CA_PEM =
             "-----BEGIN CERTIFICATE-----\n"
                     + "MIIDDzCCAfegAwIBAgIULswy9ovSHXeKSxoEen2Y3xEZqBgwDQYJKoZIhvcNAQEL\n"
                     + "BQAwFzEVMBMGA1UEAwwMTG9jYWwtRGV2LUNBMB4XDTI2MDMwMzA4MjMxM1oXDTM2\n"
