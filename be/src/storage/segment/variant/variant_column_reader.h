@@ -226,6 +226,10 @@ public:
 
     bool is_exceeded_sparse_column_limit() const;
 
+    Result<bool> sparse_stats_may_hide_path(const PathInData& path,
+                                            const ColumnIteratorOptions& options,
+                                            bool use_rowset_template) const;
+
     const SubcolumnColumnMetaInfo* get_subcolumns_meta_info() const {
         return _subcolumns_meta_info.get();
     }
@@ -303,6 +307,8 @@ public:
     const NestedGroupReaders& get_nested_group_readers() const { return _nested_group_readers; }
 
 private:
+    bool _has_literal_text_template(const PathInData& path) const;
+
     // Internal unlocked helpers. Caller must hold `_subcolumns_meta_mutex` when using them.
     bool _is_exceeded_sparse_column_limit_unlocked() const;
     bool _has_prefix_path_unlocked(const PathInData& relative_path,

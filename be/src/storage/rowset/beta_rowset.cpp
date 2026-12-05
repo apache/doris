@@ -293,10 +293,11 @@ Status BetaRowset::load_segment(RowsetSegmentRef seg, OlapReaderStatistics* stat
             .storage_resource_id = _rowset_meta->resource_id(),
     };
 
-    auto s = segment_v2::Segment::open(
-            fs, seg_path, _rowset_meta->tablet_id(), cast_set<uint32_t>(seg.id), rowset_id(),
-            _schema, reader_options, segment,
-            _rowset_meta->inverted_index_file_info_by_pos(seg.pos), stats, io_ctx);
+    auto s = segment_v2::Segment::open(fs, seg_path, _rowset_meta->tablet_id(),
+                                       cast_set<uint32_t>(seg.id), rowset_id(), _schema,
+                                       reader_options, segment,
+                                       _rowset_meta->inverted_index_file_info_by_pos(seg.pos),
+                                       stats, io_ctx, _schema_from_rowset_meta);
     if (!s.ok()) {
         LOG(WARNING) << "failed to open segment. " << seg_path << " under rowset " << rowset_id()
                      << " : " << s.to_string();

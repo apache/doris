@@ -764,7 +764,8 @@ protected:
     }
 
     Status create_dict_column_file(size_t num_rows, ColumnMetaPB* meta,
-                                   io::FileReaderSPtr* file_reader) {
+                                   io::FileReaderSPtr* file_reader,
+                                   size_t dict_page_size = STORAGE_DICT_PAGE_SIZE_DEFAULT_VALUE) {
         const std::string path = COLUMN_READER_FILE_TEST_DIR + "/read_ahead_dict";
         auto fs = io::global_local_filesystem();
         io::FileWriterPtr file_writer;
@@ -779,6 +780,7 @@ protected:
         ColumnWriterOptions options;
         options.meta = meta;
         options.data_page_size = 128;
+        options.dict_page_size = dict_page_size;
         options.need_zone_map = false;
         TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                             FieldType::OLAP_FIELD_TYPE_VARCHAR);
@@ -990,6 +992,38 @@ protected:
 private:
     bool _old_disable_storage_page_cache = false;
 };
+
+TEST_F(ColumnReaderTest, ReadDictionaryPrefixBeforePlainPages) {
+    constexpr ordinal_t num_rows = 128;
+    for (bool complete : {true, false}) {
+        SCOPED_TRACE(complete);
+        ColumnMetaPB meta;
+        io::FileReaderSPtr file;
+        ASSERT_TRUE(create_dict_column_file(num_rows, &meta, &file, complete ? 256 : 32).ok());
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, file, &reader).ok());
+        OlapReaderStatistics stats;
+        FileColumnIterator iterator(reader);
+        ASSERT_TRUE(iterator.init({.file_reader = file.get(),
+                                   .stats = &stats,
+                                   .io_ctx = {.reader_type = ReaderType::READER_QUERY}})
+                            .ok());
+        auto prefix = iterator.read_dictionary_prefix();
+        ASSERT_TRUE(prefix.has_value()) << prefix.error();
+        ASSERT_FALSE(prefix->words.empty());
+        if (complete) {
+            EXPECT_EQ(num_rows, prefix->end);
+            EXPECT_EQ(7, prefix->words.size());
+        } else {
+            ASSERT_GT(prefix->end, 0);
+            ASSERT_LT(prefix->end, num_rows);
+            ASSERT_TRUE(iterator.seek_to_ordinal(prefix->end - 1).ok());
+            EXPECT_TRUE(iterator.get_current_page()->is_dict_encoding);
+            ASSERT_TRUE(iterator.seek_to_ordinal(prefix->end).ok());
+            EXPECT_FALSE(iterator.get_current_page()->is_dict_encoding);
+        }
+    }
+}
 
 TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
     const bool old_low_cardinality = config::enable_low_cardinality_optimize;

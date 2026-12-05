@@ -27,6 +27,7 @@
 #include <cstring>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <utility>
 
 #include "cloud/config.h"
@@ -260,7 +261,7 @@ Status Segment::open(io::FileSystemSPtr fs, const std::string& path, int64_t tab
                      uint32_t segment_id, RowsetId rowset_id, TabletSchemaSPtr tablet_schema,
                      const io::FileReaderOptions& reader_options, std::shared_ptr<Segment>* output,
                      InvertedIndexFileInfo idx_file_info, OlapReaderStatistics* stats,
-                     const io::IOContext* source_io_ctx) {
+                     const io::IOContext* source_io_ctx, bool has_rowset_schema) {
     // Ensure tablet_id is available in reader_options for CachedRemoteFileReader peer read.
     io::FileReaderOptions opts_with_tablet = reader_options;
     opts_with_tablet.tablet_id = tablet_id;
@@ -269,6 +270,7 @@ Status Segment::open(io::FileSystemSPtr fs, const std::string& path, int64_t tab
                    idx_file_info, stats, source_io_ctx);
     if (s.ok() && output && *output) {
         (*output)->_tablet_id = tablet_id;
+        (*output)->_has_rowset_schema = has_rowset_schema;
     }
     if (!s.ok()) {
         if (!config::is_cloud_mode()) {
