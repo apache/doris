@@ -37,6 +37,7 @@
 #include "storage/changelog.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/iterator/vgeneric_iterators.h"
+#include "storage/key_coder.h"
 #include "storage/olap_define.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
@@ -51,6 +52,147 @@
 
 namespace doris {
 using namespace ErrorCode;
+
+namespace {
+
+// Half-open byte intervals. An empty endpoint is unbounded on its side.
+struct SegmentScanInterval {
+    std::string lower;
+    std::string upper;
+};
+
+std::string encode_scan_endpoint(const RowCursor* key, const TabletSchema& schema, bool lower,
+                                 bool inclusive) {
+    if (key == nullptr) {
+        return {};
+    }
+    size_t n = 0;
+    for (; n < std::min(key->field_count(), schema.num_key_columns()); ++n) {
+        const auto cid = cast_set<uint32_t>(n);
+        const auto* column = key->column(cid);
+        const auto& stored = schema.column(n);
+        if (column != &stored && *column != stored) {
+            break;
+        }
+        const auto type = stored.type();
+        const bool variable = type == FieldType::OLAP_FIELD_TYPE_VARCHAR ||
+                              type == FieldType::OLAP_FIELD_TYPE_STRING;
+        if (variable && n + 1 < schema.num_key_columns() && !key->field(cid).is_null()) {
+            // A non-final string has no terminator: ("a", 0) can encode above
+            // ("a\0", 0). Widen to a bound on the string alone. For the upper
+            // endpoint, account for any shorter string followed by a column marker.
+            std::string bound;
+            key->encode_key<true>(&bound, n);
+            bound.push_back(KeyConsts::KEY_NORMAL_MARKER);
+            const auto& value = key->field(cid).get<TYPE_STRING>();
+            if (lower) {
+                bound.append(value);
+            } else {
+                auto end = std::find_if(value.begin(), value.end(), [](unsigned char byte) {
+                    return byte < KeyConsts::KEY_NORMAL_NEXT_MARKER;
+                });
+                bound.append(value.begin(), end);
+                bound.push_back(KeyConsts::KEY_NORMAL_NEXT_MARKER);
+            }
+            return bound;
+        }
+        if (type == FieldType::OLAP_FIELD_TYPE_CHAR && !key->field(cid).is_null()) {
+            // CHAR padding can map distinct inputs to the same bytes. Keep every
+            // suffix at that padded value, including for an open scan endpoint.
+            ++n;
+            inclusive = true;
+            break;
+        }
+        // Floating point key bytes distinguish the two SQL-equal signed zeros.
+        if (type == FieldType::OLAP_FIELD_TYPE_FLOAT || type == FieldType::OLAP_FIELD_TYPE_DOUBLE ||
+            (!is_key_encodable_non_string_type(type) && type != FieldType::OLAP_FIELD_TYPE_CHAR &&
+             !variable)) {
+            break;
+        }
+    }
+    if (n == 0) {
+        return {};
+    }
+    std::string bound;
+    key->encode_key<true>(&bound, n);
+    // Projecting away any query fields widens both endpoints to include the entire prefix.
+    inclusive = inclusive || n < key->field_count();
+    if (lower ? !inclusive : inclusive) {
+        // For an entire key, k + NUL is its immediate lexicographic successor. For a
+        // prefix, 0xff sorts after both possible first bytes of the next column.
+        bound.push_back(n == schema.num_key_columns() ? KeyConsts::KEY_MINIMAL_MARKER
+                                                      : KeyConsts::KEY_MAXIMAL_MARKER);
+    }
+    return bound;
+}
+
+std::vector<SegmentScanInterval> segment_scan_intervals(const RowsetMeta& meta,
+                                                        const StorageReadOptions& options) {
+    const auto& bounds = meta.get_segments_key_bounds();
+    const auto& schema = meta.tablet_schema();
+    if (options.io_ctx.reader_type != ReaderType::READER_QUERY || options.key_ranges.empty() ||
+        !schema || schema->sort_type() != SortType::LEXICAL ||
+        !schema->cluster_key_uids().empty() || meta.is_changelog() || bounds.empty()) {
+        return {};
+    }
+    if (meta.is_segments_key_bounds_aggregated()) {
+        // Aggregating previously truncated maxima of different lengths can lose the
+        // largest full key. Do not use that summary to eliminate a whole rowset.
+        if (bounds.size() != 1 ||
+            (meta.num_segments() > 1 && meta.is_segments_key_bounds_truncated())) {
+            return {};
+        }
+    } else if (bounds.size() != meta.num_segments()) {
+        return {};
+    }
+    std::vector<SegmentScanInterval> intervals;
+    intervals.reserve(options.key_ranges.size());
+    for (const auto& range : options.key_ranges) {
+        auto lower = encode_scan_endpoint(range.lower_key, *schema, true, range.include_lower);
+        auto upper = encode_scan_endpoint(range.upper_key, *schema, false, range.include_upper);
+        if (lower.empty() && upper.empty()) {
+            return {};
+        }
+        if (upper.empty() || lower < upper) {
+            intervals.push_back({std::move(lower), std::move(upper)});
+        }
+    }
+    // Merge overlapping IN/range alternatives once. Each segment then needs one binary search.
+    if (intervals.size() < 2) {
+        return intervals;
+    }
+    std::ranges::sort(intervals, {}, &SegmentScanInterval::lower);
+    size_t last = 0;
+    for (size_t i = 1; i < intervals.size(); ++i) {
+        auto& prev = intervals[last];
+        auto& next = intervals[i];
+        if (!prev.upper.empty() && prev.upper < next.lower) {
+            if (++last != i) {
+                intervals[last] = std::move(next);
+            }
+        } else if (!prev.upper.empty() && (next.upper.empty() || prev.upper < next.upper)) {
+            prev.upper = std::move(next.upper);
+        }
+    }
+    intervals.resize(last + 1);
+    return intervals;
+}
+
+bool outside_scan_intervals(const KeyBoundsPB& bounds, bool truncated,
+                            const std::vector<SegmentScanInterval>& intervals) {
+    if (bounds.min_key().empty() || bounds.max_key().empty()) {
+        return false;
+    }
+    // A stored minimum is a lower bound even if it is truncated. A truncated
+    // maximum can have an unknown suffix, so its shared prefix alone cannot exclude a range.
+    auto it = std::partition_point(intervals.begin(), intervals.end(), [&](const auto& range) {
+        return !range.upper.empty() && range.upper <= bounds.min_key();
+    });
+    return it == intervals.end() ||
+           Slice::lhs_is_strictly_less_than_rhs(bounds.max_key(), truncated, it->lower, false);
+}
+
+} // namespace
 
 BetaRowsetReader::BetaRowsetReader(BetaRowsetSharedPtr rowset)
         : _read_context(nullptr),
@@ -268,9 +410,28 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
                 rowset()->rowset_id(), segment_ids, segment_rows));
     }
 
+    const auto& meta = *_rowset->rowset_meta();
+    const auto intervals = segment_scan_intervals(meta, _read_options);
+    const bool truncated = meta.is_segments_key_bounds_truncated();
+    auto record_skipped = [&](int64_t count) {
+        _stats->segments_filtered_by_key_bounds += count;
+        _stats->filtered_segment_number += count;
+        _stats->total_segment_number += count;
+    };
+    if (!intervals.empty() && meta.is_segments_key_bounds_aggregated() &&
+        outside_scan_intervals(meta.get_segments_key_bounds().Get(0), truncated, intervals)) {
+        record_skipped(seg_end - seg_start);
+        return Status::OK();
+    }
     for (int64_t i = seg_start; i < seg_end; i++) {
         const auto pos = cast_set<size_t>(i);
-        const auto seg = _rowset->segment(pos).ref();
+        const auto segment = _rowset->segment(pos);
+        if (!intervals.empty() && segment.has_position_key_bounds() &&
+            outside_scan_intervals(segment.key_bounds(), truncated, intervals)) {
+            record_skipped(1);
+            continue;
+        }
+        const auto seg = segment.ref();
         SCOPED_RAW_TIMER(&_stats->rowset_reader_create_iterators_timer_ns);
         std::unique_ptr<RowwiseIterator> iter;
 

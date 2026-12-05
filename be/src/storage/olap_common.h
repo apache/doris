@@ -386,7 +386,8 @@ struct OlapReaderStatistics {
     int64_t ann_range_fallback_small_candidate_rows = 0;
 
     int64_t output_index_result_column_timer = 0;
-    // number of segment filtered by column stat when creating seg iterator
+    // Segments eliminated before loading their footer, a subset of filtered_segment_number.
+    int64_t segments_filtered_by_key_bounds = 0;
     int64_t filtered_segment_number = 0;
     // number of condition cache lookups, including misses
     int64_t condition_cache_lookup_count = 0;
