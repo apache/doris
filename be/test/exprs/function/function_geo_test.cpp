@@ -1093,24 +1093,27 @@ TEST(VGeoFunctionsTest, GeographyRejectsRoundedNonpointPolygonSideConversion) {
         expect_rounded_polygon_interior_error(name, polygon, line);
         expect_rounded_polygon_interior_error(name, line, polygon);
     }
-    // Keep the eastern edge close to longitude 7 and make the ring wide enough for
-    // its vertices to stay distinct after conversion to S2 points.
+    // Put the polygons on opposite sides of longitude zero, close enough to
+    // reach the proximity check. Both rings keep distinct vertices after S2 conversion.
+    const std::string eastern_polygon = "POLYGON ((0 0,1 0,1 1,0 1,0 0))";
     const std::string nearby_polygon =
-            "POLYGON ((6.99999999999999 10.2,6.9999999999999 10.2,"
-            "6.9999999999999 10.3,6.99999999999999 10.3,6.99999999999999 10.2))";
-    expect_geography_relation("st_contains", polygon, nearby_polygon, false);
-    expect_geography_relation("st_within", nearby_polygon, polygon, false);
+            "POLYGON ((-0.00000000000001 0.2,-0.1 0.2,-0.1 0.3,"
+            "-0.00000000000001 0.3,-0.00000000000001 0.2))";
+    expect_geography_relation("st_contains", eastern_polygon, nearby_polygon, false);
+    expect_geography_relation("st_within", nearby_polygon, eastern_polygon, false);
     for (const auto* name : {"st_intersects", "st_disjoint"}) {
         for (const bool reverse : {false, true}) {
             Block block;
             const auto type = make_nullable(std::make_shared<DataTypeUInt8>());
-            const auto status =
-                    execute_geography_test(name,
-                                           {geography_test_hex(reverse ? nearby_polygon : polygon),
-                                            geography_test_hex(reverse ? polygon : nearby_polygon)},
-                                           type, &block);
+            const auto status = execute_geography_test(
+                    name,
+                    {geography_test_hex(reverse ? nearby_polygon : eastern_polygon),
+                     geography_test_hex(reverse ? eastern_polygon : nearby_polygon)},
+                    type, &block);
             EXPECT_FALSE(status.ok());
-            EXPECT_NE(status.to_string().find("ambiguous spherical"), std::string::npos) << status;
+            EXPECT_NE(status.to_string().find("ambiguous spherical nonpoint proximity"),
+                      std::string::npos)
+                    << status;
         }
     }
 }
@@ -1808,7 +1811,9 @@ TEST(VGeoFunctionsTest, GeographyStabilizesShellBeforeAdmittingHole) {
     const Strings rings {
             "(-44.99999999999997 -45,134.99999999999997 45,45 45,-44.99999999999997 -45)",
             "(-44.99999999999997 -45,45 0,134.99999999999997 45,45 45,-44.99999999999997 -45)",
-            "(-44.99999999999997 -45,45 45,134.99999999999997 45,-44.99999999999997 -45)"};
+            "(-44.99999999999997 -45,45 45,134.99999999999997 45,-44.99999999999997 -45)",
+            // The rounded edge of this shell can pass north of the hole on macOS.
+            "(-45 -45,134.99999999999994 45,45 45,-45 -45)"};
     const std::string hole =
             "(44.9999999 0.0000009,45.0000001 0.0000009,45 0.0000011,"
             "44.9999999 0.0000009)";
@@ -1829,6 +1834,15 @@ TEST(VGeoFunctionsTest, GeographyStabilizesShellBeforeAdmittingHole) {
         expect_geography_hole_points(polygon);
         expect_geography_raw_binary(polygon);
     }
+    // Legacy WKB and WKT use the same S2 admission path. The near-antipodal
+    // edge of the unstabilized shell can round differently across platforms.
+    const std::string polygon = "POLYGON (" + rings[0] + "," + hole + ")";
+    const auto hex = geography_test_hex(polygon);
+    GeoParseStatus wkb_status;
+    GeoParseStatus wkt_status;
+    const auto wkb = GeoShape::from_wkb(hex.data(), hex.size(), wkb_status);
+    const auto wkt = GeoShape::from_wkt(polygon.data(), polygon.size(), wkt_status);
+    EXPECT_EQ(wkb != nullptr, wkt != nullptr);
 }
 
 TEST(VGeoFunctionsTest, LegacyWkbAdmissionRejectsAnOutsideHole) {
