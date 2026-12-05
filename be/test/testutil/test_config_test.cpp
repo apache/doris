@@ -21,16 +21,19 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "common/check.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "runtime/exec_env.h"
 #include "storage/storage_engine.h"
+#include "testutil/test_config_report.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -338,6 +341,39 @@ TEST(ConfigDeclarationNameTest, CheckDeclarationsFindsUnknownAndRepeatedNames) {
                        Site {.suite = "Foo", .test = "", .file = "a.cpp", .line = 3},
                        Site {.suite = "Foo", .test = "", .file = "b.cpp", .line = 7}},
                       tests));
+}
+
+// What main() returns for the writes the run reported, and what it prints (D-24).
+static std::pair<int, std::string> report_exit_code(const std::vector<std::string>& writes,
+                                                    const char* strict) {
+    std::FILE* out = std::tmpfile();
+    // DORIS_CHECK expands to an if with braces and an else without them (its failure branch).
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces)
+    DORIS_CHECK(out != nullptr);
+    const int code = test::detail::config_report_exit_code(writes, strict, out);
+    std::rewind(out);
+    std::string printed;
+    for (int c = std::fgetc(out); c != EOF; c = std::fgetc(out)) {
+        printed += static_cast<char>(c);
+    }
+    std::fclose(out);
+    return {code, printed};
+}
+
+TEST(ConfigReportExitCodeTest, ReportedWritesFailTheRunUnlessStrictIsZero) {
+    EXPECT_EQ(std::pair(0, std::string()), report_exit_code({}, nullptr));
+    EXPECT_EQ(std::pair(0, std::string()), report_exit_code({}, "0"));
+    const std::vector<std::string> writes = {"config_write\ttest\tS.a\tx\t1\t2",
+                                             "config_write\ttest\tS.b\ty\tfalse\ttrue"};
+    for (const char* strict : {static_cast<const char*>(nullptr), "", "1"}) {
+        const auto [code, printed] = report_exit_code(writes, strict);
+        EXPECT_EQ(1, code) << (strict == nullptr ? "unset" : strict);
+        EXPECT_NE(std::string::npos, printed.find("2 config write(s)")) << printed;
+        EXPECT_NE(std::string::npos, printed.find(writes[0] + "\n" + writes[1])) << printed;
+    }
+    const auto [code, printed] = report_exit_code(writes, "0");
+    EXPECT_EQ(0, code);
+    EXPECT_NE(std::string::npos, printed.find(writes[1])) << printed;
 }
 
 // The listener that doris_be_test's main() installs, through gtest's own events: the
