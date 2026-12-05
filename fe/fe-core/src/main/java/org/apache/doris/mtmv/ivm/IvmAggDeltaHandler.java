@@ -19,6 +19,7 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.ivm.agg.IvmAggApplyContext;
 import org.apache.doris.mtmv.ivm.agg.IvmAggDeltaSlotRef;
 import org.apache.doris.mtmv.ivm.agg.IvmAggExpressionBuilder;
@@ -322,6 +323,13 @@ class IvmAggDeltaHandler {
             DeltaPlanParts delta, IvmAggMeta aggMeta, IvmIncrRefreshContext ctx,
             IvmDeltaRewriteState rewriteState, int maxDeltaIndex) {
         LogicalOlapScan rawMvScan = buildMvScan(ctx.getMtmv(), ctx);
+        if (!aggMeta.isScalarAgg() && !rewriteState.hasDuplicateBaseTable()) {
+            Optional<List<Long>> affectedMvPartitionIds = MTMVPartitionUtil.resolveAffectedMvPartitionIds(
+                    ctx.getMtmv(), rewriteState.getDeltaPartitionsByTable());
+            if (affectedMvPartitionIds.isPresent()) {
+                rawMvScan = rawMvScan.withSelectedPartitionIds(affectedMvPartitionIds.get());
+            }
+        }
         LogicalPlan mvPlan = BindRelation.checkAndAddDeleteSignFilter(
                 rawMvScan, ctx.getConnectContext(), ctx.getMtmv());
         Slot mvRowId = helper.findSlotByName(rawMvScan.getOutput(), Column.IVM_ROW_ID_COL);

@@ -37,8 +37,10 @@ import com.google.common.base.Preconditions;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -64,6 +66,10 @@ class IvmDeltaRewriteState {
      * value means the table is unlimited (full table).
      */
     private final Map<OlapTable, List<Long>> windowPartitionIdsByTable;
+    /** True if any base table appears in more than one scan (self-join). */
+    private final boolean hasDuplicateBaseTable;
+    /** Base-table partition IDs that produced incremental delta rows in this rewrite. */
+    private final Map<OlapTable, Set<Long>> deltaPartitionsByTable = new HashMap<>();
     private int nextDeltaScanIndex;
 
     /**
@@ -94,6 +100,7 @@ class IvmDeltaRewriteState {
         // trigger tables (their snapshot side is windowed too, so the property saves
         // the join-opposite scan cost even when the table produces no delta).
         Set<OlapTable> planTables = new HashSet<>();
+        boolean[] hasDuplicateBaseTable = {false};
         Set<TableNameInfo> excludedTriggerTables = ctx.getMtmv().getExcludedTriggerTables();
         plan.foreach(node -> {
             if (!(node instanceof LogicalOlapScan)) {
@@ -101,7 +108,9 @@ class IvmDeltaRewriteState {
             }
             LogicalOlapScan scan = (LogicalOlapScan) node;
             OlapTable table = (OlapTable) scan.getTable();
-            planTables.add(table);
+            if (!planTables.add(table)) {
+                hasDuplicateBaseTable[0] = true;
+            }
             if (IvmUtil.isExcludedTriggerTable(excludedTriggerTables, scan)) {
                 return;
             }
@@ -119,17 +128,18 @@ class IvmDeltaRewriteState {
         applyScopePartitionIds(windowPartitionIdsByTable, planTables, scopePartitionIds);
         return new IvmDeltaRewriteState(streams, ctx.isIncludeExhaustedStreams(),
                 ctx.getConnectContext().getStatementContext().hasSuccessfulJoinOrderHint(), sequenceCalculator,
-                windowPartitionIdsByTable);
+                windowPartitionIdsByTable, hasDuplicateBaseTable[0]);
     }
 
     private IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams,
             boolean includeExhaustedStreams, boolean keepJoinOrder, IvmSequenceCalculator sequenceCalculator,
-            Map<OlapTable, List<Long>> windowPartitionIdsByTable) {
+            Map<OlapTable, List<Long>> windowPartitionIdsByTable, boolean hasDuplicateBaseTable) {
         this.streams = new HashMap<>(streams);
         this.includeExhaustedStreams = includeExhaustedStreams;
         this.keepJoinOrder = keepJoinOrder;
         this.sequenceCalculator = sequenceCalculator;
         this.windowPartitionIdsByTable = windowPartitionIdsByTable;
+        this.hasDuplicateBaseTable = hasDuplicateBaseTable;
     }
 
     /**
@@ -138,7 +148,15 @@ class IvmDeltaRewriteState {
     IvmDeltaRewriteState(Map<OlapTable, OlapTableStream> streams, boolean includeExhaustedStreams,
             long sequencePrefix, DataType sequenceType, Map<OlapTable, List<Long>> windowPartitionIdsByTable) {
         this(streams, includeExhaustedStreams, false, IvmSequenceCalculator.create(sequencePrefix, sequenceType),
-                windowPartitionIdsByTable);
+                windowPartitionIdsByTable, false);
+    }
+
+    boolean hasDuplicateBaseTable() {
+        return hasDuplicateBaseTable;
+    }
+
+    Map<OlapTable, Set<Long>> getDeltaPartitionsByTable() {
+        return Collections.unmodifiableMap(deltaPartitionsByTable);
     }
 
     boolean keepJoinOrder() {
@@ -242,6 +260,7 @@ class IvmDeltaRewriteState {
         if (!includeExhaustedStreams && !hasPendingData(stream, partitionIds)) {
             return Optional.empty();
         }
+        recordDeltaPartitions(originTable, stream, partitionIds);
         List<Long> tabletIds = scan.getSelectedTabletIds();
         if (!tabletIds.isEmpty() && !partitionIds.equals(scan.getSelectedPartitionIds())) {
             // The partition selection was narrowed by the window; narrow the tablet
@@ -324,5 +343,21 @@ class IvmDeltaRewriteState {
             }
         }
         return false;
+    }
+
+    private void recordDeltaPartitions(OlapTable table, OlapTableStream stream, List<Long> selectedPartitionIds) {
+        List<Long> candidateIds = selectedPartitionIds.isEmpty()
+                ? new ArrayList<>(table.getPartitionIds())
+                : selectedPartitionIds;
+        Set<Long> recorded = deltaPartitionsByTable.computeIfAbsent(table, k -> new LinkedHashSet<>());
+        for (Long partitionId : candidateIds) {
+            Partition partition = table.getPartition(partitionId);
+            if (partition == null) {
+                continue;
+            }
+            if (includeExhaustedStreams || stream.hasData(partition)) {
+                recorded.add(partitionId);
+            }
+        }
     }
 }
