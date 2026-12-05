@@ -70,6 +70,7 @@
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/scoped_storage_page_cache.h"
 #include "util/coding.h"
 #include "util/slice.h"
 
@@ -744,8 +745,10 @@ std::vector<PageFormatCase> page_format_cases(const TypeSpec& spec, FieldType ty
             continue;
         }
         if (encoding != DICT_ENCODING) {
-            cases.push_back({fmt::format("{}_{}", spec.name, encoding_name(encoding)), encoding,
-                             TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V2});
+            const auto format = encoding == BLOCK_FOR_ENCODING ? TABLET_STORAGE_FORMAT_V3
+                                                               : TABLET_STORAGE_FORMAT_V2;
+            cases.push_back(
+                    {fmt::format("{}_{}", spec.name, encoding_name(encoding)), encoding, format});
             continue;
         }
         cases.push_back({fmt::format("{}_dict_plain_words", spec.name), encoding,
@@ -781,7 +784,8 @@ void init_column_meta(ColumnMetaPB* meta, const TabletColumn& column) {
 // Appends the rows block by block to a ScalarColumnWriter, or to the OffsetColumnWriter of array
 // and map offsets, the way a Segment writer does, and keeps the pages it writes.
 Result<WrittenColumn> write_column(const PageFormatCase& page_case, const CaseInput& input,
-                                   const std::string& path) {
+                                   const std::string& path,
+                                   CompressionTypePB compression = NO_COMPRESSION) {
     io::FileWriterPtr file;
     RETURN_IF_ERROR_RESULT(io::global_local_filesystem()->create_file(path, &file));
     PageRecordingFileWriter file_writer(std::move(file));
@@ -790,6 +794,7 @@ Result<WrittenColumn> write_column(const PageFormatCase& page_case, const CaseIn
     options.meta = &written.meta;
     init_column_meta(options.meta, input.column);
     options.meta->set_encoding(page_case.encoding);
+    options.meta->set_compression(compression);
     options.storage_format = page_case.storage_format;
     options.data_page_size = page_case.encoding == RLE ? kRlePageSize : kDataPageSize;
     options.dict_page_size = kDictPageSize;
@@ -952,7 +957,8 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
 // batch, then two rows of every three by row id, so that the reads start and stop inside NULL
 // runs. Checks that both hold the rows written.
 Status verify_read_back(const CaseInput& input, const WrittenColumn& written,
-                        const std::string& path, const IColumn& prototype) {
+                        const std::string& path, const IColumn& prototype,
+                        OlapReaderStatistics* cached_read_stats = nullptr) {
     io::FileReaderSPtr file_reader;
     RETURN_IF_ERROR(io::global_local_filesystem()->open_file(path, &file_reader));
     ColumnReaderOptions reader_options;
@@ -964,7 +970,8 @@ Status verify_read_back(const CaseInput& input, const WrittenColumn& written,
     RETURN_IF_ERROR(reader->new_iterator(&iterator, &input.column));
     OlapReaderStatistics stats;
     ColumnIteratorOptions iterator_options;
-    iterator_options.stats = &stats;
+    iterator_options.stats = cached_read_stats ? cached_read_stats : &stats;
+    iterator_options.use_page_cache = cached_read_stats != nullptr;
     iterator_options.file_reader = file_reader.get();
     RETURN_IF_ERROR(iterator->init(iterator_options));
     RETURN_IF_ERROR(iterator->seek_to_ordinal(0));
@@ -1198,6 +1205,28 @@ TEST_F(PageFormatTest, EveryRegisteredStorageTypeHasASpec) {
         }
         EXPECT_TRUE(registered_encodings(type).empty()) << "storage type " << value;
     }
+}
+
+TEST_F(PageFormatTest, BlockForCachedAndUncachedNullableReads) {
+    ScopedStoragePageCache cache;
+    const auto* spec = std::ranges::find(kTypeSpecs, "int", &TypeSpec::name);
+    ASSERT_NE(kTypeSpecs.end(), spec);
+    auto input = create_input(*spec);
+    ASSERT_TRUE(input.has_value()) << input.error();
+    const std::string path = fmt::format("{}/block_for_cache.dat", kTestDir);
+    auto written = write_column({.name = "int_block_for",
+                                 .encoding = BLOCK_FOR_ENCODING,
+                                 .storage_format = TABLET_STORAGE_FORMAT_V3},
+                                input.value(), path, LZ4F);
+    ASSERT_TRUE(written.has_value()) << written.error();
+    ASSERT_GT(written->data_pages.size(), 1);
+    const auto& values = *input->data.column;
+    ASSERT_TRUE(verify_read_back(*input, *written, path, values).ok());
+    OlapReaderStatistics cold, warm;
+    ASSERT_TRUE(verify_read_back(*input, *written, path, values, &cold).ok());
+    ASSERT_TRUE(verify_read_back(*input, *written, path, values, &warm).ok());
+    EXPECT_GE(warm.cached_pages_num, written->data_pages.size());
+    EXPECT_LT(warm.compressed_bytes_read, cold.compressed_bytes_read);
 }
 
 // Each page encoding has a golden file holding, column after column, the pages the column writer

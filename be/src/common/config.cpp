@@ -443,6 +443,9 @@ DEFINE_mInt32(file_cache_mem_storage_shard_num, "1024");
 DEFINE_Int32(index_page_cache_percentage, "10");
 // whether to disable page cache feature in storage
 DEFINE_mBool(disable_storage_page_cache, "false");
+
+// Write block FoR on the leading fixed-width sort key of V3 segments. Enable after all readers are upgraded.
+DEFINE_Bool(enable_sort_key_block_for, "false");
 // whether to disable row cache feature in storage
 DEFINE_mBool(disable_storage_row_cache, "true");
 // Parquet page cache: threshold ratio for caching decompressed vs compressed pages

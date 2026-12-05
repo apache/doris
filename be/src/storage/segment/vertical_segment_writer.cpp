@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <utility>
 
 // IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
 #include <crc32c/crc32c.h>
@@ -114,11 +115,13 @@ VerticalSegmentWriter::~VerticalSegmentWriter() {
 
 void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t column_id,
                                               const TabletColumn& column,
-                                              const ColumnWriterOptions& opts) {
+                                              const ColumnWriterOptions& opts,
+                                              bool first_sort_column) {
     meta->set_column_id(column_id);
     meta->set_type(int(column.type()));
     meta->set_length(cast_set<int32_t>(column.length()));
-    meta->set_encoding(EncodingInfo::resolve_default_encoding(opts.storage_format, column));
+    meta->set_encoding(
+            EncodingInfo::resolve_default_encoding(opts.storage_format, column, first_sort_column));
     meta->set_compression(_opts.compression_type);
     meta->set_is_nullable(column.is_nullable());
     meta->set_precision(column.precision());
@@ -146,6 +149,17 @@ void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t colum
     }
 }
 
+bool VerticalSegmentWriter::_is_first_sort_column(uint32_t cid, const TabletSchema& schema) {
+    if (schema.sort_type() != SortType::LEXICAL) {
+        return false;
+    }
+    if (_is_mow_with_cluster_key()) {
+        return std::cmp_equal(schema.column(cid).unique_id(),
+                              _tablet_schema->cluster_key_uids().front());
+    }
+    return cid == 0 && schema.column(cid).is_key();
+}
+
 Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
                                                     const TabletSchemaSPtr& tablet_schema) {
     const TabletColumn& column = tablet_schema->column(cid);
@@ -153,7 +167,7 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
     opts.meta = _footer.add_columns();
     opts.storage_format = tablet_schema->storage_format();
 
-    _init_column_meta(opts.meta, cid, column, opts);
+    _init_column_meta(opts.meta, cid, column, opts, _is_first_sort_column(cid, *tablet_schema));
 
     // now we create zone map for key columns in AGG_KEYS or all column in UNIQUE_KEYS or DUP_KEYS
     // except for columns whose type don't support zone map.
