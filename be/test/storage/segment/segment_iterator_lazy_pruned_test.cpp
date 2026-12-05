@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "common/cast_set.h"
@@ -25,7 +26,11 @@
 #include "core/block/block.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
+#include "core/field.h"
 #include "storage/olap_common.h"
+#include "storage/predicate/comparison_predicate.h"
+#include "storage/predicate/null_predicate.h"
+#include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 
@@ -90,6 +95,22 @@ TabletSchemaSPtr make_tablet_schema() {
     col->set_is_key(true);
     col->set_is_nullable(false);
 
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    tablet_schema->init_from_pb(schema_pb);
+    return tablet_schema;
+}
+
+TabletSchemaSPtr make_multi_int_tablet_schema(int column_count) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    for (int i = 0; i < column_count; ++i) {
+        auto* col = schema_pb.add_column();
+        col->set_unique_id(i);
+        col->set_name("c" + std::to_string(i));
+        col->set_type("INT");
+        col->set_is_key(true);
+        col->set_is_nullable(false);
+    }
     auto tablet_schema = std::make_shared<TabletSchema>();
     tablet_schema->init_from_pb(schema_pb);
     return tablet_schema;
@@ -174,6 +195,62 @@ TEST_F(SegmentIteratorLazyPrunedTest, emptySelectionStillFinalizesLazyPlaceholde
               (std::vector<ColumnIterator::ReadPhase> {ColumnIterator::ReadPhase::LAZY}));
     EXPECT_EQ(tracking_iter->phase(), ColumnIterator::ReadPhase::NORMAL);
     EXPECT_EQ(block.get_by_position(0).column->size(), 0);
+}
+
+TEST_F(SegmentIteratorLazyPrunedTest, splitsShortCircuitOnlyColumnsFromFirstRead) {
+    auto tablet_schema = make_multi_int_tablet_schema(5);
+    auto read_schema = make_read_schema(tablet_schema);
+    StorageReadOptions opts(_stats);
+    SegmentIterator iter(nullptr, read_schema, opts);
+
+    iter._col_predicates = {ComparisonPredicateBase<TYPE_INT, PredicateType::EQ>::create_shared(
+                                    0, "c0", Field::create_field<TYPE_INT>(1)),
+                            NullPredicate::create_shared(1, "c1", false, TYPE_INT),
+                            ComparisonPredicateBase<TYPE_INT, PredicateType::EQ>::create_shared(
+                                    2, "c2", Field::create_field<TYPE_INT>(2)),
+                            NullPredicate::create_shared(2, "c2", false, TYPE_INT),
+                            NullPredicate::create_shared(3, "c3", false, TYPE_INT)};
+    iter._column_states[3].has_delete_pred = true;
+
+    ASSERT_TRUE(iter._vec_init_lazy_materialization().ok());
+
+    EXPECT_EQ(iter._predicate_ordinals, (std::vector<ColumnId> {0, 2, 3}));
+    EXPECT_EQ(iter._short_circuit_ordinals, (std::vector<ColumnId> {1}));
+    EXPECT_TRUE(iter._common_expr_ordinals.empty());
+    EXPECT_EQ(iter._output_ordinals, (std::vector<ColumnId> {4}));
+
+    ASSERT_EQ(iter._short_cir_eval_predicate.size(), 2);
+    EXPECT_EQ(iter._short_cir_eval_predicate[0]->column_id(), 2);
+    EXPECT_EQ(iter._short_cir_eval_predicate[1]->column_id(), 3);
+    ASSERT_EQ(iter._dense_short_circuit_predicates.size(), 1);
+    EXPECT_EQ(iter._dense_short_circuit_predicates[0]->column_id(), 1);
+    EXPECT_TRUE(iter._is_need_vec_eval);
+    EXPECT_TRUE(iter._is_need_short_eval);
+}
+
+TEST_F(SegmentIteratorLazyPrunedTest, densePredicateFiltersWithIdentitySelector) {
+    auto tablet_schema = make_multi_int_tablet_schema(1);
+    auto read_schema = make_read_schema(tablet_schema);
+    StorageReadOptions opts(_stats);
+    SegmentIterator iter(nullptr, read_schema, opts);
+
+    auto column = ColumnVector<TYPE_INT>::create();
+    for (int32_t value : {10, 20, 30, 40}) {
+        column->insert_value(value);
+    }
+    iter._current_columns.resize(1);
+    iter._current_columns[0] = std::move(column);
+    iter._dense_short_circuit_predicates.push_back(
+            ComparisonPredicateBase<TYPE_INT, PredicateType::GT>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(25)));
+
+    std::vector<uint16_t> sel {0, 1, 2, 3};
+    uint16_t selected = iter._evaluate_dense_short_circuit_predicate(sel.data(), sel.size());
+
+    ASSERT_EQ(selected, 2);
+    EXPECT_EQ(sel[0], 2);
+    EXPECT_EQ(sel[1], 3);
+    EXPECT_EQ(_stats.rows_short_circuit_cond_filtered, 2);
 }
 
 } // namespace doris::segment_v2
