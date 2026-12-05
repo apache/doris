@@ -2315,7 +2315,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         List<Expr> allProjectionExprs = Lists.newArrayList();
         List<Slot> slots = null;
         // TODO FE/BE do not support multi-layer-project on MultiDataSink now.
+        // Point-query RPC does not execute intermediate projections; keep scan-slot references.
         if (project.hasMultiLayerProjection()
+                && !context.getStatementContext().isShortCircuitQuery()
                 && !(inputFragment instanceof MultiCastPlanFragment)
                 // TODO support for two phase read with project, remove it after refactor
                 && !(project.child() instanceof PhysicalDeferMaterializeTopN)
