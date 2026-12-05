@@ -54,6 +54,7 @@ public:
     size_t size() const override { return _data.size(); }
     const Container& get_data() const { return _data; }
     void resize(size_t n) override { _data.resize(n); }
+    void expand_nullable_tail(size_t offset, const PaddedPODArray<UInt8>& null_map);
     void clear() override {
         _data.clear();
         _arena.clear();
