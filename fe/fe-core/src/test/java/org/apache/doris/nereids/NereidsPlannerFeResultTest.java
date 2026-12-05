@@ -24,15 +24,44 @@ import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.spm.BaselinePlan;
+import org.apache.doris.nereids.spm.BaselineScope;
+import org.apache.doris.nereids.spm.manager.BaselineManager;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 class NereidsPlannerFeResultTest extends TestWithFeService {
+    @Test
+    void testExplainReportsSelectedBaselineWithoutReadingStore() throws Exception {
+        String sql = "select 1";
+        try (StatementContext statementContext = createStatementCtx(sql)) {
+            NereidsPlanner planner = new NereidsPlanner(statementContext);
+            LogicalPlanAdapter statement = new LogicalPlanAdapter(
+                    new NereidsParser().parseSingle(sql), statementContext);
+            ExplainOptions options = new ExplainOptions(ExplainLevel.ANALYZED_PLAN, false);
+            statement.setIsExplain(options);
+            planner.plan(statement);
+            BaselinePlan baseline = new BaselinePlan();
+            baseline.setId(123L);
+            baseline.setScope(BaselineScope.GLOBAL);
+            baseline.setBindSqlDigest("SELECT ?");
+            statementContext.setSpmUsedBaselineId(123L);
+            statementContext.setSpmUsedBaseline(baseline);
+            statementContext.setSpmBaselineApplied(true);
+            try (MockedStatic<BaselineManager> managers = Mockito.mockStatic(BaselineManager.class)) {
+                managers.when(BaselineManager::getInstance).thenThrow(new AssertionError("unexpected store read"));
+                Assertions.assertTrue(planner.getExplainString(options)
+                        .contains("SPM baseline hit: id=123, scope=GLOBAL, bindSqlDigest=SELECT ?"));
+            }
+        }
+    }
+
     @Test
     void testCloudExplainDoesNotFormatTimestampResults() throws Exception {
         String originalCloudId = Config.cloud_unique_id;

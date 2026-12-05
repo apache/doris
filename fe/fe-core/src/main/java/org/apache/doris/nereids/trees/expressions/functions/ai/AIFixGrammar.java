@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.StringType;
@@ -46,7 +47,8 @@ public class AIFixGrammar extends AIFunction {
      * constructor with 1 argument.
      */
     public AIFixGrammar(Expression arg) {
-        this(new StringLiteral(getResourceName()), arg);
+        super(ScalarFunctionParams.withImplicitArguments("ai_fixgrammar", 1,
+                new StringLiteral(getResourceName()), arg));
     }
 
     /**
@@ -56,10 +58,17 @@ public class AIFixGrammar extends AIFunction {
         super("ai_fixgrammar", arg0, arg1);
     }
 
+    private AIFixGrammar(ScalarFunctionParams params) {
+        super(params);
+    }
+
     @Override
     public AIFixGrammar withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 1 || children.size() == 2,
                 "AI_FIXGRAMMAR only accepts 1 or 2 arguments");
+        if (getSpmOriginalArity() > 0 && children.size() == getMaxArgsNum()) {
+            return new AIFixGrammar(getFunctionParams(children));
+        }
         if (children.size() == 1) {
             return new AIFixGrammar(new StringLiteral(getResourceName()), children.get(0));
         }

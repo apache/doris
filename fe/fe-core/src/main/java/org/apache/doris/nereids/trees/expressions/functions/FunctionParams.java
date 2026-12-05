@@ -38,11 +38,13 @@ public class FunctionParams {
     public final String functionName;
     public final List<Expression> arguments;
     public final boolean inferred;
+    public final int spmOriginalArity;
 
     public FunctionParams(String functionName, List<Expression> arguments) {
         this(null, functionName, arguments, false);
     }
 
+    /** Rebuilds a function while preserving signature and capture argument provenance. */
     public FunctionParams(
             @Nullable BoundFunction originFunction, String functionName,
             List<Expression> arguments, boolean inferred) {
@@ -51,6 +53,15 @@ public class FunctionParams {
         this.functionName = functionName;
         this.arguments = arguments;
         this.inferred = inferred;
+        this.spmOriginalArity = originFunction == null ? 0 : originFunction.getSpmOriginalArity();
+    }
+
+    protected FunctionParams(String name, List<Expression> arguments, int spmOriginalArity) {
+        this.originFunction = Optional.empty();
+        this.functionName = name;
+        this.arguments = arguments;
+        this.inferred = false;
+        this.spmOriginalArity = spmOriginalArity;
     }
 
     public Supplier<FunctionSignature> getOriginSignature() {

@@ -52,6 +52,7 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializationContext;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
 import org.apache.doris.nereids.rules.exploration.mv.PreMaterializedViewRewriter;
+import org.apache.doris.nereids.spm.BaselinePlan;
 import org.apache.doris.nereids.stats.GroupStructInfo;
 import org.apache.doris.nereids.stats.HboJoinConditions;
 import org.apache.doris.nereids.stats.HboPlanInfoProvider;
@@ -406,6 +407,12 @@ public class NereidsPlanner extends Planner {
                 && ConnectContext.get().getSessionVariable().getRuntimeFilterWaitTimeMs()
                 == VariableMgr.getDefaultSessionVariable().getRuntimeFilterWaitTimeMs()) {
             SessionVariable sessionVariable = ConnectContext.get().getSessionVariable();
+            // remember the pre-assignment value: the SPM fallback replan restores it
+            // before its own pass, otherwise this pass's automatic wait (derived from
+            // the frozen plan's scans) would leak into the ORIGINAL statement's plan
+            // (see StatementContext#resetPlannerStateForReplan)
+            statementContext.recordRuntimeFilterWaitTimeBeforePlannerSet(
+                    sessionVariable.getRuntimeFilterWaitTimeMs());
             if (Config.isCloudMode()) {
                 sessionVariable.setVarOnce(SessionVariable.RUNTIME_FILTER_WAIT_TIME_MS,
                         String.valueOf(Math.max(VariableMgr.getDefaultSessionVariable().getRuntimeFilterWaitTimeMs(),
@@ -1350,7 +1357,18 @@ public class NereidsPlanner extends Planner {
                 && physicalPlan != null && cascadesContext != null) {
             plan += appendHboFingerprintAnnotations();
         }
-        return plan + hint;
+        plan += hint;
+        // SPM (SQL Plan Management): when this query's plan was replaced by a matched
+        // baseline (enable_spm_rewrite=true), surface the baseline id and its
+        // parameterized bindSqlDigest so users can verify which baseline hit.
+        if (statementContext != null && statementContext.isSpmBaselineApplied()) {
+            BaselinePlan baseline = statementContext.getSpmUsedBaseline();
+            plan += "\n\n========== SPM BASELINE ==========\n";
+            plan += "SPM baseline hit: id=" + baseline.getId()
+                    + ", scope=" + baseline.getScope()
+                    + ", bindSqlDigest=" + baseline.getBindSqlDigest() + "\n";
+        }
+        return plan;
     }
 
     /**

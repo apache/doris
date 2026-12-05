@@ -19,7 +19,9 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -69,6 +71,11 @@ public class PushProjectThroughUnion extends OneRewriteRuleFactory {
             Expression input;
             if (project instanceof SlotReference) {
                 input = project;
+            } else if (SPMOptimizer.isFreezeCaptureInProgress() && project.child(0) instanceof Cast) {
+                // Both the rewrite rule and LogicalSetOperation's ProjectProcessor use
+                // this predicate. Keep a result conversion above the set's common type:
+                // pushing it into branches would let decompilation strip that intermediate cast.
+                return false;
             } else if (isAll) {
                 input = ExpressionUtils.getExpressionCoveredByCast(project.child(0));
             } else {

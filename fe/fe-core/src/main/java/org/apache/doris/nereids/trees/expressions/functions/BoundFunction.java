@@ -37,10 +37,13 @@ import java.util.stream.Collectors;
 /** BoundFunction. */
 public abstract class BoundFunction extends Function implements ComputeSignature {
     private final Supplier<FunctionSignature> signatureCache;
+    // Nonzero only in SPM capture, for a constructor that inserted session defaults.
+    private final int spmOriginalArity;
 
     public BoundFunction(String name, Expression... arguments) {
         super(name, arguments);
         this.signatureCache = buildSignatureCache(null);
+        this.spmOriginalArity = 0;
     }
 
     public BoundFunction(String name, List<Expression> children) {
@@ -50,12 +53,14 @@ public abstract class BoundFunction extends Function implements ComputeSignature
     public BoundFunction(String name, List<Expression> children, boolean inferred) {
         super(name, children, inferred);
         this.signatureCache = buildSignatureCache(null);
+        this.spmOriginalArity = 0;
     }
 
     /** constructor for withChildren and reuse signature */
     public BoundFunction(FunctionParams functionParams) {
         super(functionParams.functionName, functionParams.arguments, functionParams.inferred);
         this.signatureCache = buildSignatureCache(functionParams.getOriginSignature());
+        this.spmOriginalArity = functionParams.spmOriginalArity;
     }
 
     @Override
@@ -64,6 +69,10 @@ public abstract class BoundFunction extends Function implements ComputeSignature
             this.exprName = Optional.of(NameFormatUtils.normalizeName(getName(), DEFAULT_EXPRESSION_NAME));
         }
         return this.exprName.get();
+    }
+
+    public int getSpmOriginalArity() {
+        return spmOriginalArity;
     }
 
     public FunctionSignature getSignature() {
@@ -77,12 +86,14 @@ public abstract class BoundFunction extends Function implements ComputeSignature
 
     @Override
     protected boolean extraEquals(Expression that) {
-        return Objects.equals(getName(), ((BoundFunction) that).getName());
+        return Objects.equals(getName(), ((BoundFunction) that).getName())
+                && spmOriginalArity == ((BoundFunction) that).spmOriginalArity;
     }
 
     @Override
     public int computeHashCode() {
-        return Objects.hash(getName(), children);
+        return spmOriginalArity == 0 ? Objects.hash(getName(), children)
+                : Objects.hash(getName(), children, spmOriginalArity);
     }
 
     @Override

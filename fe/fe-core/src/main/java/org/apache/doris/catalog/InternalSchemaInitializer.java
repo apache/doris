@@ -58,6 +58,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -78,6 +79,12 @@ public class InternalSchemaInitializer extends Thread {
         if (!FeConstants.enableInternalSchemaDb) {
             return;
         }
+        // Start independently even when a legacy ALTER is still retrying.
+        startSpmSchemaInitializer();
+        initializeLegacyTables();
+    }
+
+    void initializeLegacyTables() {
         modifyColumnStatsTblSchema();
         while (!created()) {
             try {
@@ -90,7 +97,7 @@ public class InternalSchemaInitializer extends Thread {
                 Thread.currentThread()
                         .join(Config.resource_not_ready_sleep_seconds * 1000L);
                 createDb();
-                createTbl();
+                createLegacyTables();
             } catch (Throwable e) {
                 LOG.warn("Statistics storage initiated failed, will try again later", e);
                 try {
@@ -108,10 +115,70 @@ public class InternalSchemaInitializer extends Thread {
             return;
         }
         Database database = op.get();
-        modifyTblReplicaCount(database, StatisticConstants.TABLE_STATISTIC_TBL_NAME);
-        modifyTblReplicaCount(database, StatisticConstants.PARTITION_STATISTIC_TBL_NAME);
-        modifyTblReplicaCount(database, AuditLoader.AUDIT_LOG_TABLE);
+        for (String tblName : REPLICA_UPGRADED_INTERNAL_TABLES) {
+            if (!SPM_INTERNAL_TABLES.containsKey(tblName)) {
+                modifyTblReplicaCount(database, tblName);
+            }
+        }
     }
+
+    /** Starts the independent SPM initializer before any legacy ALTER or replica retry. */
+    void startSpmSchemaInitializer() {
+        Thread spmInitializer = new Thread(() -> {
+            Optional<Database> db;
+            while (!(db = findInternalDatabase()).isPresent()) {
+                try {
+                    Thread.sleep(Config.resource_not_ready_sleep_seconds * 1000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            initializeSpmTables(db.get());
+        }, "SpmSchemaInitializer");
+        spmInitializer.setDaemon(true);
+        spmInitializer.start();
+    }
+
+    Optional<Database> findInternalDatabase() {
+        return Env.getCurrentEnv().getInternalCatalog().getDb(StatisticConstants.DB_NAME);
+    }
+
+    void initializeSpmTables(Database database) {
+        while (!ensureSpmTablesSchema()) {
+            if (!isSpmBaselinesTableMissing(database) && !isSpmBaselinesSeqTableMissing(database)
+                    && !isSpmBaselinesHwmTableMissing(database)) {
+                // First release: a mismatched existing schema is not replaced.
+                return;
+            }
+            try {
+                Thread.sleep(Config.resource_not_ready_sleep_seconds * 1000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        for (String tblName : SPM_INTERNAL_TABLES.keySet()) {
+            modifyTblReplicaCount(database, tblName);
+        }
+    }
+
+    /**
+     * Internal tables whose replica count is raised towards
+     * StatisticConstants#STATISTIC_INTERNAL_TABLE_REPLICA_NUM. The SPM tables carry
+     * cluster-wide state: with the default minimum replication of 1 they are created
+     * single-replica, and losing the hosting BE would make every global baseline
+     * unavailable, make the id watermark / every global CREATE BASELINE PLAN
+     * unreadable, or silently drop the id reservation history of the whole cluster.
+     */
+    @VisibleForTesting
+    static final List<String> REPLICA_UPGRADED_INTERNAL_TABLES = Lists.newArrayList(
+            StatisticConstants.TABLE_STATISTIC_TBL_NAME,
+            StatisticConstants.PARTITION_STATISTIC_TBL_NAME,
+            AuditLoader.AUDIT_LOG_TABLE,
+            InternalSchema.SPM_BASELINES_TBL_NAME,
+            InternalSchema.SPM_BASELINES_SEQ_TBL_NAME,
+            InternalSchema.SPM_BASELINES_HWM_TBL_NAME);
 
     public void modifyColumnStatsTblSchema() {
         while (true) {
@@ -292,6 +359,13 @@ public class InternalSchemaInitializer extends Thread {
 
     @VisibleForTesting
     public static void createTbl() throws UserException {
+        createLegacyTables();
+        createTable(getSpmBaselinesCreateSql());
+        createTable(getSpmBaselinesSeqCreateSql());
+        createTable(getSpmBaselinesHwmCreateSql());
+    }
+
+    private static void createLegacyTables() throws UserException {
         /**
          * CREATE TABLE IF NOT EXISTS `internal`.`__internal_schema`.`column_statistics` (
          *   `id` varchar(4096) NOT NULL COMMENT "",
@@ -413,6 +487,171 @@ public class InternalSchemaInitializer extends Thread {
         createTable(getAuditLogCreateSql());
     }
 
+    /** The three SPM internal tables and their first-release schemas. */
+    @VisibleForTesting
+    static final Map<String, List<ColumnDef>> SPM_INTERNAL_TABLES = new LinkedHashMap<>();
+
+    static {
+        SPM_INTERNAL_TABLES.put(InternalSchema.SPM_BASELINES_TBL_NAME,
+                InternalSchema.SPM_BASELINES_SCHEMA);
+        SPM_INTERNAL_TABLES.put(InternalSchema.SPM_BASELINES_SEQ_TBL_NAME,
+                InternalSchema.SPM_BASELINES_SEQ_SCHEMA);
+        SPM_INTERNAL_TABLES.put(InternalSchema.SPM_BASELINES_HWM_TBL_NAME,
+                InternalSchema.SPM_BASELINES_HWM_SCHEMA);
+    }
+
+    /** Validates the first-release schemas without modifying any existing table. */
+    static boolean ensureSpmTablesSchema() {
+        boolean ready = true;
+        for (Map.Entry<String, List<ColumnDef>> entry : SPM_INTERNAL_TABLES.entrySet()) {
+            ready &= ensureSpmTableSchema(entry.getKey(), entry.getValue());
+        }
+        return ready;
+    }
+
+    /** Used by the GLOBAL store before loading durable rows. Missing or mismatched tables are unavailable. */
+    public static boolean spmTablesMatchSchema() {
+        return SPM_INTERNAL_TABLES.entrySet().stream()
+                .allMatch(entry -> spmTableMatchesSchema(entry.getKey(), entry.getValue()));
+    }
+
+    @VisibleForTesting
+    static boolean ensureSpmTableSchema(String tableName, List<ColumnDef> expected) {
+        Optional<Database> db = Env.getCurrentEnv().getInternalCatalog().getDb(FeConstants.INTERNAL_DB_NAME);
+        if (!db.isPresent() || !db.get().getTable(tableName).isPresent()) {
+            try {
+                createSpmTable(tableName);
+            } catch (UserException e) {
+                LOG.warn("SPM: failed to initialize {}", tableName, e);
+                return false;
+            }
+        }
+        if (!spmTableMatchesSchema(tableName, expected)) {
+            LOG.error("SPM: initialization failed: {} is missing or does not match the declared schema;"
+                    + " GLOBAL baselines are unavailable", tableName);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Whether one SPM table exists AND carries exactly the declared columns: same count,
+     * same names in the same order, the declared types and the declared nullability.
+     *
+     * The NULLABILITY is part of the contract, not a detail: every column is NOT NULL
+     * precisely so a writer that loses a value fails at the INSERT instead of storing a
+     * NULL the readers would have to interpret - and a pre-release table's nullable
+     * columns would silently accept exactly those rows again.
+     *
+     * @param tableName the table to inspect
+     * @param expected  the declared column list
+     * @return whether the table matches the declaration
+     */
+    @VisibleForTesting
+    static boolean spmTableMatchesSchema(String tableName, List<ColumnDef> expected) {
+        Optional<Database> dbOpt =
+                Env.getCurrentEnv().getInternalCatalog().getDb(FeConstants.INTERNAL_DB_NAME);
+        if (!dbOpt.isPresent()) {
+            return false;
+        }
+        Table table = dbOpt.get().getTable(tableName).orElse(null);
+        if (!(table instanceof OlapTable)) {
+            return false;
+        }
+        table.readLock();
+        try {
+            // The durable protocol requires append-only DUPLICATE KEY rows, including
+            // distinct versions with identical ids. Matching columns alone is insufficient.
+            if (((OlapTable) table).getKeysType() != KeysType.DUP_KEYS) {
+                return false;
+            }
+            List<Column> actual = table.getBaseSchema();
+            if (actual.size() != expected.size()) {
+                return false;
+            }
+            for (int i = 0; i < expected.size(); i++) {
+                Column column = actual.get(i);
+                ColumnDef declared = expected.get(i);
+                if (!column.getName().equalsIgnoreCase(declared.getName())
+                        || column.isKey() != (i == 0)
+                        || column.isAllowNull() != declared.isAllowNull()
+                        || !spmColumnTypeMatches(column.getType(), declared.getType())) {
+                    return false;
+                }
+            }
+            return true;
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    /**
+     * Whether an existing column's type IS the declared one.
+     *
+     * STRING and VARCHAR are the same column type spelled two ways (STRING is the
+     * unlimited VARCHAR), so they compare equal - but the WIDTH is part of the type (a
+     * VARCHAR(4096) canonical digest column failed its reservation INSERT while the
+     * declared unlimited column accepts it), and so is the SCALE of a fractional-second
+     * instant: a TIMESTAMPTZ column created at scale 0 accepts the same primitive but
+     * silently ROUNDS AWAY the microseconds every writer / ordering comparison now
+     * depends on (see InternalSchema#SPM_TIMESTAMP_SCALE).
+     *
+     * @param existing the column's current type
+     * @param target   the declared type
+     * @return whether they are the same type
+     */
+    @VisibleForTesting
+    static boolean spmColumnTypeMatches(Type existing, Type target) {
+        if (existing == null || target == null) {
+            return false;
+        }
+        PrimitiveType existingType = existing.getPrimitiveType();
+        PrimitiveType targetType = target.getPrimitiveType();
+        if (isStringType(existingType) && isStringType(targetType)) {
+            // ScalarType#getLength reports the unlimited width (MAX_STRING_LENGTH) for both
+            // spellings of an unbounded type, so equal widths mean "the same type".
+            return existing.getLength() == target.getLength();
+        }
+        if (existingType != targetType) {
+            return false;
+        }
+        if (isFractionalSecondType(existingType)) {
+            // A fractional-second primitive is always a ScalarType, and its SCALE is the
+            // stored precision: TIMESTAMPTZ(0) and TIMESTAMPTZ(6) share the primitive but
+            // not the digits they keep.
+            return ((ScalarType) existing).getScalarScale() == ((ScalarType) target).getScalarScale();
+        }
+        return true;
+    }
+
+    /**
+     * Whether one primitive carries a fractional-second SCALE (see spmColumnTypeMatches).
+     *
+     * @param type the primitive type
+     * @return whether its scale decides the stored precision
+     */
+    private static boolean isFractionalSecondType(PrimitiveType type) {
+        return type == PrimitiveType.TIMESTAMPTZ
+                || type == PrimitiveType.DATETIMEV2
+                || type == PrimitiveType.TIMEV2;
+    }
+
+    /** The two spellings of the unlimited string type (see spmColumnTypeMatches). */
+    private static boolean isStringType(PrimitiveType type) {
+        return type == PrimitiveType.STRING || type == PrimitiveType.VARCHAR;
+    }
+
+    /** Idempotently creates just the requested SPM table. */
+    private static void createSpmTable(String tableName) throws UserException {
+        String sql = switch (tableName) {
+            case InternalSchema.SPM_BASELINES_TBL_NAME -> getSpmBaselinesCreateSql();
+            case InternalSchema.SPM_BASELINES_SEQ_TBL_NAME -> getSpmBaselinesSeqCreateSql();
+            case InternalSchema.SPM_BASELINES_HWM_TBL_NAME -> getSpmBaselinesHwmCreateSql();
+            default -> throw new IllegalArgumentException("Unknown SPM table " + tableName);
+        };
+        createTable(sql);
+    }
+
     private static String getStatisticsCreateSql(String tableName, List<String> uniqueKeys) throws UserException {
         String catalogName = InternalCatalog.INTERNAL_CATALOG_NAME;
         String dbName = FeConstants.INTERNAL_DB_NAME;
@@ -487,6 +726,96 @@ public class InternalSchemaInitializer extends Thread {
         return String.format(template, catalogName, dbName, tableName,
                 generateColumnDefinitions(InternalSchema.getCopiedSchema(tableName)), getPropertyStr(properties));
     }
+
+    private static String getSpmBaselinesCreateSql() throws UserException {
+        String catalogName = InternalCatalog.INTERNAL_CATALOG_NAME;
+        String dbName = FeConstants.INTERNAL_DB_NAME;
+        String tableName = InternalSchema.SPM_BASELINES_TBL_NAME;
+
+        Map<String, String> properties = new HashMap<String, String>() {
+            {
+                put(PropertyAnalyzer.PROPERTIES_REPLICATION_NUM, String.valueOf(
+                        Math.max(1, Config.min_replication_num_per_tablet)));
+            }
+        };
+
+        String template =
+                "CREATE TABLE IF NOT EXISTS `%s`.`%s`.`%s` (\n"
+                        + "%s\n"
+                        + ") ENGINE = olap\n"
+                        + "DUPLICATE KEY(`id`)\n"
+                        + "COMMENT \"Doris internal SPM baselines table, DO NOT MODIFY IT\"\n"
+                        + "DISTRIBUTED BY HASH(`id`)\n"
+                        + "BUCKETS 10\n"
+                        + "PROPERTIES (%s)";
+        return String.format(template, catalogName, dbName, tableName,
+                generateColumnDefinitions(InternalSchema.getCopiedSchema(tableName)), getPropertyStr(properties));
+    }
+
+    /**
+     * CREATE SQL of the SPM baseline id sequence table: append-only rows (id = 1) whose
+     * MAX(last_id) is the id high-water mark of the create path. It must survive a DROP
+     * of the baseline that held the highest id - the baselines table's own MAX(id) falls
+     * back with the row, and a reused id would let a delayed DROP-by-id retry remove a
+     * DIFFERENT baseline (see InternalSchema#SPM_BASELINES_SEQ_TBL_NAME).
+     */
+    private static String getSpmBaselinesSeqCreateSql() throws UserException {
+        String catalogName = InternalCatalog.INTERNAL_CATALOG_NAME;
+        String dbName = FeConstants.INTERNAL_DB_NAME;
+        String tableName = InternalSchema.SPM_BASELINES_SEQ_TBL_NAME;
+
+        Map<String, String> properties = new HashMap<String, String>() {
+            {
+                put(PropertyAnalyzer.PROPERTIES_REPLICATION_NUM, String.valueOf(
+                        Math.max(1, Config.min_replication_num_per_tablet)));
+            }
+        };
+
+        String template =
+                "CREATE TABLE IF NOT EXISTS `%s`.`%s`.`%s` (\n"
+                        + "%s\n"
+                        + ") ENGINE = olap\n"
+                        + "DUPLICATE KEY(`id`)\n"
+                        + "COMMENT \"Doris internal SPM baseline id sequence table, DO NOT MODIFY IT\"\n"
+                        + "DISTRIBUTED BY HASH(`id`)\n"
+                        + "BUCKETS 1\n"
+                        + "PROPERTIES (%s)";
+        return String.format(template, catalogName, dbName, tableName,
+                generateColumnDefinitions(InternalSchema.getCopiedSchema(tableName)), getPropertyStr(properties));
+    }
+
+    /**
+     * CREATE SQL of the COMPACT SPM baseline id high-water-mark table:
+     * append-only rows carrying the newest allocated id, pruned after every
+     * write. It answers the id watermark read in one bounded scan however many creates
+     * the cluster has served (see InternalSchema#SPM_BASELINES_HWM_TBL_NAME).
+     */
+    private static String getSpmBaselinesHwmCreateSql() throws UserException {
+        String catalogName = InternalCatalog.INTERNAL_CATALOG_NAME;
+        String dbName = FeConstants.INTERNAL_DB_NAME;
+        String tableName = InternalSchema.SPM_BASELINES_HWM_TBL_NAME;
+
+        Map<String, String> properties = new HashMap<String, String>() {
+            {
+                put(PropertyAnalyzer.PROPERTIES_REPLICATION_NUM, String.valueOf(
+                        Math.max(1, Config.min_replication_num_per_tablet)));
+            }
+        };
+
+        String template =
+                "CREATE TABLE IF NOT EXISTS `%s`.`%s`.`%s` (\n"
+                        + "%s\n"
+                        + ") ENGINE = olap\n"
+                        + "DUPLICATE KEY(`watermark`)\n"
+                        + "COMMENT \"Doris internal SPM baseline id high-water mark table,"
+                        + " DO NOT MODIFY IT\"\n"
+                        + "DISTRIBUTED BY HASH(`watermark`)\n"
+                        + "BUCKETS 1\n"
+                        + "PROPERTIES (%s)";
+        return String.format(template, catalogName, dbName, tableName,
+                generateColumnDefinitions(InternalSchema.getCopiedSchema(tableName)), getPropertyStr(properties));
+    }
+
 
     private static String getPropertyStr(Map<String, String> properties) {
         StringBuilder propertiesStr = new StringBuilder();
@@ -578,12 +907,46 @@ public class InternalSchemaInitializer extends Thread {
             return false;
         }
 
-        // 4. check and update audit table schema
-        OlapTable auditTable = (OlapTable) optionalTable.get();
-
-        // 5. check if we need to add new columns
-        return alterAuditSchemaIfNeeded(auditTable);
+        return alterAuditSchemaIfNeeded((OlapTable) optionalTable.get());
     }
+
+    /**
+     * Whether the SPM baselines internal table is absent. The SPM initialization
+     * loop retries missing tables independently of legacy initialization.
+     *
+     * @param db the internal schema database
+     * @return true when spm_baselines does not exist yet
+     */
+    @VisibleForTesting
+    static boolean isSpmBaselinesTableMissing(Database db) {
+        return !db.getTable(InternalSchema.SPM_BASELINES_TBL_NAME).isPresent();
+    }
+
+
+    /**
+     * Whether the SPM baseline id sequence internal table is absent. Package-visible for
+     * the upgrade test, exactly like isSpmBaselinesTableMissing.
+     *
+     * @param db the internal schema database
+     * @return true when spm_baselines_seq does not exist yet
+     */
+    @VisibleForTesting
+    static boolean isSpmBaselinesSeqTableMissing(Database db) {
+        return !db.getTable(InternalSchema.SPM_BASELINES_SEQ_TBL_NAME).isPresent();
+    }
+
+    /**
+     * Whether the compact SPM id high-water-mark internal table is absent. Package-visible
+     * for the upgrade test, exactly like isSpmBaselinesTableMissing.
+     *
+     * @param db the internal schema database
+     * @return true when spm_baselines_hwm does not exist yet
+     */
+    @VisibleForTesting
+    static boolean isSpmBaselinesHwmTableMissing(Database db) {
+        return !db.getTable(InternalSchema.SPM_BASELINES_HWM_TBL_NAME).isPresent();
+    }
+
 
     @VisibleForTesting
     public static boolean alterAuditSchemaIfNeeded(OlapTable auditTable) {

@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
-import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
@@ -78,7 +77,6 @@ public class JsonbExtractString extends ScalarFunction
 
     @Override
     public Expression rewriteWhenAnalyze() {
-        JsonbExtract jsonExtract = new JsonbExtract(children.get(0), children.get(1));
-        return new Cast(jsonExtract, StringType.INSTANCE, false);
+        return JsonbExtract.extractAs(children.get(0), children.get(1), StringType.INSTANCE);
     }
 }

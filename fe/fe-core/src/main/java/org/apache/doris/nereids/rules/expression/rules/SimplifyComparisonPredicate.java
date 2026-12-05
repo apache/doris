@@ -22,6 +22,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
@@ -98,6 +99,10 @@ public class SimplifyComparisonPredicate implements ExpressionPatternRuleFactory
 
     /** simplify */
     public static Expression simplify(ComparisonPredicate cp) {
+        // This entry is also called directly by predicate inference.
+        if (SPMOptimizer.isFreezeCaptureInProgress()) {
+            return cp;
+        }
         if (cp.left() instanceof Literal && !(cp.right() instanceof Literal)) {
             cp = cp.commute();
         }

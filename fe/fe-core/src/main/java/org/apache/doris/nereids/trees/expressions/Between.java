@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.expressions;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.shape.TernaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
 
@@ -69,6 +70,17 @@ public class Between extends Expression implements TernaryExpression {
     @Override
     public String computeToSql() {
         return compareExpr.toSql() + " BETWEEN " + lowerBound.toSql() + " AND " + upperBound.toSql();
+    }
+
+    @Override
+    public String toDigest() {
+        if (!Plan.spmDigestMode()) {
+            return super.toDigest();
+        }
+        // Keep the operand positions, in particular relation identities in scalar subqueries.
+        // The default empty digest would make exchanging the two subqueries a baseline match.
+        return "(" + compareExpr.toDigest() + " BETWEEN " + lowerBound.toDigest()
+                + " AND " + upperBound.toDigest() + ")";
     }
 
     @Override

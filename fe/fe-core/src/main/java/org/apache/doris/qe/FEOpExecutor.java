@@ -29,6 +29,13 @@ import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.mysql.MysqlResultSetEndPacket;
 import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.spm.SPMForwardedSession;
+import org.apache.doris.nereids.trees.plans.commands.spm.AlterBaselinePlanCommand;
+import org.apache.doris.nereids.trees.plans.commands.spm.CreateBaselinePlanCommand;
+import org.apache.doris.nereids.trees.plans.commands.spm.DropBaselinePlanCommand;
+import org.apache.doris.nereids.trees.plans.commands.spm.ShowBaselinePlansCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TExprNode;
@@ -61,6 +68,9 @@ public class FEOpExecutor {
     private static final Logger LOG = LogManager.getLogger(FEOpExecutor.class);
 
     protected static final float RPC_TIMEOUT_COEFFICIENT = 1.2f;
+
+    // Request metadata in the existing session-variable map, not a SessionVariable.
+    static final String FORWARDED_PARSER_SQL_MODE = "__forwarded_parser_sql_mode";
 
     protected final OriginStatement originStmt;
     protected final ConnectContext ctx;
@@ -209,8 +219,17 @@ public class FEOpExecutor {
             }
         }
 
-        // session variables
-        params.setSessionVariables(ctx.getSessionVariable().getForwardVariables());
+        // Overwrite the internal variable from the connection's actual store on every request.
+        ctx.getSessionVariable().setSpmForwardedSessionBaselines(forwardedSpmBaselines());
+        Map<String, String> forwardVariables = ctx.getSessionVariable().getForwardVariables();
+        // Parser interpretation belongs to the text, but analysis uses the live session mode.
+        // An earlier SET in the parsed batch can change ONLY_FULL_GROUP_BY before execution.
+        long originSqlMode = ctx.getStatementContext() == null
+                ? -1 : ctx.getStatementContext().getSpmOriginSqlMode();
+        if (originSqlMode >= 0) {
+            forwardVariables.put(FORWARDED_PARSER_SQL_MODE, Long.toString(originSqlMode));
+        }
+        params.setSessionVariables(forwardVariables);
         params.setUserVariables(getForwardUserVariables(ctx.getUserVars()));
         if (null != ctx.queryId()) {
             params.setQueryId(ctx.queryId());
@@ -241,11 +260,31 @@ public class FEOpExecutor {
         return params;
     }
 
+    private String forwardedSpmBaselines() {
+        StmtExecutor executor = ctx.getExecutor();
+        if (executor != null && executor.getParsedStmt() instanceof LogicalPlanAdapter) {
+            LogicalPlanAdapter statement = (LogicalPlanAdapter) executor.getParsedStmt();
+            LogicalPlan plan = statement.getLogicalPlan();
+            if (plan instanceof CreateBaselinePlanCommand || plan instanceof AlterBaselinePlanCommand
+                    || plan instanceof DropBaselinePlanCommand || plan instanceof ShowBaselinePlansCommand) {
+                return SPMForwardedSession.serializeForManagement(ctx.getSessionBaselineStore());
+            }
+        }
+        return ctx.getSessionVariable().isEnableSpmRewrite()
+                ? SPMForwardedSession.serializeForStatement(ctx.getSessionBaselineStore(), ctx, originStmt.originStmt)
+                : "";
+    }
+
     public int getStatusCode() {
         if (result == null || !result.isSetStatusCode()) {
             return ErrorCode.ERR_UNKNOWN_ERROR.getCode();
         }
         return result.getStatusCode();
+    }
+
+    public long getSpmCommittedUpdateTimeMicros() {
+        return result != null && result.isSetSpmCommittedUpdateTimeMicros()
+                ? result.getSpmCommittedUpdateTimeMicros() : 0;
     }
 
     public String getErrMsg() {

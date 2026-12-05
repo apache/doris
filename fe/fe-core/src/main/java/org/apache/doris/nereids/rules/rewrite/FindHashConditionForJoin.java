@@ -19,8 +19,10 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.annotation.DependsRules;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -58,16 +60,30 @@ public class FindHashConditionForJoin extends OneRewriteRuleFactory {
 
             List<Expression> extractedHashJoinConjuncts = pair.first;
             List<Expression> remainedNonHashJoinConjuncts = pair.second;
-            if (extractedHashJoinConjuncts.isEmpty()) {
+            JoinType joinType = join.getJoinType();
+            if (extractedHashJoinConjuncts.isEmpty() && !joinType.isNullAwareLeftAntiJoin()
+                    && !join.isMarkJoin()) {
                 return join;
             }
-
             List<Expression> combinedHashJoinConjuncts = Streams
                     .concat(join.getHashJoinConjuncts().stream(),
                             extractedHashJoinConjuncts.stream())
                     .distinct()
                     .collect(ImmutableList.toImmutableList());
-            JoinType joinType = join.getJoinType();
+            if (joinType.isNullAwareLeftAntiJoin() && combinedHashJoinConjuncts.size() > 1) {
+                throw new AnalysisException("NULL_AWARE ANTI JOIN supports only one hash equality");
+            }
+            List<Expression> markKeys = join.getMarkJoinConjuncts();
+            if (combinedHashJoinConjuncts.isEmpty() && !markKeys.isEmpty()
+                    && markKeys.get(0) instanceof EqualPredicate
+                    && (markKeys.size() != 1
+                        || JoinUtils.extractExpressionForHashTable(leftSlots, rightSlots, markKeys)
+                                .first.size() != 1)) {
+                throw new AnalysisException("MARK-only hash join supports only one cross-input equality");
+            }
+            if (extractedHashJoinConjuncts.isEmpty()) {
+                return join;
+            }
             if (joinType == JoinType.CROSS_JOIN && !combinedHashJoinConjuncts.isEmpty()) {
                 joinType = JoinType.INNER_JOIN;
             }

@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -46,6 +47,10 @@ public abstract class AIFunction extends ScalarFunction
         if (children.isEmpty()) {
             throw new AnalysisException(name + " requires at least 1 argument.");
         }
+    }
+
+    protected AIFunction(ScalarFunctionParams params) {
+        super(params);
     }
 
     public abstract int getMaxArgsNum();

@@ -66,11 +66,13 @@ public class AesDecrypt extends AesCryptoFunction {
      * AesDecrypt
      */
     public AesDecrypt(Expression arg0, Expression arg1) {
-        super("aes_decrypt", arg0, arg1, new StringLiteral(""), getDefaultBlockEncryptionMode());
+        super(ScalarFunctionParams.withImplicitArguments("aes_decrypt", 2, arg0, arg1,
+                new StringLiteral(""), getDefaultBlockEncryptionMode()));
     }
 
     public AesDecrypt(Expression arg0, Expression arg1, Expression arg2) {
-        super("aes_decrypt", arg0, arg1, arg2, getDefaultBlockEncryptionMode());
+        super(ScalarFunctionParams.withImplicitArguments("aes_decrypt", 3, arg0, arg1, arg2,
+                getDefaultBlockEncryptionMode()));
     }
 
     public AesDecrypt(Expression arg0, Expression arg1, Expression arg2, Expression arg3) {

@@ -35,6 +35,7 @@ suite("load") {
                   region  : ["r_regionkey, r_name, r_comment,temp"],
                   supplier: ["s_suppkey, s_name, s_address, s_nationkey, s_phone, s_acctbal, s_comment,temp"]]
 
+    def loadedRows = [:]
     tables.forEach { tableName, columns ->
         sql new File("""${context.file.parent}/ddl/${tableName}.sql""").text
         sql new File("""${context.file.parent}/ddl/${tableName}_delete.sql""").text
@@ -71,6 +72,7 @@ suite("load") {
                 assertEquals("success", json.Status.toLowerCase())
                 assertEquals(json.NumberTotalRows, json.NumberLoadedRows)
                 assertTrue(json.NumberLoadedRows > 0 && json.LoadBytes > 0)
+                loadedRows[tableName] = json.NumberLoadedRows as long
             }
         }
     }
@@ -79,4 +81,33 @@ suite("load") {
     sql new File("""${context.file.parent}/ddl/${table}_delete.sql""").text
     sql new File("""${context.file.parent}/ddl/${table}.sql""").text
     sql """ sync """
+
+    // Only runs that select at least one SPM golden need an exact statistics snapshot.
+    def config = context.config
+    def spmDir = new File(context.file.parentFile, "spm")
+    if (!isCloudMode() && config.getDirectoryFilter().test(spmDir.absolutePath)
+            && org.apache.doris.regression.RegressionTest.filterGroups(config, "spm")
+            && spmDir.listFiles().any { file ->
+                file.name.endsWith(".groovy")
+                    && org.apache.doris.regression.RegressionTest.filterSuites(config,
+                        "spm_tpch_sf01_" + file.name.replace(".groovy", ""))
+            }) {
+        // The FE reports row counts asynchronously after load. Wait for the exact
+        // row counts from stream load rather than sleeping even on a fast cluster.
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MINUTES.toNanos(5)
+        def pending = new HashSet(loadedRows.keySet())
+        while (!pending.isEmpty() && System.nanoTime() < deadline) {
+            pending.removeAll { tbl ->
+                def data = sql "SHOW DATA FROM regression_test_tpch_sf0_1_p1.${tbl}"
+                data.any { row -> row[1] == tbl && (row[4] as long) == loadedRows[tbl] }
+            }
+            if (!pending.isEmpty()) {
+                Thread.sleep(2000)
+            }
+        }
+        assertTrue(pending.isEmpty(), "TPC-H SPM statistics row counts not ready: ${pending}")
+        for (def tbl : loadedRows.keySet()) {
+            sql "analyze table regression_test_tpch_sf0_1_p1.${tbl} with sync"
+        }
+    }
 }

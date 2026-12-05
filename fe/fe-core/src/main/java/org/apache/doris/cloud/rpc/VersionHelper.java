@@ -24,6 +24,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.rpc.RpcException;
 
+import io.grpc.Status;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -31,9 +32,81 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.locks.Lock;
 
 public class VersionHelper {
     private static final Logger LOG = LogManager.getLogger(VersionHelper.class);
+
+    /** A caller's budget expired, rather than an authoritative version mismatch. */
+    public static class VersionReadTimeoutException extends RuntimeException {
+        public VersionReadTimeoutException() {
+            super("Cloud version read deadline expired");
+        }
+    }
+
+    public static long remainingMillis(long deadlineMillis) {
+        if (deadlineMillis == Long.MAX_VALUE) {
+            return Long.MAX_VALUE;
+        }
+        long remaining = deadlineMillis - System.currentTimeMillis();
+        if (remaining <= 0) {
+            throw new VersionReadTimeoutException();
+        }
+        return remaining;
+    }
+
+    static void lockBefore(Lock lock, long deadlineMillis) throws RpcException {
+        if (deadlineMillis == Long.MAX_VALUE) {
+            lock.lock();
+            return;
+        }
+        try {
+            if (!lock.tryLock(remainingMillis(deadlineMillis), TimeUnit.MILLISECONDS)) {
+                throw new VersionReadTimeoutException();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RpcException("", "Interrupted while waiting for Meta Service", e);
+        }
+    }
+
+    /** One authoritative RPC with a shared foreground deadline, including proxy acquisition. */
+    public static Cloud.GetVersionResponse getVersionFromMetaBefore(Cloud.GetVersionRequest request,
+            long deadlineMillis) throws RpcException {
+        long startAt = System.nanoTime();
+        try {
+            remainingMillis(deadlineMillis);
+            Future<Cloud.GetVersionResponse> future = MetaServiceProxy.getInstance()
+                    .getVisibleVersionAsync(request, deadlineMillis);
+            Cloud.GetVersionResponse response = future.get(remainingMillis(deadlineMillis), TimeUnit.MILLISECONDS);
+            remainingMillis(deadlineMillis);
+            if (response.hasStatus() && (response.getStatus().getCode() == Cloud.MetaServiceCode.OK
+                    || response.getStatus().getCode() == Cloud.MetaServiceCode.VERSION_NOT_FOUND)) {
+                return response;
+            }
+            throw new RpcException("get version from meta service", "unexpected status " + response.getStatus());
+        } catch (MetaServiceRateLimitException | TimeoutException e) {
+            // Foreground rate-limit rejection, just like deadline exhaustion, is local to this read.
+            throw new VersionReadTimeoutException();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RpcException("get version from meta service", "interrupted", e);
+        } catch (ExecutionException e) {
+            if (Status.fromThrowable(e).getCode() == Status.Code.DEADLINE_EXCEEDED) {
+                throw new VersionReadTimeoutException();
+            }
+            throw new RpcException("get version from meta service", "RPC failed", e);
+        } finally {
+            SummaryProfile profile = getSummaryProfile();
+            if (profile != null) {
+                if (request.getIsTableVersion()) {
+                    profile.addGetTableVersionTime(System.nanoTime() - startAt);
+                } else {
+                    profile.addGetPartitionVersionTime(System.nanoTime() - startAt);
+                }
+            }
+        }
+    }
 
     // Call get_version() from meta service, and save the elapsed to summary profile.
     public static Cloud.GetVersionResponse getVersionFromMeta(Cloud.GetVersionRequest req)
@@ -43,6 +116,10 @@ public class VersionHelper {
 
     public static Cloud.GetVersionResponse getVersionFromMeta(Cloud.GetVersionRequest req, int maxAttempts)
             throws RpcException {
+        long deadlineMillis = VersionReadDeadline.currentReadDeadline();
+        if (deadlineMillis != Long.MAX_VALUE) {
+            return getVersionFromMetaBefore(req, deadlineMillis);
+        }
         long startAt = System.nanoTime();
         boolean isTableVersion = req.getIsTableVersion();
         try {

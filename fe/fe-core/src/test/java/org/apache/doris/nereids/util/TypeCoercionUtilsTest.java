@@ -21,7 +21,11 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.spm.builder.SPMExprSqlBuilder;
+import org.apache.doris.nereids.spm.builder.SQLRelation;
 import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -38,6 +42,7 @@ import org.apache.doris.nereids.trees.expressions.Mod;
 import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
+import org.apache.doris.nereids.trees.expressions.ScalarSubquery;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
@@ -57,6 +62,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.JsonArray;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ToJson;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.CharLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -74,6 +80,8 @@ import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
+import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
@@ -115,12 +123,85 @@ import org.apache.doris.qe.GlobalVariable;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Optional;
 
 public class TypeCoercionUtilsTest {
+    @Test
+    public void testSpmComparisonAlignmentPreservesNormalCoercionAndOriginalOperand() {
+        SlotReference integer = new SlotReference("i", IntegerType.INSTANCE);
+        SlotReference floating = new SlotReference("d", DoubleType.INSTANCE);
+        Expression normal = TypeCoercionUtils.processComparisonPredicate(new EqualTo(integer, floating));
+        Cast normalCast = (Cast) normal.child(0);
+        Assertions.assertFalse(normalCast.isSpmComparisonCoercion());
+
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isFreezeCaptureInProgress).thenReturn(true);
+            Expression aligned = TypeCoercionUtils.processComparisonPredicate(new EqualTo(integer, floating));
+            Cast cast = (Cast) aligned.child(0);
+            Assertions.assertEquals(normalCast.getDataType(), cast.getDataType());
+            Assertions.assertSame(integer, cast.getSpmComparisonOperand());
+            Assertions.assertTrue(cast.isSpmComparisonCoercion());
+            Assertions.assertSame(floating, aligned.child(1));
+            Assertions.assertEquals("i", new SPMExprSqlBuilder().print(cast, new SQLRelation()));
+
+            Expression in = TypeCoercionUtils.processInPredicate(new InPredicate(integer, List.of(floating)));
+            Assertions.assertTrue(((Cast) in.child(0)).isSpmComparisonCoercion());
+
+            Cast explicit = new Cast(integer, DoubleType.INSTANCE, true);
+            Assertions.assertSame(explicit,
+                    TypeCoercionUtils.processComparisonPredicate(new EqualTo(explicit, floating)).child(0));
+            Assertions.assertFalse(explicit.isSpmComparisonCoercion());
+
+            SlotReference date = new SlotReference("date", DateV2Type.INSTANCE);
+            SlotReference nanos = new SlotReference("ns", TimeStampNsType.INSTANCE);
+            Cast strict = (Cast) TypeCoercionUtils.processComparisonPredicate(new EqualTo(date, nanos)).child(0);
+            Assertions.assertTrue(strict.isStrict());
+            Assertions.assertTrue(strict.isSpmComparisonCoercion());
+            Assertions.assertSame(date, strict.getSpmComparisonOperand());
+
+            ScalarSubquery subquery = new ScalarSubquery(new LogicalOneRowRelation(
+                    new RelationId(0), List.of(new Alias(new IntegerLiteral(17)))));
+            ScalarSubquery coerced = (ScalarSubquery) TypeCoercionUtils.processComparisonPredicate(
+                    new EqualTo(subquery, floating)).child(0);
+            Cast output = (Cast) coerced.getSubqueryOutput();
+            Assertions.assertTrue(output.isSpmComparisonCoercion());
+            Assertions.assertEquals(DoubleType.INSTANCE, output.getDataType());
+        }
+        Assertions.assertFalse(((Cast) TypeCoercionUtils.processComparisonPredicate(
+                new EqualTo(integer, floating)).child(0)).isSpmComparisonCoercion());
+    }
+
+    @Test
+    public void testSpmComparisonAlignmentPreservesReplacedLiterals() {
+        StringLiteral original = new StringLiteral("128");
+        SlotReference tiny = new SlotReference("t", TinyIntType.INSTANCE);
+        Expression normal = TypeCoercionUtils.processComparisonPredicate(new EqualTo(original, tiny));
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class)) {
+            capture.when(SPMOptimizer::isFreezeCaptureInProgress).thenReturn(true);
+            Expression aligned = TypeCoercionUtils.processComparisonPredicate(new EqualTo(original, tiny));
+            Cast cast = (Cast) aligned.child(0);
+            Assertions.assertTrue(cast.isSpmComparisonCoercion());
+            Assertions.assertSame(original, cast.getSpmComparisonOperand());
+            Assertions.assertEquals(normal.child(0).getDataType(), cast.getDataType());
+            Assertions.assertEquals(normal.child(0), cast.child());
+            Assertions.assertSame(original, cast.withChildren(List.of(cast.child())).getSpmComparisonOperand());
+            Assertions.assertSame(original, cast.withTargetType(DoubleType.INSTANCE).getSpmComparisonOperand());
+            Expression in = TypeCoercionUtils.processInPredicate(new InPredicate(tiny, List.of(original)));
+            Assertions.assertSame(original, ((Cast) in.child(1)).getSpmComparisonOperand());
+
+            IntegerLiteral literal = new IntegerLiteral(17);
+            SlotReference big = new SlotReference("b", BigIntType.INSTANCE);
+            Cast promoted = (Cast) TypeCoercionUtils.processComparisonPredicate(new EqualTo(literal, big)).child(0);
+            Assertions.assertSame(literal, promoted.getSpmComparisonOperand());
+            Assertions.assertEquals(new BigIntLiteral(17), promoted.child());
+        }
+    }
+
     @Test
     public void testTimestampTzComparisonPreservesScaleInBothModes() {
         boolean oldBehavior = GlobalVariable.enableNewTypeCoercionBehavior;

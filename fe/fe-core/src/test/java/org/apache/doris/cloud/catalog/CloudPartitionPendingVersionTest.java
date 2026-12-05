@@ -19,6 +19,7 @@ package org.apache.doris.cloud.catalog;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.proto.Cloud.MetaServiceCode;
 import org.apache.doris.cloud.rpc.VersionHelper;
@@ -81,6 +82,19 @@ public class CloudPartitionPendingVersionTest {
         } else {
             previousContext.setThreadLocalInfo();
         }
+    }
+
+    @Test
+    public void testBoundedVersionReadDoesNotUpdateCache() throws Exception {
+        response = response(-1).build();
+        long deadline = System.currentTimeMillis() + 5000;
+        versions.when(() -> VersionHelper.getVersionFromMetaBefore(
+                Mockito.any(Cloud.GetVersionRequest.class), Mockito.eq(deadline)))
+                .thenAnswer(invocation -> nextResponse(invocation.getArgument(0)));
+        Assertions.assertEquals(List.of(Partition.PARTITION_INIT_VERSION),
+                CloudPartition.getSnapshotVisibleVersionBefore(List.of(partition), deadline));
+        Assertions.assertEquals(12, partition.getCachedVisibleVersion());
+        Assertions.assertFalse(lastRequest.getWaitForPendingTxn());
     }
 
     @ParameterizedTest

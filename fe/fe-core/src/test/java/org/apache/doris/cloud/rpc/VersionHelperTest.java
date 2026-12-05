@@ -29,6 +29,66 @@ import java.util.concurrent.CompletableFuture;
 
 public class VersionHelperTest {
     @Test
+    public void testReadDeadlineScopeRestoresParent() {
+        long outer = System.currentTimeMillis() + 5000;
+        Assertions.assertEquals(Long.MAX_VALUE, VersionReadDeadline.currentReadDeadline());
+        VersionReadDeadline.withReadDeadline(outer, () -> {
+            Assertions.assertEquals(outer, VersionReadDeadline.currentReadDeadline());
+            VersionReadDeadline.withReadDeadline(outer + 100, () -> {
+                Assertions.assertEquals(outer, VersionReadDeadline.currentReadDeadline());
+                return null;
+            });
+            Assertions.assertThrows(IllegalStateException.class,
+                    () -> VersionReadDeadline.withReadDeadline(outer - 100, () -> {
+                        Assertions.assertEquals(outer - 100, VersionReadDeadline.currentReadDeadline());
+                        throw new IllegalStateException("test failure");
+                    }));
+            Assertions.assertEquals(outer, VersionReadDeadline.currentReadDeadline());
+            return null;
+        });
+        Assertions.assertEquals(Long.MAX_VALUE, VersionReadDeadline.currentReadDeadline());
+    }
+
+    @Test
+    public void testScopedDeadlineReachesNormalVersionHelperCall() throws RpcException {
+        Cloud.GetVersionRequest request = Cloud.GetVersionRequest.newBuilder().build();
+        Cloud.GetVersionResponse response = Cloud.GetVersionResponse.newBuilder()
+                .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(Cloud.MetaServiceCode.OK)).build();
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        long deadline = System.currentTimeMillis() + 5000;
+        Mockito.when(proxy.getVisibleVersionAsync(request, deadline))
+                .thenReturn(CompletableFuture.completedFuture(response));
+        try (MockedStatic<MetaServiceProxy> mockedProxy = Mockito.mockStatic(MetaServiceProxy.class)) {
+            mockedProxy.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            VersionReadDeadline.withReadDeadline(deadline, () -> {
+                Assertions.assertSame(response, Assertions.assertDoesNotThrow(
+                        () -> VersionHelper.getVersionFromMeta(request)));
+                return null;
+            });
+            Mockito.verify(proxy).getVisibleVersionAsync(request, deadline);
+            Mockito.verifyNoMoreInteractions(proxy);
+        }
+    }
+
+    @Test
+    public void testForegroundVersionReadUsesAbsoluteDeadline() throws RpcException {
+        Cloud.GetVersionRequest request = Cloud.GetVersionRequest.newBuilder().build();
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        CompletableFuture<Cloud.GetVersionResponse> pending = new CompletableFuture<>();
+        Mockito.when(proxy.getVisibleVersionAsync(Mockito.eq(request), Mockito.anyLong())).thenReturn(pending);
+        try (MockedStatic<MetaServiceProxy> mockedProxy = Mockito.mockStatic(MetaServiceProxy.class)) {
+            mockedProxy.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            long deadline = System.currentTimeMillis() + 1000;
+            Assertions.assertThrows(VersionHelper.VersionReadTimeoutException.class,
+                    () -> VersionHelper.getVersionFromMetaBefore(request, deadline));
+            Mockito.verify(proxy).getVisibleVersionAsync(request, deadline);
+            Assertions.assertThrows(VersionHelper.VersionReadTimeoutException.class,
+                    () -> VersionHelper.getVersionFromMetaBefore(request, 0));
+            Mockito.verifyNoMoreInteractions(proxy);
+        }
+    }
+
+    @Test
     public void testGetVisibleVersionUsesSpecifiedMaxAttempts() throws RpcException {
         Cloud.GetVersionRequest request = Cloud.GetVersionRequest.newBuilder().build();
         Cloud.GetVersionResponse failedResponse = Cloud.GetVersionResponse.newBuilder()
