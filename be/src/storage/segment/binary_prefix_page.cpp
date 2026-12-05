@@ -44,7 +44,8 @@ Status BinaryPrefixPageBuilder::add(const uint8_t* vals, size_t* add_count) {
         if (is_page_full()) {
             break;
         }
-        const char* entry = src->data;
+        // A byte such as 0xE4 must match the stored byte even when char is signed.
+        const auto* entry = reinterpret_cast<const uint8_t*>(src->data);
         size_t entry_len = src->size;
         size_t old_size = _buffer.size();
 

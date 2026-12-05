@@ -1093,11 +1093,11 @@ TEST(VGeoFunctionsTest, GeographyRejectsRoundedNonpointPolygonSideConversion) {
         expect_rounded_polygon_interior_error(name, polygon, line);
         expect_rounded_polygon_interior_error(name, line, polygon);
     }
-    // A nearby Polygon/Polygon pair is already safe: containment is false, while the
-    // nonpoint proximity fallback rejects the Boolean relation explicitly.
+    // Keep the eastern edge close to longitude 7 and make the ring wide enough for
+    // its vertices to stay distinct after conversion to S2 points.
     const std::string nearby_polygon =
-            "POLYGON ((6.999999999999999 10.2,6.999999999999998 10.2,"
-            "6.999999999999998 10.3,6.999999999999999 10.3,6.999999999999999 10.2))";
+            "POLYGON ((6.99999999999999 10.2,6.9999999999999 10.2,"
+            "6.9999999999999 10.3,6.99999999999999 10.3,6.99999999999999 10.2))";
     expect_geography_relation("st_contains", polygon, nearby_polygon, false);
     expect_geography_relation("st_within", nearby_polygon, polygon, false);
     for (const auto* name : {"st_intersects", "st_disjoint"}) {
@@ -1829,8 +1829,10 @@ TEST(VGeoFunctionsTest, GeographyStabilizesShellBeforeAdmittingHole) {
         expect_geography_hole_points(polygon);
         expect_geography_raw_binary(polygon);
     }
-    // Legacy STRING admission is intentionally unchanged.
-    const auto hex = geography_test_hex("POLYGON (" + rings[0] + "," + hole + ")");
+}
+
+TEST(VGeoFunctionsTest, LegacyWkbAdmissionRejectsAnOutsideHole) {
+    const auto hex = geography_test_hex("POLYGON ((0 0,4 0,4 4,0 4,0 0),(5 1,6 1,6 2,5 1))");
     GeoParseStatus status;
     EXPECT_EQ(GeoShape::from_wkb(hex.data(), hex.size(), status), nullptr);
 }
