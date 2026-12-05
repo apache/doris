@@ -447,8 +447,12 @@ public class MTMVTask extends AbstractTask {
                         if (disablePartitionRefresh) {
                             break;
                         }
-                        if (executePartitionBasedRefresh(refreshContext, request, ctx)) {
-                            return;
+                        try {
+                            if (executePartitionBasedRefresh(refreshContext, request, ctx)) {
+                                return;
+                            }
+                        } finally {
+                            recordRebuiltPartitions(request);
                         }
                         break;
                     case COMPLETE:
@@ -1327,6 +1331,12 @@ public class MTMVTask extends AbstractTask {
                 || mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE) {
             return false;
         }
+        // If an earlier dirty-partition rebuild ran in the same task before the failed delta,
+        // excludingRebuiltPartitions may have filtered out a partition that changed again before
+        // the delta failed. Fall back to COMPLETE so no pending delete is skipped.
+        if (!partitionSnapshots.isEmpty()) {
+            return false;
+        }
         Set<String> allPartitions = mtmv.getPartitionNames();
         if (allPartitions.size() <= 1 || plannedPartitions.isEmpty()) {
             return false;
@@ -1385,7 +1395,8 @@ public class MTMVTask extends AbstractTask {
         } catch (JobException e) {
             Optional<IvmFailureReason> reason = IvmFailureClassifier.classifyExecutionFailure(
                     Util.getRootCauseMessage(e))
-                    .filter(candidate -> candidate == IvmFailureReason.PLAN_SIGNATURE_MISMATCH);
+                    .filter(candidate -> candidate == IvmFailureReason.PLAN_SIGNATURE_MISMATCH
+                            || candidate == IvmFailureReason.CHANGELOG_BROKEN);
             if (reason.isEmpty()) {
                 throw e;
             }
