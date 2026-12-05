@@ -760,6 +760,8 @@ void VectorizedFnCall::prepare_ann_range_search(
 
     range_search_runtime.is_le_or_lt =
             (this->op() == TExprOpcode::LE || this->op() == TExprOpcode::LT);
+    range_search_runtime.include_boundary =
+            (this->op() == TExprOpcode::LE || this->op() == TExprOpcode::GE);
 
     DCHECK(_children.size() == 2);
 
@@ -853,6 +855,12 @@ void VectorizedFnCall::prepare_ann_range_search(
     }
     range_search_runtime.query_value = extract_result.value();
     range_search_runtime.dim = range_search_runtime.query_value->size();
+    // A NULL/[] query yields NULL distances, so let scalar predicates apply SQL NULL semantics.
+    // for example,WHERE l2_distance_approximate(vec, []) < 10, should not use ann index to do filter
+    if (range_search_runtime.dim == 0) {
+        mark_unsuitable("Missing query vector requires scalar evaluation.");
+        return;
+    }
 
     // ========== Step 3: Check right child - must be a float/double literal ==========
     auto right_literal = std::dynamic_pointer_cast<VLiteral>(right_child);
@@ -997,6 +1005,7 @@ Status VectorizedFnCall::evaluate_ann_range_search(
     AnnRangeSearchParams params = range_search_runtime.to_range_search_params();
 
     params.roaring = &row_bitmap;
+    params.rows_of_segment = rows_of_segment;
     DCHECK(params.roaring != nullptr);
     DCHECK(params.query_value != nullptr);
     segment_v2::AnnRangeSearchResult result;
@@ -1039,7 +1048,9 @@ Status VectorizedFnCall::evaluate_ann_range_search(
             for (size_t i = 0; i < size; ++i) {
                 dst[i] = src[i];
             }
-            virtual_column_iterator->prepare_materialization(std::move(distance_col),
+            // Approximate distances are nullable; indexed rows all have non-empty vectors.
+            ColumnPtr materialized_distance = make_nullable(std::move(distance_col));
+            virtual_column_iterator->prepare_materialization(std::move(materialized_distance),
                                                              std::move(result.row_ids));
             dist_fulfilled = true;
         } else {
