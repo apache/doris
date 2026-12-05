@@ -21,7 +21,9 @@ suite("test_variant_desc_completeness", "nonConcurrent") {
     }
     sql "DROP TABLE IF EXISTS variant_desc_completeness"
     sql """CREATE TABLE variant_desc_completeness (id INT, payload VARIANT<PROPERTIES(
-            "variant_enable_doc_mode" = "false")>)
+            "variant_enable_doc_mode" = "false",
+            "variant_doc_materialization_min_rows" = "0",
+            "variant_max_subcolumns_count" = "8")>)
         DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true",
                     "storage_format" = "V3")"""

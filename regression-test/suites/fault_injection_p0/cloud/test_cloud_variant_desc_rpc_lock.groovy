@@ -38,7 +38,9 @@ suite("test_cloud_variant_desc_rpc_lock", "p0") {
         sql "DROP TABLE IF EXISTS cloud_variant_desc_rpc_lock"
         sql """
             CREATE TABLE cloud_variant_desc_rpc_lock (id INT, payload VARIANT<PROPERTIES(
-                    "variant_enable_doc_mode" = "false")>)
+                    "variant_enable_doc_mode" = "false",
+                    "variant_doc_materialization_min_rows" = "0",
+                    "variant_max_subcolumns_count" = "8")>)
             DUPLICATE KEY(id)
             PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN (100))
             DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -111,7 +113,10 @@ suite("test_cloud_variant_desc_rpc_lock", "p0") {
         def schema = whileSchemaRequestIsPaused(wholeTableDesc, version, "light-add") {
             sql """
                 ALTER TABLE cloud_variant_desc_rpc_lock ADD COLUMN extra_payload
-                VARIANT<PROPERTIES("variant_enable_doc_mode" = "false")>
+                VARIANT<PROPERTIES(
+                        "variant_enable_doc_mode" = "false",
+                        "variant_doc_materialization_min_rows" = "0",
+                        "variant_max_subcolumns_count" = "8")>
             """
             sql """
                 INSERT INTO cloud_variant_desc_rpc_lock (id, payload, extra_payload)
