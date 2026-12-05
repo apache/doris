@@ -63,7 +63,9 @@ public class Explode extends TableGeneratingFunction implements CustomSignature,
         if (SPMOptimizer.isFreezeCaptureInProgress()) {
             // VARIANT and STRING inputs reach the typed generator through a JSON cast.
             // It is part of the lowering, not the generic EXPLODE signature.
-            if (input instanceof Cast) {
+            // An existing explicit CAST or TRY_CAST is already renderable; do not
+            // turn a TRY_CAST into a plain CAST by tagging it.
+            if (input.getClass() == Cast.class && !((Cast) input).isExplicitType()) {
                 input = ((Cast) input).withSpmSemanticCast();
             }
             return new Cast(input, ArrayType.of(itemType)).withSpmSemanticCast();

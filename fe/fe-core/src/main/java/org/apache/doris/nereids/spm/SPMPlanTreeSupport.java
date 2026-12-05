@@ -2757,7 +2757,7 @@ public final class SPMPlanTreeSupport {
         Set<List<String>> changedNames = new HashSet<>();
         for (int i = 0; i < bind.children().size(); i++) {
             collectChangedDerivedOutputNames(bind.child(i), user.child(i), null, null, changedNames,
-                    bind instanceof LogicalSort);
+                    bind instanceof LogicalSort || bind instanceof LogicalQualify || bind instanceof LogicalHaving);
         }
         if (changedNames.isEmpty()) {
             return true;
@@ -2800,10 +2800,10 @@ public final class SPMPlanTreeSupport {
 
     /** Collects changed derived labels exposed through wrappers, set outputs or join inputs. */
     private static void collectChangedDerivedOutputNames(Plan bind, Plan user,
-            String bindQualifier, String userQualifier, Set<List<String>> names, boolean sortInput) {
+            String bindQualifier, String userQualifier, Set<List<String>> names, boolean searchInputScope) {
         while (bind.getClass() == user.getClass()) {
             if (bind instanceof LogicalSubQueryAlias) {
-                sortInput = false;
+                searchInputScope = false;
                 LogicalSubQueryAlias<?> bindAlias = (LogicalSubQueryAlias<?>) bind;
                 LogicalSubQueryAlias<?> userAlias = (LogicalSubQueryAlias<?>) user;
                 if (bindAlias.getColumnAliases().isPresent()) {
@@ -2822,10 +2822,9 @@ public final class SPMPlanTreeSupport {
                 List<NamedExpression> userItems = outputItemsOf(user);
                 collectChangedDerivedNames(bindItems, userItems, bindQualifier, userQualifier, names);
                 // A wildcard forwards input names rather than declaring its own labels.
-                // ORDER BY can also fall back to the project input when a name disappears
-                // from an ordinary projection or expanded star. Inspect the input scope
-                // reachable by ORDER BY as well as qualified star / EXCEPT / REPLACE.
-                if ((sortInput || bindItems.stream().anyMatch(item -> item instanceof UnboundStar))
+                // ORDER BY, QUALIFY and HAVING can bind names from the project input.
+                // Inspect that scope as well as qualified star / EXCEPT / REPLACE.
+                if ((searchInputScope || bindItems.stream().anyMatch(item -> item instanceof UnboundStar))
                         && bind.children().size() == user.children().size()) {
                     for (int i = 0; i < bind.children().size(); i++) {
                         collectChangedDerivedOutputNames(bind.child(i), user.child(i),

@@ -56,6 +56,7 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
@@ -263,6 +264,22 @@ public class SPMPlan2SQLBuilderTest {
         Expression lowered = new ExplodeJsonArrayInt(json).rewriteWhenAnalyze();
         Assertions.assertFalse(((Cast) lowered.child(0)).isSpmSemanticCast());
         Assertions.assertFalse(((Cast) lowered.child(0).child(0)).isSpmSemanticCast());
+    }
+
+    @Test
+    public void testTypedJsonGeneratorPreservesTryCast() {
+        SlotReference input = new SlotReference("v", StringType.INSTANCE);
+        TryCast json = new TryCast(input, JsonType.INSTANCE, true);
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class, Mockito.CALLS_REAL_METHODS)) {
+            capture.when(SPMOptimizer::isFreezeCaptureInProgress).thenReturn(true);
+            Expression lowered = new ExplodeJsonArrayInt(json).rewriteWhenAnalyze();
+            Cast array = (Cast) lowered.child(0);
+            Assertions.assertTrue(array.isSpmSemanticCast());
+            Assertions.assertSame(json, array.child());
+            Assertions.assertEquals("explode(CAST(TRY_CAST(v AS " + JsonType.INSTANCE.toSql()
+                    + ") AS " + ArrayType.of(BigIntType.INSTANCE).toSql() + "))",
+                    new SPMExprSqlBuilder().print(lowered, new SQLRelation()));
+        }
     }
 
     @Test

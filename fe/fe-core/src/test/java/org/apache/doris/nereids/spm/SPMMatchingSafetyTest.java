@@ -1625,6 +1625,23 @@ public class SPMMatchingSafetyTest {
     }
 
     @Test
+    public void testQualifyAndHavingConsumeLabelsBelowProjection() throws Exception {
+        String relation = " FROM (SELECT id, k + 1 FROM t INDEX t) s";
+        String qualify = "SELECT s.id AS `k + 1`, ROW_NUMBER() OVER (ORDER BY s.id) AS rn"
+                + relation + " QUALIFY `k + 1` > 2 AND rn > 0";
+        String having = "SELECT s.id" + relation + " HAVING `k + 1` > 2";
+        for (String bind : List.of(qualify, having)) {
+            Assertions.assertTrue(matchesParameterized(bind, bind), bind);
+            Assertions.assertFalse(matchesParameterized(bind, bind.replace("id, k + 1", "id, k + 2")), bind);
+        }
+        String qualifyIndependent = qualify.replace("QUALIFY `k + 1` > 2 AND", "QUALIFY s.id > 2 AND");
+        String havingIndependent = having.replace("HAVING `k + 1`", "HAVING s.id");
+        for (String bind : List.of(qualifyIndependent, havingIndependent)) {
+            Assertions.assertTrue(matchesParameterized(bind, bind.replace("id, k + 1", "id, k + 2")), bind);
+        }
+    }
+
+    @Test
     public void testRawStarCannotExposeCapturedDerivedLabel() {
         String bind = "SELECT s.* FROM (SELECT id, k + 1 FROM t INDEX t) s";
         String caller = bind.replace("k + 1", "k + 2");

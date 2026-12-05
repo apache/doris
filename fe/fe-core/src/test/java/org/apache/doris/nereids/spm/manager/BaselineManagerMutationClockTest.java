@@ -516,6 +516,56 @@ public class BaselineManagerMutationClockTest {
         }
     }
 
+    @Test
+    public void testFailedSameStatusRetryRetainsEarlierCommittedFence() {
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        MutationClockSimulator clock = new MutationClockSimulator();
+        StatusStoreSimulator store = new StatusStoreSimulator();
+        try {
+            long id = manager.createBaseline(baseline("d-retry-fence", "p-retry-fence"));
+            doubles.statusProtocolStore = store;
+            doubles.mutationClockStore = clock;
+            store.rows.put(BaselineStatus.ENABLED, 1);
+            BaselinePlan old = baseline("d-retry-fence", "p-retry-fence");
+            old.setId(id);
+            doubles.seedDurableRow(old);
+            doubles.visibilityProbe = (probeId, status) -> false;
+            long committed = manager.updateStatusAndGetUpdateTime(id, BaselineStatus.DISABLED);
+            Assertions.assertTrue(committed > 0);
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+            Assertions.assertEquals(BaselineStatus.DISABLED, manager.getBaseline(id).getStatus());
+
+            // The committed row remains unreadable after the shared window has aged out.
+            clock.rows.replaceAll(row -> new MutationClockSimulator.ClockRow(row.watermark(), row.tick(),
+                    row.pending(), System.currentTimeMillis() - OPEN_WINDOW_MAX_AGE_MILLIS - 1000, row.owner()));
+            doubles.byIdReader = ignored -> List.of(old);
+            clock.makeWindowsInvisible(100);
+            int dispatched = store.operations.size();
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                    () -> manager.updateStatus(id, BaselineStatus.DISABLED));
+            Assertions.assertTrue(failure.getMessage().contains("not READABLE"), failure.getMessage());
+            Assertions.assertEquals(dispatched, store.operations.size(), "retry never dispatched a row write");
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+
+            manager.applyRefreshedBaselines(Map.of(id, old));
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+            Assertions.assertTrue(manager.findCandidateBaselines("d-retry-fence", 7L).isEmpty());
+            BaselinePlan visible = old.copyPersistedScalars();
+            visible.setStatus(BaselineStatus.DISABLED);
+            visible.setUpdateTime(committed);
+            doubles.byIdReader = ignored -> List.of(visible);
+            manager.applyRefreshedBaselines(Map.of(id, visible));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+        } finally {
+            doubles.byIdReader = null;
+            doubles.mutationClockStore = null;
+            doubles.statusProtocolStore = null;
+            doubles.visibilityProbe = null;
+            BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
     /**
      * Round-54 #3 (reader side): the MATCHES branch of a status ALTER must not accept a
      * matching durable read while ANOTHER master's row statement is in flight. Master A's

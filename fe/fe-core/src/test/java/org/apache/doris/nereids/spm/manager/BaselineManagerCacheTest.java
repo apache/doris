@@ -41,6 +41,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
 
 /**
  * The matching-path row cache (round-59 refactor):
@@ -294,6 +295,59 @@ public class BaselineManagerCacheTest {
         manager.refreshFromInternalTable();
         Assertions.assertEquals(1, manager.findCandidateBaselines("first", 11L).size());
         Assertions.assertEquals(1, manager.findCandidateBaselines("second", 12L).size());
+    }
+
+    @Test
+    public void testCloudVersionMismatchDoesNotWaitForSnapshotPublicationLock() throws Exception {
+        enableCloudFixture();
+        AtomicLong version = new AtomicLong(1);
+        store.cloudVersionReader = () -> Map.of(1L, version.get(), 2L, 1L, 3L, 1L);
+        BaselinePlan hot = cloudRow(101L, "hot", 11L, BaselineStatus.ENABLED);
+        BaselinePlan cold = cloudRow(102L, "cold", 12L, BaselineStatus.ENABLED);
+        Map<Long, BaselinePlan> snapshot = Map.of(101L, hot, 102L, cold);
+        store.snapshotReader = () -> snapshot;
+        store.byHashReader = hash -> List.of(hot);
+        BaselineManagerTestAccess.prepareLoad(manager);
+        manager.loadFromInternalTable();
+        Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L).size());
+
+        for (boolean publishNewer : List.of(false, true)) {
+            CountDownLatch readStarted = new CountDownLatch(1);
+            CountDownLatch finishRead = new CountDownLatch(1);
+            store.byHashReader = hash -> {
+                readStarted.countDown();
+                awaitLatch(finishRead);
+                return List.of(cold);
+            };
+            FutureTask<List<BaselinePlan>> lookup = new FutureTask<>(
+                    () -> manager.findCandidateBaselines("cold", 12L, System.currentTimeMillis() + 10000));
+            Thread reader = new Thread(lookup, "spm-cloud-mismatch");
+            reader.start();
+            Lock publication = BaselineManagerTestAccess.stateWriteLock(manager);
+            try {
+                Assertions.assertTrue(readStarted.await(5, TimeUnit.SECONDS));
+                publication.lock();
+                try {
+                    version.incrementAndGet();
+                    if (publishNewer) {
+                        manager.applyRefreshedBaselines(snapshot);
+                    }
+                    finishRead.countDown();
+                    Assertions.assertTrue(lookup.get(2, TimeUnit.SECONDS).isEmpty(),
+                            "the error path must not wait for the held publication lock");
+                    Assertions.assertEquals(publishNewer, manager.hasBaselines(),
+                            "only the generation that observed the conflict is suspended");
+                } finally {
+                    publication.unlock();
+                }
+            } finally {
+                finishRead.countDown();
+                reader.join(10000);
+            }
+            store.byHashReader = hash -> hash == 11L ? List.of(hot) : List.of(cold);
+            manager.refreshFromInternalTable();
+            Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L).size());
+        }
     }
 
     @Test

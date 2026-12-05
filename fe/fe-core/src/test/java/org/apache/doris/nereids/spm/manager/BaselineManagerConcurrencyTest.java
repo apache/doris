@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -4940,6 +4941,44 @@ public class BaselineManagerConcurrencyTest {
         } finally {
             gateway.forwardedDdlSync = null;
             doubles.snapshotReader = null;
+            BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
+    @Test
+    public void testDelayedAlterReplyAfterConfirmedDropUsesDurableTombstone() {
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        doubles.durableOverride = true;
+        BaselinePlan other = withId(baseline("other-after-drop", "select 2"), 8L);
+        BaselineTestDoubles.IdAllocatorStore tombstones = Mockito.mock(BaselineTestDoubles.IdAllocatorStore.class);
+        doubles.idAllocatorStore = tombstones;
+        doubles.snapshotReader = () -> Map.of(8L, other);
+        Mockito.when(tombstones.droppedMarkers()).thenReturn(List.of("7||0"));
+        try {
+            manager.refreshAfterForwardedDdl(null, BaselineManager.ForwardedDdlExpectation.absent(7L));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            Assertions.assertDoesNotThrow(() -> manager.refreshAfterForwardedDdl(null,
+                    BaselineManager.ForwardedDdlExpectation.status(7L, BaselineStatus.DISABLED, 2000L)));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            Assertions.assertNotNull(manager.getBaseline(8L), "unrelated cached rows stay published");
+
+            // A failed callback can still install a fence. Mere absence cannot settle it.
+            Mockito.when(tombstones.droppedMarkers()).thenReturn(List.of());
+            gateway.forwardedDdlSync = () -> {
+                throw new IllegalStateException("journal sync failed");
+            };
+            Assertions.assertThrows(IllegalStateException.class, () -> manager.refreshAfterForwardedDdl(null,
+                    BaselineManager.ForwardedDdlExpectation.status(7L, BaselineStatus.DISABLED, 2000L)));
+            manager.applyRefreshedBaselines(Map.of(8L, other));
+            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+            Mockito.when(tombstones.droppedMarkers()).thenReturn(List.of("7||0"));
+            manager.applyRefreshedBaselines(Map.of(8L, other));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, 7L));
+        } finally {
+            gateway.forwardedDdlSync = null;
+            doubles.snapshotReader = null;
+            doubles.idAllocatorStore = null;
             BaselineManagerTestAccess.clear(manager);
         }
     }

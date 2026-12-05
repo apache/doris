@@ -74,6 +74,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
@@ -1012,9 +1013,6 @@ public class BaselineManager {
      *  the store's reset.
      */
     private volatile boolean loaded = false;
-    // A failed Cloud consistency read may have observed a newer durable state.
-    // Only publication of a complete stable snapshot can resume GLOBAL replay.
-    private volatile boolean cloudReplaySuspended;
 
     /**
      * Coalesces the internal-table loads: at most ONE read may be in flight. The query
@@ -1048,14 +1046,6 @@ public class BaselineManager {
      * own monitor.
      */
     private final Object writerLock = new Object();
-
-    /**
-     * Monotonic version of the in-memory state, bumped by every local mutation (create /
-     * drop / status change / load) and by every accepted refresh, including content-equal snapshots. The periodic
-     * refresh compares it to skip a table snapshot whose read overlapped another publication
-     * (see refreshFromInternalTable). Guarded by stateLock.
-     */
-    private long stateVersion = 0;
 
     /**
      * The largest id observed by an initial load or local row publication. A larger durable watermark requires
@@ -1188,13 +1178,15 @@ public class BaselineManager {
     }
 
     /**
-     * Advances when a snapshot is published, the store is invalidated, or forwarded DDL requires a fresh read.
-     * A read that started before any of these events must not overwrite the newer state. Snapshot publication
-     * advances it under stateLock; invalidation and forwarded-DDL fencing advance it under writerLock. Cold
-     * hash reads capture it with their hash epoch under stateLock and validate both before caching. Content
-     * signatures can collide, so even a snapshot with equal signatures advances this generation.
+     * Generation fences overlapping reads; version tracks local mutations and accepted
+     * snapshots. Keep both with the Cloud suspension bit in one atomic state so a
+     * foreground consistency failure can fence replay without waiting on publication.
+     * Only publishing a complete stable snapshot clears suspension.
      */
-    private final AtomicLong storeGeneration = new AtomicLong();
+    private record StoreEpoch(long generation, long version, boolean suspended) {
+    }
+
+    private final AtomicReference<StoreEpoch> storeEpoch = new AtomicReference<>(new StoreEpoch(0, 0, false));
 
     // A confirmed management read can itself settle fences and advance stateVersion / storeGeneration.
     // Only an authoritative invalidation (e.g. promotion) supersedes that reader under writerLock.
@@ -2438,7 +2430,7 @@ public class BaselineManager {
         try {
             maxPersistedIdSeen = Math.max(maxPersistedIdSeen, plan.getId());
             publishHash(plan.getBindSqlHash());
-            stateVersion++;
+            advanceStateVersion();
         } finally {
             stateLock.writeLock().unlock();
         }
@@ -2641,7 +2633,7 @@ public class BaselineManager {
         if (hash != 0 && !durableHashReadAvailable() && !baselineCache.hasHash(hash)) {
             dropHash(hash);
         }
-        stateVersion++;
+        advanceStateVersion();
     }
 
     /**
@@ -3045,7 +3037,7 @@ public class BaselineManager {
                 baselineCache.insertOrCreate(winner.getBindSqlHash(), winner);
             }
             publishHash(winner.getBindSqlHash());
-            stateVersion++;
+            advanceStateVersion();
             LOG.info("SPM adopted durable baseline {} into the cache after a promotion"
                     + " cache miss", id);
             return winner;
@@ -3327,6 +3319,7 @@ public class BaselineManager {
             // replaces / removes the entry.
             boolean insertWritten;
             PendingMutationFence dispatchFence = null;
+            PendingMutationFence priorFence = null;
             try {
                 assertLeaderForWrite();
                 // FENCE FROM DISPATCH: the statement may commit from the moment it is sent,
@@ -3338,7 +3331,7 @@ public class BaselineManager {
                 // replaces / removes the entry.
                 dispatchFence = new PendingMutationFence(status,
                         System.currentTimeMillis(), newUpdateTime);
-                pendingMutationFences.put(id, dispatchFence);
+                priorFence = pendingMutationFences.put(id, dispatchFence);
                 insertWritten = persistTransitionInsert(durablePlan, previousStatus,
                         newestStoredMicros);
             } catch (MutationWindowUnavailableException e) {
@@ -3347,7 +3340,13 @@ public class BaselineManager {
                 // outcome to reconcile, and no fence may be kept for a statement that never
                 // ran - recording one would mask the id for the fence's whole bound.
                 if (dispatchFence != null) {
-                    pendingMutationFences.remove(id, dispatchFence);
+                    if (priorFence == null) {
+                        pendingMutationFences.remove(id, dispatchFence);
+                    } else {
+                        // A previously committed status may still be unreadable. The
+                        // failed retry must not remove that earlier publication barrier.
+                        pendingMutationFences.replace(id, dispatchFence, priorFence);
+                    }
                 }
                 throw e;
             } catch (UnconfirmedVisibleException e) {
@@ -3484,7 +3483,7 @@ public class BaselineManager {
             }
             plan.setStatus(status);
             plan.setUpdateTime(updateTime);
-            stateVersion++;
+            advanceStateVersion();
             // The flip changed the rows BEHIND this hash without changing the key set:
             // advance the epoch so a matching-path cache-miss read that started before
             // this point cannot publish its pre-flip rows over the completed state.
@@ -3993,14 +3992,14 @@ public class BaselineManager {
     public List<BaselinePlan> findCandidateBaselines(String digest, long hash,
             long deadlineMillis) {
         ensureLoaded();
-        if (cloudReplaySuspended || !knownHashes.containsKey(hash)) {
+        if (storeEpoch.get().suspended || !knownHashes.containsKey(hash)) {
             return List.of();
         }
         // digest filter + priority ordering happen on a snapshot of the rows: the cached
         // objects are immutable for matching purposes except a status flip, which races as
         // harmlessly as an ALTER landing right after the read
         List<BaselinePlan> rows = completeRowsForHash(hash, deadlineMillis);
-        if (cloudReplaySuspended) {
+        if (storeEpoch.get().suspended) {
             return List.of();
         }
         return rows.stream()
@@ -4055,7 +4054,7 @@ public class BaselineManager {
         }
         try {
             seqBefore = knownHashes.get(hash);
-            generationBefore = storeGeneration.get();
+            generationBefore = storeEpoch.get().generation;
         } finally {
             stateLock.readLock().unlock();
         }
@@ -4098,8 +4097,8 @@ public class BaselineManager {
                 return List.of();
             }
             try {
-                if (System.currentTimeMillis() >= deadlineMillis || cloudReplaySuspended
-                        || storeGeneration.get() != generationBefore
+                if (System.currentTimeMillis() >= deadlineMillis || storeEpoch.get().suspended
+                        || storeEpoch.get().generation != generationBefore
                         || !Objects.equals(seqBefore, knownHashes.get(hash))) {
                     // A snapshot or mutation superseded the read. Discard it from both the cache and result.
                     return List.of();
@@ -4189,7 +4188,7 @@ public class BaselineManager {
      */
     public boolean hasBaselines() {
         ensureLoaded();
-        return !cloudReplaySuspended && !knownHashes.isEmpty();
+        return !storeEpoch.get().suspended && !knownHashes.isEmpty();
     }
 
     /**
@@ -4244,7 +4243,7 @@ public class BaselineManager {
             // Fence: a snapshot whose READ started before this point may predate the
             // master's committed DDL, so it must never publish after this method
             // returns (the generation check discards the in-flight load instead).
-            storeGeneration.incrementAndGet();
+            advanceStoreGeneration();
             long epochAtRead = invalidationEpoch;
             syncJournalWithMaster(ConnectContext.get());
             final Map<Long, BaselinePlan> snapshot;
@@ -4369,19 +4368,22 @@ public class BaselineManager {
         }
     }
 
+    void advanceStoreGeneration() {
+        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation + 1, epoch.version, epoch.suspended));
+    }
+
+    void advanceStateVersion() {
+        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation, epoch.version + 1, epoch.suspended));
+    }
+
+    private void publishStoreSnapshot() {
+        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation + 1, epoch.version + 1, false));
+    }
+
     private void suspendCloudReplay(long generationAtRead) {
-        if (!persistence.usesCloudVersions()) {
-            return;
-        }
-        stateLock.writeLock().lock();
-        try {
-            if (storeGeneration.get() == generationAtRead && !cloudReplaySuspended) {
-                cloudReplaySuspended = true;
-                stateVersion++;
-                storeGeneration.incrementAndGet();
-            }
-        } finally {
-            stateLock.writeLock().unlock();
+        if (persistence.usesCloudVersions()) {
+            storeEpoch.updateAndGet(epoch -> epoch.generation == generationAtRead && !epoch.suspended
+                    ? new StoreEpoch(epoch.generation + 1, epoch.version + 1, true) : epoch);
         }
     }
 
@@ -4468,14 +4470,15 @@ public class BaselineManager {
             // that lands while this snapshot is being read makes the snapshot stale (it
             // may still contain rows deleted by a DROP that completed in between), so the
             // publication below must be rejected instead of resurrecting them.
-            final long generationAtRead = storeGeneration.get();
+            final StoreEpoch epoch = storeEpoch.get();
+            final long generationAtRead = epoch.generation;
             // Also capture the LOCAL mutation version: a CREATE / ALTER / DROP that passed
             // its own load check while this snapshot was being read has already inserted
             // durably AND published into the maps. The snapshot PREDATES that row, so
             // publishing it would erase the local entry (the durable write stays; the
             // baseline would be invisible on this FE until the next refresh). Keep
             // loaded=false so the next access loads a snapshot that contains it.
-            final long versionAtRead = getStateVersion();
+            final long versionAtRead = epoch.version;
             final RawRefreshSnapshot raw;
             try {
                 raw = readRawRefreshSnapshot();
@@ -4486,7 +4489,7 @@ public class BaselineManager {
                 return null;
             }
             synchronized (writerLock) {
-                if (loaded || storeGeneration.get() != generationAtRead || getStateVersion() != versionAtRead) {
+                if (loaded || storeEpoch.get().generation != generationAtRead || getStateVersion() != versionAtRead) {
                     return null;
                 }
                 final Map<Long, BaselinePlan> snapshot;
@@ -4512,7 +4515,7 @@ public class BaselineManager {
                     if (loaded) {
                         return null; // a concurrent load won the race
                     }
-                    if (storeGeneration.get() != generationAtRead) {
+                    if (storeEpoch.get().generation != generationAtRead) {
                         // an invalidation superseded this snapshot (e.g. a DROP committed
                         // while the read was in flight); keep loaded=false so the next access
                         // retries against the CURRENT table content
@@ -4520,7 +4523,7 @@ public class BaselineManager {
                                 + " snapshot was being read (will retry)");
                         return null;
                     }
-                    if (stateVersion != versionAtRead) {
+                    if (storeEpoch.get().version != versionAtRead) {
                         // a local mutation (CREATE / DROP / ALTER, or a merged refresh)
                         // published while the snapshot was being read: the snapshot predates it
                         LOG.warn("SPM baseline load discarded: a local mutation published while the"
@@ -4698,9 +4701,7 @@ public class BaselineManager {
         if (maxId >= idGenerator.get()) {
             idGenerator.set(maxId + 1);
         }
-        stateVersion++;
-        storeGeneration.incrementAndGet();
-        cloudReplaySuspended = false;
+        publishStoreSnapshot();
         LOG.info("SPM loaded {} baselines from internal table", loadedPlans.size());
         return loadedPlans;
     }
@@ -4730,13 +4731,14 @@ public class BaselineManager {
             if (!loaded) {
                 return; // raced with a concurrent load / reload: retry next cycle
             }
-            versionAtRead = stateVersion;
+            StoreEpoch epoch = storeEpoch.get();
+            versionAtRead = epoch.version;
             // Capture the store GENERATION as well (see readAndPublishPossessingLoadSlot):
             // a promotion reload / invalidation that lands while the snapshot is being read
             // makes it stale - it may still contain rows deleted by a DROP that completed in
             // between - so the publication below must be rejected instead of resurrecting
             // them. The read is retried against the CURRENT table content next cycle.
-            generationAtRead = storeGeneration.get();
+            generationAtRead = epoch.generation;
         } finally {
             stateLock.readLock().unlock();
         }
@@ -4760,7 +4762,7 @@ public class BaselineManager {
             if (!loaded) {
                 return; // a concurrent reload unpublished the store: retry next cycle
             }
-            if (storeGeneration.get() != generationAtRead || getStateVersion() != versionAtRead) {
+            if (storeEpoch.get().generation != generationAtRead || getStateVersion() != versionAtRead) {
                 LOG.debug("SPM baseline refresh skipped: the store changed while reading");
                 return;
             }
@@ -5192,7 +5194,7 @@ public class BaselineManager {
             // Fence: no snapshot whose READ started before this point may publish. An
             // older background load holding the slot will be discarded by the generation
             // check instead of resurrecting pre-DDL content after this method returns.
-            storeGeneration.incrementAndGet();
+            advanceStoreGeneration();
             long epochAtRead = invalidationEpoch;
             // Follower-lag fence: the generation check only rejects overlapping LOCAL
             // reads. A forwarded global DDL (FORWARD_NO_SYNC) has no journal wait of its
@@ -5223,8 +5225,13 @@ public class BaselineManager {
             // directly even on a cold cache, since a background load can need writerLock.
             for (int attempt = 0; ; attempt++) {
                 final Map<Long, BaselinePlan> snapshot;
+                final boolean terminalDrop;
                 try {
                     snapshot = readPersistedSnapshot(epochAtRead);
+                    terminalDrop = expected != null && expected.getStatus() != null
+                            && !snapshot.containsKey(expected.getId())
+                            && readDroppedIdentitiesDurable(Set.of(expected.getId()))
+                                    .contains(droppedIdKey(expected.getId()));
                 } catch (Throwable t) {
                     // Never pretend the local cache reflects the committed DDL: fence the
                     // (possibly pre-DDL) published rows out and surface a retryable failure.
@@ -5233,14 +5240,18 @@ public class BaselineManager {
                     throw new IllegalStateException("SPM baseline cache cannot be confirmed after"
                             + " the forwarded DDL (please retry later): " + t.getMessage(), t);
                 }
-                if (expected == null || expected.isSatisfiedBy(snapshot)) {
+                if (expected == null || expected.isSatisfiedBy(snapshot) || terminalDrop) {
                     // Resolve fences against the actual snapshot, not the order in which
                     // forwarded callbacks arrived. A newer committed write may still be invisible.
                     // Merge a confirmed DROP as an absence expectation too: that terminal
                     // outcome supersedes any older status fence, which cannot be satisfied
                     // by an absent row on its own.
                     if (expected != null && pendingMutationFences.containsKey(expected.getId())) {
-                        recordForwardedDdlFence(expected);
+                        if (terminalDrop) {
+                            recordConfirmedMutationFence(expected.getId(), null, 0L);
+                        } else {
+                            recordForwardedDdlFence(expected);
+                        }
                     }
                     applyRefreshedBaselines(snapshot, true, epochAtRead);
                     return;
@@ -5314,7 +5325,7 @@ public class BaselineManager {
             Set<Long> fenced = resolvePendingMutationFences(persisted);
             stateLock.writeLock().lock();
             try {
-                if (stateVersion != versionAtRead) {
+                if (storeEpoch.get().version != versionAtRead) {
                     return false;
                 }
                 applyRefreshedBaselinesLocked(persisted, fenced);
@@ -5334,7 +5345,7 @@ public class BaselineManager {
     public long getStateVersion() {
         stateLock.readLock().lock();
         try {
-            return stateVersion;
+            return storeEpoch.get().version;
         } finally {
             stateLock.readLock().unlock();
         }
@@ -5585,9 +5596,7 @@ public class BaselineManager {
         if (maxId >= idGenerator.get()) {
             idGenerator.set(maxId + 1);
         }
-        stateVersion++;
-        storeGeneration.incrementAndGet();
-        cloudReplaySuspended = false;
+        publishStoreSnapshot();
         if (added > 0 || removed > 0 || !applied.changedHashes.isEmpty()) {
             LOG.info("SPM baseline refresh applied: added={}, removed={}, changedHashes={},"
                     + " cacheRowsChanged={}, knownHashes={}", added, removed,
@@ -5825,6 +5834,15 @@ public class BaselineManager {
             resolveHeldMutationWindows(persisted);
             return Collections.emptySet();
         }
+        Set<Long> missingStatusIds = new HashSet<>();
+        for (Map.Entry<Long, PendingMutationFence> entry : pendingMutationFences.entrySet()) {
+            if (entry.getValue().expectedStatus != null && !persisted.containsKey(entry.getKey())) {
+                missingStatusIds.add(entry.getKey());
+            }
+        }
+        // Absence alone does not prove an ALTER, but an id-scoped durable DROP
+        // is terminal, including when the older ALTER callback arrives last.
+        Set<String> dropped = readDroppedIdentitiesDurable(missingStatusIds);
         Set<Long> masked = new HashSet<>();
         long now = System.currentTimeMillis();
         for (Map.Entry<Long, PendingMutationFence> entry : pendingMutationFences.entrySet()) {
@@ -5839,7 +5857,8 @@ public class BaselineManager {
                 }
                 continue;
             }
-            if (fence.isSatisfiedBy(row)) {
+            if (fence.isSatisfiedBy(row)
+                    || (row == null && fence.expectedStatus != null && dropped.contains(droppedIdKey(id)))) {
                 retireMutationFence(id, fence);
                 continue;
             }
@@ -5871,7 +5890,7 @@ public class BaselineManager {
             // The fence is keyed by ID, not hash. Invalidate all outstanding cold loads,
             // even if the cached row was evicted or its hash is unknown. The current
             // confirming snapshot can still apply using its original stateVersion.
-            storeGeneration.incrementAndGet();
+            advanceStoreGeneration();
             pendingMutationFences.remove(id, fence);
         } finally {
             stateLock.writeLock().unlock();
@@ -5899,7 +5918,7 @@ public class BaselineManager {
                 // Evict and invalidate its publication BEFORE exposing the absence of the fence.
                 removeCachedBaselineLocked(confirmed.droppedIdentity);
                 // The ID-scoped tombstone also covers another incarnation with a different hash.
-                storeGeneration.incrementAndGet();
+                advanceStoreGeneration();
                 pendingMutationFences.remove(id, confirmed);
             } finally {
                 stateLock.writeLock().unlock();
@@ -7797,7 +7816,7 @@ public class BaselineManager {
     }
 
     private Map<Long, BaselinePlan> readPersistedSnapshot(long epochAtRead) throws Exception {
-        long generationAtRead = storeGeneration.get();
+        long generationAtRead = storeEpoch.get().generation;
         try {
             checkSnapshotEpoch(epochAtRead);
             RawRefreshSnapshot raw = readRawRefreshSnapshot();
@@ -8571,14 +8590,14 @@ public class BaselineManager {
         stateLock.writeLock().lock();
         try {
             // Snapshot readers validate their epoch before repair and again before publication.
-            storeGeneration.incrementAndGet();
+            advanceStoreGeneration();
             invalidationEpoch++;
             loaded = false;
             knownHashes = new ConcurrentHashMap<>();
             knownHashSignatures = new ConcurrentHashMap<>();
             baselineCache.clear();
             // Keep pending-create identities: they describe durable writes not yet visible.
-            stateVersion++;
+            advanceStateVersion();
         } finally {
             stateLock.writeLock().unlock();
         }

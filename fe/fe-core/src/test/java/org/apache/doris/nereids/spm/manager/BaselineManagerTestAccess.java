@@ -146,7 +146,7 @@ public final class BaselineManagerTestAccess {
             set(manager, "knownHashes", new ConcurrentHashMap<Long, Long>());
             clearRowCache(manager);
             set(manager, "maxPersistedIdSeen", 0L);
-            set(manager, "stateVersion", ((Number) get(manager, "stateVersion")).longValue() + 1);
+            manager.advanceStateVersion();
         } finally {
             lock.writeLock().unlock();
         }
@@ -170,6 +170,11 @@ public final class BaselineManagerTestAccess {
         set(manager, "persistToTable", true);
     }
 
+    /** Publication lock held by a refresh while merging a complete snapshot. */
+    public static ReentrantReadWriteLock.WriteLock stateWriteLock(BaselineManager manager) {
+        return ((ReentrantReadWriteLock) get(manager, "stateLock")).writeLock();
+    }
+
     /** The monitor that serializes the durable WRITERS (see refreshFromInternalTable). */
     public static Object writerLock(BaselineManager manager) {
         return get(manager, "writerLock");
@@ -180,7 +185,7 @@ public final class BaselineManagerTestAccess {
      * fence): a snapshot whose read started before it must be discarded.
      */
     public static void bumpStoreGeneration(BaselineManager manager) {
-        ((AtomicLong) get(manager, "storeGeneration")).incrementAndGet();
+        manager.advanceStoreGeneration();
     }
 
     /** Unloads the published maps without touching the table (mirror of prepareLoadForTest). */
@@ -191,7 +196,7 @@ public final class BaselineManagerTestAccess {
             set(manager, "loaded", false);
             set(manager, "knownHashes", new ConcurrentHashMap<Long, Long>());
             clearRowCache(manager);
-            set(manager, "stateVersion", ((Number) get(manager, "stateVersion")).longValue() + 1);
+            manager.advanceStateVersion();
         } finally {
             lock.writeLock().unlock();
         }
