@@ -33,6 +33,12 @@ struct IndexQueryContext {
 
     size_t query_limit = 0;
     bool is_asc = false;
+
+    // The rows the scan still holds when a SEARCH that is a whole filtering conjunct is
+    // evaluated. SegmentIterator sets it around that evaluation only. An unscored SEARCH then
+    // collects its root within these rows, and the conjunct's result is read only within them,
+    // so such a result is partial and never goes into the query cache.
+    const roaring::Roaring* search_root_candidates = nullptr;
 };
 using IndexQueryContextPtr = std::shared_ptr<IndexQueryContext>;
 
