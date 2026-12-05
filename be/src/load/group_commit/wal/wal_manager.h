@@ -22,17 +22,21 @@
 #include <gen_cpp/HeartbeatService_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 
 #include "common/config.h"
+#include "io/fs/path.h"
 #include "load/group_commit/wal/wal_dirs_info.h"
 #include "load/group_commit/wal/wal_table.h"
 #include "load/group_commit/wal/wal_writer.h"
@@ -73,6 +77,7 @@ public:
     Status create_wal_path(int64_t db_id, int64_t table_id, int64_t wal_id,
                            const std::string& label, std::string& base_path, uint32_t wal_version);
     Status get_wal_path(int64_t wal_id, std::string& wal_path);
+    void discard_wal_path(int64_t wal_id);
     Status delete_wal(int64_t table_id, int64_t wal_id);
     Status rename_to_tmp_path(const std::string wal, int64_t table_id, int64_t wal_id);
     Status add_recover_wal(int64_t db_id, int64_t table_id, int64_t wal_id, std::string wal);
@@ -107,6 +112,9 @@ private:
     Status _init_wal_dirs_info();
     Status _update_wal_dir_info_thread();
 
+    // Create the database and table directories as needed and persist both entries beneath the WAL root.
+    Status _sync_wal_parent_dir(const io::Path& table_dir);
+
     // scan all wal files under storage path
     Status _scan_wals(const std::string& wal_path, std::vector<ScanWalInfo>& res);
     // use a background thread to do replay task
@@ -127,6 +135,7 @@ private:
 
     // wal back pressure
     std::vector<std::string> _wal_dirs;
+    const bool _use_default_wal_dirs;
     std::shared_ptr<Thread> _update_wal_dirs_info_thread;
     std::unique_ptr<WalDirsInfo> _wal_dirs_info;
 
@@ -136,6 +145,15 @@ private:
 
     std::shared_mutex _table_lock;
     std::map<int64_t, std::shared_ptr<WalTable>> _table_map;
+
+    struct WalDirectorySlot {
+        std::mutex mutex;
+        io::Path synced_dir;
+    };
+    // Keep each level separate so a table never evicts its own database.
+    using WalDirectoryCache = std::array<WalDirectorySlot, 128>;
+    WalDirectoryCache _wal_db_directories;
+    WalDirectoryCache _wal_table_directories;
 
     std::shared_mutex _wal_path_lock;
     std::unordered_map<int64_t, std::string> _wal_path_map;

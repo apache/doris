@@ -60,6 +60,7 @@ private:
     Status _add_blocks(RuntimeState* state, bool is_blocks_contain_all_load_data);
     size_t _calculate_estimated_wal_bytes(bool is_blocks_contain_all_load_data);
     void _remove_estimated_wal_bytes();
+    Status _finish_load(const UniqueId& load_id);
     Status _initialize_load_queue();
 
     VExprContextSPtrs _output_vexpr_ctxs;
@@ -82,6 +83,8 @@ private:
     Bitmap _filter_bitmap;
     int64_t _table_id;
     std::shared_ptr<Dependency> _finish_dependency;
+    size_t _load_wal_end_offset = 0;
+    std::shared_ptr<WalSyncWaiter> _wal_sync_waiter;
     std::shared_ptr<Dependency> _create_plan_dependency = nullptr;
     std::shared_ptr<Dependency> _put_block_dependency = nullptr;
 

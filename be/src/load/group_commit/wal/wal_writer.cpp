@@ -91,9 +91,20 @@ Status WalWriter::init(const io::FileSystemSPtr& fs) {
     if (!exists) {
         RETURN_IF_ERROR(fs->create_directory(parent_path));
     }
-    RETURN_IF_ERROR(fs->create_file(_file_name, &_file_writer));
+    const io::FileWriterOptions opts {.sync_parent_on_create = true};
+    RETURN_IF_ERROR(fs->create_file(_file_name, &_file_writer, &opts));
     LOG(INFO) << "create wal " << _file_name;
     return Status::OK();
+}
+
+size_t WalWriter::bytes_appended() const {
+    return _file_writer->bytes_appended();
+}
+
+Status WalWriter::sync() {
+    DBUG_EXECUTE_IF("WalWriter.sync.fail",
+                    { return Status::IOError("injected WAL sync failure"); });
+    return _file_writer->sync();
 }
 
 Status WalWriter::finalize() {

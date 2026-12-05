@@ -22,9 +22,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <future>
+#include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <thread>
@@ -52,7 +55,13 @@ struct BlockData {
     size_t block_bytes;
 };
 
-class LoadBlockQueue {
+// Written before the finish dependency is signalled and read under the queue mutex.
+struct WalSyncWaiter {
+    std::shared_ptr<Dependency> finish_dep;
+    std::optional<Status> result;
+};
+
+class LoadBlockQueue : public std::enable_shared_from_this<LoadBlockQueue> {
 public:
     LoadBlockQueue(const UniqueId& load_instance_id, std::string& label, int64_t txn_id,
                    int64_t schema_version, int64_t index_size,
@@ -72,12 +81,14 @@ public:
               _all_block_queues_bytes(all_block_queues_bytes) {};
 
     Status add_block(RuntimeState* runtime_state, std::shared_ptr<Block> block, bool write_wal,
-                     UniqueId& load_id);
+                     UniqueId& load_id, size_t* load_wal_end_offset = nullptr);
     Status get_block(RuntimeState* runtime_state, Block* block, bool* find_block, bool* eos,
                      std::shared_ptr<Dependency> get_block_dep);
     bool contain_load_id(const UniqueId& load_id);
     Status add_load_id(const UniqueId& load_id, const std::shared_ptr<Dependency> put_block_dep);
     Status remove_load_id(const UniqueId& load_id);
+    Status finish_wal_load(const UniqueId& load_id, size_t target,
+                           std::shared_ptr<WalSyncWaiter> waiter, GroupCommitMgr& mgr);
     void cancel(const Status& st);
     bool need_commit() const { return _need_commit.load(); }
 
@@ -128,14 +139,28 @@ private:
     void _cancel_without_lock(const Status& st);
     std::string _get_load_ids();
 
-    // the set of load ids of all blocks in this queue
-    std::map<UniqueId, std::shared_ptr<Dependency>> _load_ids_to_write_dep;
+    std::map<UniqueId, std::shared_ptr<Dependency>> _registered_loads;
     std::vector<std::shared_ptr<Dependency>> _read_deps;
     std::list<BlockData> _block_queue;
 
     // wal
     std::string _wal_base_path;
     std::shared_ptr<VWalWriter> _v_wal_writer;
+
+    struct PendingWalAck {
+        size_t end_offset;
+        std::shared_ptr<WalSyncWaiter> waiter;
+    };
+    std::list<PendingWalAck> _pending_wal_acks;
+    size_t _wal_header_end = 0;
+    size_t _wal_appended_offset = 0;
+    size_t _wal_synced_offset = 0;
+    bool _wal_sync_in_progress = false;
+    bool _wal_closing = false;
+    std::condition_variable _wal_sync_cv;
+    void _run_wal_sync();
+    void _complete_wal_acks(const Status& wal_status);
+    Status _remove_load_id_without_lock(const UniqueId& load_id);
 
     // commit
     std::atomic<bool> _need_commit = false;
@@ -215,6 +240,7 @@ public:
     virtual ~GroupCommitMgr();
 
     void stop();
+    Status submit_wal_sync(std::function<void()> task);
 
     // used when init group_commit_scan_node
     Status get_load_block_queue(int64_t table_id, const TUniqueId& instance_id,
@@ -239,6 +265,7 @@ private:
 
     ExecEnv* _exec_env = nullptr;
     std::unique_ptr<doris::ThreadPool> _thread_pool;
+    std::unique_ptr<ThreadPool> _wal_sync_pool;
     // memory consumption of all tables' load block queues, used for memory back pressure.
     std::shared_ptr<std::atomic_size_t> _all_block_queues_bytes;
 

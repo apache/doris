@@ -81,6 +81,10 @@ Status VWalWriter::write_wal(Block* block) {
     return Status::OK();
 }
 
+Status VWalWriter::sync() {
+    return _wal_writer->sync();
+}
+
 Status VWalWriter::close() {
     if (config::group_commit_wait_replay_wal_finish) {
         std::string wal_path;
