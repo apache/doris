@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.analysis.MatchPredicate.Operator;
 import org.apache.doris.analysis.SetType;
+import org.apache.doris.catalog.ColumnNames;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.DdlException;
@@ -130,6 +131,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -1187,7 +1189,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             return binding;
         }
         List<Expression> extractSlots = Utils.filterImmutableList(candidates, bound ->
-                bound instanceof Slot && unboundSlot.getNameParts().size() == ((Slot) bound).getQualifier().size() + 1
+                bound instanceof Slot && isQualifiedExactly(unboundSlot.getNameParts().size(), (Slot) bound)
         );
         // we should return origin candidates slots if extract slots is empty,
         // and then throw an ambiguous exception
@@ -1523,45 +1525,66 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         return namePartSize <= boundSlot.getQualifier().size() + 1;
     }
 
-    private List<Slot> bindSingleSlotByName(String name, Scope scope) {
-        int namePartSize = 1;
-        Builder<Slot> usedSlots = ImmutableList.builderWithExpectedSize(1);
-        for (Slot boundSlot : scope.findSlotIgnoreCase(name, false)) {
-            if (!shouldBindSlotBy(namePartSize, boundSlot)) {
-                continue;
-            }
+    /**
+     * Binds {@code name}, the last of {@code namePartSize} name parts, to the slots of {@code scope} that
+     * {@code accepts} takes, renamed to the SQL's spelling. Names are told apart as {@link ColumnNames} does, within
+     * one precedence: {@link #bindExactSlotsByThisScope} prefers the slots whose qualifier has exactly as many parts
+     * as the name puts before the column, such as an output alias for a bare name in ORDER BY. When those slots, or
+     * all of them if there are none, include one of the same name, only the slots of the same name are bound, so
+     * {@code Σ} binds a slot {@code σ} but not a slot {@code ς}. Otherwise every slot equal to the name ignoring case
+     * is bound, as every name was before, and the existing precedence picks among them: ORDER BY {@code Σ} still
+     * takes an alias {@code ς} before a column {@code t.Σ}. A name thus binds otherwise only where it took several
+     * slots of one precedence, which was an ambiguity or was left to their order or to the next scope; there it now
+     * takes the one it names.
+     */
+    private static List<Slot> bindSlotsNamed(String name, int namePartSize, Scope scope, boolean all,
+            Predicate<Slot> accepts) {
+        List<Slot> candidates = Utils.filterImmutableList(scope.findSlotIgnoreCase(name, all), accepts);
+        List<Slot> preferred = Utils.filterImmutableList(candidates, slot -> isQualifiedExactly(namePartSize, slot));
+        Predicate<Slot> sameName = slot -> ColumnNames.same(slot.getName(), name);
+        boolean namesPreferredSlot = (preferred.isEmpty() ? candidates : preferred).stream().anyMatch(sameName);
+        return withSqlName(name, namesPreferredSlot ? Utils.filterImmutableList(candidates, sameName) : candidates);
+    }
+
+    /** Whether the qualifier of {@code slot} has as many parts as a name of {@code namePartSize} parts puts first. */
+    private static boolean isQualifiedExactly(int namePartSize, Slot slot) {
+        return namePartSize == slot.getQualifier().size() + 1;
+    }
+
+    private static List<Slot> withSqlName(String name, List<Slot> slots) {
+        Builder<Slot> usedSlots = ImmutableList.builderWithExpectedSize(slots.size());
+        for (Slot boundSlot : slots) {
             // set sql case as alias
             usedSlots.add(boundSlot.withName(name));
         }
         return usedSlots.build();
     }
 
+    private List<Slot> bindSingleSlotByName(String name, Scope scope) {
+        int namePartSize = 1;
+        return bindSlotsNamed(name, namePartSize, scope, false,
+                boundSlot -> shouldBindSlotBy(namePartSize, boundSlot));
+    }
+
     private List<Slot> bindSingleSlotByTable(String table, String name, Scope scope) {
         int namePartSize = 2;
-        Builder<Slot> usedSlots = ImmutableList.builderWithExpectedSize(1);
-        for (Slot boundSlot : scope.findSlotIgnoreCase(name, true)) {
+        return bindSlotsNamed(name, namePartSize, scope, true, boundSlot -> {
             if (!shouldBindSlotBy(namePartSize, boundSlot)) {
-                continue;
+                return false;
             }
             List<String> boundSlotQualifier = boundSlot.getQualifier();
             String boundSlotTable = boundSlotQualifier.get(boundSlotQualifier.size() - 1);
             String catalogName = extractCatalogName(boundSlotQualifier);
             int lctNames = resolveLowerCaseTableNames(catalogName);
-            if (!sameTableName(boundSlotTable, table, lctNames)) {
-                continue;
-            }
-            // set sql case as alias
-            usedSlots.add(boundSlot.withName(name));
-        }
-        return usedSlots.build();
+            return sameTableName(boundSlotTable, table, lctNames);
+        });
     }
 
     private List<Slot> bindSingleSlotByDb(String db, String table, String name, Scope scope) {
         int namePartSize = 3;
-        Builder<Slot> usedSlots = ImmutableList.builderWithExpectedSize(1);
-        for (Slot boundSlot : scope.findSlotIgnoreCase(name, true)) {
+        return bindSlotsNamed(name, namePartSize, scope, true, boundSlot -> {
             if (!shouldBindSlotBy(namePartSize, boundSlot)) {
-                continue;
+                return false;
             }
             List<String> boundSlotQualifier = boundSlot.getQualifier();
             String boundSlotDb = boundSlotQualifier.get(boundSlotQualifier.size() - 2);
@@ -1569,22 +1592,16 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             String catalogName = extractCatalogName(boundSlotQualifier);
             int lctNames = resolveLowerCaseTableNames(catalogName);
             int lcdbNames = resolveLowerCaseDatabaseNames(catalogName);
-            if (!compareDbNameIgnoreClusterName(boundSlotDb, db, lcdbNames)
-                    || !sameTableName(boundSlotTable, table, lctNames)) {
-                continue;
-            }
-            // set sql case as alias
-            usedSlots.add(boundSlot.withName(name));
-        }
-        return usedSlots.build();
+            return compareDbNameIgnoreClusterName(boundSlotDb, db, lcdbNames)
+                    && sameTableName(boundSlotTable, table, lctNames);
+        });
     }
 
     private List<Slot> bindSingleSlotByCatalog(String catalog, String db, String table, String name, Scope scope) {
         int namePartSize = 4;
-        Builder<Slot> usedSlots = ImmutableList.builderWithExpectedSize(1);
-        for (Slot boundSlot : scope.findSlotIgnoreCase(name, true)) {
+        return bindSlotsNamed(name, namePartSize, scope, true, boundSlot -> {
             if (!shouldBindSlotBy(namePartSize, boundSlot)) {
-                continue;
+                return false;
             }
             List<String> boundSlotQualifier = boundSlot.getQualifier();
             String boundSlotCatalog = boundSlotQualifier.get(boundSlotQualifier.size() - 3);
@@ -1593,15 +1610,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             String catalogName = extractCatalogName(boundSlotQualifier);
             int lctNames = resolveLowerCaseTableNames(catalogName);
             int lcdbNames = resolveLowerCaseDatabaseNames(catalogName);
-            if (!boundSlotCatalog.equalsIgnoreCase(catalog)
-                    || !compareDbNameIgnoreClusterName(boundSlotDb, db, lcdbNames)
-                    || !sameTableName(boundSlotTable, table, lctNames)) {
-                continue;
-            }
-            // set sql case as alias
-            usedSlots.add(boundSlot.withName(name));
-        }
-        return usedSlots.build();
+            return boundSlotCatalog.equalsIgnoreCase(catalog)
+                    && compareDbNameIgnoreClusterName(boundSlotDb, db, lcdbNames)
+                    && sameTableName(boundSlotTable, table, lctNames);
+        });
     }
 
     /**compareDbNameIgnoreClusterName.*/
