@@ -1098,24 +1098,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             colocatePersistInfos.add(info);
         }
 
-        // reset the indexes and update the indexes in materialized index meta too.
+        // Secondary index IDs are table-scoped and embedded in inverted index file names/headers in BE.
+        // Keep upstream index IDs unchanged during restore and propagate them to materialized index metas.
         if (this.indexes != null) {
             List<Index> indexes = this.indexes.getIndexes();
-            for (Index idx : indexes) {
-                long newIdxId;
-                if (Config.restore_reset_index_id) {
-                    newIdxId = env.getNextId();
-                } else {
-                    // The index id from the upstream is used, if restore_reset_index_id is not set.
-                    //
-                    // This is because the index id is used as a part of inverted file name/header
-                    // in BE. During restore, the inverted file is copied from the upstream to the
-                    // downstream. If the index id is changed, it might cause the BE to fail to find
-                    // the inverted files.
-                    newIdxId = idx.getIndexId();
-                }
-                idx.setIndexId(newIdxId);
-            }
             for (Map.Entry<Long, MaterializedIndexMeta> entry : indexIdToMeta.entrySet()) {
                 entry.getValue().setIndexes(indexes);
             }
