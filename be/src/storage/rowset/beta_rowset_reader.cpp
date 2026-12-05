@@ -17,26 +17,40 @@
 
 #include "storage/rowset/beta_rowset_reader.h"
 
+#include <gen_cpp/olap_file.pb.h>
 #include <stddef.h>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
+#include "common/config.h"
+#include "common/consts.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/custom_allocator.h"
+#include "core/data_type/primitive_type.h"
+#include "core/data_type/storage_field_type.h"
+#include "core/field.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "storage/changelog.h"
 #include "storage/delete/delete_handler.h"
+#include "storage/field_type.h"
 #include "storage/iterator/vgeneric_iterators.h"
+#include "storage/iterators.h"
+#include "storage/key_coder.h"
 #include "storage/olap_define.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
@@ -46,11 +60,223 @@
 #include "storage/schema.h"
 #include "storage/segment/lazy_init_segment_iterator.h"
 #include "storage/segment/segment.h"
+#include "storage/storage_layout.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 
 namespace doris {
 using namespace ErrorCode;
+
+namespace {
+
+// Bound work for large IN lists: at most 64 range comparisons per candidate segment.
+constexpr size_t MAX_SEGMENT_PRUNING_KEY_RANGES = 64;
+
+using SegmentKeyBuffer = std::basic_string<char, std::char_traits<char>, CustomStdAllocator<char>>;
+
+struct EncodedSegmentKeyRange {
+    std::optional<SegmentKeyBuffer> lower;
+    std::optional<SegmentKeyBuffer> upper;
+    bool include_lower;
+    bool include_upper;
+    bool full_varchar_key;
+};
+
+// Called only after comparable_key has checked the supported types. Unlike std::string,
+// these buffers check and charge the query's limiter, including long VARCHAR IN endpoints.
+void encode_segment_key(const RowCursor& key, SegmentKeyBuffer* bytes) {
+    const auto width = key.schema()->num_read_columns();
+    size_t size = width; // One NULL/normal marker per column.
+    for (uint32_t i = 0; i < width; ++i) {
+        if (!key.field(i).is_null()) {
+            size += key.column(i)->type() == FieldType::OLAP_FIELD_TYPE_VARCHAR
+                            ? key.field(i).get<TYPE_STRING>().size()
+                            : key.column(i)->length();
+        }
+    }
+    bytes->reserve(size);
+    for (uint32_t i = 0; i < width; ++i) {
+        const auto& field = key.field(i);
+        if (field.is_null()) {
+            bytes->push_back(KeyConsts::KEY_NULL_FIRST_MARKER);
+            continue;
+        }
+        bytes->push_back(KeyConsts::KEY_NORMAL_MARKER);
+        switch (key.column(i)->type()) {
+#define ENCODE_INTEGER(FT)                                                         \
+    case FieldType::FT: {                                                          \
+        const auto value = StorageLayout<FieldType::FT>::to_storage(               \
+                field.get<storage_field_type_to_primitive_type(FieldType::FT)>()); \
+        KeyCoderTraits<FieldType::FT>::full_encode_ascending_to(&value, bytes);    \
+        break;                                                                     \
+    }
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_TINYINT)
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_SMALLINT)
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_INT)
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_BIGINT)
+            ENCODE_INTEGER(OLAP_FIELD_TYPE_LARGEINT)
+#undef ENCODE_INTEGER
+        case FieldType::OLAP_FIELD_TYPE_VARCHAR: {
+            const auto& value = field.get<TYPE_STRING>();
+            bytes->append(value.data(), value.size());
+            break;
+        }
+        default:
+            DORIS_CHECK(false) << "Unsupported segment pruning key";
+        }
+    }
+}
+
+// VARCHAR full encoding has no terminator. Only a final physical key column can be
+// compared by length; e.g. ("a", 1) cannot be distinguished from ("a\\x01...", ...).
+std::optional<bool> comparable_key(const RowCursor& key, const TabletSchema& written_schema) {
+    const size_t width = key.schema()->num_read_columns();
+    if (width == 0 || width > written_schema.num_key_columns()) {
+        return std::nullopt;
+    }
+    bool full_varchar_key = false;
+    for (size_t i = 0; i < width; ++i) {
+        const auto& written = written_schema.column(i);
+        const auto* query = key.column(cast_set<uint32_t>(i));
+        // Schema changes may replace a column at the same ordinal or change its encoding.
+        if (!written.is_key() || !query->is_key() || written.unique_id() < 0 ||
+            written.unique_id() != query->unique_id() || written.type() != query->type() ||
+            written.length() != query->length() || written.is_nullable() != query->is_nullable()) {
+            return std::nullopt;
+        }
+        switch (written.type()) {
+        case FieldType::OLAP_FIELD_TYPE_TINYINT:
+        case FieldType::OLAP_FIELD_TYPE_SMALLINT:
+        case FieldType::OLAP_FIELD_TYPE_INT:
+        case FieldType::OLAP_FIELD_TYPE_BIGINT:
+        case FieldType::OLAP_FIELD_TYPE_LARGEINT:
+            break;
+        case FieldType::OLAP_FIELD_TYPE_VARCHAR:
+            // PK extrema selected with a sequence suffix need not be logical VARCHAR extrema
+            // after stripping that suffix. Fixed-width prefixes do not have this ambiguity.
+            if (i + 1 != written_schema.num_key_columns() || written_schema.has_sequence_col()) {
+                return std::nullopt;
+            }
+            full_varchar_key = true;
+            break;
+        default:
+            return std::nullopt;
+        }
+    }
+    return full_varchar_key;
+}
+
+DorisVector<EncodedSegmentKeyRange> prepare_segment_key_ranges(const RowsetMeta& meta,
+                                                               const RowsetReaderContext& context,
+                                                               const StorageReadOptions& options) {
+    const auto& written_schema = meta.tablet_schema();
+    // Non-MoW linked schema changes keep bounds with the old key layout but save the new
+    // schema: dropping b from (a VARCHAR, b INT) leaves b's bytes in a's apparent bounds.
+    // MoW forbids dropping keys and rewrites rowsets when adding/reordering keys.
+    // Z-order first/last keys are not lexicographic extrema, just as its prefix seek is disabled.
+    if (!context.enable_unique_key_merge_on_write || !config::enable_segment_key_range_pruning ||
+        context.reader_type != ReaderType::READER_QUERY || context.read_changelog ||
+        context.rowid_conversion != nullptr || context.ann_topn_runtime || context.score_runtime ||
+        context.collection_statistics || !written_schema ||
+        written_schema->sort_type() != SortType::LEXICAL ||
+        !written_schema->cluster_key_uids().empty() || meta.is_segments_key_bounds_aggregated() ||
+        meta.get_segments_key_bounds().size() != meta.num_segments() ||
+        options.key_ranges.empty() || options.key_ranges.size() > MAX_SEGMENT_PRUNING_KEY_RANGES) {
+        return {};
+    }
+    // Keep the existing SegmentIterator eligibility for value-only projections.
+    const auto& columns = context.read_schema->columns();
+    if (std::none_of(columns.begin(), columns.end(),
+                     [](const TabletColumnPtr& col) { return col && col->is_key(); })) {
+        return {};
+    }
+    DorisVector<EncodedSegmentKeyRange> ranges;
+    ranges.reserve(options.key_ranges.size());
+    for (const auto& range : options.key_ranges) {
+        if ((range.lower_key == nullptr && range.upper_key == nullptr) ||
+            (range.lower_key != nullptr && range.upper_key != nullptr &&
+             range.lower_key->schema()->num_read_columns() !=
+                     range.upper_key->schema()->num_read_columns())) {
+            return {};
+        }
+        EncodedSegmentKeyRange encoded {.lower = std::nullopt,
+                                        .upper = std::nullopt,
+                                        .include_lower = range.include_lower,
+                                        .include_upper = range.include_upper,
+                                        .full_varchar_key = false};
+        auto encode = [&](const RowCursor* key, std::optional<SegmentKeyBuffer>& bytes) {
+            if (key == nullptr) {
+                return true;
+            }
+            auto mode = comparable_key(*key, *written_schema);
+            if (!mode.has_value()) {
+                return false;
+            }
+            encoded.full_varchar_key = *mode;
+            bytes.emplace();
+            encode_segment_key(*key, &*bytes);
+            return true;
+        };
+        // Ranges are ORed: an unsupported endpoint must keep the entire candidate set.
+        if (!encode(range.lower_key, encoded.lower) || !encode(range.upper_key, encoded.upper)) {
+            return {};
+        }
+        ranges.push_back(std::move(encoded));
+    }
+    return ranges;
+}
+
+std::optional<int> compare_segment_key(std::string_view segment, std::string_view query,
+                                       bool full_varchar_key, bool truncated) {
+    const int cmp =
+            std::memcmp(segment.data(), query.data(), std::min(segment.size(), query.size()));
+    if (cmp != 0) {
+        return cmp;
+    }
+    if (!full_varchar_key) {
+        // The first N integer columns match, regardless of later keys or PK suffixes.
+        // A shorter shared prefix may be truncated within a column, so its order is unknown.
+        return segment.size() >= query.size() ? std::optional<int>(0) : std::nullopt;
+    }
+    if (segment.size() > query.size()) {
+        return 1;
+    }
+    // A truncated "ab" might be "abc": do not treat it as an exact maximum for >= "abc".
+    if (truncated) {
+        return std::nullopt;
+    }
+    return segment.size() < query.size() ? -1 : 0;
+}
+
+bool segment_key_ranges_disjoint(const KeyBoundsPB& bounds,
+                                 const DorisVector<EncodedSegmentKeyRange>& ranges,
+                                 bool truncated) {
+    // Old or incomplete metadata cannot prove disjointness.
+    if (bounds.min_key().empty() || bounds.max_key().empty() ||
+        bounds.min_key() > bounds.max_key()) {
+        return false;
+    }
+    for (const auto& range : ranges) {
+        if (range.lower) {
+            auto cmp = compare_segment_key(bounds.max_key(), *range.lower, range.full_varchar_key,
+                                           truncated);
+            if (cmp && (*cmp < 0 || (*cmp == 0 && !range.include_lower))) {
+                continue;
+            }
+        }
+        if (range.upper) {
+            auto cmp = compare_segment_key(bounds.min_key(), *range.upper, range.full_varchar_key,
+                                           truncated);
+            if (cmp && (*cmp > 0 || (*cmp == 0 && !range.include_upper))) {
+                continue;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+} // namespace
 
 BetaRowsetReader::BetaRowsetReader(BetaRowsetSharedPtr rowset)
         : _read_context(nullptr),
@@ -268,9 +494,19 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
                 rowset()->rowset_id(), segment_ids, segment_rows));
     }
 
+    const auto pruning_ranges =
+            prepare_segment_key_ranges(*_rowset->rowset_meta(), *_read_context, _read_options);
     for (int64_t i = seg_start; i < seg_end; i++) {
         const auto pos = cast_set<size_t>(i);
-        const auto seg = _rowset->segment(pos).ref();
+        const auto segment = _rowset->segment(pos);
+        if (!pruning_ranges.empty() && segment.has_position_key_bounds() &&
+            segment_key_ranges_disjoint(
+                    segment.key_bounds(), pruning_ranges,
+                    _rowset->rowset_meta()->is_segments_key_bounds_truncated())) {
+            ++_stats->segment_key_bounds_pruned;
+            continue;
+        }
+        const auto seg = segment.ref();
         SCOPED_RAW_TIMER(&_stats->rowset_reader_create_iterators_timer_ns);
         std::unique_ptr<RowwiseIterator> iter;
 

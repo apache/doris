@@ -308,7 +308,8 @@ Status OlapScanner::_prepare_impl() {
                     .version = _tablet_reader_params.version.second,
                     .use_segment_cache = !query_options.__isset.enable_segment_cache ||
                                          query_options.enable_segment_cache,
-                    .use_page_cache = _state->enable_page_cache()};
+                    .use_page_cache = _state->enable_page_cache(),
+                    .reader_stats = _tablet_reader->mutable_stats()};
         }
         const MowHiddenRows* hidden_rows_ptr = hidden_rows ? &*hidden_rows : nullptr;
         if (_tablet_collection_statistics != nullptr) {
@@ -1065,6 +1066,9 @@ void OlapScanner::_collect_profile_before_close() {
                    stats.output_index_result_column_timer);
     COUNTER_UPDATE(local_state->_filtered_segment_counter, stats.filtered_segment_number);
     COUNTER_UPDATE(local_state->_total_segment_counter, stats.total_segment_number);
+    COUNTER_UPDATE(local_state->_segment_key_bounds_pruned_counter,
+                   stats.segment_key_bounds_pruned);
+    COUNTER_UPDATE(local_state->_segment_open_counter, stats.segment_open_count);
     COUNTER_UPDATE(local_state->_condition_cache_lookup_counter,
                    stats.condition_cache_lookup_count);
     COUNTER_UPDATE(local_state->_condition_cache_hit_counter, stats.condition_cache_hit_seg_nums);
