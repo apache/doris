@@ -344,6 +344,7 @@ public class MTMVTask extends AbstractTask {
     // Set once the incremental attempt has given up for a reason that counts as a fallback: what an attempt
     // commits after that is the fallback's work. Only the worker thread reads and writes it.
     private transient boolean fallingBack;
+    private transient boolean hasDuplicateBaseTable;
     // What this task reports as its failure reason if it fails at this point; see ivmFailureReason. Moved along as
     // the task passes its stages, and set to an IvmFailureReason where a request that may not fall back fails.
     // Only the worker thread writes it, and it is read as the worker reports the failure.
@@ -395,6 +396,7 @@ public class MTMVTask extends AbstractTask {
             failureStage = IvmRefreshFailureStage.QUERY_UNUSABLE.name();
             MTMVPlanUtil.QueryAnalysisResult queryAnalysis = MTMVPlanUtil.getBaseTableFromQuery(
                     mtmv.getQuerySql(), ctx);
+            this.hasDuplicateBaseTable = queryAnalysis.hasDuplicateBaseTable();
             this.relation = MTMVPlanUtil.generateMTMVRelation(queryAnalysis.getAllLevelTables(),
                     queryAnalysis.getOneLevelTables());
             checkNoRowTtlBaseTable();
@@ -1352,6 +1354,9 @@ public class MTMVTask extends AbstractTask {
     }
 
     private boolean canUsePartialPartitionFallback(List<String> plannedPartitions) {
+        if (hasDuplicateBaseTable) {
+            return false;
+        }
         if (mtmv.getMvPartitionInfo() == null
                 || mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE) {
             return false;

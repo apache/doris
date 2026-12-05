@@ -1892,6 +1892,11 @@ public class MTMVTaskTest {
         // Strict subset on multi-partition FOLLOW_BASE_TABLE MV -> allowed.
         Assertions.assertTrue((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
                 Lists.newArrayList("p2")));
+        // Duplicate base table scan (e.g. UNION ALL of the same PCT table) -> escalate to COMPLETE.
+        Deencapsulation.setField(task, "hasDuplicateBaseTable", true);
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p2")));
+        Deencapsulation.setField(task, "hasDuplicateBaseTable", false);
         // All partitions (e.g. non-PCT base table changed) -> escalate to COMPLETE.
         Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
                 Lists.newArrayList("p1", "p2", "p3")));
