@@ -455,7 +455,7 @@ public class MTMVTask extends AbstractTask {
                             // Record rebuilt partitions only for the row-level agg fallback route
                             // (which previously reported via COMPLETE), preserving existing
                             // accounting for direct PARTITIONS and PLAN_PATTERN_UNSUPPORTED paths.
-                            if (fallingBack && IvmFailureReason.allowsPartialPartitionFallback(ivmFallbackReason)) {
+                            if (fallingBack && isPartialPartitionFallback()) {
                                 recordRebuiltPartitions(request);
                             }
                         }
@@ -1326,6 +1326,23 @@ public class MTMVTask extends AbstractTask {
         return AttemptResultType.FALLBACK_ALLOWED;
     }
 
+    private boolean isPartialPartitionFallback() {
+        return ivmFallbackReasonEnum()
+                .map(IvmFailureReason::allowsPartialPartitionFallback)
+                .orElse(false);
+    }
+
+    private Optional<IvmFailureReason> ivmFallbackReasonEnum() {
+        if (ivmFallbackReason == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(IvmFailureReason.valueOf(ivmFallbackReason));
+        } catch (IllegalArgumentException e) {
+            return Optional.empty();
+        }
+    }
+
     private boolean canUsePartialPartitionFallback(List<String> plannedPartitions) {
         if (mtmv.getMvPartitionInfo() == null
                 || mtmv.getMvPartitionInfo().getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE) {
@@ -1359,7 +1376,7 @@ public class MTMVTask extends AbstractTask {
             throw new JobException(partitionPlan.fallbackReason);
         }
         if (fallingBack && mtmv.isIvm()
-                && IvmFailureReason.allowsPartialPartitionFallback(ivmFallbackReason)
+                && isPartialPartitionFallback()
                 && request.allowFallback && !canUsePartialPartitionFallback(partitionPlan.partitions)) {
             LOG.warn("IVM {} fallback cannot narrow to a strict subset of MV partitions "
                     + "(planned={}, total={}), mv={}, taskId={}. Continuing with COMPLETE refresh.",

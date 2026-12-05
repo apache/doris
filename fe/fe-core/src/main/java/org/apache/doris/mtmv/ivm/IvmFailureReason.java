@@ -67,9 +67,4 @@ public enum IvmFailureReason {
     public boolean allowsPartialPartitionFallback() {
         return this == MIN_MAX_BOUNDARY_HIT || this == BITMAP_AGG_DELETE;
     }
-
-    public static boolean allowsPartialPartitionFallback(String reasonName) {
-        return MIN_MAX_BOUNDARY_HIT.name().equals(reasonName)
-                || BITMAP_AGG_DELETE.name().equals(reasonName);
-    }
 }
