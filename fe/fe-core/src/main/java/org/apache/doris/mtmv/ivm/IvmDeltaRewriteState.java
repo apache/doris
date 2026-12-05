@@ -329,7 +329,13 @@ class IvmDeltaRewriteState {
     }
 
     boolean preferPostSnapshotOnRight(Plan left, Plan right) {
-        return estimatePreSnapshotRebuildRows(right) > estimatePreSnapshotRebuildRows(left);
+        long leftRows = estimatePreSnapshotRebuildRows(left);
+        // If left has no pending rebuildable rows (e.g. right-only delta/append), there is no
+        // right pre-snapshot to avoid; keep L_post JOIN deltaR so L stays a plain OlapScan.
+        if (leftRows <= 0L) {
+            return false;
+        }
+        return estimatePreSnapshotRebuildRows(right) > leftRows;
     }
 
     /**
@@ -352,8 +358,13 @@ class IvmDeltaRewriteState {
             if (stream == null) {
                 return;
             }
+            boolean hasWindowLimit = windowPartitionIdsByTable.get(table) != null;
             List<Long> partitionIds = restrictWindow(scan).getSelectedPartitionIds();
             if (partitionIds.isEmpty()) {
+                if (hasWindowLimit || !scan.getSelectedPartitionIds().isEmpty()) {
+                    // Window or explicit partition pruning produced an empty selection.
+                    return;
+                }
                 partitionIds = new ArrayList<>(table.getPartitionIds());
             }
             long tableRebuildRows = 0L;
@@ -377,7 +388,7 @@ class IvmDeltaRewriteState {
                     tableRebuildRows = LongMath.saturatedAdd(tableRebuildRows, partRows);
                 }
             }
-            if (hasPendingPartition && tableRebuildRows == 0L) {
+            if (hasPendingPartition && tableRebuildRows == 0L && !hasWindowLimit) {
                 long fallbackRows = table.getRowCount();
                 if (fallbackRows > 0) {
                     tableRebuildRows = fallbackRows;
