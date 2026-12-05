@@ -479,6 +479,10 @@ public class SplitAssignment {
         return queue == null ? null : queue.awaitSplit(waitNanos, this);
     }
 
+    void bindFileReadResources(List<TScanRangeLocations> ranges) {
+        splitGenerator.bindFileReadResources(ranges);
+    }
+
     AssignmentQueue getAssignedSplits(Backend backend) throws UserException {
         synchronized (readinessLock) {
             if (exception != null) {

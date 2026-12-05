@@ -96,8 +96,10 @@ import org.apache.doris.thrift.TFileAttributes;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TFileReadResource;
 import org.apache.doris.thrift.TFileTextScanRangeParams;
 import org.apache.doris.thrift.TPushAggOp;
+import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.TUnit;
 
@@ -207,6 +209,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // Memoized resolveScanProvider() result, keyed on currentHandle identity. See resolveScanProvider().
     // Volatile so the concurrent partition-batch appendBatch threads read a self-consistent (handle, provider).
     private volatile ResolvedScanProvider resolvedScanProvider;
+
+    // Publish frozen IDs to lazy split-dispatch threads, including ranges queued before planning.
+    private volatile Map<String, TFileReadResource> fileReadResources = Collections.emptyMap();
 
     // This node's per-statement ConnectorMetadata. The funnel already memoizes it in the statement scope
     // (keyed by catalogId); cached here as well so the per-method resolvers don't re-hit the scope map.
@@ -2635,6 +2640,36 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         ConnectorScanRange range = ((PluginDrivenSplit) split).getConnectorScanRange();
         return range.supportsBeSplitRefinement() && range.getPushDownRowCount() < 0
                 && ("parquet".equals(range.getFileFormat()) || "orc".equals(range.getFileFormat()));
+    }
+
+    @Override
+    public void prepareFileReadResources() {
+        if (!params.isSetFileReadResources() || params.getFileReadResources().isEmpty()) {
+            return;
+        }
+        fileReadResources = Collections.unmodifiableMap(new HashMap<>(params.getFileReadResources()));
+        bindFileReadResources(scanRangeLocations);
+    }
+
+    @Override
+    public void bindFileReadResources(List<TScanRangeLocations> ranges) {
+        Map<String, TFileReadResource> resources = fileReadResources;
+        if (resources.isEmpty() || ranges.isEmpty()) {
+            return;
+        }
+        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
+        onPluginClassLoader(scanProvider, () -> {
+            for (TScanRangeLocations locations : ranges) {
+                // Batch-mode initial dispatch carries a split-source ID, not physical file ranges.
+                if (locations.getScanRange().getExtScanRange().getFileScanRange().isSetRanges()) {
+                    for (TFileRangeDesc range : locations.getScanRange().getExtScanRange()
+                            .getFileScanRange().getRanges()) {
+                        scanProvider.bindFileReadResources(range, resources);
+                    }
+                }
+            }
+            return null;
+        });
     }
 
     @Override
