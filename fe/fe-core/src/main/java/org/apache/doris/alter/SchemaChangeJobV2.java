@@ -45,6 +45,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MarkedCountDownLatch;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.SchemaVersionAndHash;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
@@ -714,9 +715,14 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                     } // end for tablets
                 }
             } // end for partitions
-            commitShadowIndex();
+            commitShadowIndex(tbl);
             // all partitions are good
             onFinished(tbl);
+            if (Config.isNotCloudMode()) {
+                Pair<Long, Long> versionAndTime = tbl.advanceVisibleVersion();
+                this.tableVersion = versionAndTime.first;
+                this.tableVersionTime = versionAndTime.second;
+            }
 
             LOG.info("schema change job finished: {}", jobId);
 
@@ -1013,6 +1019,7 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                 tbl.writeLock();
                 try {
                     onFinished(tbl);
+                    tbl.updateVisibleVersionAndTime(replayedJob.getTableVersion(), replayedJob.getTableVersionTime());
                 } finally {
                     tbl.writeUnlock();
                 }
@@ -1140,7 +1147,7 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
     }
 
     // commit shadowIndex after the job is done in cloud mode
-    protected void commitShadowIndex() throws AlterCancelException {}
+    protected void commitShadowIndex(OlapTable tbl) throws AlterCancelException {}
 
     // try best to drop shadow index, when job is cancelled in cloud mode
     protected void onCancel() {}

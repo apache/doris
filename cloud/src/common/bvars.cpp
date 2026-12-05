@@ -61,6 +61,7 @@ BvarLatencyRecorderWithTag g_bvar_ms_get_rowset("ms", "get_rowset");
 BvarLatencyRecorderWithTag g_bvar_ms_drop_index("ms", "drop_index");
 BvarLatencyRecorderWithTag g_bvar_ms_prepare_index("ms", "prepare_index");
 BvarLatencyRecorderWithTag g_bvar_ms_commit_index("ms", "commit_index");
+BvarLatencyRecorderWithTag g_bvar_ms_update_table_version("ms", "update_table_version");
 BvarLatencyRecorderWithTag g_bvar_ms_prepare_partition("ms", "prepare_partition");
 BvarLatencyRecorderWithTag g_bvar_ms_commit_partition("ms", "commit_partition");
 BvarLatencyRecorderWithTag g_bvar_ms_drop_partition("ms", "drop_partition");
@@ -407,6 +408,10 @@ mBvarInt64Adder g_bvar_rpc_kv_prepare_index_put_counter("rpc_kv_prepare_index_pu
 mBvarInt64Adder g_bvar_rpc_kv_commit_index_get_counter("rpc_kv_commit_index_get_counter",{"instance_id"});
 mBvarInt64Adder g_bvar_rpc_kv_commit_index_put_counter("rpc_kv_commit_index_put_counter",{"instance_id"});
 mBvarInt64Adder g_bvar_rpc_kv_commit_index_del_counter("rpc_kv_commit_index_del_counter",{"instance_id"});
+
+// update_table_version
+mBvarInt64Adder g_bvar_rpc_kv_update_table_version_get_counter("rpc_kv_update_table_version_get_counter",{"instance_id"});
+mBvarInt64Adder g_bvar_rpc_kv_update_table_version_put_counter("rpc_kv_update_table_version_put_counter",{"instance_id"});
 // drop_index
 mBvarInt64Adder g_bvar_rpc_kv_drop_index_get_counter("rpc_kv_drop_index_get_counter",{"instance_id"});
 mBvarInt64Adder g_bvar_rpc_kv_drop_index_put_counter("rpc_kv_drop_index_put_counter",{"instance_id"});
@@ -616,6 +621,10 @@ mBvarInt64Adder g_bvar_rpc_kv_prepare_index_put_bytes("rpc_kv_prepare_index_put_
 mBvarInt64Adder g_bvar_rpc_kv_commit_index_get_bytes("rpc_kv_commit_index_get_bytes",{"instance_id"});
 mBvarInt64Adder g_bvar_rpc_kv_commit_index_put_bytes("rpc_kv_commit_index_put_bytes",{"instance_id"});
 mBvarInt64Adder g_bvar_rpc_kv_commit_index_del_bytes("rpc_kv_commit_index_del_bytes",{"instance_id"});
+
+// update_table_version
+mBvarInt64Adder g_bvar_rpc_kv_update_table_version_get_bytes("rpc_kv_update_table_version_get_bytes",{"instance_id"});
+mBvarInt64Adder g_bvar_rpc_kv_update_table_version_put_bytes("rpc_kv_update_table_version_put_bytes",{"instance_id"});
 // drop_index
 mBvarInt64Adder g_bvar_rpc_kv_drop_index_get_bytes("rpc_kv_drop_index_get_bytes",{"instance_id"});
 mBvarInt64Adder g_bvar_rpc_kv_drop_index_put_bytes("rpc_kv_drop_index_put_bytes",{"instance_id"});

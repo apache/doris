@@ -44,6 +44,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MarkedCountDownLatch;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.util.DbUtil;
@@ -605,8 +606,13 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                     }
                 } // end for tablets
             } // end for partitions
-            onCreateRollupReplicaDone();
+            onCreateRollupReplicaDone(tbl);
             onFinished(tbl);
+            if (Config.isNotCloudMode()) {
+                Pair<Long, Long> versionAndTime = tbl.advanceVisibleVersion();
+                this.tableVersion = versionAndTime.first;
+                this.tableVersionTime = versionAndTime.second;
+            }
         } finally {
             tbl.writeUnlock();
         }
@@ -799,6 +805,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
                 try {
                     Preconditions.checkState(tbl.getState() == OlapTableState.ROLLUP);
                     onFinished(tbl);
+                    tbl.updateVisibleVersionAndTime(replayedJob.getTableVersion(), replayedJob.getTableVersionTime());
                 } finally {
                     tbl.writeUnlock();
                 }
@@ -956,7 +963,7 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
         }
     }
 
-    protected void onCreateRollupReplicaDone() throws AlterCancelException {}
+    protected void onCreateRollupReplicaDone(OlapTable tbl) throws AlterCancelException {}
 
     // try best to drop roll index, when job is cancelled
     protected void onCancel() {}

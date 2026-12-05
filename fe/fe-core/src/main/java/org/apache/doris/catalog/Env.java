@@ -57,6 +57,7 @@ import org.apache.doris.clone.DynamicPartitionScheduler;
 import org.apache.doris.clone.TabletChecker;
 import org.apache.doris.clone.TabletScheduler;
 import org.apache.doris.clone.TabletSchedulerStat;
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.cloud.snapshot.CloudSnapshotHandler;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
@@ -5879,6 +5880,10 @@ public class Env {
                     // If not checked first, execute db.unregisterTable first,
                     // and then check the name in setName, it cannot guarantee atomicity
                     ((OlapTable) table).checkAndSetName(newTableName, true);
+                    if (Config.isCloudMode()) {
+                        ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                                .updateCloudTableVersion(db.getId(), (OlapTable) table);
+                    }
                 }
 
                 db.unregisterTable(oldTableName);
@@ -5893,6 +5898,10 @@ public class Env {
                 db.registerTable(table);
                 TableInfo tableInfo = TableInfo.createForTableRename(db.getId(), table.getId(), oldTableName,
                         newTableName);
+                if (table.isManagedTable() && Config.isNotCloudMode()) {
+                    Pair<Long, Long> versionAndTime = ((OlapTable) table).advanceVisibleVersion();
+                    tableInfo.setTableVersion(versionAndTime.first, versionAndTime.second);
+                }
                 editLog.logTableRename(tableInfo);
                 constraintManager.renameTable(
                         TableNameInfoUtils.fromDb(db, oldTableName),
@@ -5928,6 +5937,10 @@ public class Env {
                 db.unregisterTable(tableName);
                 table.setName(newTableName);
                 db.registerTable(table);
+                if (table instanceof OlapTable) {
+                    ((OlapTable) table).updateVisibleVersionAndTime(
+                            tableInfo.getTableVersion(), tableInfo.getTableVersionTime());
+                }
                 onTableChanged(table, tableName);
                 constraintManager.renameTable(
                         TableNameInfoUtils.fromDb(db, tableName),
@@ -6145,11 +6158,19 @@ public class Env {
                 throw new DdlException("Partition name[" + newPartitionName + "] is already used");
             }
 
+            if (Config.isCloudMode()) {
+                ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                        .updateCloudTableVersion(db.getId(), table);
+            }
             table.renamePartition(partitionName, newPartitionName);
 
             // log
             TableInfo tableInfo = TableInfo.createForPartitionRename(db.getId(), table.getId(), partition.getId(),
                     partitionName, newPartitionName);
+            if (Config.isNotCloudMode()) {
+                Pair<Long, Long> versionAndTime = table.advanceVisibleVersion();
+                tableInfo.setTableVersion(versionAndTime.first, versionAndTime.second);
+            }
             editLog.logPartitionRename(tableInfo);
             LOG.info("rename partition[{}] to {}", partitionName, newPartitionName);
         } finally {
@@ -6169,6 +6190,7 @@ public class Env {
         try {
             Partition partition = olapTable.getPartition(partitionId);
             olapTable.renamePartition(partition.getName(), newPartitionName);
+            olapTable.updateVisibleVersionAndTime(tableInfo.getTableVersion(), tableInfo.getTableVersionTime());
             LOG.info("replay rename partition[{}] to {}", partition.getName(), newPartitionName);
         } finally {
             olapTable.writeUnlock();
@@ -6232,6 +6254,14 @@ public class Env {
                     }
                 }
             }
+        }
+
+        if (indexIdToMeta.values().stream().noneMatch(m -> m.getColumnByName(colName) != null)) {
+            throw new DdlException("Column[" + colName + "] does not exists");
+        }
+        if (!isReplay && Config.isCloudMode()) {
+            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .updateCloudTableVersion(db.getId(), table);
         }
 
         // 1. modify old MaterializedIndexMeta
@@ -6330,6 +6360,10 @@ public class Env {
             // log
             TableRenameColumnInfo info = new TableRenameColumnInfo(db.getId(), table.getId(), colName, newColName,
                     indexIdToSchemaVersion);
+            if (Config.isNotCloudMode()) {
+                Pair<Long, Long> versionAndTime = table.advanceVisibleVersion();
+                info.setTableVersion(versionAndTime.first, versionAndTime.second);
+            }
             editLog.logColumnRename(info);
             LOG.info("rename coloumn[{}] to {}", colName, newColName);
             AnalysisManager manager = Env.getCurrentEnv().getAnalysisManager();
@@ -6374,6 +6408,7 @@ public class Env {
         table.writeLock();
         try {
             renameColumn(db, table, colName, newColName, indexIdToSchemaVersion, true);
+            table.updateVisibleVersionAndTime(info.getTableVersion(), info.getTableVersionTime());
         } catch (DdlException e) {
             // should not happen
             LOG.warn("failed to replay rename column", e);
@@ -6390,16 +6425,32 @@ public class Env {
         }
         Map<String, String> logProperties = new HashMap<>(properties);
         TableProperty tableProperty = table.getTableProperty();
+        Map<String, String> analyzedDynamicPartition = null;
         if (tableProperty == null) {
-            DynamicPartitionUtil.checkAndSetDynamicPartitionProperty(table, properties, db);
+            if (DynamicPartitionUtil.checkInputDynamicPartitionProperties(properties, table)) {
+                analyzedDynamicPartition = DynamicPartitionUtil.analyzeDynamicPartition(
+                        properties, table, db, false);
+            }
         } else {
             // Merge the new properties with origin properties, and then analyze them
             Map<String, String> origDynamicProperties = tableProperty.getOriginDynamicPartitionProperty();
             origDynamicProperties.putAll(properties);
-            Map<String, String> analyzedDynamicPartition = DynamicPartitionUtil.analyzeDynamicPartition(
+            analyzedDynamicPartition = DynamicPartitionUtil.analyzeDynamicPartition(
                     origDynamicProperties, table, db, false);
-            tableProperty.modifyTableProperties(analyzedDynamicPartition);
-            tableProperty.buildDynamicProperty();
+        }
+
+        if (Config.isCloudMode()) {
+            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .updateCloudTableVersion(db.getId(), table);
+        }
+
+        if (analyzedDynamicPartition != null) {
+            if (tableProperty == null) {
+                table.setTableProperty(new TableProperty(analyzedDynamicPartition).buildDynamicProperty());
+            } else {
+                tableProperty.modifyTableProperties(analyzedDynamicPartition);
+                tableProperty.buildDynamicProperty();
+            }
         }
 
         DynamicPartitionUtil.registerOrRemoveDynamicPartitionTable(db.getId(), table, false);
@@ -6408,6 +6459,10 @@ public class Env {
         ModifyTablePropertyOperationLog info =
                 new ModifyTablePropertyOperationLog(db.getId(), table.getId(), table.getName(),
                         logProperties);
+        if (Config.isNotCloudMode()) {
+            Pair<Long, Long> versionAndTime = table.advanceVisibleVersion();
+            info.setTableVersion(versionAndTime.first, versionAndTime.second);
+        }
         editLog.logDynamicPartition(info);
     }
 
@@ -6483,10 +6538,18 @@ public class Env {
             Map<String, String> properties) throws UserException {
         Preconditions.checkArgument(table.isWriteLockHeldByCurrentThread());
         table.checkChangeReplicaAllocation();
+        if (Config.isCloudMode()) {
+            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .updateCloudTableVersion(db.getId(), table);
+        }
         table.setReplicaAllocation(properties);
         ModifyTablePropertyOperationLog info =
                 new ModifyTablePropertyOperationLog(db.getId(), table.getId(), table.getName(),
                         properties);
+        if (Config.isNotCloudMode()) {
+            Pair<Long, Long> versionAndTime = table.advanceVisibleVersion();
+            info.setTableVersion(versionAndTime.first, versionAndTime.second);
+        }
         editLog.logModifyReplicationNum(info);
         if (LOG.isDebugEnabled()) {
             LOG.debug("modify table[{}] replication num to {}", table.getName(),
@@ -6495,8 +6558,13 @@ public class Env {
     }
 
     // The caller need to hold the table write lock
-    public void modifyTableProperties(Database db, OlapTable table, Map<String, String> properties) {
+    public void modifyTableProperties(Database db, OlapTable table, Map<String, String> properties)
+            throws DdlException {
         Preconditions.checkArgument(table.isWriteLockHeldByCurrentThread());
+        if (Config.isCloudMode()) {
+            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .updateCloudTableVersion(db.getId(), table);
+        }
         TableProperty tableProperty = table.getTableProperty();
         if (tableProperty == null) {
             tableProperty = new TableProperty(properties);
@@ -6530,31 +6598,52 @@ public class Env {
         ModifyTablePropertyOperationLog info =
                 new ModifyTablePropertyOperationLog(db.getId(), table.getId(), table.getName(),
                         properties);
+        if (Config.isNotCloudMode()) {
+            Pair<Long, Long> versionAndTime = table.advanceVisibleVersion();
+            info.setTableVersion(versionAndTime.first, versionAndTime.second);
+        }
         editLog.logModifyTableProperties(info);
         if (properties.containsKey(RowTtlConfig.TTL_PROPERTY)) {
             onTableChanged(table);
         }
     }
 
-    public void updateBinlogConfig(Database db, OlapTable table, BinlogConfig newBinlogConfig) {
+    public void updateBinlogConfig(Database db, OlapTable table, BinlogConfig newBinlogConfig) throws DdlException {
         Preconditions.checkArgument(table.isWriteLockHeldByCurrentThread());
+        if (Config.isCloudMode()) {
+            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .updateCloudTableVersion(db.getId(), table);
+        }
         table.setBinlogConfig(newBinlogConfig);
         onTableChanged(table);
         ModifyTablePropertyOperationLog info =
                 new ModifyTablePropertyOperationLog(db.getId(), table.getId(), table.getName(),
                         newBinlogConfig.toProperties());
+        if (Config.isNotCloudMode()) {
+            Pair<Long, Long> versionAndTime = table.advanceVisibleVersion();
+            info.setTableVersion(versionAndTime.first, versionAndTime.second);
+        }
         editLog.logUpdateBinlogConfig(info);
     }
 
     // The changelog config is journaled as OP_UPDATE_BINLOG_CONFIG too: its replay rebuilds both configs from
     // the table properties.
-    public void updateChangelogConfig(Database db, OlapTable table, ChangelogConfig newChangelogConfig) {
+    public void updateChangelogConfig(Database db, OlapTable table, ChangelogConfig newChangelogConfig)
+            throws DdlException {
         Preconditions.checkArgument(table.isWriteLockHeldByCurrentThread());
+        if (Config.isCloudMode()) {
+            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .updateCloudTableVersion(db.getId(), table);
+        }
         table.setChangelogConfig(newChangelogConfig);
         onTableChanged(table);
         ModifyTablePropertyOperationLog info =
                 new ModifyTablePropertyOperationLog(db.getId(), table.getId(), table.getName(),
                         newChangelogConfig.toProperties());
+        if (Config.isNotCloudMode()) {
+            Pair<Long, Long> versionAndTime = table.advanceVisibleVersion();
+            info.setTableVersion(versionAndTime.first, versionAndTime.second);
+        }
         editLog.logUpdateBinlogConfig(info);
     }
 
@@ -6603,6 +6692,7 @@ public class Env {
                 default:
                     break;
             }
+            olapTable.updateVisibleVersionAndTime(info.getTableVersion(), info.getTableVersionTime());
             onTableChanged(olapTable);
         } finally {
             olapTable.writeUnlock();

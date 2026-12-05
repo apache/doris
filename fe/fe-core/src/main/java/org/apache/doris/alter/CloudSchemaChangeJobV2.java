@@ -29,6 +29,7 @@ import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.qe.ComputeGroupException;
@@ -81,12 +82,17 @@ public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
     private CloudSchemaChangeJobV2() {}
 
     @Override
-    protected void commitShadowIndex() throws AlterCancelException {
+    protected void commitShadowIndex(OlapTable tbl) throws AlterCancelException {
         List<Long> shadowIdxList =
                 indexIdMap.keySet().stream().collect(Collectors.toList());
         try {
-            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
-                    .commitMaterializedIndex(dbId, tableId, shadowIdxList, null, false);
+            long tableVersion = ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .commitMaterializedIndex(dbId, tableId, shadowIdxList, null, false, true);
+            if (tableVersion > 0) {
+                tbl.setCachedTableVersion(tableVersion);
+                ((CloudEnv) Env.getCurrentEnv()).getCloudFEVersionSynchronizer()
+                        .pushVersionAsync(dbId, tbl, tableVersion);
+            }
         } catch (Exception e) {
             LOG.warn("commitMaterializedIndex exception:", e);
             throw new AlterCancelException(e.getMessage());
