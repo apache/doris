@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
@@ -1192,5 +1193,163 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
                 .filter(slot -> !Column.IVM_ROW_ID_COL.equals(slot.getName()))
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("Missing user slot in plan: " + plan));
+    }
+
+    private LogicalProject<Plan> withRowId(LogicalOlapScan scan) {
+        ImmutableList.Builder<NamedExpression> projects = ImmutableList.builder();
+        projects.add(new Alias(IvmUtil.buildRowIdHash(ImmutableList.of(scan.getOutput().get(0))),
+                Column.IVM_ROW_ID_COL));
+        projects.addAll(scan.getOutput());
+        return new LogicalProject<>(projects.build(), scan);
+    }
+
+    private void setBasePartitionRowCount(LogicalOlapScan scan, long rowCount) {
+        OlapTable table = (OlapTable) scan.getTable();
+        for (Partition partition : table.getPartitions()) {
+            partition.getIndex(table.getBaseIndexId()).setRowCount(rowCount);
+        }
+    }
+
+    private void markStreamConsumed(LogicalOlapScan scan) {
+        OlapTable table = (OlapTable) scan.getTable();
+        OlapTableStream stream = getRegisteredStream(table, 0L);
+        if (stream != null) {
+            setStreamOffset(table, stream, 1L);
+        }
+    }
+
+    private boolean containsPreSnapshotForTable(Plan plan, String tableName) {
+        return plan.collectToList(LogicalOlapTableStreamScan.class::isInstance).stream()
+                .map(LogicalOlapTableStreamScan.class::cast)
+                .anyMatch(scan -> scan.isSnapshot()
+                        && tableName.equals(scan.getTable().getBaseTable().getName()));
+    }
+
+    private boolean containsPostSnapshotForTable(Plan plan, String tableName) {
+        return plan.collectToList(node -> node instanceof LogicalOlapScan
+                        && !(node instanceof LogicalOlapTableStreamScan)).stream()
+                .map(LogicalOlapScan.class::cast)
+                .anyMatch(scan -> tableName.equals(scan.getTable().getName()));
+    }
+
+    @Test
+    void testInnerJoinSwapsSnapshotsAndOrdersSequenceWhenRightSideIsLarger() {
+        LogicalOlapScan smallLeft = buildScanForTable(1501L, "small_left");
+        LogicalOlapScan largeRight = buildScanForTable(1502L, "large_right");
+        setBasePartitionRowCount(smallLeft, 10L);
+        setBasePartitionRowCount(largeRight, 10_000L);
+        markStreamConsumed(smallLeft);
+        markStreamConsumed(largeRight);
+        LogicalJoin<?, ?> join = innerJoin(withRowId(smallLeft), withRowId(largeRight));
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler()
+                .exposeRewritePlan(join, newRefreshContext(join));
+        LogicalUnion union = findOnlyUnion(result.plan);
+        Assertions.assertEquals(2, union.children().size());
+        // Branch 0 (pre-snapshot, visited first -> smaller sequence): preSnapshot(small_left) JOIN delta(large_right)
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "small_left"),
+                "smaller left table should use preSnapshot in branch 0");
+        Assertions.assertFalse(containsPreSnapshotForTable(union.child(0), "large_right"));
+        // Branch 1 (post-snapshot, visited second -> larger sequence): delta(small_left) JOIN postSnapshot(large_right)
+        Assertions.assertTrue(containsPostSnapshotForTable(union.child(1), "large_right"),
+                "larger right table should use postSnapshot (plain OlapScan) in branch 1");
+        Assertions.assertFalse(containsPreSnapshotForTable(union.child(1), "large_right"));
+        // Verify pre-snapshot branch sequence < post-snapshot branch sequence for MOW correctness.
+        long preBranchMaxSeq = extractMaxSequenceLiteral(union.child(0));
+        long postBranchMinSeq = extractMinSequenceLiteral(union.child(1));
+        Assertions.assertTrue(preBranchMaxSeq < postBranchMinSeq,
+                "pre-snapshot branch max sequence (" + preBranchMaxSeq
+                        + ") must be smaller than post-snapshot branch min sequence (" + postBranchMinSeq + ")");
+    }
+
+    private long extractMaxSequenceLiteral(Plan branch) {
+        return extractSequenceLiterals(branch).stream().mapToLong(Long::longValue).max()
+                .orElseThrow(() -> new AssertionError("No sequence literal in branch: " + branch.treeString()));
+    }
+
+    private long extractMinSequenceLiteral(Plan branch) {
+        return extractSequenceLiterals(branch).stream().mapToLong(Long::longValue).min()
+                .orElseThrow(() -> new AssertionError("No sequence literal in branch: " + branch.treeString()));
+    }
+
+    private List<Long> extractSequenceLiterals(Plan branch) {
+        List<Long> values = new java.util.ArrayList<>();
+        List<LogicalProject<?>> projects = branch.collectToList(LogicalProject.class::isInstance);
+        for (LogicalProject<?> project : projects) {
+            for (NamedExpression expr : project.getProjects()) {
+                if (Column.SEQUENCE_COL.equals(expr.getName()) && expr instanceof Alias) {
+                    Expression child = ((Alias) expr).child();
+                    if (child instanceof BigIntLiteral) {
+                        values.add(((BigIntLiteral) child).getValue());
+                    } else if (child instanceof org.apache.doris.nereids.trees.expressions.functions.scalar.If) {
+                        org.apache.doris.nereids.trees.expressions.functions.scalar.If ifExpr =
+                                (org.apache.doris.nereids.trees.expressions.functions.scalar.If) child;
+                        if (ifExpr.child(1) instanceof BigIntLiteral) {
+                            values.add(((BigIntLiteral) ifExpr.child(1)).getValue());
+                        }
+                        if (ifExpr.child(2) instanceof BigIntLiteral) {
+                            values.add(((BigIntLiteral) ifExpr.child(2)).getValue());
+                        }
+                    }
+                }
+            }
+        }
+        return values;
+    }
+
+    @Test
+    void testInnerJoinDoesNotSwapWhenRightHasNoConsumedBaseline() {
+        LogicalOlapScan smallLeft = buildScanForTable(1503L, "small_left_consumed");
+        LogicalOlapScan largeRightFirstLoad = buildScanForTable(1504L, "large_right_first_load");
+        setBasePartitionRowCount(smallLeft, 10L);
+        setBasePartitionRowCount(largeRightFirstLoad, 10_000L);
+        // Only left has a consumed baseline; right is a first load into a previously empty partition
+        // whose pre-snapshot skips it (zero rebuild cost), so we must NOT swap.
+        markStreamConsumed(smallLeft);
+        LogicalJoin<?, ?> join = innerJoin(withRowId(smallLeft), withRowId(largeRightFirstLoad));
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler()
+                .exposeRewritePlan(join, newRefreshContext(join));
+        LogicalUnion union = findOnlyUnion(result.plan);
+        Assertions.assertEquals(2, union.children().size());
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "large_right_first_load"));
+        Assertions.assertTrue(containsPostSnapshotForTable(union.child(1), "small_left_consumed"));
+    }
+
+    @Test
+    void testInnerJoinKeepsDefaultSnapshotsWhenLeftSideIsLarger() {
+        LogicalOlapScan largeLeft = buildScanForTable(1505L, "large_left");
+        LogicalOlapScan smallRight = buildScanForTable(1506L, "small_right");
+        setBasePartitionRowCount(largeLeft, 10_000L);
+        setBasePartitionRowCount(smallRight, 10L);
+        markStreamConsumed(largeLeft);
+        markStreamConsumed(smallRight);
+        LogicalJoin<?, ?> join = innerJoin(withRowId(largeLeft), withRowId(smallRight));
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler()
+                .exposeRewritePlan(join, newRefreshContext(join));
+        LogicalUnion union = findOnlyUnion(result.plan);
+        Assertions.assertEquals(2, union.children().size());
+        // Default: delta(large_left) JOIN preSnapshot(small_right), postSnapshot(large_left) JOIN delta(small_right)
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "small_right"));
+        Assertions.assertTrue(containsPostSnapshotForTable(union.child(1), "large_left"));
+    }
+
+    @Test
+    void testOuterJoinDoesNotSwapSnapshots() {
+        LogicalOlapScan smallLeft = buildScanForTable(1507L, "outer_small_left");
+        LogicalOlapScan largeRight = buildScanForTable(1508L, "outer_large_right");
+        setBasePartitionRowCount(smallLeft, 10L);
+        setBasePartitionRowCount(largeRight, 10_000L);
+        markStreamConsumed(smallLeft);
+        markStreamConsumed(largeRight);
+        LogicalJoin<?, ?> join = leftOuterJoin(withRowId(smallLeft), withRowId(largeRight));
+
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler()
+                .exposeRewritePlan(join, newRefreshContext(join, deterministicRewriteResult(join)));
+        LogicalUnion union = (LogicalUnion) ((LogicalProject<?>) result.plan).child();
+        Assertions.assertEquals(2, union.children().size());
+        // Left-delta branch of LEFT OUTER JOIN keeps preSnapshot on right side.
+        Assertions.assertTrue(containsPreSnapshotForTable(union.child(0), "outer_large_right"));
     }
 }
