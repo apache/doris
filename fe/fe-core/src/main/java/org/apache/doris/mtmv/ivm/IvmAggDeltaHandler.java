@@ -66,7 +66,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -455,13 +454,10 @@ class IvmAggDeltaHandler {
         // sides are non-nullable and use EqualTo) even without ivm_use_full_keys.
         Set<String> visibleMvKeyNames = collectVisibleMvKeyColumnNames(ctx.getMtmv());
         if (!visibleMvKeyNames.isEmpty()) {
-            Set<String> targetLowerNames = visibleMvKeyNames.stream()
-                    .map(name -> name.toLowerCase(Locale.ROOT))
-                    .collect(Collectors.toSet());
             Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
-                    rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta, targetLowerNames);
+                    rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta, visibleMvKeyNames);
             for (String keyColName : visibleMvKeyNames) {
-                Integer groupKeyIndex = directGroupKeyByMvColName.get(keyColName.toLowerCase(Locale.ROOT));
+                Integer groupKeyIndex = directGroupKeyByMvColName.get(keyColName);
                 if (groupKeyIndex == null) {
                     continue;
                 }
@@ -508,14 +504,16 @@ class IvmAggDeltaHandler {
     }
 
     /**
-     * Maps each requested visible MV output column name (lowercased) to its group-key index when
-     * the column is a direct passthrough (or plain rename) of a group key slot of
-     * {@code normalizedAgg}. Columns that apply any expression or cast above the aggregate are
-     * omitted so we never pair a transformed MV value against an untransformed delta group key.
+     * Maps each requested visible MV output column name to its group-key index when the column is
+     * a direct passthrough (or plain rename) of a group key slot of {@code normalizedAgg}. Columns
+     * that apply any expression or cast above the aggregate are omitted so we never pair a
+     * transformed MV value against an untransformed delta group key. Matching uses
+     * {@link String#equalsIgnoreCase(String)} to align with Doris catalog column lookup and avoid
+     * Unicode {@code toLowerCase} length-changing collisions.
      */
     private Map<String, Integer> resolveDirectGroupKeyMapping(Plan rootPlan,
-            LogicalAggregate<?> normalizedAgg, IvmAggMeta aggMeta, Set<String> targetLowerNames) {
-        if (rootPlan == null || aggMeta.isScalarAgg() || targetLowerNames.isEmpty()) {
+            LogicalAggregate<?> normalizedAgg, IvmAggMeta aggMeta, Set<String> targetColNames) {
+        if (rootPlan == null || aggMeta.isScalarAgg() || targetColNames.isEmpty()) {
             return Collections.emptyMap();
         }
         List<LogicalProject<?>> projectsAboveAgg = new ArrayList<>();
@@ -531,27 +529,32 @@ class IvmAggDeltaHandler {
             }
         }
         Map<String, Integer> result = new HashMap<>();
-        Set<String> ambiguousNames = new HashSet<>();
-        for (Slot rootSlot : rootPlan.getOutput()) {
-            String colName = rootSlot.getName();
-            String normalizedName = colName.toLowerCase(Locale.ROOT);
-            if (IvmUtil.isIvmHiddenColumn(colName) || !targetLowerNames.contains(normalizedName)) {
+        List<Slot> rootOutputs = rootPlan.getOutput();
+        for (String targetColName : targetColNames) {
+            if (IvmUtil.isIvmHiddenColumn(targetColName)) {
                 continue;
             }
-            Slot traced = traceDirectSlotThroughProjects(rootSlot, projectsAboveAgg);
+            Slot matchedRootSlot = null;
+            boolean ambiguous = false;
+            for (Slot rootSlot : rootOutputs) {
+                if (rootSlot.getName().equalsIgnoreCase(targetColName)) {
+                    if (matchedRootSlot != null) {
+                        ambiguous = true;
+                        break;
+                    }
+                    matchedRootSlot = rootSlot;
+                }
+            }
+            if (ambiguous || matchedRootSlot == null) {
+                continue;
+            }
+            Slot traced = traceDirectSlotThroughProjects(matchedRootSlot, projectsAboveAgg);
             if (traced == null) {
                 continue;
             }
             int groupKeyIndex = groupKeyIndexIn(traced, aggMeta);
-            if (groupKeyIndex < 0) {
-                continue;
-            }
-            if (ambiguousNames.contains(normalizedName)) {
-                continue;
-            }
-            if (result.putIfAbsent(normalizedName, groupKeyIndex) != null) {
-                result.remove(normalizedName);
-                ambiguousNames.add(normalizedName);
+            if (groupKeyIndex >= 0) {
+                result.put(targetColName, groupKeyIndex);
             }
         }
         return result;

@@ -1056,6 +1056,36 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
     }
 
+    @Test
+    void testApplyJoinDoesNotConflateUnicodeCaseFoldedColumnNames() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, countAlias),
+                true, Optional.empty(), scan);
+        // U+0069 U+0307 (2 chars) and U+0130 (1 char) both map to the same string under
+        // toLowerCase(Locale.ROOT), but are distinct column names under equalsIgnoreCase().
+        // The transformed key must not pick up the direct alias of the other Unicode name.
+        String dottedLowerI = new String(new char[] {'i', 0x0307});
+        String dottedUpperI = String.valueOf((char) 0x0130);
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> topProject = new LogicalProject<>(
+                ImmutableList.of(
+                        new Alias(new Add(idSlot, new IntegerLiteral(1)), dottedLowerI),
+                        new Alias(idSlot, dottedUpperI),
+                        countAlias.toSlot()),
+                agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, dottedLowerI);
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(1, join.getHashJoinConjuncts().size(),
+                "transformed key must not match distinct Unicode column under toLowerCase: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
     private static final class AggRewriteResult {
         private final PlanBundle bundle;
         private final MTMV mtmv;
