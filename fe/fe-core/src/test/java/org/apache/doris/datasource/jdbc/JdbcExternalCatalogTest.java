@@ -18,11 +18,14 @@
 package org.apache.doris.datasource.jdbc;
 
 import org.apache.doris.catalog.JdbcResource;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.CatalogFactory;
 import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.nereids.trees.plans.commands.CreateCatalogCommand;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import org.junit.Assert;
 import org.junit.Before;
@@ -80,6 +83,53 @@ public class JdbcExternalCatalogTest {
         Assert.assertThrows(RuntimeException.class,
                 () -> jdbcExternalCatalog.validatePropertiesBeforeUpdate(original, update));
         Assert.assertEquals(original, jdbcExternalCatalog.getProperties());
+    }
+
+    @Test
+    public void testMysqlCreateUrlPolicy() throws DdlException {
+        String base = "jdbc:mysql://db.example/app";
+        Map<String, String> properties = mysqlProperties();
+        String aliasKey = JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL;
+        String originalUrl = base + "?socketTimeout=3000";
+        properties.put(aliasKey, originalUrl);
+        CreateCatalogCommand command = new CreateCatalogCommand("mysql_catalog", false, null, "", properties);
+
+        String[] saved = Config.jdbc_mysql_restricted_url_parameters;
+        Config.jdbc_mysql_restricted_url_parameters = new String[] {"allowLoadLocalInfile", "socketTimeout"};
+        try {
+            DdlException error = Assert.assertThrows(DdlException.class,
+                    () -> CatalogFactory.createFromCommand(1L, command));
+            Assert.assertEquals("MySQL jdbc_url disallows socketTimeout", error.getDetailMessage());
+
+            properties.put(JdbcResource.JDBC_URL, base + "?connectTimeout=5000#catalog-note");
+            JdbcExternalCatalog created = (JdbcExternalCatalog) CatalogFactory.createFromCommand(1L, command);
+            String expectedPrefix = base + "?allowLoadLocalInfile=false&connectTimeout=5000#catalog-note";
+            Assert.assertTrue(created.getJdbcUrl().startsWith(expectedPrefix));
+            Assert.assertEquals(created.getJdbcUrl(), created.constructEditLog().getProps().get(JdbcResource.JDBC_URL));
+            Assert.assertEquals(originalUrl, properties.get(aliasKey));
+        } finally {
+            Config.jdbc_mysql_restricted_url_parameters = saved;
+        }
+    }
+
+    @Test
+    public void testMysqlCreateAliasAndReplay() throws DdlException {
+        String url = "jdbc:mysql://db.example/app?connectTimeout=5000";
+        Map<String, String> properties = mysqlProperties();
+        properties.put(JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL, url);
+        CreateCatalogCommand command = new CreateCatalogCommand("mysql_catalog", false, null, "", properties);
+        JdbcExternalCatalog created = (JdbcExternalCatalog) CatalogFactory.createFromCommand(1L, command);
+        Assert.assertTrue(created.getJdbcUrl().startsWith(url + "&allowLoadLocalInfile=false"));
+
+        JdbcExternalCatalog legacy = new JdbcExternalCatalog(2L, "legacy_catalog", null, properties, "");
+        JdbcExternalCatalog replayed = (JdbcExternalCatalog) CatalogFactory.createFromLog(legacy.constructEditLog());
+        Assert.assertEquals(legacy.getJdbcUrl(), replayed.getJdbcUrl());
+        Assert.assertFalse(replayed.getJdbcUrl().contains("allowLoadLocalInfile"));
+    }
+
+    private static Map<String, String> mysqlProperties() {
+        return new HashMap<>(ImmutableMap.of("type", "jdbc", JdbcResource.DRIVER_URL, "mysql-example.jar",
+                JdbcResource.DRIVER_CLASS, "com.mysql.cj.jdbc.Driver"));
     }
 
     @Test
