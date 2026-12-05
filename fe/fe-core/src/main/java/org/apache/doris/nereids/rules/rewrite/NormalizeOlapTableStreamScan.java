@@ -189,8 +189,11 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
         // projected/filtered columns so wide tables can prune unreferenced columns and skip
         // UPDATEs that only touch unreferenced columns. Gate on be_exec_version so rolling/smooth
         // upgrades fall back to full MIN_DELTA whenever an eligible BE predates projected support.
+        // Also keep full MIN_DELTA when the view allows/contains volatile expressions (e.g. UUID())
+        // so updates to unprojected columns still refresh the volatile output.
         if (isIncremental && streamScanType == BaseTableStream.StreamScanType.MIN_DELTA
                 && cascadesContext.getStatementContext().isIvmMTMVRewrite()
+                && !isNondeterministicIvmRefresh(cascadesContext)
                 && cascadesContext.getStatementContext().getBeExecVersion()
                         >= org.apache.doris.common.Config.PROJECTED_MIN_DELTA_MIN_BE_EXEC_VERSION) {
             scanParams.put(OlapScanNode.OLAP_PROJECTED_MIN_DELTA, "true");
@@ -522,5 +525,18 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                 ImmutableList.of(),
                 false,
                 children);
+    }
+
+    private boolean isNondeterministicIvmRefresh(CascadesContext cascadesContext) {
+        if (cascadesContext.getStatementContext().hasNondeterministic()) {
+            return true;
+        }
+        return cascadesContext.getStatementContext().getIvmRewriteContext()
+                .map(ctx -> ctx.getMtmv() != null
+                        && ctx.getMtmv().getMvProperties() != null
+                        && Boolean.parseBoolean(ctx.getMtmv().getMvProperties().get(
+                                org.apache.doris.common.util.PropertyAnalyzer
+                                        .PROPERTIES_ENABLE_NONDETERMINISTIC_FUNCTION)))
+                .orElse(false);
     }
 }

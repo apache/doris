@@ -133,21 +133,25 @@ uint32_t BlockReader::_resolve_source_column_ordinal(uint32_t ordinal, bool use_
 
 namespace {
 
-// In projected MIN_DELTA, an unprojected column may have changed while a projected column moved
-// between values that compare_at treats as equal (for example +0.0 vs -0.0, which SIGNBIT or
-// CAST distinguishes). Require bitwise equality for FLOAT/DOUBLE and conservatively retain
-// updates for complex/nested types that may carry floating-point sub-values.
-bool projected_min_delta_value_indistinguishable(const IColumn& before_col,
+// In projected MIN_DELTA, check types with special comparison semantics before calling
+// compare_at:
+// - Non-NULL complex/VARIANT/JSONB values are always retained conservatively without paying
+//   for a recursive compare_at walk.
+// - FLOAT/DOUBLE values require bitwise equality (distinguishing +0.0 vs -0.0).
+// Returns std::nullopt when normal compare_at should decide equality.
+std::optional<bool> projected_min_delta_precheck(const IColumn& before_col,
                                                  const IColumn& after_col, size_t after_row,
                                                  PrimitiveType primitive_type) {
     const IColumn* b_nested = &before_col;
     const IColumn* a_nested = &after_col;
     if (const auto* b_null = check_and_get_column<ColumnNullable>(before_col)) {
         const auto* a_null = assert_cast<const ColumnNullable*>(&after_col);
-        if (b_null->is_null_at(0) && a_null->is_null_at(after_row)) {
+        const bool b_is_null = b_null->is_null_at(0);
+        const bool a_is_null = a_null->is_null_at(after_row);
+        if (b_is_null && a_is_null) {
             return true;
         }
-        if (b_null->is_null_at(0) || a_null->is_null_at(after_row)) {
+        if (b_is_null || a_is_null) {
             return false;
         }
         b_nested = &b_null->get_nested_column();
@@ -167,7 +171,7 @@ bool projected_min_delta_value_indistinguishable(const IColumn& before_col,
         primitive_type == TYPE_JSONB) {
         return false;
     }
-    return true;
+    return std::nullopt;
 }
 
 } // namespace
@@ -191,17 +195,20 @@ bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row)
         } else {
             before_image_available = true;
         }
+        if (_changelog_projected_min_delta) {
+            auto precheck = projected_min_delta_precheck(
+                    *_stored_data_columns[before_idx], *_stored_data_columns[after_idx], last_row,
+                    remove_nullable(_read_schema->data_type(after_idx))->get_primitive_type());
+            if (precheck.has_value()) {
+                if (!*precheck) {
+                    return false;
+                }
+                continue;
+            }
+        }
         try {
             if (_stored_data_columns[before_idx]->compare_at(
                         0, last_row, *_stored_data_columns[after_idx], -1) != 0) {
-                return false;
-            }
-            if (_changelog_projected_min_delta &&
-                !projected_min_delta_value_indistinguishable(
-                        *_stored_data_columns[before_idx], *_stored_data_columns[after_idx],
-                        last_row,
-                        remove_nullable(_read_schema->data_type(after_idx))
-                                ->get_primitive_type())) {
                 return false;
             }
         } catch (const Exception& e) {
