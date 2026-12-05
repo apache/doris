@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <boost/iterator/iterator_facade.hpp>
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <ostream>
@@ -38,7 +39,10 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_struct.h"
 #include "exprs/aggregate/aggregate_function_reader.h"
 #include "runtime/runtime_state.h"
 #include "storage/changelog.h"
@@ -130,11 +134,92 @@ uint32_t BlockReader::_resolve_source_column_ordinal(uint32_t ordinal, bool use_
     return use_before ? _read_schema->before_column_ordinal(ordinal) : ordinal;
 }
 
-bool BlockReader::_min_delta_values_equal(size_t last_row) {
-    const auto& value_column_pairs = _read_schema->changelog_value_column_pairs();
-    if (!_read_schema->changelog_value_pairs_complete() || value_column_pairs.empty() ||
-        _min_delta_value_compare_unsupported) {
+namespace {
+
+// Returns true if a nested/complex type may contain FLOAT/DOUBLE/VARIANT/JSONB sub-values where
+// compare_at cannot distinguish signed zeros or exact representation. Complex types with only
+// exact scalar elements (e.g. ARRAY<INT>) return false so compare_at can suppress identical updates.
+bool complex_type_needs_conservative_retention(const DataTypePtr& raw_type) {
+    const DataTypePtr type = remove_nullable(raw_type);
+    const PrimitiveType pt = type->get_primitive_type();
+    if (pt == TYPE_FLOAT || pt == TYPE_DOUBLE || pt == TYPE_VARIANT || pt == TYPE_JSONB) {
+        return true;
+    }
+    if (const auto* arr = check_and_get_data_type<DataTypeArray>(type.get())) {
+        return complex_type_needs_conservative_retention(arr->get_nested_type());
+    }
+    if (const auto* map = check_and_get_data_type<DataTypeMap>(type.get())) {
+        return complex_type_needs_conservative_retention(map->get_key_type()) ||
+               complex_type_needs_conservative_retention(map->get_value_type());
+    }
+    if (const auto* st = check_and_get_data_type<DataTypeStruct>(type.get())) {
+        for (const auto& elem : st->get_elements()) {
+            if (complex_type_needs_conservative_retention(elem)) {
+                return true;
+            }
+        }
         return false;
+    }
+    return false;
+}
+
+// In projected MIN_DELTA, check types with special comparison semantics before calling
+// compare_at:
+// - Non-NULL VARIANT/JSONB and complex types containing FLOAT/DOUBLE/VARIANT/JSONB sub-values
+//   are retained conservatively without paying for a recursive compare_at walk.
+// - FLOAT/DOUBLE values require bitwise equality (distinguishing +0.0 vs -0.0).
+// Returns std::nullopt when normal compare_at should decide equality (including exact complex
+// types such as ARRAY<INT>).
+std::optional<bool> projected_min_delta_precheck(const IColumn& before_col,
+                                                 const IColumn& after_col, size_t after_row,
+                                                 const DataTypePtr& data_type) {
+    const IColumn* b_nested = &before_col;
+    const IColumn* a_nested = &after_col;
+    if (const auto* b_null = check_and_get_column<ColumnNullable>(before_col)) {
+        const auto* a_null = assert_cast<const ColumnNullable*>(&after_col);
+        const bool b_is_null = b_null->is_null_at(0);
+        const bool a_is_null = a_null->is_null_at(after_row);
+        if (b_is_null && a_is_null) {
+            return true;
+        }
+        if (b_is_null || a_is_null) {
+            return false;
+        }
+        b_nested = &b_null->get_nested_column();
+        a_nested = &a_null->get_nested_column();
+    }
+    const DataTypePtr nested_type = remove_nullable(data_type);
+    const PrimitiveType primitive_type = nested_type->get_primitive_type();
+    if (primitive_type == TYPE_FLOAT) {
+        const float b = assert_cast<const ColumnFloat32*>(b_nested)->get_data()[0];
+        const float a = assert_cast<const ColumnFloat32*>(a_nested)->get_data()[after_row];
+        return std::memcmp(&b, &a, sizeof(float)) == 0;
+    }
+    if (primitive_type == TYPE_DOUBLE) {
+        const double b = assert_cast<const ColumnFloat64*>(b_nested)->get_data()[0];
+        const double a = assert_cast<const ColumnFloat64*>(a_nested)->get_data()[after_row];
+        return std::memcmp(&b, &a, sizeof(double)) == 0;
+    }
+    if (primitive_type == TYPE_VARIANT || primitive_type == TYPE_JSONB ||
+        (is_complex_type(primitive_type) &&
+         complex_type_needs_conservative_retention(nested_type))) {
+        return false;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+bool BlockReader::_min_delta_values_equal(ChangelogOp first_op, size_t last_row) {
+    const auto& value_column_pairs = _read_schema->changelog_value_column_pairs();
+    if (!_read_schema->changelog_value_pairs_complete() || _min_delta_value_compare_unsupported) {
+        return false;
+    }
+    if (value_column_pairs.empty()) {
+        // Key-only projected MIN_DELTA (e.g. SELECT COUNT(*) FROM t): an UPDATE guarantees the
+        // key existed before and still exists after with no projected value changes. Retain
+        // DELETE -> APPEND/UPDATE conservatively in case the DELETE had no BEFORE image.
+        return _changelog_projected_min_delta && first_op == ChangelogOp::UPDATE;
     }
     bool before_image_available = false;
     for (const auto& [after_idx, before_idx] : value_column_pairs) {
@@ -143,6 +228,17 @@ bool BlockReader::_min_delta_values_equal(size_t last_row) {
             before_image_available |= !nullable->is_null_at(0);
         } else {
             before_image_available = true;
+        }
+        if (_changelog_projected_min_delta) {
+            auto precheck = projected_min_delta_precheck(*_stored_data_columns[before_idx],
+                                                         *_stored_data_columns[after_idx], last_row,
+                                                         _read_schema->data_type(after_idx));
+            if (precheck.has_value()) {
+                if (!*precheck) {
+                    return false;
+                }
+                continue;
+            }
         }
         try {
             if (_stored_data_columns[before_idx]->compare_at(
@@ -318,7 +414,7 @@ Status BlockReader::_min_delta_next_block(Block* block, bool* eof) {
         case changelog::AggregateFunctionMinDelta::ResultType::UPDATE_BEFORE_AFTER:
             if (changelog::is_valid_changelog_op(first_op) &&
                 changelog::is_valid_changelog_op(last_op) &&
-                _min_delta_values_equal(group_size - 1)) {
+                _min_delta_values_equal(first_op, group_size - 1)) {
                 break;
             }
             for (size_t ordinal = 0; ordinal < target_columns.size(); ++ordinal) {
@@ -585,6 +681,9 @@ Status BlockReader::init(const ReaderParams& read_params) {
             _read_schema->init_from_tablet_schema(*_tablet_schema, merge_by_sequence_mapping));
     if (is_changelog_merge_scan) {
         _min_delta_value_compare_unsupported = false;
+        _changelog_projected_min_delta =
+                read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA &&
+                read_params.changelog_projected_min_delta;
     }
 
     // Every merge and caller Block has the exact read-schema layout. Cache only

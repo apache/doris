@@ -185,6 +185,16 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                         streamWrapper, selectedPartitionIds, offsetMap, rowCountEstimates));
         Map<String, String> scanParams = new HashMap<>();
         scanParams.put(OlapScanNode.OLAP_INCREMENT_TYPE, streamScanType.toString());
+        // For IVM incremental MIN_DELTA scans (never historical snapshot rebuild), only compare
+        // projected/filtered columns so wide tables can prune unreferenced columns and skip
+        // UPDATEs that only touch unreferenced columns. Keep full MIN_DELTA when the view
+        // allows/contains volatile expressions (e.g. UUID()) so updates to unprojected columns
+        // still refresh the volatile output.
+        if (isIncremental && streamScanType == BaseTableStream.StreamScanType.MIN_DELTA
+                && cascadesContext.getStatementContext().isIvmMTMVRewrite()
+                && !isNondeterministicIvmRefresh(cascadesContext)) {
+            scanParams.put(OlapScanNode.OLAP_PROJECTED_MIN_DELTA, "true");
+        }
         LogicalOlapScan newScan = new LogicalOlapScan(cascadesContext.getStatementContext().getNextRelationId(),
                 table, scan.qualified(), selectedPartitionIds, ImmutableList.of(),
                 new ArrayList<>(), scan.getTableSample(), ImmutableList.of(),
@@ -512,5 +522,20 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
                 ImmutableList.of(),
                 false,
                 children);
+    }
+
+    private boolean isNondeterministicIvmRefresh(CascadesContext cascadesContext) {
+        if (cascadesContext.getStatementContext().hasNondeterministic()) {
+            return true;
+        }
+        return cascadesContext.getStatementContext().getIvmRewriteContext()
+                .map(ctx -> ctx.getMtmv() != null
+                        && ((ctx.getMtmv().getMvProperties() != null
+                                && Boolean.parseBoolean(ctx.getMtmv().getMvProperties().get(
+                                        org.apache.doris.common.util.PropertyAnalyzer
+                                                .PROPERTIES_ENABLE_NONDETERMINISTIC_FUNCTION)))
+                                || !org.apache.commons.collections4.CollectionUtils.isEmpty(
+                                        ctx.getMtmv().getExcludedTriggerTables())))
+                .orElse(false);
     }
 }
