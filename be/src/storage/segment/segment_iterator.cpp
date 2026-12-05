@@ -3059,6 +3059,13 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
         }
     }
 
+    // When the surviving rowids form a single contiguous run, read sequentially with
+    // seek + next_batch instead of gathering by rowid: read_by_rowids re-seeks per page
+    // even for contiguous rowids, so a low-selectivity filter that keeps most rows would
+    // otherwise pay that overhead on every deferred column.
+    const bool rowids_continuous =
+            (select_size > 1) && (rowids[select_size - 1] - rowids[0] == select_size - 1);
+
     for (auto cid : read_ordinals) {
         auto& colunm = (*mutable_columns)[cid];
         if (_no_need_read_key_data(cid, colunm, select_size)) {
@@ -3093,8 +3100,18 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                                      ? ColumnIterator::ReadPhase::PREDICATE
                                      : ColumnIterator::ReadPhase::NORMAL};
 
-        RETURN_IF_ERROR(
-                column_iter->read_by_rowids(rowids.data(), select_size, _current_columns[cid]));
+        if (rowids_continuous) {
+            size_t rows_read = select_size;
+            RETURN_IF_ERROR(column_iter->seek_to_ordinal(rowids[0]));
+            RETURN_IF_ERROR(column_iter->next_batch(&rows_read, _current_columns[cid]));
+            if (rows_read != select_size) {
+                return Status::Error<ErrorCode::INTERNAL_ERROR>("nrows({}) != rows_read({})",
+                                                                select_size, rows_read);
+            }
+        } else {
+            RETURN_IF_ERROR(
+                    column_iter->read_by_rowids(rowids.data(), select_size, _current_columns[cid]));
+        }
     }
 
     return Status::OK();
@@ -3348,11 +3365,6 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
                 // Read the deferred short-circuit-only columns for the surviving rowids.
                 // These columns were skipped in the first read, so the predicates below run
                 // on dense, batch-local columns instead of the batch-indexed first read.
-                // TODO: _read_columns_by_rowids always gathers by rowid, even when the
-                // surviving rowids form a long contiguous run (e.g. a low-selectivity filter
-                // that keeps most rows). Falling back to seek + next_batch for contiguous
-                // runs would avoid the per-page seek overhead and reduce the regression on
-                // such workloads.
                 RETURN_IF_ERROR(_read_columns_by_rowids(_short_circuit_ordinals, _block_rowids,
                                                         _sel_rowid_idx.data(), _selected_size,
                                                         &_current_columns, false, true));
