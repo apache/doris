@@ -91,6 +91,10 @@ struct LocalMergeContext {
 };
 
 struct GlobalMergeContext {
+    // Render under mtx without retaining the merger: after a stage 0 -> 1 reset,
+    // a diagnostic shared_ptr must not free the old Bloom filter on the dump thread.
+    std::string debug_string();
+
     std::mutex mtx;
     std::shared_ptr<RuntimeFilterMerger> merger;
     TRuntimeFilterDesc runtime_filter_desc;
@@ -119,7 +123,8 @@ public:
     std::vector<std::shared_ptr<RuntimeFilterConsumer>> get_consume_filters(int filter_id);
     Status register_consumer_filter(const RuntimeState* state, const TRuntimeFilterDesc& desc,
                                     int node_id,
-                                    std::shared_ptr<RuntimeFilterConsumer>* consumer_filter);
+                                    std::shared_ptr<RuntimeFilterConsumer>* consumer_filter,
+                                    uint32_t stage = 0);
 
     Status register_local_merge_producer_filter(const QueryContext* query_ctx,
                                                 const TRuntimeFilterDesc& desc,

@@ -20,9 +20,11 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 
 #include "exec/pipeline/thrift_builder.h"
+#include "exec/runtime_filter/runtime_filter_merger.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "runtime/query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -209,6 +211,71 @@ TEST_F(RuntimeFilterMgrTest, TestRuntimeFilterMergeControllerEntity) {
                         .build();
         EXPECT_TRUE(entity->init(ctx, param).ok());
     }
+}
+
+TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugStringKeepsStageConsistent) {
+    TNetworkAddress fe_address;
+    fe_address.hostname = BackendOptions::get_localhost();
+    fe_address.port = config::brpc_port;
+    auto query_ctx = QueryContext::create(TUniqueId(), ExecEnv::GetInstance(),
+                                          TQueryOptionsBuilder().build(), fe_address, true,
+                                          fe_address, QuerySource::INTERNAL_FRONTEND);
+    GlobalMergeContext context;
+    context.runtime_filter_desc = TRuntimeFilterDescBuilder(7).set_mode(false).build();
+    ASSERT_TRUE(RuntimeFilterMerger::create(query_ctx.get(), &context.runtime_filter_desc,
+                                            &context.merger)
+                        .ok());
+    context.merger->increase_expected_producer_num(3);
+
+    auto before = context.debug_string();
+    EXPECT_EQ(before.find("stage: 0, Merger:"), 0);
+    EXPECT_NE(before.find("mode: GLOBAL, stage: 0"), std::string::npos);
+    std::weak_ptr<RuntimeFilterMerger> old_merger = context.merger;
+    ASSERT_TRUE(context.reset(query_ctx.get()).ok());
+    auto after = context.debug_string();
+    EXPECT_EQ(after.find("stage: 1, Merger:"), 0);
+    EXPECT_NE(after.find("mode: GLOBAL, stage: 1"), std::string::npos);
+    EXPECT_EQ(context.merger->get_expected_producer_num(), 3);
+    // The rendered stage 0 string must not keep the old merger alive after reset.
+    EXPECT_TRUE(old_merger.expired());
+}
+
+TEST_F(RuntimeFilterMgrTest, GlobalMergeDebugStringSurvivesFailedReset) {
+    TNetworkAddress fe_address;
+    fe_address.hostname = BackendOptions::get_localhost();
+    fe_address.port = config::brpc_port;
+    auto query_ctx = QueryContext::create(TUniqueId(), ExecEnv::GetInstance(),
+                                          TQueryOptionsBuilder().build(), fe_address, true,
+                                          fe_address, QuerySource::INTERNAL_FRONTEND);
+    GlobalMergeContext context;
+    context.runtime_filter_desc = TRuntimeFilterDescBuilder(7).set_mode(false).build();
+    ASSERT_TRUE(RuntimeFilterMerger::create(query_ctx.get(), &context.runtime_filter_desc,
+                                            &context.merger)
+                        .ok());
+    context.merger->increase_expected_producer_num(3);
+    ASSERT_TRUE(context.reset(query_ctx.get()).ok());
+    auto before = context.debug_string();
+    auto* old_merger = context.merger.get();
+    EXPECT_EQ(before.find("stage: 1, Merger:"), 0);
+    EXPECT_NE(before.find("mode: GLOBAL, stage: 1"), std::string::npos);
+
+    // This object's expression is missing its declared child. Exercise the factory's
+    // Status failure after it has assigned the output pointer, without allocator hooks.
+    auto valid_desc = context.runtime_filter_desc;
+    context.runtime_filter_desc.src_expr.nodes.front().__set_num_children(1);
+    auto status = context.reset(query_ctx.get());
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("Failed to reconstruct expression tree"), std::string::npos);
+    EXPECT_EQ(context.debug_string(), before);
+    EXPECT_EQ(context.merger.get(), old_merger);
+    EXPECT_EQ(context.merger->get_expected_producer_num(), 3);
+
+    context.runtime_filter_desc = valid_desc;
+    ASSERT_TRUE(context.reset(query_ctx.get()).ok());
+    auto recovered = context.debug_string();
+    EXPECT_EQ(recovered.find("stage: 2, Merger:"), 0);
+    EXPECT_NE(recovered.find("mode: GLOBAL, stage: 2"), std::string::npos);
+    EXPECT_EQ(context.merger->get_expected_producer_num(), 3);
 }
 
 TEST_F(RuntimeFilterMgrTest, SplitRuntimeFilterPublishTargets) {
