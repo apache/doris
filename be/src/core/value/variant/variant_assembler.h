@@ -76,6 +76,8 @@ struct VariantAssemblerBatchView {
     const IColumn* root_jsonb = nullptr;
     std::span<const IColumn* const> materialized_columns;
     const ColumnMap* storage_map = nullptr;
+    // Legacy WALs carry a separate doc map alongside the sparse map.
+    const ColumnMap* legacy_doc_map = nullptr;
 };
 
 // Owns normalized PathInData/DataType metadata from create(), then prepares and assembles each

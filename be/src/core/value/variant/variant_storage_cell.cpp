@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "storage/segment/variant/v2/variant_storage_cell.h"
+#include "core/value/variant/variant_storage_cell.h"
 
 #include <array>
 #include <cstring>

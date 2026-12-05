@@ -65,6 +65,7 @@
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/typeid_cast.h"
 #include "core/types.h"
 #include "core/uint128.h"
 #include "storage/olap_common.h"
@@ -208,7 +209,8 @@ DataTypePtr DataTypeFactory::_create_primitive_data_type(const FieldType& type, 
     return result;
 }
 
-DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
+DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn,
+                                              const DataTypePtr& preferred_type) {
     DataTypePtr nested = nullptr;
     switch (pcolumn.type()) {
     case PGenericType::UINT8:
@@ -244,16 +246,31 @@ DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
     case PGenericType::STRING:
         nested = std::make_shared<DataTypeString>();
         break;
-    case PGenericType::VARIANT:
+    case PGenericType::VARIANT: {
+        using WireFormat = DataTypeVariantV2::WireFormat;
+        const auto* preferred_variant = preferred_type
+                                                ? typeid_cast<const DataTypeVariantV2*>(
+                                                          remove_nullable(preferred_type).get())
+                                                : nullptr;
         if (pcolumn.variant_is_v2()) {
             nested = std::make_shared<DataTypeVariantV2>(pcolumn.variant_max_subcolumns_count(),
                                                          pcolumn.variant_enable_doc_mode());
+        } else if (preferred_variant != nullptr) {
+            // Use the requested execution type's properties. The old metadata still
+            // determines which V1 wire layout the decoder must consume.
+            const auto wire_format = pcolumn.has_variant_enable_doc_mode()
+                                             ? WireFormat::V1_WITH_DOC_VALUE
+                                             : WireFormat::V1;
+            nested = std::make_shared<DataTypeVariantV2>(
+                    preferred_variant->variant_max_subcolumns_count(),
+                    preferred_variant->enable_doc_mode(), wire_format);
         } else {
             nested = std::make_shared<DataTypeVariant>(pcolumn.variant_max_subcolumns_count(),
                                                        pcolumn.variant_enable_doc_mode(),
                                                        pcolumn.has_variant_enable_doc_mode());
         }
         break;
+    }
     case PGenericType::JSONB:
         nested = std::make_shared<DataTypeJsonb>();
         break;
