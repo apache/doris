@@ -439,6 +439,18 @@ public class Config extends ConfigBase {
             varType = VariableAnnotation.EXPERIMENTAL)
     public static boolean enable_https = false;
 
+    @ConfField(description = "SNI Host check of the FE https connector, which rejects a request whose Host does not "
+            + "match the server certificate with 400 Invalid SNI. Only takes effect when enable_https is true. "
+            + "default: keep the connector's existing policy (Jetty enables the check; a custom "
+            + "HttpServerTlsProvider may set its own). true/false: explicitly enable/disable it. Setting false "
+            + "applies to every https route, including requests that send SNI. It only lets the server accept "
+            + "a Host that is not in the certificate, such as https://127.0.0.1:8050/metrics from a local "
+            + "metrics agent; a client that verifies the endpoint still needs a matching certificate SAN "
+            + "(an IP SAN for an IP URL). Prefer letting a local client use the certificate's DNS name resolved "
+            + "to the local address, which works with the check enabled.",
+            options = {"default", "true", "false"}, callback = OptionsConfHandler.class)
+    public static String https_sni_host_check = "default";
+
     @ConfField(description = "The number of acceptor threads for Jetty. Jetty's thread architecture model is very "
             + "simple, divided into three thread pools: acceptor, selector and worker. The acceptor is "
             + "responsible for accepting new connections, and then handing it over to the selector to "
