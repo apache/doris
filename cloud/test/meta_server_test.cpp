@@ -24,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -447,4 +448,72 @@ TEST(MetaServerTest, StartAndStop) {
     server->stop();
     brpc_server.Stop(1);
     brpc_server.Join();
+}
+
+TEST(MetaServerTest, InstanceWatcherEvictsDeletedInstance) {
+    auto txn_kv = std::make_shared<cloud::MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    auto resource_mgr = std::make_shared<cloud::ResourceManager>(txn_kv);
+    ASSERT_EQ(resource_mgr->init(), 0);
+
+    auto watcher = std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, resource_mgr);
+    ASSERT_EQ(watcher->start(), 0);
+    DORIS_CLOUD_DEFER {
+        watcher->stop();
+    };
+
+    const std::string instance_id = "watcher_deleted_inst";
+    const std::string node_uid = "watcher_deleted_uid";
+    const std::string inst_key = cloud::instance_key({instance_id});
+
+    cloud::InstanceInfoPB instance_pb;
+    instance_pb.set_instance_id(instance_id);
+    instance_pb.set_status(cloud::InstanceInfoPB::NORMAL);
+    auto* cluster = instance_pb.add_clusters();
+    cluster->set_cluster_id("cluster_1");
+    cluster->set_cluster_name("cluster_name_1");
+    cluster->set_type(cloud::ClusterPB::COMPUTE);
+    auto* node = cluster->add_nodes();
+    node->set_cloud_unique_id(node_uid);
+    node->set_ip("10.0.2.1");
+    node->set_host("10.0.2.1");
+    node->set_heartbeat_port(9050);
+
+    {
+        std::unique_ptr<cloud::Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(inst_key, instance_pb.SerializeAsString());
+        txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    auto wait_until = [](auto&& pred) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!pred() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return pred();
+    };
+
+    ASSERT_TRUE(wait_until([&]() {
+        std::vector<cloud::NodeInfo> nodes;
+        return resource_mgr->get_node(node_uid, &nodes).empty() && nodes.size() == 1 &&
+               resource_mgr->has_cached_version(instance_id);
+    }));
+
+    // Physically remove the instance key and bump the watch key (as InstanceRecycler does).
+    // With no in-flight publisher, watcher evicts the node and immediately reclaims the watermark.
+    {
+        std::unique_ptr<cloud::Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->remove(inst_key);
+        txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    ASSERT_TRUE(wait_until([&]() {
+        std::vector<cloud::NodeInfo> nodes;
+        return !resource_mgr->get_node(node_uid, &nodes).empty() &&
+               !resource_mgr->has_cached_version(instance_id);
+    }));
 }
