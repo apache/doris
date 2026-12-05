@@ -537,6 +537,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_FILE_CACHE = "enable_file_cache";
     public static final String ENABLE_FILE_CACHE_IO_ADAPTOR = "enable_file_cache_io_adaptor";
+    public static final String ENABLE_QUERY_READ_AHEAD = "enable_query_read_ahead";
 
     public static final String DISABLE_FILE_CACHE = "disable_file_cache";
 
@@ -2489,6 +2490,10 @@ public class SessionVariable implements Serializable, Writable {
             "允许外表查询在本地缓存读取较慢时自适应读取远端数据。",
             "Allow external queries to adaptively read remote data when local file-cache reads are slower."})
     public boolean enableFileCacheIoAdaptor = true;
+
+    @VariableMgr.VarAttr(name = ENABLE_QUERY_READ_AHEAD, needForward = true,
+            description = "Enable data-page read-ahead for cloud scans; requires asynchronous file-cache writes.")
+    public boolean enableQueryReadAhead = false;
 
     // Specify base path for file cache, or chose a random path.
     @VariableMgr.VarAttr(name = FILE_CACHE_BASE_PATH, needForward = true, setter = "setFileCacheBasePath",
@@ -6035,6 +6040,7 @@ public class SessionVariable implements Serializable, Writable {
 
         tResult.setEnableFileCache(enableFileCache);
         tResult.setEnableFileCacheIoAdaptor(enableFileCacheIoAdaptor);
+        tResult.setEnableQueryReadAhead(enableQueryReadAhead);
 
         tResult.setEnablePageCache(enablePageCache);
 

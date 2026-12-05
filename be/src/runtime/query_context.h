@@ -47,6 +47,7 @@
 namespace doris {
 
 namespace io {
+struct IOContext;
 class RemoteScanCacheWriteLimiter;
 } // namespace io
 
@@ -260,6 +261,8 @@ public:
         return _remote_scan_cache_write_limiter.get();
     }
 
+    const io::IOContext& io_context() const;
+
     // plan node id -> TFileScanRangeParams
     // only for file scan node
     std::map<int, TFileScanRangeParams> file_scan_range_params_map;
@@ -421,6 +424,7 @@ private:
     std::map<std::pair<TUniqueId, int>, RecCTEScanLocalState*> _cte_scan;
     std::mutex _cte_scan_lock;
     std::unique_ptr<io::RemoteScanCacheWriteLimiter> _remote_scan_cache_write_limiter;
+    std::unique_ptr<io::IOContext> _io_context;
 
 public:
     // when fragment of pipeline is closed, it will register its profile to this map by using add_fragment_profile
