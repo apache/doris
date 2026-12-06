@@ -478,6 +478,30 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseShortCircuitSurvivesDel
     }
 }
 
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, ShortCircuitOrderWithDeleteColumn) {
+    StorageReadOptions options(_stats);
+    options.runtime_state = &_state;
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    options.block_row_max = kDenseSelectorBlockRows;
+    auto predicate_on_delete_column = NullPredicate::create_shared(2, "c2", false, TYPE_INT);
+    options.column_predicates = {
+            ComparisonPredicateBase<TYPE_INT, PredicateType::LT>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(10)),
+            NullPredicate::create_shared(1, "c1", false, TYPE_INT), predicate_on_delete_column};
+    options.delete_condition_predicates->add_column_predicate(
+            SingleColumnBlockPredicate::create_unique(
+                    ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
+                            2, "c2", Field::create_field<TYPE_INT>(-1))));
+    ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+
+    auto block = _schema->create_read_block();
+    ASSERT_TRUE(_reader->next_batch(&block).ok());
+    // The vectorized predicate keeps IDs 0..9. The leading NULL check eliminates IDs 0 and 8
+    // before the predicate on the first-read DELETE column sees the selector.
+    ASSERT_EQ(block.rows(), 8);
+    EXPECT_EQ(predicate_on_delete_column->_predicate_input_rows_counter->value(), 8);
+}
+
 TEST_F(SegmentIteratorDenseSelectorIntegrationTest, EmptyBatchAdvancesRuntimeFilterSamplingViaScan) {
     StorageReadOptions options(_stats);
     options.runtime_state = &_state;

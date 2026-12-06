@@ -260,7 +260,7 @@ TEST_F(SegmentIteratorLazyPrunedTest, emptySelectionStillFinalizesLazyPlaceholde
 }
 
 TEST_F(SegmentIteratorLazyPrunedTest, splitsShortCircuitOnlyColumnsFromFirstRead) {
-    auto tablet_schema = make_multi_int_tablet_schema(5);
+    auto tablet_schema = make_multi_int_tablet_schema(7);
     auto read_schema = make_read_schema(tablet_schema);
     StorageReadOptions opts(_stats);
     SegmentIterator iter(nullptr, read_schema, opts);
@@ -271,21 +271,28 @@ TEST_F(SegmentIteratorLazyPrunedTest, splitsShortCircuitOnlyColumnsFromFirstRead
                             ComparisonPredicateBase<TYPE_INT, PredicateType::EQ>::create_shared(
                                     2, "c2", Field::create_field<TYPE_INT>(2)),
                             NullPredicate::create_shared(2, "c2", false, TYPE_INT),
-                            NullPredicate::create_shared(3, "c3", false, TYPE_INT)};
+                            NullPredicate::create_shared(3, "c3", false, TYPE_INT),
+                            NullPredicate::create_shared(4, "c4", false, TYPE_INT),
+                            NullPredicate::create_shared(1, "c1", false, TYPE_INT),
+                            NullPredicate::create_shared(4, "c4", false, TYPE_INT),
+                            NullPredicate::create_shared(5, "c5", false, TYPE_INT)};
     iter._column_states[3].has_delete_pred = true;
 
     ASSERT_TRUE(iter._vec_init_lazy_materialization().ok());
 
-    EXPECT_EQ(iter._predicate_ordinals, (std::vector<ColumnId> {0, 2, 3}));
-    EXPECT_EQ(iter._short_circuit_ordinals, (std::vector<ColumnId> {1}));
+    EXPECT_EQ(iter._predicate_ordinals, (std::vector<ColumnId> {0, 1, 2, 3, 4}));
+    EXPECT_EQ(iter._short_circuit_ordinals, (std::vector<ColumnId> {5}));
     EXPECT_TRUE(iter._common_expr_ordinals.empty());
-    EXPECT_EQ(iter._output_ordinals, (std::vector<ColumnId> {4}));
+    EXPECT_EQ(iter._output_ordinals, (std::vector<ColumnId> {6}));
 
-    ASSERT_EQ(iter._short_cir_eval_predicate.size(), 2);
-    EXPECT_EQ(iter._short_cir_eval_predicate[0]->column_id(), 2);
-    EXPECT_EQ(iter._short_cir_eval_predicate[1]->column_id(), 3);
+    // Keeping c1's second predicate in the prefix pulls in c4 and its second predicate too.
+    const std::vector<ColumnId> expected_prefix {1, 2, 3, 4, 1, 4};
+    ASSERT_EQ(iter._short_cir_eval_predicate.size(), expected_prefix.size());
+    for (size_t i = 0; i < expected_prefix.size(); ++i) {
+        EXPECT_EQ(iter._short_cir_eval_predicate[i]->column_id(), expected_prefix[i]);
+    }
     ASSERT_EQ(iter._dense_short_circuit_predicates.size(), 1);
-    EXPECT_EQ(iter._dense_short_circuit_predicates[0]->column_id(), 1);
+    EXPECT_EQ(iter._dense_short_circuit_predicates[0]->column_id(), 5);
     EXPECT_TRUE(iter._is_need_vec_eval);
     EXPECT_TRUE(iter._is_need_short_eval);
 }

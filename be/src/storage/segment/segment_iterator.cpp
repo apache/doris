@@ -2483,37 +2483,36 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
         vec_pred_columns[predicate->column_id()] = true;
     }
 
-    // A short-circuit predicate stays on the sparse (batch-indexed) path when its column is
-    // also used by a vectorized predicate or a delete condition, or when no vectorized
-    // predicate exists at all. A column that samples a runtime filter is read in the first
-    // pass so every predicate on it keeps using batch coordinates, and every predicate ordered
-    // before the last such filter stays sparse too, preserving the merge-base evaluation order
-    // so the filter samples the same rows it did before. Only the remaining short-circuit-only
-    // columns behind a vectorized predicate move to the dense, batch-local path.
-    std::vector<bool> runtime_filter_columns(_schema->num_read_columns(), false);
-    int last_runtime_filter_pos = -1;
-    for (size_t i = 0; i < _short_cir_eval_predicate.size(); ++i) {
-        if (_short_cir_eval_predicate[i]->is_runtime_filter()) {
-            runtime_filter_columns[_short_cir_eval_predicate[i]->column_id()] = true;
-            last_runtime_filter_pos = static_cast<int>(i);
-        }
-    }
-    std::vector<bool> sparse_columns = runtime_filter_columns;
-    for (int i = 0; i <= last_runtime_filter_pos; ++i) {
-        sparse_columns[_short_cir_eval_predicate[i]->column_id()] = true;
-    }
-    {
-        std::vector<std::shared_ptr<ColumnPredicate>> short_circuit_predicates;
-        short_circuit_predicates.swap(_short_cir_eval_predicate);
-        for (const auto& predicate : short_circuit_predicates) {
+    if (has_vec_pred && !_short_cir_eval_predicate.empty()) {
+        // Preserve the short-circuit order by deferring only a suffix. For example, an IS NOT
+        // NULL preceding a LIKE on a DELETE column must reduce the selector before LIKE runs.
+        size_t first_read_count = 0;
+        std::vector<size_t> last_predicate_end(_schema->num_read_columns());
+        for (size_t i = 0; i < _short_cir_eval_predicate.size(); ++i) {
+            const auto& predicate = _short_cir_eval_predicate[i];
             auto cid = predicate->column_id();
-            if (!has_vec_pred || vec_pred_columns[cid] || _column_states[cid].has_delete_pred ||
-                sparse_columns[cid]) {
-                _short_cir_eval_predicate.push_back(predicate);
-            } else {
-                _dense_short_circuit_predicates.push_back(predicate);
+            last_predicate_end[cid] = i + 1;
+            if (vec_pred_columns[cid] || _column_states[cid].has_delete_pred ||
+                predicate->is_runtime_filter()) {
+                first_read_count = i + 1;
             }
         }
+
+        // A column must use the same row coordinates for all its predicates. Extending through
+        // a column's last predicate can bring more columns into the prefix, so scan its full
+        // growing length. In [a, DELETE b, c, a, c, d], only d can be deferred.
+        for (size_t i = 0; i < first_read_count; ++i) {
+            auto cid = _short_cir_eval_predicate[i]->column_id();
+            first_read_count = std::max(first_read_count, last_predicate_end[cid]);
+        }
+
+        auto deferred = _short_cir_eval_predicate.begin() + first_read_count;
+        _dense_short_circuit_predicates.reserve(_short_cir_eval_predicate.size() -
+                                                first_read_count);
+        for (auto it = deferred; it != _short_cir_eval_predicate.end(); ++it) {
+            _dense_short_circuit_predicates.push_back(std::move(*it));
+        }
+        _short_cir_eval_predicate.erase(deferred, _short_cir_eval_predicate.end());
     }
 
     std::vector<bool> short_pred_columns(_schema->num_read_columns(), false);
