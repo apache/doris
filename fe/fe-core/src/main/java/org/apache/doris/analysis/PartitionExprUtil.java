@@ -37,6 +37,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.thrift.TNullableStringLiteral;
 
 import com.google.common.base.Objects;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeMap;
@@ -443,6 +444,22 @@ public class PartitionExprUtil {
             fullRanges.put(name, range);
         }
 
+        // The key is uncovered. Seek its neighbors without scanning the rest of the bucket.
+        Range<PartitionKey> gapContaining(PartitionKey key, Range<PartitionKey> bucket) {
+            Range<PartitionKey> gap = bucket;
+            Range<PartitionKey> before = Iterables.getFirst(ranges.subRangeMap(Range.lessThan(key))
+                    .asDescendingMapOfRanges().keySet(), null);
+            if (before != null) {
+                gap = gap.intersection(Range.atLeast(before.upperEndpoint()));
+            }
+            Range<PartitionKey> after = Iterables.getFirst(ranges.subRangeMap(Range.atLeast(key))
+                    .asMapOfRanges().keySet(), null);
+            if (after != null) {
+                gap = gap.intersection(Range.lessThan(after.lowerEndpoint()));
+            }
+            return gap;
+        }
+
         String allocateName(String baseName) {
             String name = baseName;
             int suffix = 0;
@@ -473,22 +490,22 @@ public class PartitionExprUtil {
         Range<PartitionKey> requested = Range.closedOpen(
                 PartitionKey.createPartitionKey(requestedDesc.getLowerValues(), columns),
                 PartitionKey.createPartitionKey(requestedDesc.getUpperValues(), columns));
-        RangeSet<PartitionKey> missing = TreeRangeSet.create();
-        missing.add(requested);
-        for (Map.Entry<Range<PartitionKey>, String> entry
-                : lookup.ranges.subRangeMap(requested).asMapOfRanges().entrySet()) {
-            missing.remove(entry.getKey());
-            // subRangeMap clips the bounds; validate the original complete range at result lookup.
-            if (originalKey == null) {
+        Set<Range<PartitionKey>> gaps;
+        if (originalKey != null) {
+            gaps = Collections.singleton(lookup.gapContaining(originalKey, requested));
+        } else {
+            RangeSet<PartitionKey> missing = TreeRangeSet.create();
+            missing.add(requested);
+            for (Map.Entry<Range<PartitionKey>, String> entry
+                    : lookup.ranges.subRangeMap(requested).asMapOfRanges().entrySet()) {
+                missing.remove(entry.getKey());
+                // subRangeMap clips the bounds; validate the original complete range at result lookup.
                 plan.expectedRanges.put(entry.getValue(), lookup.fullRanges.get(entry.getValue()));
             }
+            gaps = missing.asRanges();
         }
-        // A legacy range [08:00,16:00) leaves two gaps. Index new gaps after consuming
-        // the overlap view so later buckets in this request cannot plan overlapping ADDs.
-        for (Range<PartitionKey> gap : missing.asRanges()) {
-            if (originalKey != null && !gap.contains(originalKey)) {
-                continue;
-            }
+        // Consume lookup views before indexing new gaps. Later rows must reuse planned gaps.
+        for (Range<PartitionKey> gap : gaps) {
             String baseName = gap.equals(requested) ? canonicalName
                     : "p" + timestampTzBoundaryName(gap.lowerEndpoint())
                             + "_" + timestampTzBoundaryName(gap.upperEndpoint());

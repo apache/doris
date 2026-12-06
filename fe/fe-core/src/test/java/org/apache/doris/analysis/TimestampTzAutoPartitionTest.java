@@ -20,7 +20,9 @@ package org.apache.doris.analysis;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ListPartitionItem;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.RangePartitionItem;
@@ -30,6 +32,7 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.AutoBucketCalculator;
 import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
 import org.apache.doris.nereids.load.NereidsStreamLoadTask;
+import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -56,9 +59,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.time.LocalDateTime;
 import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
@@ -66,6 +71,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 class TimestampTzAutoPartitionTest extends TestWithFeService {
@@ -243,6 +249,115 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         Assertions.assertEquals(originals.length, result.getPartitionsSize());
         Assertions.assertTrue(result.getPartitions().stream()
                 .noneMatch(partition -> partition.getId() == table.getPartition("middle").getId()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 1025})
+    void rangeFindsManyGapsWithoutRepeatedBucketScans(int gapCount) throws Exception {
+        int existingCount = 1024;
+        OlapTable table = create("range_gap_cost_" + gapCount, "RANGE (date_trunc(ts, 'year')) ()");
+        LocalDateTime start = LocalDateTime.of(2024, 1, 1, 0, 0);
+        AtomicLong keyReads = new AtomicLong();
+        table.writeLock();
+        try {
+            // Alternate one-minute gaps and one-minute formal partitions inside one year.
+            // No tablets are needed: this test exercises planning, not DDL publication.
+            for (int i = 0; i < existingCount; i++) {
+                long id = Env.getCurrentEnv().getNextId();
+                table.addPartition(new Partition(id, "existing_" + i,
+                        new MaterializedIndex(id, MaterializedIndex.IndexState.NORMAL),
+                        table.getDefaultDistributionInfo()));
+                Range<PartitionKey> range = Range.closedOpen(
+                        new CountingPartitionKey(timestampKey(table, start.plusMinutes(2L * i + 1)), keyReads),
+                        new CountingPartitionKey(timestampKey(table, start.plusMinutes(2L * i + 2)), keyReads));
+                table.getPartitionInfo().setItem(id, false, new RangePartitionItem(range));
+            }
+        } finally {
+            table.writeUnlock();
+        }
+        Set<Range<PartitionKey>> expected = new HashSet<>();
+        List<String> originals = new ArrayList<>();
+        for (int i = 0; i < gapCount; i++) {
+            LocalDateTime lower = start.plusMinutes(2L * i);
+            LocalDateTime upper = i == existingCount ? start.plusYears(1) : lower.plusMinutes(1);
+            expected.add(Range.closedOpen(timestampKey(table, lower), timestampKey(table, upper)));
+            // Distinct rows in an already planned gap must reuse that gap.
+            originals.add(timestampKey(table, lower).getKeys().get(0).getStringValue());
+            originals.add(timestampKey(table, lower.plusSeconds(30)).getKeys().get(0).getStringValue());
+        }
+        TCreatePartitionRequest request = rangeRequest(table, "2024-01-01 00:00:00+00:00",
+                originals.toArray(new String[0]));
+        keyReads.set(0);
+        PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(table,
+                new ArrayList<>(request.getPartitionValues()), table.getPartitionInfo(),
+                request.getOriginalPartitionValues());
+        long planningKeyReads = keyReads.get();
+        Assertions.assertEquals(gapCount, plan.getNewPartitionNames().size());
+        Set<Range<PartitionKey>> actual = new HashSet<>();
+        for (AddPartitionOp op : plan.buildAddPartitionOps(table).values()) {
+            PartitionKeyDesc desc = op.getSingeRangePartitionDesc().getPartitionKeyDesc();
+            actual.add(Range.closedOpen(
+                    PartitionKey.createPartitionKey(desc.getLowerValues(),
+                            table.getPartitionInfo().getPartitionColumns()),
+                    PartitionKey.createPartitionKey(desc.getUpperValues(),
+                            table.getPartitionInfo().getPartitionColumns())));
+        }
+        Assertions.assertEquals(expected, actual);
+        // Include index construction in the bound. Repeated whole-bucket scans exceed it.
+        Assertions.assertTrue(planningKeyReads <= 128L * (existingCount + originals.size()),
+                () -> "Repeated RANGE scans: " + planningKeyReads + " catalog endpoint-key reads for "
+                        + gapCount + " gaps");
+    }
+
+    private PartitionKey timestampKey(OlapTable table, LocalDateTime value) throws AnalysisException {
+        String text = new DateLiteral(value, table.getPartitionInfo().getPartitionColumns().get(0).getType())
+                .getStringValue();
+        return PartitionKey.createPartitionKey(List.of(new PartitionValue(text)),
+                table.getPartitionInfo().getPartitionColumns());
+    }
+
+    @Test
+    void rangeClipsNeighborGapToUtcBucket() throws Exception {
+        OlapTable table = create("range_outside_neighbors", "RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION earlier VALUES [('2024-01-01 00:00:00+00:00'), ('2024-01-02 00:00:00+00:00')), "
+                + "PARTITION later VALUES [('2024-01-06 00:00:00+00:00'), ('2024-01-07 00:00:00+00:00')))");
+        TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                rangeRequest(table, "2024-01-04 00:00:00+00:00", "2024-01-04 12:00:00+00:00"));
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+        Assertions.assertEquals(1, result.getPartitionsSize());
+        Assertions.assertEquals(3, table.getPartitionNum());
+        Assertions.assertEquals(Range.closedOpen(timestampKey(table, LocalDateTime.of(2024, 1, 4, 0, 0)),
+                timestampKey(table, LocalDateTime.of(2024, 1, 5, 0, 0))), ranges(table).get(1));
+    }
+
+    @Test
+    void rangeNeighborGapPreservesMaxValue() throws Exception {
+        OlapTable table = create("range_last_gap", "RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION earlier VALUES [('9999-12-31 00:00:00+00:00'), ('9999-12-31 12:00:00+00:00')))");
+        TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                rangeRequest(table, "9999-12-31 00:00:00+00:00", "9999-12-31 23:59:59.999999+00:00"));
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+        Assertions.assertEquals(1, result.getPartitionsSize());
+        Assertions.assertEquals(2, table.getPartitionNum());
+        Assertions.assertEquals(timestampKey(table, LocalDateTime.of(9999, 12, 31, 12, 0)),
+                ranges(table).get(1).lowerEndpoint());
+        Assertions.assertTrue(ranges(table).get(1).upperEndpoint().isMaxValue());
+    }
+
+    private static class CountingPartitionKey extends PartitionKey {
+        private final AtomicLong reads;
+
+        private CountingPartitionKey(PartitionKey key, AtomicLong reads) {
+            super.getKeys().addAll(key.getKeys());
+            getTypes().addAll(key.getTypes());
+            this.reads = reads;
+        }
+
+        @Override
+        public List<LiteralExpr> getKeys() {
+            reads.incrementAndGet();
+            return super.getKeys();
+        }
     }
 
     @Test
