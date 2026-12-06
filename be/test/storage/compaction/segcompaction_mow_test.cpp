@@ -43,6 +43,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -59,14 +60,9 @@ public:
     SegCompactionMoWTest() = default;
 
     void SetUp() {
-        config::enable_segcompaction = true;
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
-
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = std::string(buffer) + "/data_test";
+        test::set_config(config::storage_root_path, std::string(buffer) + "/data_test");
 
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
@@ -98,7 +94,6 @@ public:
     }
 
     void TearDown() {
-        config::enable_segcompaction = false;
         ExecEnv* exec_env = doris::ExecEnv::GetInstance();
         s_engine = nullptr;
         exec_env->set_storage_engine(nullptr);
@@ -316,9 +311,16 @@ private:
     std::unique_ptr<DataDir> _data_dir;
 };
 
+DORIS_TEST_SUITE_CONFIG(SegCompactionMoWTest) {
+    config::enable_segcompaction = true;
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
+
 TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
     std::string delete_ratio = GetParam();
-    config::enable_segcompaction = true;
+    test::set_config(config::enable_segcompaction, true);
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema);
@@ -326,9 +328,9 @@ TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
     RowsetSharedPtr rowset;
     const int num_segments = 15;
     const uint32_t rows_per_segment = 4096;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
-    config::segcompaction_batch_size = 10;
+    test::set_config(config::segcompaction_candidate_max_rows, 6000); // set threshold above
+                                                                      // rows_per_segment
+    test::set_config(config::segcompaction_batch_size, 10);
     DeleteBitmapPtr delete_bitmap = std::make_shared<DeleteBitmap>(TABLET_ID);
     uint32_t rows_mark_deleted = 0;
     { // write `num_segments * rows_per_segment` rows to rowset
@@ -423,14 +425,14 @@ TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
 }
 
 TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
-    config::enable_segcompaction = true;
+    test::set_config(config::enable_segcompaction, true);
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
+    test::set_config(config::segcompaction_candidate_max_rows, 6000); // set threshold above
+                                                                      // rows_per_segment
     DeleteBitmapPtr delete_bitmap = std::make_shared<DeleteBitmap>(TABLET_ID);
     uint32_t rows_mark_deleted = 0;
     uint32_t total_written_rows = 0;
@@ -653,14 +655,14 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
 }
 
 TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_OoOoO) {
-    config::enable_segcompaction = true;
+    test::set_config(config::enable_segcompaction, true);
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-    config::segcompaction_batch_size = 5;
+    test::set_config(config::segcompaction_candidate_max_rows, 6000); // set threshold above
+    test::set_config(config::segcompaction_batch_size, 5);
     DeleteBitmapPtr delete_bitmap = std::make_shared<DeleteBitmap>(TABLET_ID);
     uint32_t rows_mark_deleted = 0;
     uint32_t total_written_rows = 0;
@@ -840,7 +842,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_OoOoO) {
 }
 
 TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
-    config::enable_segcompaction = true;
+    test::set_config(config::enable_segcompaction, true);
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema);
@@ -848,9 +850,9 @@ TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
     RowsetSharedPtr rowset;
     const int num_segments = 8;
     const uint32_t rows_per_segment = 4096;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
-    config::segcompaction_batch_size = 10;
+    test::set_config(config::segcompaction_candidate_max_rows, 6000); // set threshold above
+                                                                      // rows_per_segment
+    test::set_config(config::segcompaction_batch_size, 10);
     DeleteBitmapPtr delete_bitmap = std::make_shared<DeleteBitmap>(TABLET_ID);
     uint32_t rows_mark_deleted = 0;
     { // write `num_segments * rows_per_segment` rows to rowset
@@ -921,9 +923,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
 // Control the race by completing T1's segment compaction, then publishing T2's live key,
 // then calculating T1's publish bitmap. No sleeps or scheduler timing determine the order.
 TEST_F(SegCompactionMoWTest, ExpiredKeysSurviveUntilPublishConflictResolution) {
-    const auto old_batch_size = config::segcompaction_batch_size;
-    config::segcompaction_batch_size = 3;
-    Defer restore_batch_size([&] { config::segcompaction_batch_size = old_batch_size; });
+    test::set_config(config::segcompaction_batch_size, 3);
     auto schema = std::make_shared<TabletSchema>();
     create_tablet_schema(schema);
     TabletSchemaPB pb;

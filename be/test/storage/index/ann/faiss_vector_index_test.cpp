@@ -49,8 +49,9 @@
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
 // metrics.h not used directly here
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/index/ann/vector_search_utils.h"
+#include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/cpu_info.h"
 #include "util/defer_op.h"
 
@@ -60,12 +61,9 @@ namespace doris {
 
 // Verify native IVF labels and HNSW IDMap through serialization and query-time filtering.
 TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
-    const bool previous = config::enable_ann_index_empty_array;
-    config::enable_ann_index_empty_array = false;
-    Defer restore_config([&] { config::enable_ann_index_empty_array = previous; });
+    test::set_config(config::enable_ann_index_empty_array, false);
     // FAISS serialization and readers do not consult the index-writer feature flag.
-    AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
     for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
                       FaissBuildParameter::IndexType::IVF_ON_DISK}) {
         for (auto metric :
@@ -284,8 +282,7 @@ TEST_F(VectorSearchTest, LegacyDenseHnswNeedsNoLabelCollection) {
 }
 
 TEST_F(VectorSearchTest, DenseIvfComplementsDoNotCollectAllListIds) {
-    AnnIndexIVFListCache::create_global_cache(16 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(16 * 1024 * 1024);
     for (auto type :
          {FaissBuildParameter::IndexType::IVF, FaissBuildParameter::IndexType::IVF_ON_DISK}) {
         FaissBuildParameter build;
@@ -560,10 +557,7 @@ TEST_F(VectorSearchTest, OmpThreadBudgetNeverExceedsLimit) {
     // Keep this workload small to avoid long-running BE UT under ASAN.
     constexpr int kNumVectors = 500;
 
-    const auto old_omp_threads_limit = config::omp_threads_limit;
-    config::omp_threads_limit = 1;
-    Defer reset_omp_threads_limit(
-            [&old_omp_threads_limit]() { config::omp_threads_limit = old_omp_threads_limit; });
+    test::set_config(config::omp_threads_limit, 1);
 
     auto* budget_metric = DorisMetrics::instance()->ann_index_build_index_threads;
     std::atomic<bool> start {false};
@@ -626,27 +620,25 @@ class AnnOmpThreadBudgetTest : public VectorSearchTest {
 public:
     void SetUp() override {
         VectorSearchTest::SetUp();
-        _old_limit = config::omp_threads_limit;
-        _old_threads_per_task = config::ann_index_build_threads_per_task;
         _old_num_cores = CpuInfo::num_cores_;
         _old_omp_threads = omp_get_max_threads();
     }
 
     void TearDown() override {
         EXPECT_EQ(DorisMetrics::instance()->ann_index_build_index_threads->value(), 0);
-        config::omp_threads_limit = _old_limit;
-        config::ann_index_build_threads_per_task = _old_threads_per_task;
         CpuInfo::num_cores_ = _old_num_cores;
         omp_set_num_threads(_old_omp_threads);
         VectorSearchTest::TearDown();
     }
 
 private:
-    int _old_limit = 0;
-    int _old_threads_per_task = 0;
     int _old_num_cores = 0;
     int _old_omp_threads = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnOmpThreadBudgetTest) {
+    doris::declare_vector_search_test_config();
+}
 
 } // namespace
 
@@ -655,6 +647,9 @@ TEST_F(AnnOmpThreadBudgetTest, ConfigurationRejectsInvalidReservations) {
     EXPECT_FALSE(field.valmutable);
     const auto& validate = config::RegisterConfValidator::_s_field_validator->at(
             "ann_index_build_threads_per_task");
+    // The test feeds the validator values it rejects, which only a direct write gets into the
+    // field; test::set_config() would refuse them.
+    test::expect_config_change(config::ann_index_build_threads_per_task);
     for (int value : {-2, 0}) {
         config::ann_index_build_threads_per_task = value;
         EXPECT_FALSE(validate()) << value;
@@ -681,8 +676,8 @@ TEST_F(AnnOmpThreadBudgetTest, FixedAndAutomaticReservations) {
     for (const auto& test : cases) {
         SCOPED_TRACE(testing::Message()
                      << "total=" << test.total << ", per_task=" << test.per_task);
-        config::omp_threads_limit = test.total;
-        config::ann_index_build_threads_per_task = test.per_task;
+        test::set_config(config::omp_threads_limit, test.total);
+        test::set_config(config::ann_index_build_threads_per_task, test.per_task);
         FaissVectorIndex index;
         auto mock = std::make_unique<testing::StrictMock<MockFaissBuildIndex>>();
         auto check_budget = [&](faiss::idx_t, const float*) {
@@ -701,8 +696,8 @@ TEST_F(AnnOmpThreadBudgetTest, FixedAndAutomaticReservations) {
 }
 
 TEST_F(AnnOmpThreadBudgetTest, AutomaticReservationsKeepFirstCpuSnapshot) {
-    config::omp_threads_limit = -1;
-    config::ann_index_build_threads_per_task = -1;
+    test::set_config(config::omp_threads_limit, -1);
+    test::set_config(config::ann_index_build_threads_per_task, -1);
     const int expected_threads = CpuInfo::num_cores() < 32 ? 1 : 4;
     const int expected_limit = std::max(1, CpuInfo::num_cores() * 4 / 5);
     float value = 0;
@@ -723,21 +718,21 @@ TEST_F(AnnOmpThreadBudgetTest, AutomaticReservationsKeepFirstCpuSnapshot) {
     // Also request the whole budget to verify that auto total sizing uses the same snapshot.
     for (int cores : {1, 64}) {
         CpuInfo::num_cores_ = cores;
-        config::ann_index_build_threads_per_task = -1;
+        test::set_config(config::ann_index_build_threads_per_task, -1);
         EXPECT_TRUE(index.train(0, &value).ok());
-        config::ann_index_build_threads_per_task = std::numeric_limits<int>::max();
+        test::set_config(config::ann_index_build_threads_per_task, std::numeric_limits<int>::max());
         EXPECT_TRUE(index.add(0, &value).ok());
     }
 }
 
 TEST_F(AnnOmpThreadBudgetTest, ConcurrentCallsKeepFixedReservations) {
-    config::ann_index_build_threads_per_task = 4;
+    test::set_config(config::ann_index_build_threads_per_task, 4);
     float value = 0;
     auto* metric = DorisMetrics::instance()->ann_index_build_index_threads;
     // Two calls fit in 10 slots. With 7 slots, the second must wait rather than take 3.
     for (int total : {10, 7}) {
         SCOPED_TRACE(total);
-        config::omp_threads_limit = total;
+        test::set_config(config::omp_threads_limit, total);
         std::promise<void> first_entered;
         auto first_entered_future = first_entered.get_future();
         std::promise<void> release_first;
@@ -789,8 +784,8 @@ TEST_F(AnnOmpThreadBudgetTest, ConcurrentCallsKeepFixedReservations) {
 }
 
 TEST_F(AnnOmpThreadBudgetTest, FailedTrainingReleasesReservation) {
-    config::omp_threads_limit = 4;
-    config::ann_index_build_threads_per_task = 4;
+    test::set_config(config::omp_threads_limit, 4);
+    test::set_config(config::ann_index_build_threads_per_task, 4);
     float value = 0;
     FaissVectorIndex index;
     auto mock = std::make_unique<testing::StrictMock<MockFaissBuildIndex>>();
@@ -1933,8 +1928,7 @@ TEST_F(VectorSearchTest, InnerProductRangeSearchZeroAndNegativeRadius) {
 }
 
 TEST_F(VectorSearchTest, IVFOnDiskSaveLoadAndSearch) {
-    AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
 
     auto index1 = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;
@@ -1974,29 +1968,43 @@ TEST_F(VectorSearchTest, IVFOnDiskSaveLoadAndSearch) {
     ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, result).ok());
     EXPECT_GT(result.roaring->cardinality(), 0u);
     EXPECT_GT(result.ivf_on_disk_cache_miss_cnt, 0);
+    auto* page_cache = StoragePageCache::instance();
+    EXPECT_GT(page_cache->mem_tracker(DATA_PAGE)->consumption(), 0);
+    EXPECT_EQ(page_cache->mem_tracker(INDEX_PAGE)->consumption(), 0);
+
+    IndexSearchResult warm_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, warm_result).ok());
+    EXPECT_GT(warm_result.ivf_on_disk_cache_hit_cnt, 0);
+    EXPECT_EQ(warm_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*warm_result.roaring, *result.roaring);
+
+    // Clearing the shared data-page cache must evict IVF lists too.
+    page_cache->_data_page_cache->prune_all(true);
+    IndexSearchResult reloaded_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, reloaded_result).ok());
+    EXPECT_GT(reloaded_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*reloaded_result.roaring, *result.roaring);
+
+    // Even a warm page cache must be bypassed when storage page caching is disabled.
+    test::set_config(config::disable_storage_page_cache, true);
+    IndexSearchResult uncached_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, uncached_result).ok());
+    EXPECT_EQ(uncached_result.ivf_on_disk_cache_hit_cnt, 0);
+    EXPECT_EQ(uncached_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*uncached_result.roaring, *result.roaring);
+    for (size_t i = 0; i < result.roaring->cardinality(); ++i) {
+        EXPECT_FLOAT_EQ(warm_result.distances[i], result.distances[i]);
+        EXPECT_FLOAT_EQ(reloaded_result.distances[i], result.distances[i]);
+        EXPECT_FLOAT_EQ(uncached_result.distances[i], result.distances[i]);
+    }
 }
 
-// Searching WITHOUT a list cache has to read, not recurse.
-//
-// faiss documents RandomAccessReader::borrow()'s default as "allocates a buffer
-// and calls read_at()", and CachedRandomAccessReader::read_at() is implemented by
-// calling borrow(). Falling back to the base borrow() when
-// AnnIndexIVFListCache::instance() is null is therefore unbounded mutual
-// recursion. Every other IVF-on-disk test above installs the cache first, which
-// is exactly why nothing has ever hit it.
-//
-// exec_env_init installs the cache unconditionally at BE startup, so a running BE
-// does not reach this today. It is a trap for any unit test that does not know to
-// install one -- it does not fail, it never returns -- and for any change that
-// makes the cache optional.
-//
-// The search runs on a worker with a deadline because before the fix it does not
-// return at all: called inline it would hang the whole suite instead of failing
-// this one case. Everything the worker touches is shared-owned so a hung thread
-// cannot outlive its arguments.
-TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
-    ASSERT_EQ(AnnIndexIVFListCache::instance(), nullptr)
-            << "this case is about the no-cache path, but something installed a cache";
+// With no page cache, borrow() must read directly: the base borrow() calls read_at(),
+// which calls borrow() again. Keep a deadline so that recursion cannot hang the suite.
+TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutPageCacheStillReads) {
+    auto* previous_cache = StoragePageCache::instance();
+    ExecEnv::GetInstance()->set_storage_page_cache(nullptr);
+    Defer restore_cache([&] { ExecEnv::GetInstance()->set_storage_page_cache(previous_cache); });
 
     auto builder = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;
@@ -2021,7 +2029,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
 
     auto index = std::make_shared<FaissVectorIndex>();
     index->set_type(AnnIndexType::IVF_ON_DISK);
-    index->set_ivfdata_cache_key_prefix("ut_no_list_cache");
+    index->set_ivfdata_cache_key_prefix("ut_no_page_cache");
     ASSERT_TRUE(vector_search_utils::load_from_directory(index.get(), dir).ok());
 
     auto query_vec = std::make_shared<std::vector<float>>(
@@ -2044,7 +2052,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
     const bool returned = ready.wait_for(std::chrono::seconds(60)) == std::future_status::ready;
     if (!returned) {
         worker.detach();
-        FAIL() << "the search never returned: borrow() recurses when there is no list cache";
+        FAIL() << "the search never returned: borrow() recurses when there is no page cache";
     }
     worker.join();
     ASSERT_TRUE(ready.get().ok());
@@ -2055,10 +2063,9 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
 // CachedRandomAccessReader with its _io_mutex).  On the first round
 // (cold cache) threads contend on the same _io_mutex; the first thread
 // through loads from "disk" while the rest hit the double-check cache
-// lookup path (lines 372-375 in faiss_ann_index.cpp).
+// lookup path.
 TEST_F(VectorSearchTest, IVFOnDiskConcurrentSearchStampedeProtection) {
-    AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
 
     auto index_builder = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;

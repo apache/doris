@@ -22,9 +22,11 @@
 #include <gtest/gtest.h>
 #include <mysql/mysql.h>
 
+#include <cmath>
 #include <cstdint>
 #include <ctime>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -33,6 +35,8 @@
 #include "core/block/block.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_bitmap.h"
@@ -304,6 +308,33 @@ inline std::string debug_hex_string(const std::string& str) {
     return ut_type::VARBINARY(str).dump_hex();
 }
 
+// Whether the Float64 result in `row` is at most `max_ulps` representable values away from the
+// expected one. Null or NaN on either side never matches here (compare_at() decides those).
+inline bool float64_within_ulps(const IColumn& actual, const IColumn& expected, size_t row,
+                                int max_ulps) {
+    auto value_at = [row](const IColumn& column) -> std::optional<double> {
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(&column)) {
+            if (nullable->is_null_at(row)) {
+                return std::nullopt;
+            }
+            return assert_cast<const ColumnFloat64&>(nullable->get_nested_column())
+                    .get_element(row);
+        }
+        return assert_cast<const ColumnFloat64&>(column).get_element(row);
+    };
+    const auto actual_value = value_at(actual);
+    const auto expected_value = value_at(expected);
+    if (!actual_value || !expected_value || std::isnan(*actual_value) ||
+        std::isnan(*expected_value)) {
+        return false;
+    }
+    double value = *expected_value;
+    for (int step = 0; step < max_ulps && value != *actual_value; ++step) {
+        value = std::nextafter(value, *actual_value);
+    }
+    return value == *actual_value;
+}
+
 struct Consted {
     PrimitiveType tp;
 };
@@ -331,7 +362,7 @@ template <typename ResultType, bool ResultNullable = false, bool datetime_is_str
 Status check_function(const std::string& func_name, const InputTypeSet& input_types,
                       const DataSet& data_set, int result_scale = -1, int result_precision = -1,
                       bool expect_execute_fail = false, bool expect_result_ne = false,
-                      bool is_strict_mode = false) {
+                      bool is_strict_mode = false, int max_ulps = 0) {
     TestCaseInfo::arg_size = static_cast<int>(input_types.size());
     TestCaseInfo::func_call_index++;
     // 1.0 create data type
@@ -473,6 +504,12 @@ Status check_function(const std::string& func_name, const InputTypeSet& input_ty
                     << ", expected result: " << result_type_ptr->to_string(*expected_col_ptr, i);
         } else {
             auto comp_res = column->compare_at(i, i, *expected_col_ptr, 1);
+            if constexpr (std::is_same_v<ResultType, DataTypeFloat64>) {
+                if (comp_res != 0 && max_ulps > 0 &&
+                    float64_within_ulps(*column, *expected_col_ptr, i, max_ulps)) {
+                    comp_res = 0;
+                }
+            }
             if (std::is_same_v<ResultType, DataTypeVarbinary>) {
                 EXPECT_EQ(0, comp_res)
                         << ", function " << func_name << ". input row:\n"
@@ -499,9 +536,10 @@ Status check_function(const std::string& func_name, const InputTypeSet& input_ty
 // Each parameter may be decorated with 'const', but each invocation of 'check_function' can only handle one state of the parameters.
 // If there are 'n' parameters, it would require manually calling 'check_function' 2^n times, whereas through this function, only one
 // invocation is needed.
+// `max_ulps` is passed to check_function().
 template <typename ReturnType, bool nullable = false>
 void check_function_all_arg_comb(const std::string& func_name, const InputTypeSet& base_types,
-                                 const DataSet& data_set) {
+                                 const DataSet& data_set, int max_ulps = 0) {
     TestCaseInfo::func_call_index++;
     size_t arg_cnt = base_types.size();
     // Consider each parameter as a bit, if the j-th bit is 1, the j-th parameter is const; otherwise, it is not.
@@ -531,13 +569,13 @@ void check_function_all_arg_comb(const std::string& func_name, const InputTypeSe
                 DataSet tmp_set {line};
                 // check_function_all_arg_comb is ONE call. adding here and minuing in check_function to make it consistent.
                 TestCaseInfo::func_call_index--;
-                static_cast<void>(
-                        check_function<ReturnType, nullable>(func_name, input_types, tmp_set));
+                static_cast<void>(check_function<ReturnType, nullable>(
+                        func_name, input_types, tmp_set, -1, -1, false, false, false, max_ulps));
             }
         } else {
             TestCaseInfo::func_call_index--;
-            static_cast<void>(
-                    check_function<ReturnType, nullable>(func_name, input_types, data_set));
+            static_cast<void>(check_function<ReturnType, nullable>(
+                    func_name, input_types, data_set, -1, -1, false, false, false, max_ulps));
         }
     }
 }

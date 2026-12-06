@@ -30,6 +30,7 @@
 #include "core/data_type/data_type_string.h"
 #include "exprs/bitset_container.h"
 #include "storage/predicate/predicate_creator.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 namespace {
@@ -64,16 +65,12 @@ std::shared_ptr<ColumnPredicate> make_in_predicate(
 
 class InListPredicateZoneMapTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _saved_threshold = config::in_zonemap_point_check_threshold;
-        config::in_zonemap_point_check_threshold = 8192;
-    }
-
-    void TearDown() override { config::in_zonemap_point_check_threshold = _saved_threshold; }
-
 private:
-    int32_t _saved_threshold = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(InListPredicateZoneMapTest) {
+    config::in_zonemap_point_check_threshold = 8192;
+}
 
 TEST_F(InListPredicateZoneMapTest, SparseIntegerSet) {
     auto predicate = make_in_predicate<TYPE_INT>({10, 30}, std::make_shared<DataTypeInt32>());
@@ -154,12 +151,12 @@ TEST_F(InListPredicateZoneMapTest, NegativePredicatesRemainConservative) {
 
 TEST_F(InListPredicateZoneMapTest, ExactCheckThreshold) {
     auto predicate = make_in_predicate<TYPE_INT>({10, 30}, std::make_shared<DataTypeInt32>());
-    config::in_zonemap_point_check_threshold = 2;
+    test::set_config(config::in_zonemap_point_check_threshold, 2);
     EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
-    config::in_zonemap_point_check_threshold = 1;
+    test::set_config(config::in_zonemap_point_check_threshold, 1);
     EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
     EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(31, 40)));
-    config::in_zonemap_point_check_threshold = 0;
+    test::set_config(config::in_zonemap_point_check_threshold, 0);
     EXPECT_TRUE(predicate->evaluate_and(make_zone_map<TYPE_INT>(11, 29)));
     EXPECT_FALSE(predicate->evaluate_and(make_zone_map<TYPE_INT>(0, 9)));
 }

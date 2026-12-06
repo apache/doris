@@ -35,6 +35,7 @@
 #include "io/fs/path.h"
 #include "io/fs/read_ahead_metrics.h"
 #include "io/fs/read_io_trace_test_util.h"
+#include "testutil/test_config.h"
 
 namespace doris::io {
 namespace {
@@ -210,6 +211,10 @@ protected:
 private:
     std::vector<fs::path> _paths;
 };
+
+DORIS_TEST_SUITE_CONFIG(RangeCacheWritebackTest) {
+    declare_block_file_cache_test_config();
+}
 
 TEST_F(RangeCacheWritebackTest, RoutesCompleteAndPartialBlocks) {
     ReadIOTraceCapture trace;

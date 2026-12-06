@@ -203,6 +203,17 @@ curl(){ python3 "$FIXTURE_ROOT/status_mock.py" "$@"; }
             result, output = self.parse_comment(command, check=False)
             self.assertNotIn('COMMENT_TRIGGER_TYPE=', output)
 
+    def test_workflow_parses_crlf_comments(self):
+        for body, lane, repeat in [('run buildall\r\n', 'buildall', 1), ('run p0 2\r\n\r\n', 'p0', 2)]:
+            with self.subTest(body=body):
+                _, output = self.parse_comment(body)
+                self.assertIn(f'COMMENT_TRIGGER_TYPE={lane}\n', output)
+                self.assertIn(f'COMMENT_REPEAT_TIMES={repeat}\n', output)
+
+        result, output = self.parse_comment('run buildall\r\nextra text', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('COMMENT_TRIGGER_TYPE=', output)
+
     def test_workflow_plans_lanes_and_scopes_oidc_to_submission(self):
         workflow = (HELPER.parents[3] / '.github/workflows/comment-to-trigger-teamcity.yml').read_text()
         for title in ['Prepare FC lane selection', 'Collect selected FC lanes']:

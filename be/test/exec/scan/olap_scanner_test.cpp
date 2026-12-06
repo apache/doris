@@ -29,6 +29,7 @@
 #include "runtime/descriptors.h"
 #include "storage/schema.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 namespace {
@@ -40,8 +41,8 @@ public:
               _enable_file_cache(config::enable_file_cache) {}
 
     ~CloudFileCacheConfigGuard() {
-        config::cloud_unique_id = _cloud_unique_id;
-        config::enable_file_cache = _enable_file_cache;
+        test::set_config(config::cloud_unique_id, _cloud_unique_id);
+        test::set_config(config::enable_file_cache, _enable_file_cache);
     }
 
 private:
@@ -60,8 +61,8 @@ TUniqueId make_query_id() {
 
 TEST(OlapScannerTest, BuildScoreRuntimeCollectionIoContextPropagatesQueryLimiter) {
     CloudFileCacheConfigGuard config_guard;
-    config::cloud_unique_id = "olap_scanner_score_runtime_io_context_ut";
-    config::enable_file_cache = true;
+    test::set_config(config::cloud_unique_id, "olap_scanner_score_runtime_io_context_ut");
+    test::set_config(config::enable_file_cache, true);
 
     TQueryOptions query_options;
     query_options.__set_query_type(TQueryType::SELECT);

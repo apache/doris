@@ -27,6 +27,7 @@
 #include "exec/sink/load_stream_stub.h"
 #include "gtest/gtest_pred_impl.h"
 #include "storage/olap_common.h"
+#include "testutil/test_config.h"
 #include "util/debug/leakcheck_disabler.h"
 #include "util/debug_points.h"
 #include "util/faststring.h"
@@ -94,21 +95,17 @@ public:
     ~StreamSinkFileWriterTest() = default;
 
 protected:
-    virtual void SetUp() {
+    void SetUp() override {
         _load_id.set_hi(LOAD_ID_HI);
         _load_id.set_lo(LOAD_ID_LO);
         std::array<int64_t, NUM_STREAM> dst_ids {103, 101, 102};
         for (int src_id = 0; src_id < NUM_STREAM; src_id++) {
             _streams.emplace_back(new MockStreamStub(_load_id, src_id, dst_ids[src_id]));
         }
-        _enable_debug_points = config::enable_debug_points;
         g_num_requests_by_dst.clear();
     }
 
-    virtual void TearDown() {
-        DebugPoints::instance()->clear();
-        config::enable_debug_points = _enable_debug_points;
-    }
+    void TearDown() override { DebugPoints::instance()->clear(); }
 
     void write_with_streams(const std::vector<std::shared_ptr<LoadStreamStub>>& streams) {
         io::StreamSinkFileWriter writer(streams);
@@ -120,7 +117,6 @@ protected:
 
     PUniqueId _load_id;
     std::vector<std::shared_ptr<LoadStreamStub>> _streams;
-    bool _enable_debug_points;
 };
 
 TEST_F(StreamSinkFileWriterTest, Test) {
@@ -136,7 +132,7 @@ TEST_F(StreamSinkFileWriterTest, Test) {
 }
 
 TEST_F(StreamSinkFileWriterTest, DeterministicOneReplicaFaultInjection) {
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("StreamSinkFileWriter.appendv.write_segment_failed_one_replica");
 
     write_with_streams(_streams);
@@ -148,7 +144,7 @@ TEST_F(StreamSinkFileWriterTest, DeterministicOneReplicaFaultInjection) {
 }
 
 TEST_F(StreamSinkFileWriterTest, DeterministicTwoReplicaFaultInjection) {
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("StreamSinkFileWriter.appendv.write_segment_failed_two_replica");
 
     write_with_streams(_streams);

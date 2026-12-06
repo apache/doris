@@ -82,6 +82,7 @@ import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.plans.commands.AlterCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelAlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.CancelBuildIndexCommand;
@@ -97,6 +98,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.IndexDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyTablePropertiesOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ReorderColumnsOp;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.persist.AlterLightSchemaChangeInfo;
 import org.apache.doris.persist.RemoveAlterJobV2OperationLog;
 import org.apache.doris.persist.TableAddOrDropColumnsInfo;
@@ -1008,6 +1010,8 @@ public class SchemaChangeHandler extends AlterHandler {
             if (col.getName().equalsIgnoreCase(newColName)) {
                 modColIndex = i;
                 found = true;
+                // Keep idempotent with ModifyColumnOp.validate(): preserve immutable internal VARIANT layout flags.
+                modColumn.inheritImmutableVariantProperties(col);
                 if (!col.equals(modColumn)) {
                     typeChanged = true;
                     // TODO:the case where columnPos is not empty has not been considered
@@ -1655,6 +1659,16 @@ public class SchemaChangeHandler extends AlterHandler {
         }
     }
 
+    static void checkColumnTypeConversion(Column source, Column target) throws DdlException {
+        DataType sourceType = DataType.fromCatalogType(source.getType());
+        DataType targetType = DataType.fromCatalogType(target.getType());
+        if (!CheckCast.check(sourceType, targetType, false, false)) {
+            throw new DdlException("Cannot change column '" + source.getNonShadowName()
+                    + "' from " + sourceType.toSql() + " to " + targetType.toSql()
+                    + ": incompatible cast or aggregate state signature");
+        }
+    }
+
     private void createJob(String rawSql, long dbId, OlapTable olapTable, Map<Long, LinkedList<Column>> indexSchemaMap,
             Map<String, String> propertyMap, List<Index> indexes,
             Map<String, List<String>> sequenceMapping) throws UserException {
@@ -1924,6 +1938,10 @@ public class SchemaChangeHandler extends AlterHandler {
                         if (!alterColumn.equals(oriColumn)) {
                             // 3.1 check type
                             oriColumn.checkSchemaChangeAllowed(alterColumn);
+                            // Validate the rewrite before creating shadow tablets or persisting the job.
+                            if (!Objects.equals(oriColumn.getType(), alterColumn.getType())) {
+                                checkColumnTypeConversion(oriColumn, alterColumn);
+                            }
                         }
                     }
                 } // end for ori
@@ -2664,6 +2682,15 @@ public class SchemaChangeHandler extends AlterHandler {
                             throw new DdlException(
                                     "Only inverted index supports DROP INDEX ON PARTITION");
                         }
+                        // For a VARIANT column the BE finds only values indexes under the root column, so a
+                        // partition drop of any other index on it would finish without deleting anything.
+                        for (String indexColumn : found.getColumns()) {
+                            Column column = olapTable.getColumn(indexColumn);
+                            if (column != null && column.getType().isVariantType()) {
+                                throw new DdlException("DROP INDEX ON PARTITION is not supported for index "
+                                        + found.getIndexName() + " on VARIANT column " + column.getName());
+                            }
+                        }
                         if (!olapTable.isPartitionedTable()) {
                             throw new DdlException("table " + olapTable.getName()
                                     + " is not partitioned, cannot drop index with partitions");
@@ -2744,10 +2771,13 @@ public class SchemaChangeHandler extends AlterHandler {
                 if (alterIndexes.isEmpty()) {
                     throw new DdlException("Altered index is empty. please check your alter stmt.");
                 }
-                if (Config.enable_light_index_change) {
-                    buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap,
-                            alterIndexes, indexOnPartitions, isDropIndex);
+                // BUILD INDEX and DROP INDEX ... PARTITION run only as index change jobs.
+                if (!Config.enable_light_index_change) {
+                    throw new DdlException("BUILD INDEX and DROP INDEX ... PARTITION require"
+                            + " enable_light_index_change=true");
                 }
+                buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap,
+                        alterIndexes, indexOnPartitions, isDropIndex);
             } else {
                 createJob(rawSql, db.getId(), olapTable, indexSchemaMap, propertyMap, newIndexes, sequenceMapping);
             }

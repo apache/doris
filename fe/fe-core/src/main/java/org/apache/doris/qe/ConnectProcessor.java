@@ -43,6 +43,7 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConnectionException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.NotImplementedException;
@@ -67,6 +68,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
@@ -101,6 +103,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 
 /**
  * Process one connection, the life cycle is the same as connection
@@ -187,10 +190,20 @@ public abstract class ConnectProcessor {
 
     protected void auditAfterExec(String origStmt, StatementBase parsedStmt,
             Data.PQueryStatistics statistics, boolean printFuzzyVariables) {
+        auditAfterExec(origStmt, parsedStmt, statistics, printFuzzyVariables, null, null);
+    }
+
+    protected void auditAfterExec(String origStmt, StatementBase parsedStmt, Data.PQueryStatistics statistics,
+            boolean printFuzzyVariables, String sqlHash, UnaryOperator<String> auditSqlRedactor) {
         if (Config.enable_bdbje_debug_mode) {
             return;
         }
-        AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables);
+        if (sqlHash == null && auditSqlRedactor == null) {
+            AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables);
+        } else {
+            AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables,
+                    auditSqlRedactor, sqlHash);
+        }
     }
 
     /**
@@ -464,26 +477,44 @@ public abstract class ConnectProcessor {
             SessionVariable sessionVariable) throws ConnectionException {
         try {
             return new NereidsParser().parseSQL(convertedStmt, sessionVariable);
-        } catch (NotSupportedException | SyntaxParseException e) {
-            List<StatementBase> stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
-            if (stmts == null) {
-                handleQueryException(e, convertedStmt, null, null);
-                return null;
-            }
-            return stmts;
         } catch (Exception e) {
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("Nereids parse sql failed. Reason: {}. Statement: \"{}\".",
-                        e.getMessage(), convertedStmt, e);
-            }
-            Throwable exception = new AnalysisException(e.getMessage(), e);
-            List<StatementBase> stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
-            if (stmts == null) {
-                handleQueryException(exception, originStmt, null, null);
+            if (VariableMgr.isAuditPolicyRejection(e)) {
+                handleAuditPolicyParseRejection(e, convertedStmt, sessionVariable);
                 return null;
             }
-            return stmts;
+            List<StatementBase> stmts;
+            try {
+                stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
+            } catch (RuntimeException auditRejection) {
+                handleAuditPolicyParseRejection(auditRejection, originStmt, sessionVariable);
+                return null;
+            }
+            if (stmts != null) {
+                return stmts;
+            }
+            if (e instanceof NotSupportedException || e instanceof SyntaxParseException) {
+                handleQueryException(e, convertedStmt, null, null);
+            } else {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Nereids parse sql failed. Reason: {}. Statement: \"{}\".",
+                            e.getMessage(), convertedStmt, e);
+                }
+                handleQueryException(new AnalysisException(e.getMessage(), e), originStmt, null, null);
+            }
+            return null;
         }
+    }
+
+    private void handleAuditPolicyParseRejection(Throwable error, String sql, SessionVariable session)
+            throws ConnectionException {
+        // The parser may already have applied SET_VAR values. No executor will run to restore them.
+        VariableMgr.restoreTemporaryAuditHintValues(session);
+        executor = null;
+        ctx.setExecutor(null);
+        ctx.setEffectiveCloudCluster("");
+        ctx.setStmtId(0);
+        ctx.setSqlHash(DigestUtils.md5Hex(sql));
+        handleQueryException(new AnalysisException(error.getMessage(), error), sql, null, null);
     }
 
     /**
@@ -501,6 +532,9 @@ public abstract class ConnectProcessor {
                 ctx.setSqlHash(originalSqlHash);
                 return stmts;
             } catch (Exception e) {
+                if (VariableMgr.isAuditPolicyRejection(e)) {
+                    throw new org.apache.doris.nereids.exceptions.AnalysisException(e.getMessage(), e);
+                }
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("Retry with original SQL failed. "
                                     + "Reason: {}. Original Statement: \"{}\". Converted Statement: \"{}\".",
@@ -544,7 +578,11 @@ public abstract class ConnectProcessor {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Process one query failed because: {}", throwable.getMessage());
         }
-        auditAfterExec(origStmt, parsedStmt, statistics, true);
+        if (parsedStmt == null && VariableMgr.isAuditPolicyRejection(throwable)) {
+            auditAfterExec(origStmt, null, statistics, true, null, NeedAuditEncryption::maskSqlForAudit);
+        } else {
+            auditAfterExec(origStmt, parsedStmt, statistics, true);
+        }
     }
 
     public TMasterOpResult proxyExecute(TMasterOpRequest request) throws TException {
@@ -567,14 +605,6 @@ public abstract class ConnectProcessor {
             ctx.getSessionVariable().setEnableFoldConstantByBe(request.foldConstantByBe);
         }
 
-        if (request.isSetSessionVariables()) {
-            ctx.getSessionVariable().setForwardedSessionVariables(request.getSessionVariables());
-        }
-
-        if (request.isSetUserVariables()) {
-            ctx.setUserVars(userVariableFromThrift(request.getUserVariables()));
-        }
-
         if (request.isSetConnectAttributes()) {
             ctx.setConnectAttributes(request.getConnectAttributes());
         }
@@ -586,7 +616,25 @@ public abstract class ConnectProcessor {
         ctx.setThreadLocalInfo();
         StmtExecutor executor = null;
         try {
+            // Restore the transaction before validation so an early error still returns its state to the follower.
+            if (request.isSetTxnLoadInfo()) {
+                TransactionEntry transactionEntry = new TransactionEntry();
+                transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
+                ctx.setTxnEntry(transactionEntry);
+            }
             MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
+            // Validate forwarded values inside the error boundary, before creating the executor.
+            if (request.isSetSessionVariables()) {
+                try {
+                    ctx.getSessionVariable().setForwardedSessionVariables(request.getSessionVariables());
+                } catch (IllegalArgumentException e) {
+                    throw new DdlException(e.getMessage(), ErrorCode.ERR_WRONG_VALUE_FOR_VAR);
+                }
+            }
+            // Decode user values after restoring session types such as DECIMAL256.
+            if (request.isSetUserVariables()) {
+                ctx.setUserVars(userVariableFromThrift(request.getUserVariables()));
+            }
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);
@@ -622,13 +670,6 @@ public abstract class ConnectProcessor {
                 }
             }
 
-            // set transaction entry for transaction load
-            if (request.isSetTxnLoadInfo()) {
-                TransactionEntry transactionEntry = new TransactionEntry();
-                transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
-                ctx.setTxnEntry(transactionEntry);
-            }
-
             TUniqueId queryId; // This query id will be set in ctx
             if (request.isSetQueryId()) {
                 queryId = request.getQueryId();
@@ -654,6 +695,8 @@ public abstract class ConnectProcessor {
             } else {
                 executor.queryRetry(queryId);
             }
+        } catch (DdlException e) {
+            ctx.getState().setError(e.getMysqlErrorCode(), e.getMessage());
         } catch (IOException e) {
             // Client failed.
             LOG.warn("Process one query failed because IOException: ", e);

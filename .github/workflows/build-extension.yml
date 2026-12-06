@@ -29,7 +29,7 @@ jobs:
   build-cdc-client:
     name: Build Cdc Client
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout ${{ github.ref }}
         uses: actions/checkout@v3
@@ -63,7 +63,7 @@ jobs:
   test-cdc-client:
     name: Test Cdc Client
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout ${{ github.ref }}
         uses: actions/checkout@v3
@@ -82,7 +82,7 @@ jobs:
   #   name: Build Documents
   #   needs: changes
   #   if: ${{ needs.changes.outputs.docs_changes == 'true' }}
-  #   runs-on: ubuntu-latest
+  #   runs-on: ubuntu-24.04
   #   steps:
   #     - name: Checkout ${{ github.ref }}
   #       uses: actions/checkout@v3

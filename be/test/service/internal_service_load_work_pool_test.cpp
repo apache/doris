@@ -27,6 +27,7 @@
 #include "load/channel/load_stream_mgr.h"
 #include "runtime/exec_env.h"
 #include "service/internal_service.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 namespace {
@@ -70,20 +71,6 @@ public:
 class InternalServiceLoadWorkPoolTest : public testing::TestWithParam<int> {
 protected:
     void SetUp() override {
-        // Keep pools and queues small and restore configuration after each test.
-        for (auto* setting :
-             {&config::brpc_heavy_work_pool_threads, &config::brpc_heavy_work_pool_max_queue_size,
-              &config::brpc_light_work_pool_threads, &config::brpc_light_work_pool_max_queue_size,
-              &config::brpc_peer_fetch_pool_threads, &config::brpc_peer_fetch_pool_max_queue_size,
-              &config::brpc_arrow_flight_work_pool_threads,
-              &config::brpc_arrow_flight_work_pool_max_queue_size,
-              &config::brpc_load_light_work_pool_threads,
-              &config::brpc_load_light_work_pool_max_queue_size}) {
-            _saved_config.emplace_back(setting, *setting);
-            *setting = 1;
-        }
-        // Use a non-default value to verify that the cancellation pool honors configuration.
-        config::brpc_load_light_work_pool_threads = 3;
         _exec_env._load_stream_mgr = std::make_unique<LoadStreamMgr>(1);
         _service = std::make_unique<PInternalService>(&_exec_env);
         for (auto* pool : {&_service->_heavy_work_pool, &_service->_light_work_pool,
@@ -97,16 +84,27 @@ protected:
         _exec_env.load_stream_mgr()->set_heavy_work_pool(nullptr);
         _service.reset();
         _exec_env._load_stream_mgr.reset();
-        for (const auto& [setting, value] : _saved_config) {
-            *setting = value;
-        }
     }
 
     ExecEnv _exec_env;
     std::unique_ptr<PInternalService> _service;
     std::vector<std::unique_ptr<PausedLoadRpcPool>> _paused_pools;
-    std::vector<std::pair<int32_t*, int32_t>> _saved_config;
 };
+
+// Keeps the service's pools and queues small. The load light pool gets a size other than the
+// others' and the default, to verify that the cancellation pool honors configuration.
+DORIS_TEST_SUITE_CONFIG(InternalServiceLoadWorkPoolTest) {
+    config::brpc_heavy_work_pool_threads = 1;
+    config::brpc_heavy_work_pool_max_queue_size = 1;
+    config::brpc_light_work_pool_threads = 1;
+    config::brpc_light_work_pool_max_queue_size = 1;
+    config::brpc_peer_fetch_pool_threads = 1;
+    config::brpc_peer_fetch_pool_max_queue_size = 1;
+    config::brpc_arrow_flight_work_pool_threads = 1;
+    config::brpc_arrow_flight_work_pool_max_queue_size = 1;
+    config::brpc_load_light_work_pool_threads = 3;
+    config::brpc_load_light_work_pool_max_queue_size = 1;
+}
 
 TEST_F(InternalServiceLoadWorkPoolTest, CancelBypassesFullHeavyPool) {
     EXPECT_EQ(_service->_load_light_work_pool.get_active_threads(), 3);

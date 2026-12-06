@@ -67,6 +67,7 @@ jobs:
     - name: "Parse PR comment"
       id: parse
       run: |
+        COMMENT_BODY=${COMMENT_BODY//$'\r\n'/$'\n'}
         COMMENT_BODY=$(echo "${COMMENT_BODY}" | xargs)
         PULL_REQUEST_NUM="$(echo "${{ github.event.issue.pull_request.url }}" | awk -F/ '{print $NF}')"
         pr_json=$(curl --fail --silent --show-error -H "Authorization: Bearer ${GITHUB_TOKEN}" \
@@ -444,7 +445,7 @@ jobs:
   submit-fc:
     needs: [check-comment-if-need-to-trigger-teamcity, approve-fc]
     # FC can take five minutes per lane. Keep long sequential batches on a full VM.
-    runs-on: ${{ fromJSON(needs.check-comment-if-need-to-trigger-teamcity.outputs.lanes || '[]')[2] && 'ubuntu-latest' || 'ubuntu-slim' }}
+    runs-on: ${{ fromJSON(needs.check-comment-if-need-to-trigger-teamcity.outputs.lanes || '[]')[2] && 'ubuntu-24.04' || 'ubuntu-slim' }}
     permissions:
       contents: read
       id-token: write
