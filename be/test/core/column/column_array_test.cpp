@@ -15,11 +15,16 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include "core/column/column_array.h"
+
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 #include "core/column/column.h"
+#include "core/column/column_nullable.h"
 #include "core/column/common_column_test.h"
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
@@ -423,7 +428,26 @@ TEST_F(ColumnArrayTest, InsertDefaultTest) {
 }
 
 TEST_F(ColumnArrayInsertDefaultsTest, InsertManyDefaultsTest) {
-    assert_insert_many_defaults_callback(array_columns, serdes);
+    for (const auto& source : array_columns) {
+        SCOPED_TRACE(source->get_name());
+        auto column = source->clone_empty();
+        const auto& nullable = assert_cast<const ColumnNullable&>(*column);
+        const auto& array = assert_cast<const ColumnArray&>(nullable.get_nested_column());
+        size_t expected_rows = 0;
+        for (size_t count : {0, 10, 100, 1000, 10000, 100000, 1000000}) {
+            SCOPED_TRACE(count);
+            column->insert_many_defaults(count);
+            expected_rows += count;
+            EXPECT_EQ(expected_rows, nullable.size());
+            EXPECT_EQ(expected_rows, array.size());
+            EXPECT_EQ(0, array.get_data().size());
+            // The fixture creates nullable arrays. Each default is NULL with an empty nested array.
+            EXPECT_TRUE(std::ranges::all_of(nullable.get_null_map_data(),
+                                            [](auto is_null) { return is_null == 1; }));
+            EXPECT_TRUE(
+                    std::ranges::all_of(array.get_offsets(), [](auto end) { return end == 0; }));
+        }
+    }
 }
 
 TEST_F(ColumnArrayTest, InsertDataTest) {
