@@ -48,7 +48,7 @@ file(GLOB_RECURSE UT_FILES CONFIGURE_DEPENDS
 set(PHDR_CACHE_TEST_DSO_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/common/phdr_cache_test_dso.cpp)
 list(REMOVE_ITEM UT_FILES ${PHDR_CACHE_TEST_DSO_SOURCE})
 
-option(ENABLE_BE_UT_UNITY "Enable small directory-local unity batches for doris_be_test" OFF)
+option(ENABLE_BE_UT_UNITY "Enable small directory-local unity batches for doris_be_test" ON)
 include(unity.cmake)
 
 if (NOT OS_MACOSX)

@@ -25,7 +25,7 @@ export FIXTURE="${fixture}"
 REAL_GIT="$(command -v git)"
 export REAL_GIT
 export PATH="${fixture}/bin:${PATH}"
-unset USE_AVX2
+unset USE_AVX2 ENABLE_BE_UT_PCH ENABLE_BE_UT_UNITY
 mkdir -p "${fixture}/bin" "${fixture}/repo/build-support"
 cp "${root}/run-be-ut.sh" "${fixture}/repo/"
 
@@ -61,6 +61,7 @@ case "${0##*/}" in
         ;;
     cmake)
         echo configure >>"${FIXTURE}/events"
+        printf '%s\n' "$@" >"${FIXTURE}/configure-args"
         test ! -e "${FIXTURE}/fail-configure"
         printf '%s\n' 'ENABLE_BUILD_HYGIENE:BOOL=ON' "USE_AVX2:BOOL=${USE_AVX2:-ON}" >CMakeCache.txt
         touch build.ninja
@@ -95,9 +96,19 @@ check_run() {
     printf '  ok   %s\n' "${label}"
 }
 
+check_configure_arg() {
+    if ! grep -Fxq -- "$1" "${fixture}/configure-args"; then
+        printf 'CMake did not receive %s\n' "$1" >&2
+        exit 1
+    fi
+    printf '  ok   CMake receives %s\n' "$1"
+}
+
 normal='update update update update update update configure build'
 warm='hygiene gensrc build'
 check_run 'first invocation configures' 0 "${normal}" env
+check_configure_arg '-DENABLE_BE_UT_UNITY=ON'
+check_configure_arg '-DENABLE_BE_UT_PCH=OFF'
 check_run 'new cache is read once before reuse' 0 "${normal}" env
 check_run 'warm invocation keeps checks and builds' 0 "${warm}" env
 check_run 'changed option reconfigures' 0 "${normal}" env USE_AVX2=OFF
@@ -124,3 +135,5 @@ touch "${fixture}/fail-configure"
 check_run 'failed configure stops the build' 1 "${normal% build}" env USE_AVX2=OFF
 rm "${fixture}/fail-configure"
 check_run 'failed configure cannot leave a valid stamp' 0 "${normal}" env
+check_run 'disabling test unity reconfigures' 0 "${normal}" env ENABLE_BE_UT_UNITY=OFF
+check_configure_arg '-DENABLE_BE_UT_UNITY=OFF'
