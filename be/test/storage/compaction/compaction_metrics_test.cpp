@@ -41,6 +41,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
+#include "testutil/test_config.h"
 #include "util/threadpool.h"
 #include "util/time.h"
 
@@ -50,7 +51,7 @@ using namespace config;
 class CompactionMetricsTest : public testing::Test {
 public:
     void SetUp() override {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/compaction_metrics_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);
@@ -157,7 +158,7 @@ TEST_F(CompactionMetricsTest, TestCompactionProducerSpendTime) {
                  .build(&_storage_engine->_cumu_compaction_thread_pool);
     EXPECT_TRUE(st.ok());
     bool disable_auto_compaction = config::disable_auto_compaction;
-    config::disable_auto_compaction = true;
+    test::set_config(config::disable_auto_compaction, true);
 
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
@@ -166,7 +167,7 @@ TEST_F(CompactionMetricsTest, TestCompactionProducerSpendTime) {
 
     Defer defer {[&]() {
         _storage_engine->_stop_background_threads_latch.count_down();
-        config::disable_auto_compaction = disable_auto_compaction;
+        test::set_config(config::disable_auto_compaction, disable_auto_compaction);
         sp->clear_call_back("StorageEngine::_compaction_tasks_producer_callback");
     }};
 

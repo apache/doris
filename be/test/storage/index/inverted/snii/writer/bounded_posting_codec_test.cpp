@@ -41,6 +41,7 @@
 #include "storage/index/inverted/snii/writer/spill_run_codec.h"
 #include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -56,13 +57,13 @@ constexpr uint64_t kMiB = 1ULL << 20;
 class FullTemporaryVolume {
 public:
     explicit FullTemporaryVolume(size_t keep = 0) : old_enable_(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_params(kPoint, {{"keep", std::to_string(keep)}});
     }
     ~FullTemporaryVolume() { release(); }
     void release() {
         DebugPoints::instance()->remove(kPoint);
-        config::enable_debug_points = old_enable_;
+        test::set_config(config::enable_debug_points, old_enable_);
     }
 
 private:

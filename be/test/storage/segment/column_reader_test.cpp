@@ -67,6 +67,7 @@
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 #include "util/threadpool.h"
@@ -711,8 +712,6 @@ Status new_read_ahead_iterator(const std::shared_ptr<ColumnReader>& reader,
 class ColumnReaderTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        _old_disable_storage_page_cache = config::disable_storage_page_cache;
-        config::disable_storage_page_cache = true;
         auto st = io::global_local_filesystem()->delete_directory(COLUMN_READER_FILE_TEST_DIR);
         ASSERT_TRUE(st.ok()) << st.to_string();
         st = io::global_local_filesystem()->create_directory(COLUMN_READER_FILE_TEST_DIR);
@@ -722,7 +721,6 @@ protected:
     void TearDown() override {
         EXPECT_TRUE(
                 io::global_local_filesystem()->delete_directory(COLUMN_READER_FILE_TEST_DIR).ok());
-        config::disable_storage_page_cache = _old_disable_storage_page_cache;
     }
 
     Status create_int_column_file(const std::string& name, size_t num_rows, size_t page_size,
@@ -988,13 +986,17 @@ protected:
     }
 
 private:
-    bool _old_disable_storage_page_cache = false;
 };
 
-TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
-    const bool old_low_cardinality = config::enable_low_cardinality_optimize;
-    Defer restore {[&] { config::enable_low_cardinality_optimize = old_low_cardinality; }};
+DORIS_TEST_SUITE_CONFIG(ColumnReaderTest) {
+    config::disable_storage_page_cache = true;
+}
+
+DORIS_TEST_CONFIG(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
     config::enable_low_cardinality_optimize = true;
+}
+
+TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
     constexpr size_t num_rows = 128;
     ColumnMetaPB meta;
     io::FileReaderSPtr file;

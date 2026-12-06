@@ -32,6 +32,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/segment_creator.h"
 #include "storage/transform/block_transform.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -349,9 +350,9 @@ TEST_F(ValidateStageTest, V5_FixedPartialUpdateAcceptsNarrowWidth) {
     }
 
     auto saved = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
-    config::enable_merge_on_write_correctness_check = saved;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved);
     ASSERT_TRUE(st.ok()) << st;
 
     ASSERT_EQ(block.columns(), schema->num_columns());

@@ -38,6 +38,8 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema_cache.h"
 #include "testutil/http_utils.h"
+#include "testutil/test_config.h"
+#include "testutil/test_config_report.h"
 #include "testutil/test_util.h"
 #include "util/cpu_info.h"
 #include "util/disk_info.h"
@@ -121,6 +123,9 @@ int main(int argc, char** argv) {
 
     ::testing::TestEventListeners& listeners = ::testing::UnitTest::GetInstance()->listeners();
     listeners.Append(new TestListener);
+    // Starts every test from the same config (testutil/test_config.h). After TestListener: gtest
+    // wants the listeners that print test part results before the ones that add failures.
+    listeners.Append(doris::test::create_config_listener());
     doris::ExecEnv::set_tracking_memory(false);
 
     google::ParseCommandLineFlags(&argc, &argv, false);
@@ -129,9 +134,11 @@ int main(int argc, char** argv) {
     updatePHDRCache();
     try {
         int res = RUN_ALL_TESTS();
+        // Config that a test left behind fails the run too (testutil/test_config_report.h).
+        const int config_res = doris::test::config_report_exit_code();
         doris::ExecEnv::GetInstance()->destroy_fluss_union_tail_cache();
         doris::ExecEnv::GetInstance()->set_non_block_close_thread_pool(nullptr);
-        return res;
+        return res != 0 ? res : config_res;
     } catch (doris::Exception& e) {
         LOG(FATAL) << "Exception: " << e.what();
     } catch (...) {

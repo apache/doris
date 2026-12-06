@@ -32,6 +32,7 @@
 #include "storage/rowset/rowset_meta.h"
 #include "storage/tablet/base_tablet.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -46,15 +47,12 @@ public:
         // Compaction diagnostics consult cluster state; do not inherit a previous fixture's pointer.
         _previous_cluster_info = ExecEnv::GetInstance()->cluster_info();
         ExecEnv::GetInstance()->set_cluster_info(&_cluster_info);
-        config::read_cluster_cache_opt_verbose_log = true;
+        test::set_config(config::read_cluster_cache_opt_verbose_log, true);
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
                                           TCompressionType::LZ4F));
     }
-    void TearDown() override {
-        config::read_cluster_cache_opt_verbose_log = false;
-        ExecEnv::GetInstance()->set_cluster_info(_previous_cluster_info);
-    }
+    void TearDown() override { ExecEnv::GetInstance()->set_cluster_info(_previous_cluster_info); }
 
     RowsetSharedPtr create_rowset_without_visible_time(Version version) {
         auto rs_meta = std::make_shared<RowsetMeta>();

@@ -34,6 +34,7 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "testutil/index_storage_test_util.h"
+#include "testutil/test_config.h"
 
 namespace doris::index_storage_test {
 namespace {
@@ -121,15 +122,11 @@ class IndexStorageVariantDynamicPathPruningTest : public IndexStorageTestFixture
 protected:
     void SetUp() override {
         IndexStorageTestFixture::SetUp();
-        _old_zone_map_row_num_threshold = config::zone_map_row_num_threshold;
         // Keep zone maps available on small test pages when the compacted layout exposes them.
-        config::zone_map_row_num_threshold = 20;
+        test::set_config(config::zone_map_row_num_threshold, 20);
     }
 
-    void TearDown() override {
-        config::zone_map_row_num_threshold = _old_zone_map_row_num_threshold;
-        IndexStorageTestFixture::TearDown();
-    }
+    void TearDown() override { IndexStorageTestFixture::TearDown(); }
 
     void verify_dynamic_path_filter(const std::vector<RowsetSharedPtr>& rowsets,
                                     const std::function<void(const IndexReadResult&)>& verify,
@@ -155,7 +152,6 @@ protected:
     }
 
 private:
-    int32_t _old_zone_map_row_num_threshold = 20;
 };
 
 TEST_F(IndexStorageVariantDynamicPathPruningTest,
