@@ -4851,12 +4851,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return result;
         }
 
-        Map<String, AddPartitionOp> addPartitionClauseMap = partitionPlan.getAddPartitionOps();
         olapTable.readLock();
         try {
             int partitionNum = olapTable.getPartitionNum();
             int newPartitionNum = 0;
-            for (String partitionName : addPartitionClauseMap.keySet()) {
+            for (String partitionName : partitionPlan.getNewPartitionNames()) {
                 if (!olapTable.checkPartitionNameExist(partitionName)) {
                     newPartitionNum++;
                 }
@@ -4877,6 +4876,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             olapTable.readUnlock();
         }
 
+        Map<String, AddPartitionOp> addPartitionClauseMap;
+        try {
+            addPartitionClauseMap = partitionPlan.buildAddPartitionOps(olapTable);
+        } catch (AnalysisException ex) {
+            errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
+            result.setStatus(errorStatus);
+            return result;
+        }
         for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
             try {
                 Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);

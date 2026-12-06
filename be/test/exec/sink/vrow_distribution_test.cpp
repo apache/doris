@@ -715,8 +715,9 @@ TEST(VRowDistributionTest, ReusedPartitionsStillRequireOverwriteReplacement) {
             "VRowDistribution.automatic_create_partition.inject_result", create);
     auto status = h->row_distribution.automatic_create_partition();
     EXPECT_TRUE(status.ok()) << status;
-    EXPECT_FALSE(h->row_distribution._new_partition_ids.contains(original.id));
-    EXPECT_TRUE(h->row_distribution._new_partition_ids.contains(gap.id));
+    EXPECT_FALSE(h->row_distribution._replacement_partition_ids.contains(original.id));
+    EXPECT_FALSE(h->row_distribution._replacement_partition_ids.contains(gap.id));
+    EXPECT_TRUE(h->row_distribution._known_partition_ids.contains(gap.id));
 
     auto block = ColumnHelper::create_block<DataTypeInt32>({1});
     VOlapTablePartition* partition = nullptr;
@@ -741,9 +742,105 @@ TEST(VRowDistributionTest, ReusedPartitionsStillRequireOverwriteReplacement) {
     partition = nullptr;
     EXPECT_TRUE(h->vpartition->find_partition(&block, 0, partition));
     EXPECT_EQ(partition->id, replacement.id);
-    EXPECT_FALSE(h->row_distribution._new_partition_ids.contains(original.id));
+    EXPECT_FALSE(h->row_distribution._replacement_partition_ids.contains(original.id));
     DebugPoints::instance()->clear();
     config::enable_debug_points = false;
+}
+
+TEST(VRowDistributionTest, LearnedFormalPartitionsAreReplacedOnReplayAndLaterBatches) {
+    for (bool middle_buffered : {false, true}) {
+        OperatorContext ctx;
+        ctx.state._query_options.__set_enable_auto_create_when_overwrite(true);
+        TOlapTableSchemaParam schema;
+        TTupleId tuple_id = 0;
+        int64_t index_id = 0;
+        sink_test_utils::build_desc_tbl_and_schema(ctx, schema, tuple_id, index_id, false);
+        auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                     schema.slot_descs[0].id);
+        partition.__set_enable_auto_detect_overwrite(true);
+        partition.__set_overwrite_group_id(123);
+        std::vector<TOlapTablePartition> formal;
+        for (int i = 0; i < 3; ++i) {
+            auto part = partition.partitions[0];
+            part.id = i + 1;
+            part.__set_start_keys({sink_test_utils::make_int_literal(i * 10)});
+            part.__set_end_keys({sink_test_utils::make_int_literal((i + 1) * 10)});
+            part.indexes[0].tablets = {(i + 1) * 100};
+            formal.push_back(part);
+        }
+        partition.partitions.clear();
+        auto h = _build_vrow_distribution_harness(
+                ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1);
+        config::enable_debug_points = true;
+        DebugPoints::instance()->clear();
+        std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
+                [&](TCreatePartitionRequest*, TCreatePartitionResult* result) {
+                    result->status.__set_status_code(TStatusCode::OK);
+                    // The middle formal partition was added by another session after planning.
+                    result->__set_partitions(formal);
+                };
+        DebugPoints::instance()->add_with_callback(
+                "VRowDistribution.automatic_create_partition.inject_result", create);
+        std::vector<int64_t> replaced;
+        std::function<void(TReplacePartitionRequest*, TReplacePartitionResult*)> replace =
+                [&](TReplacePartitionRequest* request, TReplacePartitionResult* result) {
+                    result->status.__set_status_code(TStatusCode::OK);
+                    for (auto id : request->partition_ids) {
+                        EXPECT_LE(id, 2); // The untouched right gap must not be replaced.
+                        replaced.push_back(id);
+                        auto temp = formal[id - 1];
+                        temp.id += 10;
+                        temp.indexes[0].tablets[0] += 1000;
+                        result->partitions.push_back(temp);
+                    }
+                };
+        DebugPoints::instance()->add_with_callback(
+                "VRowDistribution.replace_overwriting_partition.inject_result", replace);
+        auto input = middle_buffered ? ColumnHelper::create_block<DataTypeInt32>({2, 15})
+                                     : ColumnHelper::create_block<DataTypeInt32>({2});
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_TRUE(replaced.empty());
+        ASSERT_TRUE(h->row_distribution.automatic_create_partition().ok());
+        h->row_distribution._deal_batched = true;
+        h->row_distribution.clear_batching_stats();
+        rows.clear();
+        count = input.rows();
+        status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(rows.size(), 1);
+        ASSERT_EQ(rows[0].partition_ids.size(), input.rows());
+        EXPECT_EQ(rows[0].partition_ids[0], 11);
+        if (middle_buffered) {
+            EXPECT_EQ(rows[0].partition_ids[1], 12);
+        }
+        h->row_distribution._deal_batched = false;
+        auto later = ColumnHelper::create_block<DataTypeInt32>({15});
+        for (int batch = 0; batch < 2; ++batch) {
+            rows.clear();
+            count = later.rows();
+            status = h->row_distribution.generate_rows_distribution(later, converted, rows, count);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(rows[0].partition_ids.size(), 1);
+            EXPECT_EQ(rows[0].partition_ids[0], 12);
+        }
+        EXPECT_EQ(replaced, (std::vector<int64_t> {1, 2}));
+        EXPECT_EQ(h->row_distribution._batching_rows, 0);
+        // An incomplete create response must fail replay, never recursively buffer the row.
+        h->row_distribution._deal_batched = true;
+        auto missing = ColumnHelper::create_block<DataTypeInt32>({99});
+        rows.clear();
+        count = missing.rows();
+        status = h->row_distribution.generate_rows_distribution(missing, converted, rows, count);
+        EXPECT_FALSE(status.ok());
+        EXPECT_EQ(h->row_distribution._batching_rows, 0);
+        EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
+        DebugPoints::instance()->clear();
+        config::enable_debug_points = false;
+    }
 }
 
 TEST(VRowDistributionTest, SuccessiveResponsesDoNotAddTheSamePartitionTwice) {
@@ -849,6 +946,7 @@ TEST(VRowDistributionTest, ReplaceOverwritingPartitionInjectedRequestDedupAndRep
             ctx, tschema, tpartition, tlocation, tablet_sink_tuple_id, txn_id,
             &_delegated_create_partition_callback, &create_callback);
     harness = h.get();
+    EXPECT_TRUE(h->row_distribution._known_partition_ids.empty());
 
     doris::test::set_config(doris::config::enable_debug_points, true);
     doris::DebugPoints::instance()->clear();

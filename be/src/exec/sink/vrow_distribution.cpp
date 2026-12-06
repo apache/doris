@@ -164,18 +164,17 @@ Status VRowDistribution::automatic_create_partition() {
     Status status(Status::create(result.status));
     VLOG_NOTICE << "automatic partition rpc end response " << result;
     if (result.status.status_code == TStatusCode::OK) {
-        // Filling gaps in a UTC bucket can also return existing shifted partitions. They
-        // must not become "new" during overwrite or be re-added after replacement.
-        // Consecutive buckets can also return the same partition learned by an earlier RPC.
+        // A gap response can include a formal partition created by another writer after
+        // planning. Learning its metadata does not make it exempt from overwrite replacement.
+        // Deduplicate repeated responses, including formal IDs already replaced by this sink.
         std::erase_if(result.partitions, [this](const auto& partition) {
-            return _initial_partition_ids.contains(partition.id) ||
-                   _new_partition_ids.contains(partition.id);
+            return _known_partition_ids.contains(partition.id);
         });
         // Add new partitions before incremental open because adaptive random bucket builds
         // sender/receiver routing params from _vpartition.
         RETURN_IF_ERROR(_vpartition->add_partitions(result.partitions));
         for (const auto& part : result.partitions) {
-            _new_partition_ids.insert(part.id);
+            _known_partition_ids.insert(part.id);
             VLOG_TRACE << "record new id: " << part.id;
         }
         RETURN_IF_ERROR(_create_partition_callback(_caller, &result));
@@ -213,9 +212,9 @@ Status VRowDistribution::_replace_overwriting_partition() {
     std::set<int64_t> id_deduper;
     for (const auto* part : _partitions) {
         if (part != nullptr) {
-            if (_new_partition_ids.contains(part->id)) {
-                // this is a new partition. dont replace again.
-                VLOG_TRACE << "skip new partition: " << part->id;
+            if (_replacement_partition_ids.contains(part->id)) {
+                // This is already the task group's temporary partition.
+                VLOG_TRACE << "skip replacement partition: " << part->id;
             } else {
                 // request for replacement
                 id_deduper.insert(part->id);
@@ -276,9 +275,13 @@ Status VRowDistribution::_replace_overwriting_partition() {
     Status status(Status::create(result.status));
     VLOG_NOTICE << "auto detect replace partition result: " << result;
     if (result.status.status_code == TStatusCode::OK) {
-        // record new partitions
+        // All touched formal partitions use the task group's old-to-temporary mapping,
+        // including empty gaps just created by this writer. Only temporary IDs skip replacement.
         for (const auto& part : result.partitions) {
-            _new_partition_ids.insert(part.id);
+            _replacement_partition_ids.insert(part.id);
+            if (_vpartition->is_auto_partition()) {
+                _known_partition_ids.insert(part.id);
+            }
             VLOG_TRACE << "record new id: " << part.id;
         }
         // replace data in _partitions
@@ -497,18 +500,22 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
         int64_t& rows_stat_val) {
     int num_rows = cast_set<int>(block->rows());
+    _missing_map.clear();
+    // Buffered rows still need overwrite replacement, but must never be buffered again.
+    // Their create response has already supplied every required formal partition.
+    const bool allow_create = _vpartition->is_auto_partition() &&
+                              _state->query_options().enable_auto_create_when_overwrite &&
+                              !_deal_batched;
 
     // for non-auto-partition situation, goes into two 'else' branch. just find the origin partitions, replace them by rpc,
     //  and find the new partitions to use.
     // for auto-partition's, find and save origins in _partitions and replace them. at meanwhile save the missing values for auto
     //  partition. then we find partition again to get replaced partitions in _partitions. this time _missing_map is ignored cuz
     //  we already saved missing values.
-    if (_vpartition->is_auto_partition() &&
-        _state->query_options().enable_auto_create_when_overwrite) {
+    if (allow_create) {
         // allow auto create partition for missing rows.
         std::vector<uint16_t> partition_keys = _vpartition->get_partition_keys();
         auto partition_col = block->get_by_position(partition_keys[0]);
-        _missing_map.clear();
         _missing_map.reserve(partition_col.column->size());
 
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
@@ -527,8 +534,7 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
 
     // regenerate locations for new partitions & tablets
     _reset_find_tablets(num_rows);
-    if (_vpartition->is_auto_partition() &&
-        _state->query_options().enable_auto_create_when_overwrite) {
+    if (allow_create) {
         // here _missing_map is just a placeholder
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
                                                      _tablet_indexes, _skip, &_missing_map));
@@ -622,8 +628,8 @@ Status VRowDistribution::generate_rows_distribution(
     }
 
     Status st = Status::OK();
-    if (_vpartition->is_auto_detect_overwrite() && !_deal_batched) {
-        // when overwrite, no auto create partition allowed.
+    if (_vpartition->is_auto_detect_overwrite()) {
+        // Replay must replace newly learned formal partitions before sending buffered rows.
         st = _generate_rows_distribution_for_auto_overwrite(input_block, block.get(),
                                                             partition_cols_idx, has_filtered_rows,
                                                             row_part_tablet_ids, rows_stat_val);
