@@ -24,9 +24,13 @@
 #include <thread>
 #include <vector>
 
+#include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
+#include "exec/common/variant_util.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -38,11 +42,14 @@
 #include "storage/predicate/comparison_predicate.h"
 #include "storage/predicate/null_predicate.h"
 #include "storage/row_cursor.h"
+#include "storage/rowset/rowset_writer_context.h"
+#include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "storage/segment/test_segment_writer.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/variant_util.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -494,6 +501,89 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, EmptyBatchAdvancesRuntimeFil
     ASSERT_TRUE(_reader->next_batch(&block).ok());
     ASSERT_EQ(block.rows(), 0);
     EXPECT_EQ(rf_pred->_rf_selectivity._judge_counter, 1);
+}
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DeferredVariantArraySkipsEmptyItemRange) {
+    auto schema = std::make_shared<TabletSchema>();
+    schema->append_column(*create_int_key(0, false));
+    TabletColumn variant;
+    variant.set_unique_id(1);
+    variant.set_name("v");
+    variant.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    variant.set_is_nullable(false);
+    variant.set_aggregation_method(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE);
+    variant.set_variant_max_subcolumns_count(8);
+    schema->append_column(variant);
+
+    auto data = schema->create_storage_block();
+    auto& ids = assert_cast<ColumnInt32&>(*data.get_by_position(0).column->assert_mutable());
+    for (int32_t id = 0; id < 5; ++id) {
+        ids.insert_value(id);
+    }
+    auto& values = assert_cast<ColumnVariantV2&>(*data.get_by_position(1).column->assert_mutable());
+    VariantUtil::insert_json_rows(values, {R"({"a":["before"]})", R"({"a":[]})", R"({"a":[]})",
+                                           R"({"a":[]})", R"({"a":["after"]})"});
+
+    const auto path = std::string(kDenseSelectorTestDir) + "/variant.dat";
+    auto fs = io::global_local_filesystem();
+    io::FileWriterPtr file;
+    ASSERT_TRUE(fs->create_file(path, &file).ok());
+    RowsetWriterContext writer_context;
+    writer_context.tablet_schema = schema;
+    writer_context.write_type = DataWriteType::TYPE_DIRECT;
+    VerticalSegmentWriterOptions writer_options;
+    writer_options.num_rows_per_block = kDenseSelectorBlockRows;
+    writer_options.rowset_ctx = &writer_context;
+    VerticalSegmentWriter writer(file.get(), 8, schema, nullptr, nullptr, writer_options, nullptr);
+    ASSERT_TRUE(writer.init().ok());
+    ASSERT_TRUE(writer.append_block(&data, 0, data.rows()).ok());
+    uint64_t index_size = 0;
+    uint64_t file_size = 0;
+    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+    ASSERT_TRUE(writer.finalize_footer(&file_size).ok());
+    ASSERT_TRUE(file->close().ok());
+    std::shared_ptr<Segment> segment;
+    ASSERT_TRUE(Segment::open(fs, path, 100, 8, RowsetId {.version = 1}, schema,
+                              io::FileReaderOptions {}, &segment)
+                        .ok());
+
+    auto leaf = std::make_shared<TabletColumn>(variant_util::get_column_by_type(
+            make_nullable(variant.get_vec_type()), "v.a",
+            variant_util::ExtraInfo {.parent_unique_id = 1, .path_info = PathInData("v.a")}));
+    auto array_type = make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeString>())));
+    auto read_schema = std::make_shared<ReadSchema>(
+            std::vector<TabletColumnPtr> {schema->columns()[0], leaf},
+            std::vector<DataTypePtr> {schema->column(0).get_vec_type(), array_type});
+    StorageReadOptions options(_stats);
+    options.runtime_state = &_state;
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    options.use_page_cache = false;
+    options.block_row_max = kDenseSelectorBlockRows;
+    options.column_predicates = {
+            ComparisonPredicateBase<TYPE_INT, PredicateType::GT>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(0)),
+            ComparisonPredicateBase<TYPE_INT, PredicateType::LT>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(4))};
+    std::unique_ptr<RowwiseIterator> reader;
+    ASSERT_TRUE(segment->new_iterator(read_schema, options, &reader).ok());
+    auto block = read_schema->create_read_block();
+    const auto status = reader->next_batch(&block);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(block.rows(), 3);
+
+    auto& iterator = assert_cast<SegmentIterator&>(*reader);
+    auto* array = dynamic_cast<ArrayFileColumnIterator*>(iterator._column_iterators[1].get());
+    ASSERT_NE(array, nullptr);
+    auto* items = dynamic_cast<FileColumnIterator*>(array->_item_iterator.get());
+    ASSERT_NE(items, nullptr);
+    EXPECT_FALSE(static_cast<bool>(*items->get_current_page()));
+    const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+    const auto& arrays = assert_cast<const ColumnArray&>(nullable.get_nested_column());
+    for (size_t row = 0; row < block.rows(); ++row) {
+        EXPECT_FALSE(nullable.is_null_at(row));
+        EXPECT_EQ(arrays.size_at(row), 0);
+    }
 }
 
 } // namespace doris::segment_v2
