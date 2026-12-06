@@ -254,33 +254,41 @@ void reset_file_cache_factory_for_test() {
     FileCacheFactory::instance()->_capacity = 0;
 }
 
-Status create_cached_remote_reader_cache(const std::string& cache_path, BlockFileCache** cache) {
-    reset_file_cache_factory_for_test();
-    if (fs::exists(cache_path)) {
-        fs::remove_all(cache_path);
-    }
-    fs::create_directories(cache_path);
+namespace {
 
-    RETURN_IF_ERROR(FileCacheFactory::instance()->create_file_cache(
-            cache_path, cached_remote_reader_cache_settings()));
-    *cache = FileCacheFactory::instance()->_path_to_cache[cache_path];
-    DORIS_CHECK(*cache != nullptr);
-    for (int i = 0; i < 100; i++) {
-        if ((*cache)->get_async_open_success()) {
-            return Status::OK();
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+class ScopedCachedRemoteReaderCache {
+public:
+    explicit ScopedCachedRemoteReaderCache(std::string path)
+            : _path(std::move(path)), _previous_factory(FileCacheFactory::instance()) {
+        ExecEnv::GetInstance()->set_file_cache_factory(_factory.get());
     }
-    return Status::TimedOut("file cache async open timeout for path {}", cache_path);
-}
 
-void cleanup_cached_remote_reader_cache(const std::string& cache_path) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    if (fs::exists(cache_path)) {
-        fs::remove_all(cache_path);
+    ~ScopedCachedRemoteReaderCache() {
+        // Keep the directory available until the loader and leak cleaner have joined.
+        _factory.reset();
+        ExecEnv::GetInstance()->set_file_cache_factory(_previous_factory);
+        std::error_code error;
+        fs::remove_all(_path, error);
+        EXPECT_FALSE(error) << "remove cache " << _path << ": " << error.message();
     }
-    reset_file_cache_factory_for_test();
-}
+
+    void open(const FileCacheSettings& settings = cached_remote_reader_cache_settings()) {
+        fs::remove_all(_path);
+        fs::create_directories(_path);
+        auto status = _factory->create_file_cache(_path, settings);
+        ASSERT_TRUE(status.ok()) << status;
+        wait_until_cache_ready(*cache());
+    }
+
+    BlockFileCache* cache() const { return _factory->get_caches().front().get(); }
+
+private:
+    std::string _path;
+    FileCacheFactory* _previous_factory;
+    std::unique_ptr<FileCacheFactory> _factory = std::make_unique<FileCacheFactory>();
+};
+
+} // namespace
 
 struct FileCacheMetricSnapshot {
     int64_t total = 0;
@@ -533,8 +541,9 @@ TEST_F(BlockFileCacheTest, get_downloaded_blocks_if_fully_covered_is_read_only) 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_only_on_miss) {
     const std::string local_cache_path =
             (caches_dir / "remote_only_on_miss_reader_cache" / "").string();
-    BlockFileCache* cache = nullptr;
-    ASSERT_TRUE(create_cached_remote_reader_cache(local_cache_path, &cache).ok());
+    ScopedCachedRemoteReaderCache cache_scope(local_cache_path);
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open());
+    auto* cache = cache_scope.cache();
 
     {
         const auto remote_file = caches_dir / "remote_only_on_miss_reader_file";
@@ -596,8 +605,6 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_only_on_miss) {
         EXPECT_EQ(full_hit_stats.num_remote_io_total, 0);
         EXPECT_EQ(full_hit_stats.bytes_write_into_cache, 0);
     }
-
-    cleanup_cached_remote_reader_cache(local_cache_path);
 }
 
 TEST_F(BlockFileCacheTest, remote_scan_cache_write_limiter_strict_budget) {
@@ -832,14 +839,8 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_specialized_write_cache_stats) {
     const fs::path cache_path = caches_dir / "specialized_write_cache_stats_cache";
-    BlockFileCache* cache = nullptr;
-    Defer cleanup_cache {[&]() {
-        std::error_code ignore;
-        fs::remove_all(cache_path, ignore);
-        cleanup_cached_remote_reader_cache(cache_path.string());
-    }};
-
-    ASSERT_TRUE(create_cached_remote_reader_cache(cache_path.string(), &cache).ok());
+    ScopedCachedRemoteReaderCache cache_scope(cache_path.string());
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open());
 
     auto read_and_check = [&](const std::string& name, bool is_inverted_index, int64_t mtime) {
         const auto remote_file = caches_dir / name;
@@ -897,14 +898,8 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_specialized_write_cache_sta
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_policy_remote_only_with_scan_limiter) {
     const std::string local_cache_path =
             (caches_dir / "remote_only_on_miss_policy_with_threshold_reader_cache" / "").string();
-    if (fs::exists(local_cache_path)) {
-        fs::remove_all(local_cache_path);
-    }
-    fs::create_directories(local_cache_path);
-    ASSERT_TRUE(FileCacheFactory::instance()
-                        ->create_file_cache(local_cache_path, remote_only_on_miss_test_settings())
-                        .ok());
-    Defer cleanup_cache {[&] { cleanup_cached_remote_reader_cache(local_cache_path); }};
+    ScopedCachedRemoteReaderCache cache_scope(local_cache_path);
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open(remote_only_on_miss_test_settings()));
 
     const auto remote_file = caches_dir / "remote_only_on_miss_policy_with_threshold_reader_file";
     {
@@ -955,14 +950,8 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_policy_remote_only_with_sca
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_limiter) {
     const std::string local_cache_path =
             (caches_dir / "remote_only_on_miss_threshold_reader_cache" / "").string();
-    if (fs::exists(local_cache_path)) {
-        fs::remove_all(local_cache_path);
-    }
-    fs::create_directories(local_cache_path);
-    ASSERT_TRUE(FileCacheFactory::instance()
-                        ->create_file_cache(local_cache_path, remote_only_on_miss_test_settings())
-                        .ok());
-    Defer cleanup_cache {[&] { cleanup_cached_remote_reader_cache(local_cache_path); }};
+    ScopedCachedRemoteReaderCache cache_scope(local_cache_path);
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open(remote_only_on_miss_test_settings()));
 
     const auto remote_file = caches_dir / "remote_only_on_miss_threshold_reader_file";
     {
@@ -987,7 +976,6 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
             [key] { io::FDCache::instance()->remove_file_reader(std::make_pair(key, 0)); }};
     auto* cache = FileCacheFactory::instance()->get_by_path(key);
     ASSERT_NE(cache, nullptr);
-    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(*cache));
     cache->remove_if_cached(key);
 
     TUniqueId query_id;
@@ -5759,9 +5747,8 @@ DORIS_TEST_CONFIG(BlockFileCacheTest,
 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_warmup_does_not_update_global_metrics) {
     std::string cache_base_path = caches_dir / "cached_remote_reader_warmup_metrics" / "";
-    BlockFileCache* cache = nullptr;
-    ASSERT_TRUE(create_cached_remote_reader_cache(cache_base_path, &cache).ok());
-    Defer cleanup_cache {[&] { cleanup_cached_remote_reader_cache(cache_base_path); }};
+    ScopedCachedRemoteReaderCache cache_scope(cache_base_path);
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open());
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader));
@@ -5836,9 +5823,8 @@ DORIS_TEST_CONFIG(BlockFileCacheTest,
 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_mixed_hit_miss_stats_are_split_by_bytes) {
     std::string cache_base_path = caches_dir / "cached_remote_reader_mixed_hit_miss_stats" / "";
-    BlockFileCache* cache = nullptr;
-    ASSERT_TRUE(create_cached_remote_reader_cache(cache_base_path, &cache).ok());
-    Defer cleanup_cache {[&] { cleanup_cached_remote_reader_cache(cache_base_path); }};
+    ScopedCachedRemoteReaderCache cache_scope(cache_base_path);
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open());
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader));
@@ -5889,30 +5875,9 @@ DORIS_TEST_CONFIG(BlockFileCacheTest, cached_remote_file_reader_self_heal_on_dow
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_self_heal_on_downloaded_not_found) {
     std::string cache_base_path =
             caches_dir / "cached_remote_reader_self_heal_on_downloaded_not_found" / "";
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-
-    io::FileCacheSettings settings;
-    settings.query_queue_size = 6291456;
-    settings.query_queue_elements = 6;
-    settings.index_queue_size = 1048576;
-    settings.index_queue_elements = 1;
-    settings.disposable_queue_size = 1048576;
-    settings.disposable_queue_elements = 1;
-    settings.capacity = 8388608;
-    settings.max_file_block_size = 1048576;
-    settings.max_query_cache_size = 0;
-    ASSERT_TRUE(FileCacheFactory::instance()->create_file_cache(cache_base_path, settings).ok());
-    auto cache = FileCacheFactory::instance()->_path_to_cache[cache_base_path];
-    Defer cleanup_cache {[&] { cleanup_cached_remote_reader_cache(cache_base_path); }};
-    for (int i = 0; i < 100; i++) {
-        if (cache->get_async_open_success()) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    ScopedCachedRemoteReaderCache cache_scope(cache_base_path);
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open());
+    auto* cache = cache_scope.cache();
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader));
@@ -5995,29 +5960,9 @@ DORIS_TEST_CONFIG(BlockFileCacheTest,
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_no_self_heal_on_non_not_found_error) {
     std::string cache_base_path =
             caches_dir / "cached_remote_reader_no_self_heal_on_non_not_found_error" / "";
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-
-    io::FileCacheSettings settings;
-    settings.query_queue_size = 6291456;
-    settings.query_queue_elements = 6;
-    settings.index_queue_size = 1048576;
-    settings.index_queue_elements = 1;
-    settings.disposable_queue_size = 1048576;
-    settings.disposable_queue_elements = 1;
-    settings.capacity = 8388608;
-    settings.max_file_block_size = 1048576;
-    settings.max_query_cache_size = 0;
-    ASSERT_TRUE(FileCacheFactory::instance()->create_file_cache(cache_base_path, settings).ok());
-    auto cache = FileCacheFactory::instance()->_path_to_cache[cache_base_path];
-    for (int i = 0; i < 100; i++) {
-        if (cache->get_async_open_success()) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    ScopedCachedRemoteReaderCache cache_scope(cache_base_path);
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open());
+    auto* cache = cache_scope.cache();
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader));
@@ -6066,13 +6011,6 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_no_self_heal_on_non_not_fou
 
     EXPECT_TRUE(reader.close().ok());
     EXPECT_TRUE(reader.closed());
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    FileCacheFactory::instance()->_caches.clear();
-    FileCacheFactory::instance()->_path_to_cache.clear();
-    FileCacheFactory::instance()->_capacity = 0;
 }
 
 DORIS_TEST_CONFIG(BlockFileCacheTest,
@@ -6082,9 +6020,9 @@ DORIS_TEST_CONFIG(BlockFileCacheTest,
 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_failed_read_does_not_update_metrics) {
     std::string cache_base_path = caches_dir / "cached_remote_reader_failed_read_metrics" / "";
-    BlockFileCache* cache = nullptr;
-    ASSERT_TRUE(create_cached_remote_reader_cache(cache_base_path, &cache).ok());
-    Defer cleanup_cache {[&] { cleanup_cached_remote_reader_cache(cache_base_path); }};
+    ScopedCachedRemoteReaderCache cache_scope(cache_base_path);
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open());
+    auto* cache = cache_scope.cache();
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader));
