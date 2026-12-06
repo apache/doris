@@ -37,6 +37,7 @@ import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.AggregateFunction;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.FunctionName;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
@@ -1287,6 +1288,27 @@ public class LocalShuffleNodeCoverageTest {
         FilePartialAggregatePlan distinct = new FilePartialAggregatePlan();
         Mockito.when(distinct.count.getParams()).thenReturn(new FunctionParams(true, Collections.emptyList()));
         distinct.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+    }
+
+    @Test
+    public void testFilePartialDecimalRequiresExactState() {
+        Type amount = ScalarType.createDecimalV3Type(15, 2);
+        Type wideInput = ScalarType.createDecimalV3Type(38, 6);
+        Type wideResult = ScalarType.createDecimalV3Type(76, 6);
+        assertDecimalDistribution("sum", wideInput, wideResult, LocalExchangeType.PASSTHROUGH);
+        assertDecimalDistribution("sum", wideInput, wideInput, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+        assertDecimalDistribution("avg", amount, ScalarType.createDecimalV3Type(38, 4),
+                LocalExchangeType.PASSTHROUGH);
+        assertDecimalDistribution("avg", wideInput, wideInput, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+    }
+
+    private void assertDecimalDistribution(String name, Type input, Type result, LocalExchangeType expected) {
+        FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
+        Mockito.when(plan.count.getFnName().getFunction()).thenReturn(name);
+        Function fn = plan.count.getFn();
+        Mockito.when(fn.getArgs()).thenReturn(new Type[] {input});
+        Mockito.when(fn.getReturnType()).thenReturn(result);
+        plan.assertExchange(expected);
     }
 
     @Test

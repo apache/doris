@@ -29,6 +29,9 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.catalog.Function;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
@@ -541,18 +544,38 @@ public class AggregationNode extends PlanNode {
         }
 
         List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
-        // COUNT partials can be combined in any order using the ordinary BE state.
-        // A mixed node must retain its original distribution for every aggregate.
-        if (aggregates.isEmpty() || !aggregates.stream().allMatch(call -> call.getFn() != null
-                && call.getFn().getBinaryType() == Function.BinaryType.BUILTIN
-                && "count".equals(call.getFnName().getFunction())
-                && !call.getParams().isDistinct() && call.getOrderByElements().isEmpty())
+        if (aggregates.isEmpty() || !aggregates.stream().allMatch(AggregationNode::canReorderPartial)
                 || !(scan.getTableIf() instanceof PluginDrivenExternalTable)
                 || !((PluginDrivenExternalTable) scan.getTableIf()).hasPinnedIcebergDataSchema()) {
             return false;
         }
         double rows = inputRows.get();
         return Double.isFinite(rows) && rows >= MIN_PARTIAL_AGG_INPUT_ROWS;
+    }
+
+    private static boolean canReorderPartial(FunctionCallExpr call) {
+        Function fn = call.getFn();
+        if (fn == null || fn.getBinaryType() != Function.BinaryType.BUILTIN
+                || call.getParams().isDistinct() || !call.getOrderByElements().isEmpty()) {
+            return false;
+        }
+        String name = call.getFnName().getFunction();
+        if ("count".equals(name)) {
+            return true;
+        }
+        Type[] args = fn.getArgs();
+        if (args == null || args.length != 1 || !args[0].isDecimalV3()
+                || args[0].isScalarType(PrimitiveType.DECIMAL256)) {
+            return false;
+        }
+        ScalarType input = (ScalarType) args[0];
+        if ("sum".equals(name)) {
+            return fn.getReturnType().isScalarType(PrimitiveType.DECIMAL256);
+        }
+        // The native AVG keeps a UInt64 count. Even with all inputs of the
+        // same sign, its scaled numerator fits Int128 at this precision.
+        return "avg".equals(name) && fn.getReturnType().isScalarType(PrimitiveType.DECIMAL128)
+                && input.getScalarPrecision() + Math.max(0, 4 - input.getScalarScale()) <= 18;
     }
 
     private boolean canUseDistinctStreamingAgg(SessionVariable sessionVariable) {
