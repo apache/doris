@@ -26,6 +26,8 @@ import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
@@ -59,6 +61,8 @@ import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 public class SchemaChangeHandlerTest extends TestWithFeService {
     private static final Logger LOG = LogManager.getLogger(SchemaChangeHandlerTest.class);
@@ -259,6 +263,58 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 Assertions.assertTrue(cloud.getMessage().contains(
                         "BUILD INDEX is not supported on a table with a VARIANT values index"), cloud.getMessage());
             }
+        } finally {
+            Config.enable_variant_v2 = previousVariantV2;
+        }
+    }
+
+    @Test
+    public void testDropIndexOnPartitionRejectsVariantColumnIndexes() throws Exception {
+        createTable("CREATE TABLE test.variant_partition_drop (id INT, v VARIANT<MATCH_NAME 'a':STRING>, s STRING, "
+                + "INDEX v_idx(v) USING INVERTED, "
+                + "INDEX a_idx(v) USING INVERTED PROPERTIES('field_pattern'='a', 'parser'='english'), "
+                + "INDEX s_idx(s) USING INVERTED) "
+                + "DUPLICATE KEY(id) PARTITION BY RANGE(id) "
+                + "(PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test")
+                .getTableOrMetaException("variant_partition_drop", Table.TableType.OLAP);
+        for (String indexName : Lists.newArrayList("v_idx", "a_idx")) {
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(
+                    "DROP INDEX " + indexName + " ON test.variant_partition_drop PARTITION (p1)"));
+            Assertions.assertTrue(error.getMessage().contains("DROP INDEX ON PARTITION is not supported for index "
+                    + indexName + " on VARIANT column v"), error.getMessage());
+        }
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .noneMatch(job -> job.getTableId() == table.getId()));
+        // An index on a non-VARIANT column of the same table can still be dropped from a partition.
+        executeNereidsSql("DROP INDEX s_idx ON test.variant_partition_drop PARTITION (p1)");
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .anyMatch(job -> job.getTableId() == table.getId()));
+        Assertions.assertEquals(3, table.getIndexes().size());
+    }
+
+    @Test
+    public void testDropIndexOnPartitionRejectsVariantValuesIndex() throws Exception {
+        boolean previousVariantV2 = Config.enable_variant_v2;
+        Config.enable_variant_v2 = true;
+        try {
+            createTable("CREATE TABLE test.values_partition_drop (id INT, v VARIANT, "
+                    + "INDEX values_idx(v) USING INVERTED "
+                    + "PROPERTIES('variant_index_scope'='values','parser'='english')) "
+                    + "DUPLICATE KEY(id) PARTITION BY RANGE(id) "
+                    + "(PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) "
+                    + "DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                    + "PROPERTIES('replication_num'='1','inverted_index_storage_format'='SNII')");
+            OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test")
+                    .getTableOrMetaException("values_partition_drop", Table.TableType.OLAP);
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(
+                    "DROP INDEX values_idx ON test.values_partition_drop PARTITION (p1)"));
+            Assertions.assertTrue(error.getMessage().contains(
+                    "DROP INDEX is not supported for a VARIANT values index"), error.getMessage());
+            Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values()
+                    .stream().noneMatch(job -> job.getTableId() == table.getId()));
+            Assertions.assertEquals(1, table.getIndexes().size());
         } finally {
             Config.enable_variant_v2 = previousVariantV2;
         }
@@ -950,6 +1006,383 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             // Verify the error message contains relevant info
             Assertions.assertTrue(e.getMessage().contains("index `idx_error_msg` already exist."));
         }
+    }
+
+    @Test
+    public void testDropIndexRejectedByIndexChangeJobKeepsMetadata() throws Exception {
+        String tableName = "sc_drop_index_conflict";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "v2 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true', "
+                + "'bloom_filter_columns' = 'v2');");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Index index = tbl.getIndexes().stream()
+                .filter(idx -> idx.getIndexName().equals("idx_v1"))
+                .findFirst().get();
+        int schemaVersion = tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion();
+
+        // Register an unfinished drop job on the same index.
+        // It is only registered in indexChangeJobs so that the job scheduler does not run or cancel it.
+        long jobId = Env.getCurrentEnv().getNextId();
+        IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
+                Lists.newArrayList(), Lists.newArrayList());
+        job.setOriginIndexId(tbl.getBaseIndexId());
+        String partitionName = tbl.getPartitionNames().iterator().next();
+        job.setPartitionId(tbl.getPartition(partitionName).getId());
+        job.setPartitionName(partitionName);
+        job.setAlterInvertedIndexInfo(true, Lists.newArrayList(index));
+        handler.getIndexChangeJobs().put(jobId, job);
+        try {
+            String dropIndexStmt = "ALTER TABLE test." + tableName + " DROP INDEX idx_v1";
+            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(dropIndexStmt, connectContext));
+            Assertions.assertTrue(e.getMessage().contains("has an unfinished index change job"), e.getMessage());
+            Assertions.assertTrue(tbl.getIndexes().stream().anyMatch(idx -> idx.getIndexName().equals("idx_v1")));
+            Assertions.assertEquals(schemaVersion, tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion());
+
+            // The check must run before DROP COLUMN updates the bloom filter columns in place.
+            String dropColumnAndIndexStmt = "ALTER TABLE test." + tableName + " DROP COLUMN v2, DROP INDEX idx_v1";
+            e = Assertions.assertThrows(Exception.class, () -> alterTable(dropColumnAndIndexStmt, connectContext));
+            Assertions.assertTrue(e.getMessage().contains("has an unfinished index change job"), e.getMessage());
+            Assertions.assertEquals(Sets.newHashSet("v2"), tbl.getCopiedBfColumns());
+            Assertions.assertNotNull(tbl.getColumn("v2"));
+
+            job.setJobState(IndexChangeJob.JobState.FINISHED);
+            alterTable(dropIndexStmt, connectContext);
+            jobSize++;
+            Assertions.assertTrue(tbl.getIndexes().stream().noneMatch(idx -> idx.getIndexName().equals("idx_v1")));
+        } finally {
+            handler.getIndexChangeJobs().remove(jobId);
+        }
+    }
+
+    @Test
+    public void testLightAddAndDropIndexInOneStatementRejected() throws Exception {
+        String tableName = "sc_light_add_and_drop_index";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "v2 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        int schemaVersion = tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion();
+        int indexChangeJobCount = handler.getIndexChangeJobs().size();
+
+        // Both clauses take the light index change path, whose delete jobs carry a single direction.
+        for (String clauses : Lists.newArrayList(
+                "DROP INDEX idx_v1, ADD INDEX idx_v2 (v2) USING INVERTED",
+                "ADD INDEX idx_v2 (v2) USING INVERTED, DROP INDEX idx_v1")) {
+            String sql = "ALTER TABLE test." + tableName + " " + clauses;
+            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+            Assertions.assertTrue(e.getMessage().contains("Can not add and drop indexes in one ALTER statement"),
+                    e.getMessage());
+        }
+        Assertions.assertEquals(Lists.newArrayList("idx_v1"),
+                tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+        Assertions.assertEquals(schemaVersion, tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion());
+        Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+    }
+
+    @Test
+    public void testDropIndexRejectedByPendingBuildOfSameIndex() throws Exception {
+        String tableName = "sc_drop_index_pending_build";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Index index = tbl.getIndexes().stream()
+                .filter(idx -> idx.getIndexName().equals("idx_v1"))
+                .findFirst().get();
+
+        // Register an unfinished build job without scheduling it.
+        // A later build must not restore a dropped index.
+        long jobId = Env.getCurrentEnv().getNextId();
+        IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
+                Lists.newArrayList(), Lists.newArrayList());
+        job.setOriginIndexId(tbl.getBaseIndexId());
+        job.setPartitionId(tbl.getPartition("p1").getId());
+        job.setPartitionName("p1");
+        job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
+        handler.getIndexChangeJobs().put(jobId, job);
+        try {
+            String[][] clauseAndError = {
+                    {"DROP INDEX idx_v1", "has an unfinished index change job"},
+                    {"DROP INDEX idx_v1 PARTITION (p1)", "has an unfinished index change job"}};
+            for (String[] ce : clauseAndError) {
+                String sql = "ALTER TABLE test." + tableName + " " + ce[0];
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+                Assertions.assertTrue(e.getMessage().contains(ce[1]), e.getMessage());
+            }
+            Assertions.assertTrue(tbl.getIndexes().stream().anyMatch(idx -> idx.getIndexName().equals("idx_v1")));
+
+            job.setJobState(IndexChangeJob.JobState.FINISHED);
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1", connectContext);
+            jobSize++;
+            Assertions.assertTrue(tbl.getIndexes().stream().noneMatch(idx -> idx.getIndexName().equals("idx_v1")));
+        } finally {
+            handler.getIndexChangeJobs().remove(jobId);
+        }
+    }
+
+    private OlapTable createPartitionDropAdmissionTable(String tableName) throws Exception {
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " ("
+                + "k1 INT, v1 STRING, INDEX idx_v1 (v1) USING INVERTED) "
+                + "DUPLICATE KEY(k1) "
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (10),"
+                + " PARTITION p2 VALUES LESS THAN (20)) "
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        return (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+    }
+
+    @Test
+    public void testPartitionDropRequiresLightIndexChanges() throws Exception {
+        String tableName = "sc_partition_drop_disabled";
+        OlapTable tbl = createPartitionDropAdmissionTable(tableName);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        int jobsBefore = handler.getIndexChangeJobs().size();
+        int schemaVersion = tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion();
+        boolean saved = Config.enable_light_index_change;
+        try {
+            Config.enable_light_index_change = false;
+            Exception error = Assertions.assertThrows(Exception.class,
+                    () -> alterTable("ALTER TABLE test." + tableName
+                            + " DROP INDEX idx_v1 PARTITION (p1)", connectContext));
+            Assertions.assertTrue(error.getMessage().contains("requires enable_light_index_change"),
+                    error.getMessage());
+            Assertions.assertEquals(jobsBefore, handler.getIndexChangeJobs().size());
+            Assertions.assertEquals(schemaVersion,
+                    tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion());
+            Assertions.assertEquals(1, tbl.getIndexes().size());
+        } finally {
+            Config.enable_light_index_change = saved;
+        }
+    }
+
+    @Test
+    public void testPartitionDropChecksAllConflictsBeforePublishingJobs() throws Exception {
+        String tableName = "sc_partition_drop_late_conflict";
+        OlapTable tbl = createPartitionDropAdmissionTable(tableName);
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        List<Partition> partitions = Lists.newArrayList(tbl.getPartitions());
+        Assertions.assertEquals(2, partitions.size());
+        Partition busyPartition = partitions.get(partitions.size() - 1);
+        long jobId = Env.getCurrentEnv().getNextId();
+        IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
+                Lists.newArrayList(), Lists.newArrayList());
+        job.setOriginIndexId(tbl.getBaseIndexId());
+        job.setPartitionId(busyPartition.getId());
+        job.setPartitionName(busyPartition.getName());
+        job.setAlterInvertedIndexInfo(false, Lists.newArrayList(tbl.getIndexes().get(0)));
+        handler.getIndexChangeJobs().put(jobId, job);
+        Set<Long> jobsBefore = Sets.newHashSet(handler.getIndexChangeJobs().keySet());
+        try {
+            Assertions.assertThrows(Exception.class,
+                    () -> alterTable("ALTER TABLE test." + tableName
+                            + " DROP INDEX idx_v1 PARTITIONS (p1, p2)", connectContext));
+            Assertions.assertEquals(jobsBefore, handler.getIndexChangeJobs().keySet(),
+                    "A rejected statement must not publish a deletion job for an earlier partition");
+            Assertions.assertEquals(1, tbl.getIndexes().size());
+        } finally {
+            for (IndexChangeJob current : Lists.newArrayList(handler.getIndexChangeJobs().values())) {
+                if (!jobsBefore.contains(current.getJobId())) {
+                    current.setJobState(IndexChangeJob.JobState.CANCELLED);
+                    handler.getIndexChangeJobs().remove(current.getJobId());
+                }
+            }
+            handler.getIndexChangeJobs().remove(jobId);
+        }
+    }
+
+    @Test
+    public void testIndexChangeConflictFollowsRenamedPartition() throws Exception {
+        String tableName = "sc_index_change_renamed_partition";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Index index = tbl.getIndexes().stream()
+                .filter(idx -> idx.getIndexName().equals("idx_v1"))
+                .findFirst().get();
+
+        // An unfinished BUILD INDEX idx_v1 on p1 keeps the partition name it was created with.
+        long jobId = Env.getCurrentEnv().getNextId();
+        IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
+                Lists.newArrayList(), Lists.newArrayList());
+        job.setOriginIndexId(tbl.getBaseIndexId());
+        job.setPartitionId(tbl.getPartition("p1").getId());
+        job.setPartitionName("p1");
+        job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
+        handler.getIndexChangeJobs().put(jobId, job);
+        try {
+            alterTable("ALTER TABLE test." + tableName + " RENAME PARTITION p1 p1_renamed", connectContext);
+            String[][] clauseAndError = {
+                    {"DROP INDEX idx_v1 PARTITION (p1_renamed)", "has an unfinished index change job"},
+                    {"DROP INDEX idx_v1", "has an unfinished index change job"}};
+            for (String[] ce : clauseAndError) {
+                String sql = "ALTER TABLE test." + tableName + " " + ce[0];
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+                Assertions.assertTrue(e.getMessage().contains(ce[1]), e.getMessage());
+                Assertions.assertTrue(e.getMessage().contains("p1_renamed"), e.getMessage());
+            }
+            Assertions.assertTrue(tbl.getIndexes().stream().anyMatch(idx -> idx.getIndexName().equals("idx_v1")));
+        } finally {
+            handler.getIndexChangeJobs().remove(jobId);
+        }
+    }
+
+    @Test
+    public void testDropIndexOnPartitionsMustBeTheOnlyClause() throws Exception {
+        String tableName = "sc_drop_index_on_partitions_alone";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "vi INT,\n"
+                + "v1 STRING,\n"
+                + "v2 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED,\n"
+                + "INDEX idx_v2 (v2) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        int schemaVersion = tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion();
+        int indexChangeJobCount = handler.getIndexChangeJobs().size();
+
+        // Reject mixed work before it can change columns, indexes, or partition scopes.
+        for (String clauses : Lists.newArrayList(
+                "MODIFY COLUMN vi BIGINT NULL, DROP INDEX idx_v1 PARTITION (p1)",
+                "ADD COLUMN x INT, DROP INDEX idx_v1 PARTITION (p1)",
+                "DROP INDEX idx_v1 PARTITION (p1), DROP INDEX idx_v2",
+                "DROP INDEX idx_v1 PARTITION (p1), DROP INDEX idx_v2 PARTITION (p2)")) {
+            String sql = "ALTER TABLE test." + tableName + " " + clauses;
+            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+            Assertions.assertTrue(e.getMessage().contains("DROP INDEX on partitions can not be combined"),
+                    e.getMessage());
+        }
+        Assertions.assertEquals(PrimitiveType.INT, tbl.getColumn("vi").getType().getPrimitiveType());
+        Assertions.assertNull(tbl.getColumn("x"));
+        Assertions.assertEquals(Lists.newArrayList("idx_v1", "idx_v2"),
+                tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+        Assertions.assertEquals(schemaVersion, tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion());
+        Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+
+        // Alone, it still submits an index job for the partition and keeps the index in the table metadata.
+        alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1)", connectContext);
+        Assertions.assertEquals(indexChangeJobCount + 1, handler.getIndexChangeJobs().size());
+        Assertions.assertEquals(Lists.newArrayList("idx_v1", "idx_v2"),
+                tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testLightIndexChangeWithHeavyWorkRunsHeavySchemaChange() throws Exception {
+        String tableName = "sc_light_index_with_heavy_work";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "vi INT,\n"
+                + "v1 STRING,\n"
+                + "v2 STRING,\n"
+                + "v3 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED,\n"
+                + "INDEX idx_v3 (v3) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        String alterPrefix = "ALTER TABLE test." + tableName + " ";
+
+        // A type change needs a BE conversion job, so the light DROP INDEX must not publish the shadow schema.
+        assertRunsHeavySchemaChange(handler, tbl, alterPrefix + "MODIFY COLUMN vi BIGINT NULL, DROP INDEX idx_v1");
+        Assertions.assertEquals(PrimitiveType.BIGINT, tbl.getColumn("vi").getType().getPrimitiveType());
+        Assertions.assertTrue(tbl.getBaseSchema(true).stream()
+                .noneMatch(column -> column.getName().startsWith(SchemaChangeHandler.SHADOW_NAME_PREFIX)));
+        Assertions.assertTrue(tbl.getIndexes().stream().noneMatch(idx -> idx.getIndexName().equals("idx_v1")));
+
+        // Without new-data-only indexing, the NGRAM_BF index must also cover existing data.
+        boolean enableAddIndexForNewData = connectContext.getSessionVariable().isEnableAddIndexForNewData();
+        connectContext.getSessionVariable().setEnableAddIndexForNewData(false);
+        try {
+            assertRunsHeavySchemaChange(handler, tbl,
+                    alterPrefix + "ADD INDEX bf_v2 (v2) USING NGRAM_BF "
+                            + "PROPERTIES('gram_size'='3', 'bf_size'='256'), DROP INDEX idx_v3");
+        } finally {
+            connectContext.getSessionVariable().setEnableAddIndexForNewData(enableAddIndexForNewData);
+        }
+        Assertions.assertEquals(Lists.newArrayList("bf_v2"),
+                tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+    }
+
+    // Runs the statement and checks it ran as a heavy schema change job, not as a light index change that
+    // publishes the schema at once and submits index delete jobs.
+    private void assertRunsHeavySchemaChange(SchemaChangeHandler handler, OlapTable tbl, String sql)
+            throws Exception {
+        Set<Long> alterJobIdsBefore = Sets.newHashSet(handler.getAlterJobsV2().keySet());
+        long indexChangeJobsOfTable = handler.getIndexChangeJobs().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId()).count();
+
+        alterTable(sql, connectContext);
+        jobSize++;
+
+        List<AlterJobV2> newJobs = handler.getAlterJobsV2().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId() && !alterJobIdsBefore.contains(job.getJobId()))
+                .collect(Collectors.toList());
+        Assertions.assertEquals(1, newJobs.size());
+        Assertions.assertEquals(indexChangeJobsOfTable, handler.getIndexChangeJobs().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId()).count());
+        waitAlterJobDone(handler.getAlterJobsV2());
     }
 
     @Test
