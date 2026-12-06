@@ -18,7 +18,7 @@
 import java.util.concurrent.TimeUnit
 import org.awaitility.Awaitility
 
-suite("test_multi_inverted_index_clone", "p0") {
+suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
     if (isCloudMode()) {
         return
     }
@@ -97,45 +97,64 @@ suite("test_multi_inverted_index_clone", "p0") {
     String tabletId = targetReplica.TabletId
     String targetBeId = targetReplica.BackendId
     int targetReplicaIdx = replicas.size() - 1
+    String targetReplicaId = targetReplica.ReplicaId
     long baseVersion = targetReplica.Version as long
-
-    // Mark the target replica bad so subsequent loads skip it on disk, then restore status to ok
-    // with last_failed_version set so TabletScheduler repairs it via incremental clone.
-    sql """
-        ADMIN SET REPLICA STATUS PROPERTIES(
-            "tablet_id" = "${tabletId}",
-            "backend_id" = "${targetBeId}",
-            "status" = "bad"
-        )
-    """
-
-    sql """
-        INSERT INTO test_multi_inverted_index_clone
-        SELECT number % 10, 40 + number, concat('営業職を募集 Sales engineer ', 40 + number), '2026-01-01 00:02:00'
-        FROM numbers("number" = "20")
-    """
-    sql """
-        INSERT INTO test_multi_inverted_index_clone
-        SELECT number % 10, 60 + number, concat('開発職を募集 Backend developer ', 60 + number), '2026-01-01 00:03:00'
-        FROM numbers("number" = "20")
-    """
-
     long expectedVersion = baseVersion + 2
-    sql """
-        ADMIN SET REPLICA STATUS PROPERTIES(
-            "tablet_id" = "${tabletId}",
-            "backend_id" = "${targetBeId}",
-            "status" = "ok"
-        )
-    """
-    sql """
-        ADMIN SET REPLICA VERSION PROPERTIES(
-            "tablet_id" = "${tabletId}",
-            "backend_id" = "${targetBeId}",
-            "version" = "${baseVersion}",
-            "last_failed_version" = "${expectedVersion}"
-        )
-    """
+
+    def getRowsetVersions = { String metaUrl ->
+        def (code, out, err) = curl("GET", metaUrl)
+        assertEquals(0, code)
+        return parseJson(out.trim()).rs_metas.collect { [it.start_version as long, it.end_version as long] }
+    }
+
+    // A BAD replica on a table whose replicas cover every alive BE is FORCE_REDUNDANT, so the scheduler
+    // could drop and recreate it with a full clone. Keep the scheduler off while the version gap is built,
+    // so that repair can only be an incremental clone onto the existing replica.
+    setFeConfigTemporary([disable_tablet_scheduler: true]) {
+        // Mark the target replica bad so subsequent loads skip it on disk.
+        sql """
+            ADMIN SET REPLICA STATUS PROPERTIES(
+                "tablet_id" = "${tabletId}",
+                "backend_id" = "${targetBeId}",
+                "status" = "bad"
+            )
+        """
+
+        sql """
+            INSERT INTO test_multi_inverted_index_clone
+            SELECT number % 10, 40 + number, concat('営業職を募集 Sales engineer ', 40 + number), '2026-01-01 00:02:00'
+            FROM numbers("number" = "20")
+        """
+        sql """
+            INSERT INTO test_multi_inverted_index_clone
+            SELECT number % 10, 60 + number, concat('開発職を募集 Backend developer ', 60 + number), '2026-01-01 00:03:00'
+            FROM numbers("number" = "20")
+        """
+
+        // The target replica must be the original one and must miss the two new versions on disk.
+        def gapReplica = sql_return_maparray("SHOW TABLETS FROM test_multi_inverted_index_clone")
+                .find { it.BackendId.toString() == targetBeId }
+        assertNotNull(gapReplica)
+        assertEquals(targetReplicaId, gapReplica.ReplicaId.toString())
+        assertEquals(baseVersion, getRowsetVersions(gapReplica.MetaUrl).collect { it[1] }.max())
+
+        // Restore status to ok with last_failed_version set so TabletScheduler repairs it via incremental clone.
+        sql """
+            ADMIN SET REPLICA STATUS PROPERTIES(
+                "tablet_id" = "${tabletId}",
+                "backend_id" = "${targetBeId}",
+                "status" = "ok"
+            )
+        """
+        sql """
+            ADMIN SET REPLICA VERSION PROPERTIES(
+                "tablet_id" = "${tabletId}",
+                "backend_id" = "${targetBeId}",
+                "version" = "${baseVersion}",
+                "last_failed_version" = "${expectedVersion}"
+            )
+        """
+    }
     sql """ ADMIN REPAIR TABLE test_multi_inverted_index_clone """
 
     Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until {
@@ -148,6 +167,8 @@ suite("test_multi_inverted_index_clone", "p0") {
     def repairedReplica = sql_return_maparray("SHOW TABLETS FROM test_multi_inverted_index_clone")
             .find { it.BackendId.toString() == targetBeId }
     assertNotNull(repairedReplica)
+    // The original replica was repaired in place by incremental clone, not dropped and recreated.
+    assertEquals(targetReplicaId, repairedReplica.ReplicaId.toString())
     def (code, out, err) = curl("GET", repairedReplica.MetaUrl)
     assertEquals(0, code)
     def jsonMeta = parseJson(out.trim())
@@ -172,7 +193,11 @@ suite("test_multi_inverted_index_clone", "p0") {
         ORDER BY k1, k2 LIMIT 10
     """
 
-    trigger_and_wait_compaction("test_multi_inverted_index_clone", "cumulative")
+    // Full compaction merges the cloned rowsets regardless of the cumulative compaction thresholds.
+    trigger_and_wait_compaction("test_multi_inverted_index_clone", "full")
+    def compactedVersions = getRowsetVersions(repairedReplica.MetaUrl)
+    assertTrue(compactedVersions.any { it[0] < it[1] && it[0] <= baseVersion + 1 && it[1] >= expectedVersion },
+            "repaired replica did not merge the cloned versions: ${compactedVersions}")
 
     order_qt_after_compact_icu """
         SELECT count(*) FROM test_multi_inverted_index_clone
