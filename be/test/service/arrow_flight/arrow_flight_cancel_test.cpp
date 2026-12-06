@@ -37,6 +37,7 @@
 #include "service/backend_options.h"
 #include "service/internal_service.h"
 #include "testutil/column_helper.h"
+#include "testutil/mock/mock_fragment_manager.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
 #include "util/brpc_client_cache.h"

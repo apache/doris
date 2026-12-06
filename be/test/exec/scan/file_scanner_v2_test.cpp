@@ -60,6 +60,7 @@
 #include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/fluss_hybrid_reader.h"
 #include "storage/id_manager.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
 #include "util/timezone_utils.h"
