@@ -99,4 +99,13 @@ suite("test_decimal_aggregate_state_signatures") {
         "order_qt_${fn}_input256"("""select ${fn}(${arg256}),${fn}_merge(${fn}_state(${arg256}))
             from decimal_aggregate_state_input""")
     }
+
+    sql "drop table if exists decimal256_sum_state_input"
+    sql """create table decimal256_sum_state_input (k int, v decimal(76,6))
+        duplicate key(k) distributed by hash(k) buckets 1 properties("replication_num"="1")"""
+    sql "insert into decimal256_sum_state_input values (1,1.234567),(2,1.234567),(3,null)"
+    sql "set enable_decimal256=false"
+    order_qt_narrow_sum_states """select sum(v), sum_merge(sum_state(v)), sum0_merge(sum0_state(v)),
+        multi_distinct_sum_merge(multi_distinct_sum_state(v)), sum_finalize(sum_combine(v))
+        from decimal256_sum_state_input"""
 }

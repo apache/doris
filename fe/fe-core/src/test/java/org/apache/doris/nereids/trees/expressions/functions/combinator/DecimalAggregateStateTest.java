@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.ColumnToProtobuf;
 import org.apache.doris.catalog.ColumnToThrift;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -30,6 +31,7 @@ import org.apache.doris.nereids.rules.expression.rules.ConvertAggStateCast;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AvgMap;
@@ -46,6 +48,7 @@ import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.MemoTestUtils;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.proto.Types;
 import org.apache.doris.qe.ConnectContext;
@@ -126,6 +129,32 @@ class DecimalAggregateStateTest {
                                     pb.getTypes(0).getContainsNullsList());
                         }
                     }
+                }
+            }
+        }
+    }
+
+    @Test
+    void testSumStateProducerCoercesDecimal256Column() {
+        ConnectContext context = MemoTestUtils.createConnectContext();
+        DecimalV3Type wide = DecimalV3Type.createDecimalV3TypeNotCheck256(76, 6);
+        SlotReference input = new SlotReference("v", wide, true);
+        FunctionRegistry registry = Env.getCurrentEnv().getFunctionRegistry();
+        for (boolean enabled : new boolean[] {false, true}) {
+            context.getSessionVariable().enableDecimal256 = enabled;
+            DataType expected = enabled ? wide : DecimalV3Type.createDecimalV3Type(38, 6);
+            for (String function : ImmutableList.of("sum", "sum0", "multi_distinct_sum", "multi_distinct_sum0")) {
+                for (String suffix : ImmutableList.of("_state", "_combine")) {
+                    String name = function + suffix;
+                    BoundFunction producer = (BoundFunction) registry.findFunctionBuilder(name, input)
+                            .build(name, input).first;
+                    DataType initialState = producer.getDataType();
+                    Expression analyzed = TypeCoercionUtils.processBoundFunction(producer);
+                    Assertions.assertEquals(enabled ? input : new Cast(input, expected), analyzed.child(0), name);
+                    AggStateType state = (AggStateType) analyzed.getDataType();
+                    Assertions.assertEquals(initialState, state, name);
+                    Assertions.assertEquals(ImmutableList.of(expected), state.getSubTypes(), name);
+                    Assertions.assertEquals(expected, state.getResultType(), name);
                 }
             }
         }
