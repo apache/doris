@@ -87,7 +87,8 @@ under the License.
         </dependency>
 
         <!--
-          The whole fluss client, as one ~69MB unrelocated fat jar: fluss-common, fluss-rpc,
+          The repacked Fluss client removes embedded zstd-jni and supplies the managed version
+          separately. It preserves the other classes in the original fat jar: fluss-common, fluss-rpc,
           frocksdbjni (with its natives, for the kv-snapshot path), a relocated Arrow
           (org.apache.fluss.shaded.arrow.**, allocator included) and slf4j-api 1.7 are all inside
           it. So do NOT add fluss-common, fluss-rpc, slf4j-api or any org.apache.arrow artifact - a
@@ -99,9 +100,8 @@ under the License.
           of a JNI call. Never override it here.
         -->
         <dependency>
-            <groupId>org.apache.fluss</groupId>
-            <artifactId>fluss-client</artifactId>
-            <version>${fluss.version}</version>
+            <groupId>org.apache.doris</groupId>
+            <artifactId>fluss-client-repack</artifactId>
             <!--
               Both are shaded INTO the fat jar, byte for byte, yet its pom still declares them
               (fluss's parent pom puts them on every module). Deploying them again beside it would
@@ -183,9 +183,8 @@ under the License.
           and the be-java-extensions pom says why a per-module entry must not come back.
         -->
         <dependency>
-            <groupId>org.apache.fluss</groupId>
-            <artifactId>fluss-server</artifactId>
-            <version>${fluss.version}</version>
+            <groupId>org.apache.doris</groupId>
+            <artifactId>fluss-server-repack</artifactId>
             <scope>test</scope>
         </dependency>
 

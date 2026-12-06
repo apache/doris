@@ -1422,9 +1422,12 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     fi
     unset ICEBERG_CONN_LIB
 
-    # Replace Lance's Linux x86_64 JNI with its glibc 2.17 build, and rebuild Arrow C Data JNI with
-    # static C++ runtimes. Both libraries are needed for schema reads on older hosts. Run after the
-    # deploy loop, because it clears and refills the plugin's lib/.
+    python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 \
+        "${DORIS_OUTPUT}/fe/lib" "${DORIS_OUTPUT}/fe/plugins"
+
+    # Replace Lance JNI with the rebuilt library for this platform. Linux builds retain the
+    # glibc 2.17 floor; Arrow C Data JNI also uses static C++ runtimes on Linux x86_64.
+    # Run after the deploy loop, because it clears and refills the plugin's lib/.
     LANCE_CONN_LIB="${DORIS_OUTPUT}/fe/plugins/connector/lance/lib"
     if [[ -d "${LANCE_CONN_LIB}" ]]; then
         # shellcheck source=/dev/null
@@ -1712,6 +1715,11 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
     # library to a UUID-suffixed file and loads that copy for the asking classloader. Each plugin,
     # and libhdfs on the system classpath beside them, gets a binding of its own.
 
+    if [[ "${BUILD_BE_JAVA_EXTENSIONS}" -eq 1 ]]; then
+        python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 \
+            "${DORIS_OUTPUT}/be/lib" "${DORIS_OUTPUT}/be/plugins"
+    fi
+
     # The layout the isolation rests on, checked on the tree that was just deployed: the SPI jars
     # carry nothing but the SPI, no plugin ships a copy of them, no plugin directory holds the same
     # class twice, no class reachable from a plugin's Doris code - or from a filesystem or
@@ -1729,7 +1737,7 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
     #     make itself. See the header of check_plugin_layout.py.
     #
     # Here rather than in a GitHub workflow because it needs a built output tree, which only a full
-    # BE build produces. python3 is not a build requirement, so its absence is a warning.
+    # BE build produces.
     if [[ "${BUILD_BE_JAVA_EXTENSIONS}" -eq 1 ]] && command -v python3 > /dev/null; then
         # jdeps does the closure check and ships with the JDK, but is not necessarily on PATH.
         layout_check_status=0

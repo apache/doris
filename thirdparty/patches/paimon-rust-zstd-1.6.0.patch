@@ -1,0 +1,177 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -182,7 +182,7 @@
+  "strum_macros",
+  "thiserror 2.0.19",
+  "uuid",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -361,7 +361,7 @@
+  "arrow-select",
+  "flatbuffers",
+  "lz4_flex 0.14.0",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -1281,8 +1281,8 @@
+  "flate2",
+  "liblzma",
+  "memchr",
+- "zstd 0.14.3",
+- "zstd-safe 8.2.0",
++ "zstd 0.14.5",
++ "zstd-safe 8.4.0",
+ ]
+ 
+ [[package]]
+@@ -1642,7 +1642,7 @@
+  "tokio",
+  "url",
+  "uuid",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -1766,7 +1766,7 @@
+  "tokio",
+  "tokio-util",
+  "url",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -3538,7 +3538,7 @@
+ checksum = "44fbb9c5ccb9a5b67b4afa2974c27e5507ea1bf6d22828cef418e4dfaeca51dd"
+ dependencies = [
+  "libflate",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -4796,7 +4796,7 @@
+  "snafu 0.8.9",
+  "snap",
+  "tokio",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -4914,7 +4914,7 @@
+  "url",
+  "uuid",
+  "vortex",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -5014,7 +5014,7 @@
+  "arrow-buffer",
+  "arrow-schema",
+  "libc",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -5124,7 +5124,7 @@
+  "snap",
+  "tokio",
+  "twox-hash",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -7192,7 +7192,7 @@
+  "tantivy-bitpacker",
+  "tantivy-common",
+  "tantivy-fst",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -8376,7 +8376,7 @@
+  "vortex-error",
+  "vortex-mask",
+  "vortex-session",
+- "zstd 0.13.3",
++ "zstd 0.13.6",
+ ]
+ 
+ [[package]]
+@@ -8991,45 +8991,45 @@
+ 
+ [[package]]
+ name = "zstd"
+-version = "0.13.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e91ee311a569c327171651566e07972200e76fcfe2242a4fa446149a3881c08a"
+-dependencies = [
+- "zstd-safe 7.2.4",
++version = "0.13.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
++dependencies = [
++ "zstd-safe 7.4.2",
+ ]
+ 
+ [[package]]
+ name = "zstd"
+-version = "0.14.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
+-dependencies = [
+- "zstd-safe 8.2.0",
++version = "0.14.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
++dependencies = [
++ "zstd-safe 8.4.0",
+ ]
+ 
+ [[package]]
+ name = "zstd-safe"
+-version = "7.2.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8f49c4d5f0abb602a93fb8736af2a4f4dd9512e36f7f570d66e65ff867ed3b9d"
++version = "7.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+ dependencies = [
+  "zstd-sys",
+ ]
+ 
+ [[package]]
+ name = "zstd-safe"
+-version = "8.2.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b"
++version = "8.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+ dependencies = [
+  "zstd-sys",
+ ]
+ 
+ [[package]]
+ name = "zstd-sys"
+-version = "2.1.2+zstd.1.5.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
++version = "2.2.0+zstd.1.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+ dependencies = [
+  "cc",
+  "pkg-config",

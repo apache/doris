@@ -236,10 +236,10 @@ MONGO_C_DRIVER_SOURCE=mongo-c-driver-2.5.8
 MONGO_C_DRIVER_MD5SUM="e088246c56b3de5c658aff8e00f166ed"
 
 # zstd
-ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
-ZSTD_NAME=zstd-1.5.7.tar.gz
-ZSTD_SOURCE=zstd-1.5.7
-ZSTD_MD5SUM="780fc1896922b1bc52a4e90980cdda48"
+ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz"
+ZSTD_NAME=zstd-1.6.0.tar.gz
+ZSTD_SOURCE=zstd-1.6.0
+ZSTD_MD5SUM="b9ed8b476cd65a9c0122d630684237fc"
 
 # brotli
 # Arrow builds and BE statically links this decoder, so a system library update

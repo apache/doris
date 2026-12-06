@@ -79,9 +79,8 @@ under the License.
              paimon-core (the catalog/table core) rides as its own jar in the connector plugin and is
              excluded from the shade artifactSet (so it stays one copy). -->
         <dependency>
-            <groupId>org.apache.paimon</groupId>
-            <artifactId>paimon-hive-connector-3.1</artifactId>
-            <version>${paimon.version}</version>
+            <groupId>org.apache.doris</groupId>
+            <artifactId>paimon-hive-connector-3.1-repack</artifactId>
             <!-- optional: shaded INTO this jar; must NOT propagate as a transitive dep to
                  fe-connector-paimon (whose plugin-zip would otherwise re-bundle the raw jar next to
                  the shade jar -> child-first duplicate-class hazard, design Risk #5). -->
@@ -327,6 +326,8 @@ under the License.
                                     <exclude>org.apache.paimon:paimon-core</exclude>
                                     <exclude>org.apache.paimon:paimon-common</exclude>
                                     <exclude>org.apache.paimon:paimon-format</exclude>
+                                    <exclude>org.apache.doris:paimon-format-repack</exclude>
+                                    <exclude>com.github.luben:zstd-jni</exclude>
                                     <exclude>org.slf4j:*</exclude>
                                     <exclude>org.apache.logging.log4j:*</exclude>
                                     <exclude>com.google.guava:*</exclude>

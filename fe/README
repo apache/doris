@@ -29,3 +29,16 @@ Depends: fe-common
 This module is the main process module of FE.
 Depends: fe-common, spark-dpp
 
+# Native dependencies of the Lance connector
+
+FE packaging rebuilds Lance JNI from the pinned SDK source and Cargo.lock patch.
+It links the same zstd 1.6.0 static library as BE. The original SDK jar's native
+libraries are replaced by the library for the distribution's target platform.
+
+Rebuild zstd, lance_c, and paimon_rust together with thirdparty/build-thirdparty.sh
+when refreshing prebuilt dependencies; old Rust archives contain their own zstd.
+Prebuilt third-party directories must include zstd 1.6.0 and libzstd.pc. A C/C++ toolchain,
+Cargo/Rust compatible with the pinned Lance SDK (currently Rust 1.91 or newer),
+pkg-config, and the installed protoc are required. Linux packaging also requires
+cargo-zigbuild 0.23.4 and Zig 0.15.2 on PATH; it targets and checks glibc 2.17.
+The verified source and compiled JNI cache are under thirdparty/installed/lance-jni.

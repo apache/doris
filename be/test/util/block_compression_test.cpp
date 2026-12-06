@@ -26,6 +26,7 @@
 #include <string>
 
 #include "gtest/gtest_pred_impl.h"
+#include "util/decompressor.h"
 #include "util/faststring.h"
 
 namespace doris {
@@ -90,6 +91,50 @@ void test_single_slice(segment_v2::CompressionTypePB type) {
                 EXPECT_FALSE(st.ok());
                 compressed_slice.size += 1;
             }
+        }
+    }
+}
+
+TEST_F(BlockCompressionTest, zstd_frame_compatibility) {
+    // Both frames encode "1\n". The first was written by zstd 1.5.7, the second by 0.7.
+    std::string standard("\x28\xb5\x2f\xfd\x20\x02\x11\x00\x00\x31\x0a", 11);
+    std::string legacy("\x27\xb5\x2f\xfd\x20\x02\x40\x00\x02\x31\x0a\xc0\x00\x00", 14);
+    BlockCompressionCodec* codec;
+    ASSERT_TRUE(get_block_compression_codec(segment_v2::CompressionTypePB::ZSTD, &codec).ok());
+    char output[2];
+    Slice decoded(output, sizeof(output));
+    ASSERT_TRUE(codec->decompress(Slice(standard), &decoded).ok());
+    EXPECT_EQ("1\n", std::string(output, decoded.size));
+    EXPECT_FALSE(codec->decompress(Slice(legacy), &decoded).ok());
+    // A failed frame must not poison the pooled context used for the next page.
+    decoded.size = sizeof(output);
+    ASSERT_TRUE(codec->decompress(Slice(standard), &decoded).ok());
+    EXPECT_EQ("1\n", std::string(output, decoded.size));
+}
+
+TEST_F(BlockCompressionTest, zstd_stream_frame_compatibility) {
+    std::string standard("\x28\xb5\x2f\xfd\x20\x02\x11\x00\x00\x31\x0a", 11);
+    std::string legacy("\x27\xb5\x2f\xfd\x20\x02\x40\x00\x02\x31\x0a\xc0\x00\x00", 14);
+    char output[2];
+    for (auto* frame : {&standard, &legacy}) {
+        std::unique_ptr<Decompressor> stream;
+        ASSERT_TRUE(Decompressor::create_decompressor(CompressType::ZSTD, &stream).ok());
+        size_t consumed = 0;
+        size_t produced = 0;
+        size_t more_input = 0;
+        size_t more_output = 0;
+        bool end = false;
+        auto status =
+                stream->decompress(reinterpret_cast<uint8_t*>(frame->data()), frame->size(),
+                                   &consumed, reinterpret_cast<uint8_t*>(output), sizeof(output),
+                                   &produced, &end, &more_input, &more_output);
+        if (frame == &standard) {
+            ASSERT_TRUE(status.ok());
+            EXPECT_TRUE(end);
+            EXPECT_EQ(frame->size(), consumed);
+            EXPECT_EQ("1\n", std::string(output, produced));
+        } else {
+            EXPECT_FALSE(status.ok());
         }
     }
 }

@@ -16,17 +16,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# lance-core carries its JNI library (liblance_jni) inside its jar and extracts it from there at runtime,
-# with no system property to load another one. Its linux-x86-64 build needs GLIBC 2.28, which hosts Doris
-# still supports do not have, so the build replaces that jar entry with a glibc 2.17 build of the same
-# Lance release, published on apache/doris-thirdparty and pinned here by SHA256.
-#
-# Keep these pins in sync with lance.version in fe/pom.xml.
+# lance-core embeds a Rust JNI library with its own zstd. Rebuild the pinned SDK
+# with the patched Cargo.lock and Doris's static zstd; replacing zstd-jni alone
+# cannot update this native copy. Keep the SDK version in sync with fe/pom.xml.
 LANCE_JNI_VERSION="12.0.0"
-LANCE_JNI_ASSET="liblance_jni-12.0.0-linux-x86_64-glibc2.17-r1.so.gz"
-LANCE_JNI_URL="https://github.com/apache/doris-thirdparty/releases/download/lance-jni-12.0.0-glibc2.17-r1/${LANCE_JNI_ASSET}"
-LANCE_JNI_ARCHIVE_SHA256="678d9454ad1a24ff07a504d8c318479f6b01d095f04945248dc170eecb303801"
-LANCE_JNI_LIBRARY_SHA256="72f26651b5500bf1483da1cd35130887274a42c2e8505fcfdcd846a521fc1549"
+LANCE_JNI_SOURCE="lance-cbeec97cb893a66ad6b3db87f25a57ab0093f358.tar.gz"
+LANCE_JNI_SOURCE_URL="https://codeload.github.com/lance-format/lance/tar.gz/cbeec97cb893a66ad6b3db87f25a57ab0093f358"
+LANCE_JNI_SOURCE_SHA256="b6f212f4199a337b74102dac5f6fb2c04482a6e62d5898e82be4c832af0aa91e"
 
 # Arrow C Data JNI is needed by Dataset.getSchema(). Build its small standalone JNI wrapper with
 # the Doris toolchain and static C++ runtimes, rather than ship its newer upstream libstdc++ dependency.
@@ -83,35 +79,109 @@ lance_native_download() (
     exit 1
 )
 
-lance_jni_extract_verified() (
-    set -eo pipefail
-    local archive="$1"
-    local destination="$2"
-    local digest
-    gzip -dc "${archive}" > "${destination}"
-    digest=$(sha256sum "${destination}" | awk '{print $1}')
-    if [[ "${digest}" != "${LANCE_JNI_LIBRARY_SHA256}" ]]; then
-        echo "ERROR: Lance JNI library SHA256 mismatch: expected ${LANCE_JNI_LIBRARY_SHA256}, got ${digest}" >&2
-        exit 1
-    fi
+# Serialize builds and publication in a shared prebuilt directory. Cargo's own lock
+# does not cover source extraction or the copy of the completed shared library.
+lance_jni_build() (
+    local cache_dir="$1/installed/lance-jni"
+    mkdir -p "${cache_dir}"
+    python3 - "${cache_dir}/build.lock" "${BASH_SOURCE[0]}" "$@" <<'PYTHON'
+import fcntl
+import subprocess
+import sys
+with open(sys.argv[1], "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    result = subprocess.run(["bash", "-c", '. "$1"; lance_jni_build_locked "$2" "$3" "$4"',
+                             "bash", *sys.argv[2:]], pass_fds=(lock.fileno(),))
+    sys.exit(result.returncode)
+PYTHON
 )
 
-# Replaces the linux-x86-64 JNI library inside the lance-core jar of a deployed Lance connector plugin.
-# Runs after build.sh unzips the plugin, against the copy in plugins/connector/lance/lib, so the Maven
-# cache is never touched. Linux x86_64 only: the other platforms keep the libraries lance-core ships.
+# Print the library path on stdout; Cargo diagnostics go to stderr.
+lance_jni_build_locked() (
+    set -eo pipefail
+    local thirdparty_dir="$1" target_system="$2" target_arch="$3"
+    local doris_home
+    doris_home="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+    local patch_file="${doris_home}/thirdparty/patches/lance-jni-zstd-1.6.0.patch"
+    local cache_dir="${thirdparty_dir}/installed/lance-jni"
+    local target library target_option
+    local -a cargo_command=(cargo build)
+    case "${target_system}/${target_arch}" in
+        Linux/x86_64|Linux/aarch64)
+            # Preserve the existing glibc 2.17 floor. A host-linked .so would silently raise it.
+            target="${target_arch}-unknown-linux-gnu"
+            target_option="${target}.2.17"
+            library="liblance_jni.so"
+            cargo_command=(cargo zigbuild)
+            if [[ "$(cargo-zigbuild --version)" != "cargo-zigbuild 0.23.4" ||
+                  "$(zig version)" != "0.15.2" ]]; then
+                echo "Lance JNI requires cargo-zigbuild 0.23.4 and Zig 0.15.2." >&2
+                exit 1
+            fi
+            ;;
+        Darwin/arm64|Darwin/aarch64)
+            target="aarch64-apple-darwin"; target_option="${target}"; library="liblance_jni.dylib" ;;
+        Darwin/x86_64)
+            target="x86_64-apple-darwin"; target_option="${target}"; library="liblance_jni.dylib" ;;
+        *) echo "Unsupported Lance JNI target: ${target_system}/${target_arch}" >&2; exit 1 ;;
+    esac
+    local fingerprint build_dir source_dir archive
+    fingerprint=$({
+        printf '%s\n' "${LANCE_JNI_SOURCE_SHA256}" "${target_option}"
+        rustc --version
+        printf '%s\n' "${RUSTFLAGS:-}" "${CARGO_ENCODED_RUSTFLAGS:-}" "${CFLAGS:-}" "${CXXFLAGS:-}"
+        sha256sum "${patch_file}" "${BASH_SOURCE[0]}" "${doris_home}/thirdparty/rust-zstd.sh" \
+            "${thirdparty_dir}/installed/lib64/libzstd.a"
+    } | sha256sum | awk '{print $1}')
+    build_dir="${cache_dir}/build-${fingerprint}"
+    source_dir="${build_dir}/source"
+    if [[ ! -f "${build_dir}/complete" ]]; then
+        archive=$(lance_native_download "${cache_dir}" "${LANCE_JNI_SOURCE}" \
+            "${LANCE_JNI_SOURCE_URL}" "${LANCE_JNI_SOURCE_SHA256}")
+        rm -rf "${source_dir}"
+        mkdir -p "${source_dir}"
+        tar xzf "${archive}" --strip-components=1 -C "${source_dir}"
+        (cd "${source_dir}" && patch --batch --fuzz=0 -p1 < "${patch_file}") >&2
+        . "${doris_home}/thirdparty/rust-zstd.sh"
+        export PROTOC="${thirdparty_dir}/installed/bin/protoc"
+        export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-${PARALLEL:-8}}"
+        cd "${source_dir}/java/lance-jni"
+        with_rust_zstd "${thirdparty_dir}/installed" "${build_dir}" \
+            "${cargo_command[@]}" --release --locked --target "${target_option}" \
+            --target-dir "${cache_dir}/target-${target}" >&2
+        cp "${cache_dir}/target-${target}/${target}/release/${library}" "${build_dir}/${library}"
+        if [[ "${target_system}" == Linux ]]; then
+            local newest_glibc
+            newest_glibc=$(objdump -T "${build_dir}/${library}" \
+                | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+            if [[ "$(printf '%s\n' GLIBC_2.17 "${newest_glibc}" | sort -V | tail -1)" != GLIBC_2.17 ]]; then
+                echo "Lance JNI exceeds the glibc 2.17 floor: ${newest_glibc}" >&2
+                exit 1
+            fi
+        fi
+        touch "${build_dir}/complete"
+    fi
+    printf '%s\n' "${build_dir}/${library}"
+)
+
+# Replace the deployed jar's JNI library for this build target. Remove the other
+# embedded platforms too: they retain the old zstd and are not used by this distribution.
 lance_jni_replace() (
     set -eo pipefail
     local plugin_lib_dir="$1"
     local thirdparty_dir="$2"
     local target_system="$3"
     local target_arch="$4"
-    if [[ "${target_system}" != "Linux" || "${target_arch}" != "x86_64" ]]; then
-        exit 0
-    fi
-
-    local entry="nativelib/linux-x86-64/liblance_jni.so"
+    local entry
+    case "${target_system}/${target_arch}" in
+        Linux/x86_64) entry="nativelib/linux-x86-64/liblance_jni.so" ;;
+        Linux/aarch64) entry="nativelib/linux-aarch64/liblance_jni.so" ;;
+        Darwin/arm64|Darwin/aarch64) entry="nativelib/darwin-aarch64/liblance_jni.dylib" ;;
+        Darwin/x86_64) entry="nativelib/darwin-x86-64/liblance_jni.dylib" ;;
+        *) echo "Unsupported Lance JNI target: ${target_system}/${target_arch}" >&2; exit 1 ;;
+    esac
     local target_jar="${plugin_lib_dir}/lance-core-${LANCE_JNI_VERSION}.jar"
-    local archive work_dir source_hash packaged_hash
+    local library work_dir source_hash packaged_hash
     local -a lance_jars
     shopt -s nullglob
     lance_jars=("${plugin_lib_dir}/"lance-core-*.jar)
@@ -119,22 +189,17 @@ lance_jni_replace() (
         echo "ERROR: expected exactly one lance-core-${LANCE_JNI_VERSION}.jar in ${plugin_lib_dir}" >&2
         exit 1
     fi
-    if ! unzip -Z1 "${target_jar}" | grep -Fx "${entry}" >/dev/null; then
-        echo "ERROR: missing JNI entry ${entry} in ${target_jar}" >&2
-        exit 1
-    fi
-
-    archive=$(lance_native_download "${thirdparty_dir}/installed/lance-jni" "${LANCE_JNI_ASSET}" \
-        "${LANCE_JNI_URL}" "${LANCE_JNI_ARCHIVE_SHA256}")
+    library=$(lance_jni_build "${thirdparty_dir}" "${target_system}" "${target_arch}")
     work_dir=$(mktemp -d "${plugin_lib_dir}/.lance-jni.XXXXXX")
     trap 'rm -rf -- "${work_dir}"' EXIT
     mkdir -p "${work_dir}/$(dirname "${entry}")"
-    lance_jni_extract_verified "${archive}" "${work_dir}/${entry}"
-    source_hash="${LANCE_JNI_LIBRARY_SHA256}"
+    cp "${library}" "${work_dir}/${entry}"
+    source_hash=$(sha256sum "${library}" | awk '{print $1}')
     # Only replace the deployed jar after the repacked entry is verified.
     cp -p "${target_jar}" "${work_dir}/lance-core.jar"
     (
         cd "${work_dir}"
+        zip -qd lance-core.jar 'nativelib/*/liblance_jni.*'
         zip -q lance-core.jar "${entry}"
     )
     packaged_hash=$(unzip -p "${work_dir}/lance-core.jar" "${entry}" | sha256sum | awk '{print $1}')

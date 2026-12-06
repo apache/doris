@@ -2493,6 +2493,8 @@ build_pugixml() {
     cp "${TP_SOURCE_DIR}/${PUGIXML_SOURCE}/src/pugiconfig.hpp" "${TP_INSTALL_DIR}/include/"
 }
 
+. "${TP_DIR}/rust-zstd.sh"
+
 # lance-c
 # Publish a complete archive with one rename. Copy/strip must not damage an installed library
 # or expose a partial first installation if either command fails or the build is interrupted.
@@ -2604,7 +2606,8 @@ build_lance_c() {
     if [[ "$(echo "${LANCE_C_CARGO_OFFLINE}" | tr '[:lower:]' '[:upper:]')" == "ON" ]]; then
         cargo_args+=(--offline)
     fi
-    env "${cargo_env[@]}" "${cargo_bin}" "${cargo_args[@]}"
+    with_rust_zstd "${TP_INSTALL_DIR}" "${PWD}/${BUILD_DIR}" \
+        env "${cargo_env[@]}" "${cargo_bin}" "${cargo_args[@]}"
 
     mkdir -p "${TP_INSTALL_DIR}/include" "${TP_INSTALL_DIR}/lib64"
     rm -rf "${TP_INSTALL_DIR}/include/lance"
@@ -2688,7 +2691,8 @@ build_paimon_rust() {
         cargo_args+=(--offline)
         cargo_env+=("CARGO_NET_OFFLINE=true")
     fi
-    env "${cargo_env[@]}" "${cargo_bin}" "${cargo_args[@]}"
+    with_rust_zstd "${TP_INSTALL_DIR}" "${PWD}/${BUILD_DIR}" \
+        env "${cargo_env[@]}" "${cargo_bin}" "${cargo_args[@]}"
 
     # Generate the C header from the Rust extern "C" surface via cbindgen.
     # cbindgen is a pinned, Doris-controlled input: an unpinned "current"

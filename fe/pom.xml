@@ -79,6 +79,12 @@ under the License.
                                 <requireMavenVersion>
                                     <version>[3.9.0,)</version>
                                 </requireMavenVersion>
+                                <bannedDependencies>
+                                    <excludes>
+                                        <exclude>com.github.luben:zstd-jni:(,1.6.0-1)</exclude>
+                                    </excludes>
+                                    <message>Use the managed zstd-jni version to include the zstd 1.6.0 fixes.</message>
+                                </bannedDependencies>
                             </rules>
                         </configuration>
                     </execution>
@@ -226,6 +232,7 @@ under the License.
         </extensions>
     </build>
     <modules>
+        <module>fe-thirdparty</module>
         <module>fe-foundation</module>
         <module>fe-kerberos</module>
         <module>fe-common</module>
@@ -371,6 +378,7 @@ under the License.
              1.12.0), and its parent pom pins Arrow Java 19.0.0 — the same version as arrow.version above,
              so the fe-connector-adbc plugin introduces no second Arrow. -->
         <adbc.version>0.24.0</adbc.version>
+        <zstd-jni.version>1.6.0-1</zstd-jni.version>
         <!-- Lance Java SDK for fe-connector-lance. It declares Arrow 18.3.0; the Arrow artifacts managed below
              pin it to arrow.version, as fe-core did when it carried Lance. Changing it means changing the
              glibc 2.17 JNI pins in docker/thirdparties/lance-jni-helpers.sh too. -->
@@ -578,6 +586,32 @@ under the License.
     </profiles>
     <dependencyManagement>
         <dependencies>
+            <dependency>
+                <groupId>org.apache.doris</groupId>
+                <artifactId>fluss-client-repack</artifactId>
+                <version>${revision}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.doris</groupId>
+                <artifactId>fluss-server-repack</artifactId>
+                <version>${revision}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.doris</groupId>
+                <artifactId>paimon-format-repack</artifactId>
+                <version>${revision}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.doris</groupId>
+                <artifactId>paimon-hive-connector-3.1-repack</artifactId>
+                <version>${revision}</version>
+            </dependency>
+
+            <dependency>
+                <groupId>com.github.luben</groupId>
+                <artifactId>zstd-jni</artifactId>
+                <version>${zstd-jni.version}</version>
+            </dependency>
             <!-- MUST stay ahead of the netty-bom import below: netty-bom declares each
                  netty-codec-native-quic classifier with an explicit <scope>runtime</scope>, and
                  dependencyManagement scope is force-applied to transitive nodes. Doris uses no
