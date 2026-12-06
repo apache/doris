@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <boost/process.hpp>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -73,9 +74,13 @@ protected:
 // ============================================================================
 
 TEST_F(PythonUDFRuntimeTest, UnixSocketPathsMatchFlightContract) {
-    EXPECT_EQ(get_base_unix_socket_path(), "grpc+unix:///tmp/doris_python_udf");
-    EXPECT_EQ(get_unix_socket_path(12345), "grpc+unix:///tmp/doris_python_udf_12345.sock");
-    EXPECT_EQ(get_unix_socket_file_path(12345), "/tmp/doris_python_udf_12345.sock");
+    const char* worker_dir = std::getenv("DORIS_BE_UT_PYTHON_SOCKET_DIR");
+    const std::string base = worker_dir == nullptr
+                                     ? "/tmp/doris_python_udf"
+                                     : fmt::format("{}/doris_python_udf_{}", worker_dir, getpid());
+    EXPECT_EQ(get_base_unix_socket_path(), "grpc+unix://" + base);
+    EXPECT_EQ(get_unix_socket_path(12345), "grpc+unix://" + base + "_12345.sock");
+    EXPECT_EQ(get_unix_socket_file_path(12345), base + "_12345.sock");
 }
 
 TEST_F(PythonUDFRuntimeTest, GetFightServerPath) {
@@ -135,7 +140,8 @@ TEST_F(PythonUDFRuntimeTest, WaitChildExitReturnsTimeoutForRunningChild) {
 
 TEST_F(PythonUDFRuntimeTest, WaitChildExitReturnsAlreadyReapedForReapedChild) {
     bp::ipstream output;
-    bp::child child("/bin/true", bp::std_out > output);
+    // /bin/true is missing on macOS.
+    bp::child child("/bin/bash", "-c", "exit 0", bp::std_out > output);
     ASSERT_TRUE(child.valid());
     pid_t child_pid = child.id();
     child.wait();
@@ -258,6 +264,44 @@ TEST_F(PythonUDFRuntimeTest, ShutdownEnqueuesBackgroundReapWhenSigkillWaitTimesO
     EXPECT_TRUE(process.is_shutdown());
     EXPECT_TRUE(PythonUDFProcess::wait_background_reaped_for_test(child_pid,
                                                                   std::chrono::milliseconds(5000)));
+}
+
+// The background reaper waits for its pids on a thread of its own. It must not take the forced
+// wait results that a test asks for on its own thread: when an earlier test had left a pid to the
+// reaper, PythonServerTest.ForkEnqueuesBackgroundReapWhenKilledStartFailureIsNotReaped lost one of
+// its two forced timeouts to the reaper's wait and saw its child really exit after SIGKILL.
+TEST_F(PythonUDFRuntimeTest, ForcedChildExitTimeoutsBelongToTheCallingThread) {
+    // Two children that exit at once and that nobody reaps yet: one for the reaper, one for this
+    // thread.
+    const pid_t reaper_child = fork();
+    if (reaper_child == 0) {
+        _exit(0);
+    }
+    const pid_t own_child = fork();
+    if (own_child == 0) {
+        _exit(0);
+    }
+    ASSERT_GT(reaper_child, 0);
+    ASSERT_GT(own_child, 0);
+    // Without reaping it (WNOWAIT), wait until the reaper's child has exited, so the reaper reaps
+    // it in its first wait: a reaper that took this thread's forced timeout there reaps it a round
+    // (1 s) later instead.
+    siginfo_t exited {};
+    ASSERT_EQ(0, waitid(P_PID, reaper_child, &exited, WEXITED | WNOWAIT));
+
+    PythonUDFProcess::force_child_exit_timeouts_for_test(1);
+    PythonUDFProcess::enqueue_child_for_reap(reaper_child);
+    EXPECT_TRUE(PythonUDFProcess::wait_background_reaped_for_test(reaper_child,
+                                                                  std::chrono::milliseconds(5000)));
+    // The reaper has waited for its child, and this thread's forced timeout is still there.
+    int exit_status = 0;
+    EXPECT_EQ(PythonUDFProcess::ChildExitWaitResult::TIMEOUT,
+              PythonUDFProcess::wait_child_exit(own_child, std::chrono::milliseconds(5000),
+                                                &exit_status));
+    PythonUDFProcess::force_child_exit_timeouts_for_test(0);
+    EXPECT_EQ(PythonUDFProcess::ChildExitWaitResult::EXITED,
+              PythonUDFProcess::wait_child_exit(own_child, std::chrono::milliseconds(5000),
+                                                &exit_status));
 }
 
 // ============================================================================

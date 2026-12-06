@@ -32,6 +32,7 @@ import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Or;
@@ -235,6 +236,14 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         ImmutableList.Builder<NamedExpression> projectBuilder
                 = ImmutableList.builderWithExpectedSize(oldOutputExprs.size());
         boolean containsConstantOutput = false;
+        // the columns the child still produces: when the materialized constant has another nullability than the
+        // aggregate output, keeping the exprId would leave two definitions of the same exprId in the plan
+        Set<ExprId> childOutputExprIds = aggregate.child().getOutput().stream()
+                .map(Slot::getExprId).collect(Collectors.toSet());
+        // the fresh exprIds of the constants materialized by the project above the aggregate. They are only
+        // published when that project is kept: the aggregate may be returned unchanged below, and in that case
+        // nothing defines the fresh exprId any more while the plan above would already consume it.
+        Map<ExprId, ExprId> pendingRemaps = Maps.newHashMap();
 
         // after normal agg, group by expressions and output expressions are slots,
         // after this rule, they may rewrite to literal, since literal are not slot,
@@ -250,13 +259,22 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             }
 
             if (replacedExpr.isConstant() && !replacedExpr.equals(expr)) {
-                // The constant is materialized above the aggregate, but it keeps the exprId of the aggregate
-                // output instead of getting a fresh one and refreshing the plan above: when the aggregate still
-                // outputs that column, the value is the same constant, and when it removed the column, this
-                // project item is the only definition of the exprId. Renaming the exprId would break the
-                // consumers which rely on the identity of the column, e.g. the materialized view matching, and
-                // would make the plan above be rewritten for nothing.
-                projectBuilder.add(new Alias(expr.getExprId(), replacedExpr, expr.getName()));
+                // The constant is materialized above the aggregate. It keeps the exprId of the aggregate output
+                // when the nullability of the column does not change, or when the child does not produce the
+                // column any more (then this project item is the only definition of the exprId): the consumers
+                // which rely on the identity of the column, e.g. the materialized view matching, keep working.
+                // When the child still produces the column and the constant has another nullability, the exprId
+                // has to be renamed and the references above have to be refreshed: otherwise the plan keeps two
+                // definitions of the same exprId with different nullability, and AdjustNullable widens the
+                // column on the way down.
+                ExprId outputExprId = expr.getExprId();
+                if (childOutputExprIds.contains(outputExprId) && replacedExpr.nullable() != expr.nullable()) {
+                    ExprId freshExprId = pendingRemaps.computeIfAbsent(outputExprId,
+                            id -> StatementScopeIdGenerator.newExprId());
+                    projectBuilder.add(new Alias(freshExprId, replacedExpr, expr.getName()));
+                } else {
+                    projectBuilder.add(new Alias(outputExprId, replacedExpr, expr.getName()));
+                }
                 containsConstantOutput = true;
             } else {
                 Preconditions.checkArgument(newOutputExpr instanceof NamedExpression, newOutputExpr);
@@ -265,9 +283,12 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         }
 
         if (newGroupByExprs.equals(oldGroupByExprs) && newOutputExprs.equals(oldOutputExprs)) {
-            // the aggregate is not changed, the plan above keeps referencing the output slots of the aggregate
+            // the aggregate is not changed, the plan above keeps referencing the output slots of the aggregate,
+            // and the project above the aggregate is dropped together with the fresh exprIds it would define
             return aggregate;
         }
+        // the project is kept, so the plan above has to follow the fresh exprIds it defines
+        replacedExprIds.putAll(pendingRemaps);
 
         aggregate = aggregate.withGroupByAndOutput(newGroupByExprs, newOutputExprs);
         if (containsConstantOutput) {
@@ -426,16 +447,19 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         // Alias always yields an Alias again, so only its expression may change
         Expression newExpr = replaceConstants(expr, false, context, equalSet, constants);
         if (!(newExpr instanceof Alias) || newExpr.equals(expr)
-                || !childOutputExprIds.contains(expr.getExprId())) {
-            // unchanged, or the child does not produce the column any more, then this project item is the only
-            // definition of the exprId and it is kept
+                || !childOutputExprIds.contains(expr.getExprId())
+                || newExpr.nullable() == expr.nullable()) {
+            // unchanged; or the child does not produce the column any more, then this project item is the only
+            // definition of the exprId; or the nullability of the column does not change, then the exprId is kept
             return (NamedExpression) newExpr;
         }
-        // the child still produces this column, so the project item would shadow it: materialize the constant with
-        // a fresh exprId and refresh the references above, see replacedExprIds
+        // the child still produces this column and the materialized constant has another nullability than the
+        // column: keeping the exprId would leave two definitions of the same exprId with different nullability in
+        // the plan, so materialize the constant with a fresh exprId and refresh the references above, see
+        // replacedExprIds
         Alias replacedAlias = (Alias) newExpr;
-        ExprId freshExprId = StatementScopeIdGenerator.newExprId();
-        replacedExprIds.put(expr.getExprId(), freshExprId);
+        ExprId freshExprId = replacedExprIds.computeIfAbsent(expr.getExprId(),
+                id -> StatementScopeIdGenerator.newExprId());
         return new Alias(freshExprId, replacedAlias.child(0), replacedAlias.getName());
     }
 
@@ -473,8 +497,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         Set<Slot> inputSlots = expression.getInputSlots();
         ImmutableEqualSet<Slot> newEqualSet = equalAndConstantOptions.get().first;
         Map<Slot, Literal> newConstants = equalAndConstantOptions.get().second;
-        // myInferConstantSlots : the slots that are inferred by this expression, not inferred by parent
-        // myInferConstantSlots[slot] = true means expression had contains conjunct `slot = constant`
+        // Track whether each constant inferred by this expression already has an enforcing conjunct.
         Map<Slot, Boolean> myInferConstantSlots = Maps.newLinkedHashMapWithExpectedSize(
                 Math.max(0, newConstants.size() - parentConstants.size()));
         for (Slot slot : newConstants.keySet()) {
@@ -501,13 +524,18 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
                 builder.add(newChild);
             }
         }
-        // if the expression infer `slot = constant`, but not contains conjunct `slot = constant`, need to add it
+        // Add a conjunct for each inferred constant that is not already enforced.
         for (Map.Entry<Slot, Boolean> entry : myInferConstantSlots.entrySet()) {
             // if this expression don't contain the slot, no add it, to avoid the expression size increase too long
             if (!entry.getValue() && inputSlots.contains(entry.getKey())) {
                 Slot slot = entry.getKey();
-                EqualTo equal = new EqualTo(slot, newConstants.get(slot), true);
-                builder.add(TypeCoercionUtils.processComparisonPredicate(equal));
+                Literal value = newConstants.get(slot);
+                if (value.isNullLiteral()) {
+                    // NULL inferred through null-safe equality must still match NULL.
+                    builder.add(new IsNull(slot));
+                } else {
+                    builder.add(TypeCoercionUtils.processComparisonPredicate(new EqualTo(slot, value, true)));
+                }
             }
         }
         return expression.withChildren(builder.build());
@@ -530,15 +558,17 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
 
     private boolean needReplaceWithConstant(Expression expression, Map<Slot, Literal> constants,
             Map<Slot, Boolean> myInferConstantSlots) {
-        if (expression instanceof EqualTo && expression.child(0) instanceof Slot) {
+        if ((expression instanceof EqualTo || expression instanceof IsNull) && expression.child(0) instanceof Slot) {
             Slot slot = (Slot) expression.child(0);
-            // my infer constant slots contain this slot and hadn't replaced with slot=constant yet,
-            // so let it alone and don't replace it.
-            if (myInferConstantSlots.containsKey(slot)
-                    && !myInferConstantSlots.get(slot)
-                    && expression.child(1).equals(constants.get(slot))) {
-                myInferConstantSlots.put(slot, true);
-                return false;
+            if (Boolean.FALSE.equals(myInferConstantSlots.get(slot))) {
+                Literal value = constants.get(slot);
+                boolean enforcesConstant = expression instanceof IsNull
+                        ? value.isNullLiteral() : expression.child(1).equals(value);
+                if (enforcesConstant) {
+                    // Preserve one enforcing conjunct across propagation iterations.
+                    myInferConstantSlots.put(slot, true);
+                    return false;
+                }
             }
         }
 

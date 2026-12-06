@@ -35,6 +35,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamp_ns.h"
@@ -2258,7 +2259,8 @@ TEST(ParquetV2NativeDecoderTest, LegacyConvertedTimestampsRemainUtcAdjusted) {
 }
 
 TEST(ParquetV2NativeDecoderTest, GeospatialByteArrayAnnotationsDecodeAsRawBytes) {
-    const std::string wkb("\x01\x01\x00\x00\x00", 5);
+    const std::string wkb(
+            "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?\x00\x00\x00\x00\x00\x00\x00@", 21);
     for (const bool geometry : {true, false}) {
         tparquet::LogicalType logical;
         if (geometry) {
@@ -2276,7 +2278,7 @@ TEST(ParquetV2NativeDecoderTest, GeospatialByteArrayAnnotationsDecodeAsRawBytes)
         EXPECT_EQ(context.physical_type, ParquetPhysicalType::BYTE_ARRAY);
         EXPECT_EQ(context.logical_type, ParquetLogicalType::NONE);
 
-        DataTypeString type;
+        DataTypeSpatial type(geometry ? TYPE_GEOMETRY : TYPE_GEOGRAPHY);
         auto plain_column = type.create_column();
         auto encoded = encode_plain_byte_arrays({wkb});
         Slice plain_slice(encoded.data(), encoded.size());
@@ -2314,6 +2316,63 @@ TEST(ParquetV2NativeDecoderTest, GeospatialByteArrayAnnotationsDecodeAsRawBytes)
         EXPECT_TRUE(
                 init_decode_context_for_test(field, nullptr, &context).is<ErrorCode::CORRUPTION>());
     }
+}
+
+TEST(ParquetV2NativeDecoderTest, GeospatialMaterializationRejectsInvalidSelectedWkb) {
+    for (const auto primitive : {TYPE_GEOMETRY, TYPE_GEOGRAPHY}) {
+        tparquet::LogicalType logical;
+        if (primitive == TYPE_GEOMETRY) {
+            logical.__set_GEOMETRY(tparquet::GeometryType());
+        } else {
+            logical.__set_GEOGRAPHY(tparquet::GeographyType());
+        }
+        NativeFieldSchema field;
+        field.name = "spatial";
+        field.physical_type = tparquet::Type::BYTE_ARRAY;
+        field.parquet_schema.__set_logicalType(logical);
+        ParquetDecodeContext context;
+        ASSERT_TRUE(init_decode_context_for_test(field, nullptr, &context).ok());
+        DataTypeSpatial type(primitive);
+        auto column = type.create_column();
+        auto encoded = encode_plain_byte_arrays({"broken"});
+        Slice slice(encoded.data(), encoded.size());
+        std::unique_ptr<Decoder> decoder;
+        ASSERT_TRUE(
+                Decoder::get_decoder(tparquet::Type::BYTE_ARRAY, tparquet::Encoding::PLAIN, decoder)
+                        .ok());
+        ASSERT_TRUE(decoder->set_data(&slice).ok());
+        ParquetMaterializationState state;
+        const auto status =
+                type.get_serde()->read_column_from_parquet(*column, *decoder, context, 1, state);
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("Invalid WKB"), std::string::npos);
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, GeospatialDictionaryRejectsSelectedInvalidWkb) {
+    NativeFieldSchema field;
+    field.name = "geometry";
+    field.physical_type = tparquet::Type::BYTE_ARRAY;
+    tparquet::LogicalType logical;
+    logical.__set_GEOMETRY(tparquet::GeometryType());
+    field.parquet_schema.__set_logicalType(logical);
+    ParquetDecodeContext context;
+    ASSERT_TRUE(init_decode_context_for_test(field, nullptr, &context).ok());
+    context.encoding = ParquetValueEncoding::DICTIONARY;
+    int32_t dictionary_length = 0;
+    auto dictionary = make_byte_array_dictionary({"unused", "broken"}, &dictionary_length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, dictionary_length, 2).ok());
+    char index[] = {1, 2, 1};
+    Slice slice(index, sizeof(index));
+    ASSERT_TRUE(decoder.set_data(&slice).ok());
+    DataTypeSpatial type(TYPE_GEOMETRY);
+    auto column = type.create_column();
+    ParquetMaterializationState state;
+    const auto status =
+            type.get_serde()->read_column_from_parquet(*column, decoder, context, 1, state);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("Invalid WKB"), std::string::npos);
 }
 
 TEST(ParquetV2NativeDecoderTest, InvalidLogicalPhysicalPairsFailBeforeDecode) {
@@ -2885,6 +2944,31 @@ TEST(ParquetV2NativeDecoderTest, NestedReadersRejectRleAndBitPackedLevelsAboveMa
 
         EXPECT_TRUE(load_malformed_nested_page(header, payload, 1, 2).is<ErrorCode::CORRUPTION>());
     }
+}
+
+TEST(ParquetV2NativeDecoderTest, PlainBooleanDenseBatchesKeepUnreadBits) {
+    std::vector<uint8_t> packed(33);
+    for (size_t i = 0; i < packed.size(); ++i) {
+        packed[i] = static_cast<uint8_t>(37 * i + 21);
+    }
+    std::unique_ptr<Decoder> decoder;
+    ASSERT_TRUE(
+            Decoder::get_decoder(tparquet::Type::BOOLEAN, tparquet::Encoding::PLAIN, decoder).ok());
+    Slice data(reinterpret_cast<char*>(packed.data()), packed.size());
+    ASSERT_TRUE(decoder->set_data(&data).ok());
+
+    CaptureFixedConsumer consumer;
+    for (size_t batch : {137, 5, 115}) {
+        ASSERT_TRUE(decoder->decode_fixed_values(batch, consumer).ok());
+    }
+    const auto values = consumer.values<uint8_t>();
+    ASSERT_EQ(values.size(), 257);
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(values[i], (packed[i / 8] >> (i % 8)) & 1) << "index " << i;
+    }
+    CaptureFixedConsumer truncated;
+    EXPECT_FALSE(decoder->decode_fixed_values(8, truncated).ok());
+    EXPECT_TRUE(truncated.bytes.empty());
 }
 
 TEST(ParquetV2NativeDecoderTest, TruncatedBooleanStreamsFailWhileSkipping) {
@@ -3587,6 +3671,45 @@ TEST(ParquetV2NativeDecoderTest, PageHeaderRejectsSignedAndV2LevelSizeCorruption
     competing_layouts.data_page_header_v2.__set_repetition_levels_byte_length(0);
     competing_layouts.data_page_header_v2.__set_definition_levels_byte_length(0);
     EXPECT_TRUE(parse_header(competing_layouts).is<ErrorCode::CORRUPTION>());
+}
+
+TEST(ParquetV2NativeDecoderTest, CachedHeaderKeepsValidOffsetIndexRectangle) {
+    const auto first_page = serialize_plain_int32_page({10});
+    const auto second_page = serialize_plain_int32_page({20});
+    std::vector<uint8_t> bytes = first_page;
+    bytes.insert(bytes.end(), second_page.begin(), second_page.end());
+    tparquet::OffsetIndex offset_index;
+    std::vector<tparquet::PageLocation> locations(2);
+    locations[0].__set_offset(0);
+    locations[0].__set_compressed_page_size(first_page.size());
+    locations[0].__set_first_row_index(0);
+    locations[1].__set_offset(first_page.size());
+    locations[1].__set_compressed_page_size(second_page.size());
+    locations[1].__set_first_row_index(1);
+    offset_index.__set_page_locations(locations);
+    const std::string cache_key = "valid-index-cached-header-disk-size";
+    auto* page = new DataPage(first_page.size(), true, segment_v2::DATA_PAGE);
+    memcpy(page->data(), first_page.data(), first_page.size());
+    page->reset_size(first_page.size());
+    PageCacheHandle handle;
+    StoragePageCache::instance()->insert(StoragePageCache::CacheKey(cache_key, bytes.size(), 0),
+                                         page, &handle, segment_v2::DATA_PAGE);
+    tparquet::ColumnMetaData metadata;
+    metadata.__set_type(tparquet::Type::INT32);
+    metadata.__set_codec(tparquet::CompressionCodec::UNCOMPRESSED);
+    metadata.__set_num_values(2);
+    metadata.__set_total_compressed_size(bytes.size());
+    metadata.__set_data_page_offset(0);
+    MemoryBufferedReader stream(std::move(bytes));
+    PageReader<false, true> reader(&stream, nullptr, 0, metadata.total_compressed_size, 2, metadata,
+                                   ParquetPageReadContext(true, cache_key), &offset_index);
+    ASSERT_TRUE(reader.parse_page_header().ok());
+    EXPECT_EQ(reader._page_statistics.page_cache_hit_counter, 1);
+    EXPECT_EQ(reader._offset_index, &offset_index);
+    reader.skip_page_data();
+    ASSERT_TRUE(reader.next_page().ok());
+    ASSERT_TRUE(reader.parse_page_header().ok());
+    EXPECT_EQ(reader._offset_index, &offset_index);
 }
 
 TEST(ParquetV2NativeDecoderTest, ShiftedOffsetIndexFallsBackToSequentialPages) {

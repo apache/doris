@@ -227,6 +227,8 @@ TEST_F(ScoreRuntimeTest, PrepareFailsWhenRootIsNotVirtualSlotRef) {
 
     RuntimeState state;
     RowDescriptor row_desc;
+    // prepare() dies on its DCHECK before it can return the "must be a VirtualSlotRef" error, so
+    // match the check itself: the type name only shows up when the stack trace is symbolized.
     ASSERT_DEATH(({
                      struct rlimit core_limit;
                      core_limit.rlim_cur = 0;
@@ -234,7 +236,7 @@ TEST_F(ScoreRuntimeTest, PrepareFailsWhenRootIsNotVirtualSlotRef) {
                      setrlimit(RLIMIT_CORE, &core_limit);
                      auto st = runtime->prepare(&state, row_desc);
                  }),
-                 "VirtualSlotRef");
+                 "vir_slot_ref != nullptr");
 }
 
 TEST_F(ScoreRuntimeTest, CreateSharedReturnsValidPtr) {

@@ -64,6 +64,7 @@
 #include "storage/index/inverted/snii/reader/snii_segment_reader.h"
 #include "storage/index/inverted/snii/snii_index_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -84,16 +85,16 @@ public:
     ScopedCandidateRatio(int32_t bp, int32_t min_rows)
             : _saved_bp(config::gram_index_max_candidate_ratio_bp),
               _saved_min_rows(config::gram_index_candidate_ratio_min_rows) {
-        config::gram_index_max_candidate_ratio_bp = bp;
-        config::gram_index_candidate_ratio_min_rows = min_rows;
+        test::set_config(config::gram_index_max_candidate_ratio_bp, bp);
+        test::set_config(config::gram_index_candidate_ratio_min_rows, min_rows);
     }
     ScopedCandidateRatio(const ScopedCandidateRatio&) = delete;
     ScopedCandidateRatio& operator=(const ScopedCandidateRatio&) = delete;
     ScopedCandidateRatio(ScopedCandidateRatio&&) = delete;
     ScopedCandidateRatio& operator=(ScopedCandidateRatio&&) = delete;
     ~ScopedCandidateRatio() {
-        config::gram_index_max_candidate_ratio_bp = _saved_bp;
-        config::gram_index_candidate_ratio_min_rows = _saved_min_rows;
+        test::set_config(config::gram_index_max_candidate_ratio_bp, _saved_bp);
+        test::set_config(config::gram_index_candidate_ratio_min_rows, _saved_min_rows);
     }
 
 private:

@@ -32,11 +32,15 @@ import org.apache.doris.nereids.rules.rewrite.UnCorrelatedApplyFilter;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -131,6 +135,54 @@ public class AnalyzeCTETest extends TestWithFeService implements MemoPatternMatc
         NereidsPlanner planner = new NereidsPlanner(statementContext);
         planner.planWithLock(parser.parseSingle(cteLeadingJoin), PhysicalProperties.ANY);
         Assertions.assertTrue(planner.getCascadesContext().isLeadingDisableJoinReorder());
+    }
+
+    @Test
+    public void testCaseSensitiveCteProducerBindings() {
+        assertCaseCollidingCteProducerBindings(0);
+    }
+
+    @Test
+    public void testLowercaseCteProducerBindings() {
+        assertCaseCollidingCteProducerBindings(1);
+    }
+
+    @Test
+    public void testCaseInsensitiveCteProducerBindings() {
+        assertCaseCollidingCteProducerBindings(2);
+    }
+
+    private void assertCaseCollidingCteProducerBindings(int mode) {
+        int originalMode = GlobalVariable.lowerCaseTableNames;
+        try {
+            GlobalVariable.lowerCaseTableNames = mode;
+            for (String sql : ImmutableList.of(
+                    "WITH c AS (SELECT 1 AS x), C AS (SELECT x + 1 AS y FROM c) SELECT y FROM C",
+                    "WITH c AS (SELECT 1 AS x), C AS (SELECT x + 1 AS y FROM c), "
+                            + "next_cte AS (SELECT y + 1 AS z FROM C) SELECT z FROM next_cte",
+                    "WITH c AS (SELECT 1 AS x), C AS (SELECT x + 1 AS y FROM c) "
+                            + "SELECT y FROM C UNION ALL SELECT y FROM C")) {
+                LogicalCTEAnchor<?, ?> root = (LogicalCTEAnchor<?, ?>) PlanChecker.from(connectContext)
+                        .analyze(sql).getPlan().child(0);
+                LogicalCTEProducer<?> first = (LogicalCTEProducer<?>) root.left();
+                LogicalCTEProducer<?> second = (LogicalCTEProducer<?>) root.child(1).child(0);
+                Assertions.assertEquals("x", first.getOutput().get(0).getName(), "mode=" + mode);
+                Assertions.assertEquals("y", second.getOutput().get(0).getName(), "mode=" + mode);
+                Assertions.assertNotEquals(first.getCteId(), second.getCteId());
+                Assertions.assertTrue(first.child().collectToList(p -> p instanceof LogicalCTEConsumer).isEmpty());
+                LogicalCTEConsumer dependency = second.child().<LogicalCTEConsumer>collectToList(
+                        p -> p instanceof LogicalCTEConsumer).get(0);
+                Assertions.assertEquals(first.getCteId(), dependency.getCteId());
+                Assertions.assertTrue(first.getOutput().contains(
+                        dependency.getProducerSlot(dependency.getOutput().get(0))));
+                StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                PhysicalPlan plan = new NereidsPlanner(context).planWithLock(parser.parseSingle(sql),
+                        PhysicalProperties.ANY);
+                new PhysicalPlanTranslator(new PlanTranslatorContext()).translatePlan(plan);
+            }
+        } finally {
+            GlobalVariable.lowerCaseTableNames = originalMode;
+        }
     }
 
     @Test
@@ -431,6 +483,30 @@ public class AnalyzeCTETest extends TestWithFeService implements MemoPatternMatc
                 () -> planner.planWithLock(unboundPlan, PhysicalProperties.ANY,
                         ExplainCommand.ExplainLevel.ANALYZED_PLAN), "Not throw expected exception.");
         Assertions.assertTrue(exception.getMessage().contains("Table [t1] does not exist in database"));
+    }
+
+    @Test
+    public void testRecursiveUnionDistinctRejectsSpatialKeys() {
+        String wkb = "'0101000000000000000000F03F0000000000000040'";
+        String geography = "st_geogfromwkb(" + wkb + ")";
+        String recursiveQuery = "with recursive r as (select %s as k "
+                + "union %s select k from r where false) select k from r";
+        for (String key : List.of("st_geometryfromwkbtyped(" + wkb + ")", geography, "array(" + geography + ")")) {
+            String sql = String.format(recursiveQuery, key, "distinct");
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> analyzeRecursiveUnion(sql), sql);
+            Assertions.assertTrue(error.getMessage().contains("GROUP BY and DISTINCT do not support spatial keys"),
+                    error::getMessage);
+            analyzeRecursiveUnion(String.format(recursiveQuery, key, "all"));
+        }
+        analyzeRecursiveUnion(String.format(recursiveQuery, "cast(1 as int)", "distinct"));
+    }
+
+    private void analyzeRecursiveUnion(String sql) {
+        LogicalPlan plan = parser.parseSingle(sql);
+        StatementContext context = new StatementContext(connectContext, new OriginStatement(sql, 0));
+        new NereidsPlanner(context).planWithLock(plan, PhysicalProperties.ANY,
+                ExplainCommand.ExplainLevel.ANALYZED_PLAN);
     }
 
     @Test

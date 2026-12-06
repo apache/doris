@@ -21,8 +21,10 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
+#include <thread>
 
 #include "common/status.h"
 #include "cpp/sync_point.h"
@@ -33,6 +35,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
+#include "testutil/test_config.h"
 #include "util/threadpool.h"
 
 namespace doris {
@@ -41,7 +44,7 @@ using namespace config;
 class CompactionTaskTest : public testing::Test {
 public:
     virtual void SetUp() {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/compaction_task_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);
@@ -124,23 +127,25 @@ TEST_F(CompactionTaskTest, TestSubmitCompactionTask) {
         EXPECT_TRUE(st.ok());
     }
 
-    int executing_task_num =
-            _storage_engine->_compaction_submit_registry.count_executing_cumu_and_base(
-                    _data_dir.get());
-    EXPECT_EQ(executing_task_num, 2);
+    // A pool thread marks its task EXECUTING only after it has picked the task up, which can be
+    // later than the last submit returns (on a busy machine the count right after the loop was
+    // 0), so wait until both threads have started one. Each started task then blocks for 10s in
+    // the sync point above, so the count stays at the pool size, 2, during this wait. Count on a
+    // snapshot, as the compaction scheduler does: the registry's counters do not take its lock.
+    uint32_t executing_task_num = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (true) {
+        executing_task_num = _storage_engine->_compaction_submit_registry.create_snapshot()
+                                     .count_executing_cumu_and_base(_data_dir.get());
+        if (executing_task_num >= 2 || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(executing_task_num, 2U);
 }
 
 TEST_F(CompactionTaskTest, ChangelogCompactionProducerIgnoresCcrSwitch) {
-    const bool old_enable_feature_binlog = config::enable_feature_binlog;
-    const bool old_disable_auto_compaction = config::disable_auto_compaction;
-    const bool old_enable_compaction_pause_on_high_memory =
-            config::enable_compaction_pause_on_high_memory;
-    Defer restore_config {[&]() {
-        config::enable_feature_binlog = old_enable_feature_binlog;
-        config::disable_auto_compaction = old_disable_auto_compaction;
-        config::enable_compaction_pause_on_high_memory = old_enable_compaction_pause_on_high_memory;
-    }};
-
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
     int generation_count = 0;
@@ -158,14 +163,14 @@ TEST_F(CompactionTaskTest, ChangelogCompactionProducerIgnoresCcrSwitch) {
         sp->disable_processing();
     }};
 
-    config::enable_feature_binlog = false;
-    config::disable_auto_compaction = false;
-    config::enable_compaction_pause_on_high_memory = false;
+    test::set_config(config::enable_feature_binlog, false);
+    test::set_config(config::disable_auto_compaction, false);
+    test::set_config(config::enable_compaction_pause_on_high_memory, false);
     _storage_engine->_stop_background_threads_latch.count_down();
     _storage_engine->_changelog_compaction_tasks_producer_callback();
     EXPECT_EQ(generation_count, 1);
 
-    config::disable_auto_compaction = true;
+    test::set_config(config::disable_auto_compaction, true);
     _storage_engine->_changelog_compaction_tasks_producer_callback();
     EXPECT_EQ(generation_count, 1);
 }
@@ -181,7 +186,7 @@ TEST_F(CompactionTaskTest, TestAutoSetCompactionIncreaseTaskNum) {
                  .set_max_threads(2)
                  .build(&_storage_engine->_cumu_compaction_thread_pool);
     EXPECT_TRUE(st.ok());
-    config::disable_auto_compaction = false;
+    test::set_config(config::disable_auto_compaction, false);
 
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
@@ -199,7 +204,7 @@ TEST_F(CompactionTaskTest, TestAutoSetCompactionIncreaseTaskNum) {
         sp->clear_all_call_backs();
     }};
 
-    config::generate_compaction_tasks_interval_ms = 1000;
+    test::set_config(config::generate_compaction_tasks_interval_ms, 1000);
     {
         // queue size 1
         // task num 1->1
@@ -257,7 +262,7 @@ TEST_F(CompactionTaskTest, TestAutoSetCompactionDecreaseTaskNum) {
                  .set_max_threads(2)
                  .build(&_storage_engine->_cumu_compaction_thread_pool);
     EXPECT_TRUE(st.ok());
-    config::disable_auto_compaction = false;
+    test::set_config(config::disable_auto_compaction, false);
 
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
@@ -275,7 +280,7 @@ TEST_F(CompactionTaskTest, TestAutoSetCompactionDecreaseTaskNum) {
         sp->clear_all_call_backs();
     }};
 
-    config::generate_compaction_tasks_interval_ms = 1000;
+    test::set_config(config::generate_compaction_tasks_interval_ms, 1000);
     {
         // queue size 3
         // task num 8->8

@@ -26,8 +26,10 @@ import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery
 import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.results.FlightSqlResultCacheEntry;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.IncrWindowNotReadyException;
 import org.apache.doris.common.Status;
+import org.apache.doris.common.Version;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.mysql.MysqlCommand;
@@ -146,11 +148,17 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         this.location = location;
         this.flightSessionsManager = flightSessionsManager;
         sqlInfoBuilder = new SqlInfoBuilder();
-        sqlInfoBuilder.withFlightSqlServerName("DorisFE").withFlightSqlServerVersion("1.0")
-                .withFlightSqlServerArrowVersion("18.2.0").withFlightSqlServerReadOnly(false)
+        // Keep discovery metadata aligned with the running FE build and its loaded Arrow dependency.
+        sqlInfoBuilder.withFlightSqlServerName("DorisFE")
+                .withFlightSqlServerVersion(Version.DORIS_BUILD_VERSION + "-" + Version.DORIS_BUILD_SHORT_HASH)
+                .withFlightSqlServerReadOnly(false)
                 .withSqlIdentifierQuoteChar("`").withSqlDdlCatalog(true).withSqlDdlSchema(false).withSqlDdlTable(false)
                 .withSqlIdentifierCase(SqlSupportedCaseSensitivity.SQL_CASE_SENSITIVITY_CASE_INSENSITIVE)
                 .withSqlQuotedIdentifierCase(SqlSupportedCaseSensitivity.SQL_CASE_SENSITIVITY_CASE_INSENSITIVE);
+        String arrowVersion = SqlInfoBuilder.class.getPackage().getImplementationVersion();
+        // Keep the info code registered even without a manifest: SqlInfoBuilder rejects unknown codes.
+        sqlInfoBuilder.withFlightSqlServerArrowVersion(
+                arrowVersion == null || arrowVersion.isEmpty() ? "unknown" : arrowVersion);
     }
 
     private static ByteBuffer serializeMetadata(final Schema schema) {
@@ -239,6 +247,9 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
 
     private ExecutedQuery executeQueryStatement(String peerIdentity, ConnectContext connectContext, String query,
             final FlightDescriptor descriptor) {
+        // Until this request begins, the session's endpoints are those of the previous request, whose
+        // results a client may still be pulling.
+        boolean begun = false;
         try {
             Preconditions.checkState(null != connectContext);
             Preconditions.checkState(!query.isEmpty());
@@ -247,6 +258,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             // splits during DoGet, and by now that DoGet is done, #62259), a result no
             // getStreamStatement took away, and its endpoints.
             FlightProtocolAdapter.of(connectContext).beginRequest();
+            begun = true;
             try (FlightSqlConnectProcessor flightSQLConnectProcessor = new FlightSqlConnectProcessor(connectContext)) {
                 flightSQLConnectProcessor.handleQuery(query);
                 if (connectContext.getState().getStateType() == MysqlStateType.ERR) {
@@ -348,7 +360,16 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
             String errMsg = "get flight info statement failed, " + e.getMessage() + ", " + Util.getRootCauseMessage(e)
                     + ", error code: " + connectContext.getState().getErrorCode() + ", error msg: "
                     + connectContext.getState().getErrorMessage();
-            connectContext.cancelFlightSqlDeferredExecutors(new Status(TStatusCode.CANCELLED, errMsg));
+            Status cancelReason = new Status(TStatusCode.CANCELLED, errMsg);
+            List<TUniqueId> cancelled = connectContext.cancelFlightSqlDeferredExecutors(cancelReason);
+            if (begun) {
+                // No ticket is handed out for this request's results either, so no BE can report an early
+                // close of them. The request's queries that were not deferred have closed their coordinators
+                // already and would run on until the BE's result buffer timer: cancel them on all their BEs
+                // through the cancellation routes they registered, and drop the routes, which the session's
+                // next request no longer drops.
+                FlightSqlQueryCancellation.INSTANCE.cancelFailedRequest(connectContext, cancelled, cancelReason);
+            }
             LOG.error(errMsg, e);
             throw queryFailure(connectContext.getState(), errMsg, e);
         } finally {
@@ -430,7 +451,9 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                 LOG.warn("Failed to cancel Flight query after prepared schema changed", e);
             } finally {
                 // No DoGet will pull this result: drop what the request left behind as the next request
-                // would -- its deferred coordinator, the result cached on the channel and its endpoints.
+                // would -- its deferred coordinator, the result cached on the channel and its endpoints --
+                // and, first, the cancellation routes of those endpoints, which the next request leaves.
+                FlightSqlQueryCancellation.INSTANCE.unregister(connectContext);
                 FlightProtocolAdapter.of(connectContext).beginRequest();
             }
             throw CallStatus.NOT_FOUND.withDescription("Prepared statement schema changed; prepare again")
@@ -931,9 +954,28 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
     private <T extends Message> FlightInfo getFlightInfoForSchema(final T request, final FlightDescriptor descriptor,
             final Schema schema) {
         final Ticket ticket = new Ticket(Any.pack(request).toByteArray());
-        final List<FlightEndpoint> endpoints = Collections.singletonList(new FlightEndpoint(ticket, location));
+        final List<FlightEndpoint> endpoints = Collections.singletonList(localResultEndpoint(ticket));
 
         return new FlightInfo(schema, descriptor, endpoints, -1, -1);
+    }
+
+    /**
+     * The endpoint of a result only this FE can serve: the result of a statement that is not a query
+     * (SHOW, EXPLAIN, USE, SET, DDL, DML), which is cached in the session on this FE, and the answer
+     * to a metadata request, which this FE computes at DoGet for the session that presents the ticket.
+     * Either way the DoGet has to come back to this FE, where the session and its bearer token exist:
+     * by this FE's own address, or, with {@link Config#arrow_flight_fe_result_empty_location}, by no
+     * location at all, which the Flight protocol defines as redeemable only on the service that issued
+     * the ticket. A client that redeems such an endpoint on its own connection fetches over the one it
+     * already holds to this FE; code that connects to an endpoint's first location must fall back to
+     * its FE connection when the list is empty. The setting is read per request, so a runtime change
+     * applies to the next one.
+     */
+    private FlightEndpoint localResultEndpoint(Ticket ticket) {
+        if (Config.arrow_flight_fe_result_empty_location) {
+            return new FlightEndpoint(ticket);
+        }
+        return new FlightEndpoint(ticket, location);
     }
 
     private static void handleStreamException(Throwable e, String errMsg, ServerStreamListener listener) {

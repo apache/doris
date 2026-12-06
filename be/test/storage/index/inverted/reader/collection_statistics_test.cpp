@@ -51,7 +51,6 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
-#include "storage/index/inverted/clucene/lucene_backed_text_analyzer.h"
 #include "storage/index/inverted/common/inverted_index_cache.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/inverted/common/string_helper.h"
@@ -68,7 +67,9 @@
 #include "storage/rowset/rowset_reader.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -328,6 +329,9 @@ private:
 } // namespace collection_statistics
 
 class CollectionStatisticsTest : public ::testing::Test {
+    // Puts back the TmpFileDirs write_legacy_v3_segment replaces; first member, destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         stats_ = std::make_unique<CollectionStatistics>(
@@ -472,7 +476,7 @@ protected:
         paths.emplace_back(test_dir_, 1024);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         RETURN_IF_ERROR(tmp_file_dirs->init());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         const std::string index_path_prefix {
                 segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(segment_path)};
@@ -2918,10 +2922,9 @@ TEST_F(CollectionStatisticsTest, CollectUsesMatchRequestAnalyzerProvider) {
     auto tablet_schema = create_tablet_schema_with_inverted_index();
 
     segment_v2::inverted_index::TextAnalyzerPtr analyzer =
-            std::make_shared<segment_v2::inverted_index::LuceneBackedTextAnalyzer>(
-                    segment_v2::inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
-                            InvertedIndexParserType::PARSER_ENGLISH, "",
-                            INVERTED_INDEX_PARSER_FALSE, "none"));
+            segment_v2::inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
+                    InvertedIndexParserType::PARSER_ENGLISH, "", INVERTED_INDEX_PARSER_FALSE,
+                    "none");
     auto provider =
             std::make_shared<collection_statistics::FixedAnalyzerProvider>(std::move(analyzer));
     auto analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();

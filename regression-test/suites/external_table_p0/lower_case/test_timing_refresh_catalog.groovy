@@ -21,7 +21,7 @@ import org.awaitility.Awaitility
 
 suite("test_timing_refresh_catalog", "p0,external") {
 
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_timing_refresh_catalog_user"
     String jdbcPassword = "C123_567p"
     String s3_endpoint = getS3Endpoint()

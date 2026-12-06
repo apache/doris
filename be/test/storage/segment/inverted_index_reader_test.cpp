@@ -46,7 +46,6 @@
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/clucene/clucene_index_reader.h"
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
-#include "storage/index/inverted/clucene/lucene_backed_text_analyzer.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/inverted/query/exec/term_pattern.h"
@@ -56,6 +55,7 @@
 #include "storage/storage_layout_test_util.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -68,6 +68,9 @@ public:
 };
 
 class InvertedIndexReaderTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     const std::string kTestDir = "./ut_dir/inverted_index_reader_test";
 
@@ -84,7 +87,7 @@ public:
             std::cout << "init tmp file dirs error:" << st.to_string() << std::endl;
             return;
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // Initialize cache
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
@@ -5199,10 +5202,8 @@ TEST_F(InvertedIndexReaderTest, FulltextMatchPhraseUsesTheQueryAnalyzer) {
             english_fulltext_reader("fulltext_query_analyzer", {Slice("Quick Brown fox")}, &meta);
     InvertedIndexAnalyzerCtx case_keeping;
     case_keeping.parser_type = InvertedIndexParserType::PARSER_STANDARD;
-    case_keeping.analyzer = std::make_shared<inverted_index::LuceneBackedTextAnalyzer>(
-            inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
-                    InvertedIndexParserType::PARSER_STANDARD, "", INVERTED_INDEX_PARSER_FALSE,
-                    "none"));
+    case_keeping.analyzer = inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
+            InvertedIndexParserType::PARSER_STANDARD, "", INVERTED_INDEX_PARSER_FALSE, "none");
     // The result cache assumes one analyzer per index, which this test breaks on purpose.
     MatchContext run(/*scoring=*/false, /*query_cache=*/false);
     EXPECT_EQ(match(*reader, run.context, InvertedIndexQueryType::MATCH_PHRASE_QUERY, "Quick Brown",

@@ -85,10 +85,12 @@ public final class OssFileSystemProperties
             description = "The endpoint of OSS.")
     private String endpoint = "";
 
+    // Access-key aliases must not escape through typed diagnostic rendering.
     @ConnectorProperty(names = {ACCESS_KEY, "s3.access_key", "s3.access-key-id", "AWS_ACCESS_KEY",
             "access_key", "ACCESS_KEY", "dlf.access_key", "dlf.catalog.accessKeyId",
             "fs.oss.accessKeyId", "OSS_ACCESS_KEY"},
             required = false,
+            sensitive = true,
             description = "The access key of OSS.")
     private String accessKey = "";
 
@@ -100,8 +102,9 @@ public final class OssFileSystemProperties
             description = "The secret key of OSS.")
     private String secretKey = "";
 
+    // A DLF region must bind identically for metadata and storage, including the SDK spelling.
     @ConnectorProperty(names = {REGION, "s3.region", "AWS_REGION", "region", "REGION",
-            "dlf.region", "iceberg.rest.signing-region", "OSS_REGION"},
+            "dlf.region", "dlf.catalog.region", "iceberg.rest.signing-region", "OSS_REGION"},
             required = false,
             isRegionField = true,
             description = "The region of OSS.")

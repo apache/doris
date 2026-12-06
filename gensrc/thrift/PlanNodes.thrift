@@ -133,7 +133,9 @@ enum TFileFormatType {
     FORMAT_NATIVE = 18,
     FORMAT_LANCE = 19,
     FORMAT_ES_HTTP = 20,
-    FORMAT_MONGODB = 21
+    FORMAT_MONGODB = 21,
+    // Older readers must reject this format instead of ignoring optional file or delete keys.
+    FORMAT_PARQUET_PME = 22
 }
 
 // In previous versions, the data compression format and file format were stored together, as TFileFormatType,
@@ -413,6 +415,16 @@ struct TPaimonVectorPayload {
     2: optional binary bytes;
 }
 
+// A managed BLOB column file, aligned with a Parquet anchor by absolute Paimon row id.
+struct TPaimonBlobFileDesc {
+    1: optional string path;
+    2: optional i64 file_size;
+    // This .blob file's own logical row range: [first_row_id, first_row_id + row_count).
+    3: optional i64 first_row_id;
+    4: optional i64 row_count;
+    5: optional i32 field_id;
+}
+
 struct TPaimonFileDesc {
     1: optional string paimon_split
     2: optional string paimon_column_names
@@ -433,16 +445,19 @@ struct TPaimonFileDesc {
     // Reader implementation for logical paimon split. Native file split uses range format type.
     17: optional TPaimonReaderType reader_type;
     // Reserved for the Paimon Rust reader. Keep these ids aligned with branch-4.1.
-    18: optional string paimon_table_schema_json
-    19: optional string paimon_branch
+    18: optional string paimon_table_schema_json // deprecated; use scan-level paimon_table_desc
+    19: optional string paimon_branch // deprecated; use scan-level paimon_table_desc
     // Original Paimon RawFile.path() before Doris storage path normalization. Native readers use this
     // to materialize the public file-location metadata column. This master-only field is appended after
     // the branch-4.1 fields instead of reusing field 18.
     20: optional string original_file_path;
-    // Reserved for branch-4.1 fields:
-    // 21: optional list<TPaimonBlobFileDesc> blob_files
-    // 22: optional i64 anchor_first_row_id
-    // 23: optional i64 anchor_row_count
+    // Keep BLOB scan metadata aligned with branch-4.1.
+    21: optional list<TPaimonBlobFileDesc> blob_files
+    // Logical row ID of row position 0 in the complete Parquet anchor. Byte splits of
+    // the same anchor share this origin; this is not the first row returned by a split.
+    22: optional i64 anchor_first_row_id
+    // Complete anchor range: [anchor_first_row_id, anchor_first_row_id + anchor_row_count).
+    23: optional i64 anchor_row_count
     // Reserved for the per-split Paimon primary-key vector search payload in #69493.
     24: optional TPaimonVectorPayload vector_payload;
 }
@@ -618,6 +633,12 @@ struct TSearchFilter {
 
 // Optional vector search tuning. Logical query fields stay in TVectorSearchParams so providers
 // can reuse the same request and interpret the supported tuning fields independently.
+enum TVectorApproxMode {
+    FAST = 0,
+    NORMAL = 1,
+    ACCURATE = 2
+}
+
 struct TVectorSearchOptions {
     1: optional i32 nprobes
     2: optional i32 refine_factor
@@ -625,9 +646,7 @@ struct TVectorSearchOptions {
     4: optional bool use_index
     // Lance: -1 uses available CPU parallelism, 0 selects automatically, positive values cap it.
     5: optional i32 query_parallelism
-    // Reserved for branch-4.2 (#69852) until approx_mode is introduced on master:
-    // 6: optional TVectorApproxMode approx_mode
-    //    with enum TVectorApproxMode { FAST = 0, NORMAL = 1, ACCURATE = 2 }
+    6: optional TVectorApproxMode approx_mode
 }
 
 // The active union field identifies the logical search kind. A future hybrid field can contain both
@@ -661,10 +680,52 @@ struct TLanceFileDesc {
     6: optional bool use_scalar_index
 }
 
-// Stable single-cursor read contract. Driver objects and active sessions remain local to FE/BE.
-// The reader validates the required version-1 fields before opening the logical namespace.
+// A statement-wide source snapshot. Sessions and cursors remain local to each driver owner.
+struct TMongoSnapshot {
+    // Seconds component of the server-selected BSON Timestamp T, not a BSON Date or a client clock.
+    // Both Timestamp components are unsigned 32-bit values carried in i64 to preserve their full range.
+    1: optional i64 timestamp_seconds
+    // Ordering counter within the same second; this is not a fractional-second duration.
+    2: optional i64 timestamp_increment
+    // "replica_set" or "mongos", qualified independently of the collection's object kind.
+    3: optional string source_kind
+    // Replica-set settings.replicaSetId or sharded-cluster config.version.clusterId, as 24-digit hex.
+    // Identifies the source deployment; the namespace UUID is carried separately in TMongoScanDesc.
+    4: optional string source_id
+    // replSetGetConfig.config.version, not hello.topologyVersion or an election term.
+    // Zero for mongos, whose shared clusterId allows scans through different routers.
+    5: optional i64 topology_version
+    // hello.maxWireVersion: 21 for MongoDB 7.0, 25 for 8.0. BE rechecks this qualification pin.
+    6: optional i32 max_wire_version
+    // Public listCollections.options as canonical Extended JSON, preserving BSON value types.
+    // BE compares the definition before reading and at EOF. Without a public time-series UUID,
+    // this cannot detect drop/recreate with identical options; concurrent drop/rename is excluded.
+    // Absent for ordinary collections. Does not contain credentials.
+    7: optional string timeseries_options_json
+}
+
+// One partition of a complete, frozen MongoDB plan. Bounds are typed BSON values, never SQL casts.
+struct TMongoSplit {
+    // range, or single when planning retained the complete namespace.
+    1: optional string strategy
+    // Top-level BSON field and scalar family (objectId/integer/date); empty for single.
+    2: optional string field
+    3: optional string type_family
+    // Zero-based partition number; the last range-plan partition is the disjoint complement.
+    4: optional i32 index
+    // Desired total, admitted total, and frozen total, including the complement.
+    5: optional i32 requested
+    6: optional i32 admitted
+    7: optional i32 actual
+    // Stable decision code only; never contains source values, URIs, or driver errors.
+    8: optional string reason
+    // Independent partition predicate, ANDed with the SQL candidate while preserving its residual.
+    9: optional binary filter_bson
+}
+
+// Stable read descriptor. Driver objects and active sessions remain local to FE/BE.
 struct TMongoScanDesc {
-    // Descriptor layout understood by the native reader; currently 1.
+    // Version 1 is the complete single cursor; version 2 requires a frozen range partition.
     1: optional i32 version
     // Doris catalog identity used to isolate authenticated BE client pools.
     2: optional i64 catalog_id
@@ -697,7 +758,7 @@ struct TMongoScanDesc {
     // URI tag sets and max staleness remain in uri and are preserved by the native driver.
     // Metadata/UUID checks use primary independently of this data-read preference.
     14: optional string read_preference
-    // Data-read concern: local, majority, or available. Majority alone is not a shared snapshot.
+    // Data-read concern: local, majority, available, or snapshot. Snapshot requires the shared pin below.
     15: optional string read_concern
     // Replace top-level conversion mismatches with SQL NULL after rollback. Transport, cancellation,
     // allocation and document-limit errors still fail the scan.
@@ -705,18 +766,29 @@ struct TMongoScanDesc {
     // Positive document count requested per find/getMore driver batch (1..65536), from the session.
     // Doris output blocks also obey a separate row/byte budget in MongoFileReader.
     17: optional i32 batch_size
-    // Native scan lifetime in milliseconds, derived from session query_timeout; bounds pool waits
-    // and driver operations and is also checked before/after advancing the cursor.
+    // Local scan lifetime in milliseconds, derived from session query_timeout; bounds pool waits
+    // and socket/server execution budgets and is checked before/after cursor advancement.
+    // Synchronous connection/selection can still run up to their stable configured transport caps.
+    // Snapshot planning subtracts elapsed FE snapshot-selection/planning time before publishing it.
     18: optional i64 timeout_ms
-    // Connection establishment timeout in milliseconds; bounded by timeout_ms when creating a pool.
+    // Stable connection establishment cap in milliseconds; independent of per-scan remaining time.
     19: optional i32 connect_timeout_ms
-    // Server-selection timeout in milliseconds; bounded by timeout_ms when creating a pool.
+    // Stable server-selection cap in milliseconds; independent of per-scan remaining time.
     20: optional i32 server_selection_timeout_ms
     // Socket I/O timeout in milliseconds; the leased client is bounded by the remaining scan time.
     21: optional i32 socket_timeout_ms
-    // Maximum simultaneously leased clients in this pool, keyed by catalog/configuration and
-    // connection policy. This is not a query-wide or source-wide scanner-concurrency budget.
+    // Maximum simultaneously leased clients per BE scan instance (query/fragment/output tuple).
+    // Catalog/configuration/credentials and transport policy further isolate its pool.
+    // Independent scans do not share this quota; it is not a source-wide connection budget.
     22: optional i32 pool_max_clients
+    // Typed BSON candidate filter; the Doris residual is retained. Absent means scan all documents.
+    23: optional binary filter_bson
+    // BSON inclusion projection of complete source roots. Absent means return the complete document.
+    24: optional binary projection_bson
+    // Present exactly for read_concern=snapshot; every participating scan uses the same timestamp.
+    25: optional TMongoSnapshot snapshot
+    // Version 2 requires a range partition at the common snapshot; single may carry diagnostics.
+    26: optional TMongoSplit split
 }
 
 struct TTableFormatFileDesc {
@@ -903,6 +975,8 @@ struct TFileScanRangeParams {
     // Reserved for the scan-level Paimon vector search request in #69493.
     // The per-split physical payload stays in TPaimonFileDesc.vector_payload.
     42: optional TExternalSearchRequest external_search_request
+    // FE-pinned Paimon table, shared by all Rust splits in this scan node.
+    43: optional Descriptors.TPaimonTableDesc paimon_table_desc
 }
 
 struct TFileRangeDesc {
@@ -935,6 +1009,8 @@ struct TFileRangeDesc {
     // whether the value of columns_from_path is null
     15: optional list<bool> columns_from_path_is_null;
     16: optional bool file_cache_admission;
+    // Target size for coalescing physical children; absent/nonpositive does not disable refinement.
+    17: optional i64 target_split_size;
 }
 
 struct TSplitSource {
@@ -1114,6 +1190,17 @@ struct TLanceIndexMetadataParams {
   3: optional string table
 }
 
+// One call of a metadata table function a connector plugin declares, over the table it names. The BE relays it to
+// the master FE, which reads the rows through the connector of the table's catalog.
+struct TConnectorTableFunctionParams {
+  1: optional string function_name
+  2: optional string catalog
+  3: optional string database
+  4: optional string table
+  // The arguments besides 'table', by lower-case name.
+  5: optional map<string, string> properties
+}
+
 // A tablet to inspect and the partition visible version to read.
 struct TIndexDiskUsageTablet {
   1: optional i64 tablet_id
@@ -1159,6 +1246,7 @@ struct TMetaScanRange {
   17: optional TParquetMetadataParams parquet_params;
   18: optional TLanceIndexMetadataParams lance_index_params;
   19: optional TIndexDiskUsageMetadataParams index_disk_usage_params;
+  20: optional TConnectorTableFunctionParams connector_table_function_params;
 }
 
 // Specification of an individual data range which is held in its entirety
@@ -1406,6 +1494,7 @@ struct TOlapScanNode {
   // equals the sole HASH distribution key, and all scan ranges carry bucket metadata.
   // BE may prune only final inclusive point ranges; absent means disabled.
   29: optional bool enable_scan_key_bucket_prune
+  30: optional Descriptors.TChangelogReadColumnMappings changelog_column_mappings
 }
 
 struct TEqJoinCondition {

@@ -30,6 +30,7 @@
 #include "io/cache/shard_mem_cache.h"
 #include "io/fs/buffered_reader.h"
 #include "storage/olap_define.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 namespace doris::io {
@@ -228,6 +229,10 @@ private:
 fs::path caches_dir = fs::current_path() / "lru_cache_test";
 std::string cache_base_path = caches_dir / "cache1" / "";
 std::string tmp_file = caches_dir / "tmp_file";
+
+DORIS_TEST_SUITE_CONFIG(BlockFileCacheTest) {
+    declare_block_file_cache_test_config();
+}
 
 io::FileCacheSettings cached_remote_reader_cache_settings() {
     io::FileCacheSettings settings;
@@ -470,6 +475,7 @@ TEST_F(BlockFileCacheTest, get_downloaded_blocks_if_fully_covered_is_read_only) 
 
     io::BlockFileCache mgr(local_cache_path, cached_remote_reader_cache_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     ReadStatistics read_stats;
     io::CacheContext context;
@@ -666,6 +672,9 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_admission)
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    // Let the loader see an empty cache before writing blocks. A nonempty cache without a
+    // version file can make the loader walk the host filesystem to estimate its file count.
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 5;
@@ -708,6 +717,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_is_query_w
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 15;
@@ -755,13 +765,6 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_is_query_w
 }
 
 TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_meta_config) {
-    const bool old_enable_file_cache_query_limit_segment_meta =
-            config::enable_file_cache_query_limit_segment_meta;
-    Defer restore_config {[&] {
-        config::enable_file_cache_query_limit_segment_meta =
-                old_enable_file_cache_query_limit_segment_meta;
-    }};
-
     const std::string local_cache_path =
             (caches_dir / "remote_only_on_miss_query_segment_meta_cache" / "").string();
     if (fs::exists(local_cache_path)) {
@@ -771,6 +774,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 25;
@@ -782,7 +786,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
     segment_footer_io_ctx.is_index_data = true;
     segment_footer_io_ctx.is_inverted_index = false;
 
-    config::enable_file_cache_query_limit_segment_meta = false;
+    test::set_config(config::enable_file_cache_query_limit_segment_meta, false);
     RemoteScanCacheWriteLimiter default_state(query_id, 1_mb);
     segment_footer_io_ctx.remote_scan_cache_write_limiter = &default_state;
     io::CacheContext default_context(&segment_footer_io_ctx);
@@ -800,7 +804,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
     EXPECT_EQ(default_state.admitted_data_bytes(), 0);
     EXPECT_EQ(mgr.get_file_blocks_num(io::FileCacheType::INDEX), 1);
 
-    config::enable_file_cache_query_limit_segment_meta = true;
+    test::set_config(config::enable_file_cache_query_limit_segment_meta, true);
     RemoteScanCacheWriteLimiter enabled_state(query_id, 1_mb);
     segment_footer_io_ctx.remote_scan_cache_write_limiter = &enabled_state;
     io::CacheContext enabled_context(&segment_footer_io_ctx);
@@ -983,6 +987,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
             [key] { io::FDCache::instance()->remove_file_reader(std::make_pair(key, 0)); }};
     auto* cache = FileCacheFactory::instance()->get_by_path(key);
     ASSERT_NE(cache, nullptr);
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(*cache));
     cache->remove_if_cached(key);
 
     TUniqueId query_id;
@@ -1885,7 +1890,7 @@ TEST_F(BlockFileCacheTest, init) {
         }
         ]
         )");
-    config::enable_file_cache_query_limit = true;
+    test::set_config(config::enable_file_cache_query_limit, true);
     std::vector<CachePath> cache_paths;
     EXPECT_TRUE(parse_conf_cache_paths(string, cache_paths));
     EXPECT_EQ(cache_paths.size(), 2);
@@ -1926,7 +1931,6 @@ TEST_F(BlockFileCacheTest, init) {
         )");
     cache_paths.clear();
     EXPECT_FALSE(parse_conf_cache_paths(err_string, cache_paths));
-    config::enable_file_cache_query_limit = false;
 }
 
 TEST_F(BlockFileCacheTest, normal) {
@@ -2159,11 +2163,14 @@ TEST_F(BlockFileCacheTest, max_ttl_size_memory_storage) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, query_limit_heap_use_after_free) {
+    config::enable_file_cache_query_limit = true;
+}
+
 TEST_F(BlockFileCacheTest, query_limit_heap_use_after_free) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
-    doris::config::enable_file_cache_query_limit = true;
     fs::create_directories(cache_base_path);
     io::FileCacheSettings settings;
     settings.index_queue_elements = 0;
@@ -2246,11 +2253,14 @@ TEST_F(BlockFileCacheTest, query_limit_heap_use_after_free) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, query_limit_dcheck) {
+    config::enable_file_cache_query_limit = true;
+}
+
 TEST_F(BlockFileCacheTest, query_limit_dcheck) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
-    doris::config::enable_file_cache_query_limit = true;
     fs::create_directories(cache_base_path);
     io::FileCacheSettings settings;
     settings.index_queue_elements = 0;
@@ -2364,13 +2374,15 @@ TEST_F(BlockFileCacheTest, query_limit_dcheck) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, reset_range) {
+    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
+    config::file_cache_exit_disk_resource_limit_mode_percent = 99;
+}
+
 TEST_F(BlockFileCacheTest, reset_range) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
-    config::file_cache_enter_disk_resource_limit_mode_percent =
-            config::file_cache_exit_disk_resource_limit_mode_percent = 99;
-
     fs::create_directories(cache_base_path);
     io::FileCacheSettings settings;
     settings.index_queue_elements = 0;
@@ -2419,11 +2431,14 @@ TEST_F(BlockFileCacheTest, reset_range) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, change_cache_type) {
+    config::enable_file_cache_query_limit = true;
+}
+
 TEST_F(BlockFileCacheTest, change_cache_type) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
-    doris::config::enable_file_cache_query_limit = true;
     fs::create_directories(cache_base_path);
     io::FileCacheSettings settings;
     settings.index_queue_elements = 5;
@@ -2471,8 +2486,11 @@ TEST_F(BlockFileCacheTest, change_cache_type) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, change_cache_type_memory_storage) {
+    config::enable_file_cache_query_limit = true;
+}
+
 TEST_F(BlockFileCacheTest, change_cache_type_memory_storage) {
-    doris::config::enable_file_cache_query_limit = true;
     io::FileCacheSettings settings;
     settings.index_queue_elements = 5;
     settings.index_queue_size = 15;
@@ -2513,11 +2531,14 @@ TEST_F(BlockFileCacheTest, change_cache_type_memory_storage) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, fd_cache_remove) {
+    config::enable_file_cache_query_limit = true;
+}
+
 TEST_F(BlockFileCacheTest, fd_cache_remove) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
-    doris::config::enable_file_cache_query_limit = true;
     fs::create_directories(cache_base_path);
     io::FileCacheSettings settings;
     settings.index_queue_elements = 0;
@@ -2597,11 +2618,14 @@ TEST_F(BlockFileCacheTest, fd_cache_remove) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, fd_cache_evict) {
+    config::enable_file_cache_query_limit = true;
+}
+
 TEST_F(BlockFileCacheTest, fd_cache_evict) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
-    doris::config::enable_file_cache_query_limit = true;
     fs::create_directories(cache_base_path);
     io::FileCacheSettings settings;
     settings.index_queue_elements = 0;
@@ -2626,7 +2650,7 @@ TEST_F(BlockFileCacheTest, fd_cache_evict) {
     context.stats = &rstats;
     context.cache_type = io::FileCacheType::NORMAL;
     auto key = io::BlockFileCache::hash("key1");
-    config::file_cache_max_file_reader_cache_size = 2;
+    test::set_config(config::file_cache_max_file_reader_cache_size, 2);
     {
         auto holder = cache.get_or_set(key, 0, 9, context); /// Add range [0, 8]
         auto blocks = fromHolder(holder);
@@ -2668,6 +2692,62 @@ TEST_F(BlockFileCacheTest, fd_cache_evict) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
+}
+
+// The capacity of the FD cache is a mutable config. A cache that holds more readers than a
+// lowered capacity has to shrink to it, not keep growing.
+DORIS_TEST_CONFIG(FDCacheTest, evicts_down_to_a_lowered_capacity) {
+    config::file_cache_max_file_reader_cache_size = 4;
+}
+
+TEST(FDCacheTest, evicts_down_to_a_lowered_capacity) {
+    io::FDCache fd_cache;
+    const auto key = io::BlockFileCache::hash("fd_cache_lowered_capacity");
+    for (size_t offset = 0; offset < 4; ++offset) {
+        fd_cache.insert_file_reader(std::make_pair(key, offset), nullptr);
+    }
+    ASSERT_EQ(fd_cache.file_reader_cache_size(), 4);
+
+    test::set_config(config::file_cache_max_file_reader_cache_size, 2);
+    fd_cache.insert_file_reader(std::make_pair(key, 4), nullptr);
+    EXPECT_EQ(fd_cache.file_reader_cache_size(), 2);
+    // The readers inserted last stay.
+    EXPECT_TRUE(fd_cache.contains_file_reader(std::make_pair(key, 4)));
+    EXPECT_TRUE(fd_cache.contains_file_reader(std::make_pair(key, 3)));
+
+    fd_cache.insert_file_reader(std::make_pair(key, 5), nullptr);
+    EXPECT_EQ(fd_cache.file_reader_cache_size(), 2);
+}
+
+// The FD cache evicts while it holds at least `capacity` readers, comparing with the capacity cast
+// to size_t. A negative capacity is never reached: the cache would keep every reader and its open
+// file. The config rejects it, at startup and at runtime; 0 still disables the cache.
+TEST(FDCacheTest, rejects_a_negative_capacity) {
+    test::expect_config_change(config::file_cache_max_file_reader_cache_size);
+    const int64_t saved_capacity = config::file_cache_max_file_reader_cache_size;
+    auto* saved_config_map = config::full_conf_map;
+    Defer restore_config_map {[&] { config::full_conf_map = saved_config_map; }};
+    // Exercise the runtime update without changing the config dump used by other tests.
+    config::full_conf_map = nullptr;
+
+    const auto status = config::set_config("file_cache_max_file_reader_cache_size", "-1");
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    EXPECT_EQ(config::file_cache_max_file_reader_cache_size, saved_capacity);
+    EXPECT_TRUE(config::set_config("file_cache_max_file_reader_cache_size", "0").ok());
+    EXPECT_EQ(config::file_cache_max_file_reader_cache_size, 0);
+
+    // The same check runs on the values BE reads from be.conf at startup.
+    const fs::path conf_file =
+            fs::temp_directory_path() / fmt::format("fd_cache_capacity_{}.conf", getpid());
+    Defer remove_conf {[&] { fs::remove(conf_file); }};
+    {
+        std::ofstream conf(conf_file);
+        conf << "file_cache_max_file_reader_cache_size = -1\n";
+        conf.close();
+        ASSERT_TRUE(conf);
+    }
+    EXPECT_FALSE(config::init(conf_file.c_str(), false, true, false));
+    EXPECT_EQ(config::file_cache_max_file_reader_cache_size, 0);
 }
 
 template <std::size_t N>
@@ -3233,12 +3313,15 @@ TEST_F(BlockFileCacheTest, ttl_modify_memory_storage) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, io_error) {
+    config::file_cache_max_file_reader_cache_size = 0;
+}
+
 TEST_F(BlockFileCacheTest, io_error) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
-    config::file_cache_max_file_reader_cache_size = 0;
     test_file_cache(io::FileCacheType::NORMAL);
     TUniqueId query_id;
     query_id.hi = 1;
@@ -3885,12 +3968,10 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_reclaims_stranded_busy_blocks
     settings.max_file_block_size = 64;
     settings.max_query_cache_size = num_blocks * block_size * 2;
 
-    int64_t origin_qps_limit = config::file_cache_remove_block_qps_limit;
     // Give the background GC thread no removal budget: the explicit recycle_deleting_blocks()
     // calls below must be the only thing reclaiming blocks, otherwise the assertions race with
     // it. The GC interval stays short, so ~BlockFileCache() never waits long for that thread.
-    config::file_cache_remove_block_qps_limit = 0;
-    Defer restore_qps_limit {[&] { config::file_cache_remove_block_qps_limit = origin_qps_limit; }};
+    test::set_config(config::file_cache_remove_block_qps_limit, 0);
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
@@ -3994,12 +4075,10 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_honours_batch_limit) {
     settings.max_file_block_size = 64;
     settings.max_query_cache_size = num_blocks * block_size * 2;
 
-    int64_t origin_qps_limit = config::file_cache_remove_block_qps_limit;
     // Give the background GC thread no removal budget: the explicit recycle_deleting_blocks()
     // calls below must be the only thing reclaiming blocks, otherwise the assertions race with
     // it. The GC interval stays short, so ~BlockFileCache() never waits long for that thread.
-    config::file_cache_remove_block_qps_limit = 0;
-    Defer restore_qps_limit {[&] { config::file_cache_remove_block_qps_limit = origin_qps_limit; }};
+    test::set_config(config::file_cache_remove_block_qps_limit, 0);
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
@@ -4054,12 +4133,10 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_ignores_block_recreated_at_sa
     settings.max_file_block_size = 64;
     settings.max_query_cache_size = 64;
 
-    int64_t origin_qps_limit = config::file_cache_remove_block_qps_limit;
     // Give the background GC thread no removal budget: the explicit recycle_deleting_blocks()
     // calls below must be the only thing reclaiming blocks, otherwise the assertions race with
     // it. The GC interval stays short, so ~BlockFileCache() never waits long for that thread.
-    config::file_cache_remove_block_qps_limit = 0;
-    Defer restore_qps_limit {[&] { config::file_cache_remove_block_qps_limit = origin_qps_limit; }};
+    test::set_config(config::file_cache_remove_block_qps_limit, 0);
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
@@ -4133,12 +4210,10 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_reclaims_empty_blocks) {
     settings.max_file_block_size = 64;
     settings.max_query_cache_size = 64;
 
-    int64_t origin_qps_limit = config::file_cache_remove_block_qps_limit;
     // Give the background GC thread no removal budget: the explicit recycle_deleting_blocks()
     // calls below must be the only thing reclaiming blocks, otherwise the assertions race with
     // it. The GC interval stays short, so ~BlockFileCache() never waits long for that thread.
-    config::file_cache_remove_block_qps_limit = 0;
-    Defer restore_qps_limit {[&] { config::file_cache_remove_block_qps_limit = origin_qps_limit; }};
+    test::set_config(config::file_cache_remove_block_qps_limit, 0);
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
@@ -4193,12 +4268,10 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_reclaims_block_removed_while_
     settings.max_file_block_size = 64;
     settings.max_query_cache_size = 64;
 
-    int64_t origin_qps_limit = config::file_cache_remove_block_qps_limit;
     // Give the background GC thread no removal budget: the explicit recycle_deleting_blocks()
     // calls below must be the only thing reclaiming blocks, otherwise the assertions race with
     // it. The GC interval stays short, so ~BlockFileCache() never waits long for that thread.
-    config::file_cache_remove_block_qps_limit = 0;
-    Defer restore_qps_limit {[&] { config::file_cache_remove_block_qps_limit = origin_qps_limit; }};
+    test::set_config(config::file_cache_remove_block_qps_limit, 0);
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
@@ -4406,16 +4479,15 @@ TEST_F(BlockFileCacheTest, remove_directly) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_evict_metrics_only_count_downloaded_blocks) {
+    config::enable_evict_file_cache_in_advance = false;
+}
+
 TEST_F(BlockFileCacheTest, test_evict_metrics_only_count_downloaded_blocks) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
-
-    const auto original_enable_evict_in_advance = config::enable_evict_file_cache_in_advance;
-    Defer restore_evict_in_advance {
-            [&] { config::enable_evict_file_cache_in_advance = original_enable_evict_in_advance; }};
-    config::enable_evict_file_cache_in_advance = false;
 
     io::FileCacheSettings settings;
     settings.query_queue_size = 30;
@@ -4868,7 +4940,7 @@ TEST_F(BlockFileCacheTest, test_factory_2) {
     }
     fs::create_directories(cache_base_path);
     test_file_cache(io::FileCacheType::NORMAL);
-    config::clear_file_cache = true;
+    test::set_config(config::clear_file_cache, true);
     io::FileCacheSettings settings;
     settings.query_queue_size = 30;
     settings.query_queue_elements = 5;
@@ -4894,7 +4966,7 @@ TEST_F(BlockFileCacheTest, test_factory_2) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
-    config::clear_file_cache = false;
+    test::set_config(config::clear_file_cache, false);
     FileCacheFactory::instance()->_caches.clear();
     FileCacheFactory::instance()->_path_to_cache.clear();
     FileCacheFactory::instance()->_capacity = 0;
@@ -5017,7 +5089,7 @@ TEST_F(BlockFileCacheTest, test_disposable) {
 
 TEST_F(BlockFileCacheTest, test_query_limit) {
     {
-        config::enable_file_cache_query_limit = true;
+        test::set_config(config::enable_file_cache_query_limit, true);
         if (fs::exists(cache_base_path)) {
             fs::remove_all(cache_base_path);
         }
@@ -5197,13 +5269,16 @@ TEST_F(BlockFileCacheTest, append_many_time) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, query_file_cache) {
+    config::enable_file_cache_query_limit = false;
+}
+
 TEST_F(BlockFileCacheTest, query_file_cache) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
     TUniqueId id;
     id.hi = id.lo = 1;
-    config::enable_file_cache_query_limit = false;
     fs::create_directories(cache_base_path);
     io::FileCacheSettings settings;
     settings.query_queue_size = 30;
@@ -5231,7 +5306,7 @@ TEST_F(BlockFileCacheTest, query_file_cache) {
         }
         EXPECT_EQ(cache.get_query_context_holder(id, 50), nullptr);
     }
-    config::enable_file_cache_query_limit = true;
+    test::set_config(config::enable_file_cache_query_limit, true);
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
     for (int i = 0; i < 100; i++) {
@@ -5290,7 +5365,7 @@ TEST_F(BlockFileCacheTest, query_file_cache_reserve) {
     context.stats = &rstats;
     context.cache_type = FileCacheType::NORMAL;
     context.query_id = id;
-    config::enable_file_cache_query_limit = true;
+    test::set_config(config::enable_file_cache_query_limit, true);
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
     for (int i = 0; i < 100; i++) {
@@ -5677,12 +5752,12 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_error_handle) {
 
 extern bvar::Adder<uint64_t> g_read_cache_self_heal_on_not_found;
 
-TEST_F(BlockFileCacheTest, cached_remote_file_reader_warmup_does_not_update_global_metrics) {
-    bool origin_enable_direct_read = config::enable_read_cache_file_directly;
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  cached_remote_file_reader_warmup_does_not_update_global_metrics) {
     config::enable_read_cache_file_directly = false;
-    Defer reset_direct_read {
-            [&] { config::enable_read_cache_file_directly = origin_enable_direct_read; }};
+}
 
+TEST_F(BlockFileCacheTest, cached_remote_file_reader_warmup_does_not_update_global_metrics) {
     std::string cache_base_path = caches_dir / "cached_remote_reader_warmup_metrics" / "";
     BlockFileCache* cache = nullptr;
     ASSERT_TRUE(create_cached_remote_reader_cache(cache_base_path, &cache).ok());
@@ -5754,12 +5829,12 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_warmup_does_not_update_glob
     EXPECT_TRUE(reader.closed());
 }
 
-TEST_F(BlockFileCacheTest, cached_remote_file_reader_mixed_hit_miss_stats_are_split_by_bytes) {
-    bool origin_enable_direct_read = config::enable_read_cache_file_directly;
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  cached_remote_file_reader_mixed_hit_miss_stats_are_split_by_bytes) {
     config::enable_read_cache_file_directly = false;
-    Defer reset_direct_read {
-            [&] { config::enable_read_cache_file_directly = origin_enable_direct_read; }};
+}
 
+TEST_F(BlockFileCacheTest, cached_remote_file_reader_mixed_hit_miss_stats_are_split_by_bytes) {
     std::string cache_base_path = caches_dir / "cached_remote_reader_mixed_hit_miss_stats" / "";
     BlockFileCache* cache = nullptr;
     ASSERT_TRUE(create_cached_remote_reader_cache(cache_base_path, &cache).ok());
@@ -5807,12 +5882,11 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_mixed_hit_miss_stats_are_sp
     EXPECT_TRUE(reader.closed());
 }
 
-TEST_F(BlockFileCacheTest, cached_remote_file_reader_self_heal_on_downloaded_not_found) {
-    bool origin_enable_direct_read = config::enable_read_cache_file_directly;
+DORIS_TEST_CONFIG(BlockFileCacheTest, cached_remote_file_reader_self_heal_on_downloaded_not_found) {
     config::enable_read_cache_file_directly = false;
-    Defer reset_direct_read {
-            [&] { config::enable_read_cache_file_directly = origin_enable_direct_read; }};
+}
 
+TEST_F(BlockFileCacheTest, cached_remote_file_reader_self_heal_on_downloaded_not_found) {
     std::string cache_base_path =
             caches_dir / "cached_remote_reader_self_heal_on_downloaded_not_found" / "";
     if (fs::exists(cache_base_path)) {
@@ -5913,12 +5987,12 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_self_heal_on_downloaded_not
     EXPECT_TRUE(reader.closed());
 }
 
-TEST_F(BlockFileCacheTest, cached_remote_file_reader_no_self_heal_on_non_not_found_error) {
-    bool origin_enable_direct_read = config::enable_read_cache_file_directly;
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  cached_remote_file_reader_no_self_heal_on_non_not_found_error) {
     config::enable_read_cache_file_directly = false;
-    Defer reset_direct_read {
-            [&] { config::enable_read_cache_file_directly = origin_enable_direct_read; }};
+}
 
+TEST_F(BlockFileCacheTest, cached_remote_file_reader_no_self_heal_on_non_not_found_error) {
     std::string cache_base_path =
             caches_dir / "cached_remote_reader_no_self_heal_on_non_not_found_error" / "";
     if (fs::exists(cache_base_path)) {
@@ -6001,12 +6075,12 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_no_self_heal_on_non_not_fou
     FileCacheFactory::instance()->_capacity = 0;
 }
 
-TEST_F(BlockFileCacheTest, cached_remote_file_reader_failed_read_does_not_update_metrics) {
-    bool origin_enable_direct_read = config::enable_read_cache_file_directly;
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  cached_remote_file_reader_failed_read_does_not_update_metrics) {
     config::enable_read_cache_file_directly = true;
-    Defer reset_direct_read {
-            [&] { config::enable_read_cache_file_directly = origin_enable_direct_read; }};
+}
 
+TEST_F(BlockFileCacheTest, cached_remote_file_reader_failed_read_does_not_update_metrics) {
     std::string cache_base_path = caches_dir / "cached_remote_reader_failed_read_metrics" / "";
     BlockFileCache* cache = nullptr;
     ASSERT_TRUE(create_cached_remote_reader_cache(cache_base_path, &cache).ok());
@@ -6560,8 +6634,11 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_1) {
     settings.max_file_block_size = 30;
     settings.max_query_cache_size = 30;
     io::BlockFileCache cache(cache_base_path, settings);
-    config::file_cache_enter_disk_resource_limit_mode_percent = 49;
-    config::file_cache_exit_disk_resource_limit_mode_percent = 50;
+    // Enter below exit: the cache puts both back to 88 and 80.
+    test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 49);
+    test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 50);
+    test::expect_config_change(config::file_cache_enter_disk_resource_limit_mode_percent);
+    test::expect_config_change(config::file_cache_exit_disk_resource_limit_mode_percent);
     ASSERT_TRUE(cache.initialize());
     for (int i = 0; i < 100; i++) {
         if (cache.get_async_open_success()) {
@@ -6572,7 +6649,6 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_1) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     EXPECT_EQ(config::file_cache_enter_disk_resource_limit_mode_percent, 88);
     EXPECT_EQ(config::file_cache_exit_disk_resource_limit_mode_percent, 80);
-    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -6583,6 +6659,9 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_2) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
+    // Above the 2% enter threshold below. Declared before the cache so that it outlives the
+    // cache's monitor thread.
+    io::ScopedSimulatedDiskUsage disk_usage(std::pair {10, 1});
     io::FileCacheSettings settings;
     settings.index_queue_size = 30;
     settings.index_queue_elements = 5;
@@ -6590,8 +6669,8 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_2) {
     settings.max_file_block_size = 30;
     settings.max_query_cache_size = 30;
     io::BlockFileCache cache(cache_base_path, settings);
-    config::file_cache_enter_disk_resource_limit_mode_percent = 2;
-    config::file_cache_exit_disk_resource_limit_mode_percent = 1;
+    test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 2);
+    test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 1);
     ASSERT_TRUE(cache.initialize());
     for (int i = 0; i < 100; i++) {
         if (cache.get_async_open_success()) {
@@ -6603,7 +6682,7 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_2) {
     EXPECT_EQ(config::file_cache_enter_disk_resource_limit_mode_percent, 2);
     EXPECT_EQ(config::file_cache_exit_disk_resource_limit_mode_percent, 1);
     EXPECT_TRUE(cache._disk_resource_limit_mode.load());
-    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
+    test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 99);
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -6614,6 +6693,9 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_3) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
+    // Both just below the 98% exit threshold below. Declared before the cache so that it outlives
+    // the cache's monitor thread.
+    io::ScopedSimulatedDiskUsage disk_usage(std::pair {97, 97});
     io::FileCacheSettings settings;
     settings.index_queue_size = 30;
     settings.index_queue_elements = 5;
@@ -6622,7 +6704,7 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_3) {
     settings.max_query_cache_size = 30;
     io::BlockFileCache cache(cache_base_path, settings);
     cache._disk_resource_limit_mode = true;
-    config::file_cache_exit_disk_resource_limit_mode_percent = 98;
+    test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 98);
     ASSERT_TRUE(cache.initialize());
     for (int i = 0; i < 100; i++) {
         if (cache.get_async_open_success()) {
@@ -6632,10 +6714,35 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_3) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     EXPECT_FALSE(cache._disk_resource_limit_mode.load());
-    config::file_cache_exit_disk_resource_limit_mode_percent = 80;
+    test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 80);
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
+}
+
+// doris_be_test never lets a cache see how full this machine's disk is (run_all_tests.cpp).
+TEST_F(BlockFileCacheTest, simulated_disk_usage_replaces_the_statfs_numbers) {
+    const auto found = io::simulated_disk_usage();
+    ASSERT_TRUE(found.has_value());
+    {
+        io::ScopedSimulatedDiskUsage full(std::pair {95, 3});
+        std::pair<int, int> percent {-1, -1};
+        ASSERT_EQ(0, disk_used_percentage(caches_dir.string(), &percent));
+        EXPECT_EQ(std::pair(95, 3), percent);
+        // statfs() still runs, so a missing directory is still an error.
+        EXPECT_NE(0, disk_used_percentage("/non/existent/path/OOXXOO", &percent));
+        {
+            io::ScopedSimulatedDiskUsage real(std::nullopt);
+            EXPECT_FALSE(io::simulated_disk_usage().has_value());
+        }
+        EXPECT_EQ(std::optional(std::pair(95, 3)), io::simulated_disk_usage());
+    }
+    EXPECT_EQ(found, io::simulated_disk_usage());
+}
+
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_check_disk_resource_limit_hysteresis) {
+    config::file_cache_enter_disk_resource_limit_mode_percent = 85;
+    config::file_cache_exit_disk_resource_limit_mode_percent = 80;
 }
 
 TEST_F(BlockFileCacheTest, test_check_disk_resource_limit_hysteresis) {
@@ -6644,21 +6751,14 @@ TEST_F(BlockFileCacheTest, test_check_disk_resource_limit_hysteresis) {
     }
     fs::create_directories(cache_base_path);
 
-    const auto origin_enter = config::file_cache_enter_disk_resource_limit_mode_percent;
-    const auto origin_exit = config::file_cache_exit_disk_resource_limit_mode_percent;
     auto* sp = SyncPoint::get_instance();
     Defer defer {[&] {
-        config::file_cache_enter_disk_resource_limit_mode_percent = origin_enter;
-        config::file_cache_exit_disk_resource_limit_mode_percent = origin_exit;
         sp->disable_processing();
         sp->clear_call_back("BlockFileCache::disk_used_percentage:1");
         if (fs::exists(cache_base_path)) {
             fs::remove_all(cache_base_path);
         }
     }};
-
-    config::file_cache_enter_disk_resource_limit_mode_percent = 85;
-    config::file_cache_exit_disk_resource_limit_mode_percent = 80;
 
     io::FileCacheSettings settings;
     settings.capacity = 100_mb;
@@ -6822,9 +6922,12 @@ TEST_F(BlockFileCacheTest, remove_if_cached_when_isnt_releasable) {
     ASSERT_TRUE(blocks[0]->finalize().ok());
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, cached_remote_file_reader_opt_lock) {
+    config::enable_read_cache_file_directly = true;
+}
+
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_opt_lock) {
     std::string cache_base_path = caches_dir / "cached_remote_file_reader_opt_lock" / "";
-    config::enable_read_cache_file_directly = true;
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -6938,11 +7041,13 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_opt_lock) {
     FileCacheFactory::instance()->_caches.clear();
     FileCacheFactory::instance()->_path_to_cache.clear();
     FileCacheFactory::instance()->_capacity = 0;
-    config::enable_read_cache_file_directly = false;
+}
+
+DORIS_TEST_CONFIG(BlockFileCacheTest, remove_from_other_queue_1) {
+    config::file_cache_enable_evict_from_other_queue_by_size = false;
 }
 
 TEST_F(BlockFileCacheTest, remove_from_other_queue_1) {
-    config::file_cache_enable_evict_from_other_queue_by_size = false;
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -6994,7 +7099,7 @@ TEST_F(BlockFileCacheTest, remove_from_other_queue_1) {
         assert_range(1, segments[0], io::FileBlock::Range(offset, offset + 4),
                      io::FileBlock::State::SKIP_CACHE);
     }
-    config::file_cache_enable_evict_from_other_queue_by_size = true;
+    test::set_config(config::file_cache_enable_evict_from_other_queue_by_size, true);
     for (int64_t offset = 60; offset < 70; offset += 5) {
         auto holder = cache.get_or_set(key, offset, 5, context);
         auto segments = fromHolder(holder);
@@ -7014,8 +7119,11 @@ TEST_F(BlockFileCacheTest, remove_from_other_queue_1) {
     }
 }
 
-TEST_F(BlockFileCacheTest, remove_from_other_queue_2) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, remove_from_other_queue_2) {
     config::file_cache_enable_evict_from_other_queue_by_size = true;
+}
+
+TEST_F(BlockFileCacheTest, remove_from_other_queue_2) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -8828,6 +8936,12 @@ TEST_F(BlockFileCacheTest, evict_in_advance) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
+    // Run cleanup after the cache destructor joins its eviction workers.
+    Defer remove_cache_directory([] {
+        std::error_code error;
+        fs::remove_all(cache_base_path, error);
+        EXPECT_FALSE(error) << error.message();
+    });
     auto sp = SyncPoint::get_instance();
     SyncPoint::CallbackGuard guard1;
     sp->set_call_back(
@@ -8851,14 +8965,6 @@ TEST_F(BlockFileCacheTest, evict_in_advance) {
     settings.capacity = 10000000;
     settings.max_file_block_size = 100000;
     settings.max_query_cache_size = 30;
-
-    const auto original_enable_evict_in_advance = config::enable_evict_file_cache_in_advance;
-    const auto original_evict_in_advance_batch_bytes =
-            config::file_cache_evict_in_advance_batch_bytes;
-    Defer restore_evict_in_advance_config {[&] {
-        config::enable_evict_file_cache_in_advance = original_enable_evict_in_advance;
-        config::file_cache_evict_in_advance_batch_bytes = original_evict_in_advance_batch_bytes;
-    }};
 
     size_t limit = 1000000;
     size_t cache_max = 10000000;
@@ -8938,17 +9044,16 @@ TEST_F(BlockFileCacheTest, evict_in_advance) {
     ASSERT_EQ(cache.get_stats_unsafe()["index_queue_curr_size"], 0);
     ASSERT_EQ(cache.get_stats_unsafe()["normal_queue_curr_size"], cache_max);
 
-    config::file_cache_evict_in_advance_batch_bytes = 200000;     // evict 2 200000 blocks
-    config::enable_evict_file_cache_in_advance = true;            // enable evict in advance
-    std::this_thread::sleep_for(std::chrono::milliseconds(2000)); // wait for clear
-    ASSERT_EQ(cache.get_stats_unsafe()["disposable_queue_curr_size"], 0);
-    ASSERT_EQ(cache.get_stats_unsafe()["ttl_queue_curr_size"], 0);
-    ASSERT_EQ(cache.get_stats_unsafe()["index_queue_curr_size"], 0);
-    ASSERT_LE(cache.get_stats_unsafe()["normal_queue_curr_size"], cache_max - 400000);
-
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
+    test::set_config(config::file_cache_evict_in_advance_batch_bytes,
+                     200000);                                           // evict 2 200000 blocks
+    test::set_config(config::enable_evict_file_cache_in_advance, true); // enable evict in advance
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));       // wait for clear
+    std::lock_guard lock(cache._mutex);
+    const auto stats = cache.get_stats_unsafe();
+    ASSERT_EQ(stats.at("disposable_queue_curr_size"), 0);
+    ASSERT_EQ(stats.at("ttl_queue_curr_size"), 0);
+    ASSERT_EQ(stats.at("index_queue_curr_size"), 0);
+    ASSERT_LE(stats.at("normal_queue_curr_size"), cache_max - 400000);
 }
 
 TEST_F(BlockFileCacheTest, evict_in_advance_skip_warmup_blocks) {
@@ -8970,11 +9075,7 @@ TEST_F(BlockFileCacheTest, evict_in_advance_skip_warmup_blocks) {
     settings.max_file_block_size = 100000;
     settings.max_query_cache_size = 30;
 
-    const auto origin_enable = config::enable_evict_file_cache_in_advance;
-    const auto origin_batch = config::file_cache_evict_in_advance_batch_bytes;
     Defer defer {[&]() {
-        config::enable_evict_file_cache_in_advance = origin_enable;
-        config::file_cache_evict_in_advance_batch_bytes = origin_batch;
         if (fs::exists(cache_base_path)) {
             fs::remove_all(cache_base_path);
         }
@@ -8985,8 +9086,8 @@ TEST_F(BlockFileCacheTest, evict_in_advance_skip_warmup_blocks) {
     wait_until_cache_ready(cache);
 
     cache._need_evict_cache_in_advance = true;
-    config::enable_evict_file_cache_in_advance = true;
-    config::file_cache_evict_in_advance_batch_bytes = 100000;
+    test::set_config(config::enable_evict_file_cache_in_advance, true);
+    test::set_config(config::file_cache_evict_in_advance_batch_bytes, 100000);
 
     io::CacheContext context;
     ReadStatistics rstats;
@@ -9047,8 +9148,8 @@ TEST_F(BlockFileCacheTest, test_check_need_evict_cache_in_advance) {
         ASSERT_FALSE(cache._need_evict_cache_in_advance.load());
 
         // condition1 space usage rate exceed threshold
-        config::file_cache_enter_need_evict_cache_in_advance_percent = 70;
-        config::file_cache_exit_need_evict_cache_in_advance_percent = 65;
+        test::set_config(config::file_cache_enter_need_evict_cache_in_advance_percent, 70);
+        test::set_config(config::file_cache_exit_need_evict_cache_in_advance_percent, 65);
 
         SyncPoint::get_instance()->set_call_back(
                 "BlockFileCache::disk_used_percentage:1", [](std::vector<std::any>&& values) {
@@ -9110,9 +9211,11 @@ TEST_F(BlockFileCacheTest, test_check_need_evict_cache_in_advance) {
     {
         io::BlockFileCache cache(cache_base_path, settings);
 
-        // set wrong config value
-        config::file_cache_enter_need_evict_cache_in_advance_percent = 70;
-        config::file_cache_exit_need_evict_cache_in_advance_percent = 75;
+        // set wrong config value: the cache puts both back to 78 and 75
+        test::set_config(config::file_cache_enter_need_evict_cache_in_advance_percent, 70);
+        test::set_config(config::file_cache_exit_need_evict_cache_in_advance_percent, 75);
+        test::expect_config_change(config::file_cache_enter_need_evict_cache_in_advance_percent);
+        test::expect_config_change(config::file_cache_exit_need_evict_cache_in_advance_percent);
 
         cache.check_need_evict_cache_in_advance();
 
@@ -9122,6 +9225,13 @@ TEST_F(BlockFileCacheTest, test_check_need_evict_cache_in_advance) {
     }
 
     fs::remove_all(cache_base_path);
+}
+
+// Disk usage conditions that trigger need_evict_cache_in_advance, and no GC at all.
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
+    config::file_cache_enter_need_evict_cache_in_advance_percent = 70;
+    config::file_cache_exit_need_evict_cache_in_advance_percent = 65;
+    config::file_cache_background_gc_interval_ms = 10000000;
 }
 
 TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
@@ -9144,15 +9254,6 @@ TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
     settings.capacity = 10000000;
     settings.max_file_block_size = 100000;
     settings.max_query_cache_size = 30;
-
-    // Setup disk usage conditions to trigger need_evict_cache_in_advance
-    int64_t origin_enter = config::file_cache_enter_need_evict_cache_in_advance_percent;
-    int64_t origin_exit = config::file_cache_exit_need_evict_cache_in_advance_percent;
-    int64_t origin_threshold = config::file_cache_evict_in_advance_recycle_keys_num_threshold;
-    int64_t origin_gc_interval_ms = config::file_cache_background_gc_interval_ms;
-    config::file_cache_enter_need_evict_cache_in_advance_percent = 70;
-    config::file_cache_exit_need_evict_cache_in_advance_percent = 65;
-    config::file_cache_background_gc_interval_ms = 10000000; // no gc at all
 
     SyncPoint::get_instance()->set_call_back(
             "BlockFileCache::disk_used_percentage:1", [](std::vector<std::any>&& values) {
@@ -9178,7 +9279,7 @@ TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
     ASSERT_TRUE(cache._need_evict_cache_in_advance.load());
 
     // Set recycle keys threshold and fill with enough keys
-    config::file_cache_evict_in_advance_recycle_keys_num_threshold = 10;
+    test::set_config(config::file_cache_evict_in_advance_recycle_keys_num_threshold, 10);
     for (int i = 0; i < 15; i++) {
         io::FileCacheKey key;
         key.hash = io::BlockFileCache::hash("key" + std::to_string(i));
@@ -9223,17 +9324,6 @@ TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
     SyncPoint::get_instance()->disable_processing();
     SyncPoint::get_instance()->clear_all_call_backs();
     // fs::remove_all(cache_base_path);
-    config::file_cache_enter_need_evict_cache_in_advance_percent = origin_enter;
-    config::file_cache_exit_need_evict_cache_in_advance_percent = origin_exit;
-    config::file_cache_evict_in_advance_recycle_keys_num_threshold = origin_threshold;
-    // Restore the GC interval so subsequent tests don't inherit the
-    // "no gc at all" value (10000000ms): a stale value here makes
-    // ~BlockFileCache wait close to ~3 hours on a benign destructor race
-    // (see block_file_cache.cpp:run_background_gc and the wait_for without
-    // predicate). Restoring here keeps the latent race harmless for other
-    // tests; the underlying race in the production wait_for should still be
-    // fixed independently.
-    config::file_cache_background_gc_interval_ms = origin_gc_interval_ms;
 }
 
 TEST_F(BlockFileCacheTest, validate_get_or_set_crash) {
@@ -9348,10 +9438,12 @@ TEST_F(BlockFileCacheTest, validate_get_or_set_crash) {
 
 extern bvar::Adder<uint64_t> g_skip_local_cache_io_sum_bytes;
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
+    config::enable_reader_dryrun_when_download_file_cache = true;
+}
+
 TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
     std::string cache_base_path = caches_dir / "reader_dryrun_when_download_file_cache" / "";
-    bool org = config::enable_reader_dryrun_when_download_file_cache;
-    config::enable_reader_dryrun_when_download_file_cache = true;
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -9394,6 +9486,8 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
     EXPECT_EQ(local_reader->size(), reader.size());
     EXPECT_FALSE(reader.closed());
     EXPECT_EQ(local_reader->path().native(), reader.get_remote_reader()->path().native());
+    // The counter is process-wide: check what these reads add to it.
+    const uint64_t skip_local_cache_io_bytes_before = g_skip_local_cache_io_sum_bytes.get_value();
     {
         std::string buffer;
         buffer.resize(64_kb);
@@ -9425,7 +9519,8 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
         EXPECT_TRUE(std::all_of(buffer.begin(), buffer.end(), [](char c) { return c == '\0'; }));
         reporter.update(&stats);
     }
-    EXPECT_EQ(g_skip_local_cache_io_sum_bytes.get_value(), 65536);
+    EXPECT_EQ(g_skip_local_cache_io_sum_bytes.get_value() - skip_local_cache_io_bytes_before,
+              65536);
 
     EXPECT_TRUE(reader.close().ok());
     EXPECT_TRUE(reader.closed());
@@ -9436,7 +9531,6 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
     FileCacheFactory::instance()->_caches.clear();
     FileCacheFactory::instance()->_path_to_cache.clear();
     FileCacheFactory::instance()->_capacity = 0;
-    config::enable_reader_dryrun_when_download_file_cache = org;
 }
 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_tablet_id_guard) {
@@ -9506,8 +9600,8 @@ void copy_dir(const fs::path& sourceDir, const fs::path& destinationDir) {
 //TODO(zhengyu): add v2 -> v3 upgrade test
 TEST_F(BlockFileCacheTest, DISABLE_test_upgrade_cache_dir_version) {
     GTEST_SKIP();
-    config::enable_evict_file_cache_in_advance = false;
-    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
+    test::set_config(config::enable_evict_file_cache_in_advance, false);
+    test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 99);
 
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -9545,7 +9639,7 @@ TEST_F(BlockFileCacheTest, DISABLE_test_upgrade_cache_dir_version) {
     // context.expiration_time = 120;
     LOG(INFO) << "start from empty";
     auto key1 = io::BlockFileCache::hash("key1");
-    config::ignore_file_cache_dir_upgrade_failure = true;
+    test::set_config(config::ignore_file_cache_dir_upgrade_failure, true);
     { // the 1st cache initialize
         io::BlockFileCache cache(cache_base_path, settings);
         ASSERT_TRUE(cache.initialize());
@@ -9664,7 +9758,7 @@ TEST_F(BlockFileCacheTest, DISABLE_test_upgrade_cache_dir_version) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     move_dir_to_version1(cache_base_path);
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    config::ignore_file_cache_dir_upgrade_failure = false;
+    test::set_config(config::ignore_file_cache_dir_upgrade_failure, false);
     LOG(INFO) << "error injected upgrade without ignore";
     { // set ignore_file_cache_dir_upgrade_failure = false, inject failure and try the 5th cache initialize
         io::BlockFileCache cache(cache_base_path, settings);
@@ -9676,7 +9770,7 @@ TEST_F(BlockFileCacheTest, DISABLE_test_upgrade_cache_dir_version) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     move_dir_to_version1(cache_base_path);
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    config::ignore_file_cache_dir_upgrade_failure = true;
+    test::set_config(config::ignore_file_cache_dir_upgrade_failure, true);
     sp->set_call_back("FSFileCacheStorage::collect_directory_entries", [](auto&& args) {
         throw doris::Exception(
                 Status::InternalError("Inject exception to collect_directory_entries"));
@@ -9718,7 +9812,7 @@ TEST_F(BlockFileCacheTest, DISABLE_test_upgrade_cache_dir_version) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     move_dir_to_version1(cache_base_path);
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    config::ignore_file_cache_dir_upgrade_failure = true;
+    test::set_config(config::ignore_file_cache_dir_upgrade_failure, true);
     {
         io::BlockFileCache cache(cache_base_path, settings);
         ASSERT_TRUE(cache.initialize());
@@ -9762,7 +9856,7 @@ TEST_F(BlockFileCacheTest, DISABLE_test_upgrade_cache_dir_version) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     move_dir_to_version1(cache_base_path);
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    config::ignore_file_cache_dir_upgrade_failure = true;
+    test::set_config(config::ignore_file_cache_dir_upgrade_failure, true);
     {
         io::BlockFileCache cache(cache_base_path, settings);
         ASSERT_TRUE(cache.initialize());
@@ -9812,7 +9906,7 @@ TEST_F(BlockFileCacheTest, DISABLE_test_upgrade_cache_dir_version) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
     move_dir_to_version1(cache_base_path);
     std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-    config::ignore_file_cache_dir_upgrade_failure = true;
+    test::set_config(config::ignore_file_cache_dir_upgrade_failure, true);
     {
         io::BlockFileCache cache(cache_base_path, settings);
         ASSERT_TRUE(cache.initialize());
@@ -9842,9 +9936,12 @@ TEST_F(BlockFileCacheTest, DISABLE_test_upgrade_cache_dir_version) {
     }
 }
 
-TEST_F(BlockFileCacheTest, cached_remote_file_reader_ttl_index) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, cached_remote_file_reader_ttl_index) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
+}
+
+TEST_F(BlockFileCacheTest, cached_remote_file_reader_ttl_index) {
     std::string cache_base_path = caches_dir / "cached_remote_file_reader_ttl_index" / "";
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -10084,7 +10181,7 @@ TEST_F(BlockFileCacheTest, test_reset_capacity) {
 
 TEST_F(BlockFileCacheTest, DISABLE_cached_remote_file_reader_direct_read_and_evict_cache) {
     GTEST_SKIP();
-    config::enable_read_cache_file_directly = true;
+    test::set_config(config::enable_read_cache_file_directly, true);
     std::string cache_base_path = caches_dir / "cache_direct_read" / "";
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -10166,6 +10263,12 @@ extern bvar::Adder<uint64_t> g_read_cache_direct_whole_bytes;
 extern bvar::Adder<uint64_t> g_read_cache_direct_partial_bytes;
 extern bvar::Adder<uint64_t> g_read_cache_indirect_bytes;
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, cached_remote_file_reader_direct_read_bytes_check) {
+    config::enable_evict_file_cache_in_advance = false;
+    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
+    config::enable_read_cache_file_directly = true;
+}
+
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_bytes_check) {
     std::string cache_base_path = caches_dir / "cache_direct_read_bytes_check" / "";
     uint64_t org_g_read_cache_direct_whole_num = g_read_cache_direct_whole_num.get_value();
@@ -10174,13 +10277,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_bytes_check) {
     uint64_t org_g_read_cache_indirect_num = g_read_cache_indirect_num.get_value();
     uint64_t org_g_read_cache_direct_partial_bytes = g_read_cache_direct_partial_bytes.get_value();
     uint64_t org_g_read_cache_indirect_bytes = g_read_cache_indirect_bytes.get_value();
-    config::enable_evict_file_cache_in_advance = false;
-    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
 
-    bool origin_enable_direct_read = config::enable_read_cache_file_directly;
-    config::enable_read_cache_file_directly = true;
-    Defer reset_direct_read {
-            [&] { config::enable_read_cache_file_directly = origin_enable_direct_read; }};
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -10395,11 +10492,12 @@ TEST_F(BlockFileCacheTest, set_downloaded_empty_block_branch) {
     ASSERT_EQ(block.get_downloader(), 0);
 }
 
-TEST_F(BlockFileCacheTest, cached_remote_file_reader_try_read_from_cached_files_directly_full_hit) {
-    const bool old_enable_direct = config::enable_read_cache_file_directly;
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  cached_remote_file_reader_try_read_from_cached_files_directly_full_hit) {
     config::enable_read_cache_file_directly = false;
-    Defer restore {[&]() { config::enable_read_cache_file_directly = old_enable_direct; }};
+}
 
+TEST_F(BlockFileCacheTest, cached_remote_file_reader_try_read_from_cached_files_directly_full_hit) {
     const std::string content = "abcdefghijklmnop";
     const fs::path file_path =
             create_cached_remote_reader_test_file("cached_remote_reader_direct_full_hit", content);
@@ -10435,7 +10533,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_try_read_from_cached_files_
     auto blocks = fromHolder(holder);
     ASSERT_EQ(blocks.size(), 2);
 
-    config::enable_read_cache_file_directly = true;
+    test::set_config(config::enable_read_cache_file_directly, true);
     for (auto& block : blocks) {
         append_cached_remote_reader_block(block, content);
         reader._insert_file_reader(block);
@@ -10455,12 +10553,14 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_try_read_from_cached_files_
     EXPECT_TRUE(read_stats.hit_cache);
 }
 
+DORIS_TEST_CONFIG(
+        BlockFileCacheTest,
+        cached_remote_file_reader_try_read_from_cached_files_directly_partial_and_dryrun) {
+    config::enable_read_cache_file_directly = false;
+}
+
 TEST_F(BlockFileCacheTest,
        cached_remote_file_reader_try_read_from_cached_files_directly_partial_and_dryrun) {
-    const bool old_enable_direct = config::enable_read_cache_file_directly;
-    config::enable_read_cache_file_directly = false;
-    Defer restore {[&]() { config::enable_read_cache_file_directly = old_enable_direct; }};
-
     const std::string content = "abcdefghijklmnop";
     const fs::path file_path = create_cached_remote_reader_test_file(
             "cached_remote_reader_direct_partial_and_dryrun", content);
@@ -10501,7 +10601,7 @@ TEST_F(BlockFileCacheTest,
     auto second_blocks = fromHolder(second_holder);
     ASSERT_EQ(second_blocks.size(), 1);
 
-    config::enable_read_cache_file_directly = true;
+    test::set_config(config::enable_read_cache_file_directly, true);
     append_cached_remote_reader_block(first_blocks[0], content);
     append_cached_remote_reader_block(second_blocks[0], content);
     reader._insert_file_reader(first_blocks[0]);
@@ -10567,11 +10667,12 @@ void expect_first_two_blocks_releasable(io::BlockFileCache* cache, const UInt128
 // Several readers of one segment file, such as the one in SegmentCache and a temporary one that
 // bypasses it, know about the same downloaded blocks. None of them may keep those blocks busy, or
 // a sync clear can only mark the blocks deleting and they stay on disk while any reader lives.
-TEST_F(BlockFileCacheTest, cached_remote_file_readers_of_same_file_do_not_keep_blocks_busy) {
-    const bool old_enable_direct = config::enable_read_cache_file_directly;
+DORIS_TEST_CONFIG(BlockFileCacheTest,
+                  cached_remote_file_readers_of_same_file_do_not_keep_blocks_busy) {
     config::enable_read_cache_file_directly = true;
-    Defer restore {[&]() { config::enable_read_cache_file_directly = old_enable_direct; }};
+}
 
+TEST_F(BlockFileCacheTest, cached_remote_file_readers_of_same_file_do_not_keep_blocks_busy) {
     const std::string content = "abcdefghijklmnop";
     const fs::path file_path =
             create_cached_remote_reader_test_file("cached_remote_readers_not_busy", content);
@@ -10780,9 +10881,7 @@ TEST_F(BlockFileCacheTest, file_block_append_iobuf_bypasses_appendv_for_fs_cache
         DebugPoints::instance()->clear();
     }};
 
-    const bool old_enable_debug_points = config::enable_debug_points;
-    Defer restore_debug_points {[&]() { config::enable_debug_points = old_enable_debug_points; }};
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
 
     auto* cache =
             create_cached_remote_reader_test_cache(cache_path, kCachedRemoteReaderTinyBlockSize);

@@ -80,7 +80,10 @@ struct EngineOptions {
     // list paths that tablet will be put into.
     std::vector<StorePath> store_paths;
     std::set<std::string> broken_paths;
-    // BE's UUID. It will be reset every time BE restarts.
-    UniqueId backend_uid {0, 0};
+    // BE's UUID, which rowset ids are generated from. It changes every time BE restarts, and each
+    // engine built from default options gets its own: the segment cache and the page cache, keyed
+    // on rowset ids and on the file names made from them, outlive an engine (a unit test process
+    // builds one engine per case).
+    UniqueId backend_uid = UniqueId::gen_uid();
 };
 } // namespace doris

@@ -192,7 +192,7 @@ void write_small_file_to_cache_async(const std::string& small_file_path, const S
     std::string data_copy(data.data, data.size);
     size_t data_size = data.size;
 
-    auto* thread_pool = ExecEnv::GetInstance()->s3_file_upload_thread_pool();
+    auto* thread_pool = ExecEnv::GetInstance()->obj_storage_upload_thread_pool();
     if (thread_pool == nullptr) {
         // Fallback to sync write if thread pool not available
         do_write_to_file_cache(small_file_path, data_copy, tablet_id, expiration_time);
@@ -610,16 +610,10 @@ void PackedFileManager::record_packed_file_metrics(const PackedFileContext& pack
     g_packed_file_total_small_file_count
             << static_cast<int64_t>(packed_file.slice_locations.size());
     g_packed_file_total_size_bytes << packed_file.total_size;
+    // The bvar collector samples these recorders on its one-second schedule.
     g_packed_file_small_file_num_recorder
             << static_cast<int64_t>(packed_file.slice_locations.size());
     g_packed_file_file_size_recorder << packed_file.total_size;
-    // Flush samplers immediately so the window bvar reflects the latest packed file.
-    if (auto* sampler = g_packed_file_small_file_num_recorder.get_sampler()) {
-        sampler->take_sample();
-    }
-    if (auto* sampler = g_packed_file_file_size_recorder.get_sampler()) {
-        sampler->take_sample();
-    }
 }
 
 void PackedFileManager::background_manager() {
@@ -989,29 +983,10 @@ void reset_adder(bvar::Adder<int64_t>& adder) {
 } // namespace
 
 void PackedFileManager::reset_packed_file_bvars_for_test() const {
+    // Keep the cumulative recorders monotonic for the rolling-window subtraction.
     reset_adder(g_packed_file_total_count);
     reset_adder(g_packed_file_total_small_file_count);
     reset_adder(g_packed_file_total_size_bytes);
-    g_packed_file_small_file_num_recorder.reset();
-    g_packed_file_file_size_recorder.reset();
-    g_packed_file_active_to_ready_ms_recorder.reset();
-    g_packed_file_ready_to_upload_ms_recorder.reset();
-    g_packed_file_uploading_to_uploaded_ms_recorder.reset();
-    if (auto* sampler = g_packed_file_small_file_num_recorder.get_sampler()) {
-        sampler->take_sample();
-    }
-    if (auto* sampler = g_packed_file_file_size_recorder.get_sampler()) {
-        sampler->take_sample();
-    }
-    if (auto* sampler = g_packed_file_active_to_ready_ms_recorder.get_sampler()) {
-        sampler->take_sample();
-    }
-    if (auto* sampler = g_packed_file_ready_to_upload_ms_recorder.get_sampler()) {
-        sampler->take_sample();
-    }
-    if (auto* sampler = g_packed_file_uploading_to_uploaded_ms_recorder.get_sampler()) {
-        sampler->take_sample();
-    }
 }
 
 int64_t PackedFileManager::packed_file_total_count_for_test() const {
@@ -1026,12 +1001,11 @@ int64_t PackedFileManager::packed_file_total_size_bytes_for_test() const {
     return g_packed_file_total_size_bytes.get_value();
 }
 
-double PackedFileManager::packed_file_avg_small_file_num_for_test() const {
-    return g_packed_file_avg_small_file_num.get_value().get_average_double();
-}
-
-double PackedFileManager::packed_file_avg_file_size_for_test() const {
-    return g_packed_file_avg_file_size_bytes.get_value().get_average_double();
+PackedFileManager::PackedFileMetricSamples PackedFileManager::packed_file_metric_samples_for_test()
+        const {
+    const auto small_files = g_packed_file_small_file_num_recorder.get_value();
+    const auto sizes = g_packed_file_file_size_recorder.get_value();
+    return {small_files.sum, small_files.num, sizes.sum, sizes.num};
 }
 
 void PackedFileManager::record_packed_file_metrics_for_test(

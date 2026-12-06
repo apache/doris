@@ -31,6 +31,7 @@
 #include "storage/partial_update_info.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -476,12 +477,10 @@ protected:
         _saved_cache = ExecEnv::GetInstance()->get_row_cache();
         _cache = new RowCache(1024 * 1024, 1);
         ExecEnv::GetInstance()->_row_cache = _cache;
-        _saved_disable_row_cache = config::disable_storage_row_cache;
-        config::disable_storage_row_cache = false;
+        test::set_config(config::disable_storage_row_cache, false);
     }
 
     void TearDown() override {
-        config::disable_storage_row_cache = _saved_disable_row_cache;
         ExecEnv::GetInstance()->_row_cache = _saved_cache;
         delete _cache;
         KeyProbeTest::TearDown();
@@ -518,7 +517,6 @@ protected:
 
     RowCache* _cache = nullptr;
     RowCache* _saved_cache = nullptr;
-    bool _saved_disable_row_cache = false;
 };
 
 TEST_F(RowCacheProbeTest, InvalidatesTheSeqlessKeyAndReturnsTheSuffixedKey) {

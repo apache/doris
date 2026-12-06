@@ -212,8 +212,7 @@ Status validate_physical_annotation(const NativeFieldSchema& field) {
                            "FLOAT16");
         }
         if (logical.__isset.GEOMETRY || logical.__isset.GEOGRAPHY) {
-            // Geospatial WKB has no Doris logical mapping here; keep its BYTE_ARRAY payload raw so
-            // reader validation preserves the physical fallback chosen by native schema inference.
+            // Both typed spatial scans and Hive's raw-byte view use the same physical carrier.
             return require(field.physical_type == tparquet::Type::BYTE_ARRAY, "geospatial");
         }
         if (logical.__isset.UNKNOWN) {
@@ -684,9 +683,6 @@ Status ColumnReader::_create_scalar_reader(const ColumnReaderCreateContext& cont
     }
     std::shared_ptr<ParquetColumnCrypto> crypto;
     if (context.file_crypto != nullptr) {
-        if (offset_index != nullptr) {
-            return Status::NotSupported("File encryption [INDEX_READ_UNAVAILABLE]");
-        }
         RETURN_IF_ERROR(context.file_crypto->column_crypto(chunk, context.row_group_ordinal,
                                                            physical_index, &crypto));
     }
