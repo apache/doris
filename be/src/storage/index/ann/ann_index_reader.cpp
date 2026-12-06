@@ -22,6 +22,7 @@
 #include <memory>
 #include <utility>
 
+#include "common/cast_set.h"
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/metrics/doris_metrics.h"
@@ -131,7 +132,6 @@ Status AnnIndexReader::query(io::IOContext* io_ctx, AnnTopNParam* param, AnnInde
         SCOPED_TIMER(&(stats->search_costs_ns));
         DCHECK(_vector_index != nullptr);
         const float* query_vec = param->query_value;
-        const int limit = static_cast<int>(param->limit);
         IndexSearchResult index_search_result;
 
         {
@@ -162,6 +162,13 @@ Status AnnIndexReader::query(io::IOContext* io_ctx, AnnTopNParam* param, AnnInde
             }
 
             if (!cache_hit) {
+                // SQL LIMIT is wider than FAISS k. Bound it before narrowing or allocating:
+                // a segment cannot return more candidates than it has indexed vectors.
+                // Keep param->limit unchanged because it is part of the result-cache key.
+                const auto candidate_limit = std::min<size_t>(
+                        {param->limit, param->roaring->cardinality(),
+                         cast_set<size_t>(_vector_index->get_num_rows_in_index())});
+                const auto limit = cast_set<int>(candidate_limit);
                 if (_index_type == AnnIndexType::HNSW) {
                     HNSWSearchParameters hnsw_search_params;
                     hnsw_search_params.roaring = param->roaring;

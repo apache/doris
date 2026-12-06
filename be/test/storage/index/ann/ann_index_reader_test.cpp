@@ -127,6 +127,70 @@ protected:
 
     void TearDown() override { VectorSearchTest::TearDown(); }
 
+    static void expect_topn_result(const segment_v2::AnnTopNParam& param, size_t limit,
+                                   const std::vector<uint64_t>& expected) {
+        EXPECT_EQ(limit, param.limit); // Preserve the original result-cache key.
+        ASSERT_NE(param.row_ids, nullptr);
+        ASSERT_NE(param.distance, nullptr);
+        ASSERT_EQ(expected, *param.row_ids);
+        ASSERT_EQ(expected.size(), param.roaring->cardinality());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_TRUE(param.roaring->contains(expected[i]));
+            EXPECT_FLOAT_EQ((expected[i] - 1) / 3.0F, param.distance[i]);
+        }
+    }
+
+    void check_topn_limit(size_t limit, bool filtered, bool empty_index = false) {
+        using namespace segment_v2;
+        for (const std::string type : {"hnsw", "ivf", "ivf_on_disk"}) {
+            SCOPED_TRACE(type);
+            SCOPED_TRACE(limit);
+            SCOPED_TRACE(filtered);
+            FaissBuildParameter build;
+            build.dim = 2;
+            build.max_degree = 16;
+            build.ivf_nlist = 1;
+            build.index_type = FaissBuildParameter::string_to_index_type(type);
+            auto index = std::make_unique<FaissVectorIndex>();
+            index->build(build);
+            // Physical row IDs may be sparse because empty vectors are not indexed.
+            const float vectors[] = {0, 0, 1, 0, 2, 0};
+            const Int64 ids[] = {1, 4, 7};
+            if (!empty_index) {
+                ASSERT_TRUE(index->train(3, vectors).ok());
+                ASSERT_TRUE(index->add_with_ids(3, vectors, ids).ok());
+            }
+            AnnIndexReader reader(_tablet_index.get(), _mock_index_file_reader);
+            reader._vector_index = std::move(index);
+            reader._index_type = string_to_ann_index_type(type);
+            roaring::Roaring candidates;
+            if (filtered) {
+                candidates.add(1);
+                candidates.add(7);
+            } else {
+                candidates.addRange(0, 8);
+            }
+            const float query[] = {0, 0};
+            AnnTopNParam param {.query_value = query,
+                                .query_value_size = 2,
+                                .limit = limit,
+                                .roaring = &candidates,
+                                .rows_of_segment = 8,
+                                .enable_result_cache = false};
+            AnnIndexStats stats;
+            ASSERT_TRUE(reader.query(nullptr, &param, &stats).ok());
+            std::vector<uint64_t> expected = {1, 4, 7};
+            if (empty_index) {
+                expected.clear();
+            } else if (limit == 1) {
+                expected = {1};
+            } else if (filtered) {
+                expected = {1, 7};
+            }
+            expect_topn_result(param, limit, expected);
+        }
+    }
+
     std::map<std::string, std::string> _properties;
     std::unique_ptr<TabletIndex> _tablet_index;
     std::shared_ptr<MockIndexFileReader> _mock_index_file_reader;
@@ -134,6 +198,19 @@ protected:
 
 DORIS_TEST_SUITE_CONFIG(AnnIndexReaderTest) {
     doris::declare_vector_search_test_config();
+}
+TEST_F(AnnIndexReaderTest, LargeTopNLimitDoesNotWrap) {
+    // Safe on the old implementation: 2^32 + 1 narrows to 1, not a huge allocation.
+    check_topn_limit(4294967297ULL, false);
+}
+
+TEST_F(AnnIndexReaderTest, TopNLimitBoundaries) {
+    for (size_t limit : {1ULL, 2147483647ULL, 2147483648ULL, 4294967296ULL, 4294967297ULL,
+                         9223372036854775807ULL}) {
+        check_topn_limit(limit, false);
+        check_topn_limit(limit, true);
+        check_topn_limit(limit, false, true);
+    }
 }
 
 TEST_F(AnnIndexReaderTest, AllEmptyRangeResultsRespectDistanceContract) {
