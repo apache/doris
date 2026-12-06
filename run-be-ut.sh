@@ -139,6 +139,7 @@ Usage: $0 <options>
 
   Environment:
     ENABLE_BE_UT_PCH          Set to ON to build doris_be_test with a private Clang PCH (default OFF).
+    ENABLE_BE_UT_UNITY        Set to ON for small directory-local doris_be_test unity batches (default OFF).
     DORIS_BE_UT_EXECUTABLE    Existing test binary to run after the build, for benchmark comparisons.
     DORIS_BE_UT_TEST_TIMEOUT  Parallel runs: kill a test process that starts or ends no test for this
                               many seconds (default 1200) and report the test as timed out.
@@ -303,6 +304,7 @@ echo "Get params:
     CLEAN               -- ${CLEAN}
     ENABLE_PCH          -- ${ENABLE_PCH}
     ENABLE_BE_UT_PCH    -- ${ENABLE_BE_UT_PCH:-OFF}
+    ENABLE_BE_UT_UNITY  -- ${ENABLE_BE_UT_UNITY:-OFF}
     ENABLE_UNITY_BUILD  -- ${ENABLE_UNITY_BUILD:-ON}
     EXTRA_BE_MODULES    -- ${EXTRA_BE_MODULES}
 "
@@ -438,6 +440,7 @@ cmake_args=(
     ${CMAKE_USE_CCACHE_C:+"${CMAKE_USE_CCACHE_C}"}
     -DENABLE_PCH="${ENABLE_PCH}"
     -DENABLE_BE_UT_PCH="${ENABLE_BE_UT_PCH:-OFF}"
+    -DENABLE_BE_UT_UNITY="${ENABLE_BE_UT_UNITY:-OFF}"
     -DENABLE_UNITY_BUILD="${ENABLE_UNITY_BUILD:-ON}"
     -DDORIS_DEV_DEBUG_INFO="${DORIS_DEV_DEBUG_INFO}"
     -DDORIS_JAVA_HOME="${JAVA_HOME}"

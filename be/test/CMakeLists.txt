@@ -48,6 +48,9 @@ file(GLOB_RECURSE UT_FILES CONFIGURE_DEPENDS
 set(PHDR_CACHE_TEST_DSO_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/common/phdr_cache_test_dso.cpp)
 list(REMOVE_ITEM UT_FILES ${PHDR_CACHE_TEST_DSO_SOURCE})
 
+option(ENABLE_BE_UT_UNITY "Enable small directory-local unity batches for doris_be_test" OFF)
+include(unity.cmake)
+
 if (NOT OS_MACOSX)
     add_library(phdr_cache_test_dso SHARED ${PHDR_CACHE_TEST_DSO_SOURCE})
     set_target_properties(phdr_cache_test_dso PROPERTIES
@@ -71,10 +74,8 @@ if (ENABLE_VARIANT_NESTED_GROUP)
     list(APPEND UT_FILES ${VARIANT_NESTED_GROUP_UT_FILES})
 endif()
 
-# Remove all cpp files from vector search (ANN index) subdirectory
-# Since cpp files in vector search subdirs use header files from faiss.
-# The compile check used by doris can not be applied to faiss headers.
-# So vector_search cpp files are compiled in a separate library using different compile options.
+# Remove ANN tests from the main target. They need different compiler flags
+# for the FAISS headers and are compiled by vector_search_test.
 file(GLOB_RECURSE VECTOR_FILES CONFIGURE_DEPENDS storage/index/ann/*.cpp)
 list(REMOVE_ITEM UT_FILES ${VECTOR_FILES})
 
@@ -137,6 +138,10 @@ include_directories(
 add_subdirectory(storage/index/ann)
 
 add_executable(doris_be_test ${UT_FILES})
+set_target_properties(doris_be_test PROPERTIES
+    UNITY_BUILD "${ENABLE_BE_UT_UNITY}"
+    UNITY_BUILD_MODE GROUP
+)
 if (TARGET phdr_cache_test_dso)
     add_dependencies(doris_be_test phdr_cache_test_dso)
 endif()

@@ -69,6 +69,7 @@ ut_state="$(
     BUILD_TYPE=Release
     ENABLE_UNITY_BUILD=ON
     ENABLE_BE_UT_PCH=ON
+    ENABLE_BE_UT_UNITY=ON
     DORIS_DEV_DEBUG_INFO=line-tables
     CMAKE_USE_CCACHE_CXX="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
     # shellcheck source=build-support/compile-bench/bench-lib.sh
@@ -89,6 +90,7 @@ check "ut build type" "$(meta_value "${run_dir}" build_type)" "ASAN"
 check "ut build_dir in meta" "$(meta_value "${run_dir}" build_dir)" "${TMP}/home_ut/be/ut_build_ASAN_compile_bench"
 check "ut unity setting in meta" "$(meta_value "${run_dir}" enable_unity_build)" "ON"
 check "ut PCH setting in meta" "$(meta_value "${run_dir}" enable_be_ut_pch)" "ON"
+check "test unity setting in meta" "$(meta_value "${run_dir}" enable_be_ut_unity)" "ON"
 check "ut debug info in meta" "$(meta_value "${run_dir}" dev_debug_info)" "line-tables"
 
 python3 - "${ROOT}/compile-bench" "${TMP}" <<'PY' || failures=$((failures + 1))
@@ -121,7 +123,7 @@ check("be/test TU groups under its test dir", report.group_keys(test_tu),
       ("be/test/storage", "be/test/storage/segment"))
 check("be/test TU counts as be/test", report.area_of(test_tu), "be/test")
 check("unity tests batch counts as be/test",
-      report.area_of("be/ut_build_ASAN/test/CMakeFiles/doris_be_test.dir/Unity/unity_0_cxx.cxx"),
+      report.area_of("be/ut_build_ASAN/test/CMakeFiles/doris_be_test.dir/Unity/unity_storage.segment_0_cxx.cxx"),
       "be/test")
 check("contrib TU", report.area_of("contrib/apache-orc/c++/test/TestReader.cc"), "contrib")
 check("contrib source generated in the build tree",

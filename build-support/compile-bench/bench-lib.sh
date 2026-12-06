@@ -116,6 +116,7 @@ compile_bench_init() {
         printf 'enable_pch\t%s\n' "${ENABLE_PCH}"
         if [[ "${flavor}" == "be-ut" ]]; then
             printf 'enable_be_ut_pch\t%s\n' "${ENABLE_BE_UT_PCH:-OFF}"
+            printf 'enable_be_ut_unity\t%s\n' "${ENABLE_BE_UT_UNITY:-OFF}"
         fi
         printf 'enable_unity_build\t%s\n' "${ENABLE_UNITY_BUILD:-ON}"
         printf 'dev_debug_info\t%s\n' "${DORIS_DEV_DEBUG_INFO:-full}"

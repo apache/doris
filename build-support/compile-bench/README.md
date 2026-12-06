@@ -48,10 +48,13 @@ the tests:
 ./run-be-ut.sh --compile-bench -j 6
 COMPILE_BENCH_TRACE=ON ./run-be-ut.sh --compile-bench -j 6
 ENABLE_BE_UT_PCH=ON ./run-be-ut.sh --compile-bench -j 6
+ENABLE_BE_UT_UNITY=ON ./run-be-ut.sh --compile-bench -j 6
 ```
 
-The last command measures the Clang PCH for `doris_be_test`. The option defaults
-to `OFF` and is independent of the production `ENABLE_PCH` option.
+`ENABLE_BE_UT_PCH` measures the private Clang PCH for `doris_be_test`.
+`ENABLE_BE_UT_UNITY` combines up to four test sources from the same directory
+into one translation unit. Editing a test in a batch recompiles the batch.
+Both options default to `OFF` and have separate production counterparts.
 
 Results are stored per run in `be/compile-bench-results/<UTC timestamp>/`:
 
