@@ -347,6 +347,8 @@ public class StatementContext implements Closeable {
     private Map<String, String> collectedViewSessionVariables;
     // True while the read locks that lock() took for the collected tables are held.
     private volatile boolean readLocksTaken;
+    // The tables lock() read-locked, by identity. A table read inside an external view after the locks must be one.
+    private final Set<TableIf> readLockedTables = Collections.newSetFromMap(new IdentityHashMap<>());
 
     // save insert into schema to avoid schema changed between two read locks
     private final List<Column> insertTargetSchema = new ArrayList<>();
@@ -1071,22 +1073,23 @@ public class StatementContext implements Closeable {
             default:
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
-        return tables.computeIfAbsent(tableQualifier, k -> {
-            TableIf table = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
-            if (tableFrom == TableFrom.QUERY) {
-                requireCollectedBeforeLocks(k, table);
-            }
-            return table;
-        });
+        TableIf table = tables.computeIfAbsent(
+                tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+        if (tableFrom == TableFrom.QUERY) {
+            requireCollectedBeforeLocks(tableQualifier, table);
+        }
+        return table;
     }
 
     /**
-     * lock() takes the read locks of the tables collected before it. A table that binding first resolves afterwards,
-     * while it expands an external view, was not collected and holds no lock, so it is refused instead of being
-     * planned without its lock. Outside external views later resolutions keep their existing behavior.
+     * lock() takes the read locks of the tables collected before it. A table that binding reads while it expands an
+     * external view after the locks must be one of them. Otherwise it holds no lock, whether binding resolves it for
+     * the first time or finds it cached by an earlier resolution outside external views, so it is refused instead of
+     * being planned without its lock. Outside external views later resolutions keep their existing behavior.
      */
     private void requireCollectedBeforeLocks(List<String> tableQualifier, TableIf table) {
-        if (readLocksTaken && !activeExternalViews.isEmpty() && table.needReadLockWhenPlan()) {
+        if (readLocksTaken && !activeExternalViews.isEmpty() && table.needReadLockWhenPlan()
+                && !readLockedTables.contains(table)) {
             throw new AnalysisException("Cannot read table " + String.join(".", tableQualifier)
                     + " from an external view: it was not collected before the statement took its read locks. This "
                     + "happens when a view outside iceberg.view.dialect-mode reads a dialect-mode view, or when a "
@@ -1759,6 +1762,7 @@ public class StatementContext implements Closeable {
                 close();
                 throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
             }
+            readLockedTables.add(tableIf);
             String fullTableName = tableIf.getNameWithFullQualifiers();
             String resourceName = "tableReadLock(" + fullTableName + ")";
             plannerResources.push(new CloseableResource(
@@ -1771,6 +1775,7 @@ public class StatementContext implements Closeable {
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
         readLocksTaken = false;
+        readLockedTables.clear();
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {
             try {

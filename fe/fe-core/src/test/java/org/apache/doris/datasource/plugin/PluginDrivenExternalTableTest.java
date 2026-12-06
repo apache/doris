@@ -1018,6 +1018,73 @@ public class PluginDrivenExternalTableTest {
     }
 
     @Test
+    public void storedDefinitionReadInsideAnExternalViewIsReadOncePerStatement() {
+        // WHY (review r4816841225): a view of a catalog without SUPPORTS_VIEW_METADATA met inside an external view
+        // is read by the table collection before the read locks and expanded again by binding. Both phases must use
+        // the one definition the collection read, without a second connector read under the locks. Outside an
+        // external view every read still asks the connector, as before. MUTATION: read the connector each time ->
+        // binding sees the replaced definition -> red; share outside expansions too -> the last read is stale -> red.
+        ConnectorViewDefinition first = new ConnectorViewDefinition("SELECT 1", "spark", ImmutableList.of());
+        ConnectorViewDefinition replaced = new ConnectorViewDefinition("SELECT 2", "spark", ImmutableList.of());
+        PluginDrivenExternalTable table = initSchemaViewTable(first, true);
+        ConnectorMetadata metadata = ((PluginDrivenExternalCatalog) table.getCatalog()).getConnector()
+                .getMetadata(null);
+        Mockito.when(metadata.getViewDefinition(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1")))
+                .thenReturn(first, replaced);
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = new StatementContext(context, null);
+        context.setStatementContext(statement);
+        context.setThreadLocalInfo();
+        try {
+            Assertions.assertTrue(statement.enterExternalView("enclosing-view"));
+            Assertions.assertEquals("SELECT 1", table.getViewText(), "the table collection");
+            Assertions.assertEquals("SELECT 1", table.getViewText(), "binding, after the view was replaced");
+            statement.leaveExternalView("enclosing-view");
+            Assertions.assertEquals("SELECT 2", table.getViewText(), "outside an external view");
+        } finally {
+            ConnectContext.remove();
+        }
+        Mockito.verify(metadata, Mockito.times(2))
+                .getViewDefinition(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1"));
+    }
+
+    @Test
+    public void sharedViewSchemaIsReadAnewNotFromTheStatementSnapshot() {
+        // WHY (review r4816841378): initSchema fills the schema cache that every statement shares. A statement that
+        // pinned version 1 of a view before a REFRESH made version 2 current must not publish version 1 there, so the
+        // load reads the view with its own session; the statement keeps its version. MUTATION: take the columns from
+        // getViewMetadata() -> the statement's version 1 -> one column -> red.
+        PluginDrivenExternalTable table = initSchemaViewTable(
+                new ConnectorViewDefinition("SELECT 7", "spark", ImmutableList.of()), true);
+        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) table.getCatalog();
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_VIEW_METADATA)).thenReturn(true);
+        ConnectorMetadata metadata = catalog.getConnector().getMetadata(null);
+        ConnectorColumn a = new ConnectorColumn("a", ConnectorType.of("INT"), "", true, null, true);
+        ConnectorColumn b = new ConnectorColumn("b", ConnectorType.of("INT"), "", true, null, true);
+        Mockito.when(metadata.getViewMetadata(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1")))
+                .thenReturn(viewSnapshot(ImmutableList.of(a)), viewSnapshot(ImmutableList.of(a, b)));
+        ConnectContext context = new ConnectContext();
+        context.setStatementContext(new StatementContext(context, null));
+        context.setThreadLocalInfo();
+        try {
+            Assertions.assertEquals(1, table.getViewMetadata().columns().size(), "the statement pins version 1");
+            Optional<SchemaCacheValue> schema = table.initSchema();
+            Assertions.assertTrue(schema.isPresent());
+            Assertions.assertEquals(ImmutableList.of("a", "b"),
+                    schema.get().getSchema().stream().map(Column::getName).collect(Collectors.toList()));
+            Assertions.assertEquals(1, table.getViewMetadata().columns().size(), "the statement keeps its version");
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    private static ConnectorViewMetadata viewSnapshot(List<ConnectorColumn> columns) {
+        return new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v1", List.of("db1"), columns,
+                List.of(new ConnectorViewMetadata.Representation("sql", "doris", "SELECT 42")), null, null,
+                List.of("db1"), null, Map.of(), List.of("spark"), null, false);
+    }
+
+    @Test
     public void isViewSurfacesResolvedFlagThroughRealInit() {
         // WHY: isView() must run makeSureInitialized (which resolves+caches the flag) and surface it.
         // MUTATION: hard-coding isView() to the base false, or not triggering makeSureInitialized -> the

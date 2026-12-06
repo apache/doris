@@ -17,6 +17,9 @@ wrong
 -- !view_p0_rest_m0_h0_c0_d0_mapped --
 7
 
+-- !view_p0_rest_m0_h0_c0_d0_data --
+11
+
 -- !view_p0_rest_m0_h0_c0_d0_show_create_table --
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
@@ -46,6 +49,9 @@ wrong
 
 -- !view_p0_rest_m0_h0_c0_d1_mapped --
 7
+
+-- !view_p0_rest_m0_h0_c0_d1_data --
+11
 
 -- !view_p0_rest_m0_h0_c0_d1_show_create_table --
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
@@ -77,6 +83,9 @@ wrong
 -- !view_p0_rest_m0_h0_c1_d0_mapped --
 7
 
+-- !view_p0_rest_m0_h0_c1_d0_data --
+11
+
 -- !view_p0_rest_m0_h0_c1_d0_show_create_table --
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
@@ -107,6 +116,9 @@ wrong
 -- !view_p0_rest_m0_h0_c1_d1_mapped --
 7
 
+-- !view_p0_rest_m0_h0_c1_d1_data --
+11
+
 -- !view_p0_rest_m0_h0_c1_d1_show_create_table --
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
@@ -130,6 +142,9 @@ declared_col	int	No	true	\N
 
 -- !view_p0_rest_m1_h0_c0_d0_nested --
 42
+
+-- !view_p0_rest_m1_h0_c0_d0_data --
+12
 
 -- !view_p0_rest_m1_h0_c0_d0_show_create_view --
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
@@ -155,6 +170,9 @@ declared_col	int	No	true	\N
 
 -- !view_p0_rest_m1_h0_c0_d1_nested --
 42
+
+-- !view_p0_rest_m1_h0_c0_d1_data --
+12
 
 -- !view_p0_rest_m1_h0_c0_d1_show_create_view --
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
@@ -187,6 +205,9 @@ declared_col	int	No	true	\N
 -- !view_p0_rest_m1_h0_c1_d0_cross --
 6
 
+-- !view_p0_rest_m1_h0_c1_d0_data --
+12
+
 -- !view_p0_rest_m1_h0_c1_d0_show_create_view --
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
@@ -218,6 +239,9 @@ declared_col	int	No	true	\N
 -- !view_p0_rest_m1_h0_c1_d1_cross --
 6
 
+-- !view_p0_rest_m1_h0_c1_d1_data --
+12
+
 -- !view_p0_rest_m1_h0_c1_d1_show_create_view --
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
@@ -248,6 +272,9 @@ wrong
 
 -- !view_p0_rest_explicit_defaults_mapped --
 7
+
+-- !view_p0_rest_explicit_defaults_data --
+11
 
 -- !view_p0_rest_explicit_defaults_show_create_table --
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
@@ -308,6 +335,12 @@ declared_col	int	No	true	\N
 
 -- !rest_to_legacy --
 9
+
+-- !rest_same_uuid_two_catalogs --
+7
+
+-- !rest_same_uuid_one_catalog --
+7
 
 -- !rest_widened_types --
 6	alice	GOLD	web	42	2024-01-02T03:04:05	1.50	1.5

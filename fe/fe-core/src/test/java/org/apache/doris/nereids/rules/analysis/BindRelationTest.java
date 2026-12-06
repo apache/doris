@@ -345,9 +345,56 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
             // Outside an external view later resolutions keep their behavior.
             Assertions.assertNotNull(locked.getAndCacheTable(List.of("internal", DB1, "t"),
                     StatementContext.TableFrom.QUERY, Optional.empty()));
+            // Review r4816841092: that resolution took no lock either, so an external view that reads the table
+            // afterwards is refused although the statement now has it cached; the order of the reads decides nothing.
+            // MUTATION: check only when the table is not cached -> served from the cache -> red.
+            Assertions.assertTrue(locked.enterExternalView("uncollected-view"));
+            AnalysisException cached = Assertions.assertThrows(AnalysisException.class,
+                    () -> locked.getAndCacheTable(List.of("internal", DB1, "t"), StatementContext.TableFrom.QUERY,
+                            Optional.empty()));
+            Assertions.assertTrue(cached.getMessage().contains("Cannot read table internal.db1.t from an external "
+                    + "view"), cached.getMessage());
+            locked.leaveExternalView("uncollected-view");
         } finally {
             locked.releasePlannerResources();
         }
+    }
+
+    @Test
+    void tablesTheLocksCoverAreReadInsideAnExternalView() {
+        // WHY (review r4816841092): the check asks whether lock() read-locked the table, not whether a query
+        // relation of the same name was collected. A table an MTMV candidate brought into the locks is read-locked,
+        // so an external view may read it. MUTATION: check the collected query relations instead -> refused -> red.
+        StatementContext statement = createStatementCtx("SELECT 1");
+        statement.getAndCacheTable(List.of("internal", DB1, "t"), StatementContext.TableFrom.MTMV, Optional.empty());
+        statement.lock();
+        try {
+            Assertions.assertTrue(statement.enterExternalView("view"));
+            Assertions.assertNotNull(statement.getAndCacheTable(List.of("internal", DB1, "t"),
+                    StatementContext.TableFrom.QUERY, Optional.empty()));
+            statement.leaveExternalView("view");
+        } finally {
+            statement.releasePlannerResources();
+        }
+    }
+
+    @Test
+    void oneVersionedViewReadThroughTwoCatalogsIsTwoExpansions() {
+        // WHY (review r4816841513): a view's body means what the reading catalog maps its names to, so the same
+        // Iceberg view (one UUID) read through two catalogs is two expansions, and only a repeat within one catalog
+        // is a cycle. MUTATION: key a versioned view by its UUID alone -> the second catalog's entry is refused ->
+        // red.
+        ConnectorViewMetadata view = new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v",
+                List.of("lake_db"), List.of(), List.of(new ConnectorViewMetadata.Representation("sql", "doris",
+                        "SELECT 1")), new ConnectorViewMetadata.Version("uuid-1", 2, 0, "file:///v.metadata.json",
+                        Map.of()), null, List.of("lake_db"), null, Map.of(), List.of("spark"), null, false);
+        String inA = BindRelation.connectorViewIdentity(connectorViewTable(view, 1L), view);
+        String inB = BindRelation.connectorViewIdentity(connectorViewTable(view, 2L), view);
+        Assertions.assertEquals(inA, BindRelation.connectorViewIdentity(connectorViewTable(view, 1L), view));
+        StatementContext statement = createStatementCtx("SELECT 1");
+        Assertions.assertTrue(statement.enterExternalView(inA));
+        Assertions.assertTrue(statement.enterExternalView(inB), "the same view through another catalog");
+        Assertions.assertFalse(statement.enterExternalView(inA), "the same view through the same catalog");
     }
 
     @Test
@@ -472,8 +519,13 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
     }
 
     private static PluginDrivenExternalTable connectorViewTable(ConnectorViewMetadata view) {
+        return connectorViewTable(view, 0L);
+    }
+
+    private static PluginDrivenExternalTable connectorViewTable(ConnectorViewMetadata view, long catalogId) {
         PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
         Mockito.when(catalog.getName()).thenReturn("lake");
+        Mockito.when(catalog.getId()).thenReturn(catalogId);
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.getCatalog()).thenReturn(catalog);
         Mockito.when(table.getRemoteDbName()).thenReturn("lake_db");

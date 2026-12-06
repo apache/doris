@@ -1121,9 +1121,14 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> new NereidsParser().parseSingle(sql));
     }
 
-    /** Identifies a view on the current expansion path: its UUID when it is versioned, otherwise its name. */
+    /**
+     * Identifies a view on the current expansion path: the Doris catalog and the view's UUID when it is versioned,
+     * otherwise its qualified name. A body's names mean what the reading catalog maps them to, so one Iceberg view
+     * read through two catalogs is two expansions; a real cycle still repeats a catalog and a view.
+     */
     static String connectorViewIdentity(PluginDrivenExternalTable table, ConnectorViewMetadata view) {
-        return view.version() == null ? qualifiedConnectorViewName(table) : view.version().uuid();
+        return view.version() == null ? qualifiedConnectorViewName(table)
+                : table.getCatalog().getId() + "/" + view.version().uuid();
     }
 
     static String qualifiedConnectorViewName(PluginDrivenExternalTable table) {

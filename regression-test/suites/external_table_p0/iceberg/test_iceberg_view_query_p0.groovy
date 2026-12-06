@@ -202,10 +202,21 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
     restView("dialect_cross_in", [sqlRepresentation("doris",
             "SELECT k FROM (SELECT CAST(6 AS INT) AS k) t WHERE k IN (SELECT k FROM ${internalTbl})")],
             [schema: schemaOf("k")])
+    // An Iceberg table of the view's namespace, named without a qualifier. The Spark SQL and the Doris SQL read
+    // different partitions, so the result shows which one ran.
+    restView("dialect_data", [sqlRepresentation("spark", "SELECT k FROM view_p0_data WHERE p = 1"),
+                              sqlRepresentation("doris", "SELECT k FROM view_p0_data WHERE p = 2")],
+            [schema: [type: "struct", "schema-id": 0, fields: [[id: 1, name: "k", required: false, type: "int"]]]])
 
     String restProps = """'type' = 'iceberg', 'iceberg.catalog.type' = 'rest', 'uri' = '${restUri}',
             's3.access_key' = 'admin', 's3.secret_key' = 'password',
             's3.endpoint' = 'http://${host}:${minioPort}', 's3.region' = 'us-east-1'"""
+    // The table dialect_data reads, written through a catalog with the default properties.
+    sql "DROP CATALOG IF EXISTS view_p0_rest_writer"
+    sql "CREATE CATALOG view_p0_rest_writer PROPERTIES (${restProps})"
+    sql "DROP TABLE IF EXISTS view_p0_rest_writer.${viewDb}.view_p0_data"
+    sql "CREATE TABLE view_p0_rest_writer.${viewDb}.view_p0_data (k INT, p INT) PARTITION BY LIST (p) ()"
+    sql "INSERT INTO view_p0_rest_writer.${viewDb}.view_p0_data VALUES (11, 1), (12, 2)"
     def restProbes = { String c, Map k ->
         String v = "${c}.${viewDb}"
         probe("${c}_standard", "SELECT * FROM ${v}.dialect_standard", null)
@@ -226,6 +237,7 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
                 k.m && !k.c ? "Missing catalog mapping for spark_cat" : null)
         probe("${c}_cross", "SELECT * FROM ${v}.dialect_cross",
                 !k.m ? "Catalog src_cat does not exist" : (k.c ? null : "Missing catalog mapping for src_cat"))
+        probe("${c}_data", "SELECT * FROM ${v}.dialect_data", null)
         probe("${c}_show_create_view", "SHOW CREATE VIEW ${v}.dialect_standard", k.m ? null : "is not VIEW")
         probe("${c}_show_create_table", "SHOW CREATE TABLE ${v}.dialect_standard", null)
         probe("${c}_spark_only_show_create_table", "SHOW CREATE TABLE ${v}.dialect_spark_only",
@@ -354,6 +366,25 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
             'iceberg.view.catalog-mapping.off_cat' = '${restOff}')"""
     order_qt_rest_to_legacy "SELECT * FROM view_p0_rest_to_legacy.${viewDb}.dialect_to_legacy"
 
+    // One Iceberg view read through two catalogs is two expansions, since its names mean what each catalog maps them
+    // to: in a, its Doris SQL reads the view through b; in b, through the catalog without dialect mode, which runs
+    // the view's Spark SQL. Catalogs that map source to each other still make a cycle.
+    restView("dialect_same_uuid", [sqlRepresentation("spark", "SELECT CAST(7 AS INT) AS k"),
+            sqlRepresentation("doris", "SELECT k FROM source.${viewDb}.dialect_same_uuid")], [schema: schemaOf("k")])
+    def sourceMappedCatalog = { String name, String source ->
+        sql "DROP CATALOG IF EXISTS ${name}"
+        sql """CREATE CATALOG ${name} PROPERTIES (${restProps}, 'iceberg.view.dialect-mode' = 'true',
+                'iceberg.view.catalog-mapping.source' = '${source}')"""
+    }
+    sourceMappedCatalog("view_p0_rest_uuid_a", "view_p0_rest_uuid_b")
+    sourceMappedCatalog("view_p0_rest_uuid_b", restOff)
+    sourceMappedCatalog("view_p0_rest_uuid_c", "view_p0_rest_uuid_d")
+    sourceMappedCatalog("view_p0_rest_uuid_d", "view_p0_rest_uuid_c")
+    order_qt_rest_same_uuid_two_catalogs "SELECT * FROM view_p0_rest_uuid_a.${viewDb}.dialect_same_uuid"
+    order_qt_rest_same_uuid_one_catalog "SELECT * FROM view_p0_rest_uuid_b.${viewDb}.dialect_same_uuid"
+    probe("rest_same_uuid_cycle", "SELECT * FROM view_p0_rest_uuid_c.${viewDb}.dialect_same_uuid",
+            "Circular external view reference")
+
     // Results whose types widen to the declared ones are cast to them; DESC shows the declared types.
     order_qt_rest_widened_types "SELECT * FROM ${restMapped}.${viewDb}.dialect_types"
     order_qt_rest_widened_types_desc "DESC ${restMapped}.${viewDb}.dialect_types"
@@ -385,6 +416,14 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
     restView("legacy_over_dialect", [sqlRepresentation("spark",
             "SELECT k FROM ${restMapped}.${viewDb}.dialect_cross")], [schema: schemaOf("k")])
     probe("rest_legacy_over_dialect", "SELECT * FROM ${restOff}.${viewDb}.legacy_over_dialect",
+            "was not collected before the statement took its read locks")
+    // ... also when the statement has already read that table through a view without dialect mode, which reads it
+    // without the lock as before, whichever of the two comes first.
+    String legacyInternal = "SELECT * FROM ${restOff}.${nestedDb}.legacy_internal"
+    String legacyOverDialect = "SELECT * FROM ${restOff}.${viewDb}.legacy_over_dialect"
+    probe("rest_legacy_then_dialect", "${legacyInternal} UNION ALL ${legacyOverDialect}",
+            "was not collected before the statement took its read locks")
+    probe("rest_dialect_then_legacy", "${legacyOverDialect} UNION ALL ${legacyInternal}",
             "was not collected before the statement took its read locks")
 
     if (!"true".equalsIgnoreCase(config.get("enableHiveTest"))) {
