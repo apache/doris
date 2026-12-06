@@ -1279,8 +1279,14 @@ public class LocalShuffleNodeCoverageTest {
         for (String name : List.of("sum", "avg")) {
             FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
             FunctionCallExpr other = plainAggregateFunction(name);
-            Function builtin = plan.count.getFn();
+            AggregateFunction builtin = Mockito.mock(AggregateFunction.class);
+            Type decimal = ScalarType.createDecimalV3Type(38, 6);
+            Mockito.when(builtin.getBinaryType()).thenReturn(Function.BinaryType.BUILTIN);
+            Mockito.when(builtin.getArgs()).thenReturn(new Type[] {decimal});
+            Mockito.when(builtin.getReturnType()).thenReturn(decimal);
             Mockito.when(other.getFn()).thenReturn(builtin);
+            Mockito.when(other.getParams()).thenReturn(new FunctionParams(false, Collections.emptyList()));
+            Mockito.when(other.getOrderByElements()).thenReturn(Collections.emptyList());
             Mockito.when(plan.info.getAggregateExprs()).thenReturn(Lists.newArrayList(plan.count, other));
             plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
             Assertions.assertEquals(0, plan.inputEstimates.get());
