@@ -244,6 +244,9 @@ public:
     virtual void evaluate_or(const IColumn& column, const uint16_t* sel, uint16_t size,
                              bool* flags) const {}
 
+    // Advance the deferred runtime-filter sampling window without evaluating row values.
+    void advance_selectivity_judge_counter() const { try_reset_judge_selectivity(); }
+
     virtual bool support_zonemap() const { return true; }
 
     virtual bool evaluate_and(const segment_v2::ZoneMap& zone_map) const { return true; }
