@@ -29,6 +29,7 @@
 #include "runtime/runtime_profile.h"
 #include "storage/olap_define.h"
 #include "testutil/column_helper.h"
+#include "testutil/mock/mock_fragment_manager.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
 

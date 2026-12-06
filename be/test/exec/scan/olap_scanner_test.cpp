@@ -28,6 +28,7 @@
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "storage/schema.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
 
