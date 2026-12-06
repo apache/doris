@@ -320,8 +320,8 @@ TEST(VRowDistributionTest, TimestampTzRangeRequestsKeepOriginalRowsWithinEachBat
                 ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1,
                 &_noop_create_partition_callback, nullptr, flags);
         auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 1, 0, 0, 0),
-                                         make_timestamptz(2024, 1, 4, 2, 0, 0, 0),
-                                         make_timestamptz(2024, 1, 4, 1, 0, 0, 0)});
+                                          make_timestamptz(2024, 1, 4, 2, 0, 0, 0),
+                                          make_timestamptz(2024, 1, 4, 1, 0, 0, 0)});
         std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
                 [&](TCreatePartitionRequest* request, TCreatePartitionResult* result) {
                     EXPECT_TRUE(request->__isset.original_partition_values);
@@ -333,25 +333,27 @@ TEST(VRowDistributionTest, TimestampTzRangeRequestsKeepOriginalRowsWithinEachBat
                               "2024-01-04 02:00:00.000000+00:00");
                     for (const auto& row : request->partitionValues) {
                         EXPECT_EQ(row[0].value, flags == 0 ? "2024-01-04 00:00:00.000000+08:00"
-                                                          : "2024-01-04 00:00:00.000000+00:00");
+                                                           : "2024-01-04 00:00:00.000000+00:00");
                     }
                     result->status.__set_status_code(TStatusCode::OK);
                 };
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(
                 "VRowDistribution.automatic_create_partition.inject_result", create);
         for (int batch = 0; batch < 2; ++batch) {
             std::shared_ptr<Block> converted;
             std::vector<RowPartTabletIds> rows;
             int64_t count = input.rows();
-            auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+            auto status =
+                    h->row_distribution.generate_rows_distribution(input, converted, rows, count);
             EXPECT_TRUE(status.ok()) << status;
             EXPECT_TRUE(h->row_distribution.automatic_create_partition().ok());
             h->row_distribution.clear_batching_stats();
             h->row_distribution._batching_block->clear_column_data();
         }
-        DebugPoints::instance()->remove("VRowDistribution.automatic_create_partition.inject_result");
-        config::enable_debug_points = false;
+        DebugPoints::instance()->remove(
+                "VRowDistribution.automatic_create_partition.inject_result");
+        test::set_config(config::enable_debug_points, false);
     }
 }
 
@@ -449,7 +451,7 @@ TEST(VRowDistributionTest, RemoteMasterUtcBoundaryContainsDstFallbackRow) {
     ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
     EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
               "2024-11-04 00:00:00.000000+00:00");
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->clear();
     std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
             [&](TCreatePartitionRequest*, TCreatePartitionResult* result) {
@@ -461,7 +463,7 @@ TEST(VRowDistributionTest, RemoteMasterUtcBoundaryContainsDstFallbackRow) {
     status = h->row_distribution.automatic_create_partition();
     EXPECT_TRUE(status.ok()) << status;
     DebugPoints::instance()->clear();
-    config::enable_debug_points = false;
+    test::set_config(config::enable_debug_points, false);
     h->row_distribution._deal_batched = true;
     count = input.rows();
     status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
@@ -752,7 +754,7 @@ TEST(VRowDistributionTest, ReusedPartitionsStillRequireOverwriteReplacement) {
     replacement.id = 11;
     replacement.indexes[0].tablets = {1100};
 
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->clear();
     int creates = 0;
     std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
@@ -797,7 +799,7 @@ TEST(VRowDistributionTest, ReusedPartitionsStillRequireOverwriteReplacement) {
     EXPECT_EQ(partition->id, replacement.id);
     EXPECT_FALSE(h->row_distribution._replacement_partition_ids.contains(original.id));
     DebugPoints::instance()->clear();
-    config::enable_debug_points = false;
+    test::set_config(config::enable_debug_points, false);
 }
 
 TEST(VRowDistributionTest, LearnedFormalPartitionsAreReplacedOnReplayAndLaterBatches) {
@@ -824,7 +826,7 @@ TEST(VRowDistributionTest, LearnedFormalPartitionsAreReplacedOnReplayAndLaterBat
         partition.partitions.clear();
         auto h = _build_vrow_distribution_harness(
                 ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1);
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->clear();
         std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
                 [&](TCreatePartitionRequest*, TCreatePartitionResult* result) {
@@ -892,7 +894,7 @@ TEST(VRowDistributionTest, LearnedFormalPartitionsAreReplacedOnReplayAndLaterBat
         EXPECT_EQ(h->row_distribution._batching_rows, 0);
         EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
         DebugPoints::instance()->clear();
-        config::enable_debug_points = false;
+        test::set_config(config::enable_debug_points, false);
     }
 }
 
@@ -927,7 +929,7 @@ TEST(VRowDistributionTest, SuccessiveResponsesDoNotAddTheSamePartitionTwice) {
     auto h = _build_vrow_distribution_harness(ctx, schema, partition,
                                               sink_test_utils::build_location_param(), tuple_id, 1,
                                               &_delegated_create_partition_callback, &callback);
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->clear();
     int requests = 0;
     std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
@@ -951,7 +953,7 @@ TEST(VRowDistributionTest, SuccessiveResponsesDoNotAddTheSamePartitionTwice) {
     // Each new RANGE adds two endpoint rows; the reused middle range adds none.
     EXPECT_EQ(h->vpartition->_partition_block.rows(), first_key_rows + 2);
     DebugPoints::instance()->clear();
-    config::enable_debug_points = false;
+    test::set_config(config::enable_debug_points, false);
 }
 
 TEST(VRowDistributionTest, ReplaceOverwritingPartitionInjectedRequestDedupAndReplace) {
