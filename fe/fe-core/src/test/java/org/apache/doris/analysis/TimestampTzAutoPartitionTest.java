@@ -19,6 +19,7 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionKey;
@@ -38,12 +39,16 @@ import org.apache.doris.utframe.TestWithFeService;
 import com.google.common.collect.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 class TimestampTzAutoPartitionTest extends TestWithFeService {
@@ -421,6 +426,82 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         TCreatePartitionResult result = request(table, "2024-06-17 00:00:00+00:00");
         Assertions.assertEquals(1, result.getPartitionsSize());
         Assertions.assertEquals(table.getPartition("legacy").getId(), result.getPartitions().get(0).getId());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 8192})
+    void listMembershipValidationScansCurrentKeysOnce(int requestedKeyCount) throws Exception {
+        int keyCount = 8192;
+        List<String> literals = new ArrayList<>();
+        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
+        for (int i = 0; i < keyCount; i++) {
+            String value = String.format("2024-06-17 00:00:00.%06d+00:00", i);
+            literals.add("'" + value + "'");
+            if (i < requestedKeyCount) {
+                values.add(List.of(new TNullableStringLiteral().setValue(value)));
+            }
+        }
+        OlapTable table = create("list_membership_cost_" + requestedKeyCount,
+                "LIST (ts) (PARTITION legacy VALUES IN (" + String.join(",", literals) + "))");
+        PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(
+                table, values, table.getPartitionInfo());
+        Assertions.assertTrue(plan.getNewPartitionNames().isEmpty());
+        long partitionId = table.getPartition("legacy").getId();
+        CountingPartitionKeyList keys;
+        table.writeLock();
+        try {
+            keys = new CountingPartitionKeyList(((ListPartitionItem) table.getPartitionInfo()
+                    .getItem(partitionId)).getItems());
+            table.getPartitionInfo().setItem(partitionId, false, new ListPartitionItem(keys));
+        } finally {
+            table.writeUnlock();
+        }
+        table.readLock();
+        try {
+            Assertions.assertEquals(Set.of(partitionId), plan.getPartitionIds(table));
+            // Requests contain the first keys, so validation can stop after this prefix.
+            Assertions.assertTrue(keys.elementVisits <= requestedKeyCount,
+                    () -> "Repeated LIST scans: " + keys.elementVisits + " element visits");
+        } finally {
+            table.readUnlock();
+        }
+
+        // Validation must preserve the planned keys and reject a later metadata change.
+        table.writeLock();
+        try {
+            table.getPartitionInfo().setItem(partitionId, false,
+                    new ListPartitionItem(new ArrayList<>(keys.subList(1, keys.size()))));
+        } finally {
+            table.writeUnlock();
+        }
+        table.readLock();
+        try {
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> plan.getPartitionIds(table));
+            Assertions.assertTrue(error.getMessage().contains("changed during automatic partition creation"));
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    private static class CountingPartitionKeyList extends AbstractList<PartitionKey> {
+        private final List<PartitionKey> keys;
+        private int elementVisits;
+
+        private CountingPartitionKeyList(List<PartitionKey> keys) {
+            this.keys = keys;
+        }
+
+        @Override
+        public PartitionKey get(int index) {
+            elementVisits++;
+            return keys.get(index);
+        }
+
+        @Override
+        public int size() {
+            return keys.size();
+        }
     }
 
 }

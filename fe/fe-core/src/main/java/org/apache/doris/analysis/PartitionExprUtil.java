@@ -196,10 +196,20 @@ public class PartitionExprUtil {
                             + " changed during automatic partition creation; retry the load");
                 }
                 Set<PartitionKey> expectedKeys = expectedListKeys.get(name);
-                if (expectedKeys != null && !((ListPartitionItem) table.getPartitionInfo()
-                        .getItem(partition.getId())).getItems().containsAll(expectedKeys)) {
-                    throw new AnalysisException("Keys of partition " + name + " of table " + table.getId()
-                            + " changed during automatic partition creation; retry the load");
+                if (expectedKeys != null) {
+                    // Scan current members once and stop as soon as the requested subset is found.
+                    Set<PartitionKey> unmatchedKeys = new HashSet<>(expectedKeys);
+                    for (PartitionKey key : ((ListPartitionItem) table.getPartitionInfo()
+                            .getItem(partition.getId())).getItems()) {
+                        unmatchedKeys.remove(key);
+                        if (unmatchedKeys.isEmpty()) {
+                            break;
+                        }
+                    }
+                    if (!unmatchedKeys.isEmpty()) {
+                        throw new AnalysisException("Keys of partition " + name + " of table " + table.getId()
+                                + " changed during automatic partition creation; retry the load");
+                    }
                 }
                 ids.add(partition.getId());
             }
