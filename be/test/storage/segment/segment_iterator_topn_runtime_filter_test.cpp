@@ -449,7 +449,7 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseShortCircuitSurvivesDel
     options.block_row_max = kDenseSelectorBlockRows;
     options.column_predicates = {
             ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
-                    0, "c0", Field::create_field<TYPE_INT>(105)),
+                    0, "c0", Field::create_field<TYPE_INT>(5)),
             NullPredicate::create_shared(1, "c1", false, TYPE_INT)};
     auto block_predicate = AndBlockColumnPredicate::create_shared();
     block_predicate->add_column_predicate(
@@ -462,20 +462,40 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseShortCircuitSurvivesDel
     ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
 
     auto block = _schema->create_read_block();
-    ASSERT_TRUE(_reader->next_batch(&block).ok());
-
-    const auto& c0 = assert_cast<const ColumnInt32&>(*block.get_by_position(0).column);
-    const auto& nullable_c1 = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
-    const auto& c1 = assert_cast<const ColumnInt32&>(nullable_c1.get_nested_column());
-    const auto& c2 = assert_cast<const ColumnInt32&>(*block.get_by_position(2).column);
-    for (size_t i = 0; i < c0.size(); ++i) {
-        const int32_t id = c0.get_data()[i];
-        EXPECT_NE(id, 105);
-        EXPECT_NE(id, 3);
-        ASSERT_FALSE(nullable_c1.is_null_at(i));
-        EXPECT_EQ(c1.get_data()[i], id * 10);
-        EXPECT_EQ(c2.get_data()[i], id + 1000);
+    std::vector<int32_t> actual_ids;
+    while (true) {
+        const auto status = _reader->next_batch(&block);
+        if (status.is<ErrorCode::END_OF_FILE>()) {
+            break;
+        }
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& c0 = assert_cast<const ColumnInt32&>(*block.get_by_position(0).column);
+        const auto& nullable_c1 =
+                assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        const auto& c1 = assert_cast<const ColumnInt32&>(nullable_c1.get_nested_column());
+        const auto& c2 = assert_cast<const ColumnInt32&>(*block.get_by_position(2).column);
+        ASSERT_EQ(c0.size(), nullable_c1.size());
+        ASSERT_EQ(c0.size(), c2.size());
+        for (size_t i = 0; i < c0.size(); ++i) {
+            const int32_t id = c0.get_data()[i];
+            actual_ids.push_back(id);
+            EXPECT_FALSE(nullable_c1.is_null_at(i));
+            EXPECT_EQ(c1.get_data()[i], id * 10);
+            EXPECT_EQ(c2.get_data()[i], id + 1000);
+        }
     }
+
+    // The vectorized exclusion (5), DELETE exclusion (3), and NULLs all make holes in
+    // the first batch. Missing survivors anywhere in the scan must fail the test.
+    std::vector<int32_t> expected_ids;
+    for (int32_t id = 0; id < kDenseSelectorRows; ++id) {
+        if (id % 8 != 0 && id != 3 && id != 5) {
+            expected_ids.push_back(id);
+        }
+    }
+    EXPECT_EQ(actual_ids, expected_ids);
+    EXPECT_EQ(_stats.rows_vec_cond_filtered, 1);
+    EXPECT_EQ(_stats.rows_vec_del_cond_filtered, 1);
 }
 
 TEST_F(SegmentIteratorDenseSelectorIntegrationTest, ShortCircuitOrderWithDeleteColumn) {
