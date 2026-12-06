@@ -28,6 +28,7 @@
 
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
+#include "testutil/scoped_temp_dir.h"
 
 namespace doris::format::lance {
 namespace {
@@ -39,12 +40,6 @@ std::filesystem::path lance_fixture_path() {
     return "./be/test/format_v2/table/lance/data/all_types.lance";
 }
 
-std::filesystem::path unique_cache_path() {
-    const auto suffix = std::chrono::steady_clock::now().time_since_epoch().count();
-    return std::filesystem::temp_directory_path() /
-           ("doris_lance_foyer_cache_" + std::to_string(suffix));
-}
-
 TEST(LanceSessionManagerTest, SessionAndDataCacheConfigurationsAreIndependent) {
     LanceSessionManager::Config config {
             .lance_index_cache_size_bytes = 0,
@@ -54,6 +49,7 @@ TEST(LanceSessionManagerTest, SessionAndDataCacheConfigurationsAreIndependent) {
             .lance_data_cache_path = "",
             .lance_data_cache_disk_capacity_bytes = -1,
             .lance_data_cache_read_block_size_bytes = -1,
+            .lance_data_cache_memory_capacity_bytes = -1,
     };
     LanceSessionManager manager(std::move(config));
     LanceDataset* raw_dataset = nullptr;
@@ -89,7 +85,8 @@ TEST(LanceSessionManagerTest, RejectsNegativeCacheSizesBeforeCreatingTheSession)
 
     // With the data cache enabled, its negative sizes are reported as such instead of as
     // whatever lance-c makes of the wrapped value.
-    const auto cache_path = unique_cache_path();
+    const doris::test::ScopedTempDirectory temp_dir("lance_session_cache");
+    const auto cache_path = temp_dir.path() / "cache";
     std::filesystem::create_directories(cache_path);
     for (const auto& [disk_capacity, block_size] :
          {std::pair<int64_t, int64_t> {-1, 64 * 1024},
@@ -147,7 +144,8 @@ TEST(LanceSessionManagerTest, PublishesSessionCacheMetrics) {
 }
 
 TEST(LanceSessionManagerTest, CreatesFoyerBackedSession) {
-    const auto cache_path = unique_cache_path();
+    const doris::test::ScopedTempDirectory temp_dir("lance_session_cache");
+    const auto cache_path = temp_dir.path() / "cache";
     std::filesystem::create_directories(cache_path);
     const auto cleanup = [&cache_path] {
         std::error_code error;
@@ -161,6 +159,7 @@ TEST(LanceSessionManagerTest, CreatesFoyerBackedSession) {
             .lance_data_cache_path = cache_path.string(),
             .lance_data_cache_disk_capacity_bytes = 32 * 1024 * 1024,
             .lance_data_cache_read_block_size_bytes = 64 * 1024,
+            .lance_data_cache_memory_capacity_bytes = 8 * 1024 * 1024,
     };
     {
         LanceSessionManager manager(std::move(config));
@@ -175,4 +174,25 @@ TEST(LanceSessionManagerTest, CreatesFoyerBackedSession) {
 }
 
 } // namespace
+TEST(LanceSessionManagerTest, MemoryCapacityDefaultsToOneConfiguredBlock) {
+    LanceSessionManager::Config config;
+    config.lance_data_cache_read_block_size_bytes = 64 * 1024;
+    EXPECT_EQ(config.resolved_data_cache_memory_capacity_bytes(), 64 * 1024);
+    config.lance_data_cache_memory_capacity_bytes = 8 * 1024 * 1024;
+    EXPECT_EQ(config.resolved_data_cache_memory_capacity_bytes(), 8 * 1024 * 1024);
+    EXPECT_EQ(config.lance_data_cache_read_block_size_bytes, 64 * 1024);
+}
+
+TEST(LanceSessionManagerTest, RejectsNegativeMemoryCapacityBeforeUnsignedConversion) {
+    LanceSessionManager::Config config;
+    config.enable_lance_data_cache = true;
+    config.lance_data_cache_memory_capacity_bytes = -1;
+    LanceSessionManager manager(std::move(config));
+    LanceDataset* dataset = nullptr;
+    const auto status = manager.open_dataset(lance_fixture_path().c_str(), nullptr, 0, &dataset);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("lance_data_cache_memory_capacity_bytes"), std::string::npos);
+    EXPECT_EQ(dataset, nullptr);
+}
+
 } // namespace doris::format::lance

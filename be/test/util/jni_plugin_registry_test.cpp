@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "common/config.h"
+#include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/jvm_launcher.h"
 
 namespace doris::Jni {
@@ -122,28 +124,25 @@ TEST(PluginRegistryTest, CleanUdfCacheIsSilentWhenNoPluginWasEverLoaded) {
 // is something to warm when there isn't.
 class WarmupTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"jni_plugin_registry_test"};
+
     void SetUp() override {
-        _saved_dir = config::jni_plugin_dir;
-        _root = std::filesystem::temp_directory_path() / "doris_jni_plugin_registry_test";
+        _root = scoped_temp_dir_.path() / "doris_jni_plugin_registry_test";
         std::filesystem::remove_all(_root);
         std::filesystem::create_directories(_root);
-        config::jni_plugin_dir = _root.string();
+        test::set_config(config::jni_plugin_dir, _root.string());
     }
 
-    void TearDown() override {
-        config::jni_plugin_dir = _saved_dir;
-        std::filesystem::remove_all(_root);
-    }
+    void TearDown() override { std::filesystem::remove_all(_root); }
 
     void touch(const std::string& name) const { std::ofstream {_root / name} << "x"; }
 
     std::filesystem::path _root;
-    std::string _saved_dir;
 };
 
 // The ordinary state of a BE nobody deployed a plugin on. Not an error, and not worth a JVM.
 TEST_F(WarmupTest, AMissingDirectoryIsNotADeployment) {
-    config::jni_plugin_dir = (_root / "never-created").string();
+    test::set_config(config::jni_plugin_dir, (_root / "never-created").string());
     EXPECT_FALSE(PluginRegistry::any_plugin_deployed());
 }
 

@@ -80,18 +80,36 @@ private:
     const std::string _timezone;
 };
 
+class PythonArrowSchemaConvertor final : public DorisArrowSchemaConvertor {
+public:
+    PythonArrowSchemaConvertor(std::string timezone, bool datetime_naive)
+            : DorisArrowSchemaConvertor(std::move(timezone)), _datetime_naive(datetime_naive) {}
+    PythonArrowSchemaConvertor(const Block& header, std::string timezone, bool datetime_naive)
+            : DorisArrowSchemaConvertor(header, std::move(timezone)),
+              _datetime_naive(datetime_naive) {}
+
+protected:
+    std::string timestamp_timezone(PrimitiveType type) const override;
+
+private:
+    const bool _datetime_naive;
+};
+
 class ArrowFlightSchemaConvertor : public DorisArrowSchemaConvertor {
 public:
-    explicit ArrowFlightSchemaConvertor(std::string timezone)
-            : DorisArrowSchemaConvertor(std::move(timezone)) {}
-    ArrowFlightSchemaConvertor(const Block& header, std::string timezone)
-            : DorisArrowSchemaConvertor(header, std::move(timezone)) {}
+    explicit ArrowFlightSchemaConvertor(std::string timezone, bool map_as_list = false)
+            : DorisArrowSchemaConvertor(std::move(timezone)), _map_as_list(map_as_list) {}
+    ArrowFlightSchemaConvertor(const Block& header, std::string timezone, bool map_as_list = false)
+            : DorisArrowSchemaConvertor(header, std::move(timezone)), _map_as_list(map_as_list) {}
 
     Status convert_to_arrow_type(const DataTypePtr& type,
                                  std::shared_ptr<arrow::DataType>* result) const override;
 
 protected:
     std::string timestamp_timezone(PrimitiveType type) const override;
+
+private:
+    const bool _map_as_list;
 };
 
 // Old FEs require the pre-capability metadata layout, including metadata-free nested fields.

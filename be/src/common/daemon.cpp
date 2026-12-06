@@ -45,6 +45,7 @@
 #include "common/metrics/metrics.h"
 #include "common/metrics/system_metrics.h"
 #include "common/status.h"
+#include "io/object_storage/obj_storage_rate_limiter_manager.h"
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/be_proc_monitor.h"
 #include "runtime/exec_env.h"
@@ -60,7 +61,7 @@
 #include "util/algorithm_util.h"
 #include "util/mem_info.h"
 #include "util/perf_counters.h"
-#include "util/s3_rate_limiter_manager.h"
+#include "util/string_util.h"
 #include "util/time.h"
 
 namespace doris {
@@ -101,12 +102,14 @@ void Daemon::tcmalloc_gc_thread() {
             std::min(MemInfo::physical_mem() - MemInfo::sys_mem_available_low_water_mark(),
                      MemInfo::mem_limit());
 
-    if (config::memory_mode == std::string("performance")) {
+    // be.conf may spell the mode in any letter case; "PERFORMANCE" or "Compact" must not silently
+    // fall back to the moderate defaults.
+    if (iequal(config::memory_mode, "performance")) {
         max_cache_percent = 100;
         pressure_limit = 90;
         is_performance_mode = true;
         physical_limit_bytes = std::min(MemInfo::mem_limit(), MemInfo::physical_mem());
-    } else if (config::memory_mode == std::string("compact")) {
+    } else if (iequal(config::memory_mode, "compact")) {
         max_cache_percent = 20;
         pressure_limit = 80;
     }
@@ -590,7 +593,7 @@ void Daemon::s3_rate_limiter_refresh_thread() {
     // own parameters, so quiet iterations are cheap no-ops.
     while (!_stop_background_threads_latch.wait_for(std::chrono::seconds(10))) {
         if (config::enable_s3_rate_limiter) {
-            S3RateLimiterManager::instance().refresh();
+            ObjStorageRateLimiterManager::instance().refresh();
         }
     }
 }

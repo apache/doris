@@ -66,12 +66,14 @@
 #include "runtime/exec_env.h"
 #include "runtime/index_policy/index_policy_mgr.h"
 #include "runtime/runtime_state.h"
+#include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_iterator.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/analysis/analyzer/custom_analyzer.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/inverted/clucene/clucene_index_reader.h"
+#include "storage/index/inverted/clucene/lucene_analyzer_bridge.h"
 #include "storage/index/inverted/clucene/spi/clucene_index_source.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_query.h"
@@ -87,6 +89,7 @@
 #include "storage/index/inverted/reader/collection_statistics.h"
 #include "storage/index/inverted/snii/snii_index_reader.h"
 #include "storage/segment/variant/nested_group_provider.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/thrift_util.h"
 
@@ -3987,10 +3990,8 @@ TEST_F(FunctionSearchTest, TestSniiNativePrefixAppliesTheIndexCharacterFilterToA
 // A prefix is lowercased the way the parser lowercases the text it indexes: the ICU parser folds
 // every letter and the standard parser only ASCII letters.
 TEST_F(FunctionSearchTest, TestSniiNativePrefixLowercasesLikeTheParser) {
-    const std::string saved_dict_path = config::inverted_index_dict_path;
-    DEFER(config::inverted_index_dict_path = saved_dict_path);
     // Unit tests run from the source root, as in the ICU tokenizer tests.
-    config::inverted_index_dict_path = "./be/dict";
+    test::set_config(config::inverted_index_dict_path, "./be/dict");
     OlapReaderStatistics stats;
     auto context = std::make_shared<IndexQueryContext>();
     context->stats = &stats;
@@ -4324,7 +4325,8 @@ TEST_F(FunctionSearchTest, SearchExistsUsesLocalDocIdsForEachCluceneSubReader) {
     DEFER(EXPECT_TRUE(io::global_local_filesystem()->delete_directory(path).ok()));
     inverted_index::CustomAnalyzerConfig::Builder analyzer_builder;
     analyzer_builder.with_tokenizer_config("standard", {});
-    auto analyzer = inverted_index::CustomAnalyzer::build_custom_analyzer(analyzer_builder.build());
+    auto analyzer = std::make_shared<inverted_index::LuceneAnalyzerBridge>(
+            inverted_index::CustomAnalyzer::build_custom_analyzer(analyzer_builder.build()));
     auto* writer = _CLNEW lucene::index::IndexWriter(path.c_str(), analyzer.get(), true);
     writer->setMaxBufferedDocs(2);
     writer->setRAMBufferSizeMB(-1);

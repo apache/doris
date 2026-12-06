@@ -272,6 +272,16 @@ public class PropertyAnalyzer {
      */
     public static final String PROPERTIES_IVM_PARTITION_WINDOW_LIMIT =
             "ivm_partition_window_limit";
+    /**
+     * How many distinct values a MIN/MAX aggregate keeps per group in its incremental state.
+     *
+     * <p>0 is the extreme-only mode: the state keeps just the current extreme, which is enough
+     * when the changelog is append-only and joins cannot retract rows. Values above 0 make
+     * deleting the current extreme derivable without a complete refresh; the range is
+     * {@code 0 <= K <= IvmUtil.MAX_IVM_MINMAX_TOP_K}. Changing the property requires a complete refresh, because
+     * the persisted state was built for the old capacity.
+     */
+    public static final String PROPERTIES_IVM_MINMAX_TOPK = "ivm_minmax_top_k";
 
     public static final String ASYNC_MV_QUERY_REWRITE_CONSISTENCY_RELAXED_TABLES =
             "async_mv.query_rewrite.consistency_relaxed_tables";
@@ -343,15 +353,17 @@ public class PropertyAnalyzer {
 
     public static final String PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE =
             "variant_max_sparse_column_statistics_size";
-    // number of buckets when using bucketized sparse serialization
+    // The shard count of the sparse encoding before variant_doc_hash_shard_count took both modes: accepted, so that
+    // the DDL older versions print still runs, and ignored.
     public static final String PROPERTIES_VARIANT_SPARSE_HASH_SHARD_COUNT = "variant_sparse_hash_shard_count";
 
     public static final String PROPERTIES_VARIANT_ENABLE_DOC_MODE = "variant_enable_doc_mode";
 
+    // Rows a data file needs before it extracts subcolumns, with or without doc mode.
     public static final String PROPERTIES_VARIANT_DOC_MATERIALIZATION_MIN_ROWS =
             "variant_doc_materialization_min_rows";
 
-    // number of buckets when using doc snapshot serialization
+    // Number of shards of the sparse encoding, or of the document with doc mode.
     public static final String PROPERTIES_VARIANT_DOC_HASH_SHARD_COUNT = "variant_doc_hash_shard_count";
 
     // stream properties
@@ -1148,7 +1160,8 @@ public class PropertyAnalyzer {
     }
 
     public static TCompressionType stringToCompressionType(String compressionType) throws AnalysisException {
-        if (compressionType.equalsIgnoreCase("no_compression")) {
+        if (compressionType.equalsIgnoreCase("no_compression")
+                || compressionType.equalsIgnoreCase("none")) {
             return TCompressionType.NO_COMPRESSION;
         } else if (compressionType.equalsIgnoreCase("lz4")) {
             return TCompressionType.LZ4;
@@ -1164,11 +1177,21 @@ public class PropertyAnalyzer {
             return TCompressionType.SNAPPY;
         } else if (compressionType.equalsIgnoreCase("default_compression")
                 && !Config.default_compression_type.equalsIgnoreCase("default_compression")) {
-            return TCompressionType.valueOf(Config.default_compression_type);
+            return stringToCompressionType(Config.default_compression_type);
         } else if (compressionType.equalsIgnoreCase("default_compression")) {
             return TCompressionType.LZ4F;
         } else {
             throw new AnalysisException("unknown compression type: " + compressionType);
+        }
+    }
+
+    public static TCompressionType getDefaultCompressionType() {
+        try {
+            return stringToCompressionType(Config.default_compression_type);
+        } catch (AnalysisException e) {
+            LOG.warn("Invalid Config.default_compression_type: {}, fallback to LZ4F",
+                    Config.default_compression_type, e);
+            return TCompressionType.LZ4F;
         }
     }
 
@@ -2381,19 +2404,19 @@ public class PropertyAnalyzer {
         return maxSubcoumnsCount;
     }
 
+    // variant_enable_typed_paths_to_sparse is internal now: accepted and ignored so that DDL printed by
+    // older versions (which emitted "variant_enable_typed_paths_to_sparse" = "false") and persisted SQL
+    // still parse, while new columns take the value from debug_variant_enable_typed_paths_to_sparse.
     public static boolean analyzeEnableTypedPathsToSparse(Map<String, String> properties,
                         boolean defaultValue) throws AnalysisException {
-        boolean enableTypedPathsToSparse = defaultValue;
         if (properties != null && properties.containsKey(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE)) {
-            String enableTypedPathsToSparseStr = properties.get(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE);
-            try {
-                enableTypedPathsToSparse = Boolean.parseBoolean(enableTypedPathsToSparseStr);
-            } catch (Exception e) {
+            String value = properties.get(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE);
+            if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
                 throw new AnalysisException("variant_enable_typed_paths_to_sparse must be `true` or `false`");
             }
             properties.remove(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE);
         }
-        return enableTypedPathsToSparse;
+        return defaultValue;
     }
 
     public static boolean analyzeEnableNestedGroup(Map<String, String> properties,
@@ -2589,7 +2612,7 @@ public class PropertyAnalyzer {
             }
             if (column.getVariantEnableNestedGroup()) {
                 throw new AnalysisException("Escaped tables do not support NestedGroup; set "
-                        + "variant_enable_nested_group=false or turn off default_variant_enable_nested_group");
+                        + "variant_enable_nested_group=false");
             }
             if (column.getChildren() != null) {
                 for (Column child : column.getChildren()) {
@@ -2632,21 +2655,10 @@ public class PropertyAnalyzer {
     }
 
     public static void validateVariantProperties(Map<String, String> properties) throws AnalysisException {
-        if (properties != null && properties.containsKey(PROPERTIES_VARIANT_ENABLE_DOC_MODE)) {
-            if (properties.containsKey(PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT)) {
-                throw new AnalysisException("variant_max_subcolumns_count and variant_enable_doc_mode "
-                        + "cannot be set together");
-            }
-            if (properties.containsKey(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE)) {
-                throw new AnalysisException("variant_enable_typed_paths_to_sparse and variant_enable_doc_mode "
-                        + "cannot be set together");
-            }
+        // doc mode keeps the subcolumn count, the row threshold and the shard count, but not this setting
+        if (properties != null && "true".equalsIgnoreCase(properties.get(PROPERTIES_VARIANT_ENABLE_DOC_MODE))) {
             if (properties.containsKey(PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE)) {
                 throw new AnalysisException("variant_max_sparse_column_statistics_size and variant_enable_doc_mode "
-                        + "cannot be set together");
-            }
-            if (properties.containsKey(PROPERTIES_VARIANT_SPARSE_HASH_SHARD_COUNT)) {
-                throw new AnalysisException("variant_sparse_hash_shard_count and variant_enable_doc_mode "
                         + "cannot be set together");
             }
         }

@@ -36,6 +36,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/time.h"
 #include "util/uid_util.h"
 
@@ -50,11 +51,6 @@ public:
             : _engine(CloudStorageEngine(EngineOptions {})) {}
 
     void SetUp() {
-        config::compaction_promotion_size_mbytes = 1024;
-        config::compaction_promotion_ratio = 0.05;
-        config::compaction_promotion_min_size_mbytes = 64;
-        config::compaction_min_size_mbytes = 64;
-
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
                                           TCompressionType::LZ4F));
@@ -125,6 +121,13 @@ private:
     CloudStorageEngine _engine;
 };
 
+DORIS_TEST_SUITE_CONFIG(TestCloudSizeBasedCumulativeCompactionPolicy) {
+    config::compaction_promotion_size_mbytes = 1024;
+    config::compaction_promotion_ratio = 0.05;
+    config::compaction_promotion_min_size_mbytes = 64;
+    config::compaction_min_size_mbytes = 64;
+}
+
 static RowsetSharedPtr create_rowset(Version version, int num_segments, bool overlapping,
                                      int64_t data_size) {
     auto rs_meta = std::make_shared<RowsetMeta>();
@@ -172,9 +175,6 @@ public:
             : _engine(CloudStorageEngine(EngineOptions {})) {}
 
     void SetUp() override {
-        config::changelog_compaction_file_count_threshold = 3;
-        config::changelog_compaction_time_threshold_seconds = INT32_MAX;
-
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
                                           TCompressionType::LZ4F));
@@ -196,6 +196,11 @@ protected:
     CloudStorageEngine _engine;
     TabletMetaSharedPtr _tablet_meta;
 };
+
+DORIS_TEST_SUITE_CONFIG(TestCloudChangelogCumulativeCompactionPolicy) {
+    config::changelog_compaction_file_count_threshold = 3;
+    config::changelog_compaction_time_threshold_seconds = INT32_MAX;
+}
 
 TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, new_cumulative_point) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
@@ -475,7 +480,7 @@ TEST_F(TestCloudChangelogCumulativeCompactionPolicy, pick_level_from_candidate_r
 TEST_F(TestCloudChangelogCumulativeCompactionPolicy, filter_new_visible_rowsets) {
     CloudTablet tablet(_engine, _tablet_meta);
     tablet.set_last_cumu_compaction_success_time(UnixMillis());
-    config::changelog_compaction_wait_timesec_after_visible = 600;
+    test::set_config(config::changelog_compaction_wait_timesec_after_visible, 600);
 
     int8_t level = 0;
     std::vector<RowsetSharedPtr> candidate_rowsets {
@@ -588,14 +593,11 @@ TEST_F(TestCloudChangelogCumulativeCompactionPolicy, policy_is_selected_by_table
 // Test case: Empty rowset compaction with skip_trim
 TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_empty_rowset_compaction) {
     // Save original config values
-    bool orig_enable_empty_rowset_compaction = config::enable_empty_rowset_compaction;
-    int32_t orig_empty_rowset_compaction_min_count = config::empty_rowset_compaction_min_count;
-    double orig_empty_rowset_compaction_min_ratio = config::empty_rowset_compaction_min_ratio;
 
     // Enable empty rowset compaction
-    config::enable_empty_rowset_compaction = true;
-    config::empty_rowset_compaction_min_count = 5;
-    config::empty_rowset_compaction_min_ratio = 0.5;
+    test::set_config(config::enable_empty_rowset_compaction, true);
+    test::set_config(config::empty_rowset_compaction_min_count, 5);
+    test::set_config(config::empty_rowset_compaction_min_ratio, 0.5);
 
     CloudTablet _tablet(_engine, _tablet_meta);
     _tablet._base_size = 1024L * 1024 * 1024; // 1GB base
@@ -636,19 +638,15 @@ TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_empty_ro
     }
 
     // Restore original config values
-    config::enable_empty_rowset_compaction = orig_enable_empty_rowset_compaction;
-    config::empty_rowset_compaction_min_count = orig_empty_rowset_compaction_min_count;
-    config::empty_rowset_compaction_min_ratio = orig_empty_rowset_compaction_min_ratio;
 }
 
 // Test case: prioritize_query_perf_in_compaction for non-DUP_KEYS table
 // This tests the branch: rs_begin == end && prioritize_query_perf && keys_type != DUP_KEYS
 TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_prioritize_query_perf) {
     // Save original config value
-    bool orig_prioritize_query_perf = config::prioritize_query_perf_in_compaction;
 
     // Enable prioritize_query_perf_in_compaction
-    config::prioritize_query_perf_in_compaction = true;
+    test::set_config(config::prioritize_query_perf_in_compaction, true);
 
     // Create tablet with UNIQUE keys (not DUP_KEYS)
     TTabletSchema schema;
@@ -699,7 +697,6 @@ TEST_F(TestCloudSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_prioriti
     EXPECT_EQ(60, compaction_score);
 
     // Restore original config value
-    config::prioritize_query_perf_in_compaction = orig_prioritize_query_perf;
 }
 
 } // namespace doris

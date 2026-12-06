@@ -70,6 +70,7 @@ class StorageReadOptions;
 
 namespace io {
 class FileReader;
+class ReadAheadRangeBuffer;
 } // namespace io
 struct Slice;
 struct StringRef;
@@ -88,11 +89,7 @@ class RowRanges;
 class ZoneMapIndexReader;
 class IndexIterator;
 class ColumnMetaAccessor;
-class ColumnReadAhead;
-class SegmentReadAhead;
-struct ColumnReadAheadContext;
-struct ColumnReadAheadRequest;
-struct ColumnReadAheadPlan;
+struct ColumnReadAheadHint;
 
 struct ColumnReaderOptions {
     // whether verify checksum when read page
@@ -147,6 +144,10 @@ public:
 
     ~ColumnReader() override;
 
+    // Checks this reader and its owned readers without changing their local status.
+    // Does not perform IO. Call without holding the column-reader cache mutex.
+    virtual Status healthy_status() const;
+
     // create a new column iterator. Client should delete returned iterator
     virtual Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* col,
                                 const StorageReadOptions*);
@@ -169,7 +170,8 @@ public:
     // read a page from file into a page handle
     Status read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                      PageHandle* handle, Slice* page_body, PageFooterPB* footer,
-                     BlockCompressionCodec* codec) const;
+                     BlockCompressionCodec* codec,
+                     io::ReadAheadRangeBuffer* read_ahead = nullptr) const;
 
     bool is_nullable() const { return _meta_is_nullable; }
 
@@ -236,6 +238,9 @@ public:
     void check_data_by_zone_map_for_test(const MutableColumnPtr& dst) const;
 #endif
 
+protected:
+    ColumnReader(FieldType type, FieldType item_type);
+
 private:
     friend class VariantColumnReader;
     friend class FileColumnIterator;
@@ -244,6 +249,28 @@ private:
     ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& meta, uint64_t num_rows,
                  io::FileReaderSPtr file_reader);
     Status init(const ColumnMetaPB* meta);
+
+    // Only wrap initialization of cached state. Iterator-local read failures
+    // must not poison this reader. Preserve exceptions after recording them.
+    template <typename Fn>
+    Status _load_with_health_check(Fn&& load) {
+        try {
+            auto status = load();
+            _healthy_status.update(status);
+            return status;
+        } catch (const doris::Exception& e) {
+            _healthy_status.update(e.to_status());
+            throw;
+        } catch (const std::exception& e) {
+            _healthy_status.update(Status::InternalError(
+                    "Exception while initializing cached column reader: {}", e.what()));
+            throw;
+        } catch (...) {
+            _healthy_status.update(Status::InternalError(
+                    "Unknown exception while initializing cached column reader"));
+            throw;
+        }
+    }
 
     [[nodiscard]] Status _load_zone_map_index(bool use_page_cache, bool kept_in_memory,
                                               const ColumnIteratorOptions& iter_opts);
@@ -278,6 +305,7 @@ private:
     CompressionTypePB _meta_compression;
 
     ColumnReaderOptions _opts;
+    AtomicStatus _healthy_status;
     uint64_t _num_rows;
 
     io::FileReaderSPtr _file_reader;
@@ -401,11 +429,7 @@ public:
 
     virtual Status init_prefetcher(const SegmentPrefetchParams& params) { return Status::OK(); }
 
-    /// Appends data-page plans for scalar columns. Complex iterators keep the original read path.
-    virtual Status prepare_read_ahead(const ColumnReadAheadRequest& request,
-                                      std::vector<ColumnReadAheadPlan>* plans) {
-        return Status::OK();
-    }
+    virtual Status prepare_read_ahead(const ColumnReadAheadHint& hint) { return Status::OK(); }
 
     virtual void collect_prefetchers(
             std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
@@ -590,13 +614,21 @@ public:
     bool is_all_dict_encoding() const override { return _is_all_dict_encoding; }
 
     Status init_prefetcher(const SegmentPrefetchParams& params) override;
-    Status prepare_read_ahead(const ColumnReadAheadRequest& request,
-                              std::vector<ColumnReadAheadPlan>* plans) override;
     void collect_prefetchers(
             std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
             PrefetcherInitMethod init_method) override;
 
 protected:
+    struct PageReadContext {
+        io::ReadAheadRangeBuffer* buffer {nullptr};
+        bool retry_on_error {false};
+    };
+
+    // Called synchronously at every physical data-page load, including dictionary inspection
+    // during init() and page transitions inside a batch. No worker invokes these hooks.
+    virtual PageReadContext _before_page_read(int32_t page_index) { return {}; }
+    virtual void _after_page_read(int32_t page_index, const PagePointer& page) {}
+
     // Exposed to derived iterators (e.g. StringFileColumnIterator) so they can
     // query column metadata such as the storage field type.
     const std::shared_ptr<ColumnReader>& get_reader() const { return _reader; }
@@ -606,11 +638,6 @@ private:
     Status _load_next_page(bool* eos);
     Status _read_data_page(const OrdinalPageIndexIterator& iter);
     Status _read_dict_data();
-    // Materialize compressed data-page ranges from the ordinal index once. Later calls must keep
-    // the same window options and scan direction for this iterator.
-    Status _init_read_ahead(const ColumnReadAheadRequest& request);
-    // Run before PageIO so both buffered reads and Page Cache hits advance the scan window.
-    void _advance_read_ahead(int32_t page_index);
     void _trigger_prefetch_if_eligible(ordinal_t ord);
 
     std::shared_ptr<ColumnReader> _reader = nullptr;
@@ -642,9 +669,6 @@ private:
     bool _enable_prefetch {false};
     std::unique_ptr<SegmentPrefetcher> _prefetcher;
     std::shared_ptr<io::CachedRemoteFileReader> _cached_remote_file_reader {nullptr};
-    std::unique_ptr<ColumnReadAhead> _read_ahead;
-    // Set only for page-driven scans; owned by the enclosing SegmentIterator.
-    SegmentReadAhead* _read_ahead_segment {nullptr};
 };
 
 class EmptyFileColumnIterator final : public ColumnIterator {
@@ -657,7 +681,7 @@ public:
 // reading for string/binary column types. When the OFFSET path is detected in set_access_paths, it
 // sets only_read_offsets on the ColumnIteratorOptions so that the BinaryPlainPageDecoder skips
 // chars memcpy and only fills offsets.
-class StringFileColumnIterator final : public FileColumnIterator {
+class StringFileColumnIterator : public FileColumnIterator {
 public:
     explicit StringFileColumnIterator(std::shared_ptr<ColumnReader> reader);
     ~StringFileColumnIterator() override = default;
@@ -1078,14 +1102,15 @@ private:
 // uses [Paris, Paris] as its zonemap and produces "Paris" without caching that request's reader.
 class ConstantColumnReader : public ColumnReader {
 public:
-    explicit ConstantColumnReader(Field value, FieldType meta_type)
-            : _value(std::move(value)), _schema_type(meta_type) {
+    explicit ConstantColumnReader(Field value, FieldType meta_type,
+                                  FieldType item_type = FieldType::OLAP_FIELD_TYPE_NONE)
+            : ColumnReader(meta_type, item_type), _value(std::move(value)) {
         // A null Field still needs its schema type. For example, an old segment after adding a
         // nullable BIGINT column has value NULL but must report BIGINT to the read pipeline.
-        if (_schema_type == FieldType::OLAP_FIELD_TYPE_UNKNOWN ||
-            _schema_type == FieldType::OLAP_FIELD_TYPE_NONE) {
+        if (meta_type == FieldType::OLAP_FIELD_TYPE_UNKNOWN ||
+            meta_type == FieldType::OLAP_FIELD_TYPE_NONE) {
             throw Exception(ErrorCode::INTERNAL_ERROR, "constant field type {} is not valid",
-                            static_cast<int>(_schema_type));
+                            static_cast<int>(meta_type));
         }
         if (!_value.is_null()) {
             const auto field_type = primitive_type_to_storage_field_type(_value.get_type());
@@ -1093,19 +1118,16 @@ public:
             // VARCHAR DEFAULT 'Paris' is represented as STRING even though the schema remains
             // VARCHAR, so validate the compatible string family instead of exact enum identity.
             const bool compatible_string_types =
-                    is_string_type(field_type) && is_string_type(_schema_type);
-            if (field_type != _schema_type && !compatible_string_types) {
+                    is_string_type(field_type) && is_string_type(meta_type);
+            if (field_type != meta_type && !compatible_string_types) {
                 throw Exception(ErrorCode::INTERNAL_ERROR,
                                 "constant field type {} does not match schema type {}",
-                                static_cast<int>(_value.get_type()),
-                                static_cast<int>(_schema_type));
+                                static_cast<int>(_value.get_type()), static_cast<int>(meta_type));
             }
         }
     }
 
     bool has_zone_map() const override { return true; }
-
-    FieldType get_meta_type() override { return _schema_type; }
 
     Status match_condition(const AndBlockColumnPredicate* col_predicates,
                            bool* matched) const override;
@@ -1118,18 +1140,13 @@ public:
 
     Status get_segment_zone_map(segment_v2::ZoneMap* zone_map) const override;
 
-    // For example, an index added together with `city DEFAULT 'Paris'` has no index file in an old
-    // segment; nullptr tells the caller to evaluate the constant value instead.
-    Status new_index_iterator(const std::shared_ptr<IndexFileReader>&, const TabletIndex*,
-                              const std::string&, uint32_t, size_t,
-                              std::unique_ptr<IndexIterator>* iterator) override {
-        *iterator = nullptr;
-        return Status::OK();
-    }
+    Status new_index_iterator(const std::shared_ptr<IndexFileReader>& index_file_reader,
+                              const TabletIndex* index_meta, const std::string& rowset_id,
+                              uint32_t segment_id, size_t rows_of_segment,
+                              std::unique_ptr<IndexIterator>* iterator) override;
 
 private:
     Field _value;
-    FieldType _schema_type;
 };
 
 } // namespace segment_v2

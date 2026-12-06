@@ -57,9 +57,11 @@ public final class MinioFileSystemProperties extends AbstractDelegatingS3Propert
             description = "The region of MinIO.")
     private String region = DEFAULT_REGION;
 
+    // Access-key aliases must not escape through typed diagnostic rendering.
     @ConnectorProperty(names = {ACCESS_KEY, "s3.access-key-id", "AWS_ACCESS_KEY", "ACCESS_KEY",
             "access_key", "s3.access_key"},
             required = false,
+            sensitive = true,
             description = "The access key of MinIO.")
     private String accessKey = "";
 
@@ -94,7 +96,7 @@ public final class MinioFileSystemProperties extends AbstractDelegatingS3Propert
             description = "Connection timeout in milliseconds.")
     private String connectionTimeoutMs = "10000";
 
-    @ConnectorProperty(names = {USE_PATH_STYLE, "use_path_style", "s3.path-style-access"},
+    @ConnectorProperty(names = {USE_PATH_STYLE, "use_path_style", "s3.path-style-access", "s3.path.style.access"},
             required = false,
             description = "Whether to use path style URL for the storage.")
     private String usePathStyle = "false";

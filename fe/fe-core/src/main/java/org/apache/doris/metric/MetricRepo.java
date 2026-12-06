@@ -22,6 +22,7 @@ import org.apache.doris.alter.AlterJobV2.JobType;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TabletSlidingWindowAccessStats;
+import org.apache.doris.changelog.ChangelogMonitorSnapshot;
 import org.apache.doris.cloud.CloudWarmUpJob;
 import org.apache.doris.cloud.JobWarmUpStats;
 import org.apache.doris.cloud.catalog.CloudTabletRebalancer;
@@ -124,6 +125,7 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_REQUEST_ALL;
     public static LongCounterMetric COUNTER_QUERY_ALL;
     public static LongCounterMetric COUNTER_QUERY_ERR;
+    public static LongCounterMetric COUNTER_SECONDARY_PASSWORD_AUTH;
     public static LongCounterMetric COUNTER_QUERY_SLOW;
     public static LongCounterMetric COUNTER_QUERY_TABLE;
     public static LongCounterMetric COUNTER_QUERY_OLAP_TABLE;
@@ -324,6 +326,8 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_AGENT_TASK_REQUEST_TOTAL;
     public static AutoMappedMetric<LongCounterMetric> COUNTER_AGENT_TASK_TOTAL;
     public static AutoMappedMetric<LongCounterMetric> COUNTER_AGENT_TASK_RESEND_TOTAL;
+
+    public static AutoMappedMetric<LongCounterMetric> COUNTER_CONNECTOR_WRITE_EVENTS;
 
     // TSO
     public static LongCounterMetric COUNTER_TSO_CLOCK_DRIFT_DETECTED;
@@ -587,6 +591,9 @@ public final class MetricRepo {
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_QUERY_ALL);
         COUNTER_QUERY_ERR = new LongCounterMetric("query_err", MetricUnit.REQUESTS, "total error query");
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_QUERY_ERR);
+        COUNTER_SECONDARY_PASSWORD_AUTH = new LongCounterMetric("secondary_password_auth_total",
+                MetricUnit.REQUESTS, "total authentications with a retained secondary password");
+        DORIS_METRIC_REGISTER.addMetrics(COUNTER_SECONDARY_PASSWORD_AUTH);
         COUNTER_QUERY_SLOW = new LongCounterMetric("query_slow", MetricUnit.REQUESTS, "total slow query");
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_QUERY_SLOW);
         COUNTER_QUERY_TABLE = new LongCounterMetric("query_table", MetricUnit.REQUESTS, "total query from table");
@@ -1238,6 +1245,10 @@ public final class MetricRepo {
                 0L);
         DORIS_METRIC_REGISTER.addMetrics(GAUGE_DYNAMIC_PARTITION_NEAR_LIMIT);
 
+        COUNTER_CONNECTOR_WRITE_EVENTS = addLabeledMetrics("event", () ->
+                new LongCounterMetric("connector_write_events_total", MetricUnit.NOUNIT,
+                        "Connector write transaction events"));
+
         COUNTER_AGENT_TASK_REQUEST_TOTAL = new LongCounterMetric("agent_task_request_total", MetricUnit.NOUNIT,
                 "total agent batch task request send to BE");
         DORIS_METRIC_REGISTER.addMetrics(COUNTER_AGENT_TASK_REQUEST_TOTAL);
@@ -1499,10 +1510,8 @@ public final class MetricRepo {
                 String jobId = String.valueOf(sJob.getJobId());
                 String jobName = sJob.getJobName();
 
-                // tvfType != null: TVF mode, uses jobStatistic
-                // tvfType == null: multi-table mode (FROM...TO), uses nonTxnJobStatistic
                 final StreamingJobStatistic stat;
-                if (sJob.getTvfType() != null) {
+                if (sJob.isTvfJob()) {
                     stat = sJob.getJobStatistic() != null ? sJob.getJobStatistic() : new StreamingJobStatistic();
                 } else {
                     stat = sJob.getNonTxnJobStatistic() != null
@@ -1812,6 +1821,10 @@ public final class MetricRepo {
 
         visitor.visitWorkloadGroup();
 
+        ChangelogMonitorSnapshot snapshot = Env.getCurrentEnv().getChangelogMonitor().getSnapshot();
+        if (snapshot != null) {
+            IvmRefreshSnapshotMetrics.visit(visitor, snapshot);
+        }
         return visitor.finish();
     }
 

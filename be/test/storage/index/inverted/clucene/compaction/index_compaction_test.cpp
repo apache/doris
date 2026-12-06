@@ -18,10 +18,13 @@
 #include <gmock/gmock.h>
 
 #include <iterator>
+#include <set>
 
 #include "storage/index/index_writer.h"
 #include "storage/index/inverted/clucene/compaction/util/index_compaction_utils.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -34,6 +37,9 @@ constexpr static std::string_view dest_dir = "./ut_dir/inverted_index_test";
 constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
 
 class IndexCompactionTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         // absolute dir
@@ -52,7 +58,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         Status st = tmp_file_dirs->init();
         EXPECT_TRUE(st.ok()) << st.to_json();
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // storage engine
         doris::EngineOptions options;
@@ -61,15 +67,6 @@ protected:
         _data_dir = std::make_unique<DataDir>(*_engine_ref, _absolute_dir);
         static_cast<void>(_data_dir->update_capacity());
         ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
-
-        // set config
-        config::inverted_index_dict_path =
-                _current_dir + "/contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict";
-        config::enable_segcompaction = false;
-        config::enable_ordered_data_compaction = false;
-        config::total_permits_for_compaction_score = 200000;
-        config::inverted_index_ram_dir_enable = true;
-        _origin_string_soft_limit = config::string_type_length_soft_limit_bytes;
     }
     void TearDown() override {
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
@@ -77,22 +74,12 @@ protected:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(tmp_dir).ok());
         _engine_ref = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
-
-        // restore config
-        config::inverted_index_max_buffered_docs = -1;
-        config::compaction_batch_size = -1;
-        config::inverted_index_compaction_enable = false;
-        config::enable_segcompaction = true;
-        config::enable_ordered_data_compaction = true;
-        config::total_permits_for_compaction_score = 1000000;
-        config::inverted_index_ram_dir_enable = true;
-        config::string_type_length_soft_limit_bytes = _origin_string_soft_limit;
     }
 
     IndexCompactionTest() = default;
     ~IndexCompactionTest() override = default;
 
-    void _build_tablet() {
+    void _build_tablet(bool support_phrase = true) {
         // tablet_schema
         TabletSchemaPB schema_pb;
         schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -104,6 +91,10 @@ protected:
                                                "v1_index", 1, "STRING", "v1");
         std::map<std::string, std::string> properties;
         properties.emplace(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_UNICODE);
+        // Native compaction needs stored frequencies for this norms-bearing index.
+        properties.emplace(INVERTED_INDEX_PARSER_PHRASE_SUPPORT_KEY,
+                           support_phrase ? INVERTED_INDEX_PARSER_PHRASE_SUPPORT_YES
+                                          : INVERTED_INDEX_PARSER_PHRASE_SUPPORT_NO);
         IndexCompactionUtils::construct_column(schema_pb.add_column(), schema_pb.add_index(), 10002,
                                                "v2_index", 2, "STRING", "v2", properties);
         IndexCompactionUtils::construct_column(schema_pb.add_column(), schema_pb.add_index(), 10003,
@@ -577,9 +568,27 @@ protected:
         EXPECT_TRUE(_tablet->init().ok());
     }
 
+    static void _check_wiki_native_columns(const RowsetWriterContext& ctx) {
+        // Phrase-enabled analyzed columns and untokenized columns merge natively.
+        // The phrase-disabled groups (5-8, 13-16, 21-24, 29-32) rebuild their norms.
+        // Selection precedes row filtering, so this also holds when every row is deleted.
+        const std::set<int32_t> native_columns = {0,  1,  2,  3,  4,  9,  10, 11, 12, 17, 18,
+                                                  19, 20, 25, 26, 27, 28, 33, 34, 35, 36};
+        EXPECT_EQ(ctx.columns_to_do_index_compaction, native_columns);
+    }
+
+    void _run_compressed_wiki_test(KeysType keys) {
+        test::set_config(config::enable_compressed_rowid_conversion, true);
+        test::set_config(config::compressed_rowid_conversion_threshold_bytes, 0);
+        test::set_config(config::debug_inverted_index_compaction, false);
+        _build_wiki_tablet(keys, InvertedIndexStorageFormatPB::V2);
+        _run_normal_wiki_test(false, "", 50, keys == KeysType::UNIQUE_KEYS ? 2 : 3, true);
+    }
+
     void _run_normal_wiki_test(bool with_delete = false, const std::string& delete_pred = "",
                                int64_t max_rows_per_segment = 100000,
-                               int output_rowset_segment_number = 1) {
+                               int output_rowset_segment_number = 1,
+                               bool check_compressed_mapping = false) {
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
         EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
         std::string data_file1 =
@@ -616,24 +625,23 @@ protected:
             rowsets.push_back(delete_rowset);
             EXPECT_TRUE(rowsets.size() == (data_files.size() + 1));
         }
-        auto custom_check_index = [this, output_rowset_segment_number](
+        auto custom_check_index = [this, output_rowset_segment_number, check_compressed_mapping](
                                           const BaseCompaction& compaction,
                                           const RowsetWriterContext& ctx) {
+            if (check_compressed_mapping) {
+                ASSERT_NE(compaction._stats.rowid_conversion, nullptr);
+                EXPECT_EQ(compaction._stats.rowid_conversion->mode(),
+                          RowIdConversion::Mode::COMPRESSED);
+            }
             auto keys_type = _tablet_schema->keys_type();
             if (keys_type == KeysType::UNIQUE_KEYS) {
                 EXPECT_EQ(compaction._cur_tablet_schema->inverted_indexes().size(),
                           _tablet_schema->num_columns() - 1);
-                EXPECT_EQ(ctx.columns_to_do_index_compaction.size(),
-                          _tablet_schema->num_columns() - 1);
             } else {
                 EXPECT_EQ(compaction._cur_tablet_schema->inverted_indexes().size(),
                           _tablet_schema->num_columns());
-                EXPECT_EQ(ctx.columns_to_do_index_compaction.size(), _tablet_schema->num_columns());
             }
-            EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(0));
-            EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(1));
-            EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(2));
-            EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(3));
+            _check_wiki_native_columns(ctx);
             EXPECT_EQ(compaction._output_rowset->num_segments(), output_rowset_segment_number)
                     << compaction._output_rowset->num_segments();
         };
@@ -801,9 +809,18 @@ private:
     TabletSharedPtr _tablet = nullptr;
     std::string _absolute_dir;
     std::string _current_dir;
-    decltype(config::string_type_length_soft_limit_bytes) _origin_string_soft_limit = 0;
     int64_t _inc_id = 1000;
 };
+
+DORIS_TEST_SUITE_CONFIG(IndexCompactionTest) {
+    config::inverted_index_dict_path =
+            std::filesystem::current_path().string() +
+            "/contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict";
+    config::enable_segcompaction = false;
+    config::enable_ordered_data_compaction = false;
+    config::total_permits_for_compaction_score = 200000;
+    config::inverted_index_ram_dir_enable = true;
+}
 
 TEST_F(IndexCompactionTest, tes_write_index_normally) {
     _build_tablet();
@@ -886,6 +903,62 @@ TEST_F(IndexCompactionTest, tes_write_index_normally) {
             {0, {{"99", "66", "56", "87", "85", "96", "20000"}, {21, 25, 22, 18, 14, 18, 0}}},
             {3, {{"99", "66", "56", "87", "85", "96", "10000"}, {12, 20, 25, 23, 16, 24, 0}}},
             {1, {{"good", "maybe", "great", "null"}, {197, 191, 194, 0}}},
+            {2, {{"musicstream.com", "http", "https", "null"}, {191, 799, 1201, 0}}}};
+    IndexCompactionUtils::check_meta_and_file(output_rowset_index, _tablet_schema, query_map);
+    IndexCompactionUtils::check_meta_and_file(output_rowset_normal, _tablet_schema, query_map);
+}
+
+TEST_F(IndexCompactionTest, test_phrase_disabled_index_rebuilds_from_column) {
+    _build_tablet(false);
+    ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+    const std::vector<std::string> data_files = {
+            _current_dir + "/be/test/storage/index/inverted/data/data1.csv",
+            _current_dir + "/be/test/storage/index/inverted/data/data2.csv"};
+    std::vector<RowsetSharedPtr> rowsets(data_files.size());
+    auto check_indexes = [](const int32_t& size) { EXPECT_EQ(size, 4); };
+    IndexCompactionUtils::build_rowsets<IndexCompactionUtils::DataRow>(
+            _data_dir, _tablet_schema, _tablet, _engine_ref, rowsets, data_files, _inc_id,
+            check_indexes);
+
+    auto check_native_columns = [](const BaseCompaction& compaction,
+                                   const RowsetWriterContext& ctx) {
+        // The untokenized column still merges natively; the Unicode column must rebuild.
+        EXPECT_EQ(ctx.columns_to_do_index_compaction, (std::set<int32_t> {1}));
+        EXPECT_EQ(compaction._output_rowset->num_segments(), 1);
+    };
+    RowsetSharedPtr output_rowset_index;
+    auto st = IndexCompactionUtils::do_compaction(rowsets, _engine_ref, _tablet, true,
+                                                  output_rowset_index, check_native_columns);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    auto check_raw_rebuild = [](const BaseCompaction& compaction, const RowsetWriterContext& ctx) {
+        EXPECT_TRUE(ctx.columns_to_do_index_compaction.empty());
+        EXPECT_EQ(compaction._output_rowset->num_segments(), 1);
+    };
+    RowsetSharedPtr output_rowset_normal;
+    st = IndexCompactionUtils::do_compaction(rowsets, _engine_ref, _tablet, false,
+                                             output_rowset_normal, check_raw_rebuild);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    const auto& index_path = output_rowset_index->segment_path(0);
+    ASSERT_TRUE(index_path.has_value()) << index_path.error();
+    auto index_reader = IndexCompactionUtils::init_index_file_reader(
+            output_rowset_index, index_path.value(),
+            _tablet_schema->get_inverted_index_storage_format());
+    const auto& normal_path = output_rowset_normal->segment_path(0);
+    ASSERT_TRUE(normal_path.has_value()) << normal_path.error();
+    auto normal_reader = IndexCompactionUtils::init_index_file_reader(
+            output_rowset_normal, normal_path.value(),
+            _tablet_schema->get_inverted_index_storage_format());
+    auto index_dir = index_reader->_open(10002, "");
+    ASSERT_TRUE(index_dir.has_value()) << index_dir.error();
+    auto normal_dir = normal_reader->_open(10002, "");
+    ASSERT_TRUE(normal_dir.has_value()) << normal_dir.error();
+    st = IndexCompactionUtils::check_idx_file_correctness(index_dir->get(), normal_dir->get());
+    EXPECT_TRUE(st.ok()) << st.to_string();
+
+    const std::map<int, QueryData> query_map = {
             {2, {{"musicstream.com", "http", "https", "null"}, {191, 799, 1201, 0}}}};
     IndexCompactionUtils::check_meta_and_file(output_rowset_index, _tablet_schema, query_map);
     IndexCompactionUtils::check_meta_and_file(output_rowset_normal, _tablet_schema, query_map);
@@ -1499,11 +1572,7 @@ TEST_F(IndexCompactionTest, tes_wikipedia_dup_v2_with_total_delete) {
                                      const RowsetWriterContext& ctx) {
         EXPECT_EQ(compaction._cur_tablet_schema->inverted_indexes().size(),
                   _tablet_schema->num_columns());
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.size() == _tablet_schema->num_columns());
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(0));
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(1));
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(2));
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(3));
+        _check_wiki_native_columns(ctx);
         EXPECT_TRUE(compaction._output_rowset->num_segments() == 0);
     };
 
@@ -1572,11 +1641,7 @@ TEST_F(IndexCompactionTest, tes_wikipedia_mow_v2_with_total_delete) {
                                      const RowsetWriterContext& ctx) {
         EXPECT_EQ(compaction._cur_tablet_schema->inverted_indexes().size(),
                   _tablet_schema->num_columns() - 1);
-        EXPECT_EQ(ctx.columns_to_do_index_compaction.size(), _tablet_schema->num_columns() - 1);
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(0));
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(1));
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(2));
-        EXPECT_TRUE(ctx.columns_to_do_index_compaction.contains(3));
+        _check_wiki_native_columns(ctx);
         EXPECT_TRUE(compaction._output_rowset->num_segments() == 0);
     };
 
@@ -1618,22 +1683,37 @@ TEST_F(IndexCompactionTest, tes_wikipedia_mow_v2_multiple_dest_segments) {
     _run_normal_wiki_test(false, "", 50, 2);
 }
 
-TEST_F(IndexCompactionTest, tes_wikipedia_dup_v2_multiple_src_lucene_segments) {
+TEST_F(IndexCompactionTest, compressed_rowid_conversion_dup_matches_rebuild) {
+    _run_compressed_wiki_test(KeysType::DUP_KEYS);
+}
+
+TEST_F(IndexCompactionTest, compressed_rowid_conversion_mow_matches_rebuild) {
+    _run_compressed_wiki_test(KeysType::UNIQUE_KEYS);
+}
+
+DORIS_TEST_CONFIG(IndexCompactionTest, tes_wikipedia_dup_v2_multiple_src_lucene_segments) {
     config::inverted_index_max_buffered_docs = 100;
+}
+
+TEST_F(IndexCompactionTest, tes_wikipedia_dup_v2_multiple_src_lucene_segments) {
     _build_wiki_tablet(KeysType::DUP_KEYS, InvertedIndexStorageFormatPB::V2);
     _run_normal_wiki_test();
 }
 
-TEST_F(IndexCompactionTest, tes_wikipedia_mow_v2_multiple_src_lucene_segments) {
+DORIS_TEST_CONFIG(IndexCompactionTest, tes_wikipedia_mow_v2_multiple_src_lucene_segments) {
     config::inverted_index_max_buffered_docs = 100;
+}
+
+TEST_F(IndexCompactionTest, tes_wikipedia_mow_v2_multiple_src_lucene_segments) {
     _build_wiki_tablet(KeysType::UNIQUE_KEYS, InvertedIndexStorageFormatPB::V2);
     _run_normal_wiki_test();
 }
 
-TEST_F(IndexCompactionTest, test_inverted_index_ram_dir_disable) {
-    bool original_ram_dir_enable = config::inverted_index_ram_dir_enable;
+DORIS_TEST_CONFIG(IndexCompactionTest, test_inverted_index_ram_dir_disable) {
     config::inverted_index_ram_dir_enable = false;
+}
 
+TEST_F(IndexCompactionTest, test_inverted_index_ram_dir_disable) {
     _build_tablet();
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
     EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
@@ -1710,16 +1790,14 @@ TEST_F(IndexCompactionTest, test_inverted_index_ram_dir_disable) {
             {2, {{"musicstream.com", "http", "https", "null"}, {191, 799, 1201, 0}}}};
     IndexCompactionUtils::check_meta_and_file(output_rowset_index, _tablet_schema, query_map);
     IndexCompactionUtils::check_meta_and_file(output_rowset_normal, _tablet_schema, query_map);
+}
 
-    config::inverted_index_ram_dir_enable = original_ram_dir_enable;
+DORIS_TEST_CONFIG(IndexCompactionTest, test_inverted_index_ram_dir_disable_with_debug_point) {
+    config::enable_debug_points = true;
+    config::inverted_index_ram_dir_enable = false;
 }
 
 TEST_F(IndexCompactionTest, test_inverted_index_ram_dir_disable_with_debug_point) {
-    bool original_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
-    bool original_ram_dir_enable = config::inverted_index_ram_dir_enable;
-    config::inverted_index_ram_dir_enable = false;
-
     _build_tablet();
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
     EXPECT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
@@ -1753,21 +1831,20 @@ TEST_F(IndexCompactionTest, test_inverted_index_ram_dir_disable_with_debug_point
     EXPECT_THAT(st.to_string(), testing::HasSubstr("compact_column_delete_tmp_path_error"));
 
     DebugPoints::instance()->remove("compact_column_delete_tmp_path_error");
+}
 
-    config::inverted_index_ram_dir_enable = original_ram_dir_enable;
-    config::enable_debug_points = original_enable_debug_points;
+DORIS_TEST_CONFIG(IndexCompactionTest,
+                  snii_native_merge_validates_rowids_once_and_matches_raw_rebuild) {
+    config::enable_debug_points = true;
 }
 
 TEST_F(IndexCompactionTest, snii_native_merge_validates_rowids_once_and_matches_raw_rebuild) {
-    const bool old_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
     constexpr std::string_view kValidationPoint =
             "Compaction::snii_validated_rowid_conversion_created";
     constexpr std::string_view kReaderInitPoint = "Compaction::snii_eligibility_reader_initialized";
     DEFER({
         DebugPoints::instance()->remove(std::string(kValidationPoint));
         DebugPoints::instance()->remove(std::string(kReaderInitPoint));
-        config::enable_debug_points = old_debug_points;
     });
 
     _build_snii_multi_index_tablet();
@@ -1860,15 +1937,17 @@ TEST_F(IndexCompactionTest, snii_native_merge_compacts_phrase_and_docs_only_sibl
     }
 }
 
-TEST_F(IndexCompactionTest, snii_native_merge_aborts_after_partial_destination_creation) {
-    const bool old_debug_points = config::enable_debug_points;
+DORIS_TEST_CONFIG(IndexCompactionTest,
+                  snii_native_merge_aborts_after_partial_destination_creation) {
     config::enable_debug_points = true;
+}
+
+TEST_F(IndexCompactionTest, snii_native_merge_aborts_after_partial_destination_creation) {
     constexpr std::string_view kFailurePoint = "Compaction::before_add_snii_destination_session";
     constexpr std::string_view kAbortPoint = "Compaction::snii_destination_session_aborted";
     DEFER({
         DebugPoints::instance()->remove(std::string(kFailurePoint));
         DebugPoints::instance()->remove(std::string(kAbortPoint));
-        config::enable_debug_points = old_debug_points;
     });
 
     _build_snii_multi_index_tablet();
@@ -1899,14 +1978,14 @@ TEST_F(IndexCompactionTest, snii_native_merge_aborts_after_partial_destination_c
     }
 }
 
-TEST_F(IndexCompactionTest, snii_native_merge_mem_limit_arms_raw_rebuild_without_wrapping) {
-    const bool old_debug_points = config::enable_debug_points;
+DORIS_TEST_CONFIG(IndexCompactionTest,
+                  snii_native_merge_mem_limit_arms_raw_rebuild_without_wrapping) {
     config::enable_debug_points = true;
+}
+
+TEST_F(IndexCompactionTest, snii_native_merge_mem_limit_arms_raw_rebuild_without_wrapping) {
     constexpr std::string_view kFailurePoint = "Compaction::before_execute_snii_merge";
-    DEFER({
-        DebugPoints::instance()->remove(std::string(kFailurePoint));
-        config::enable_debug_points = old_debug_points;
-    });
+    DEFER({ DebugPoints::instance()->remove(std::string(kFailurePoint)); });
 
     _build_snii_multi_index_tablet();
     const std::vector<RowsetSharedPtr> rowsets = _build_snii_source_rowsets();
@@ -1927,14 +2006,13 @@ TEST_F(IndexCompactionTest, snii_native_merge_mem_limit_arms_raw_rebuild_without
     }
 }
 
-TEST_F(IndexCompactionTest, snii_native_merge_corruption_arms_raw_rebuild_fallback) {
-    const bool old_debug_points = config::enable_debug_points;
+DORIS_TEST_CONFIG(IndexCompactionTest, snii_native_merge_corruption_arms_raw_rebuild_fallback) {
     config::enable_debug_points = true;
+}
+
+TEST_F(IndexCompactionTest, snii_native_merge_corruption_arms_raw_rebuild_fallback) {
     constexpr std::string_view kFailurePoint = "Compaction::before_execute_snii_merge";
-    DEFER({
-        DebugPoints::instance()->remove(std::string(kFailurePoint));
-        config::enable_debug_points = old_debug_points;
-    });
+    DEFER({ DebugPoints::instance()->remove(std::string(kFailurePoint)); });
 
     _build_snii_multi_index_tablet();
     const std::vector<RowsetSharedPtr> rowsets = _build_snii_source_rowsets();
@@ -1955,4 +2033,5 @@ TEST_F(IndexCompactionTest, snii_native_merge_corruption_arms_raw_rebuild_fallba
         EXPECT_TRUE(rowset->is_skip_index_compaction(1));
     }
 }
+
 } // namespace doris

@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -44,10 +45,10 @@
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/tablet_info.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
-static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* engine_ref = nullptr;
 
 static void open_engine() {
@@ -64,9 +65,6 @@ static void open_engine() {
 }
 
 static void set_up() {
-    char buffer[MAX_PATH_LEN];
-    EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-    config::storage_root_path = std::string(buffer) + "/data_test";
     auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
     ASSERT_TRUE(st.ok()) << st;
     st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -97,6 +95,11 @@ public:
     static void SetUpTestSuite() { set_up(); }
     static void TearDownTestSuite() { tear_down(); }
 };
+
+// The suite's storage engine lives in ./data_test; restart_engine() opens it there again.
+DORIS_TEST_SUITE_CONFIG(GroupRowsetBuilderTest) {
+    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+}
 
 TEST_F(GroupRowsetBuilderTest, buildWithChangelogMeta) {
     std::unique_ptr<RuntimeProfile> profile = std::make_unique<RuntimeProfile>("CreateTablet");
@@ -278,6 +281,40 @@ TEST_F(GroupRowsetBuilderTest, recoverMultipleChangelogPairsInOneTxn) {
         EXPECT_EQ(txn_info->second->attach_changelog.rowset->rowset_meta()->tablet_id(),
                   changelog_tablet_id);
     }
+}
+
+TEST_F(GroupRowsetBuilderTest, MappingRequiredOnlyForPositiveSourceRelationship) {
+    const auto descriptors = testutil::create_descriptor_table({});
+    TOlapTableSchemaParam wire;
+    wire.db_id = 1;
+    wire.table_id = 2;
+    wire.version = 1;
+    wire.tuple_desc = descriptors.tupleDescriptors[0];
+    wire.indexes.resize(1);
+    wire.indexes[0].id = 10;
+    wire.indexes[0].schema_hash = 0;
+    // FE sets this field on ordinary indexes too; explicit zero is ordinary.
+    wire.indexes[0].__set_changelog_index_id(0);
+    TOlapTableIndexSchema target;
+    target.id = 20;
+    target.schema_hash = 0;
+    target.__set_changelog_index_id(20);
+    wire.__set_changelog_index_schemas({target});
+    OlapTableSchemaParam ordinary;
+    ASSERT_TRUE(ordinary.init(wire).ok());
+    POlapTableSchemaParam encoded;
+    ordinary.to_protobuf(&encoded);
+    encoded.mutable_indexes(0)->set_changelog_index_id(0);
+    encoded.mutable_changelog_index_schemas(0)->set_changelog_index_id(20);
+    OlapTableSchemaParam recovered;
+    EXPECT_TRUE(recovered.init(encoded).ok());
+
+    wire.indexes[0].__set_changelog_index_id(20);
+    OlapTableSchemaParam missing_thrift;
+    EXPECT_FALSE(missing_thrift.init(wire).ok());
+    encoded.mutable_indexes(0)->set_changelog_index_id(20);
+    OlapTableSchemaParam missing_protobuf;
+    EXPECT_FALSE(missing_protobuf.init(encoded).ok());
 }
 
 } // namespace doris
