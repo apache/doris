@@ -102,10 +102,15 @@ suite("test_iceberg_create_binary_column", "p0,external,iceberg,external_docker,
     assertEquals([[1, "FFFEF8"], [2, "01"]], sql("""SELECT id, hex(b) FROM binary_partitioned ORDER BY id"""))
 
     sql """CREATE TABLE binary_ctas AS SELECT id, payload, arr FROM binary_columns"""
-    assertEquals("binary", icebergTypes("binary_ctas").payload)
-    assertEquals([[1, "FFFEF8"]], sql("""SELECT id, hex(payload) FROM binary_ctas ORDER BY id"""))
-    sql """CREATE TABLE binary_ctas_const AS SELECT 1 AS id, X'FFFEF8' AS b"""
+    def ctasTypes = icebergTypes("binary_ctas")
+    assertEquals("binary", ctasTypes.payload)
+    assertEquals("binary", ctasTypes.arr.element)
+    assertEquals([[1, "FFFEF8", "FFFE"]],
+            sql("""SELECT id, hex(payload), hex(arr[1]) FROM binary_ctas ORDER BY id"""))
+    // a bare 1 is TINYINT, which Iceberg cannot store
+    sql """CREATE TABLE binary_ctas_const AS SELECT CAST(1 AS INT) AS id, X'FFFEF8' AS b"""
     assertEquals("binary", icebergTypes("binary_ctas_const").b)
+    assertEquals([[1, "FFFEF8"]], sql("""SELECT id, hex(b) FROM binary_ctas_const ORDER BY id"""))
 
     // only CREATE TABLE maps VARBINARY, so ALTER keeps its current behavior
     test {

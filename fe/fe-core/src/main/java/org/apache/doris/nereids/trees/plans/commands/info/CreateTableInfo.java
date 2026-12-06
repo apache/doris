@@ -481,9 +481,12 @@ public class CreateTableInfo {
         Preconditions.checkState(!Strings.isNullOrEmpty(ctlName), "catalog name is null or empty");
         Preconditions.checkState(!Strings.isNullOrEmpty(dbName), "database name is null or empty");
 
+        // Only nested VARBINARY needs the connector's opt-in; ordinary DDL must not initialize a connector for it.
+        boolean allowNestedVarbinary = columns.stream().anyMatch(ColumnDefinition::containsNestedVarBinaryType)
+                && targetCatalog instanceof PluginDrivenExternalCatalog
+                && ((PluginDrivenExternalCatalog) targetCatalog)
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_VARBINARY_COLUMN);
         //check datatype: datev1, decimalv2
-        boolean allowVarbinary = columns.stream().anyMatch(c -> TypeCoercionUtils.hasVarBinaryType(c.getType()))
-                && targetSupportsVarbinaryColumn();
         for (ColumnDefinition columnDef : columns) {
             columnDef.analyzeType();
             String columnNameUpperCase = columnDef.getName().toUpperCase();
@@ -495,7 +498,7 @@ public class CreateTableInfo {
             if (targetIsInternalCatalog && columnDef.getType().isVarBinaryType()) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
-            columnDef.setAllowVarbinary(allowVarbinary);
+            columnDef.setAllowNestedVarbinary(allowNestedVarbinary);
             if (columnDef.getType().isDateType() && Config.disable_datev1) {
                 throw new AnalysisException(
                         "Disable to create table with `DATE` type columns, please use `DATEV2`.");
@@ -876,14 +879,6 @@ public class CreateTableInfo {
                 checkPartitionNullity(columns, partitionTableInfo);
             }
         }
-    }
-
-    // only called when a column has VARBINARY, because it initializes the catalog
-    private boolean targetSupportsVarbinaryColumn() {
-        CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
-        return catalog instanceof PluginDrivenExternalCatalog
-                && ((PluginDrivenExternalCatalog) catalog)
-                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_VARBINARY_COLUMN);
     }
 
     /**

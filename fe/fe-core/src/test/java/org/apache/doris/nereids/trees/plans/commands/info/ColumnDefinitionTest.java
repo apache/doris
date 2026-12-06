@@ -42,6 +42,8 @@ import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.UuidType;
 import org.apache.doris.nereids.types.VarBinaryType;
+import org.apache.doris.nereids.types.VariantField;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.thrift.TColumn;
 
@@ -270,9 +272,10 @@ public class ColumnDefinitionTest {
     }
 
     @Test
-    public void testNestedVarbinaryNeedsAllowVarbinary() {
+    public void testNestedVarbinaryNeedsAllowNestedVarbinary() {
         DataType vb = VarBinaryType.INSTANCE;
         List<DataType> nested = ImmutableList.of(ArrayType.of(vb), MapType.of(StringType.INSTANCE, vb),
+                MapType.of(vb, IntegerType.INSTANCE),
                 new StructType(ImmutableList.of(new StructField("x", vb, true, ""))));
         for (DataType type : nested) {
             ColumnDefinition rejected = new ColumnDefinition("b", type, true);
@@ -280,14 +283,31 @@ public class ColumnDefinitionTest {
             Assertions.assertTrue(error.getMessage().contains("unsupported sub-type"), error.getMessage());
 
             ColumnDefinition allowed = new ColumnDefinition("b", type, true);
-            allowed.setAllowVarbinary(true);
+            allowed.setAllowNestedVarbinary(true);
             Assertions.assertDoesNotThrow(() -> validateExternal(allowed));
             Assertions.assertEquals(type, allowed.getType(), "validation must not rewrite the declared type");
         }
-        // the flag must not skip the other type checks
+        // the flag must not skip the other type checks, and their errors name the declared type
         ColumnDefinition badKey = new ColumnDefinition("b", MapType.of(ArrayType.of(vb), vb), true);
-        badKey.setAllowVarbinary(true);
-        Assertions.assertThrows(AnalysisException.class, () -> validateExternal(badKey));
+        badKey.setAllowNestedVarbinary(true);
+        AnalysisException keyError = Assertions.assertThrows(AnalysisException.class,
+                () -> validateExternal(badKey));
+        Assertions.assertTrue(keyError.getMessage().contains("array<varbinary"), keyError.getMessage());
+        // Variant predefined fields keep their own sub-type rules
+        ColumnDefinition variant = new ColumnDefinition("v",
+                new VariantType(ImmutableList.of(new VariantField("x", vb, ""))), true);
+        variant.setAllowNestedVarbinary(true);
+        AnalysisException variantError = Assertions.assertThrows(AnalysisException.class,
+                () -> validateExternal(variant));
+        Assertions.assertTrue(variantError.getMessage().contains("VARIANT unsupported sub-type"),
+                variantError.getMessage());
+        // one column can carry both opted-in nested spatial and nested VARBINARY leaves
+        ColumnDefinition mixed = new ColumnDefinition("g", ArrayType.of(new StructType(ImmutableList.of(
+                new StructField("p", new GeometryType("EPSG:3857"), true, ""), new StructField("b", vb, true, "")))),
+                true);
+        mixed.setAllowNestedVarbinary(true);
+        Assertions.assertDoesNotThrow(() -> mixed.validate(false, ImmutableSet.of(), ImmutableSet.of(), false,
+                KeysType.DUP_KEYS, false, true));
     }
 
     private static void validateExternal(ColumnDefinition column) {

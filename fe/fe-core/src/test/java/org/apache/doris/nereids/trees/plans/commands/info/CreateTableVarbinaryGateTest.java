@@ -74,9 +74,10 @@ public class CreateTableVarbinaryGateTest extends TestWithFeService {
             Assertions.assertDoesNotThrow(() -> validate("create table plugin_ctl.db1.t (id int, " + cols + ")"),
                     cols);
         }
-        // masking VARBINARY must not skip the other type checks
-        Assertions.assertThrows(AnalysisException.class,
+        // opting VARBINARY in must not skip the other type checks, and their errors name the declared type
+        AnalysisException badKey = Assertions.assertThrows(AnalysisException.class,
                 () -> validate("create table plugin_ctl.db1.t (id int, b map<array<varbinary>, int>)"));
+        Assertions.assertTrue(badKey.getMessage().contains("array<varbinary"), badKey.getMessage());
         Assertions.assertThrows(AnalysisException.class, () -> validate("create table plugin_ctl.db1.t (id int, "
                 + "b array<array<array<array<array<array<array<array<array<array<varbinary>>>>>>>>>>)"));
     }
@@ -105,10 +106,15 @@ public class CreateTableVarbinaryGateTest extends TestWithFeService {
     }
 
     @Test
-    public void capabilityIsCheckedOnlyWhenAColumnHasVarbinary() {
+    public void capabilityIsCheckedOnlyWhenAColumnNestsVarbinary() {
         capabilityChecks.set(0);
         validate("create table plugin_ctl.db1.t (id int, s string)");
         Assertions.assertEquals(0, capabilityChecks.get(), "no VARBINARY must not force the catalog to initialize");
+        // top-level VARBINARY is left to the connector, so it must not initialize the catalog either
+        validate("create table plugin_ctl.db1.t (id int, b varbinary, d varbinary(16))");
+        Assertions.assertEquals(0, capabilityChecks.get(), "top-level VARBINARY must not ask for the capability");
+        validate("create table plugin_ctl.db1.t (id int, b varbinary, a array<varbinary>)");
+        Assertions.assertEquals(1, capabilityChecks.get(), "nested VARBINARY asks for the capability once");
     }
 
     @Test

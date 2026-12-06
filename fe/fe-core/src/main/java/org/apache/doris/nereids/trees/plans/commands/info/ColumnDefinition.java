@@ -40,7 +40,6 @@ import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.TinyIntType;
-import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
@@ -82,8 +81,8 @@ public class ColumnDefinition {
     private Set<String> generatedColumnsThatReferToThis = new HashSet<>();
     // if add hidden column, must set enableAddHiddenColumn true
     private boolean enableAddHiddenColumn = false;
-    // OLAP tables cannot store VARBINARY, so only a connector declaring SUPPORTS_VARBINARY_COLUMN sets this
-    private boolean allowVarbinary = false;
+    // nested VARBINARY is allowed only when the target connector declares SUPPORTS_VARBINARY_COLUMN
+    private boolean allowNestedVarbinary = false;
 
     public ColumnDefinition(String name, DataType type, boolean isKey, AggregateType aggType, boolean isNullable,
             Optional<DefaultValue> defaultValue, String comment) {
@@ -188,6 +187,10 @@ public class ColumnDefinition {
 
     public boolean containsNestedSpatialType() {
         return type.isComplexType() && containsSpatialType(type);
+    }
+
+    public boolean containsNestedVarBinaryType() {
+        return type.isComplexType() && TypeCoercionUtils.hasVarBinaryType(type);
     }
 
     public AggregateType getAggType() {
@@ -476,13 +479,7 @@ public class ColumnDefinition {
                     "Cannot use `VARIANT` type column named with a `.` character: " + name);
         }
         analyzeType();
-        // nested VARBINARY is not a supported sub-type, so check the rest of the type without it
-        DataType typeToValidate = allowVarbinary ? maskVarBinary(type) : type;
-        if (allowNestedSpatialTypes) {
-            typeToValidate.validateDataTypeWithSpatialLeaves();
-        } else {
-            typeToValidate.validateDataType();
-        }
+        type.validateDataTypeWithNestedLeaves(allowNestedSpatialTypes, allowNestedVarbinary);
         if (type.typeContainsFile()) {
             throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
                     + "': FILE and types containing FILE cannot be used as table columns");
@@ -886,12 +883,8 @@ public class ColumnDefinition {
         this.enableAddHiddenColumn = enableAddHiddenColumn;
     }
 
-    public void setAllowVarbinary(boolean allowVarbinary) {
-        this.allowVarbinary = allowVarbinary;
-    }
-
-    private static DataType maskVarBinary(DataType type) {
-        return TypeCoercionUtils.replaceSpecifiedType(type, VarBinaryType.class, StringType.INSTANCE);
+    public void setAllowNestedVarbinary(boolean allowNestedVarbinary) {
+        this.allowNestedVarbinary = allowNestedVarbinary;
     }
 
     private void validateGeneratedColumnInfo() {
