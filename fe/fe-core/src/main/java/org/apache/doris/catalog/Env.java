@@ -3869,13 +3869,13 @@ public class Env {
                 writeEditLog, batchPartitions, false);
     }
 
-    public void addPartition(Database db, String tableName, AddPartitionOp addPartitionOp,
+    public Optional<Long> addPartition(Database db, String tableName, AddPartitionOp addPartitionOp,
                                              boolean isCreateTable, long generatedPartitionId,
                                              boolean writeEditLog,
                                              List<Pair<PartitionPersistInfo, Partition>> batchPartitions,
                                              boolean enforceAutoPartitionLimit)
             throws DdlException {
-        getInternalCatalog().addPartition(db, tableName, addPartitionOp,
+        return getInternalCatalog().addPartition(db, tableName, addPartitionOp,
                 isCreateTable, generatedPartitionId, writeEditLog, batchPartitions, enforceAutoPartitionLimit);
     }
 

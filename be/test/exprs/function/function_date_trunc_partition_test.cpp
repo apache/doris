@@ -41,10 +41,10 @@ namespace doris {
 namespace {
 
 void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue expected,
-                      bool use_utc = true) {
+                      TimestampTzValue input_value = make_timestamptz(2024, 1, 4, 1, 0, 0,
+                                                                      123456)) {
     const auto type = std::make_shared<DataTypeTimeStampTz>(6);
     const auto unit_type = std::make_shared<DataTypeString>();
-    const auto input_value = make_timestamptz(2024, 1, 4, 1, 0, 0, 123456);
     SCOPED_TRACE(zone);
     SCOPED_TRACE(partition_context);
     auto input = ColumnTimeStampTz::create();
@@ -61,7 +61,7 @@ void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue
     ASSERT_TRUE(cctz::load_time_zone(zone, &utils._state->_timezone_obj));
     auto* context = utils.get_fn_ctx();
     if (partition_context) {
-        context->set_auto_partition_boundary_context(use_utc);
+        context->set_auto_partition_boundary_context();
     }
     ASSERT_TRUE(function->open(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
     ASSERT_TRUE(function->open(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
@@ -74,7 +74,7 @@ void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue
 
 } // namespace
 
-TEST(DateTruncPartitionTest, TimestampTzUsesUtcOnlyForPartitionBoundaries) {
+TEST(DateTruncPartitionTest, TimestampTzPreservesSessionFloorForOrdinaryAndPartitionExpressions) {
     const auto utc_midnight = make_timestamptz(2024, 1, 4, 0, 0, 0, 0);
     const std::vector<std::pair<const char*, TimestampTzValue>> cases = {
             {"UTC", utc_midnight},
@@ -83,9 +83,26 @@ TEST(DateTruncPartitionTest, TimestampTzUsesUtcOnlyForPartitionBoundaries) {
             {"America/New_York", make_timestamptz(2024, 1, 3, 5, 0, 0, 0)}};
     for (const auto& [zone, local_midnight] : cases) {
         check_date_trunc(zone, false, local_midnight);
-        check_date_trunc(zone, true, local_midnight, false);
-        check_date_trunc(zone, true, utc_midnight);
+        check_date_trunc(zone, true, local_midnight);
     }
+}
+
+TEST(DateTruncPartitionTest, TimestampTzAutomaticBoundaryPreservesLegacyInstant) {
+    check_date_trunc("Asia/Shanghai", true, make_timestamptz(2024, 1, 3, 16, 0, 0, 0));
+}
+
+TEST(DateTruncPartitionTest, TimestampTzAutomaticFloorStaysWithinDateDomain) {
+    const auto lower = make_timestamptz(0, 1, 1, 0, 0, 0, 0);
+    check_date_trunc("Etc/GMT-8", true, lower, make_timestamptz(0, 1, 1, 12, 0, 0, 0));
+    check_date_trunc("Etc/GMT+8", true, lower, make_timestamptz(0, 1, 1, 4, 0, 0, 0));
+    check_date_trunc("Etc/GMT-8", true, make_timestamptz(9999, 12, 31, 0, 0, 0, 0),
+                     make_timestamptz(9999, 12, 31, 20, 0, 0, 0));
+    for (const auto* zone : {"Etc/GMT-8", "Etc/GMT+8"}) {
+        check_date_trunc(zone, true, make_timestamptz(0, 3, 1, 0, 0, 0, 0),
+                         make_timestamptz(0, 3, 1, 1, 0, 0, 0));
+    }
+    check_date_trunc("Etc/GMT-8", true, make_timestamptz(2024, 1, 4, 16, 0, 0, 0),
+                     make_timestamptz(2024, 1, 4, 20, 0, 0, 0));
 }
 
 } // namespace doris

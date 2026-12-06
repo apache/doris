@@ -57,7 +57,6 @@ std::unique_ptr<FunctionContext> FunctionContext::clone() {
     new_context->_check_overflow_for_decimal = _check_overflow_for_decimal;
     new_context->_enable_strict_mode = _enable_strict_mode;
     new_context->_is_auto_partition_boundary_context = _is_auto_partition_boundary_context;
-    new_context->_use_utc_partition_boundaries = _use_utc_partition_boundaries;
     new_context->_string_as_jsonb_string = _string_as_jsonb_string;
     new_context->_jsonb_string_as_string = _jsonb_string_as_string;
     return new_context;

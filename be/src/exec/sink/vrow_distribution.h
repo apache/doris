@@ -136,14 +136,13 @@ public:
 
     Status open(RowDescriptor* output_row_desc) {
         if (_vpartition->is_auto_partition()) {
-            _use_utc_boundaries = _use_utc_partition_boundaries();
             auto [part_ctxs, part_funcs] = _get_partition_function();
             _is_timestamptz_auto_range =
                     part_funcs.front()->data_type()->get_primitive_type() == TYPE_TIMESTAMPTZ &&
                     part_funcs.front()->fn().name.function_name == "date_trunc";
             for (auto part_ctx : part_ctxs) {
                 RETURN_IF_ERROR(part_ctx->prepare(_state, *output_row_desc));
-                part_ctx->set_auto_partition_boundary_context(_use_utc_boundaries);
+                part_ctx->set_auto_partition_boundary_context();
                 RETURN_IF_ERROR(part_ctx->open(_state));
             }
         }
@@ -217,7 +216,6 @@ private:
     void _reset_row_part_tablet_ids(std::vector<RowPartTabletIds>& row_part_tablet_ids,
                                     int64_t rows);
     void _reset_find_tablets(int64_t rows);
-    bool _use_utc_partition_boundaries() const;
 
     struct NullableStringListHash {
         std::size_t _hash(const TNullableStringLiteral& arg) const {
@@ -239,8 +237,6 @@ private:
     int _batch_size = 0;
 
     // for auto partitions
-    // Expression evaluation and request formatting must use the same mode for the whole load.
-    bool _use_utc_boundaries = false;
     bool _is_timestamptz_auto_range = false;
     std::vector<std::vector<TNullableStringLiteral>> _partitions_need_create;
     std::vector<std::vector<TNullableStringLiteral>> _original_partition_values;
@@ -274,8 +270,8 @@ private:
     // Retain learned formal IDs even after overwrite replaces their routing entries. A later
     // create response can still return the old ID and must not restore its formal tablets.
     std::set<int64_t> _known_partition_ids;
-    // Only temporary IDs returned by replacement are exempt from another replacement.
-    std::set<int64_t> _replacement_partition_ids;
+    // Direct formal targets (group-owned or legacy FE responses) and temporary replacements.
+    std::set<int64_t> _overwrite_target_partition_ids;
 };
 
 } // namespace doris

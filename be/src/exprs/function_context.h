@@ -86,8 +86,6 @@ public:
 
     bool is_auto_partition_boundary_context() const { return _is_auto_partition_boundary_context; }
 
-    bool use_utc_partition_boundaries() const { return _use_utc_partition_boundaries; }
-
     bool set_check_overflow_for_decimal(bool check_overflow_for_decimal) {
         return _check_overflow_for_decimal = check_overflow_for_decimal;
     }
@@ -96,10 +94,7 @@ public:
         return _enable_strict_mode = enable_strict_mode;
     }
 
-    void set_auto_partition_boundary_context(bool use_utc = true) {
-        _is_auto_partition_boundary_context = true;
-        _use_utc_partition_boundaries = use_utc;
-    }
+    void set_auto_partition_boundary_context() { _is_auto_partition_boundary_context = true; }
 
     void set_string_as_jsonb_string(bool string_as_jsonb_string) {
         _string_as_jsonb_string = string_as_jsonb_string;
@@ -208,7 +203,6 @@ private:
     bool _check_overflow_for_decimal = false;
     bool _enable_strict_mode = false;
     bool _is_auto_partition_boundary_context = false;
-    bool _use_utc_partition_boundaries = false;
 
     bool _string_as_jsonb_string = false;
     bool _jsonb_string_as_string = false;

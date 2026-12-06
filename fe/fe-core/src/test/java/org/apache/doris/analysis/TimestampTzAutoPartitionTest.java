@@ -252,6 +252,46 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rangeBuildsOneBucketForDenseOriginalKeys(boolean existing) throws Exception {
+        OlapTable table = create("range_dense_" + existing, "RANGE (date_trunc(ts, 'day')) "
+                + (existing ? "(PARTITION existing VALUES [('2024-01-04 00:00:00+00:00'), "
+                        + "('2024-01-05 00:00:00+00:00')))" : "()"));
+        LocalDateTime start = LocalDateTime.of(2024, 1, 4, 0, 0);
+        String[] originals = new String[8192];
+        for (int i = 0; i < originals.length; i++) {
+            originals[i] = timestampKey(table, start.plusSeconds(i)).getKeys().get(0).getStringValue();
+        }
+        TCreatePartitionRequest request = rangeRequest(table, "2024-01-04 00:00:00+00:00", originals);
+        PartitionExprUtil.AutoPartitionPlan plan;
+        AtomicLong bucketParses = new AtomicLong();
+        try (MockedStatic<DateLiteralUtils> literals = Mockito.mockStatic(
+                DateLiteralUtils.class, Mockito.CALLS_REAL_METHODS)) {
+            literals.when(() -> DateLiteralUtils.createLiteral(Mockito.anyString(), Mockito.any()))
+                    .thenAnswer(invocation -> {
+                        bucketParses.incrementAndGet();
+                        return invocation.callRealMethod();
+                    });
+            plan = PartitionExprUtil.planAutomaticPartitions(table, new ArrayList<>(request.getPartitionValues()),
+                    table.getPartitionInfo(), request.getOriginalPartitionValues());
+        }
+        Assertions.assertEquals(existing ? 0 : 1, plan.getNewPartitionNames().size());
+        if (existing) {
+            Assertions.assertEquals(Set.of(table.getPartition("existing").getId()), plan.getPartitionIds(table));
+        } else {
+            PartitionKeyDesc desc = plan.buildAddPartitionOps(table).values().iterator().next()
+                    .getSingeRangePartitionDesc().getPartitionKeyDesc();
+            Assertions.assertEquals(Range.closedOpen(timestampKey(table, start), timestampKey(table, start.plusDays(1))),
+                    Range.closedOpen(PartitionKey.createPartitionKey(desc.getLowerValues(),
+                            table.getPartitionInfo().getPartitionColumns()),
+                            PartitionKey.createPartitionKey(desc.getUpperValues(),
+                                    table.getPartitionInfo().getPartitionColumns())));
+        }
+        Assertions.assertEquals(existing ? 0 : 1, bucketParses.get(),
+                "Covered originals must not be parsed again to construct bucket bounds");
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {1, 1025})
     void rangeFindsManyGapsWithoutRepeatedBucketScans(int gapCount) throws Exception {
         int existingCount = 1024;

@@ -23,8 +23,7 @@ include "Status.thrift"
 include "Types.thrift"
 
 const i64 IS_SET_DEFAULT_ROWSET_TO_BETA_BIT = 0x01;
-// The Master accepts UTC TIMESTAMPTZ buckets and fills gaps around existing ranges.
-const i64 USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT = 0x02;
+// 0x02 reserved: removed USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT from PR #71158.
 
 struct TFrontendInfo {
     1: optional Types.TNetworkAddress coordinator_address

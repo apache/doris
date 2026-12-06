@@ -274,6 +274,15 @@ public class PartitionExprUtil {
                 // Use the catalog's typed parser: historical offsets such as +08:05:43 are valid.
                 // Equivalent instants and fractional precisions must produce the same LIST name.
                 typedKey = PartitionKey.createListPartitionKey(rawValues, partitionColumn);
+                if (originalPartitionValues != null) {
+                    // A preceding row can already have planned this bucket. Reuse its interval
+                    // before reparsing or formatting bounds for every remaining row in the batch.
+                    String coveringName = lookup.ranges.get(typedKey);
+                    if (coveringName != null) {
+                        result.expectedRanges.put(coveringName, lookup.fullRanges.get(coveringName));
+                        continue;
+                    }
+                }
                 for (int i = 0; i < curPartitionValues.size(); i++) {
                     if (curPartitionValues.get(i) != null && partitionColumn.get(i).getType().isTimeStampTz()) {
                         curPartitionValues.set(i, typedKey.getKeys().get(i).getStringValue());
@@ -296,8 +305,8 @@ public class PartitionExprUtil {
                         ? ((DateLiteral) beginDateTime).getTimeFormatter()
                         : ((TimeStampNsLiteral) beginDateTime).toLocalDateTime();
                 if (originalPartitionValues != null) {
-                    // New writers can retain either heartbeat mode. Resolve one UTC bucket at
-                    // the Master so concurrent requests for the same row use the same ADD name.
+                    // Writers preserve legacy session floors for old FE. Use the original UTC
+                    // instant here so all writers resolve the same bucket and ADD name.
                     beginLocalDateTime = timestampTzDateTrunc((DateLiteral) beginDateTime, intervalInfo.timeUnit);
                     beginDateTime = new DateLiteral(beginLocalDateTime, partitionColumnType);
                 }
@@ -479,13 +488,6 @@ public class PartitionExprUtil {
             PartitionKey originalKey)
             throws AnalysisException {
         Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
-        if (originalKey != null) {
-            String coveringName = lookup.ranges.get(originalKey);
-            if (coveringName != null) {
-                plan.expectedRanges.put(coveringName, lookup.fullRanges.get(coveringName));
-                return descriptions;
-            }
-        }
         List<Column> columns = partitionInfo.getPartitionColumns();
         Range<PartitionKey> requested = Range.closedOpen(
                 PartitionKey.createPartitionKey(requestedDesc.getLowerValues(), columns),

@@ -308,8 +308,6 @@ public:
 
     std::shared_ptr<TNetworkAddress> get_master_address() const { return _master_address; }
 
-    int64_t get_master_heartbeat_flags() const { return _t_param.master_heartbeat_flags; }
-
     std::vector<uint16_t> get_partition_keys() const { return _partition_slot_locs; }
 
     Status add_partitions(const std::vector<TOlapTablePartition>& partitions);

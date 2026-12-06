@@ -185,6 +185,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
@@ -1518,11 +1519,13 @@ public class InternalCatalog implements CatalogIf<Database> {
                 writeEditLog, batchPartitions, false);
     }
 
-    public void addPartition(Database db, String tableName, AddPartitionOp addPartitionOp,
-                                             boolean isCreateTable, long generatedPartitionId,
-                                             boolean writeEditLog,
-                                             List<Pair<PartitionPersistInfo, Partition>> batchPartitions,
-                                             boolean enforceAutoPartitionLimit)
+    /**
+     * Returns this call's newly created partition ID, or empty when an existing partition was reused.
+     * With writeEditLog=false, the new partition is staged in batchPartitions instead of published.
+     */
+    public Optional<Long> addPartition(Database db, String tableName, AddPartitionOp addPartitionOp,
+            boolean isCreateTable, long generatedPartitionId, boolean writeEditLog,
+            List<Pair<PartitionPersistInfo, Partition>> batchPartitions, boolean enforceAutoPartitionLimit)
             throws DdlException {
         // in cloud mode, isCreateTable == true, create dynamic partition use, so partitionId must have been generated.
         // isCreateTable == false, other case, partitionId generate in below, must be set 0
@@ -1553,7 +1556,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 if (singlePartitionDesc.isSetIfNotExists()) {
                     LOG.info("table[{}] add partition[{}] which already exists", olapTable.getName(), partitionName);
                     if (!DebugPointUtil.isEnable("InternalCatalog.addPartition.noCheckExists")) {
-                        return;
+                        return Optional.empty();
                     }
                 } else {
                     ErrorReport.reportDdlException(ErrorCode.ERR_SAME_NAME_PARTITION, partitionName);
@@ -1740,7 +1743,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 db, tableName, olapTable, partitionName, singlePartitionDesc);
         if (ownerFutureOr.isErr()) {
             if (ownerFutureOr.unwrapErr() == null) {
-                return;
+                return Optional.empty();
             } else {
                 throw ownerFutureOr.unwrapErr();
             }
@@ -1800,7 +1803,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                     LOG.info("table[{}] add partition[{}] which already exists", olapTable.getName(), partitionName);
                     if (singlePartitionDesc.isSetIfNotExists()) {
                         failedCleanCallback.run();
-                        return;
+                        return Optional.empty();
                     } else {
                         ErrorReport.reportDdlException(ErrorCode.ERR_SAME_NAME_PARTITION, partitionName);
                     }
@@ -1962,6 +1965,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 olapTable.completePartitionCreationFuture(partitionName, ownerFuture, creationThrowable);
             }
         }
+        return Optional.of(partitionId);
     }
 
     private void rollbackPartitionInfoOnCreatePartitionFailure(Database db, String tableName, long partitionId,

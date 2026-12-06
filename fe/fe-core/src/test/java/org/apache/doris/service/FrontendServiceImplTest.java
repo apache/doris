@@ -43,7 +43,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.tablefunction.BackendsTableValuedFunction;
-import org.apache.doris.thrift.HeartbeatServiceConstants;
 import org.apache.doris.thrift.TBackendsMetadataParams;
 import org.apache.doris.thrift.TCheckAuthRequest;
 import org.apache.doris.thrift.TCheckAuthResult;
@@ -118,7 +117,27 @@ public class FrontendServiceImplTest extends TestWithFeService {
     private ExecuteEnv exeEnv = Mockito.mock(ExecuteEnv.class);
 
     @Test
-    public void testOnlyMasterReturnsPartitionBoundaryCapabilities() throws Exception {
+    public void testCreatePartitionLogsCountsWithoutInfoPayload() throws Exception {
+        String value = "2024-01-04 00:00:00.123456+00:00";
+        TCreatePartitionRequest request = new TCreatePartitionRequest().setDbId(-42).setTableId(7).setTxnId(9)
+                .setPartitionValues(Collections.nCopies(8192, List.of(new TNullableStringLiteral().setValue(value))))
+                .setOriginalPartitionValues(
+                        Collections.nCopies(8192, List.of(new TNullableStringLiteral().setValue(value))));
+        FrontendServiceImpl service = new FrontendServiceImpl(exeEnv);
+        for (Level level : List.of(Level.INFO, Level.DEBUG)) {
+            try (TestLogAppender appender = TestLogAppender.attach(FrontendServiceImpl.class, level)) {
+                TCreatePartitionResult result = service.createPartition(request);
+                Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
+                Assertions.assertFalse(appender.contains(Level.INFO, value));
+                Assertions.assertTrue(appender.contains(Level.INFO,
+                        "db=-42, table=7, txn=9, keys=8192, originals=8192"));
+                Assertions.assertEquals(level == Level.DEBUG, appender.contains(Level.DEBUG, value));
+            }
+        }
+    }
+
+    @Test
+    public void testGetMasterAddressRedirectsFollowers() throws Exception {
         Env currentEnv = Mockito.spy(Env.getCurrentEnv());
         Mockito.doReturn("master.example").when(currentEnv).getMasterHost();
         Mockito.doReturn(9020).when(currentEnv).getMasterRpcPort();
@@ -131,14 +150,11 @@ public class FrontendServiceImplTest extends TestWithFeService {
             TMasterAddressResult follower = service.getMasterAddress(request);
             Assertions.assertEquals(TStatusCode.NOT_MASTER, follower.getStatus().getStatusCode());
             Assertions.assertEquals("master.example", follower.getMasterAddress().hostname);
-            Assertions.assertFalse(follower.isSetHeartbeatFlags());
 
             Mockito.doReturn(true).when(currentEnv).isMaster();
             TMasterAddressResult master = service.getMasterAddress(request);
             Assertions.assertEquals(TStatusCode.OK, master.getStatus().getStatusCode());
-            Assertions.assertTrue(master.isSetHeartbeatFlags());
-            Assertions.assertNotEquals(0, master.getHeartbeatFlags()
-                    & HeartbeatServiceConstants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT);
+            Assertions.assertEquals(follower.getMasterAddress(), master.getMasterAddress());
         }
     }
 

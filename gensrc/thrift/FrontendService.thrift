@@ -1469,6 +1469,8 @@ struct TCreatePartitionRequest {
     // Original keys for TIMESTAMPTZ date_trunc RANGE requests, aligned with partitionValues.
     // Keep projected values above for old Masters; upgraded Masters derive UTC buckets from these keys.
     10: optional list<list<Exprs.TNullableStringLiteral>> original_partition_values
+    // Automatic overwrite creation shares the group's creation/replacement decisions.
+    11: optional i64 overwrite_group_id
 }
 
 struct TCreatePartitionResult {
@@ -1477,6 +1479,9 @@ struct TCreatePartitionResult {
     3: optional list<Descriptors.TTabletLocation> tablets
     4: optional list<Descriptors.TNodeInfo> nodes
     5: optional list<Descriptors.TTabletLocation> slave_tablets
+    // Returned formal partitions not created by this overwrite group, requiring replacement.
+    // An absent field preserves old-Master behavior: all create results are direct write targets.
+    6: optional list<i64> partition_ids_to_replace
 }
 
 // these two for auto detect replacing partition
@@ -2001,7 +2006,7 @@ struct TMasterAddressResult {
     1: optional Status.TStatus status
     2: optional Types.TNetworkAddress master_address
     // Capabilities of the responding Master, present only on a successful Master response.
-    3: optional i64 heartbeat_flags = 0
+    // 3 reserved: removed heartbeat_flags from PR #71158.
 }
 
 struct TSyncCloudTabletStatsRequest {

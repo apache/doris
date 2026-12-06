@@ -20,7 +20,6 @@ package org.apache.doris.datasource.doris;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.thrift.FrontendService;
-import org.apache.doris.thrift.HeartbeatServiceConstants;
 import org.apache.doris.thrift.TGetBackendMetaRequest;
 import org.apache.doris.thrift.TGetBackendMetaResult;
 import org.apache.doris.thrift.TMasterAddressResult;
@@ -66,7 +65,7 @@ class FeServiceClientTest {
     }
 
     @Test
-    void masterCapabilitiesComeFromTheSuccessfulResponse() throws Exception {
+    void masterAddressFollowsRedirect() throws Exception {
         FrontendService.Iface handler = Mockito.mock(FrontendService.Iface.class);
         try (ServerSocket listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
             TServerSocket transport = new TServerSocket(listener);
@@ -88,20 +87,8 @@ class FeServiceClientTest {
                 Assertions.assertTrue(server.isServing());
                 FeServiceClient client = new FeServiceClient("remote_catalog", Collections.singletonList(address),
                         "test_user", "", 2, 10);
-                // A redirect followed by an old Master's successful response has no capability bit.
-                TMasterAddressResult legacy = client.getMasterAddress();
+                Assertions.assertEquals(address, client.getMasterAddress());
                 Assertions.assertEquals(2, requests.get());
-                Assertions.assertEquals(TStatusCode.OK, legacy.getStatus().getStatusCode());
-                Assertions.assertEquals(address, legacy.getMasterAddress());
-                Assertions.assertFalse(legacy.isSetHeartbeatFlags());
-                Assertions.assertEquals(0, legacy.getHeartbeatFlags());
-
-                long flags = HeartbeatServiceConstants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT;
-                Mockito.when(handler.getMasterAddress(Mockito.any())).thenReturn(new TMasterAddressResult()
-                        .setMasterAddress(address).setStatus(new TStatus(TStatusCode.OK)).setHeartbeatFlags(flags));
-                TMasterAddressResult upgraded = client.getMasterAddress();
-                Assertions.assertEquals(address, upgraded.getMasterAddress());
-                Assertions.assertEquals(flags, upgraded.getHeartbeatFlags());
             } finally {
                 ClientPool.remoteFrontendPool.clearPool(address);
                 server.stop();

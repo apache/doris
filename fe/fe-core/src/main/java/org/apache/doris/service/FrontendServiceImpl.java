@@ -150,7 +150,6 @@ import org.apache.doris.statistics.query.QueryStats;
 import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
-import org.apache.doris.system.HeartbeatFlags;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.tablefunction.MetadataGenerator;
 import org.apache.doris.thrift.FrontendService;
@@ -393,7 +392,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     private MasterImpl masterImpl;
     private ExecuteEnv exeEnv;
-    private final HeartbeatFlags heartbeatFlags = new HeartbeatFlags();
     // key is txn id,value is index of plan fragment instance, it's used by multi
     // table request plan
     private ConcurrentHashMap<Long, AtomicInteger> multiTableFragmentInstanceIdIndexMap =
@@ -2614,11 +2612,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             result.setMasterAddress(new TNetworkAddress(Env.getCurrentEnv().getMasterHost(),
                     Env.getCurrentEnv().getMasterRpcPort()));
-            // An upgraded Follower can redirect to an old Master. Only the successful
-            // Master response can establish the destination's partition boundary mode.
-            if (status.getStatusCode() == TStatusCode.OK) {
-                result.setHeartbeatFlags(heartbeatFlags.getHeartbeatFlags());
-            }
         } catch (AuthenticationException e) {
             status.setStatusCode(TStatusCode.NOT_AUTHORIZED);
             status.addToErrorMsgs(e.getMessage());
@@ -4740,7 +4733,37 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TCreatePartitionResult createPartition(TCreatePartitionRequest request) throws TException {
-        LOG.info("Receive create partition request: {}", request);
+        LOG.info("Receive create partition request: db={}, table={}, txn={}, keys={}, originals={}",
+                request.getDbId(), request.getTableId(), request.getTxnId(), request.getPartitionValuesSize(),
+                request.getOriginalPartitionValuesSize());
+        LOG.debug("Receive create partition request: {}", request);
+        if (!request.isSetOverwriteGroupId() || !Env.getCurrentEnv().isMaster()) {
+            return createPartitionImpl(request);
+        }
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long groupId = request.getOverwriteGroupId();
+        ReentrantLock taskLock = manager.getLock(groupId);
+        if (taskLock == null) {
+            return missingOverwriteGroup(groupId);
+        }
+        taskLock.lock();
+        try {
+            // A failed group can disappear while this request waits for its lock.
+            if (manager.getLock(groupId) == null) {
+                return missingOverwriteGroup(groupId);
+            }
+            return createPartitionImpl(request);
+        } finally {
+            taskLock.unlock();
+        }
+    }
+
+    private TCreatePartitionResult missingOverwriteGroup(long groupId) {
+        return new TCreatePartitionResult().setStatus(new TStatus(TStatusCode.RUNTIME_ERROR)
+                .setErrorMsgs(Lists.newArrayList("cannot find task group " + groupId + ", maybe already failed.")));
+    }
+
+    private TCreatePartitionResult createPartitionImpl(TCreatePartitionRequest request) throws TException {
         long dbId = request.getDbId();
         long txnId = request.getTxnId();
         long tableId = request.getTableId();
@@ -4887,7 +4910,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
             try {
-                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
+                Optional<Long> createdId = Env.getCurrentEnv().addPartition(
+                        db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
+                if (request.isSetOverwriteGroupId()) {
+                    // Only the Catalog's publishing call owns this partition. A concurrent ADD
+                    // or an earlier sender in this group can have won the same name already.
+                    createdId.ifPresent(id -> Env.getCurrentEnv().getInsertOverwriteManager()
+                            .recordCreatedPartition(request.getOverwriteGroupId(), id));
+                }
             } catch (DdlException e) {
                 LOG.warn(e);
                 errorStatus.setErrorMsgs(
@@ -5054,6 +5084,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         result.setPartitions(partitions);
         result.setTablets(tablets);
 
+        if (request.isSetOverwriteGroupId()) {
+            InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+            result.setPartitionIdsToReplace(partitions.stream()
+                    .map(TOlapTablePartition::getId)
+                    .filter(id -> !manager.isCreatedPartition(request.getOverwriteGroupId(), id))
+                    .collect(Collectors.toList()));
+        }
+
         // build nodes
         List<TNodeInfo> nodeInfos = Lists.newArrayList();
         SystemInfoService systemInfoService = Env.getCurrentSystemInfo();
@@ -5198,11 +5236,17 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 // names for [1 2]. if another txn dropped origin partitions, we will fail here. return the exception.
                 // that's reasonable because we want iot-auto-detect txn has as less impact as possible. so only when we
                 // detected the conflict in this RPC, we will fail the txn. it allows more concurrent transactions.
-                List<String> pendingPartitionNames = olapTable.getEqualPartitionNames(reqPartitionIds,
-                                resultPartitionIds);
-                for (String name : pendingPartitionNames) {
-                    pendingPartitionIds.add(olapTable.getPartition(name).getId()); // put [1 2]
+                for (int i = 0; i < reqPartitionIds.size(); i++) {
+                    long id = reqPartitionIds.get(i);
+                    // A partition created by this group is an intentional identity result,
+                    // not a pending temporary replacement. Other senders must keep writing it.
+                    if (reqPartitionIds.get(i).equals(resultPartitionIds.get(i))
+                            && !overwriteManager.isCreatedPartition(taskGroupId, id)) {
+                        pendingPartitionIds.add(id);
+                    }
                 }
+                List<String> pendingPartitionNames = olapTable.getEqualPartitionNames(
+                        pendingPartitionIds, pendingPartitionIds);
 
                 // names for [7 8]
                 List<String> newTempNames = InsertOverwriteUtil
@@ -5226,20 +5270,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 }
             }
 
-            // result: [1 2 5 6], make it [7 8 5 6]
-            int idx = 0;
+            // Resolve the final group decision, including direct formal targets and temporary IDs.
             if (needReplace) {
-                for (int i = 0; i < reqPartitionIds.size(); i++) {
-                    if (reqPartitionIds.get(i).equals(resultPartitionIds.get(i))) {
-                        resultPartitionIds.set(i, newPartitionIds.get(idx++));
-                    }
-                }
-            }
-            if (idx != newPartitionIds.size()) {
-                errorStatus.addToErrorMsgs("changed partition number " + idx + " is not correct");
-                result.setStatus(errorStatus);
-                LOG.warn("send create partition error status: {}", result);
-                return result;
+                resultPartitionIds.clear();
+                Preconditions.checkState(!overwriteManager.tryReplacePartitionIds(
+                        taskGroupId, reqPartitionIds, resultPartitionIds));
             }
 
             olapTable.readLock();

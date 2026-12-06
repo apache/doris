@@ -284,9 +284,9 @@ public:
         return _fn_contexts[i].get();
     }
 
-    void set_auto_partition_boundary_context(bool use_utc = true) {
+    void set_auto_partition_boundary_context() {
         for (auto& fn_context : _fn_contexts) {
-            fn_context->set_auto_partition_boundary_context(use_utc);
+            fn_context->set_auto_partition_boundary_context();
         }
     }
 

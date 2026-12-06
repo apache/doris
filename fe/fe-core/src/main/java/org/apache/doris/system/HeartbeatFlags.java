@@ -35,9 +35,7 @@ public class HeartbeatFlags {
     }
 
     public long getHeartbeatFlags() {
-        // Only the Master sends these flags. A new Follower can plan Group Commit before
-        // the Master upgrades, so the query's BE execution version cannot enable UTC buckets.
-        long heartbeatFlags = HeartbeatServiceConstants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT;
+        long heartbeatFlags = 0;
         // If user set default rowset type to ALPHA, then convert it to beta, because
         // alpha rowset will be removed
         if ("beta".equalsIgnoreCase(GlobalVariable.defaultRowsetType)

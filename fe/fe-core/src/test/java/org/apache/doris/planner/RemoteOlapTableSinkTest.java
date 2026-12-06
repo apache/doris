@@ -19,10 +19,8 @@ package org.apache.doris.planner;
 
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
-import org.apache.doris.thrift.HeartbeatServiceConstants;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
-import org.apache.doris.thrift.TMasterAddressResult;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TOlapTablePartitionParam;
 import org.apache.doris.thrift.TOlapTableSchemaParam;
@@ -39,14 +37,13 @@ class RemoteOlapTableSinkTest {
     void onlyRemoteSinksSelectTheExternalEndpointPolicy() {
         RemoteOlapTable table = Mockito.mock(RemoteOlapTable.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(table.getCatalog().getFeServiceClient().getMasterAddress())
-                .thenReturn(new TMasterAddressResult().setMasterAddress(new TNetworkAddress("remote.example", 9020)));
+                .thenReturn(new TNetworkAddress("remote.example", 9020));
         RemoteOlapTableSink remote = new RemoteOlapTableSink(table, null, Collections.emptyList(),
                 Collections.emptyList(), Collections.emptyMap());
         remote.tDataSink = sink();
         TOlapTableSink serialized = remote.toThrift().getOlapTableSink();
         Assertions.assertTrue(serialized.isRemoteEndpoint());
         Assertions.assertEquals("remote.example", serialized.getPartition().getMasterAddress().hostname);
-        Assertions.assertEquals(0, serialized.getPartition().getMasterHeartbeatFlags());
         OlapTableSink local = new OlapTableSink(Mockito.mock(OlapTable.class), null, Collections.emptyList());
         local.tDataSink = sink();
         Assertions.assertFalse(local.toThrift().getOlapTableSink().isRemoteEndpoint());
@@ -54,12 +51,10 @@ class RemoteOlapTableSinkTest {
     }
 
     @Test
-    void remoteMasterCapabilitiesReachWriterAndTabletShuffle() {
-        long flags = HeartbeatServiceConstants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT;
+    void remoteMasterAddressReachesWriterAndTabletShuffle() {
         RemoteOlapTable table = Mockito.mock(RemoteOlapTable.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(table.getCatalog().getFeServiceClient().getMasterAddress())
-                .thenReturn(new TMasterAddressResult().setMasterAddress(new TNetworkAddress("remote.example", 9020))
-                        .setHeartbeatFlags(flags));
+                .thenReturn(new TNetworkAddress("remote.example", 9020));
         RemoteOlapTableSink remote = new RemoteOlapTableSink(table, null, Collections.emptyList(),
                 Collections.emptyList(), Collections.emptyMap());
         remote.tDataSink = sink();
@@ -70,11 +65,9 @@ class RemoteOlapTableSinkTest {
         shuffle.setTabletSinkPartitionParam(remote.tDataSink.getOlapTableSink().getPartition());
         TDataSink serializedShuffle = shuffle.toThrift();
         TOlapTablePartitionParam writer = remote.toThrift().getOlapTableSink().getPartition();
-        Assertions.assertEquals(flags, writer.getMasterHeartbeatFlags());
         Assertions.assertEquals("remote.example", writer.getMasterAddress().hostname);
         TOlapTablePartitionParam exchange = serializedShuffle.getStreamSink().getTabletSinkPartition();
         Assertions.assertEquals(writer.getMasterAddress(), exchange.getMasterAddress());
-        Assertions.assertEquals(flags, exchange.getMasterHeartbeatFlags());
     }
 
     private TDataSink sink() {

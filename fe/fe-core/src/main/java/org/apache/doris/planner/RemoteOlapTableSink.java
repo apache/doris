@@ -23,7 +23,7 @@ import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
-import org.apache.doris.thrift.TMasterAddressResult;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TNodeInfo;
 import org.apache.doris.thrift.TPaloNodesInfo;
 
@@ -44,10 +44,10 @@ public class RemoteOlapTableSink extends OlapTableSink {
             List<Long> partitionIds,
             List<Expr> partitionExprs, Map<Long, Expr> syncMvWhereClauses) {
         super(dstTable, tupleDescriptor, partitionIds, partitionExprs, syncMvWhereClauses);
-        masterInfo = getRemoteTable().getCatalog().getFeServiceClient().getMasterAddress();
+        masterAddress = getRemoteTable().getCatalog().getFeServiceClient().getMasterAddress();
     }
 
-    private final TMasterAddressResult masterInfo;
+    private TNetworkAddress masterAddress;
 
     private RemoteOlapTable getRemoteTable() {
         return (RemoteOlapTable) getDstTable();
@@ -78,8 +78,7 @@ public class RemoteOlapTableSink extends OlapTableSink {
         // The BE must not apply this cluster's private TLS policy to an independent Doris cluster.
         tDataSink.olap_table_sink.setRemoteEndpoint(true);
         tDataSink.olap_table_sink.getPartition()
-                .setMasterAddress(masterInfo.getMasterAddress())
-                .setMasterHeartbeatFlags(masterInfo.getHeartbeatFlags());
+                .setMasterAddress(masterAddress);
         return tDataSink;
     }
 }
