@@ -17,6 +17,7 @@
 
 #include <gmock/gmock.h>
 
+#include <filesystem>
 #include <iterator>
 #include <set>
 
@@ -32,8 +33,7 @@ namespace doris {
 
 using namespace doris;
 
-constexpr static uint32_t MAX_PATH_LEN = 1024;
-constexpr static std::string_view dest_dir = "./ut_dir/inverted_index_test";
+constexpr static std::string_view dest_dir = "ut_dir/inverted_index_test";
 constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
 
 class IndexCompactionTest : public ::testing::Test {
@@ -42,11 +42,9 @@ class IndexCompactionTest : public ::testing::Test {
 
 protected:
     void SetUp() override {
-        // absolute dir
-        char buffer[MAX_PATH_LEN];
-        EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        _current_dir = std::string(buffer);
-        _absolute_dir = _current_dir + std::string(dest_dir);
+        const auto cwd = std::filesystem::current_path();
+        _current_dir = cwd.string();
+        _absolute_dir = (cwd / dest_dir).string();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
         EXPECT_TRUE(io::global_local_filesystem()->create_directory(_absolute_dir).ok());
 
