@@ -47,7 +47,9 @@ suite("test_ann_topk_limit_width", "nonConcurrent") {
                     // therefore exercise the real ANN path, not just the planner annotation.
                     GetDebugPoint().enableDebugPointForAllBEs(
                         "segment_iterator._read_columns_by_index", [column_name: "vec"])
-                    [1, 2147483647L, 2147483648L, 4294967296L, 4294967297L].each { limit ->
+                    // Fail on the safe wrap-to-one case before an unfixed reader
+                    // can allocate INT_MAX distance and label entries.
+                    [4294967297L, 1, 2147483647L, 2147483648L, 4294967296L].each { limit ->
                         "order_qt_ann_${indexType}_${stage}_${limit}" """SELECT id,
                             l2_distance_approximate(vec,[0.0,0.0]) AS d
                             FROM test_ann_topk_limit_width ORDER BY d LIMIT ${limit}"""
@@ -65,6 +67,33 @@ suite("test_ann_topk_limit_width", "nonConcurrent") {
                     GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
                 }
             }
+        }
+        sql "DROP TABLE IF EXISTS test_ann_topk_filtered_exploration"
+        sql """CREATE TABLE test_ann_topk_filtered_exploration (
+            id INT NOT NULL, tag INT NOT NULL, vec ARRAY<FLOAT> NOT NULL,
+            INDEX tag_idx(tag) USING INVERTED,
+            INDEX ann_idx(vec) USING ANN PROPERTIES (
+                "index_type"="hnsw", "metric_type"="l2_distance", "dim"="2", "max_degree"="2")
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES("replication_num"="1", "disable_auto_compaction"="true")"""
+        def rows = (0..63).collect { i -> "(${i}, ${i}, [${i}.0, 0.0])" }
+        sql "INSERT INTO test_ann_topk_filtered_exploration VALUES ${rows.join(',')}"
+        sql "set hnsw_ef_search=1"
+        sql "set ann_index_candidate_rows_threshold=0"
+        sql "set ann_index_candidate_rows_percent_threshold=0"
+        order_qt_filtered_exact """SELECT id,l2_distance(vec,[0.0,0.0]) AS d
+            FROM test_ann_topk_filtered_exploration WHERE tag=63 ORDER BY d LIMIT 64"""
+        try {
+            GetDebugPoint().enableDebugPointForAllBEs(
+                "segment_iterator._read_columns_by_index", [column_name: "vec"])
+            [true, false].each { checkRelativeDistance ->
+                sql "set hnsw_check_relative_distance=${checkRelativeDistance}"
+                "order_qt_filtered_ann_${checkRelativeDistance}" """SELECT id,
+                    l2_distance_approximate(vec,[0.0,0.0]) AS d
+                    FROM test_ann_topk_filtered_exploration WHERE tag=63 ORDER BY d LIMIT 64"""
+            }
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
         }
     }
 }

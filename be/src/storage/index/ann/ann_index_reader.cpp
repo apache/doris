@@ -165,16 +165,19 @@ Status AnnIndexReader::query(io::IOContext* io_ctx, AnnTopNParam* param, AnnInde
                 // SQL LIMIT is wider than FAISS k. Bound it before narrowing or allocating:
                 // a segment cannot return more candidates than it has indexed vectors.
                 // Keep param->limit unchanged because it is part of the result-cache key.
-                const auto candidate_limit = std::min<size_t>(
-                        {param->limit, param->roaring->cardinality(),
-                         cast_set<size_t>(_vector_index->get_num_rows_in_index())});
-                const auto limit = cast_set<int>(candidate_limit);
+                const auto indexed_limit = std::min(
+                        param->limit, cast_set<size_t>(_vector_index->get_num_rows_in_index()));
+                const auto limit = cast_set<int>(
+                        std::min<size_t>(indexed_limit, param->roaring->cardinality()));
                 if (_index_type == AnnIndexType::HNSW) {
                     HNSWSearchParameters hnsw_search_params;
                     hnsw_search_params.roaring = param->roaring;
                     hnsw_search_params.rows_of_segment = param->rows_of_segment;
                     hnsw_search_params.io_ctx = io_ctx;
-                    hnsw_search_params.ef_search = param->_user_params.hnsw_ef_search;
+                    // Filtering bounds the result buffer, not graph traversal. For LIMIT 64
+                    // and one eligible row, efSearch must still explore up to 64 indexed rows.
+                    hnsw_search_params.ef_search =
+                            std::max(param->_user_params.hnsw_ef_search, cast_set<int>(indexed_limit));
                     hnsw_search_params.check_relative_distance =
                             param->_user_params.hnsw_check_relative_distance;
                     hnsw_search_params.bounded_queue = param->_user_params.hnsw_bounded_queue;

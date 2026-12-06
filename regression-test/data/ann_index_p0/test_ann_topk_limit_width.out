@@ -4,6 +4,11 @@
 2	1.0
 3	2.0
 
+-- !ann_hnsw_single_segment_4294967297 --
+1	0.0
+2	1.0
+3	2.0
+
 -- !ann_hnsw_single_segment_1 --
 1	0.0
 
@@ -22,16 +27,19 @@
 2	1.0
 3	2.0
 
--- !ann_hnsw_single_segment_4294967297 --
-1	0.0
-2	1.0
-3	2.0
-
 -- !offset_hnsw_single_segment --
 2	1.0
 3	2.0
 
 -- !exact_hnsw_multiple_segments --
+1	0.0
+2	1.0
+3	2.0
+4	3.0
+5	4.0
+6	5.0
+
+-- !ann_hnsw_multiple_segments_4294967297 --
 1	0.0
 2	1.0
 3	2.0
@@ -66,14 +74,6 @@
 5	4.0
 6	5.0
 
--- !ann_hnsw_multiple_segments_4294967297 --
-1	0.0
-2	1.0
-3	2.0
-4	3.0
-5	4.0
-6	5.0
-
 -- !offset_hnsw_multiple_segments --
 2	1.0
 3	2.0
@@ -82,6 +82,11 @@
 6	5.0
 
 -- !exact_ivf_single_segment --
+1	0.0
+2	1.0
+3	2.0
+
+-- !ann_ivf_single_segment_4294967297 --
 1	0.0
 2	1.0
 3	2.0
@@ -104,16 +109,19 @@
 2	1.0
 3	2.0
 
--- !ann_ivf_single_segment_4294967297 --
-1	0.0
-2	1.0
-3	2.0
-
 -- !offset_ivf_single_segment --
 2	1.0
 3	2.0
 
 -- !exact_ivf_multiple_segments --
+1	0.0
+2	1.0
+3	2.0
+4	3.0
+5	4.0
+6	5.0
+
+-- !ann_ivf_multiple_segments_4294967297 --
 1	0.0
 2	1.0
 3	2.0
@@ -148,17 +156,18 @@
 5	4.0
 6	5.0
 
--- !ann_ivf_multiple_segments_4294967297 --
-1	0.0
-2	1.0
-3	2.0
-4	3.0
-5	4.0
-6	5.0
-
 -- !offset_ivf_multiple_segments --
 2	1.0
 3	2.0
 4	3.0
 5	4.0
 6	5.0
+
+-- !filtered_exact --
+63	63.0
+
+-- !filtered_ann_true --
+63	63.0
+
+-- !filtered_ann_false --
+63	63.0

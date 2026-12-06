@@ -45,6 +45,16 @@ namespace doris {
 
 namespace {
 
+// Record the dispatch arguments without allocating buffers proportional to k.
+class MockTopNIndex : public segment_v2::FaissVectorIndex {
+public:
+    MOCK_METHOD(Int64, get_num_rows_in_index, (), (const, override));
+    MOCK_METHOD(Status, ann_topn_search,
+                (const float*, int, const segment_v2::IndexSearchParameters&,
+                 segment_v2::IndexSearchResult&),
+                (override));
+};
+
 // Who was destroyed, in order.
 using TeardownLog = std::vector<std::string>;
 
@@ -205,11 +215,100 @@ TEST_F(AnnIndexReaderTest, LargeTopNLimitDoesNotWrap) {
 }
 
 TEST_F(AnnIndexReaderTest, TopNLimitBoundaries) {
+    using namespace segment_v2;
+    struct BoundaryCase {
+        int indexed_rows;
+        int candidate_rows;
+        int expected_k;
+    };
     for (size_t limit : {1ULL, 2147483647ULL, 2147483648ULL, 4294967296ULL, 4294967297ULL,
                          9223372036854775807ULL}) {
+        for (auto type : {AnnIndexType::HNSW, AnnIndexType::IVF, AnnIndexType::IVF_ON_DISK}) {
+            for (const auto& test :
+                 {BoundaryCase {.indexed_rows = 0, .candidate_rows = 8, .expected_k = 0},
+                  BoundaryCase {.indexed_rows = 3, .candidate_rows = 2, .expected_k = 2},
+                  BoundaryCase {.indexed_rows = 3, .candidate_rows = 8, .expected_k = 3}}) {
+                SCOPED_TRACE(limit);
+                SCOPED_TRACE(ann_index_type_to_string(type));
+                SCOPED_TRACE(test.indexed_rows);
+                SCOPED_TRACE(test.candidate_rows);
+                auto index = std::make_unique<testing::StrictMock<MockTopNIndex>>();
+                EXPECT_CALL(*index, get_num_rows_in_index())
+                        .WillOnce(testing::Return(test.indexed_rows));
+                const int expected_k = limit == 1 && test.indexed_rows != 0 ? 1 : test.expected_k;
+                EXPECT_CALL(*index, ann_topn_search(testing::_, testing::_, testing::_, testing::_))
+                        .WillOnce(testing::Invoke([expected_k](const float*, int k,
+                                                              const IndexSearchParameters&,
+                                                              IndexSearchResult& result) {
+                            EXPECT_EQ(k, expected_k);
+                            result.roaring = std::make_shared<roaring::Roaring>();
+                            result.row_ids = std::make_shared<std::vector<uint64_t>>();
+                            result.distances = std::make_shared<float[]>(0);
+                            return Status::OK();
+                        }));
+                AnnIndexReader reader(_tablet_index.get(), _mock_index_file_reader);
+                reader._index_type = type;
+                reader._vector_index = std::move(index);
+                roaring::Roaring candidates;
+                candidates.addRange(0, test.candidate_rows);
+                const float query[] = {0, 0};
+                AnnTopNParam param {.query_value = query,
+                                    .query_value_size = 2,
+                                    .limit = limit,
+                                    .roaring = &candidates,
+                                    .rows_of_segment = 8,
+                                    .enable_result_cache = false};
+                AnnIndexStats stats;
+                ASSERT_TRUE(reader.query(nullptr, &param, &stats).ok());
+                EXPECT_EQ(param.limit, limit);
+            }
+        }
+    }
+}
+
+TEST_F(AnnIndexReaderTest, TopNFilteredAndEmptyResults) {
+    for (size_t limit : {1ULL, 4294967297ULL}) {
         check_topn_limit(limit, false);
         check_topn_limit(limit, true);
         check_topn_limit(limit, false, true);
+    }
+}
+
+TEST_F(AnnIndexReaderTest, FilteredTopNPreservesHnswExploration) {
+    using namespace segment_v2;
+    constexpr int rows = 64;
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.max_degree = 2;
+    auto index = std::make_unique<FaissVectorIndex>();
+    index->build(build);
+    std::vector<float> vectors;
+    for (int i = 0; i < rows; ++i) {
+        vectors.push_back(i);
+        vectors.push_back(0);
+    }
+    ASSERT_TRUE(index->add(rows, vectors.data()).ok());
+    AnnIndexReader reader(_tablet_index.get(), _mock_index_file_reader);
+    reader._vector_index = std::move(index);
+    // Only the farthest row passes the filter. Finding it requires traversal
+    // through rows that cannot enter the one-element result buffer.
+    for (bool check_relative_distance : {true, false}) {
+        SCOPED_TRACE(check_relative_distance);
+        roaring::Roaring candidates;
+        candidates.add(rows - 1);
+        AnnTopNParam param {.query_value = vectors.data(),
+                            .query_value_size = 2,
+                            .limit = rows,
+                            ._user_params = VectorSearchUserParams {
+                                    .hnsw_ef_search = 1,
+                                    .hnsw_check_relative_distance = check_relative_distance},
+                            .roaring = &candidates,
+                            .rows_of_segment = rows,
+                            .enable_result_cache = false};
+        AnnIndexStats stats;
+        ASSERT_TRUE(reader.query(nullptr, &param, &stats).ok());
+        ASSERT_EQ(*param.row_ids, std::vector<uint64_t>({rows - 1}));
+        EXPECT_FLOAT_EQ(param.distance[0], rows - 1);
     }
 }
 
