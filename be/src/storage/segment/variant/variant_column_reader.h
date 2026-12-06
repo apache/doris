@@ -126,8 +126,10 @@ struct BinaryColumnCache {
         // length is 0, means data is not cached, need to read from iterator
         if (length != 0) {
             DCHECK(state == State::SEEKED_NEXT_BATCHED);
-            *_n = length;
-            return Status::OK();
+            if (length == *_n) {
+                return Status::OK();
+            }
+            RETURN_IF_ERROR(binary_column_iterator->seek_to_ordinal(offset));
         }
         binary_column->clear();
         DCHECK(state == State::SEEKED_NEXT_BATCHED);
