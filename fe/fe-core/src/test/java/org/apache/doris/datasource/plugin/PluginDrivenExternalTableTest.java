@@ -101,8 +101,11 @@ public class PluginDrivenExternalTableTest {
         PluginDrivenSchemaCacheValue schema = Mockito.mock(PluginDrivenSchemaCacheValue.class);
         Mockito.when(snapshot.getPinnedSchema()).thenReturn(schema);
         Assertions.assertFalse(table.hasPinnedIcebergDataSchema());
+        ConnectorMvccSnapshot connectorPin = ConnectorMvccSnapshot.builder().snapshotId(12L).rowCount(4096L).build();
+        Mockito.when(snapshot.getConnectorSnapshot()).thenReturn(connectorPin);
         Mockito.when(schema.getTableFormatType()).thenReturn("HIVE", "ICEBERG");
         Assertions.assertFalse(table.hasPinnedIcebergDataSchema());
+        Assertions.assertSame(connectorPin, table.getPinnedIcebergDataSnapshot().orElseThrow());
         Assertions.assertTrue(table.hasPinnedIcebergDataSchema());
         Mockito.verify(table, Mockito.never()).getSchemaCacheValue();
 

@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.glue.translator;
 
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.stats.FilterEstimation;
 import org.apache.doris.nereids.stats.StatsCalculator;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -48,6 +50,7 @@ import org.mockito.Mockito;
 import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 class PhysicalPlanTranslatorPartialAggTest {
@@ -133,11 +136,28 @@ class PhysicalPlanTranslatorPartialAggTest {
         return new StatisticsBuilder().setRowCount(SCAN_ROWS).putColumnStatistics(slot, column).build();
     }
 
-    private static PhysicalFilter<?> filter(Expression predicate, Statistics scanStats) {
+    @Test
+    void testAdmissionRequiresScanPopulationOfPinnedSnapshot() {
+        Statistics stale = new StatisticsBuilder().setRowCount(SCAN_ROWS).build();
+        PhysicalFileScan scan = scan(stale, 4096);
+        Assertions.assertEquals(-1, PhysicalPlanTranslator.partialAggInputRows(scan));
+        Assertions.assertEquals(-1, PhysicalPlanTranslator.partialAggInputRows(scan(stale, -1)));
+        Assertions.assertEquals(SCAN_ROWS, PhysicalPlanTranslator.partialAggInputRows(scan(stale, SCAN_ROWS)));
+    }
+
+    private static PhysicalFileScan scan(Statistics scanStats, long pinnedRows) {
         PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.getPinnedIcebergDataSnapshot()).thenReturn(
+                Optional.of(ConnectorMvccSnapshot.builder().rowCount(pinnedRows).build()));
+        Mockito.when(scan.getTable()).thenReturn(table);
         Mockito.when(scan.getStats()).thenReturn(scanStats);
         Mockito.when(scan.getAllChildrenTypes()).thenReturn(new BitSet());
-        return filter(Set.of(predicate), scan);
+        return scan;
+    }
+
+    private static PhysicalFilter<?> filter(Expression predicate, Statistics scanStats) {
+        return filter(Set.of(predicate), scan(scanStats, (long) scanStats.getRowCount()));
     }
 
     private static PhysicalFilter<?> filter(Set<Expression> predicates, Plan child) {

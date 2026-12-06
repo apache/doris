@@ -260,6 +260,7 @@ org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps#listMetad
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#builder():org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#equals(java.lang.Object):boolean
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getProperties():java.util.Map
+org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getRowCount():long
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getSchemaId():long
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getSnapshotId():long
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#hashCode():int
@@ -271,6 +272,7 @@ org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#lastModifiedFr
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#properties(java.util.Map):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#property(java.lang.String,java.lang.String):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#retainSchema(boolean):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
+org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#rowCount(long):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#schemaId(long):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#snapshotId(long):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion#getUpdateTimeMillis():long

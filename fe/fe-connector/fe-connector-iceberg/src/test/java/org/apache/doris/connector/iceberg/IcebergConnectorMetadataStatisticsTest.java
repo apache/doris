@@ -20,6 +20,8 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
@@ -27,13 +29,18 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.JsonUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 import java.util.Optional;
@@ -107,8 +114,8 @@ public class IcebergConnectorMetadataStatisticsTest {
         Table table = newTable();
         table.newAppend().appendFile(dataFile("/data/f1.parquet", 100)).commit();
 
-        Optional<ConnectorTableStatistics> stats =
-                metadataFor(table, new RecordingIcebergCatalogOps()).getTableStatistics(null, handle());
+        IcebergConnectorMetadata metadata = metadataFor(table, new RecordingIcebergCatalogOps());
+        Optional<ConnectorTableStatistics> stats = metadata.getTableStatistics(null, handle());
 
         // WHY: a populated table must report its real row count, not UNKNOWN, or the CBO collapses cardinality
         // to 1 (the whole point of the fix).
@@ -116,6 +123,7 @@ public class IcebergConnectorMetadataStatisticsTest {
         Assertions.assertEquals(100L, stats.get().getRowCount());
         // Legacy getIcebergRowCount computes ONLY row count; data size stays unknown (-1).
         Assertions.assertEquals(-1L, stats.get().getDataSize());
+        Assertions.assertEquals(100L, metadata.beginQuerySnapshot(null, handle()).orElseThrow().getRowCount());
     }
 
     @Test
@@ -124,13 +132,29 @@ public class IcebergConnectorMetadataStatisticsTest {
         table.newAppend().appendFile(dataFile("/data/f1.parquet", 100)).commit();
         table.newRowDelta().addDeletes(positionDeletes("/data/pd1.parquet", 30)).commit();
 
-        Optional<ConnectorTableStatistics> stats =
-                metadataFor(table, new RecordingIcebergCatalogOps()).getTableStatistics(null, handle());
+        IcebergConnectorMetadata metadata = metadataFor(table, new RecordingIcebergCatalogOps());
+        Optional<ConnectorTableStatistics> stats = metadata.getTableStatistics(null, handle());
 
         // WHY: legacy formula is total-records - total-position-deletes. MUTATION: dropping the subtraction
         // yields 100, not 70.
         Assertions.assertTrue(stats.isPresent());
         Assertions.assertEquals(70L, stats.get().getRowCount());
+        Assertions.assertEquals(70L, metadata.beginQuerySnapshot(null, handle()).orElseThrow().getRowCount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"invalid", "-1", "101"})
+    public void unusablePositionDeleteCountLeavesThePinReadable(String deletes) throws Exception {
+        Table table = newTable();
+        table.newAppend().appendFile(dataFile("/data/f1.parquet", 100)).commit();
+        ObjectNode json = (ObjectNode) JsonUtil.mapper().readTree(
+                TableMetadataParser.toJson(((BaseTable) table).operations().current()));
+        ((ObjectNode) json.at("/snapshots/0/summary")).put("total-position-deletes", deletes);
+        Table retained = new BaseTable(new StaticTableOperations(
+                TableMetadataParser.fromJson(json.toString()), table.io()), table.name());
+        IcebergConnectorMetadata metadata = metadataFor(retained, new RecordingIcebergCatalogOps());
+
+        Assertions.assertEquals(-1L, metadata.beginQuerySnapshot(null, handle()).orElseThrow().getRowCount());
     }
 
     @Test
@@ -199,8 +223,8 @@ public class IcebergConnectorMetadataStatisticsTest {
         table.newAppend().appendFile(dataFile("/data/f1.parquet", 100)).commit();
         table.newRowDelta().addDeletes(equalityDeletes("/data/ed1.parquet", 5)).commit();
 
-        Optional<ConnectorTableStatistics> stats =
-                metadataFor(table, new RecordingIcebergCatalogOps()).getTableStatistics(null, handle());
+        IcebergConnectorMetadata metadata = metadataFor(table, new RecordingIcebergCatalogOps());
+        Optional<ConnectorTableStatistics> stats = metadata.getTableStatistics(null, handle());
 
         // WHY: with equality deletes present the snapshot summary cannot net out the deleted rows, so
         // total-records (100) overstates the real count. Legacy getIcebergRowCount -> getCountFromSummary(
@@ -210,5 +234,6 @@ public class IcebergConnectorMetadataStatisticsTest {
         // `!equalityDeletes.equals("0")` gate surfaces present(100) and this assertion fails.
         Assertions.assertFalse(stats.isPresent(),
                 "equality deletes must gate table statistics to UNKNOWN (summary cannot net them out)");
+        Assertions.assertEquals(-1L, metadata.beginQuerySnapshot(null, handle()).orElseThrow().getRowCount());
     }
 }

@@ -39,6 +39,7 @@ public final class ConnectorMvccSnapshot {
 
     private final long snapshotId;
     private final long schemaId;
+    private final long rowCount;
     private final Map<String, String> properties;
     private final boolean lastModifiedFreshness;
     private final boolean retainSchema;
@@ -46,6 +47,7 @@ public final class ConnectorMvccSnapshot {
     private ConnectorMvccSnapshot(Builder b) {
         this.snapshotId = b.snapshotId;
         this.schemaId = b.schemaId;
+        this.rowCount = b.rowCount;
         this.properties = b.properties.isEmpty()
                 ? Collections.emptyMap()
                 : Collections.unmodifiableMap(new HashMap<>(b.properties));
@@ -56,6 +58,11 @@ public final class ConnectorMvccSnapshot {
     /** Connector-assigned snapshot identifier (e.g. Iceberg snapshot id). */
     public long getSnapshotId() {
         return snapshotId;
+    }
+
+    /** Estimated rows in this snapshot before scan predicates, or -1 when unavailable. */
+    public long getRowCount() {
+        return rowCount;
     }
 
     /**
@@ -108,6 +115,7 @@ public final class ConnectorMvccSnapshot {
         ConnectorMvccSnapshot that = (ConnectorMvccSnapshot) o;
         return snapshotId == that.snapshotId
                 && schemaId == that.schemaId
+                && rowCount == that.rowCount
                 && retainSchema == that.retainSchema
                 && lastModifiedFreshness == that.lastModifiedFreshness
                 && properties.equals(that.properties);
@@ -115,13 +123,14 @@ public final class ConnectorMvccSnapshot {
 
     @Override
     public int hashCode() {
-        return Objects.hash(snapshotId, schemaId, lastModifiedFreshness, retainSchema, properties);
+        return Objects.hash(snapshotId, schemaId, rowCount, lastModifiedFreshness, retainSchema, properties);
     }
 
     @Override
     public String toString() {
         return "ConnectorMvccSnapshot{snapshotId=" + snapshotId
                 + ", schemaId=" + schemaId
+                + ", rowCount=" + rowCount
                 + ", retainSchema=" + retainSchema
                 + ", lastModifiedFreshness=" + lastModifiedFreshness
                 + ", properties=" + properties + "}";
@@ -135,9 +144,16 @@ public final class ConnectorMvccSnapshot {
 
         private long snapshotId;
         private long schemaId = -1;
+        private long rowCount = -1;
         private final Map<String, String> properties = new HashMap<>();
         private boolean lastModifiedFreshness;
         private boolean retainSchema;
+
+        /** Records the table population from the same snapshot as the pin. */
+        public Builder rowCount(long rowCount) {
+            this.rowCount = rowCount;
+            return this;
+        }
 
         public Builder snapshotId(long snapshotId) {
             this.snapshotId = snapshotId;

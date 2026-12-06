@@ -594,16 +594,25 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * A missing pin or schema is deliberately left unknown; never load metadata to establish it.
      */
     public boolean hasPinnedIcebergDataSchema() {
+        return getPinnedIcebergDataSnapshot().isPresent();
+    }
+
+    /** Returns the already materialized ordinary Iceberg pin, without loading table metadata. */
+    public Optional<ConnectorMvccSnapshot> getPinnedIcebergDataSnapshot() {
         if (this instanceof PluginDrivenSysExternalTable) {
-            return false;
+            return Optional.empty();
         }
         Optional<MvccSnapshot> pin = MvccUtil.getSnapshotFromContext(this, Optional.empty(), Optional.empty());
         if (!pin.isPresent() || !(pin.get() instanceof PluginDrivenMvccSnapshot)) {
-            return false;
+            return Optional.empty();
         }
-        SchemaCacheValue schema = ((PluginDrivenMvccSnapshot) pin.get()).getPinnedSchema();
-        return schema instanceof PluginDrivenSchemaCacheValue
-                && "ICEBERG".equals(((PluginDrivenSchemaCacheValue) schema).getTableFormatType());
+        PluginDrivenMvccSnapshot snapshot = (PluginDrivenMvccSnapshot) pin.get();
+        SchemaCacheValue schema = snapshot.getPinnedSchema();
+        if (schema instanceof PluginDrivenSchemaCacheValue
+                && "ICEBERG".equals(((PluginDrivenSchemaCacheValue) schema).getTableFormatType())) {
+            return Optional.of(snapshot.getConnectorSnapshot());
+        }
+        return Optional.empty();
     }
 
     /** The connector-declared per-table capability set, from the cached schema; empty on any miss. */

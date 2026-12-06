@@ -48,6 +48,7 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorWriteSortColumn;
 import org.apache.doris.datasource.ExternalTable;
@@ -1359,6 +1360,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
         if (!(node instanceof PhysicalFileScan) || ((PhysicalFileScan) node).getTableSample().isPresent()
                 || node.getStats() == null) {
+            return -1;
+        }
+        // The table-wide row count can outlive a snapshot change, including after a new ANALYZE.
+        ExternalTable table = ((PhysicalFileScan) node).getTable();
+        if (!(table instanceof PluginDrivenExternalTable)) {
+            return -1;
+        }
+        long pinnedRows = ((PluginDrivenExternalTable) table).getPinnedIcebergDataSnapshot()
+                .map(ConnectorMvccSnapshot::getRowCount).orElse(-1L);
+        if (pinnedRows < 0 || pinnedRows != node.getStats().getRowCount()) {
             return -1;
         }
         if (filterInputPath.isEmpty()) {

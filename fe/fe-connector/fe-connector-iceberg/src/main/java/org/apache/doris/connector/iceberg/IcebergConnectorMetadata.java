@@ -985,6 +985,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // overwrite snapshots may omit one — the pre-fix Long.parseLong(null) NPE-d), or any equality delete
         // (total-equality-deletes != "0"), makes the summary row count unsafe -> -1 (caller maps to UNKNOWN),
         // because equality deletes re-project at read time and the summary cannot net them out.
+        if (summary == null) {
+            return -1;
+        }
         String equalityDeletes = summary.get(TOTAL_EQUALITY_DELETES);
         String totalRecords = summary.get(TOTAL_RECORDS);
         String positionDeletes = summary.get(TOTAL_POSITION_DELETES);
@@ -994,7 +997,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (!equalityDeletes.equals("0")) {
             return -1;
         }
-        return Long.parseLong(totalRecords) - Long.parseLong(positionDeletes);
+        try {
+            long records = Long.parseLong(totalRecords);
+            long deletes = Long.parseLong(positionDeletes);
+            return deletes >= 0 && deletes <= records ? records - deletes : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     /**
@@ -2831,7 +2840,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // SQL result-cache identity and column binding must describe the same read generation. The engine
         // must not combine this snapshot/schema pin with an independently expiring name-keyed schema cache.
         ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder()
-                .snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true);
+                .snapshotId(pin.snapshotId).schemaId(pin.schemaId).rowCount(pin.rowCount).retainSchema(true);
         if (pin.snapshotId < 0) {
             snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
         }
@@ -2879,7 +2888,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 ? ConnectorMvccPartitionView.Style.RANGE
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;
         return new IcebergLatestSnapshotCache.CachedSnapshot(
-                current == null ? -1L : current.snapshotId(), table.schema().schemaId(), emptyPartitionStyle);
+                current == null ? -1L : current.snapshotId(), table.schema().schemaId(),
+                computeRowCount(current), emptyPartitionStyle);
     }
 
     /**
