@@ -900,6 +900,8 @@ TEST(BitmapValueTest, roaring_copy_on_write) {
 }
 
 TEST(BitmapValueTest, intersect_count_decodes_consecutive_bitmaps) {
+    const auto old_version = config::bitmap_serialize_version;
+
     detail::Roaring64Map first;
     for (uint32_t i = 0; i < 1024; ++i) {
         first.add(i);
@@ -907,10 +909,21 @@ TEST(BitmapValueTest, intersect_count_decodes_consecutive_bitmaps) {
     // Include a sparse high group as well as the unoptimized low group.
     first.add(uint64_t {1} << 40);
     const BitmapValue second(uint64_t {42});
+
+    BitmapValue bm_a;
+    for (uint32_t i = 0; i < 1024; ++i) {
+        bm_a.add(i);
+    }
+    bm_a.add(uint64_t {1} << 40);
+    BitmapValue bm_b;
+    for (uint32_t i = 10; i < 1034; ++i) {
+        bm_b.add(i);
+    }
+
     auto check = [&]<typename Key>(const Key& a, const Key& b) {
         using StoredKey =
                 std::conditional_t<std::is_same_v<Key, std::string>, std::string_view, Key>;
-        for (int version : {1, 2}) {
+        for (int16_t version : {int16_t {1}, int16_t {2}}) {
             std::string state(sizeof(int32_t) + detail::Helper::serialize_size(a) +
                                       first.getSizeInBytes(version) +
                                       detail::Helper::serialize_size(b) + second.getSizeInBytes(),
@@ -925,10 +938,29 @@ TEST(BitmapValueTest, intersect_count_decodes_consecutive_bitmaps) {
 
             const BitmapIntersect<StoredKey> decoded(state.data());
             EXPECT_EQ(decoded.intersect_count(), 1);
+
+            config::bitmap_serialize_version = version;
+            BitmapIntersect<StoredKey> src;
+            src.add_key(StoredKey(a));
+            src.add_key(StoredKey(b));
+            src.update(StoredKey(a), bm_a);
+            src.update(StoredKey(b), bm_b);
+
+            std::string encoded;
+            src.serialize(encoded);
+            EXPECT_LT(encoded.size(),
+                      sizeof(int32_t) + detail::Helper::serialize_size(a) + bm_a.getSizeInBytes() +
+                              detail::Helper::serialize_size(b) + bm_b.getSizeInBytes());
+
+            const BitmapIntersect<StoredKey> roundtrip(encoded.data());
+            EXPECT_TRUE(roundtrip.has_same_keys(src));
+            EXPECT_EQ(roundtrip.intersect_count(), 1014);
         }
     };
     check(int32_t {11}, int32_t {12});
     check(std::string("first"), std::string("second"));
+
+    config::bitmap_serialize_version = old_version;
 }
 
 TEST(BitmapValueTest, set_to_string) {
@@ -2196,6 +2228,8 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
 
 TEST(BitmapValueTest, write_matches_copy_optimize) {
     const auto old_version = config::bitmap_serialize_version;
+    const auto old_enable_set = config::enable_set_in_bitmap_value;
+    config::enable_set_in_bitmap_value = false;
 
     auto verify_bitmap = [](const BitmapValue& bitmap, bool expect_exact_bytes = true) {
         const auto* backing = bitmap._bitmap.get();
@@ -2213,12 +2247,11 @@ TEST(BitmapValueTest, write_matches_copy_optimize) {
             EXPECT_LE(streamed.size(), raw_size);
             if (expect_exact_bytes && expected.size() <= raw_size) {
                 EXPECT_EQ(streamed, expected);
-            } else {
-                BitmapValue decoded;
-                ASSERT_TRUE(decoded.deserialize(streamed.data()));
-                EXPECT_EQ(decoded.cardinality(), expected_bm.cardinality());
-                EXPECT_EQ(decoded.to_string(), expected_bm.to_string());
             }
+            BitmapValue decoded;
+            ASSERT_EQ(decoded.deserialize_with_size(streamed.data()), streamed.size());
+            EXPECT_EQ(decoded.cardinality(), expected_bm.cardinality());
+            EXPECT_EQ(decoded.to_string(), expected_bm.to_string());
 
             for (size_t unalign : {size_t {0}, size_t {1}, size_t {3}}) {
                 std::string buf(unalign + raw_size + 16, '\xaa');
@@ -2233,7 +2266,7 @@ TEST(BitmapValueTest, write_matches_copy_optimize) {
         EXPECT_EQ(bitmap._bitmap.get(), backing);
     };
 
-    // Array -> Run (card=3 boundary and full array), plus non-convertible card=2 pair.
+    // Array/Run tie boundary (card=3 consecutive, 6 B either way) + non-convertible card=2 pair.
     {
         BitmapValue bm;
         bm.add(10);
@@ -2241,6 +2274,20 @@ TEST(BitmapValueTest, write_matches_copy_optimize) {
         bm.add(12);
         bm.add(100000);
         bm.add(100001);
+        EXPECT_EQ(BitmapValue::BITMAP, bm._type);
+        verify_bitmap(bm, false);
+    }
+
+    // Strict Array -> Run (card=4 consecutive, 6 B < 8 B) + non-convertible card=2 pair.
+    {
+        BitmapValue bm;
+        bm.add(10);
+        bm.add(11);
+        bm.add(12);
+        bm.add(13);
+        bm.add(100000);
+        bm.add(100001);
+        EXPECT_EQ(BitmapValue::BITMAP, bm._type);
         verify_bitmap(bm);
     }
 
@@ -2271,6 +2318,7 @@ TEST(BitmapValueTest, write_matches_copy_optimize) {
     }
 
     // Container counts 3 (< NO_OFFSET_THRESHOLD), 4 (== NO_OFFSET_THRESHOLD), and 33 (5-byte run bitmap).
+    // 4 consecutive IDs per container keep 3- and 4-container fixtures in portable Roaring even under v2.
     for (uint32_t num_containers : {3U, 4U, 33U}) {
         BitmapValue bm;
         for (uint32_t c = 0; c < num_containers; ++c) {
@@ -2278,8 +2326,60 @@ TEST(BitmapValueTest, write_matches_copy_optimize) {
             bm.add(base + 1);
             bm.add(base + 2);
             bm.add(base + 3);
+            bm.add(base + 4);
         }
+        EXPECT_EQ(BitmapValue::BITMAP, bm._type);
         verify_bitmap(bm, false);
+    }
+
+    // Inefficient Run -> Array after removals (51 runs -> 51-element array).
+    {
+        BitmapValue bm;
+        Roaring raw;
+        for (uint32_t i = 0; i < 101; ++i) {
+            bm.add(i);
+            raw.add(i);
+        }
+        bm.optimize();
+        raw.runOptimize();
+        for (uint32_t i = 1; i < 101; i += 2) {
+            bm.remove(i);
+            raw.remove(i);
+        }
+        ASSERT_EQ(raw.roaring.high_low_container.typecodes[0], RUN_CONTAINER_TYPE);
+        config::bitmap_serialize_version = 1;
+        EXPECT_GT(bm.getSizeInBytes(), 200);
+        std::string streamed_v1;
+        bm.write(streamed_v1);
+        EXPECT_LT(streamed_v1.size(), 140);
+        ASSERT_GE(streamed_v1.size(), 6);
+        EXPECT_EQ(streamed_v1[5], 0);
+        verify_bitmap(bm);
+    }
+
+    // Inefficient Run -> Bitset after removals (5,001 runs -> 8 KiB bitset).
+    {
+        BitmapValue bm;
+        Roaring raw;
+        for (uint32_t i = 0; i < 10001; ++i) {
+            bm.add(i);
+            raw.add(i);
+        }
+        bm.optimize();
+        raw.runOptimize();
+        for (uint32_t i = 1; i < 10001; i += 2) {
+            bm.remove(i);
+            raw.remove(i);
+        }
+        ASSERT_EQ(raw.roaring.high_low_container.typecodes[0], RUN_CONTAINER_TYPE);
+        config::bitmap_serialize_version = 1;
+        EXPECT_GT(bm.getSizeInBytes(), 16000);
+        std::string streamed_v1;
+        bm.write(streamed_v1);
+        EXPECT_LT(streamed_v1.size(), 9000);
+        ASSERT_GE(streamed_v1.size(), 6);
+        EXPECT_EQ(streamed_v1[5], 0);
+        verify_bitmap(bm);
     }
 
     // Multi-key 64-bit map with mixed compressible, sparse, and emptied key entries.
@@ -2303,6 +2403,7 @@ TEST(BitmapValueTest, write_matches_copy_optimize) {
         verify_bitmap(bm);
     }
 
+    config::enable_set_in_bitmap_value = old_enable_set;
     config::bitmap_serialize_version = old_version;
 }
 

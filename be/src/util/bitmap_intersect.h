@@ -247,9 +247,7 @@ public:
             T key;
             detail::Helper::read_from(&reader, &key);
             BitmapValue bitmap;
-            const size_t consumed = bitmap.deserialize_with_size(reader);
-            DCHECK_GT(consumed, 0);
-            reader += consumed;
+            detail::Helper::read_from(&reader, &bitmap);
             _bitmaps[key] = std::move(bitmap);
         }
     }
@@ -328,9 +326,7 @@ public:
             std::string key;
             detail::Helper::read_from(&reader, &key);
             BitmapValue bitmap;
-            const size_t consumed = bitmap.deserialize_with_size(reader);
-            DCHECK_GT(consumed, 0);
-            reader += consumed;
+            detail::Helper::read_from(&reader, &bitmap);
             _bitmaps[key] = std::move(bitmap);
         }
     }
