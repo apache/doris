@@ -67,6 +67,7 @@ static const char* RECYCLE_KEY_TXN                      = "txn";
 static const char* STATS_KEY_INFIX_TABLET               = "tablet";
 
 static const char* JOB_KEY_INFIX_TABLET                 = "tablet";
+static const char* JOB_KEY_INFIX_RECYCLE_TASK          = "recycle_task";
 static const char* JOB_KEY_INFIX_RL_PROGRESS            = "routine_load_progress";
 static const char* JOB_KEY_INFIX_STREAMING_JOB          = "streaming_job";
 static const char* JOB_KEY_INFIX_RESTORE_TABLET         = "restore_tablet";
@@ -152,7 +153,7 @@ static void encode_prefix(const T& t, std::string* key) {
         MetaDeleteBitmapInfo, MetaDeleteBitmapUpdateLockInfo, MetaPendingDeleteBitmapInfo, PartitionVersionKeyInfo,
         RecycleIndexKeyInfo, RecyclePartKeyInfo, RecycleRowsetKeyInfo, RecycleTxnKeyInfo, RecycleStageKeyInfo,
         StatsTabletKeyInfo, TableVersionKeyInfo, JobRestoreTabletKeyInfo, JobRestoreRowsetKeyInfo,
-        JobTabletKeyInfo, JobRecycleKeyInfo, JobSnapshotDataMigratorKeyInfo, JobSnapshotChainCompactorKeyInfo,
+        JobTabletKeyInfo, JobRecycleKeyInfo, RecycleTaskKeyInfo, JobSnapshotDataMigratorKeyInfo, JobSnapshotChainCompactorKeyInfo,
         RLJobProgressKeyInfo, StreamingJobKeyInfo,
         CopyJobKeyInfo, CopyFileKeyInfo,  StorageVaultKeyInfo, MetaSchemaPBDictionaryInfo,
         MowTabletJobInfo, PackedFileKeyInfo>);
@@ -193,6 +194,7 @@ static void encode_prefix(const T& t, std::string* key) {
         encode_bytes(STATS_KEY_PREFIX, key);
     } else if constexpr (std::is_same_v<T, JobTabletKeyInfo>
                       || std::is_same_v<T, JobRecycleKeyInfo>
+                      || std::is_same_v<T, RecycleTaskKeyInfo>
                       || std::is_same_v<T, JobSnapshotDataMigratorKeyInfo>
                       || std::is_same_v<T, JobSnapshotChainCompactorKeyInfo>
                       || std::is_same_v<T, RLJobProgressKeyInfo>
@@ -500,6 +502,12 @@ void job_tablet_key(const JobTabletKeyInfo& in, std::string* out) {
 void job_recycle_key(const JobRecycleKeyInfo& in, std::string* out) {
     encode_prefix(in, out);       // 0x01 "job" ${instance_id}
     encode_bytes("recycle", out); // "recycle"
+}
+
+void recycle_task_key(const RecycleTaskKeyInfo& in, std::string* out) {
+    encode_prefix(in, out);                         // 0x01 "job" ${instance_id}
+    encode_bytes(JOB_KEY_INFIX_RECYCLE_TASK, out); // "recycle_task"
+    encode_bytes(std::get<1>(in), out);             // task_name
 }
 
 void job_check_key(const JobRecycleKeyInfo& in, std::string* out) {

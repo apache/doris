@@ -12620,4 +12620,361 @@ TEST(RecyclerTest, delete_versioned_delete_bitmap_by_rowset) {
     }
 }
 
+TEST(RecyclerTest, lease_recycle_jobs_aba_race) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    auto put_kv = [&](std::string_view k, const std::string& v) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(k, v);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    };
+
+    const std::string aba_inst_id = "inst_aba";
+    const std::string stale_inst_id = "inst_stale";
+    const std::string task_name(
+            Recycler::kDecoupledRecycleTasks
+                    [static_cast<size_t>(Recycler::DecoupledTaskType::RECYCLE_PACKED_FILES)]
+                            .name);
+
+    auto make_instance = [&](const std::string& id) {
+        InstanceInfoPB inst;
+        inst.set_instance_id(id);
+        inst.set_status(InstanceInfoPB::NORMAL);
+        put_kv(instance_key({id}), inst.SerializeAsString());
+        return inst;
+    };
+    InstanceInfoPB aba_inst = make_instance(aba_inst_id);
+    InstanceInfoPB stale_inst = make_instance(stale_inst_id);
+
+    // Write IDLE job states so lease_instance_recycle_job returns 1 (abort)
+    for (const auto& id : {aba_inst_id, stale_inst_id}) {
+        JobRecyclePB job;
+        job.set_instance_id(id);
+        job.set_status(JobRecyclePB::IDLE);
+        std::string inst_job_key;
+        job_recycle_key({id}, &inst_job_key);
+        put_kv(inst_job_key, job.SerializeAsString());
+
+        TaskRecyclePB task_pb;
+        task_pb.set_instance_id(id);
+        task_pb.set_status(TaskRecyclePB::IDLE);
+        std::string task_job_key;
+        recycle_task_key({id, task_name}, &task_job_key);
+        put_kv(task_job_key, task_pb.SerializeAsString());
+    }
+
+    Recycler recycler(txn_kv);
+    auto r1_inst = std::make_shared<InstanceRecycler>(txn_kv, aba_inst, recycler._thread_pool_group,
+                                                      recycler.txn_lazy_committer_);
+    auto r2_inst = std::make_shared<InstanceRecycler>(txn_kv, aba_inst, recycler._thread_pool_group,
+                                                      recycler.txn_lazy_committer_);
+    auto stale_inst_recycler = std::make_shared<InstanceRecycler>(
+            txn_kv, stale_inst, recycler._thread_pool_group, recycler.txn_lazy_committer_);
+
+    auto r1_task = std::make_shared<InstanceRecycler>(txn_kv, aba_inst, recycler._thread_pool_group,
+                                                      recycler.txn_lazy_committer_);
+    auto r2_task = std::make_shared<InstanceRecycler>(txn_kv, aba_inst, recycler._thread_pool_group,
+                                                      recycler.txn_lazy_committer_);
+    auto stale_task_recycler = std::make_shared<InstanceRecycler>(
+            txn_kv, stale_inst, recycler._thread_pool_group, recycler.txn_lazy_committer_);
+
+    recycler.recycling_instance_map_.emplace(aba_inst_id, r1_inst);
+    recycler.recycling_instance_map_.emplace(stale_inst_id, stale_inst_recycler);
+    recycler.recycling_task_map_.emplace(std::make_pair(aba_inst_id, task_name), r1_task);
+    recycler.recycling_task_map_.emplace(std::make_pair(stale_inst_id, task_name),
+                                         stale_task_recycler);
+
+    std::atomic<int> inst_hits {0};
+    std::atomic<int> task_hits {0};
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    sp->set_call_back("Recycler::lease_recycle_jobs.before_stop_instance", [&](auto&&) {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.recycling_instance_map_[aba_inst_id] = r2_inst;
+        inst_hits.fetch_add(1);
+    });
+    sp->set_call_back("Recycler::lease_recycle_jobs.before_stop_task", [&](auto&&) {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.recycling_task_map_[{aba_inst_id, task_name}] = r2_task;
+        if (task_hits.fetch_add(1) + 1 == 2) {
+            recycler.stopped_ = true;
+            recycler.notifier_.notify_all();
+        }
+    });
+    sp->enable_processing();
+
+    std::thread t([&]() { recycler.lease_recycle_jobs(); });
+    t.join();
+
+    EXPECT_EQ(inst_hits.load(), 2);
+    EXPECT_EQ(task_hits.load(), 2);
+    // New round recyclers must not be mistakenly stopped by stale lease check
+    EXPECT_FALSE(r2_inst->stopped());
+    EXPECT_FALSE(r1_inst->stopped());
+    EXPECT_FALSE(r2_task->stopped());
+    EXPECT_FALSE(r1_task->stopped());
+    // Stale recyclers still matching the map entry must be stopped
+    EXPECT_TRUE(stale_inst_recycler->stopped());
+    EXPECT_TRUE(stale_task_recycler->stopped());
+}
+
+TEST(RecyclerTest, recycle_task_callback_duplicate_emplace) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    bool old_enable = config::enable_recycler;
+    config::enable_recycler = true;
+    DORIS_CLOUD_DEFER {
+        config::enable_recycler = old_enable;
+    };
+
+    const std::string dup_inst_id = "inst_dup";
+    const std::string sentinel_inst_id = "inst_sentinel";
+    const std::string task_name(
+            Recycler::kDecoupledRecycleTasks
+                    [static_cast<size_t>(Recycler::DecoupledTaskType::RECYCLE_PACKED_FILES)]
+                            .name);
+
+    InstanceInfoPB dup_inst;
+    dup_inst.set_instance_id(dup_inst_id);
+    dup_inst.set_status(InstanceInfoPB::NORMAL);
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key({dup_inst_id}), dup_inst.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    InstanceInfoPB sentinel_inst;
+    sentinel_inst.set_instance_id(sentinel_inst_id);
+    sentinel_inst.set_status(InstanceInfoPB::NORMAL);
+
+    Recycler recycler(txn_kv);
+    auto existing_recycler = std::make_shared<InstanceRecycler>(
+            txn_kv, dup_inst, recycler._thread_pool_group, recycler.txn_lazy_committer_);
+    auto sentinel_recycler = std::make_shared<InstanceRecycler>(
+            txn_kv, sentinel_inst, recycler._thread_pool_group, recycler.txn_lazy_committer_);
+
+    recycler.recycling_task_map_.emplace(std::make_pair(sentinel_inst_id, task_name),
+                                         sentinel_recycler);
+    auto task_idx = static_cast<size_t>(Recycler::DecoupledTaskType::RECYCLE_PACKED_FILES);
+    {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.enqueue_decoupled_tasks_locked(dup_inst);
+        recycler.enqueue_decoupled_tasks_locked(sentinel_inst);
+    }
+
+    std::atomic<bool> before_emplace_hit {false};
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    sp->set_call_back("Recycler::recycle_task_callback.before_emplace", [&](auto&&) {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.recycling_task_map_.emplace(std::make_pair(dup_inst_id, task_name),
+                                             existing_recycler);
+        before_emplace_hit.store(true);
+    });
+    sp->enable_processing();
+
+    std::thread t([&]() {
+        recycler.recycle_task_callback(Recycler::DecoupledTaskType::RECYCLE_PACKED_FILES);
+    });
+    while (true) {
+        {
+            std::lock_guard lock(recycler.mtx_);
+            if (recycler.pending_task_queue_[task_idx].empty()) {
+                break;
+            }
+        }
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.stopped_ = true;
+    }
+    recycler.pending_task_cond_.notify_all();
+    t.join();
+
+    EXPECT_TRUE(before_emplace_hit.load());
+    auto it = recycler.recycling_task_map_.find({dup_inst_id, task_name});
+    ASSERT_NE(it, recycler.recycling_task_map_.end());
+    EXPECT_EQ(it->second, existing_recycler);
+
+    // Verify duplicate worker did not finish the FDB job (still BUSY)
+    std::string fdb_key;
+    recycle_task_key({dup_inst_id, task_name}, &fdb_key);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string val;
+    ASSERT_EQ(txn->get(fdb_key, &val), TxnErrorCode::TXN_OK);
+    TaskRecyclePB task_pb;
+    ASSERT_TRUE(task_pb.ParseFromString(val));
+    EXPECT_EQ(task_pb.status(), TaskRecyclePB::BUSY);
+}
+
+TEST(RecyclerTest, recycle_callback_duplicate_emplace) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    bool old_enable = config::enable_recycler;
+    config::enable_recycler = true;
+    DORIS_CLOUD_DEFER {
+        config::enable_recycler = old_enable;
+    };
+
+    const std::string dup_inst_id = "inst_dup";
+    const std::string sentinel_inst_id = "inst_sentinel";
+
+    InstanceInfoPB dup_inst;
+    dup_inst.set_instance_id(dup_inst_id);
+    dup_inst.set_status(InstanceInfoPB::NORMAL);
+
+    InstanceInfoPB sentinel_inst;
+    sentinel_inst.set_instance_id(sentinel_inst_id);
+    sentinel_inst.set_status(InstanceInfoPB::NORMAL);
+
+    Recycler recycler(txn_kv);
+    auto existing_recycler = std::make_shared<InstanceRecycler>(
+            txn_kv, dup_inst, recycler._thread_pool_group, recycler.txn_lazy_committer_);
+    auto sentinel_recycler = std::make_shared<InstanceRecycler>(
+            txn_kv, sentinel_inst, recycler._thread_pool_group, recycler.txn_lazy_committer_);
+
+    recycler.recycling_instance_map_.emplace(sentinel_inst_id, sentinel_recycler);
+    {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.pending_instance_queue_.push_back(dup_inst);
+        recycler.pending_instance_set_.insert(dup_inst_id);
+        recycler.pending_instance_queue_.push_back(sentinel_inst);
+        recycler.pending_instance_set_.insert(sentinel_inst_id);
+    }
+
+    std::atomic<bool> before_emplace_hit {false};
+    auto* sp = SyncPoint::get_instance();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    sp->set_call_back("Recycler::recycle_callback.before_emplace", [&](auto&&) {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.recycling_instance_map_.emplace(dup_inst_id, existing_recycler);
+        before_emplace_hit.store(true);
+    });
+    sp->enable_processing();
+
+    std::thread t([&]() { recycler.recycle_callback(); });
+    while (true) {
+        {
+            std::lock_guard lock(recycler.mtx_);
+            if (recycler.pending_instance_queue_.empty()) {
+                break;
+            }
+        }
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard lock(recycler.mtx_);
+        recycler.stopped_ = true;
+    }
+    recycler.pending_instance_cond_.notify_all();
+    t.join();
+
+    EXPECT_TRUE(before_emplace_hit.load());
+    auto it = recycler.recycling_instance_map_.find(dup_inst_id);
+    ASSERT_NE(it, recycler.recycling_instance_map_.end());
+    EXPECT_EQ(it->second, existing_recycler);
+
+    // Verify duplicate worker did not finish the FDB job (still BUSY)
+    std::string fdb_key;
+    job_recycle_key({dup_inst_id}, &fdb_key);
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string val;
+    ASSERT_EQ(txn->get(fdb_key, &val), TxnErrorCode::TXN_OK);
+    JobRecyclePB job;
+    ASSERT_TRUE(job.ParseFromString(val));
+    EXPECT_EQ(job.status(), JobRecyclePB::BUSY);
+}
+
+TEST(RecyclerTest, task_recycle_pb_lease_lifecycle) {
+    auto txn_kv = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    const std::string inst_id = "inst_task_pb";
+    const std::string ip_port = "127.0.0.1:5000";
+    const std::string task_name(
+            Recycler::kDecoupledRecycleTasks
+                    [static_cast<size_t>(Recycler::DecoupledTaskType::RECYCLE_PACKED_FILES)]
+                            .name);
+
+    InstanceInfoPB inst;
+    inst.set_instance_id(inst_id);
+    inst.set_status(InstanceInfoPB::NORMAL);
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(instance_key({inst_id}), inst.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    std::string fdb_key;
+    recycle_task_key({inst_id, task_name}, &fdb_key);
+
+    // Prepare acquires lock and stores TaskRecyclePB with BUSY status
+    ASSERT_EQ(prepare_instance_recycle_job<TaskRecyclePB>(txn_kv.get(), fdb_key, inst_id, ip_port,
+                                                          60000, /*require_normal_instance=*/true),
+              0);
+    // Competing host cannot acquire while lease is active
+    EXPECT_EQ(prepare_instance_recycle_job<TaskRecyclePB>(txn_kv.get(), fdb_key, inst_id,
+                                                          "127.0.0.2:5000", 60000,
+                                                          /*require_normal_instance=*/true),
+              1);
+
+    // has_active_recycle_tasks observes TaskRecyclePB::BUSY
+    Recycler recycler(txn_kv);
+    InstanceRecycler instance_recycler(txn_kv, inst, recycler._thread_pool_group,
+                                       recycler.txn_lazy_committer_);
+    bool has_active = false;
+    ASSERT_EQ(instance_recycler.has_active_recycle_tasks(&has_active), 0);
+    EXPECT_TRUE(has_active);
+
+    // Lease succeeds for owner and aborts for other host
+    EXPECT_EQ(lease_instance_recycle_job<TaskRecyclePB>(txn_kv.get(), fdb_key, inst_id, ip_port,
+                                                        /*require_normal_instance=*/true),
+              0);
+    EXPECT_EQ(lease_instance_recycle_job<TaskRecyclePB>(txn_kv.get(), fdb_key, inst_id,
+                                                        "127.0.0.2:5000",
+                                                        /*require_normal_instance=*/true),
+              1);
+
+    // Finish transitions TaskRecyclePB to IDLE
+    const int64_t ctime_ms = 123456789;
+    finish_instance_recycle_job<TaskRecyclePB>(txn_kv.get(), fdb_key, inst_id, ip_port, true,
+                                               ctime_ms);
+
+    {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::string val;
+        ASSERT_EQ(txn->get(fdb_key, &val), TxnErrorCode::TXN_OK);
+        TaskRecyclePB task_pb;
+        ASSERT_TRUE(task_pb.ParseFromString(val));
+        EXPECT_EQ(task_pb.status(), TaskRecyclePB::IDLE);
+        EXPECT_EQ(task_pb.instance_id(), inst_id);
+        EXPECT_EQ(task_pb.ip_port(), ip_port);
+        EXPECT_EQ(task_pb.last_ctime_ms(), ctime_ms);
+        EXPECT_GT(task_pb.last_finish_time_ms(), 0);
+        EXPECT_GT(task_pb.last_success_time_ms(), 0);
+    }
+
+    ASSERT_EQ(instance_recycler.has_active_recycle_tasks(&has_active), 0);
+    EXPECT_FALSE(has_active);
+}
+
 } // namespace doris::cloud
