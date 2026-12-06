@@ -364,6 +364,11 @@ protected:
     DataTypeSerDeSPtrs serdes;
 };
 
+// Give each large allocation its own suite so the parallel runner learns its peak RSS
+// separately from the other array tests.
+class ColumnArrayFieldLimitTest : public ColumnArrayTest {};
+class ColumnArrayInsertDefaultsTest : public ColumnArrayTest {};
+
 //////////////////////// basic function from column.h ////////////////////////
 TEST_F(ColumnArrayTest, InsertManyDictDataTest) {
     auto callback = [&](MutableColumns& load_cols, DataTypeSerDeSPtrs serders) {
@@ -417,7 +422,7 @@ TEST_F(ColumnArrayTest, InsertDefaultTest) {
     assert_insert_default_callback(array_columns, serdes);
 }
 
-TEST_F(ColumnArrayTest, InsertManyDefaultsTest) {
+TEST_F(ColumnArrayInsertDefaultsTest, InsertManyDefaultsTest) {
     assert_insert_many_defaults_callback(array_columns, serdes);
 }
 
@@ -763,7 +768,7 @@ TEST_F(ColumnArrayTest, IsExclusiveTest) {
     assert_is_exclusive(array_columns, serdes, callback);
 }
 
-TEST_F(ColumnArrayTest, MaxArraySizeAsFieldTest) {
+TEST_F(ColumnArrayFieldLimitTest, MaxArraySizeAsFieldTest) {
     // test array max_array_size_as_field which is set to 100w
     //  in operator[] and get()
     for (int i = 0; i < array_columns.size(); i++) {
@@ -776,13 +781,12 @@ TEST_F(ColumnArrayTest, MaxArraySizeAsFieldTest) {
         if (af.size() > 0) {
             auto start_size = af.size();
             Field ef = af[0];
-            for (int j = 0; j < max_array_size_as_field; ++j) {
-                af.push_back(ef);
-            }
+            af.resize(start_size + max_array_size_as_field, ef);
             EXPECT_EQ(af.size(), start_size + max_array_size_as_field)
                     << "array size is not equal to start size + max_array_size_as_field";
             auto cloned = column->clone_resized(0);
-            cloned->insert(Field::create_field<TYPE_ARRAY>(af));
+            // Moving the input keeps insertion on the same path without copying a million fields.
+            cloned->insert(Field::create_field<TYPE_ARRAY>(std::move(af)));
             // get cloned offset size
             auto cloned_offset_size =
                     assert_cast<const ColumnArray*>(cloned.get())->get_offsets().back();
