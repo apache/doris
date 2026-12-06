@@ -33,7 +33,8 @@ suite("test_variant_values_index_sc_concurrent", "p0,nonConcurrent") {
         INDEX tag_idx(v) USING INVERTED PROPERTIES("field_pattern"="tag*","parser"="unicode"))
         UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES("replication_num"="1","disable_auto_compaction"="true","enable_unique_key_merge_on_write"="true",
-                   "inverted_index_storage_format"="SNII", "variant_escape_dots_in_keys"="false")"""
+                   "enable_mow_light_delete"="false", "inverted_index_storage_format"="SNII",
+                   "variant_escape_dots_in_keys"="false")"""
     sql """INSERT INTO vvi_sc_concurrent VALUES(1,1,parse_to_variant('{"s":"old","tagA":"alpha"}')),
         (2,2,parse_to_variant('{"s":"retained","tagA":"alpha"}'))"""
     def point = isCloudMode() ? "CloudSchemaChangeJob::_convert_historical_rowsets.block" : "SchemaChangeJob::_convert_historical_rowsets.block"
@@ -45,7 +46,7 @@ suite("test_variant_values_index_sc_concurrent", "p0,nonConcurrent") {
         }
         sql """INSERT INTO vvi_sc_concurrent VALUES(1,11,parse_to_variant('{"s":"replacement","tagA":"delta"}')),
             (3,33,parse_to_variant('{"s":"new","tagB":"gamma"}'))"""
-        // MOW DELETE uses partial update and is explicitly rejected during schema change.
+        // With light delete disabled, DELETE uses partial update and is rejected during schema change.
         test {
             sql "DELETE FROM vvi_sc_concurrent WHERE id=2"
             exception "Can't do partial update when table is doing schema change"
