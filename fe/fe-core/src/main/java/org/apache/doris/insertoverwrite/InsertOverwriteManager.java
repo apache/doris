@@ -69,9 +69,16 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
     @SerializedName(value = "partitionPairs")
     private ConcurrentMap<Long, Map<Long, Long>> partitionPairs = Maps.newConcurrentMap();
 
-    // Runtime ownership, protected by each group's lock. Takeover terminates every group.
-    // These formal partitions must survive rollback after a stream offset has committed.
-    private final ConcurrentMap<Long, Set<Long>> createdPartitionIds = Maps.newConcurrentMap();
+    private static class PartitionCreationState {
+        // Serialize create RPCs until the publishing caller has recorded ownership. Failure cleanup
+        // uses the task lock instead, so a tablet-creation wait cannot delay retiring the group.
+        private final ReentrantLock creationLock = new ReentrantLock();
+        // Protected by the task lock. Formal partitions survive rollback after stream-offset commit.
+        private final Set<Long> partitionIds = Sets.newHashSet();
+    }
+
+    // Runtime only: takeover terminates every group.
+    private final ConcurrentMap<Long, PartitionCreationState> partitionCreations = Maps.newConcurrentMap();
 
     // TableId running insert overwrite
     // dbId ==> Set<tableId>
@@ -117,7 +124,7 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         taskGroups.put(groupId, new ArrayList<Long>());
         taskLocks.put(groupId, new ReentrantLock());
         partitionPairs.put(groupId, Maps.newConcurrentMap());
-        createdPartitionIds.put(groupId, Sets.newHashSet());
+        partitionCreations.put(groupId, new PartitionCreationState());
         LOG.info("registered insert overwrite auto detect partition task group [" + groupId + "] for table "
                 + tableId);
         return groupId;
@@ -139,11 +146,16 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
 
     // The caller holds getLock(groupId), just as for partitionPairs.
     public void recordCreatedPartition(long groupId, long partitionId) {
-        createdPartitionIds.get(groupId).add(partitionId);
+        partitionCreations.get(groupId).partitionIds.add(partitionId);
     }
 
     public boolean isCreatedPartition(long groupId, long partitionId) {
-        return createdPartitionIds.get(groupId).contains(partitionId);
+        return partitionCreations.get(groupId).partitionIds.contains(partitionId);
+    }
+
+    public ReentrantLock getCreationLock(long groupId) {
+        PartitionCreationState state = partitionCreations.get(groupId);
+        return state == null ? null : state.creationLock;
     }
 
     /**
@@ -254,7 +266,7 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
     }
 
     private void cleanTaskGroup(long groupId) {
-        createdPartitionIds.remove(groupId);
+        partitionCreations.remove(groupId);
         partitionPairs.remove(groupId);
         taskLocks.remove(groupId);
         taskGroups.remove(groupId);
@@ -301,7 +313,7 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         }
         // A checkpoint can contain group bookkeeping, but active overwrites do not resume
         // on takeover. Reject their later RPCs instead of using incomplete runtime ownership.
-        createdPartitionIds.clear();
+        partitionCreations.clear();
         partitionPairs.clear();
         taskLocks.clear();
         taskGroups.clear();

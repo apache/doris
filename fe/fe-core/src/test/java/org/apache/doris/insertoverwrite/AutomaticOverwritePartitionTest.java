@@ -40,6 +40,7 @@ import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -168,6 +169,52 @@ class AutomaticOverwritePartitionTest extends TestWithFeService {
             manager.taskGroupFail(first);
             if (!sameGroup) {
                 manager.taskGroupFail(second);
+            }
+        }
+    }
+
+    @Test
+    void failureRetiresGroupWhilePartitionCreationIsBlocked() throws Exception {
+        OlapTable table = create("cancel_during_creation");
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long group = manager.registerTaskGroup(table.getId());
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch finishCreation = new CountDownLatch(1);
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            creating.countDown();
+            Assertions.assertTrue(finishCreation.await(30, TimeUnit.SECONDS));
+            return invocation.callRealMethod();
+        }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            Future<TCreatePartitionResult> creation = workers.submit(() -> {
+                try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+                    mocked.when(Env::getCurrentEnv).thenReturn(env);
+                    return new FrontendServiceImpl(ExecuteEnv.getInstance())
+                            .createPartition(request(table, group, "2024-01-02"));
+                }
+            });
+            Assertions.assertTrue(creating.await(30, TimeUnit.SECONDS));
+            Future<?> failure = workers.submit(() -> manager.taskGroupFail(group));
+            // Cleanup must complete while the Catalog's independent tablet wait remains blocked.
+            Assertions.assertDoesNotThrow(() -> failure.get(5, TimeUnit.SECONDS));
+            Assertions.assertNull(manager.getLock(group));
+            Assertions.assertFalse(creation.isDone());
+            finishCreation.countDown();
+            TCreatePartitionResult result = creation.get(30, TimeUnit.SECONDS);
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode(), result.toString());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("cannot find task group"));
+            // A late formal ADD can finish, but it must not resurrect the failed group's ownership.
+            Assertions.assertNotNull(table.getPartition("p20240102000000"));
+            Assertions.assertNull(manager.getLock(group));
+        } finally {
+            finishCreation.countDown();
+            workers.shutdown();
+            Assertions.assertTrue(workers.awaitTermination(30, TimeUnit.SECONDS));
+            if (manager.getLock(group) != null) {
+                manager.taskGroupFail(group);
             }
         }
     }

@@ -71,7 +71,10 @@ Status VRowDistribution::_save_missing_values(
             TNullableStringLiteral node;
             // OlapTableBlockConvertor::_validate_data() materializes destination slots so won't be const.
             const auto* null_map = col_null_maps[col]; // null map for this col
-            node.__set_is_null((null_map && (*null_map)[filter[row]])
+            // TIMESTAMPTZ floors contain only the selected missing rows. Other projections
+            // still use the full block; original keys below always use source row indexes.
+            auto projection_row = _is_timestamptz_auto_range ? row : filter[row];
+            node.__set_is_null((null_map && (*null_map)[projection_row])
                                        ? true
                                        : node.is_null); // if not, dont change(default false)
             if (!node.is_null) {
@@ -470,18 +473,30 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     // New FE derives UTC buckets from original_partition_values. LIST keeps its legacy text.
     format_options.timezone = _is_timestamptz_auto_range ? &utc : &_state->timezone_obj();
 
+    ColumnPtr selected_projection;
+    if (_is_timestamptz_auto_range) {
+        // Routing uses original instants. Evaluate legacy floors only for rows that need an
+        // RPC, e.g. two missing rows in an otherwise covered 8192-row block, never on replay.
+        DORIS_CHECK(part_exprs.size() == 1);
+        Selector selector(_missing_map.data(), _missing_map.data() + _missing_map.size());
+        RETURN_IF_ERROR(part_exprs[0]->execute_column(part_ctxs[0].get(), block, &selector,
+                                                      selector.size(), selected_projection));
+        selected_projection = selected_projection->convert_to_full_column_if_const();
+    }
     for (int i = 0; i < part_col_num; ++i) {
         auto return_type = part_exprs[i]->data_type();
         // expose the data column. the return type would be nullable
-        const auto& [range_left_col, col_const] =
-                unpack_if_const(block->get_by_position(partition_cols_idx[i]).column);
+        const auto& [range_left_col, col_const] = unpack_if_const(
+                _is_timestamptz_auto_range ? selected_projection
+                                           : block->get_by_position(partition_cols_idx[i]).column);
         if (range_left_col->is_nullable()) {
             col_null_maps.push_back(&(
                     assert_cast<const ColumnNullable*>(range_left_col.get())->get_null_map_data()));
         } else {
             col_null_maps.push_back(nullptr);
         }
-        for (auto row : _missing_map) {
+        for (size_t j = 0; j < _missing_map.size(); ++j) {
+            auto row = _is_timestamptz_auto_range ? j : _missing_map[j];
             col_strs[i].push_back(return_type->to_string(
                     *range_left_col, index_check_const(row, col_const), format_options));
         }
@@ -640,7 +655,13 @@ Status VRowDistribution::generate_rows_distribution(
     // if there's projection of partition calc, we need to calc it first.
     auto [part_ctxs, part_funcs] = _get_partition_function();
     std::vector<uint16_t> partition_cols_idx;
-    if (_vpartition->is_projection_partition()) {
+    if (_is_timestamptz_auto_range) {
+        DORIS_CHECK(part_funcs.size() == 1);
+        // Persisted bounds and pruning describe original instants. A Jan 4 20:00Z row
+        // cannot use a range ending at 16:00Z merely because its day floor fits it.
+        // Missing rows calculate their legacy request floors later in _deal_missing_map.
+        _vpartition->set_transformed_slots({});
+    } else if (_vpartition->is_projection_partition()) {
         // calc the start value of missing partition ranges.
         auto func_size = part_funcs.size();
         for (int i = 0; i < func_size; ++i) {
@@ -654,16 +675,7 @@ Status VRowDistribution::generate_rows_distribution(
             partition_cols_idx.push_back(cast_set<uint16_t>(result_idx));
         }
 
-        if (_is_timestamptz_auto_range) {
-            DORIS_CHECK(part_funcs.size() == 1);
-            // Persisted ranges and scan pruning describe the original instant. For an old
-            // [Jan 3 16:00Z, Jan 4 16:00Z) range, Jan 4 20:00Z must not match merely
-            // because its new UTC day boundary (Jan 4 00:00Z) lies inside that range.
-            // Keep the projection only for requesting missing partition ranges.
-            _vpartition->set_transformed_slots({});
-        } else {
-            _vpartition->set_transformed_slots(partition_cols_idx);
-        }
+        _vpartition->set_transformed_slots(partition_cols_idx);
     }
 
     Status st = Status::OK();

@@ -4742,19 +4742,19 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
         long groupId = request.getOverwriteGroupId();
-        ReentrantLock taskLock = manager.getLock(groupId);
-        if (taskLock == null) {
+        ReentrantLock creationLock = manager.getCreationLock(groupId);
+        if (creationLock == null) {
             return missingOverwriteGroup(groupId);
         }
-        taskLock.lock();
+        creationLock.lock();
         try {
-            // A failed group can disappear while this request waits for its lock.
+            // A failed group can disappear while this request waits for another creator.
             if (manager.getLock(groupId) == null) {
                 return missingOverwriteGroup(groupId);
             }
             return createPartitionImpl(request);
         } finally {
-            taskLock.unlock();
+            creationLock.unlock();
         }
     }
 
@@ -4915,8 +4915,23 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 if (request.isSetOverwriteGroupId()) {
                     // Only the Catalog's publishing call owns this partition. A concurrent ADD
                     // or an earlier sender in this group can have won the same name already.
-                    createdId.ifPresent(id -> Env.getCurrentEnv().getInsertOverwriteManager()
-                            .recordCreatedPartition(request.getOverwriteGroupId(), id));
+                    InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+                    long groupId = request.getOverwriteGroupId();
+                    ReentrantLock taskLock = manager.getLock(groupId);
+                    if (taskLock == null) {
+                        return missingOverwriteGroup(groupId);
+                    }
+                    taskLock.lock();
+                    try {
+                        // Cancellation may finish while the Catalog is creating tablets. Never
+                        // restore ownership or return write targets for that retired group.
+                        if (manager.getLock(groupId) == null) {
+                            return missingOverwriteGroup(groupId);
+                        }
+                        createdId.ifPresent(id -> manager.recordCreatedPartition(groupId, id));
+                    } finally {
+                        taskLock.unlock();
+                    }
                 }
             } catch (DdlException e) {
                 LOG.warn(e);
@@ -5086,10 +5101,23 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         if (request.isSetOverwriteGroupId()) {
             InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
-            result.setPartitionIdsToReplace(partitions.stream()
-                    .map(TOlapTablePartition::getId)
-                    .filter(id -> !manager.isCreatedPartition(request.getOverwriteGroupId(), id))
-                    .collect(Collectors.toList()));
+            long groupId = request.getOverwriteGroupId();
+            ReentrantLock taskLock = manager.getLock(groupId);
+            if (taskLock == null) {
+                return missingOverwriteGroup(groupId);
+            }
+            taskLock.lock();
+            try {
+                if (manager.getLock(groupId) == null) {
+                    return missingOverwriteGroup(groupId);
+                }
+                result.setPartitionIdsToReplace(partitions.stream()
+                        .map(TOlapTablePartition::getId)
+                        .filter(id -> !manager.isCreatedPartition(groupId, id))
+                        .collect(Collectors.toList()));
+            } finally {
+                taskLock.unlock();
+            }
         }
 
         // build nodes

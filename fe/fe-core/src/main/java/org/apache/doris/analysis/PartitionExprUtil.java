@@ -165,13 +165,21 @@ public class PartitionExprUtil {
             return descriptions.keySet();
         }
 
-        // Materialize only after the service checks the current partition count. Auto-bucket
-        // sizing can scan history and fetch Cloud visible versions for each new partition.
+        // Materialize only after the service checks the current partition count.
         public Map<String, AddPartitionOp> buildAddPartitionOps(OlapTable table) throws AnalysisException {
             Map<String, AddPartitionOp> operations = Maps.newHashMap();
+            int buckets = table.getDefaultDistributionInfo().getBucketNum();
+            if (!descriptions.isEmpty() && table.isAutoBucket()
+                    && table.getPartitionInfo().getType() == PartitionType.RANGE) {
+                // All ADDs are planned before publication and use the same history. Exclude no
+                // name: another caller may already have published one of the planned names.
+                AutoBucketCalculator.AutoBucketContext context = new AutoBucketCalculator.AutoBucketContext(
+                        table, descriptions.keySet().iterator().next(), null, false, buckets);
+                buckets = AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(context);
+            }
             for (Map.Entry<String, PartitionKeyDesc> entry : descriptions.entrySet()) {
                 operations.put(entry.getKey(), buildAddPartitionOp(
-                        table, table.getPartitionInfo().getType(), entry.getKey(), entry.getValue()));
+                        table, entry.getKey(), entry.getValue(), buckets));
             }
             return operations;
         }
@@ -378,31 +386,21 @@ public class PartitionExprUtil {
         return result;
     }
 
-    private static AddPartitionOp buildAddPartitionOp(OlapTable olapTable, PartitionType partitionType,
-            String partitionName, PartitionKeyDesc partitionKeyDesc) throws AnalysisException {
+    private static AddPartitionOp buildAddPartitionOp(OlapTable olapTable,
+            String partitionName, PartitionKeyDesc partitionKeyDesc, int bucketsNum) throws AnalysisException {
         Map<String, String> partitionProperties = Maps.newHashMap();
         DistributionInfo defaultDistributionInfo = olapTable.getDefaultDistributionInfo();
         DistributionDesc distributionDesc = defaultDistributionInfo.toDistributionDesc();
-        if (olapTable.isAutoBucket() && partitionType == PartitionType.RANGE) {
-            // Use unified auto bucket calculator
-            AutoBucketCalculator.AutoBucketContext context = new AutoBucketCalculator.AutoBucketContext(
-                    olapTable, partitionName, partitionName, false,
-                    defaultDistributionInfo.getBucketNum());
-
-            int bucketsNum = AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(context);
-
-            // Only update distribution if calculation was successful (bucketsNum != default)
-            if (bucketsNum != defaultDistributionInfo.getBucketNum()) {
-                if (defaultDistributionInfo.getType() == DistributionInfo.DistributionInfoType.HASH) {
-                    HashDistributionInfo hashDistributionInfo = (HashDistributionInfo) defaultDistributionInfo;
-                    List<String> distColumnNames = new ArrayList<>();
-                    for (Column distributionColumn : hashDistributionInfo.getDistributionColumns()) {
-                        distColumnNames.add(distributionColumn.getName());
-                    }
-                    distributionDesc = new HashDistributionDesc(bucketsNum, distColumnNames);
-                } else {
-                    distributionDesc = new RandomDistributionDesc(bucketsNum);
+        if (bucketsNum != defaultDistributionInfo.getBucketNum()) {
+            if (defaultDistributionInfo.getType() == DistributionInfo.DistributionInfoType.HASH) {
+                HashDistributionInfo hashDistributionInfo = (HashDistributionInfo) defaultDistributionInfo;
+                List<String> distColumnNames = new ArrayList<>();
+                for (Column distributionColumn : hashDistributionInfo.getDistributionColumns()) {
+                    distColumnNames.add(distributionColumn.getName());
                 }
+                distributionDesc = new HashDistributionDesc(bucketsNum, distColumnNames);
+            } else {
+                distributionDesc = new RandomDistributionDesc(bucketsNum);
             }
         }
 

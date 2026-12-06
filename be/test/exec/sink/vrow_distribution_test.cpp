@@ -29,6 +29,8 @@
 #include <vector>
 
 #include "common/config.h"
+#include "core/column/column_nullable.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "exec/operator/operator_helper.h"
@@ -48,6 +50,24 @@ namespace doris {
 namespace {
 
 using doris::OperatorContext;
+
+class CountingPartitionExpr final : public VExpr {
+public:
+    CountingPartitionExpr(VExprSPtr delegate, size_t& evaluated_rows)
+            : VExpr(*delegate), _delegate(std::move(delegate)), _evaluated_rows(evaluated_rows) {}
+
+    const std::string& expr_name() const override { return _delegate->expr_name(); }
+
+    Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,
+                               size_t count, ColumnPtr& result) const override {
+        _evaluated_rows += count;
+        return _delegate->execute_column(context, block, selector, count, result);
+    }
+
+private:
+    VExprSPtr _delegate;
+    size_t& _evaluated_rows;
+};
 
 struct VRowDistributionHarness {
     std::shared_ptr<OlapTableSchemaParam> schema;
@@ -114,13 +134,13 @@ std::unique_ptr<VRowDistributionHarness> _build_vrow_distribution_harness(
 }
 
 void _build_timestamp_tz_schema(OperatorContext& ctx, TOlapTableSchemaParam& schema,
-                                TTupleId& tuple_id, int64_t& index_id) {
+                                TTupleId& tuple_id, int64_t& index_id, bool nullable = false) {
     auto type = DataTypeTimeStampTz(6).to_thrift();
     TDescriptorTableBuilder builder;
     TTupleDescriptorBuilder tuple;
     tuple.add_slot(TSlotDescriptorBuilder()
                            .set_slotType(type)
-                           .nullable(false)
+                           .nullable(nullable)
                            .column_name("c1")
                            .column_pos(1)
                            .build());
@@ -143,10 +163,12 @@ void _build_timestamp_tz_schema(OperatorContext& ctx, TOlapTableSchemaParam& sch
     index_id = index.id;
 }
 
-TExpr _timestamp_tz_partition_expr(TSlotId slot_id, TTupleId tuple_id, bool range) {
+TExpr _timestamp_tz_partition_expr(TSlotId slot_id, TTupleId tuple_id, bool range,
+                                   bool nullable = false) {
     const auto type = DataTypeTimeStampTz(6).to_thrift();
     auto expr = sink_test_utils::make_slot_ref_expr(slot_id, tuple_id);
     expr.nodes[0].__set_type(type);
+    expr.nodes[0].__set_is_nullable(nullable);
     if (range) {
         auto unit_type = create_type_desc(PrimitiveType::TYPE_STRING);
         TFunctionName name;
@@ -162,7 +184,7 @@ TExpr _timestamp_tz_partition_expr(TSlotId slot_id, TTupleId tuple_id, bool rang
         call.__set_type(type);
         call.__set_fn(function);
         call.__set_num_children(2);
-        call.__set_is_nullable(false);
+        call.__set_is_nullable(nullable);
         expr.nodes.insert(expr.nodes.begin(), call);
         TExprNode unit;
         unit.__set_node_type(TExprNodeType::STRING_LITERAL);
@@ -268,6 +290,113 @@ TEST(VRowDistributionTest, TimestampTzRangeRequestsPreserveLegacyFloorAndOrigina
         EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
                   "2024-01-04 16:00:00.000000+00:00");
     }
+}
+
+TEST(VRowDistributionTest, TimestampTzRangeProjectsOnlyMissingRows) {
+    OperatorContext ctx;
+    ctx.state.set_timezone("Asia/Shanghai");
+    TOlapTableSchemaParam schema;
+    TTupleId tuple_id = 0;
+    int64_t index_id = 0;
+    _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+    auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                 schema.slot_descs[0].id);
+    partition.partitions.resize(1);
+    partition.partitions[0].__set_start_keys({_timestamp_tz_literal("2024-01-03 16:00:00+00:00")});
+    partition.partitions[0].__set_end_keys({_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
+    partition.__set_partition_function_exprs(
+            {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+    auto h = _build_vrow_distribution_harness(ctx, schema, partition,
+                                              sink_test_utils::build_location_param(), tuple_id, 1);
+    size_t evaluated_rows = 0;
+    auto& expression = h->vpartition->_partition_function[0];
+    expression = std::make_shared<CountingPartitionExpr>(expression, evaluated_rows);
+    const auto covered = make_timestamptz(2024, 1, 4, 1, 0, 0, 0);
+    auto column = ColumnTimeStampTz::create();
+    for (int i = 0; i < 8192; ++i) {
+        column->insert_value(covered);
+    }
+    Block input({{std::move(column), std::make_shared<DataTypeTimeStampTz>(6), "c1"}});
+    std::shared_ptr<Block> converted;
+    std::vector<RowPartTabletIds> rows;
+    int64_t count = input.rows();
+    ASSERT_TRUE(h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+    ASSERT_EQ(rows.size(), 1);
+    ASSERT_EQ(rows[0].partition_ids.size(), 8192);
+    for (auto id : rows[0].partition_ids) {
+        EXPECT_EQ(id, partition.partitions[0].id);
+    }
+    EXPECT_EQ(evaluated_rows, 0);
+
+    input = _timestamp_tz_block({covered, make_timestamptz(2024, 1, 4, 20, 0, 0, 0), covered,
+                                 make_timestamptz(2024, 1, 5, 4, 0, 0, 0)});
+    count = input.rows();
+    ASSERT_TRUE(h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+    EXPECT_EQ(evaluated_rows, 2);
+    ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 2);
+    for (const auto& value : h->row_distribution._partitions_need_create) {
+        EXPECT_EQ(value[0].value, "2024-01-04 16:00:00.000000+00:00");
+    }
+    EXPECT_EQ(h->row_distribution._original_partition_values[0][0].value,
+              "2024-01-04 20:00:00.000000+00:00");
+    EXPECT_EQ(h->row_distribution._original_partition_values[1][0].value,
+              "2024-01-05 04:00:00.000000+00:00");
+    ASSERT_EQ(h->row_distribution._batching_block->rows(), 2);
+
+    auto created = partition.partitions[0];
+    created.id = 3;
+    created.__set_start_keys({_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
+    created.__set_end_keys({_timestamp_tz_literal("2024-01-06 00:00:00+00:00")});
+    ASSERT_TRUE(h->vpartition->add_partitions({created}).ok());
+    h->row_distribution._deal_batched = true;
+    count = input.rows();
+    ASSERT_TRUE(h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+    EXPECT_EQ(evaluated_rows, 2);
+    ASSERT_EQ(rows[0].partition_ids.size(), 4);
+    EXPECT_EQ(rows[0].partition_ids[0], partition.partitions[0].id);
+    EXPECT_EQ(rows[0].partition_ids[1], created.id);
+    EXPECT_EQ(rows[0].partition_ids[2], partition.partitions[0].id);
+    EXPECT_EQ(rows[0].partition_ids[3], created.id);
+    EXPECT_EQ(h->row_distribution._batching_block->rows(), 2);
+}
+
+TEST(VRowDistributionTest, TimestampTzMissingProjectionPreservesNullableRowSelection) {
+    OperatorContext ctx;
+    ctx.state.set_timezone("Asia/Shanghai");
+    TOlapTableSchemaParam schema;
+    TTupleId tuple_id = 0;
+    int64_t index_id = 0;
+    _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id, true);
+    auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                 schema.slot_descs[0].id);
+    partition.partitions.resize(1);
+    partition.partitions[0].__set_start_keys({_timestamp_tz_literal("2024-01-03 16:00:00+00:00")});
+    partition.partitions[0].__set_end_keys({_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
+    partition.__set_partition_function_exprs(
+            {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true, true)});
+    auto h = _build_vrow_distribution_harness(ctx, schema, partition,
+                                              sink_test_utils::build_location_param(), tuple_id, 1);
+    const auto covered = make_timestamptz(2024, 1, 4, 1, 0, 0, 0);
+    auto input = _timestamp_tz_block({covered, make_timestamptz(2024, 1, 4, 20, 0, 0, 0), covered,
+                                      covered, make_timestamptz(2024, 1, 5, 4, 0, 0, 0)});
+    auto nulls = ColumnUInt8::create(input.rows(), 0);
+    nulls->get_data()[3] = 1;
+    auto& slot = input.get_by_position(0);
+    slot.column = ColumnNullable::create(slot.column, std::move(nulls));
+    slot.type = make_nullable(slot.type);
+    std::shared_ptr<Block> converted;
+    std::vector<RowPartTabletIds> rows;
+    int64_t count = input.rows();
+    auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 3);
+    ASSERT_EQ(h->row_distribution._original_partition_values.size(), 3);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_EQ(h->row_distribution._partitions_need_create[i][0].is_null, i == 1);
+        EXPECT_EQ(h->row_distribution._original_partition_values[i][0].is_null, i == 1);
+    }
+    EXPECT_EQ(h->row_distribution._original_partition_values[2][0].value,
+              "2024-01-05 04:00:00.000000+00:00");
 }
 
 TEST(VRowDistributionTest, TimestampTzRangeSerializesYearZeroBoundary) {

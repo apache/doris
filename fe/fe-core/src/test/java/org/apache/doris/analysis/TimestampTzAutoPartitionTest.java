@@ -19,6 +19,7 @@ package org.apache.doris.analysis;
 
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
@@ -55,6 +56,7 @@ import com.google.common.collect.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -65,6 +67,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -327,11 +330,17 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         }
         TCreatePartitionRequest request = rangeRequest(table, "2024-01-01 00:00:00+00:00",
                 originals.toArray(new String[0]));
+        // Measure the one-time index build using this exact metadata iteration order. Its
+        // tree insertion cost depends on allocated partition IDs and unrelated test order.
+        keyReads.set(0);
+        Assertions.assertTrue(PartitionExprUtil.planAutomaticPartitions(table, new ArrayList<>(),
+                table.getPartitionInfo(), List.of()).getNewPartitionNames().isEmpty());
+        long indexKeyReads = keyReads.get();
         keyReads.set(0);
         PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(table,
                 new ArrayList<>(request.getPartitionValues()), table.getPartitionInfo(),
                 request.getOriginalPartitionValues());
-        long planningKeyReads = keyReads.get();
+        long planningKeyReads = keyReads.get() - indexKeyReads;
         Assertions.assertEquals(gapCount, plan.getNewPartitionNames().size());
         Set<Range<PartitionKey>> actual = new HashSet<>();
         for (AddPartitionOp op : plan.buildAddPartitionOps(table).values()) {
@@ -343,10 +352,88 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
                             table.getPartitionInfo().getPartitionColumns())));
         }
         Assertions.assertEquals(expected, actual);
-        // Include index construction in the bound. Repeated whole-bucket scans exceed it.
-        Assertions.assertTrue(planningKeyReads <= 128L * (existingCount + originals.size()),
+        // Bound per-request gap work after index construction. Repeated bucket scans exceed it.
+        Assertions.assertTrue(planningKeyReads <= 128L * originals.size(),
                 () -> "Repeated RANGE scans: " + planningKeyReads + " catalog endpoint-key reads for "
                         + gapCount + " gaps");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1, false", "65, false", "65, true"})
+    void newGapsShareOneAutoBucketHistory(int gapCount, boolean concurrentPublication) throws Exception {
+        String name = "range_auto_bucket_cost_" + gapCount + "_" + concurrentPublication;
+        createTable("CREATE TABLE tz_auto." + name + " (id INT, ts TIMESTAMPTZ(6) NOT NULL) "
+                + "DUPLICATE KEY(id) AUTO PARTITION BY RANGE (date_trunc(ts, 'year')) () "
+                + "DISTRIBUTED BY HASH(id) BUCKETS AUTO PROPERTIES(\"replication_num\"=\"1\")");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto")
+                .getTableOrAnalysisException(name);
+        LocalDateTime start = LocalDateTime.of(2024, 1, 1, 0, 0);
+        List<Partition> history = new ArrayList<>();
+        table.writeLock();
+        try {
+            for (int i = 0; i < 64; i++) {
+                long id = Env.getCurrentEnv().getNextId();
+                Partition partition = Mockito.spy(new Partition(id, "history_" + i,
+                        new MaterializedIndex(id, MaterializedIndex.IndexState.NORMAL),
+                        new HashDistributionInfo(24,
+                                ((HashDistributionInfo) table.getDefaultDistributionInfo()).getDistributionColumns())));
+                partition.setVisibleVersionAndTime(2, 0);
+                table.addPartition(partition);
+                table.getPartitionInfo().setItem(id, false, new RangePartitionItem(Range.closedOpen(
+                        timestampKey(table, start.plusMinutes(2L * i + 1)),
+                        timestampKey(table, start.plusMinutes(2L * i + 2)))));
+                history.add(partition);
+            }
+        } finally {
+            table.writeUnlock();
+        }
+        List<String> originals = new ArrayList<>();
+        for (int i = 0; i < gapCount; i++) {
+            originals.add(timestampKey(table, start.plusMinutes(2L * i)).getKeys().get(0).getStringValue());
+        }
+        TCreatePartitionRequest request = rangeRequest(table, "2024-01-01 00:00:00+00:00",
+                originals.toArray(new String[0]));
+        PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(table,
+                new ArrayList<>(request.getPartitionValues()), table.getPartitionInfo(),
+                request.getOriginalPartitionValues());
+        if (concurrentPublication) {
+            // Publish the first planned name before sizing. It must remain in the history,
+            // even if that name supplies the diagnostic label for the batch calculation.
+            String publishedName = plan.getNewPartitionNames().iterator().next();
+            PartitionKeyDesc desc = plan.buildAddPartitionOps(table).get(publishedName)
+                    .getSingeRangePartitionDesc().getPartitionKeyDesc();
+            long id = Env.getCurrentEnv().getNextId();
+            Partition published = Mockito.spy(new Partition(id, publishedName,
+                    new MaterializedIndex(id, MaterializedIndex.IndexState.NORMAL),
+                    new HashDistributionInfo(24,
+                            ((HashDistributionInfo) table.getDefaultDistributionInfo()).getDistributionColumns())));
+            published.setVisibleVersionAndTime(2, 0);
+            table.writeLock();
+            try {
+                table.addPartition(published);
+                table.getPartitionInfo().setItem(id, false, new RangePartitionItem(Range.closedOpen(
+                        PartitionKey.createPartitionKey(desc.getLowerValues(),
+                                table.getPartitionInfo().getPartitionColumns()),
+                        PartitionKey.createPartitionKey(desc.getUpperValues(),
+                                table.getPartitionInfo().getPartitionColumns()))));
+            } finally {
+                table.writeUnlock();
+            }
+            history.add(published);
+            history.forEach(Mockito::clearInvocations);
+        }
+        try (MockedStatic<Partition> snapshots = Mockito.mockStatic(Partition.class, Mockito.CALLS_REAL_METHODS)) {
+            Map<String, AddPartitionOp> operations = plan.buildAddPartitionOps(table);
+            Assertions.assertEquals(gapCount, operations.size());
+            for (AddPartitionOp op : operations.values()) {
+                Assertions.assertEquals(Math.max(24, Config.autobucket_min_buckets),
+                        op.getDistributionDesc().getBuckets());
+            }
+            snapshots.verify(() -> Partition.getVisibleVersions(Mockito.anyList()), Mockito.times(1));
+            for (Partition partition : history) {
+                Mockito.verify(partition, Mockito.times(1)).getDataSizeExcludeEmptyReplica(true);
+            }
+        }
     }
 
     private PartitionKey timestampKey(OlapTable table, LocalDateTime value) throws AnalysisException {
@@ -628,7 +715,7 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
                     table, values, table.getPartitionInfo());
             Assertions.assertEquals(2, plan.buildAddPartitionOps(table).size());
             calculator.verify(() -> AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(Mockito.any()),
-                    Mockito.times(2));
+                    Mockito.times(1));
         }
     }
 
