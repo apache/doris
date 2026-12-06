@@ -33,6 +33,7 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.processor.post.TopnFilterContext;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
@@ -331,8 +332,11 @@ public class PlanTranslatorContext {
         return blockAggregationEligible;
     }
 
-    public void setBlockAggregationInputRows(PlanNodeId id, double groups, Supplier<Double> estimate) {
-        if (groups > 0 && groups <= AggregationNode.BLOCK_AGGREGATION_TASKS) {
+    /** Register only source columns or simple aliases, since computed keys may inherit an operand's NDV. */
+    public void setBlockAggregationInputRows(PlanNodeId id, double groups, List<Expression> groupingKeys,
+            Supplier<Double> estimate) {
+        if (groups > 0 && groups <= AggregationNode.BLOCK_AGGREGATION_TASKS && groupingKeys.stream().allMatch(
+                key -> key instanceof SlotReference && ((SlotReference) key).getOriginalColumn().isPresent())) {
             blockAggregationInputRows.put(id, Suppliers.memoize(estimate));
         } else {
             blockAggregationInputRows.remove(id);

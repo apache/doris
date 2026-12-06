@@ -35,6 +35,7 @@ import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.AggregateFunction;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.FunctionName;
 import org.apache.doris.catalog.ScalarType;
@@ -44,6 +45,12 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DaysAdd;
 import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
 import org.apache.doris.nereids.trees.plans.WindowFuncType;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
@@ -51,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.qe.ConnectContext;
@@ -1196,8 +1204,17 @@ public class LocalShuffleNodeCoverageTest {
             return new SlotRef(slot);
         }
 
+        SlotReference scanColumn(String name, Type type) {
+            return SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), input.getTable(),
+                    new Column(name, type), List.of());
+        }
+
         void setEstimates(double groups, double rows) {
-            ctx.setBlockAggregationInputRows(agg.getId(), groups, () -> {
+            setEstimates(groups, rows, scanColumn("k", Type.STRING), scanColumn("status", Type.STRING));
+        }
+
+        void setEstimates(double groups, double rows, Expression firstKey, Expression secondKey) {
+            ctx.setBlockAggregationInputRows(agg.getId(), groups, List.of(firstKey, secondKey), () -> {
                 inputEstimates.incrementAndGet();
                 return rows;
             });
@@ -1230,6 +1247,21 @@ public class LocalShuffleNodeCoverageTest {
         FilePartialAggregatePlan cached = new FilePartialAggregatePlan();
         cached.agg.setQueryCacheCandidate(true);
         cached.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+    }
+
+    @Test
+    public void testFilePartialAggregateGroupKeyLineage() {
+        FilePartialAggregatePlan alias = new FilePartialAggregatePlan();
+        alias.setEstimates(2.25, 2_240_000, new Alias(alias.scanColumn("k", Type.STRING), "g").toSlot(),
+                alias.scanColumn("status", Type.STRING));
+        alias.assertExchange(LocalExchangeType.PASSTHROUGH);
+
+        FilePartialAggregatePlan computed = new FilePartialAggregatePlan();
+        Expression date = new DaysAdd(computed.scanColumn("d", Type.DATEV2),
+                computed.scanColumn("offset_days", Type.INT));
+        computed.setEstimates(2.25, 2_240_000, new Alias(new Cast(date, StringType.INSTANCE), "g").toSlot(),
+                computed.scanColumn("status", Type.STRING));
+        computed.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
     }
 
     @Test

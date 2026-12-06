@@ -1325,12 +1325,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             if (input != null && aggregate.getGroupByExpressions().size() == 2
                     && aggregate.getGroupByExpressions().stream().allMatch(key -> {
                         ColumnStatistic column = input.findColumnStatistics(key);
-                        return key instanceof SlotReference && column != null && !column.isUnKnown
-                                && Double.isFinite(column.ndv) && column.ndv > 0;
+                        return column != null && !column.isUnKnown && Double.isFinite(column.ndv) && column.ndv > 0;
                     })) {
                 Plan inputPlan = aggregate.child();
                 context.setBlockAggregationInputRows(aggregationNode.getId(), aggregate.getStats().getRowCount(),
-                        () -> partialAggInputRows(inputPlan));
+                        groupByExpressions, () -> partialAggInputRows(inputPlan));
             }
         }
         updateLegacyPlanIdToPhysicalPlan(inputPlanFragment.getPlanRoot(), aggregate);
