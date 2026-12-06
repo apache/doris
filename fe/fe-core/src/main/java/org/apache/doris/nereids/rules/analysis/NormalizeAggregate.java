@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.DataTrait;
@@ -40,14 +41,20 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.PlanUtils.CollectNonWindowedAggFuncsWithSessionVar;
 import org.apache.doris.qe.SqlModeHelper;
@@ -117,6 +124,62 @@ import java.util.Set;
  * More example could get from UT {NormalizeAggregateTest}
  */
 public class NormalizeAggregate implements RewriteRuleFactory, NormalizeToSlot {
+    // The execution protocol first carried strict casts in version 14. Older workers
+    // may interpret a failed narrowing cast as NULL, even when overflow checks are on.
+    private static final int STRICT_DECIMAL_CAST_EXEC_VERSION = 14;
+
+    private static boolean shouldWidenDecimalSums(LogicalAggregate<Plan> agg, CascadesContext ctx) {
+        if (!ctx.getConnectContext().getSessionVariable().checkOverflowForDecimal()
+                || !ctx.getStatementContext().hasBeExecVersion()
+                || agg.getGroupByExpressions().size() != 2 || agg.getSourceRepeat().isPresent()
+                || !agg.getGroupByExpressions().stream().allMatch(key ->
+                        key instanceof SlotReference && key.getDataType().isStringLikeType())
+                || agg.getOutputExpressions().stream().anyMatch(e -> e.anyMatch(part ->
+                        part instanceof WindowExpression || part instanceof SessionVarGuardExpr))) {
+            return false;
+        }
+        Plan child = agg.child();
+        while (child instanceof LogicalFilter || child instanceof LogicalProject
+                || child instanceof LogicalSubQueryAlias) {
+            child = child.child(0);
+        }
+        if (!(child instanceof LogicalFileScan)) {
+            return false;
+        }
+        LogicalFileScan scan = (LogicalFileScan) child;
+        if (scan.getTableSample().isPresent() || scan.getTableSnapshot().isPresent()
+                || scan.getScanParams().isPresent() || !(scan.getTable() instanceof PluginDrivenExternalTable)
+                || !((PluginDrivenExternalTable) scan.getTable()).hasPinnedIcebergDataSchema()) {
+            return false;
+        }
+        Set<AggregateFunction> functions = agg.getAggregateFunctions();
+        if (functions.stream().noneMatch(fn -> fn.getClass() == Sum.class)
+                || !functions.stream().allMatch(NormalizeAggregate::supportsExactPartial)) {
+            return false;
+        }
+        int version = ctx.getStatementContext().getBeExecVersion();
+        // Register the dependency on both sides, including a cached legacy result.
+        ctx.getStatementContext().getSqlCacheContext().ifPresent(cache -> cache.recordResultExecVersion(version));
+        return version >= STRICT_DECIMAL_CAST_EXEC_VERSION;
+    }
+
+    private static boolean supportsExactPartial(AggregateFunction fn) {
+        if (fn.isDistinct() || fn.isSkew()) {
+            return false;
+        }
+        if (fn instanceof Count) {
+            return true;
+        }
+        if (!(fn instanceof Sum || fn instanceof Avg) || !(fn.child(0).getDataType() instanceof DecimalV3Type)
+                || !(fn.getDataType() instanceof DecimalV3Type)) {
+            return false;
+        }
+        DecimalV3Type input = (DecimalV3Type) fn.child(0).getDataType();
+        DecimalV3Type result = (DecimalV3Type) fn.getDataType();
+        return result.getPrecision() == DecimalV3Type.MAX_DECIMAL128_PRECISION
+                && (fn instanceof Sum || input.getPrecision() + Math.max(0, 4 - input.getScale()) <= 18);
+    }
+
     @Override
     public List<Rule> buildRules() {
         return ImmutableList.of(
@@ -169,6 +232,20 @@ public class NormalizeAggregate implements RewriteRuleFactory, NormalizeToSlot {
         // collect all trivial-agg
         List<NamedExpression> aggregateOutput = normalizeMultiColumnDistinctCount(
                 aggregate.getOutputExpressions());
+        // Narrow only the SQL result. The two physical aggregation phases must retain
+        // the exact subtotal, including when positive and negative partials cancel.
+        if (shouldWidenDecimalSums(aggregate, ctx)) {
+            aggregateOutput = ExpressionUtils.rewriteDownShortCircuit(aggregateOutput, expr -> {
+                if (expr.getClass() == Sum.class && !((Sum) expr).isDistinct()
+                        && expr.child(0).getDataType() instanceof DecimalV3Type
+                        && expr.getDataType() instanceof DecimalV3Type
+                        && ((DecimalV3Type) expr.getDataType()).getPrecision()
+                                == DecimalV3Type.MAX_DECIMAL128_PRECISION) {
+                    return ((Sum) expr).withExactDecimalResult();
+                }
+                return expr;
+            });
+        }
         Map<AggregateFunction, Map<String, String>> aggFuncs =
                 CollectNonWindowedAggFuncsWithSessionVar.collect(aggregateOutput);
 

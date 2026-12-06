@@ -40,6 +40,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.FieldChecker;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
@@ -63,6 +64,26 @@ import java.util.stream.Collectors;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class NormalizeAggregateTest extends TestWithFeService implements MemoPatternMatchSupported {
     private LogicalPlan rStudent;
+
+    @Test
+    public void testWideSumKeepsInputAndReturnScaleOnRebind() {
+        DecimalV3Type inputType = DecimalV3Type.createDecimalV3Type(38, 6);
+        DecimalV3Type wide = DecimalV3Type.createDecimalV3TypeNotCheck256(76, 6);
+        SlotReference x = new SlotReference("x", inputType);
+        Sum original = new Sum(x);
+        Sum.WideDecimalSum sum = new Sum.WideDecimalSum(x, false);
+        Assertions.assertEquals(inputType, original.getDataType());
+        Assertions.assertEquals(inputType, sum.getSignature().getArgType(0));
+        Assertions.assertEquals(wide, sum.getDataType());
+        Assertions.assertEquals(wide, sum.withDistinctAndChildren(false, List.of(x)).getDataType());
+        Assertions.assertEquals(wide, sum.withAlwaysNullable(true).getDataType());
+        Assertions.assertEquals(wide, sum.withIsSkew(true).getDataType());
+        Assertions.assertFalse(sum.canRollUp());
+        Assertions.assertTrue(original.withExactDecimalResult().nullable());
+        Sum nonNull = new Sum(new SlotReference("required", inputType, false));
+        Assertions.assertFalse(nonNull.nullable());
+        Assertions.assertFalse(nonNull.withExactDecimalResult().nullable());
+    }
 
     @Override
     protected void runBeforeAll() throws Exception {

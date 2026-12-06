@@ -108,6 +108,7 @@ public class SqlCacheContext {
     private volatile List<FieldInfo> fieldInfos;
 
     private volatile PUniqueId cacheKeyMd5;
+    private volatile Integer resultExecVersion;
     private volatile ResultSet resultSetInFe;
 
     private volatile CacheKeyType cacheKeyType = CacheKeyType.SQL;
@@ -171,6 +172,15 @@ public class SqlCacheContext {
 
     public boolean supportSqlCache() {
         return !containsCannotProcessExpression() && !hasUnsupportedTables();
+    }
+
+    /** Only plans whose SQL results depend on the execution protocol register this dependency. */
+    public void recordResultExecVersion(int version) {
+        resultExecVersion = version;
+    }
+
+    public boolean matchesResultExecVersion(int version) {
+        return resultExecVersion == null || resultExecVersion == version;
     }
 
     public boolean metadataVersionsMatch() {
@@ -607,6 +617,9 @@ public class SqlCacheContext {
                     .append(entry.getValue().map(Object::toString).orElse(""));
         }
 
+        if (resultExecVersion != null) {
+            cacheKey.append("|resultExecVersion=").append(resultExecVersion);
+        }
         cacheKey.append(computeAffectQueryResultVariables(sessionVariable));
 
         for (Entry<String, String> kv : externalCatalogConfigs.entrySet()) {
