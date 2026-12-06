@@ -41,7 +41,7 @@
 #include "io/object_storage/obj_storage_rate_limiter_manager.h"
 #include "runtime/exec_env.h"
 #include "testutil/scoped_temp_dir.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 #include "util/s3_uri.h"
 #include "util/threadpool.h"
 
@@ -849,11 +849,8 @@ TEST_F(S3FileSystemTest, ExistsNonExistentFileTest) {
 TEST_F(S3FileSystemTest, RateLimiterGetTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create a test file first
     std::string test_file = "rate_limit_get_test.txt";
@@ -911,9 +908,6 @@ TEST_F(S3FileSystemTest, RateLimiterGetTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter GET test completed successfully!" << std::endl;
 
     // Cleanup
@@ -925,11 +919,8 @@ TEST_F(S3FileSystemTest, RateLimiterGetTest) {
 TEST_F(S3FileSystemTest, RateLimiterPutTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Set a very strict rate limit for PUT operations to trigger error
     // max_speed: 1 token per second (1 QPS)
@@ -984,9 +975,6 @@ TEST_F(S3FileSystemTest, RateLimiterPutTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter PUT test completed successfully!" << std::endl;
 
     // Cleanup successfully created files
@@ -1000,11 +988,8 @@ TEST_F(S3FileSystemTest, RateLimiterPutTest) {
 TEST_F(S3FileSystemTest, RateLimiterGetDownloadTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create test files first
     std::vector<std::string> test_files;
@@ -1060,9 +1045,6 @@ TEST_F(S3FileSystemTest, RateLimiterGetDownloadTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter GET download test completed successfully!" << std::endl;
 
     // Cleanup
@@ -1083,11 +1065,8 @@ TEST_F(S3FileSystemTest, RateLimiterPutMultipartTest) {
 
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Set rate limit for PUT operations with higher limit for multipart
     // Each chunk in multipart upload counts as one request
@@ -1138,9 +1117,6 @@ TEST_F(S3FileSystemTest, RateLimiterPutMultipartTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter PUT multipart test completed successfully!" << std::endl;
 
     // Try to cleanup (may fail if file was not created)
@@ -1151,11 +1127,8 @@ TEST_F(S3FileSystemTest, RateLimiterPutMultipartTest) {
 TEST_F(S3FileSystemTest, RateLimiterPutUploadTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create local test files
     std::vector<std::string> local_files;
@@ -1201,9 +1174,6 @@ TEST_F(S3FileSystemTest, RateLimiterPutUploadTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter PUT upload test completed successfully!" << std::endl;
 
     // Cleanup local files
@@ -1222,11 +1192,8 @@ TEST_F(S3FileSystemTest, RateLimiterPutUploadTest) {
 TEST_F(S3FileSystemTest, RateLimiterGetHeadObjectTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create test files first
     std::vector<std::string> test_files;
@@ -1276,9 +1243,6 @@ TEST_F(S3FileSystemTest, RateLimiterGetHeadObjectTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter GET head object test completed successfully!" << std::endl;
 
     // Cleanup
@@ -1292,11 +1256,8 @@ TEST_F(S3FileSystemTest, RateLimiterGetHeadObjectTest) {
 TEST_F(S3FileSystemTest, RateLimiterGetListTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create test directories with files
     std::vector<std::string> test_dirs;
@@ -1349,9 +1310,6 @@ TEST_F(S3FileSystemTest, RateLimiterGetListTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter GET list test completed successfully!" << std::endl;
 
     // Cleanup
@@ -1365,11 +1323,8 @@ TEST_F(S3FileSystemTest, RateLimiterGetListTest) {
 TEST_F(S3FileSystemTest, RateLimiterPutDeleteTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create test files first (without rate limit)
     std::vector<std::string> test_files;
@@ -1416,9 +1371,6 @@ TEST_F(S3FileSystemTest, RateLimiterPutDeleteTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter PUT delete test completed successfully!" << std::endl;
 
     // Cleanup the file that failed to delete
@@ -1430,11 +1382,8 @@ TEST_F(S3FileSystemTest, RateLimiterPutDeleteTest) {
 TEST_F(S3FileSystemTest, RateLimiterPutBatchDeleteTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create multiple batches of test files
     std::vector<std::vector<std::string>> file_batches;
@@ -1497,9 +1446,6 @@ TEST_F(S3FileSystemTest, RateLimiterPutBatchDeleteTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter PUT batch delete test completed successfully!" << std::endl;
 
     // Cleanup remaining files from failed batch
@@ -1511,11 +1457,8 @@ TEST_F(S3FileSystemTest, RateLimiterPutBatchDeleteTest) {
 TEST_F(S3FileSystemTest, RateLimiterGetDeleteDirectoryListTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create multiple test directories with files
     std::vector<std::string> test_dirs;
@@ -1570,9 +1513,6 @@ TEST_F(S3FileSystemTest, RateLimiterGetDeleteDirectoryListTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Rate limiter GET delete_directory (ListObjectsV2) test completed successfully!"
               << std::endl;
 
@@ -1592,11 +1532,8 @@ TEST_F(S3FileSystemTest, RateLimiterPutMultipartUploadPartFailureTest) {
 
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Set a very strict rate limit for PUT operations
     // limit: 1 (allow only 1 PUT request: CreateMultipartUpload will succeed, but UploadPart will fail)
@@ -1656,9 +1593,6 @@ TEST_F(S3FileSystemTest, RateLimiterPutMultipartUploadPartFailureTest) {
     // Reset rate limiter
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
-
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
 
     std::cout << "Rate limiter PUT multipart UploadPart failure test completed successfully!"
               << std::endl;
@@ -1937,11 +1871,8 @@ TEST_F(S3FileSystemTest, GetObjectIncompleteReadTest) {
 TEST_F(S3FileSystemTest, RateLimiterPutDeleteDirectoryDeleteObjectsTest) {
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create multiple test directories with files
     std::vector<std::string> test_dirs;
@@ -1997,9 +1928,6 @@ TEST_F(S3FileSystemTest, RateLimiterPutDeleteDirectoryDeleteObjectsTest) {
     // Reset rate limiter to clean up remaining directory
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
-
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
 
     std::cout << "Rate limiter PUT delete_directory (DeleteObjects) test completed successfully!"
               << std::endl;
@@ -2119,11 +2047,8 @@ TEST_F(S3FileSystemTest, AzureRateLimiterPutExceptionHandlingTest) {
 
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Set a very strict rate limit for PUT operations to trigger exception
     // The exception "Azure exceeds request limit" should be caught and converted to error
@@ -2178,9 +2103,6 @@ TEST_F(S3FileSystemTest, AzureRateLimiterPutExceptionHandlingTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Azure rate limiter PUT exception handling test completed successfully!"
               << std::endl;
 
@@ -2199,11 +2121,8 @@ TEST_F(S3FileSystemTest, AzureRateLimiterGetExceptionHandlingTest) {
 
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create a test file first (without rate limit)
     std::string test_file = "azure_rate_limit_get_exception_test.txt";
@@ -2260,9 +2179,6 @@ TEST_F(S3FileSystemTest, AzureRateLimiterGetExceptionHandlingTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Azure rate limiter GET exception handling test completed successfully!"
               << std::endl;
 
@@ -2281,11 +2197,8 @@ TEST_F(S3FileSystemTest, AzureRateLimiterListExceptionHandlingTest) {
 
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create test directory with files (without rate limit)
     std::string test_dir1 = "azure_list_exception_test_1/";
@@ -2346,9 +2259,6 @@ TEST_F(S3FileSystemTest, AzureRateLimiterListExceptionHandlingTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Azure rate limiter list exception handling test completed successfully!"
               << std::endl;
 
@@ -2370,11 +2280,8 @@ TEST_F(S3FileSystemTest, AzureRateLimiterDeleteExceptionHandlingTest) {
 
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create test files first (without rate limit)
     std::string test_file1 = "azure_delete_exception_test_1.txt";
@@ -2425,9 +2332,6 @@ TEST_F(S3FileSystemTest, AzureRateLimiterDeleteExceptionHandlingTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Azure rate limiter delete exception handling test completed successfully!"
               << std::endl;
 
@@ -2446,11 +2350,8 @@ TEST_F(S3FileSystemTest, AzureRateLimiterBatchDeleteExceptionHandlingTest) {
 
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create test files first (without rate limit)
     std::vector<std::string> test_files;
@@ -2506,9 +2407,6 @@ TEST_F(S3FileSystemTest, AzureRateLimiterBatchDeleteExceptionHandlingTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout << "Azure rate limiter batch delete exception handling test completed successfully!"
               << std::endl;
 
@@ -2527,11 +2425,8 @@ TEST_F(S3FileSystemTest, AzureRateLimiterDeleteDirectoryExceptionHandlingTest) {
 
     ASSERT_NE(s3_fs_, nullptr);
 
-    // Save original config value
-    bool original_enable_rate_limiter = config::enable_s3_rate_limiter;
-
     // Enable S3 rate limiter for this test
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
 
     // Create test directories with files (without rate limit)
     std::string test_dir1 = "azure_delete_dir_exception_1/";
@@ -2587,9 +2482,6 @@ TEST_F(S3FileSystemTest, AzureRateLimiterDeleteDirectoryExceptionHandlingTest) {
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::PUT, 10000, 10000, 0);
     reset_obj_storage_rate_limiter(ObjStorageRateLimitType::GET, 10000, 10000, 0);
 
-    // Restore original config
-    config::enable_s3_rate_limiter = original_enable_rate_limiter;
-
     std::cout
             << "Azure rate limiter delete_directory exception handling test completed successfully!"
             << std::endl;
@@ -2600,18 +2492,14 @@ TEST_F(S3FileSystemTest, AzureRateLimiterDeleteDirectoryExceptionHandlingTest) {
 }
 
 TEST_F(S3FileSystemTest, DynamicUpdateRateLimiterConfig) {
-    // Save original config values
-    int64_t original_get_bucket_tokens = config::s3_get_bucket_tokens;
-    int64_t original_get_token_per_second = config::s3_get_token_per_second;
-    int64_t original_get_requests_per_second_per_core = config::s3_get_requests_per_second_per_core;
-
+    // The test is of config::set_config() reaching the process's manager, which reads the
+    // limiter config only in refresh(): refresh it again once the test has ended and config is
+    // back, so that no later test sees these limits.
+    test::expect_config_change(config::s3_get_requests_per_second_per_core);
+    test::expect_config_change(config::s3_get_bucket_tokens);
+    test::expect_config_change(config::s3_get_token_per_second);
+    test::on_config_reset([] { ObjStorageRateLimiterManager::instance().refresh(); });
     auto& manager = ObjStorageRateLimiterManager::instance();
-    Defer restore_configs {[&] {
-        config::s3_get_bucket_tokens = original_get_bucket_tokens;
-        config::s3_get_token_per_second = original_get_token_per_second;
-        config::s3_get_requests_per_second_per_core = original_get_requests_per_second_per_core;
-        manager.refresh();
-    }};
 
     int64_t new_s3_get_bucket_tokens_val = 50;
     int64_t new_s3_get_token_per_second_val = 1;

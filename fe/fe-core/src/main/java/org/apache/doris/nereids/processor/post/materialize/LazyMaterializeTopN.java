@@ -86,13 +86,17 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         if (hasMaterialized) {
             return topN;
         }
-        if (SessionVariable.getTopNLazyMaterializationThreshold() < topN.getLimit()) {
+        // The threshold decides for the columns of tables, and a threshold of 0 or less turns it off. The columns of
+        // a search table function below this TopN are fetched late when the search's connector allowed it.
+        int threshold = SessionVariable.getTopNLazyMaterializationThreshold();
+        boolean thresholdAdmitsTopN = threshold > 0 && threshold >= topN.getLimit();
+        if (!thresholdAdmitsTopN && !topN.anyMatch(MaterializeProbeVisitor::isExternalSearch)) {
             return topN;
         }
         try {
             List<Slot> userVisibleOutput = ImmutableList.copyOf(topN.getOutput());
             List<Slot> effectiveOutput = ImmutableList.copyOf(topN.getOutput());
-            Plan result = doComputeTopN(topN, ctx, effectiveOutput);
+            Plan result = doComputeTopN(topN, ctx, effectiveOutput, thresholdAdmitsTopN);
             if (result == topN) {
                 return topN;
             }
@@ -104,7 +108,8 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         }
     }
 
-    private Plan doComputeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx, List<Slot> effectiveOutput) {
+    private Plan doComputeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx, List<Slot> effectiveOutput,
+            boolean thresholdAdmitsTopN) {
         Map<Slot, MaterializeSource> materializeMap = new HashMap<>();
         List<Slot> materializedSlots = new ArrayList<>();
         Set<Slot> requiredMaterializedSlots = new HashSet<>();
@@ -128,7 +133,9 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
          */
         for (Slot slot : effectiveOutput) {
             Optional<MaterializeSource> source = computeMaterializeSource(topN, (SlotReference) slot,
-                    requiredMaterializedSlots);
+                    requiredMaterializedSlots)
+                    .filter(candidate -> thresholdAdmitsTopN
+                            || MaterializeProbeVisitor.isExternalSearch(candidate.relation));
             if (source.isPresent()) {
                 SlotReference baseSlot = source.get().baseSlot;
                 if (source.get().baseSlot.hasSubColPath()
@@ -321,10 +328,21 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
      *
      * <p>Therefore every slot consumed by this TopN and by the operators below it (its own order keys, the
      * expressions of every descendant operator and the slots that are required materialized already) is
-     * resolved through its identity alias chain. The only consumed slots that are not required are the ones
-     * {@link MaterializeProbeVisitor#isIndexLazyFilter} keeps lazy: {@link LazySlotPruning#visitPhysicalFilter}
-     * drops those from the scan's lazy slots for the same reason, so the scan keeps producing them for the
-     * predicate and nothing below the TopN can be starved. Project expressions are handled by
+     * resolved through its identity alias chain. The one read that does not count is a filter reading its own
+     * {@link MaterializeProbeVisitor#indexLazySlots}: {@link LazySlotPruning#visitPhysicalFilter} keeps those
+     * slots in the scan for the predicate. Another operator that reads such a slot still needs it, as the join
+     * does in
+     *
+     * <pre>
+     *   TopN(order by k)
+     *     HashJoin(body = s)
+     *       Project(body, body AS y, k)
+     *         TopN(order by k)
+     *           Filter(body MATCH_ANY 'error')
+     *             OlapScan
+     * </pre>
+     *
+     * where probing the outer output {@code y} resolves to {@code body}. Project expressions are handled by
      * {@link #collectProjectExprInputSlots}, which knows that a transparent {@code Alias(Slot)} output may
      * still be fetched lazily.
      *
@@ -339,33 +357,34 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
         collectIdentityAliasMap(topN.child(), aliasToChild);
 
         Set<Slot> consumedSlots = new HashSet<>();
-        Set<Slot> indexLazySlots = new HashSet<>();
-        collectConsumedSlots(topN, consumedSlots, indexLazySlots);
+        collectConsumedSlots(topN, consumedSlots);
         consumedSlots.addAll(requiredMaterializedSlots);
         for (Slot slot : consumedSlots) {
-            if (!indexLazySlots.contains(slot)) {
-                collectAliasChain(slot, aliasToChild, requiredMaterializedSlots);
-            }
+            collectAliasChain(slot, aliasToChild, requiredMaterializedSlots);
         }
     }
 
     /** Collect the slots consumed by {@code plan} itself and by every operator below it. */
-    private void collectConsumedSlots(Plan plan, Set<Slot> consumedSlots, Set<Slot> indexLazySlots) {
+    private void collectConsumedSlots(Plan plan, Set<Slot> consumedSlots) {
         if (plan instanceof PhysicalSetOperation) {
             // Set operations are not materialized lazily, so nothing below them can be lazy either.
             return;
         }
-        if (!(plan instanceof PhysicalProject)) {
+        if (plan instanceof PhysicalFilter) {
+            // The scan keeps producing the index lazy slots for the filter, so only the filter's other slots count.
+            Set<Slot> indexLazySlots = MaterializeProbeVisitor.indexLazySlots((PhysicalFilter<?>) plan);
+            for (Slot slot : plan.getInputSlots()) {
+                if (!indexLazySlots.contains(slot)) {
+                    consumedSlots.add(slot);
+                }
+            }
+        } else if (!(plan instanceof PhysicalProject)) {
             // Project expressions are covered by collectProjectExprInputSlots, which keeps the input of a
             // transparent Alias(Slot) lazy because that alias output may still be fetched later.
             consumedSlots.addAll(plan.getInputSlots());
         }
-        if (plan instanceof PhysicalFilter
-                && MaterializeProbeVisitor.isIndexLazyFilter((PhysicalFilter<?>) plan)) {
-            indexLazySlots.addAll(plan.getInputSlots());
-        }
         for (Plan child : plan.children()) {
-            collectConsumedSlots(child, consumedSlots, indexLazySlots);
+            collectConsumedSlots(child, consumedSlots);
         }
     }
 

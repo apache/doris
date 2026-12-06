@@ -32,7 +32,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -191,6 +190,27 @@ class LanceCatalogClientTest {
         client.close();
     }
 
+    @Test
+    void managedBranchNamesFollowLanceRules() {
+        // Every name Lance accepts passes, including letters newer than the JDK's Unicode tables:
+        // "devᲉ" ends with U+1C89, added in Unicode 16, which Rust's char::is_alphanumeric
+        // accepts and JDK 17 leaves unassigned. "शाखा" has a combining vowel sign, then a
+        // superscript digit and a Roman numeral.
+        for (String valid : new String[] {"dev", "team/dev", "v1.0", "a_b-c", "123", "dev2026", "分支",
+                "devᲉ", "शाखा", "v²", "Ⅻ"}) {
+            LanceCatalogClient.checkBranchName(valid);
+        }
+        // URI and path syntax is rejected, as is whitespace, including an ideographic space.
+        for (String invalid : new String[] {"", "../other.lance", "a/../../b", "/dev", "dev/", "a//b",
+                "x.lock", "%2e%2e/x", "dev?x=1", "dev#x", "a b", "a\\b", "s3://bucket/t", "a+b", "a\tb",
+                "a　b"}) {
+            RuntimeException exception = Assertions.assertThrows(RuntimeException.class,
+                    () -> LanceCatalogClient.checkBranchName(invalid), invalid);
+            Assertions.assertTrue(exception.getMessage().startsWith("Invalid Lance branch name '" + invalid + "'"),
+                    exception.getMessage());
+        }
+    }
+
     /**
      * Each read takes a child of its generation's allocator, so concurrent reads share the catalog's Arrow limit,
      * and a read gives its child back whether it succeeds or fails.
@@ -211,7 +231,7 @@ class LanceCatalogClientTest {
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
             Callable<DorisConnectorException> read = () -> Assertions.assertThrows(DorisConnectorException.class,
-                    () -> client.loadTableMetadata("default", "t", OptionalLong.empty(), new LanceMetadataMetrics()));
+                    () -> client.loadTableMetadata("default", "t", LanceRefSelector.latest(), new LanceMetadataMetrics()));
             Future<DorisConnectorException> first = executor.submit(read);
             Future<DorisConnectorException> second = executor.submit(read);
             Assertions.assertTrue(resources.childAllocators.await(10, TimeUnit.SECONDS));

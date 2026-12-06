@@ -19,22 +19,20 @@
 // and modified by Doris
 
 #include "io/cache/block_file_cache_test_common.h"
+#include "testutil/test_config.h"
 
 namespace doris::io {
 
-TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
     config::file_cache_background_lru_dump_interval_ms = 3000;
     config::file_cache_background_lru_dump_update_cnt_threshold = 0;
-    const auto old_replay_interval_ms = config::file_cache_background_lru_log_replay_interval_ms;
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    Defer defer {[old_replay_interval_ms, old_tail_record_num] {
-        config::file_cache_background_lru_log_replay_interval_ms = old_replay_interval_ms;
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-    }};
     config::file_cache_background_lru_log_replay_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_tail_record_num = 5000000;
+}
+
+TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -407,16 +405,15 @@ TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     }
 }
 
-TEST_F(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
     config::file_cache_background_lru_dump_interval_ms = 3000;
     config::file_cache_background_lru_dump_update_cnt_threshold = 0;
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    Defer defer {[old_tail_record_num] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-    }};
     config::file_cache_background_lru_dump_tail_record_num = 5000000;
+}
+
+TEST_F(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -504,18 +501,13 @@ TEST_F(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
     }
 }
 
-TEST_F(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
-    std::string cache_base_path = caches_dir / "cache_need_update_lru_blocks_hard_cap" / "";
-    const auto old_update_interval_ms = config::file_cache_background_block_lru_update_interval_ms;
-    const auto old_update_queue_max_size =
-            config::file_cache_background_block_lru_update_queue_max_size;
-    Defer defer {[old_update_interval_ms, old_update_queue_max_size] {
-        config::file_cache_background_block_lru_update_interval_ms = old_update_interval_ms;
-        config::file_cache_background_block_lru_update_queue_max_size = old_update_queue_max_size;
-    }};
-
+DORIS_TEST_CONFIG(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
     config::file_cache_background_block_lru_update_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_block_lru_update_queue_max_size = 2;
+}
+
+TEST_F(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
+    std::string cache_base_path = caches_dir / "cache_need_update_lru_blocks_hard_cap" / "";
 
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -566,10 +558,13 @@ TEST_F(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
     }
 }
 
-TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
-    std::string cache_base_path = caches_dir / "cache_direct_read_order_check" / "";
+DORIS_TEST_CONFIG(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
     config::enable_read_cache_file_directly = true;
     config::file_cache_background_block_lru_update_interval_ms = 1000;
+}
+
+TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
+    std::string cache_base_path = caches_dir / "cache_direct_read_order_check" / "";
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -670,21 +665,14 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
     FileCacheFactory::instance()->_capacity = 0;
 }
 
-TEST_F(BlockFileCacheTest, get_or_set_hit_order_check) {
-    std::string cache_base_path = caches_dir / "cache_get_or_set_hit_order_check" / "";
-
-    const auto old_async_touch = config::enable_file_cache_async_touch_on_get_or_set;
-    const auto old_update_interval_ms = config::file_cache_background_block_lru_update_interval_ms;
-    const auto old_update_qps_limit = config::file_cache_background_block_lru_update_qps_limit;
-    Defer defer {[old_async_touch, old_update_interval_ms, old_update_qps_limit] {
-        config::enable_file_cache_async_touch_on_get_or_set = old_async_touch;
-        config::file_cache_background_block_lru_update_interval_ms = old_update_interval_ms;
-        config::file_cache_background_block_lru_update_qps_limit = old_update_qps_limit;
-    }};
-
+DORIS_TEST_CONFIG(BlockFileCacheTest, get_or_set_hit_order_check) {
     config::enable_file_cache_async_touch_on_get_or_set = true;
     config::file_cache_background_block_lru_update_interval_ms = 200;
     config::file_cache_background_block_lru_update_qps_limit = 100000;
+}
+
+TEST_F(BlockFileCacheTest, get_or_set_hit_order_check) {
+    std::string cache_base_path = caches_dir / "cache_get_or_set_hit_order_check" / "";
 
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);

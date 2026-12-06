@@ -40,6 +40,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/utils.h"
 #include "testutil/mock_rowset.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/time.h"
 #include "util/uid_util.h"
@@ -272,9 +273,7 @@ TEST_F(TestTablet, delete_expired_stale_rowset) {
 }
 
 TEST_F(TestTablet, ChangelogCompactionDoesNotDependOnCcrSwitch) {
-    const bool old_enable_feature_binlog = config::enable_feature_binlog;
-    Defer restore_config {[&]() { config::enable_feature_binlog = old_enable_feature_binlog; }};
-    config::enable_feature_binlog = false;
+    test::set_config(config::enable_feature_binlog, false);
 
     ASSERT_TRUE(_data_dir->init().ok());
     _tablet_meta->set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);

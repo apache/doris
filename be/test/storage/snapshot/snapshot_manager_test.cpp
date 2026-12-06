@@ -39,13 +39,14 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
 class SnapshotManagerTest : public testing::Test {
 public:
     virtual void SetUp() {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/snapshot_manager_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);
@@ -53,9 +54,6 @@ public:
         EXPECT_TRUE(
                 io::global_local_filesystem()->create_directory(_engine_data_path + "/meta").ok());
 
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
         EngineOptions options;
         options.backend_uid = UniqueId::gen_uid();
         auto engine = std::make_unique<StorageEngine>(options);
@@ -77,6 +75,12 @@ protected:
     DataDir* _data_dir = nullptr;
     std::string _engine_data_path;
 };
+
+DORIS_TEST_SUITE_CONFIG(SnapshotManagerTest) {
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
 
 TEST_F(SnapshotManagerTest, TestMakeSnapshotInvalidParameters) {
     TSnapshotRequest request;

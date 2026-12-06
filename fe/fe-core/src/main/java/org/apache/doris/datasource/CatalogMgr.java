@@ -454,6 +454,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                 readUnlock();
             }
 
+            Map<String, String> preparedUpdates = updates;
             if (catalog instanceof ExternalCatalog) {
                 // Validate and journal the effective mapping policy so older followers replay it verbatim.
                 for (String marker : new String[] {CatalogProperty.ENABLE_MAPPING_VARBINARY,
@@ -462,18 +463,20 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                         updates.put(marker, "true");
                     }
                 }
-            }
-
-            if (catalog instanceof ExternalCatalog) {
                 Map<String, String> effectiveProperties = Maps.newHashMap(oldProperties);
                 effectiveProperties.putAll(updates);
                 ((ExternalCatalog) catalog).checkSubmittedMetaCacheProperties(effectiveProperties, updates);
+                if (catalog instanceof PluginDrivenExternalCatalog) {
+                    // Prepare only the effective submitted URL, starting from the original update on each retry.
+                    preparedUpdates = CatalogFactory.prepareCatalogProperties(
+                            catalog.getType(), effectiveProperties, updates);
+                }
             }
 
             // Filesystem binding may read Hadoop XML files. Validate the detached snapshot before
             // taking the global catalog write lock, then retry if another ALTER changed the snapshot.
             boolean validatedWithoutMutation = catalog instanceof ExternalCatalog
-                    && validateCatalogPropsBeforeUpdate((ExternalCatalog) catalog, oldProperties, updates);
+                    && validateCatalogPropsBeforeUpdate((ExternalCatalog) catalog, oldProperties, preparedUpdates);
             Runnable resourceCleanup = () -> { };
             writeLock();
             try {
@@ -483,7 +486,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                 }
                 CatalogLog log = new CatalogLog();
                 log.setCatalogId(catalog.getId());
-                log.setNewProps(updates);
+                log.setNewProps(preparedUpdates);
                 resourceCleanup = applyAlterCatalogProps(
                         log, oldProperties, false, true, validatedWithoutMutation);
                 Env.getCurrentEnv().getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);

@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /** Immutable metadata resolved from one already-fixed Lance dataset version. */
 final class LanceTableMetadata {
@@ -39,12 +40,30 @@ final class LanceTableMetadata {
         this.fragments = Collections.unmodifiableList(new ArrayList<>(fragments));
     }
 
+    /** The URI and options this version was read with, which the BE reads it with too. */
+    LanceTableAccess getAccess() {
+        return access;
+    }
+
     String getDatasetUri() {
         return access.getDatasetUri();
     }
 
     long getVersion() {
         return version;
+    }
+
+    /**
+     * Whether {@link #getVersion()} was resolved through the namespace that manages the table's versions rather
+     * than from the dataset's own {@code _versions/} directory.
+     */
+    boolean isManagedVersioning() {
+        return access.isManagedVersioning();
+    }
+
+    /** The branch {@link #getVersion()} belongs to; empty for the main chain. */
+    Optional<String> getBranch() {
+        return access.getBranch();
     }
 
     Schema getSchema() {

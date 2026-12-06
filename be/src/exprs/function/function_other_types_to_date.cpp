@@ -1468,9 +1468,18 @@ struct FromIso8601DateV2 {
                 }
             }
 
+            // sscanf takes a NUL-terminated string, but column data is not terminated: rows are
+            // packed back to back, and macOS's sscanf runs strlen over its input first. A matched
+            // ISO form is at most 10 characters (checked above), so parse a terminated copy.
+            char src_cstr[11];
+            if (iso_string_format_value > 0) {
+                DCHECK_LT(src_string.size(), sizeof(src_cstr));
+                memcpy(src_cstr, src_string.data(), src_string.size());
+                src_cstr[src_string.size()] = '\0';
+            }
             auto& ts_value = *reinterpret_cast<DateV2Value<DateV2ValueType>*>(&result_data[i]);
             if (iso_string_format_value == 1) {
-                if (sscanf(src_string.data(), iso_format_string.data(), &year, &month, &day) != 3)
+                if (sscanf(src_cstr, iso_format_string.data(), &year, &month, &day) != 3)
                         [[unlikely]] {
                     result_null_map[i] = 1;
                 }
@@ -1481,8 +1490,7 @@ struct FromIso8601DateV2 {
                     result_null_map[i] = 1;
                 }
             } else if (iso_string_format_value == 2) {
-                if (sscanf(src_string.data(), iso_format_string.data(), &year, &month) != 2)
-                        [[unlikely]] {
+                if (sscanf(src_cstr, iso_format_string.data(), &year, &month) != 2) [[unlikely]] {
                     result_null_map[i] = 1;
                 }
 
@@ -1492,7 +1500,7 @@ struct FromIso8601DateV2 {
                 }
                 ts_value.template unchecked_set_time_unit<DAY>(1);
             } else if (iso_string_format_value == 3) {
-                if (sscanf(src_string.data(), iso_format_string.data(), &year) != 1) [[unlikely]] {
+                if (sscanf(src_cstr, iso_format_string.data(), &year) != 1) [[unlikely]] {
                     result_null_map[i] = 1;
                 }
 
@@ -1504,13 +1512,13 @@ struct FromIso8601DateV2 {
 
             } else if (iso_string_format_value == 5 || iso_string_format_value == 6) {
                 if (iso_string_format_value == 5) {
-                    if (sscanf(src_string.data(), iso_format_string.data(), &year, &week) != 2)
+                    if (sscanf(src_cstr, iso_format_string.data(), &year, &week) != 2)
                             [[unlikely]] {
                         result_null_map[i] = 1;
                     }
                 } else {
-                    if (sscanf(src_string.data(), iso_format_string.data(), &year, &week,
-                               &weekday) != 3) [[unlikely]] {
+                    if (sscanf(src_cstr, iso_format_string.data(), &year, &week, &weekday) != 3)
+                            [[unlikely]] {
                         result_null_map[i] = 1;
                     }
                 }
@@ -1531,7 +1539,7 @@ struct FromIso8601DateV2 {
                 TimeInterval interval(DAY, day_diff, false);
                 ts_value.date_add_interval<DAY>(interval);
             } else if (iso_string_format_value == 4) {
-                if (sscanf(src_string.data(), iso_format_string.data(), &year, &day_of_year) != 2)
+                if (sscanf(src_cstr, iso_format_string.data(), &year, &day_of_year) != 2)
                         [[unlikely]] {
                     result_null_map[i] = 1;
                 }
