@@ -68,6 +68,7 @@ ut_state="$(
     cd "${TMP}"
     BUILD_TYPE=Release
     ENABLE_UNITY_BUILD=ON
+    ENABLE_BE_UT_PCH=ON
     DORIS_DEV_DEBUG_INFO=line-tables
     CMAKE_USE_CCACHE_CXX="-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
     # shellcheck source=build-support/compile-bench/bench-lib.sh
@@ -87,6 +88,7 @@ check "ut flavor" "$(meta_value "${run_dir}" flavor)" "be-ut"
 check "ut build type" "$(meta_value "${run_dir}" build_type)" "ASAN"
 check "ut build_dir in meta" "$(meta_value "${run_dir}" build_dir)" "${TMP}/home_ut/be/ut_build_ASAN_compile_bench"
 check "ut unity setting in meta" "$(meta_value "${run_dir}" enable_unity_build)" "ON"
+check "ut PCH setting in meta" "$(meta_value "${run_dir}" enable_be_ut_pch)" "ON"
 check "ut debug info in meta" "$(meta_value "${run_dir}" dev_debug_info)" "line-tables"
 
 python3 - "${ROOT}/compile-bench" "${TMP}" <<'PY' || failures=$((failures + 1))

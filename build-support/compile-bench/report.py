@@ -357,7 +357,7 @@ def build_report(run_dir, build_dir, top_n, build_status):
     out(" build status : {}".format(build_status))
     for key in ("flavor", "date_utc", "git_branch", "git_commit", "uname", "ncpu", "parallel",
                 "build_type", "generator", "toolchain", "cxx_version", "enable_pch",
-                "enable_unity_build", "dev_debug_info", "time_trace", "build_dir"):
+                "enable_be_ut_pch", "enable_unity_build", "dev_debug_info", "time_trace", "build_dir"):
         if key in meta:
             out(" {:<13}: {}".format(key, meta[key]))
 

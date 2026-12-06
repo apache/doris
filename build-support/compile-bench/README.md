@@ -47,7 +47,11 @@ the tests:
 ```bash
 ./run-be-ut.sh --compile-bench -j 6
 COMPILE_BENCH_TRACE=ON ./run-be-ut.sh --compile-bench -j 6
+ENABLE_BE_UT_PCH=ON ./run-be-ut.sh --compile-bench -j 6
 ```
+
+The last command measures the Clang PCH for `doris_be_test`. The option defaults
+to `OFF` and is independent of the production `ENABLE_PCH` option.
 
 Results are stored per run in `be/compile-bench-results/<UTC timestamp>/`:
 

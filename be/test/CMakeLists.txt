@@ -180,6 +180,33 @@ endif()
 set_target_properties(doris_be_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
 target_compile_options(doris_be_test PRIVATE -include gtest/gtest.h -Wno-shadow -Wno-shadow-field)
 
+option(ENABLE_BE_UT_PCH "Enable a private precompiled header for doris_be_test" OFF)
+if (ENABLE_BE_UT_PCH)
+    if (NOT COMPILER_CLANG)
+        message(FATAL_ERROR "ENABLE_BE_UT_PCH requires Clang")
+    endif()
+
+    # The test target has its own compiler flags, including -fno-access-control.
+    # Keep the preamble to headers commonly parsed by tests so edits to storage
+    # and runtime internals do not invalidate every test object.
+    target_precompile_headers(doris_be_test PRIVATE
+        <gtest/gtest.h>
+        <core/block/block.h>
+        <core/data_type/data_type_number.h>
+        <core/data_type/data_type_string.h>
+    )
+
+    # Ccache requires relaxed macro checks for Clang PCH. Bypass it for this
+    # target and keep other launchers, such as the compile benchmark wrapper.
+    if (CMAKE_CXX_COMPILER_LAUNCHER)
+        list(GET CMAKE_CXX_COMPILER_LAUNCHER 0 be_ut_launcher)
+        get_filename_component(be_ut_launcher "${be_ut_launcher}" NAME)
+        if (be_ut_launcher STREQUAL "ccache")
+            set_property(TARGET doris_be_test PROPERTY CXX_COMPILER_LAUNCHER "")
+        endif()
+    endif()
+endif()
+
 if (OS_MACOSX AND ARCH_ARM)
     find_program(DSYMUTIL NAMES dsymutil)
     message(STATUS "dsymutil found: ${DSYMUTIL}")

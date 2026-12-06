@@ -114,6 +114,9 @@ compile_bench_init() {
         printf 'cxx\t%s\n' "${CXX}"
         printf 'cxx_version\t%s\n' "${cxx_version}"
         printf 'enable_pch\t%s\n' "${ENABLE_PCH}"
+        if [[ "${flavor}" == "be-ut" ]]; then
+            printf 'enable_be_ut_pch\t%s\n' "${ENABLE_BE_UT_PCH:-OFF}"
+        fi
         printf 'enable_unity_build\t%s\n' "${ENABLE_UNITY_BUILD:-ON}"
         printf 'dev_debug_info\t%s\n' "${DORIS_DEV_DEBUG_INFO:-full}"
         printf 'use_avx2\t%s\n' "${USE_AVX2}"
