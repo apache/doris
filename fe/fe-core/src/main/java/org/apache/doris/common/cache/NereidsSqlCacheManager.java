@@ -471,7 +471,9 @@ public class NereidsSqlCacheManager {
     // cached queries while transaction publication or replay holds table write locks. Metadata journals also
     // advance the independent revision fence because their mutations need not change data versions.
     private IsChanged dependenciesChanged(Env env, SqlCacheContext context, StatementContext statement) {
-        if (!context.metadataVersionsMatch()) {
+        int version = statement != null && statement.hasBeExecVersion()
+                ? statement.getBeExecVersion() : Config.be_exec_version;
+        if (!context.metadataVersionsMatch() || !context.matchesResultExecVersion(version)) {
             return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
         }
         IsChanged tables = tablesOrDataChanged(env, context, statement);

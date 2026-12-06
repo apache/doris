@@ -50,6 +50,20 @@ import java.util.Optional;
 public class SqlCacheContextPluginTableTest {
 
     @Test
+    public void conditionalResultExecVersionChangesTheCacheKey() {
+        SqlCacheContext cache = new SqlCacheContext(new UserIdentity("root", "%"));
+        cache.setOriginSql("select sum(amount) from lineitem group by flag, status");
+        Assertions.assertTrue(cache.matchesResultExecVersion(13));
+        Assertions.assertTrue(cache.matchesResultExecVersion(20));
+        cache.recordResultExecVersion(13);
+        Object legacy = cache.doComputeCacheKeyMd5(Collections.emptySet(), null);
+        Assertions.assertFalse(cache.matchesResultExecVersion(20));
+        cache.recordResultExecVersion(20);
+        Assertions.assertTrue(cache.matchesResultExecVersion(20));
+        Assertions.assertNotEquals(legacy, cache.doComputeCacheKeyMd5(Collections.emptySet(), null));
+    }
+
+    @Test
     public void nativeVersionUsesTheReadPinAndChangesTheCacheKey() {
         PluginDrivenMvccExternalTable table = mockTable(42L, 999L);
         MvccSnapshot pin = new PluginDrivenMvccSnapshot(ConnectorMvccSnapshot.builder().snapshotId(7L).build(),
