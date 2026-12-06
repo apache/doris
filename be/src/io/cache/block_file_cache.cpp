@@ -2791,20 +2791,19 @@ void BlockFileCache::run_background_evict_in_advance() {
         }
         batch = config::file_cache_evict_in_advance_batch_bytes;
 
-        // Skip if eviction not needed or too many pending recycles
-        if (!_need_evict_cache_in_advance ||
-            _recycle_keys.size_approx() >=
+        if (_need_evict_cache_in_advance &&
+            _recycle_keys.size_approx() <
                     config::file_cache_evict_in_advance_recycle_keys_num_threshold) {
-            continue;
+            int64_t duration_ns = 0;
+            {
+                SCOPED_CACHE_LOCK(_mutex, this);
+                SCOPED_RAW_TIMER(&duration_ns);
+                try_evict_in_advance(batch, cache_lock);
+            }
+            *_evict_in_advance_latency_us << (duration_ns / 1000);
         }
-
-        int64_t duration_ns = 0;
-        {
-            SCOPED_CACHE_LOCK(_mutex, this);
-            SCOPED_RAW_TIMER(&duration_ns);
-            try_evict_in_advance(batch, cache_lock);
-        }
-        *_evict_in_advance_latency_us << (duration_ns / 1000);
+        TEST_SYNC_POINT_CALLBACK("BlockFileCache::run_background_evict_in_advance:round_finished",
+                                 this);
     }
 }
 

@@ -9227,20 +9227,23 @@ TEST_F(BlockFileCacheTest, test_check_need_evict_cache_in_advance) {
     fs::remove_all(cache_base_path);
 }
 
-// Disk usage conditions that trigger need_evict_cache_in_advance, and no GC at all.
 DORIS_TEST_CONFIG(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
+    config::enable_evict_file_cache_in_advance = true;
     config::file_cache_enter_need_evict_cache_in_advance_percent = 70;
     config::file_cache_exit_need_evict_cache_in_advance_percent = 65;
+    config::file_cache_evict_in_advance_interval_ms = 10;
+    config::file_cache_evict_in_advance_batch_bytes = 100000;
+    config::file_cache_evict_in_advance_recycle_keys_num_threshold = 10;
     config::file_cache_background_gc_interval_ms = 10000000;
 }
 
 TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
-    // std::string cache_base_path = "./ut_file_cache_dir";
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
 
     fs::create_directories(cache_base_path);
+    Defer remove_cache_dir {[&] { fs::remove_all(cache_base_path); }};
 
     io::FileCacheSettings settings;
     settings.ttl_queue_size = 5000000;
@@ -9255,38 +9258,23 @@ TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
     settings.max_file_block_size = 100000;
     settings.max_query_cache_size = 30;
 
-    SyncPoint::get_instance()->set_call_back(
-            "BlockFileCache::disk_used_percentage:1", [](std::vector<std::any>&& values) {
-                auto* percent = try_any_cast<std::pair<int, int>*>(values.back());
-                percent->first = 75; // set high
-                percent->second = 60;
-            });
-    SyncPoint::get_instance()->enable_processing();
-
+    ScopedSimulatedDiskUsage disk_usage(std::pair {75, 60});
+    std::mutex round_mutex;
+    std::condition_variable round_finished;
+    size_t rounds = 0;
     io::BlockFileCache cache(cache_base_path, settings);
-    ASSERT_TRUE(cache.initialize());
-
-    int i = 0;
-    for (; i < 100; i++) {
-        if (cache.get_async_open_success()) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(cache.get_async_open_success());
-
-    cache.check_need_evict_cache_in_advance();
-    ASSERT_TRUE(cache._need_evict_cache_in_advance.load());
-
-    // Set recycle keys threshold and fill with enough keys
-    test::set_config(config::file_cache_evict_in_advance_recycle_keys_num_threshold, 10);
-    for (int i = 0; i < 15; i++) {
+    constexpr size_t backlog = 15;
+    for (size_t i = 0; i < backlog; ++i) {
         io::FileCacheKey key;
         key.hash = io::BlockFileCache::hash("key" + std::to_string(i));
         key.offset = 0;
         key.meta = {};
         cache._recycle_keys.enqueue(key);
     }
+    ASSERT_TRUE(cache.initialize());
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(cache));
+    cache.check_need_evict_cache_in_advance();
+    ASSERT_TRUE(cache._need_evict_cache_in_advance.load());
 
     // Fill cache similar to evict_in_advance test
     TUniqueId query_id;
@@ -9299,31 +9287,51 @@ TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
     context.query_id = query_id;
     auto key1 = io::BlockFileCache::hash("key1");
 
-    // Fill cache to its limit
-    size_t limit = 1000000;
-    int64_t offset = 0;
-    for (; offset < limit; offset += 100000) {
+    constexpr size_t cached_bytes = 1000000;
+    for (size_t offset = 0; offset < cached_bytes; offset += 100000) {
         auto holder = cache.get_or_set(key1, offset, 100000, context);
         auto blocks = fromHolder(holder);
         ASSERT_EQ(blocks.size(), 1);
         download(blocks[0]);
-        blocks.clear();
     }
 
-    // Get initial recycle keys size
-    size_t initial_recycle_keys_size = cache._recycle_keys.size_approx();
+    auto* sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard callback;
+    sp->set_call_back(
+            "BlockFileCache::run_background_evict_in_advance:round_finished",
+            [&, target = &cache](std::vector<std::any>&& args) {
+                if (try_any_cast<BlockFileCache*>(args.front()) == target) {
+                    std::lock_guard lock(round_mutex);
+                    ++rounds;
+                    round_finished.notify_one();
+                }
+            },
+            &callback);
+    sp->enable_processing();
+    Defer disable_sync_points {[sp] { sp->disable_processing(); }};
+    auto wait_for_evict_round = [&] {
+        std::unique_lock lock(round_mutex);
+        // The first completion may be from a round already in progress.
+        const auto target_round = rounds + 2;
+        return round_finished.wait_for(lock, std::chrono::seconds(5),
+                                       [&] { return rounds >= target_round; });
+    };
 
-    // Run background evict in advance
+    ASSERT_TRUE(wait_for_evict_round());
+    {
+        std::lock_guard lock(cache._mutex);
+        ASSERT_EQ(cache._recycle_keys.size_approx(), backlog);
+        ASSERT_EQ(cache._cur_cache_size, cached_bytes);
+        for (size_t i = 0; i < backlog; ++i) {
+            FileCacheKey key;
+            ASSERT_TRUE(cache._recycle_keys.try_dequeue(key));
+        }
+    }
 
-    std::this_thread::sleep_for(
-            std::chrono::milliseconds(config::file_cache_evict_in_advance_interval_ms * 10));
-
-    // Verify no new items were added to recycle keys
-    ASSERT_EQ(cache._recycle_keys.size_approx(), initial_recycle_keys_size);
-
-    SyncPoint::get_instance()->disable_processing();
-    SyncPoint::get_instance()->clear_all_call_backs();
-    // fs::remove_all(cache_base_path);
+    ASSERT_TRUE(wait_for_evict_round());
+    std::lock_guard lock(cache._mutex);
+    EXPECT_LT(cache._cur_cache_size, cached_bytes);
+    EXPECT_GT(cache._recycle_keys.size_approx(), 0);
 }
 
 TEST_F(BlockFileCacheTest, validate_get_or_set_crash) {
