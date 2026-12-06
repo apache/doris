@@ -53,6 +53,11 @@ namespace {
 
 class TrackingLazyColumnIterator final : public ColumnIterator {
 public:
+    explicit TrackingLazyColumnIterator(bool supports_sequential_read = true)
+            : _supports_sequential_read(supports_sequential_read) {}
+
+    bool supports_sequential_read_for_rowids() const override { return _supports_sequential_read; }
+
     Status seek_to_ordinal(ordinal_t ord) override {
         seek_ordinals.push_back(ord);
         return Status::OK();
@@ -99,6 +104,9 @@ public:
     std::vector<ReadPhase> finalize_phases;
     int read_by_rowids_count = 0;
     int finalize_count = 0;
+
+private:
+    const bool _supports_sequential_read;
 };
 
 TabletSchemaSPtr make_tablet_schema() {
@@ -522,7 +530,7 @@ TEST_F(SegmentIteratorLazyPrunedTest, NullableMapKeepsRowidReadForContiguousRowi
     iter._column_iterators.resize(1);
     iter._current_columns.resize(1);
     iter._current_columns[0] = ColumnInt32::create();
-    auto column_iter = std::make_unique<TrackingLazyColumnIterator>();
+    auto column_iter = std::make_unique<TrackingLazyColumnIterator>(false);
     auto* tracking_iter = column_iter.get();
     iter._column_iterators[0] = std::move(column_iter);
 
@@ -552,7 +560,7 @@ TEST_F(SegmentIteratorLazyPrunedTest, ArrayKeepsRowidReadForContiguousRowids) {
     iter._column_iterators.resize(1);
     iter._current_columns.resize(1);
     iter._current_columns[0] = ColumnInt32::create();
-    auto column_iter = std::make_unique<TrackingLazyColumnIterator>();
+    auto column_iter = std::make_unique<TrackingLazyColumnIterator>(false);
     auto* tracking_iter = column_iter.get();
     iter._column_iterators[0] = std::move(column_iter);
 

@@ -30,6 +30,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/value/variant/variant_canonical.h"
 #include "exec/common/variant_util.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "io/fs/file_writer.h"
@@ -47,6 +48,8 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "storage/segment/test_segment_writer.h"
+#include "storage/segment/variant/binary_column_extract_iterator.h"
+#include "storage/segment/variant/hierarchical_data_iterator.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/variant_util.h"
@@ -398,6 +401,78 @@ protected:
                             .ok());
     }
 
+    void write_variant_segment(const std::vector<std::string>& json_rows, int max_subcolumns,
+                               TabletSchemaSPtr& schema, std::shared_ptr<Segment>& segment) {
+        schema = std::make_shared<TabletSchema>();
+        schema->append_column(*create_int_key(0, false));
+        TabletColumn variant;
+        variant.set_unique_id(1);
+        variant.set_name("v");
+        variant.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+        variant.set_is_nullable(false);
+        variant.set_aggregation_method(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE);
+        variant.set_variant_max_subcolumns_count(max_subcolumns);
+        schema->append_column(variant);
+
+        auto data = schema->create_storage_block();
+        auto& ids = assert_cast<ColumnInt32&>(*data.get_by_position(0).column->assert_mutable());
+        for (size_t row = 0; row < json_rows.size(); ++row) {
+            ids.insert_value(cast_set<int32_t>(row));
+        }
+        auto& values =
+                assert_cast<ColumnVariantV2&>(*data.get_by_position(1).column->assert_mutable());
+        VariantUtil::insert_json_rows(values, json_rows);
+
+        const auto path = std::string(kDenseSelectorTestDir) + "/variant.dat";
+        auto fs = io::global_local_filesystem();
+        io::FileWriterPtr file;
+        ASSERT_TRUE(fs->create_file(path, &file).ok());
+        RowsetWriterContext writer_context;
+        writer_context.tablet_schema = schema;
+        writer_context.write_type = DataWriteType::TYPE_DIRECT;
+        VerticalSegmentWriterOptions writer_options;
+        writer_options.num_rows_per_block = kDenseSelectorBlockRows;
+        writer_options.rowset_ctx = &writer_context;
+        VerticalSegmentWriter writer(file.get(), 8, schema, nullptr, nullptr, writer_options,
+                                     nullptr);
+        ASSERT_TRUE(writer.init().ok());
+        ASSERT_TRUE(writer.append_block(&data, 0, data.rows()).ok());
+        uint64_t index_size = 0;
+        uint64_t file_size = 0;
+        ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+        ASSERT_TRUE(writer.finalize_footer(&file_size).ok());
+        ASSERT_TRUE(file->close().ok());
+        ASSERT_TRUE(Segment::open(fs, path, 100, 8, RowsetId {.version = 1}, schema,
+                                  io::FileReaderOptions {}, &segment)
+                            .ok());
+    }
+
+    void read_middle_variant_rows(const std::shared_ptr<Segment>& segment,
+                                  const ReadSchemaSPtr& read_schema, Block& block) {
+        StorageReadOptions options(_stats);
+        options.runtime_state = &_state;
+        options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        options.use_page_cache = false;
+        options.block_row_max = kDenseSelectorBlockRows;
+        options.column_predicates = {
+                ComparisonPredicateBase<TYPE_INT, PredicateType::GT>::create_shared(
+                        0, "c0", Field::create_field<TYPE_INT>(0)),
+                ComparisonPredicateBase<TYPE_INT, PredicateType::LT>::create_shared(
+                        0, "c0", Field::create_field<TYPE_INT>(4))};
+        ASSERT_TRUE(segment->new_iterator(read_schema, options, &_reader).ok());
+        const auto status = _reader->next_batch(&block);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& ids = assert_cast<const ColumnInt32&>(*block.get_by_position(0).column);
+        EXPECT_EQ((std::vector<int32_t>(ids.get_data().begin(), ids.get_data().end())),
+                  (std::vector<int32_t> {1, 2, 3}));
+    }
+
+    void write_variant_array_segment(TabletSchemaSPtr& schema, std::shared_ptr<Segment>& segment) {
+        write_variant_segment({R"({"a":["before"]})", R"({"a":[]})", R"({"a":[]})", R"({"a":[]})",
+                               R"({"a":["after"]})"},
+                              8, schema, segment);
+    }
+
     TabletSchemaSPtr _tablet_schema;
     ReadSchemaSPtr _schema;
     std::shared_ptr<Segment> _segment;
@@ -593,75 +668,24 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, EmptyBatchAdvancesRuntimeFil
 }
 
 TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DeferredVariantArraySkipsEmptyItemRange) {
-    auto schema = std::make_shared<TabletSchema>();
-    schema->append_column(*create_int_key(0, false));
-    TabletColumn variant;
-    variant.set_unique_id(1);
-    variant.set_name("v");
-    variant.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
-    variant.set_is_nullable(false);
-    variant.set_aggregation_method(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE);
-    variant.set_variant_max_subcolumns_count(8);
-    schema->append_column(variant);
-
-    auto data = schema->create_storage_block();
-    auto& ids = assert_cast<ColumnInt32&>(*data.get_by_position(0).column->assert_mutable());
-    for (int32_t id = 0; id < 5; ++id) {
-        ids.insert_value(id);
-    }
-    auto& values = assert_cast<ColumnVariantV2&>(*data.get_by_position(1).column->assert_mutable());
-    VariantUtil::insert_json_rows(values, {R"({"a":["before"]})", R"({"a":[]})", R"({"a":[]})",
-                                           R"({"a":[]})", R"({"a":["after"]})"});
-
-    const auto path = std::string(kDenseSelectorTestDir) + "/variant.dat";
-    auto fs = io::global_local_filesystem();
-    io::FileWriterPtr file;
-    ASSERT_TRUE(fs->create_file(path, &file).ok());
-    RowsetWriterContext writer_context;
-    writer_context.tablet_schema = schema;
-    writer_context.write_type = DataWriteType::TYPE_DIRECT;
-    VerticalSegmentWriterOptions writer_options;
-    writer_options.num_rows_per_block = kDenseSelectorBlockRows;
-    writer_options.rowset_ctx = &writer_context;
-    VerticalSegmentWriter writer(file.get(), 8, schema, nullptr, nullptr, writer_options, nullptr);
-    ASSERT_TRUE(writer.init().ok());
-    ASSERT_TRUE(writer.append_block(&data, 0, data.rows()).ok());
-    uint64_t index_size = 0;
-    uint64_t file_size = 0;
-    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
-    ASSERT_TRUE(writer.finalize_footer(&file_size).ok());
-    ASSERT_TRUE(file->close().ok());
+    TabletSchemaSPtr schema;
     std::shared_ptr<Segment> segment;
-    ASSERT_TRUE(Segment::open(fs, path, 100, 8, RowsetId {.version = 1}, schema,
-                              io::FileReaderOptions {}, &segment)
-                        .ok());
+    ASSERT_NO_FATAL_FAILURE(write_variant_array_segment(schema, segment));
 
     auto leaf = std::make_shared<TabletColumn>(variant_util::get_column_by_type(
-            make_nullable(variant.get_vec_type()), "v.a",
+            make_nullable(schema->column(1).get_vec_type()), "v.a",
             variant_util::ExtraInfo {.parent_unique_id = 1, .path_info = PathInData("v.a")}));
     auto array_type = make_nullable(
             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeString>())));
     auto read_schema = std::make_shared<ReadSchema>(
             std::vector<TabletColumnPtr> {schema->columns()[0], leaf},
             std::vector<DataTypePtr> {schema->column(0).get_vec_type(), array_type});
-    StorageReadOptions options(_stats);
-    options.runtime_state = &_state;
-    options.io_ctx.reader_type = ReaderType::READER_QUERY;
-    options.use_page_cache = false;
-    options.block_row_max = kDenseSelectorBlockRows;
-    options.column_predicates = {
-            ComparisonPredicateBase<TYPE_INT, PredicateType::GT>::create_shared(
-                    0, "c0", Field::create_field<TYPE_INT>(0)),
-            ComparisonPredicateBase<TYPE_INT, PredicateType::LT>::create_shared(
-                    0, "c0", Field::create_field<TYPE_INT>(4))};
-    std::unique_ptr<RowwiseIterator> reader;
-    ASSERT_TRUE(segment->new_iterator(read_schema, options, &reader).ok());
     auto block = read_schema->create_read_block();
-    const auto status = reader->next_batch(&block);
-    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NO_FATAL_FAILURE(read_middle_variant_rows(segment, read_schema, block));
+
     ASSERT_EQ(block.rows(), 3);
 
-    auto& iterator = assert_cast<SegmentIterator&>(*reader);
+    auto& iterator = assert_cast<SegmentIterator&>(*_reader);
     auto* array = dynamic_cast<ArrayFileColumnIterator*>(iterator._column_iterators[1].get());
     ASSERT_NE(array, nullptr);
     auto* items = dynamic_cast<FileColumnIterator*>(array->_item_iterator.get());
@@ -672,6 +696,72 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DeferredVariantArraySkipsEmp
     for (size_t row = 0; row < block.rows(); ++row) {
         EXPECT_FALSE(nullable.is_null_at(row));
         EXPECT_EQ(arrays.size_at(row), 0);
+    }
+}
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DeferredVariantRootSkipsEmptyArrayItems) {
+    TabletSchemaSPtr schema;
+    std::shared_ptr<Segment> segment;
+    ASSERT_NO_FATAL_FAILURE(write_variant_array_segment(schema, segment));
+    auto read_schema = std::make_shared<ReadSchema>(schema->columns());
+    auto block = read_schema->create_read_block();
+    ASSERT_NO_FATAL_FAILURE(read_middle_variant_rows(segment, read_schema, block));
+
+    auto& iterator = assert_cast<SegmentIterator&>(*_reader);
+    auto* root = dynamic_cast<HierarchicalDataIterator*>(iterator._column_iterators[1].get());
+    ASSERT_NE(root, nullptr);
+    const auto* stream = root->_substream_reader.find_leaf(PathInData("a"));
+    ASSERT_NE(stream, nullptr);
+    auto* array = dynamic_cast<ArrayFileColumnIterator*>(stream->data.iterator.get());
+    ASSERT_NE(array, nullptr);
+    auto* items = dynamic_cast<FileColumnIterator*>(array->_item_iterator.get());
+    ASSERT_NE(items, nullptr);
+    EXPECT_FALSE(static_cast<bool>(*items->get_current_page()));
+
+    const auto& actual = assert_cast<const ColumnVariantV2&>(*block.get_by_position(1).column);
+    auto expected = ColumnVariantV2::create();
+    // The hierarchical assembler omits empty materialized ARRAY subcolumns.
+    VariantUtil::insert_json_rows(*expected, {"{}"});
+    ASSERT_EQ(actual.size(), 3);
+    for (size_t row = 0; row < actual.size(); ++row) {
+        EXPECT_TRUE(canonical_equals(actual.get_value_ref(row), expected->get_value_ref(0)));
+    }
+}
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DeferredSparseVariantSkipsEmptyMapEntries) {
+    TabletSchemaSPtr schema;
+    std::shared_ptr<Segment> segment;
+    // The frequent "keep" path uses the single materialized slot. The "a" cells leave
+    // the selected MAP rows empty while populating the same key/value streams elsewhere.
+    ASSERT_NO_FATAL_FAILURE(
+            write_variant_segment({R"({"keep":0,"a":"before"})", R"({"keep":1})", R"({"keep":2})",
+                                   R"({"keep":3})", R"({"keep":4,"a":"after"})"},
+                                  1, schema, segment));
+    auto leaf = std::make_shared<TabletColumn>(variant_util::get_column_by_type(
+            make_nullable(schema->column(1).get_vec_type()), "v.a",
+            variant_util::ExtraInfo {.parent_unique_id = 1, .path_info = PathInData("v.a")}));
+    auto read_schema =
+            std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {schema->columns()[0], leaf});
+    auto block = read_schema->create_read_block();
+    ASSERT_NO_FATAL_FAILURE(read_middle_variant_rows(segment, read_schema, block));
+
+    auto& iterator = assert_cast<SegmentIterator&>(*_reader);
+    auto* sparse = dynamic_cast<BinaryColumnExtractIterator*>(iterator._column_iterators[1].get());
+    ASSERT_NE(sparse, nullptr);
+    auto* map = dynamic_cast<MapFileColumnIterator*>(
+            sparse->_sparse_column_cache->binary_column_iterator.get());
+    ASSERT_NE(map, nullptr);
+    auto* keys = dynamic_cast<FileColumnIterator*>(map->_key_iterator.get());
+    auto* values = dynamic_cast<FileColumnIterator*>(map->_val_iterator.get());
+    ASSERT_NE(keys, nullptr);
+    ASSERT_NE(values, nullptr);
+    EXPECT_FALSE(static_cast<bool>(*keys->get_current_page()));
+    EXPECT_FALSE(static_cast<bool>(*values->get_current_page()));
+
+    const auto& actual = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+    ASSERT_EQ(actual.size(), 3);
+    for (size_t row = 0; row < actual.size(); ++row) {
+        EXPECT_TRUE(actual.is_null_at(row));
     }
 }
 

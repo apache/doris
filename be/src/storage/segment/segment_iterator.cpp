@@ -3085,10 +3085,8 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
         }
     }
 
-    // When the surviving rowids form a single contiguous run, read sequentially with
-    // seek + next_batch instead of gathering by rowid: read_by_rowids re-seeks per page
-    // even for contiguous rowids, so a low-selectivity filter that keeps most rows would
-    // otherwise pay that overhead on every deferred column.
+    // A contiguous run can use seek + next_batch on readers that support it.
+    // This avoids the per-page seeks of scalar read_by_rowids.
     const bool rowids_continuous =
             (select_size > 1) && (rowids[select_size - 1] - rowids[0] == select_size - 1);
 
@@ -3126,17 +3124,10 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                                      ? ColumnIterator::ReadPhase::PREDICATE
                                      : ColumnIterator::ReadPhase::NORMAL};
 
-        // ARRAY/MAP collections open child streams via seek. A contiguous run can be made of
-        // empty collections, whose child ranges are empty; the seek would still open the child
-        // pages on a cold read. read_by_rowids skips empty ranges, and a nullable MAP also skips
-        // the hidden entries under NULL parents. Check the physical iterator too: a VARIANT
-        // path or an AGG_STATE can resolve to an ARRAY or MAP iterator.
-        const auto declared_type = _schema->column(cid)->type();
+        // Collection readers and their Variant wrappers can skip empty child ranges in
+        // read_by_rowids. Let the physical reader opt in to replacing that read.
         if (rowids_continuous && !_has_lazy_pruned_children(cid) &&
-            declared_type != FieldType::OLAP_FIELD_TYPE_ARRAY &&
-            declared_type != FieldType::OLAP_FIELD_TYPE_MAP &&
-            !typeid_cast<ArrayFileColumnIterator*>(column_iter) &&
-            !typeid_cast<MapFileColumnIterator*>(column_iter)) {
+            column_iter->supports_sequential_read_for_rowids()) {
             size_t rows_read = select_size;
             _opts.stats->block_lazy_read_seek_num += 1;
             if (_opts.runtime_state && _opts.runtime_state->enable_profile()) {

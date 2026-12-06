@@ -102,6 +102,10 @@ public:
 
     Status seek_to_ordinal(ordinal_t ord) override { return _inner->seek_to_ordinal(ord); }
 
+    bool supports_sequential_read_for_rowids() const override {
+        return _inner->supports_sequential_read_for_rowids();
+    }
+
     Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override {
         return _inner->next_batch(n, dst, has_null);
     }

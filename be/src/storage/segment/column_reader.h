@@ -366,6 +366,10 @@ public:
         return Status::NotSupported("read_by_rowids not implement");
     }
 
+    // Allow seek + next_batch for contiguous rowids when it returns the same values
+    // without opening streams that read_by_rowids would skip.
+    virtual bool supports_sequential_read_for_rowids() const { return false; }
+
     virtual ordinal_t get_current_ordinal() const = 0;
 
     virtual Status get_row_ranges_by_zone_map(
@@ -575,6 +579,8 @@ public:
     Status init(const ColumnIteratorOptions& opts) override;
 
     Status seek_to_ordinal(ordinal_t ord) override;
+
+    bool supports_sequential_read_for_rowids() const override { return true; }
 
     Status seek_to_page_start();
 
@@ -830,6 +836,9 @@ public:
                           MutableColumnPtr& dst) override;
 
     Status seek_to_ordinal(ordinal_t ord) override;
+
+    // read_by_rowids already reads each contiguous run with seek + next_batch.
+    bool supports_sequential_read_for_rowids() const override { return true; }
 
     ordinal_t get_current_ordinal() const override {
         if (read_null_map_only() && _null_iterator) {
