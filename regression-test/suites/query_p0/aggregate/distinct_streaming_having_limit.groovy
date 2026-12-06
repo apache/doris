@@ -29,7 +29,6 @@ suite("distinct_streaming_having_limit") {
     // Keep one ordered input stream. Disable the other final aggregation paths.
     // In particular, the final distinct streaming operator does not support spill.
     sql "SET parallel_pipeline_task_num = 1"
-    sql "SET enable_bucketed_hash_agg = false"
     sql "SET enable_spill = false"
     // Execute each operator path instead of reusing the reference query's cached result.
     sql "SET enable_sql_cache = false"
