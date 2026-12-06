@@ -176,8 +176,13 @@ public class CollectRelation implements AnalysisRuleFactory {
     }
 
     private Plan collectFromUnboundRelation(MatchingContext<UnboundRelation> ctx) {
-        collectFromUnboundRelation(ctx.cascadesContext, ctx.root.getNameParts(),
-                TableFrom.QUERY, Optional.of(ctx.root));
+        List<String> nameParts = ctx.root.getNameParts();
+        // table, db.table or catalog.db.table; only a view read through SUPPORTS_VIEW_METADATA may name a table
+        // in a multi-level namespace.
+        if (nameParts.size() > 3 && !ctx.cascadesContext.getStatementContext().inExternalViewScope()) {
+            throw new IllegalStateException("Table name [" + ctx.root.getTableName() + "] is invalid.");
+        }
+        collectFromUnboundRelation(ctx.cascadesContext, nameParts, TableFrom.QUERY, Optional.of(ctx.root));
         return null;
     }
 

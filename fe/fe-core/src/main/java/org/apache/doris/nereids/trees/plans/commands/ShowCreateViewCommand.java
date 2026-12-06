@@ -126,7 +126,10 @@ public class ShowCreateViewCommand extends ShowCommand {
                         .getDbOrMetaException(tblNameInfo.getDb());
         TableIf view = db.getTableOrMetaException(tblNameInfo.getTbl());
 
-        if (view instanceof PluginDrivenExternalTable external && external.isView()) {
+        // SHOW CREATE VIEW covers external views only when they are read through SUPPORTS_VIEW_METADATA; other
+        // external views keep the error below that points to SHOW CREATE TABLE. SHOW VIEW DIALECTS reads both.
+        if (view instanceof PluginDrivenExternalTable external && (showDialects || external.usesViewMetadata())
+                && external.isView()) {
             ConnectorViewMetadata metadata = external.getViewMetadata();
             ExternalViewDialect.Selection selection = ExternalViewDialect.select(metadata, Set.of());
             if (showDialects) {

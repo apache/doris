@@ -38,6 +38,7 @@ org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SYS_TABLE_NESTE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_TOPN_LAZY_MATERIALIZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_USER_SESSION
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VIEW
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VIEW_METADATA
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_WRITE_ONLY_DEFAULTS
 org.apache.doris.connector.spi.ConnectorColumn#equals(java.lang.Object):boolean
 org.apache.doris.connector.spi.ConnectorColumn#getComment():java.lang.String
@@ -231,8 +232,6 @@ org.apache.doris.connector.spi.ConnectorViewMetadata#kind():org.apache.doris.con
 org.apache.doris.connector.spi.ConnectorViewMetadata#legacyDefinition():org.apache.doris.connector.spi.ConnectorViewDefinition
 org.apache.doris.connector.spi.ConnectorViewMetadata#name():java.lang.String
 org.apache.doris.connector.spi.ConnectorViewMetadata#namespace():java.util.List
-org.apache.doris.connector.spi.ConnectorViewMetadata#namespaceName(java.util.List):java.lang.String
-org.apache.doris.connector.spi.ConnectorViewMetadata#namespaceParts(java.lang.String):java.util.List
 org.apache.doris.connector.spi.ConnectorViewMetadata#representations():java.util.List
 org.apache.doris.connector.spi.ConnectorViewMetadata#requiresDefinerRights():boolean
 org.apache.doris.connector.spi.ConnectorViewMetadata#toString():java.lang.String

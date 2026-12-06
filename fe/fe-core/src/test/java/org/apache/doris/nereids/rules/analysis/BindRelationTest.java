@@ -71,18 +71,25 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
 
     @Test
     void connectorViewQualifiesNamesInItsCreationScope() {
+        // Saved namespace levels join with dots, the way the catalog names a nested namespace's database.
         ConnectorViewMetadata view = new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v",
                 List.of("where_view_is_registered"), List.of(), List.of(), null, "spark",
-                List.of("nested", "db.with.dot"), "spark", Map.of("warehouse", "mapped"),
+                List.of("nested", "db"), "spark", Map.of("warehouse", "mapped"),
                 List.of("spark"), null, false);
-        Assertions.assertEquals(List.of("current", "nested.db\\.with\\.dot", "t"),
+        Assertions.assertEquals(List.of("current", "nested.db", "t"),
                 BindRelation.qualifyConnectorView(view, "current", List.of("t")));
-        Assertions.assertEquals(List.of("current", "db\\.with\\.dot", "t"),
-                BindRelation.qualifyConnectorView(view, "current", List.of("db.with.dot", "t")));
+        Assertions.assertEquals(List.of("current", "other", "t"),
+                BindRelation.qualifyConnectorView(view, "current", List.of("other", "t")));
         Assertions.assertEquals(List.of("mapped", "parent.child", "t"),
                 BindRelation.qualifyConnectorView(view, "current", List.of("warehouse", "parent", "child", "t")));
         Assertions.assertThrows(AnalysisException.class,
                 () -> BindRelation.qualifyConnectorView(view, "current", List.of("unmapped", "db", "t")));
+        // A default catalog that names neither this catalog nor its backend needs a mapping even for a bare name.
+        ConnectorViewMetadata foreignDefault = new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW,
+                "v", List.of("db"), List.of(), List.of(), null, "spark_cat", List.of("db"), "current", Map.of(),
+                List.of("spark"), null, false);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> BindRelation.qualifyConnectorView(foreignDefault, "current", List.of("t")));
     }
 
     @Test

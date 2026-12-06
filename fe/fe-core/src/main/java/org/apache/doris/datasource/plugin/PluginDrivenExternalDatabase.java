@@ -53,13 +53,13 @@ public class PluginDrivenExternalDatabase extends ExternalDatabase<PluginDrivenE
         if (table != null || !(extCatalog instanceof PluginDrivenExternalCatalog catalog)) {
             return table;
         }
-        Connector connector = catalog.getConnector();
+        // Only a catalog reading views through SUPPORTS_VIEW_METADATA explains a miss; others answer null as before.
         ConnectContext context = ConnectContext.get();
-        if (connector != null && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_VIEW)
+        if (catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_VIEW_METADATA)
                 && context != null && Env.getCurrentEnv().getAccessManager()
                         .checkTblPriv(context, catalog.getName(), getFullName(), tableName, PrivPredicate.SHOW)) {
             ConnectorSession session = catalog.buildConnectorSession();
-            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, catalog.getConnector());
             PluginDrivenExternalTable.withPluginContextClassLoader(metadata, () -> {
                 metadata.checkViewLookupMiss(session, getRemoteName(), tableName);
                 return null;

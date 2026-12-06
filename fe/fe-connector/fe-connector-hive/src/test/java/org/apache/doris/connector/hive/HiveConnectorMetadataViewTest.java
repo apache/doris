@@ -22,6 +22,7 @@ import org.apache.doris.connector.hms.HmsClientException;
 import org.apache.doris.connector.hms.HmsDatabaseInfo;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
+import org.apache.doris.connector.hms.IcebergViewProperties;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -30,6 +31,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
 import org.junit.jupiter.api.Assertions;
@@ -53,6 +55,15 @@ public class HiveConnectorMetadataViewTest {
 
     private HiveConnectorMetadata metadataOf(FakeHmsClient client) {
         return new HiveConnectorMetadata(client, HiveTestProperties.minimal(), new FakeConnectorContext());
+    }
+
+    /** The catalog with iceberg.view.dialect-mode=true, which classifies HMS objects by their markers. */
+    private static HiveCatalogProperties dialectModeProperties() {
+        return HiveTestProperties.with(IcebergViewProperties.DIALECT_MODE, "true");
+    }
+
+    private HiveConnectorMetadata dialectModeMetadataOf(FakeHmsClient client) {
+        return new HiveConnectorMetadata(client, dialectModeProperties(), new FakeConnectorContext());
     }
 
     private static ConnectorColumn col(String name, String typeName) {
@@ -102,24 +113,63 @@ public class HiveConnectorMetadataViewTest {
         client.put(baseTable("t"));
         client.put(HmsTableInfo.builder().dbName(DB).tableName("iceberg_table").tableType("EXTERNAL_TABLE")
                 .parameters(Map.of("table_type", "ICEBERG")).build());
-        HiveConnectorMetadata metadata = metadataOf(client);
-
-        Assertions.assertTrue(metadata.viewExists(null, DB, "v"), "a table with view text is a view");
-        Assertions.assertFalse(metadata.viewExists(null, DB, "t"),
-                "a base table must NOT be a view (else DROP TABLE misroutes to dropView)");
-        Assertions.assertFalse(metadata.viewExists(null, DB, "iceberg_table"));
-        Assertions.assertFalse(metadata.viewExists(null, DB, "missing"),
-                "only confirmed metastore absence returns false for a missing table");
+        for (HiveConnectorMetadata metadata : List.of(metadataOf(client), dialectModeMetadataOf(client))) {
+            Assertions.assertTrue(metadata.viewExists(null, DB, "v"), "a table with view text is a view");
+            Assertions.assertFalse(metadata.viewExists(null, DB, "t"),
+                    "a base table must NOT be a view (else DROP TABLE misroutes to dropView)");
+            Assertions.assertFalse(metadata.viewExists(null, DB, "iceberg_table"));
+            Assertions.assertFalse(metadata.viewExists(null, DB, "missing"));
+        }
     }
 
     @Test
-    public void viewExistsPropagatesMetastoreFailure() {
+    public void viewExistsPropagatesMetastoreFailureInDialectMode() {
         FakeHmsClient client = new FakeHmsClient();
         HmsClientException failure = new HmsClientException("Metastore transport failed");
         client.failure = failure;
 
         Assertions.assertSame(failure, Assertions.assertThrows(HmsClientException.class,
-                () -> metadataOf(client).viewExists(null, DB, "v")));
+                () -> dialectModeMetadataOf(client).viewExists(null, DB, "v")));
+    }
+
+    @Test
+    public void viewExistsTreatsMetastoreFailureAsNoViewWithoutDialectMode() {
+        FakeHmsClient client = new FakeHmsClient();
+        client.failure = new HmsClientException("Metastore transport failed");
+
+        Assertions.assertFalse(metadataOf(client).viewExists(null, DB, "v"), "the original rule answers false");
+    }
+
+    @Test
+    public void withoutDialectModeIcebergViewsFollowTheOriginalViewTextRule() {
+        FakeHmsClient client = new FakeHmsClient();
+        client.put(icebergView("with_mirror", VIRTUAL_VIEW, "hdfs://warehouse/views/metadata.json", "SELECT 7"));
+        client.put(icebergView("without_mirror", VIRTUAL_VIEW, "hdfs://warehouse/views/metadata.json", null));
+        client.put(icebergView("wrong_hms_type", "EXTERNAL_TABLE", null, "SELECT 8"));
+        HiveConnectorMetadata metadata = new HiveConnectorMetadata(
+                client, HiveTestProperties.minimal(), new FakeConnectorContext(), () -> {
+                    throw new AssertionError("Without dialect mode an Iceberg view never reaches the Iceberg sibling");
+                }, () -> {
+                    throw new AssertionError("Not a Hudi table");
+                }, handle -> {
+                    throw new AssertionError("View operations do not need a scan handle");
+                });
+        ConnectorSession session = new ScopeSession(1L, "query", new TestStatementScope());
+
+        // The copy of the SQL in the metastore makes it a Hive view; markers and their consistency are not read.
+        Assertions.assertTrue(metadata.viewExists(session, DB, "with_mirror"));
+        Assertions.assertEquals("SELECT 7", metadata.getViewDefinition(session, DB, "with_mirror").getSql());
+        Assertions.assertEquals("SELECT 8", metadata.getViewDefinition(session, DB, "wrong_hms_type").getSql());
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.LEGACY,
+                metadata.getViewMetadata(session, DB, "with_mirror").kind());
+        // Without the copy it is not a view, and as a table it has no input format.
+        Assertions.assertFalse(metadata.viewExists(session, DB, "without_mirror"));
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.getTableHandle(session, DB, "without_mirror")).getMessage()
+                .contains("input format is null"));
+        metadata.dropView(session, DB, "with_mirror");
+        Assertions.assertEquals(List.of("db.with_mirror"), client.droppedTables,
+                "the metastore entry is dropped; the Iceberg metadata files are left alone");
     }
 
     @Test
@@ -129,7 +179,7 @@ public class HiveConnectorMetadataViewTest {
         client.put(icebergView("without_mirror", VIRTUAL_VIEW, "hdfs://warehouse/views/metadata.json", null));
         RecordingViewSibling sibling = new RecordingViewSibling();
         HiveConnectorMetadata metadata = new HiveConnectorMetadata(
-                client, HiveTestProperties.minimal(), new FakeConnectorContext(), () -> sibling,
+                client, dialectModeProperties(), new FakeConnectorContext(), () -> sibling,
                 () -> {
                     throw new AssertionError("An Iceberg view must use the Iceberg sibling");
                 }, handle -> {
@@ -159,7 +209,7 @@ public class HiveConnectorMetadataViewTest {
         client.put(HmsTableInfo.builder().dbName(DB).tableName("table_marked_as_view").tableType(VIRTUAL_VIEW)
                 .parameters(Map.of("table_type", "ICEBERG")).build());
 
-        HiveConnectorMetadata metadata = metadataOf(client);
+        HiveConnectorMetadata metadata = dialectModeMetadataOf(client);
         Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
                 () -> metadata.viewExists(null, DB, "wrong_hms_type")).getMessage().contains("Conflicting HMS types"));
         Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
@@ -175,7 +225,7 @@ public class HiveConnectorMetadataViewTest {
         FakeHmsClient client = new FakeHmsClient();
         client.put(HmsTableInfo.builder().dbName(DB).tableName("incomplete").tableType(VIRTUAL_VIEW).build());
         client.put(HmsTableInfo.builder().dbName(DB).tableName("text_only").viewOriginalText("SELECT 1").build());
-        HiveConnectorMetadata metadata = metadataOf(client);
+        HiveConnectorMetadata metadata = dialectModeMetadataOf(client);
 
         Assertions.assertTrue(metadata.viewExists(null, DB, "incomplete"));
         Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
@@ -261,6 +311,11 @@ public class HiveConnectorMetadataViewTest {
         HiveConnector connector = new HiveConnector(HiveTestProperties.minimalMap(), new FakeConnectorContext());
         Assertions.assertTrue(connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_VIEW),
                 "the hive connector must declare SUPPORTS_VIEW so the generic view path lights up post-flip");
+        Assertions.assertFalse(connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_VIEW_METADATA),
+                "views keep the original read path unless iceberg.view.dialect-mode is on");
+        HiveConnector dialectMode = new HiveConnector(
+                HiveTestProperties.mapWith(IcebergViewProperties.DIALECT_MODE, "true"), new FakeConnectorContext());
+        Assertions.assertTrue(dialectMode.getCapabilities().contains(ConnectorCapability.SUPPORTS_VIEW_METADATA));
     }
 
     private static final class RecordingViewSibling implements Connector, ConnectorMetadata {

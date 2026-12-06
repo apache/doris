@@ -20,7 +20,6 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.hms.HmsTypeMapping;
 import org.apache.doris.connector.hms.ThriftHmsClient;
-import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
@@ -385,8 +384,7 @@ public interface IcebergCatalogOps {
                         .flatMap(childNs -> {
                             try {
                                 List<String> descendants = listNestedNamespaces(childNs);
-                                String name = ConnectorViewMetadata.namespaceName(Arrays.asList(childNs.levels()));
-                                return Stream.concat(Stream.of(name), descendants.stream());
+                                return Stream.concat(Stream.of(childNs.toString()), descendants.stream());
                             } catch (NoSuchNamespaceException e) {
                                 // A child can be dropped after its parent was listed. Skip that branch,
                                 // including the stale child name, without hiding failures to list the root.
@@ -397,7 +395,7 @@ public interface IcebergCatalogOps {
                         .collect(Collectors.toList());
             }
             return nsCatalog.listNamespaces(parentNs).stream()
-                    .map(ns -> ConnectorViewMetadata.namespaceName(List.of(ns.level(ns.length() - 1))))
+                    .map(ns -> ns.level(ns.length() - 1))
                     .collect(Collectors.toList());
         }
 
@@ -978,9 +976,8 @@ public interface IcebergCatalogOps {
             // Use the SAME Guava splitter as legacy IcebergMetadataOps.getNamespace so splitting is
             // byte-faithful — including trimResults()==CharMatcher.whitespace(), which trims Unicode
             // whitespace above U+0020 (e.g. U+3000) that String.trim() would leave behind.
-            List<String> levels = dbName.indexOf('\\') >= 0
-                    ? new ArrayList<>(ConnectorViewMetadata.namespaceParts(dbName))
-                    : new ArrayList<>(Splitter.on('.').omitEmptyStrings().trimResults().splitToList(dbName));
+            List<String> levels = new ArrayList<>(
+                    Splitter.on('.').omitEmptyStrings().trimResults().splitToList(dbName));
             externalCatalogName.ifPresent(levels::add);
             return Namespace.of(levels.toArray(new String[0]));
         }

@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -204,5 +205,42 @@ public class IcebergCatalogPropertiesTest {
         String rendered = IcebergCatalogProperties.of(props(
                 "iceberg.catalog.type", "rest", "enable.mapping.varbinary", "true")).toString();
         Assertions.assertTrue(rendered.contains("rest"), "non-secret values stay readable: " + rendered);
+    }
+
+    @Test
+    public void viewSwitchesAreOffByDefaultAndRejectedWhereTheyCannotApply() {
+        // WHY: both view switches default to the view reading Doris had before them, and turning one on where the
+        // catalog cannot honor it must fail at CREATE/ALTER instead of being ignored.
+        // MUTATION: defaulting dialect mode on, or dropping a flavor check from the validation -> red.
+        IcebergConnectorProvider provider = new IcebergConnectorProvider();
+        IcebergCatalogProperties rest = IcebergCatalogProperties.of(props("iceberg.catalog.type", "rest"));
+        Assertions.assertFalse(rest.viewDialectModeEnabled());
+        Assertions.assertFalse(rest.hiveViewsEnabled());
+        Assertions.assertEquals(List.of("spark"), rest.compatibleViewDialects());
+        Assertions.assertTrue(IcebergCatalogProperties.of(props("iceberg.catalog.type", "rest",
+                "iceberg.view.dialect-mode", "TRUE")).viewDialectModeEnabled());
+        Assertions.assertFalse(IcebergCatalogProperties.of(props("iceberg.catalog.type", "hadoop",
+                "iceberg.view.dialect-mode", "true")).viewDialectModeEnabled());
+
+        Assertions.assertDoesNotThrow(() -> provider.validateProperties(props("iceberg.catalog.type", "rest",
+                "uri", "http://localhost:8181", "iceberg.view.dialect-mode", "true",
+                "iceberg.view.compatible-dialects", "", "iceberg.view.catalog-mapping.spark_cat", "internal")));
+        assertRejected(provider, "iceberg.view.dialect-mode", "iceberg.catalog.type", "rest",
+                "uri", "http://localhost:8181", "iceberg.view.dialect-mode", "compatible");
+        assertRejected(provider, "accepts only spark", "iceberg.catalog.type", "rest",
+                "uri", "http://localhost:8181", "iceberg.view.compatible-dialects", "spark,hive");
+        assertRejected(provider, "Iceberg HMS catalogs", "iceberg.catalog.type", "rest",
+                "uri", "http://localhost:8181", "iceberg.hms.hive-view.enabled", "true");
+        assertRejected(provider, "Iceberg REST and HMS", "iceberg.catalog.type", "hadoop",
+                "warehouse", "s3://bucket/wh", "iceberg.view.dialect-mode", "true");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
+                props("iceberg.catalog.type", "rest", "uri", "http://localhost:8181"),
+                Collections.singletonMap("iceberg.hms.hive-view.enabled", "yes")));
+    }
+
+    private static void assertRejected(IcebergConnectorProvider provider, String message, String... kv) {
+        IllegalArgumentException e = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validateProperties(props(kv)));
+        Assertions.assertTrue(e.getMessage().contains(message), e.getMessage());
     }
 }

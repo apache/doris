@@ -371,10 +371,16 @@ public class HiveConnector implements Connector {
         //    column tree (SlotTypeReplacer rewrites nested access to field-ids; without them BE reads NULL leaves).
         //    Restore it as a per-table marker once hive field-ids are verified. (An iceberg-on-HMS table DOES get
         //    it, via the sibling-capability reflection above, because the iceberg sibling carries field-ids.)
-        return EnumSet.of(
+        //  - SUPPORTS_VIEW_METADATA: only with iceberg.view.dialect-mode=true, which moves view reads to the
+        //    engine's dialect-aware path; an Iceberg view is then read through the iceberg sibling.
+        EnumSet<ConnectorCapability> capabilities = EnumSet.of(
                 ConnectorCapability.SUPPORTS_VIEW,
                 ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
                 ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT);
+        if (props.viewDialectModeEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        }
+        return capabilities;
     }
 
     /**

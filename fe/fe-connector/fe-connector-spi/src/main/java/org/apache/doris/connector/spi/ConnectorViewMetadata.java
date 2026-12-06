@@ -17,12 +17,11 @@
 
 package org.apache.doris.connector.spi;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 /**
- * One read of an external view. Namespace components and stored dialect spelling are preserved.
+ * One read of an external view. Namespace levels and the stored dialect spelling are preserved.
  * An unversioned view has no version. The opaque revision is for connector operations, never for display.
  */
 public record ConnectorViewMetadata(Kind kind, String name, List<String> namespace, List<ConnectorColumn> columns,
@@ -45,31 +44,6 @@ public record ConnectorViewMetadata(Kind kind, String name, List<String> namespa
         return new ConnectorViewMetadata(kind, name, List.of(dbName), definition.getColumns(),
                 List.of(new Representation("sql", definition.getDialect(), definition.getSql())), null,
                 null, List.of(), null, Map.of(), List.of(), definition, false);
-    }
-
-    /** Encodes namespace components into a Doris database name without conflating literal dots with separators. */
-    public static String namespaceName(List<String> components) {
-        return String.join(".", components.stream()
-                .map(part -> part.replace("\\", "\\\\").replace(".", "\\.")).toList());
-    }
-
-    /** Decodes a database name emitted by {@link #namespaceName}. */
-    public static List<String> namespaceParts(String name) {
-        List<String> parts = new ArrayList<>();
-        StringBuilder part = new StringBuilder();
-        for (int i = 0; i < name.length(); i++) {
-            char ch = name.charAt(i);
-            if (ch == '\\' && i + 1 < name.length()) {
-                part.append(name.charAt(++i));
-            } else if (ch == '.') {
-                parts.add(part.toString());
-                part.setLength(0);
-            } else {
-                part.append(ch);
-            }
-        }
-        parts.add(part.toString());
-        return parts;
     }
 
     public enum Kind {

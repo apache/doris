@@ -903,7 +903,8 @@ public class IcebergConnectorMetadataTest {
                 .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("DoRiS").build())
                 .build();
         ops.view = viewWithMetadata(version, idNameSchema());
-        ConnectorViewMetadata snapshot = metadataWith(ops, Map.of("iceberg.catalog.type", "rest"))
+        ConnectorViewMetadata snapshot = metadataWith(ops,
+                Map.of("iceberg.catalog.type", "rest", "iceberg.view.dialect-mode", "true"))
                 .getViewMetadata(null, "db1", "v1");
 
         Assertions.assertEquals(ConnectorViewMetadata.Kind.ICEBERG_VIEW, snapshot.kind());
@@ -914,6 +915,23 @@ public class IcebergConnectorMetadataTest {
                 .toList());
         Assertions.assertEquals("Spark", snapshot.version().summary().get("engine-name"));
         Assertions.assertNull(snapshot.legacyDefinition());
+    }
+
+    @Test
+    public void withoutDialectModeTheViewIsTheEngineSelectedDefinition() {
+        // Off by default: the snapshot wraps getViewDefinition, which picks the writer engine's SQL.
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.view = viewWithMetadata(ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 7"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("doris").build())
+                .build(), idNameSchema());
+        ConnectorViewMetadata snapshot = metadataWith(ops, Map.of("iceberg.catalog.type", "rest"))
+                .getViewMetadata(null, "db1", "v1");
+
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.LEGACY, snapshot.kind());
+        Assertions.assertNull(snapshot.version());
+        Assertions.assertEquals("SELECT 7", snapshot.legacyDefinition().getSql());
+        Assertions.assertEquals("spark", snapshot.legacyDefinition().getDialect());
     }
 
     @Test

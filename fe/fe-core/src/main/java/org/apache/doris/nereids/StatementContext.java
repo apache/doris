@@ -554,6 +554,11 @@ public class StatementContext implements Closeable {
         return previous;
     }
 
+    /** Whether analysis is inside the body of a view whose names resolve in the view's saved namespace. */
+    public boolean inExternalViewScope() {
+        return externalViewQualifier != null;
+    }
+
     /** Resolves a relation against the active view scope, when present. */
     public List<String> qualifyViewRelation(List<String> name) {
         return externalViewQualifier == null

@@ -404,7 +404,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // rethrow a RuntimeException verbatim so NoSuchNamespaceException surfaces unwrapped.
         try {
             return executeAuthenticated(() -> {
-                if (!catalogOps.supportsHmsRelations()) {
+                if (!classifiesHmsRelations()) {
                     return catalogOps.viewExists(dbName, viewName);
                 }
                 Optional<HmsTableInfo> relation = hmsViewRelation(session, dbName, viewName);
@@ -421,6 +421,17 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // it uses this catalog's type-mapping flags. A view has no partition or row-lineage columns.
         try {
             return executeAuthenticated(() -> {
+                if (catalogOps.supportsHmsRelations() && catalogProps.hiveViewsEnabled()) {
+                    HmsTableInfo relation = hmsViewRelation(session, dbName, viewName)
+                            .orElseThrow(() -> new NoSuchViewException("View does not exist: %s.%s", dbName, viewName));
+                    RelationKind kind = viewKind(relation);
+                    if (kind == RelationKind.HIVE_VIEW) {
+                        return hiveViewDefinition(relation);
+                    }
+                    if (kind != RelationKind.ICEBERG_VIEW) {
+                        throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+                    }
+                }
                 View icebergView = catalogOps.loadView(dbName, viewName);
                 ViewVersion viewVersion = icebergView.currentVersion();
                 if (viewVersion == null) {
@@ -455,7 +466,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public void checkViewLookupMiss(ConnectorSession session, String dbName, String viewName) {
-        if (catalogOps.supportsHmsRelations() && !catalogProps.hiveViewsEnabled()) {
+        if (catalogOps.supportsHmsRelations() && catalogProps.viewDialectModeEnabled()
+                && !catalogProps.hiveViewsEnabled()) {
             try {
                 executeAuthenticated(() -> hmsViewRelation(session, dbName, viewName).map(this::viewKind));
             } catch (RuntimeException e) {
@@ -468,6 +480,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public ConnectorViewMetadata getViewMetadata(ConnectorSession session, String dbName, String viewName) {
+        if (!catalogProps.viewDialectModeEnabled()) {
+            return ConnectorMetadata.super.getViewMetadata(session, dbName, viewName);
+        }
         try {
             return readViewMetadata(session, dbName, viewName);
         } catch (RuntimeException e) {
@@ -476,6 +491,25 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             }
             throw e;
         }
+    }
+
+    /**
+     * Whether view lookups classify the HMS object first. Either view switch needs it: dialect mode reads an
+     * Iceberg view only through its HMS marker, and the Hive-view switch has to tell Hive views from Iceberg
+     * views. With both off, an HMS catalog asks Iceberg's view API as it always did.
+     */
+    private boolean classifiesHmsRelations() {
+        return catalogOps.supportsHmsRelations()
+                && (catalogProps.viewDialectModeEnabled() || catalogProps.hiveViewsEnabled());
+    }
+
+    private static ConnectorViewDefinition hiveViewDefinition(HmsTableInfo relation) {
+        String sql = HmsViewText.resolveViewText(relation);
+        if (sql == null || sql.isBlank()) {
+            throw new DorisConnectorException("Hive view " + relation.getDbName() + "." + relation.getTableName()
+                    + " has no view definition text");
+        }
+        return new ConnectorViewDefinition(sql, "hive", relation.getColumns());
     }
 
     private Optional<HmsTableInfo> hmsViewRelation(ConnectorSession session, String dbName, String viewName) {
@@ -500,13 +534,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                             .orElseThrow(() -> new NoSuchViewException("View does not exist: %s.%s", dbName, viewName));
                     RelationKind kind = viewKind(relation);
                     if (kind == RelationKind.HIVE_VIEW) {
-                        String sql = HmsViewText.resolveViewText(relation);
-                        if (sql == null || sql.isBlank()) {
-                            throw new DorisConnectorException("Hive view " + dbName + "." + viewName
-                                    + " has no view definition text");
-                        }
                         return ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.HIVE_VIEW,
-                                dbName, viewName, new ConnectorViewDefinition(sql, "hive", relation.getColumns()));
+                                dbName, viewName, hiveViewDefinition(relation));
                     }
                     if (kind != RelationKind.ICEBERG_VIEW) {
                         throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
@@ -521,19 +550,6 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                                 ? new ConnectorViewMetadata.Representation(rep.type(), sql.dialect(), sql.sql())
                                 : new ConnectorViewMetadata.Representation(rep.type(), null, null))
                         .toList();
-                boolean legacy = catalogProps.legacyViewDialect()
-                        || !(IcebergCatalogProperties.TYPE_HMS.equals(catalogProps.getFlavor())
-                                || IcebergCatalogProperties.TYPE_REST.equals(catalogProps.getFlavor()));
-                ConnectorViewDefinition legacyDefinition = null;
-                if (legacy) {
-                    String engine = version.summary().get("engine-name");
-                    SQLViewRepresentation representation = view.sqlFor(
-                            engine == null || engine.isEmpty() ? "doris" : engine.toLowerCase(Locale.ROOT));
-                    if (representation != null) {
-                        legacyDefinition = new ConnectorViewDefinition(representation.sql(),
-                                representation.dialect().toLowerCase(Locale.ROOT), columns);
-                    }
-                }
                 String security = snapshot.properties().get("security");
                 return new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, viewName,
                         catalogOps.viewNamespace(dbName), columns, representations,
@@ -541,8 +557,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                                 snapshot.metadataFileLocation(), version.summary()),
                         version.defaultCatalog(), Arrays.asList(version.defaultNamespace().levels()),
                         catalogOps.viewBackendCatalog(), catalogProps.viewCatalogMapping(),
-                        catalogProps.compatibleViewDialects(), legacyDefinition,
-                        "definer".equalsIgnoreCase(security));
+                        catalogProps.compatibleViewDialects(), null, "definer".equalsIgnoreCase(security));
             });
         } catch (Exception e) {
             throw new DorisConnectorException("Failed to load Iceberg view " + dbName + "." + viewName
@@ -557,7 +572,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // DorisConnectorException so PluginDrivenExternalCatalog.dropTable rewraps it as a DdlException.
         try {
             executeAuthenticated(() -> {
-                if (catalogOps.supportsHmsRelations()) {
+                if (classifiesHmsRelations()) {
                     HmsTableInfo relation = hmsViewRelation(session, dbName, viewName)
                             .orElseThrow(() -> new NoSuchViewException("View does not exist: %s.%s", dbName, viewName));
                     if (viewKind(relation) != RelationKind.ICEBERG_VIEW) {

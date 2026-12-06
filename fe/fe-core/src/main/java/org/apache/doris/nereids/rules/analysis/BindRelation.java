@@ -186,6 +186,10 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 return bind(ctx.cascadesContext, ctx.root);
             }
             default:
+                // A view read through SUPPORTS_VIEW_METADATA may name a table in a multi-level namespace.
+                if (!ctx.cascadesContext.getStatementContext().inExternalViewScope()) {
+                    throw new IllegalStateException("Table name [" + ctx.root.getTableName() + "] is invalid.");
+                }
                 return bind(ctx.cascadesContext, ctx.root);
         }
     }
@@ -909,7 +913,16 @@ public class BindRelation extends OneAnalysisRuleFactory {
                                 "view not supported with snapshot time/version travel");
                         }
                         isView = true;
-                        Plan pluginViewPlan = analyzeConnectorView(pluginViewTable, cascadesContext);
+                        Plan pluginViewPlan;
+                        if (pluginViewTable.usesViewMetadata()) {
+                            pluginViewPlan = analyzeConnectorView(pluginViewTable, cascadesContext);
+                        } else {
+                            String pluginCatalog = pluginViewTable.getCatalog().getName();
+                            String pluginDb = pluginViewTable.getDatabase().getFullName();
+                            String ddlSql = pluginViewTable.getViewText();
+                            pluginViewPlan = parseAndAnalyzeExternalView(pluginViewTable,
+                                    pluginCatalog, pluginDb, ddlSql, cascadesContext);
+                        }
                         return new LogicalSubQueryAlias<>(qualifiedTableName, pluginViewPlan);
                     }
                     return new LogicalFileScan(unboundRelation.getRelationId(), (ExternalTable) table,
@@ -1053,7 +1066,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 return parseAndAnalyzeExternalView(table, currentCatalog,
                         table.getDatabase().getFullName(), selection.sql(), context);
             }
-            Plan body = parseAndAnalyzeView(table, selection.sql(), context);
+            Plan body = parseAndAnalyzeView(table, selection.sql(), context, true);
             List<Slot> slots = body.getOutput();
             List<Column> columns = ConnectorColumnConverter.convertColumns(view.columns());
             if (slots.size() != columns.size()) {
@@ -1093,7 +1106,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         if (namespace.isEmpty()) {
             throw new AnalysisException("No default namespace in external view " + view.name());
         }
-        return List.of(catalog, ConnectorViewMetadata.namespaceName(namespace), name.get(last));
+        return List.of(catalog, String.join(".", namespace), name.get(last));
     }
 
     private Plan parseAndAnalyzeExternalView(
@@ -1108,7 +1121,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             ctx.changeDefaultCatalog(externalCatalog);
             ctx.setDatabase(externalDb);
             return new LogicalView<>(new ExternalView(table, ddlSql),
-                    parseAndAnalyzeView(table, convertedSql, cascadesContext));
+                    parseAndAnalyzeView(table, convertedSql, cascadesContext, false));
         } finally {
             // Also restore failed namespace entry without masking analysis errors with metadata IO.
             ctx.restoreNameSpaceContext(previousNamespace);
@@ -1126,7 +1139,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             StatementContext statement = parentContext.getStatementContext();
             Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(null);
             try {
-                analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext);
+                analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext, false);
             } finally {
                 statement.exchangeExternalViewQualifier(previous);
             }
@@ -1138,7 +1151,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return analyzedPlan;
     }
 
-    private Plan parseAndAnalyzeView(TableIf view, String ddlSql, CascadesContext parentContext) {
+    private Plan parseAndAnalyzeView(TableIf view, String ddlSql, CascadesContext parentContext,
+            boolean requireQuery) {
         parentContext.getStatementContext().addViewDdlSql(ddlSql);
         Optional<SqlCacheContext> sqlCacheContextOpt = parentContext.getStatementContext().getSqlCacheContext();
         if (sqlCacheContextOpt.isPresent()) {
@@ -1158,7 +1172,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
             }
         }
         LogicalPlan parsedViewPlan = new NereidsParser().parseSingle(ddlSql);
-        if (parsedViewPlan instanceof Command) {
+        if (requireQuery && parsedViewPlan instanceof Command) {
             throw new AnalysisException("View " + view.getName() + " must contain a query");
         }
         // TODO: use a good to do this, such as eliminate UnboundResultSink

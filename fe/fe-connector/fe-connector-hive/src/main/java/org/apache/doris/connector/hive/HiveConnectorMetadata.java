@@ -256,6 +256,9 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     };
 
     private final HmsClient hmsClient;
+    // iceberg.view.dialect-mode=true: classify HMS objects by their markers and read Iceberg views through the
+    // Iceberg sibling. Off keeps the original rule, under which any object carrying view text is a Hive view.
+    private final boolean viewDialectMode;
     // Carries the fe-core-injected environment (getEnvironment()) with the FE-global CREATE TABLE defaults
     // (hive_default_file_format / enable_create_hive_bucket_table / doris_version) that the plugin cannot
     // read from FE Config. The default getEnvironment() is an empty map, so direct-construction tests that
@@ -329,6 +332,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
             HiveFileListingCache fileListingCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache) {
         this.hmsClient = hmsClient;
+        this.viewDialectMode = properties.viewDialectModeEnabled();
         this.context = context;
         this.icebergSiblingSupplier = icebergSiblingSupplier;
         this.hudiSiblingSupplier = hudiSiblingSupplier;
@@ -458,12 +462,13 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         if (tableInfo == null) {
             return Optional.empty();
         }
-        RelationKind relationKind = tableInfo.getRelationKind();
+        RelationKind relationKind = relationKind(tableInfo);
         if (relationKind == RelationKind.ICEBERG_VIEW) {
+            // Read through its Iceberg metadata, never scanned.
             return Optional.empty();
         }
-        HiveTableType tableType = relationKind == RelationKind.TABLE
-                ? HiveTableFormatDetector.detect(tableInfo) : HiveTableType.UNKNOWN;
+        HiveTableType tableType = viewDialectMode && relationKind != RelationKind.TABLE
+                ? HiveTableType.UNKNOWN : HiveTableFormatDetector.detect(tableInfo);
         // Foreign-handle divert: an iceberg-on-HMS or hudi-on-HMS table registered in this HMS catalog is served by
         // the embedded iceberg / hudi SIBLING connector, not by hive. Return the sibling's OWN table handle (the
         // raw foreign iceberg/hudi handle) verbatim — NOT a HiveTableHandle stamped ICEBERG/HUDI — so the sibling's
@@ -745,8 +750,23 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
 
     // ========== ConnectorViewOps ==========
 
+    /**
+     * Whether {@code dbName.viewName} is a view. Without {@code iceberg.view.dialect-mode} this is the original
+     * port of legacy {@code HMSExternalTable.isView}: an object carrying view text is a view, and any metastore
+     * failure, including a missing object, answers {@code false}. In dialect mode the HMS markers classify the
+     * object, an Iceberg view counts as a view with or without a copy of its SQL, and only a missing object
+     * answers {@code false}; other failures propagate so the engine retries instead of treating a view as a table.
+     */
     @Override
     public boolean viewExists(ConnectorSession session, String dbName, String viewName) {
+        if (!viewDialectMode) {
+            try {
+                return relationKind(hmsClient.getTable(dbName, viewName)) != RelationKind.TABLE;
+            } catch (HmsClientException e) {
+                LOG.debug("View existence check: '{}.{}' not found: {}", dbName, viewName, e.getMessage());
+                return false;
+            }
+        }
         try {
             return loadViewRelation(session, dbName, viewName).getRelationKind() != RelationKind.TABLE;
         } catch (HmsClientException e) {
@@ -757,8 +777,23 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         }
     }
 
+    /**
+     * Loads a view's stored definition. Without dialect mode every view is read as a Hive view: its SQL is the
+     * view text in the metastore (for an Iceberg view, the copy Iceberg keeps there) and its columns are the
+     * metastore columns, a port of legacy {@code HMSExternalTable.getViewText} plus the view half of
+     * {@code initHiveSchema}. In dialect mode an Iceberg view is read through the Iceberg sibling instead.
+     */
     @Override
     public ConnectorViewDefinition getViewDefinition(ConnectorSession session, String dbName, String viewName) {
+        if (!viewDialectMode) {
+            HmsTableInfo tableInfo = hmsClient.getTable(dbName, viewName);
+            String sql = HmsViewText.resolveViewText(tableInfo);
+            if (sql == null) {
+                throw new DorisConnectorException(
+                        "Hive view " + dbName + "." + viewName + " has no view definition text");
+            }
+            return new ConnectorViewDefinition(sql, HIVE_VIEW_DIALECT, buildColumns(tableInfo));
+        }
         HmsTableInfo relation = loadViewRelation(session, dbName, viewName);
         return switch (relation.getRelationKind()) {
             case ICEBERG_VIEW -> withIcebergViewMetadata(session,
@@ -770,6 +805,9 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public ConnectorViewMetadata getViewMetadata(ConnectorSession session, String dbName, String viewName) {
+        if (!viewDialectMode) {
+            return ConnectorMetadata.super.getViewMetadata(session, dbName, viewName);
+        }
         HmsTableInfo relation = loadViewRelation(session, dbName, viewName);
         return switch (relation.getRelationKind()) {
             case ICEBERG_VIEW -> withIcebergViewMetadata(session,
@@ -780,25 +818,46 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         };
     }
 
+    /**
+     * Drops a view. Without dialect mode a view, Iceberg views included, is deleted the way legacy
+     * {@code HiveMetadataOps.dropTableImpl} did: one metastore {@code dropTable}, which leaves an Iceberg view's
+     * metadata files in storage. In dialect mode an Iceberg view is dropped through the Iceberg sibling, which also
+     * deletes its current metadata file. Failures become a {@link DorisConnectorException} so
+     * {@code PluginDrivenExternalCatalog.dropTable} rewraps them as a {@code DdlException}.
+     */
     @Override
     public void dropView(ConnectorSession session, String dbName, String viewName) {
         try {
-            RelationKind kind = loadViewRelation(session, dbName, viewName).getRelationKind();
-            if (kind == RelationKind.ICEBERG_VIEW) {
-                withIcebergViewMetadata(session, metadata -> {
-                    metadata.dropView(session, dbName, viewName);
-                    return null;
-                });
-                return;
-            }
-            if (kind != RelationKind.HIVE_VIEW) {
-                throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+            if (viewDialectMode) {
+                RelationKind kind = loadViewRelation(session, dbName, viewName).getRelationKind();
+                if (kind == RelationKind.ICEBERG_VIEW) {
+                    withIcebergViewMetadata(session, metadata -> {
+                        metadata.dropView(session, dbName, viewName);
+                        return null;
+                    });
+                    return;
+                }
+                if (kind != RelationKind.HIVE_VIEW) {
+                    throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+                }
             }
             hmsClient.dropTable(dbName, viewName);
         } catch (HmsClientException e) {
             throw new DorisConnectorException("Failed to drop Hive view "
                     + dbName + "." + viewName + ": " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Classifies an HMS object for the view paths. In dialect mode the markers decide; without it the original
+     * rule applies, under which only view text marks a view and an Iceberg view with a SQL copy is a Hive view.
+     */
+    private RelationKind relationKind(HmsTableInfo tableInfo) {
+        if (viewDialectMode) {
+            return tableInfo.getRelationKind();
+        }
+        return tableInfo.getViewOriginalText() != null || tableInfo.getViewExpandedText() != null
+                ? RelationKind.HIVE_VIEW : RelationKind.TABLE;
     }
 
     private HmsTableInfo loadViewRelation(ConnectorSession session, String dbName, String viewName) {

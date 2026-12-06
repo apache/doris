@@ -18,6 +18,13 @@
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 
+// Pins how Iceberg views read under every combination of the four view catalog properties, through Iceberg REST,
+// Iceberg HMS and Hive catalogs:
+//   m: iceberg.view.dialect-mode            (default false; true runs the Doris SQL stored in the view)
+//   h: iceberg.hms.hive-view.enabled        (default false; Iceberg HMS catalogs only)
+//   c: iceberg.view.catalog-mapping.<name>  (default none)
+//   d: iceberg.view.compatible-dialects     (default spark; d1 sets it empty)
+// With every property at its default a view reads exactly as it did before the properties existed.
 suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,external_docker_iceberg") {
     def config = context.config.otherConfigs
     if (!"true".equalsIgnoreCase(config.get("enableIcebergTest"))) {
@@ -25,9 +32,12 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
     }
 
     String host = config.get("externalEnvIp")
-    String rest = "http://${host}:${config.get('iceberg_rest_uri_port')}/v1"
+    String restUri = "http://${host}:${config.get('iceberg_rest_uri_port')}"
+    String rest = "${restUri}/v1"
     String minioPort = config.get("iceberg_minio_port")
     String viewDb = "doris_iceberg_view_query_p0"
+    String nestedDb = "${viewDb}_other"
+    String internalDb = "view_p0_internal_db"
     def request = { String method, String address, payload, List<Integer> expected ->
         HttpURLConnection conn = (HttpURLConnection) new URL(address).openConnection()
         conn.requestMethod = method
@@ -51,157 +61,372 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
             conn.disconnect()
         }
     }
-    def schema = [type: "struct", "schema-id": 0,
-                  fields: [[id: 1, name: "declared_col", required: true, type: "int"]]]
+    def schemaOf = { String column ->
+        [type: "struct", "schema-id": 0, fields: [[id: 1, name: column, required: true, type: "int"]]]
+    }
     def sqlRepresentation = { String dialect, String text -> [type: "sql", dialect: dialect, sql: text] }
     def sparkSql = sqlRepresentation("spark", "SELECT CAST(7 AS INT) AS spark_value")
     def dorisSql = sqlRepresentation("DoRiS", "SELECT CAST(42 AS INT) AS doris_value")
-    def viewVersion = { List representations ->
+    def crossSql = sqlRepresentation("doris", "SELECT k FROM src_cat.${internalDb}.view_p0_internal_tbl")
+    def viewVersion = { List representations, Map extra = [:] ->
         ["version-id": 1, "schema-id": 0, "timestamp-ms": System.currentTimeMillis(),
-         summary: ["engine-name": "Spark"], "default-namespace": [viewDb], representations: representations]
+         summary: ["engine-name": "Spark"], "default-namespace": [viewDb], representations: representations] + extra
     }
-    request("POST", "${rest}/namespaces", [namespace: [viewDb]], [200, 201, 409])
-    String nestedDb = "${viewDb}_other"
-    request("POST", "${rest}/namespaces", [namespace: [nestedDb]], [200, 201, 409])
-    def restView = { String name, List representations, String namespace = viewDb ->
-        String views = "${rest}/namespaces/${namespace}/views"
+    // options: namespace, schema, version (extra view-version fields), properties
+    def restView = { String name, List representations, Map options = [:] ->
+        String views = "${rest}/namespaces/${options.namespace ?: viewDb}/views"
         request("DELETE", "${views}/${name}", null, [200, 204, 404])
-        request("POST", views, [name: name, schema: schema, "view-version": viewVersion(representations)], [200, 201])
+        def body = [name: name, schema: options.schema ?: schemaOf("declared_col"),
+                    "view-version": viewVersion(representations, options.version ?: [:])]
+        if (options.properties) {
+            body.properties = options.properties
+        }
+        request("POST", views, body, [200, 201])
+        // The REST fixture replaces the summary on create. Commit the same SQL as version 2 so the current version
+        // keeps engine-name=Spark, which the original read rule uses to pick the SQL.
+        String path = "${views}/${name}"
+        def created = new JsonSlurper().parseText(new URL(path).getText("UTF-8")).metadata
+        def current = viewVersion(representations, options.version ?: [:])
+        current["version-id"] = 2
+        request("POST", path, [requirements: [[type: "assert-view-uuid", uuid: created["view-uuid"]]],
+                updates: [[action: "add-view-version", "view-version": current],
+                          [action: "set-current-view-version", "view-version-id": -1]]], [200])
     }
+    // A probe's rows go to the .out file under its tag; a probe that must fail asserts its error instead.
+    def probe = { String tag, String query, String error ->
+        if (error == null) {
+            "order_qt_${tag}"(query)
+        } else {
+            test {
+                sql query
+                exception error
+            }
+        }
+    }
+    def combos = []
+    for (m in [false, true]) {
+        for (h in [false, true]) {
+            for (c in [false, true]) {
+                for (d in [false, true]) {
+                    combos << [m: m, h: h, c: c, d: d]
+                }
+            }
+        }
+    }
+    def defaults = [m: false, h: false, c: false, d: false]
+    def comboName = { String type, Map k ->
+        "view_p0_${type}_m${k.m ? 1 : 0}_h${k.h ? 1 : 0}_c${k.c ? 1 : 0}_d${k.d ? 1 : 0}".toString()
+    }
+    def viewProps = { String catalog, Map k ->
+        def props = []
+        if (k.m) {
+            props << "'iceberg.view.dialect-mode' = 'true'"
+        }
+        if (k.h) {
+            props << "'iceberg.hms.hive-view.enabled' = 'true'"
+        }
+        if (k.c) {
+            props << "'iceberg.view.catalog-mapping.spark_cat' = '${catalog}'"
+            props << "'iceberg.view.catalog-mapping.src_cat' = 'internal'"
+        }
+        if (k.d) {
+            props << "'iceberg.view.compatible-dialects' = ''"
+        }
+        return props.collect { ", ${it}" }.join("")
+    }
+    String explicitDefaults = ", 'iceberg.view.dialect-mode' = 'false', 'iceberg.hms.hive-view.enabled' = 'false'" +
+            ", 'iceberg.view.compatible-dialects' = 'spark'"
+    String hiveViewRejected = "iceberg.hms.hive-view.enabled=true is supported only by Iceberg HMS catalogs"
+
+    // A Doris table that views reach through iceberg.view.catalog-mapping.src_cat = internal.
+    sql "CREATE DATABASE IF NOT EXISTS internal.${internalDb}"
+    sql "DROP TABLE IF EXISTS internal.${internalDb}.view_p0_internal_tbl"
+    sql """
+        CREATE TABLE internal.${internalDb}.view_p0_internal_tbl (k INT)
+        DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')
+    """
+    sql "INSERT INTO internal.${internalDb}.view_p0_internal_tbl VALUES (6)"
+
+    // ---------- Iceberg REST ----------
+    request("POST", "${rest}/namespaces", [namespace: [viewDb]], [200, 201, 409])
+    request("POST", "${rest}/namespaces", [namespace: [nestedDb]], [200, 201, 409])
     restView("dialect_standard", [sparkSql, dorisSql])
-    // The REST fixture stamps its own summary during create. Commit a new version with Spark's engine metadata.
-    String standardPath = "${rest}/namespaces/${viewDb}/views/dialect_standard"
-    def standardMetadata = new JsonSlurper().parseText(new URL(standardPath).getText("UTF-8")).metadata
-    def currentVersion = viewVersion([sparkSql, dorisSql])
-    currentVersion["version-id"] = 2
-    request("POST", standardPath, [requirements: [[type: "assert-view-uuid", uuid: standardMetadata["view-uuid"]]],
-            updates: [[action: "add-view-version", "view-version": currentVersion],
-                      [action: "set-current-view-version", "view-version-id": -1]]], [200])
     restView("dialect_refresh", [sparkSql, dorisSql])
     restView("dialect_spark_only", [sparkSql])
-    restView("dialect_nested", [sqlRepresentation("doris", "SELECT declared_col FROM dialect_standard")], nestedDb)
+    restView("dialect_nested", [sqlRepresentation("doris", "SELECT declared_col FROM dialect_standard")],
+            [namespace: nestedDb])
     restView("dialect_drift", [sqlRepresentation("doris", "SELECT 'wrong' AS value")])
     restView("dialect_cycle", [sqlRepresentation("doris", "SELECT declared_col FROM dialect_cycle")])
+    restView("dialect_definer", [sparkSql, dorisSql], [properties: [security: "definer"]])
+    restView("dialect_mapped", [sqlRepresentation("doris", "SELECT * FROM dialect_standard")],
+            [version: ["default-catalog": "spark_cat"]])
+    restView("dialect_cross", [crossSql], [schema: schemaOf("k")])
+    restView("dialect_priv", [sqlRepresentation("spark", "SELECT * FROM dialect_standard"),
+                              sqlRepresentation("doris", "SELECT * FROM dialect_standard")])
 
-    sql "DROP CATALOG IF EXISTS view_p0_rest"
-    sql """
-        CREATE CATALOG view_p0_rest PROPERTIES (
-            'type' = 'iceberg', 'iceberg.catalog.type' = 'rest',
-            'uri' = 'http://${host}:${config.get('iceberg_rest_uri_port')}',
+    String restProps = """'type' = 'iceberg', 'iceberg.catalog.type' = 'rest', 'uri' = '${restUri}',
             's3.access_key' = 'admin', 's3.secret_key' = 'password',
-            's3.endpoint' = 'http://${host}:${minioPort}', 's3.region' = 'us-east-1'
-        )
-    """
-    order_qt_rest_query "SELECT * FROM view_p0_rest.${viewDb}.dialect_standard"
-    order_qt_rest_nested "SELECT * FROM view_p0_rest.${nestedDb}.dialect_nested"
-    order_qt_rest_show "SHOW VIEW DIALECTS FROM view_p0_rest.${viewDb}.dialect_standard"
-    order_qt_rest_show_create "SHOW CREATE VIEW view_p0_rest.${viewDb}.dialect_standard"
-    order_qt_rest_spark_schema "DESC view_p0_rest.${viewDb}.dialect_spark_only"
+            's3.endpoint' = 'http://${host}:${minioPort}', 's3.region' = 'us-east-1'"""
+    def restProbes = { String c, Map k ->
+        String v = "${c}.${viewDb}"
+        probe("${c}_standard", "SELECT * FROM ${v}.dialect_standard", null)
+        probe("${c}_declared_name", "SELECT declared_col FROM ${v}.dialect_standard",
+                k.m ? null : "Unknown column 'declared_col'")
+        probe("${c}_spark_only", "SELECT * FROM ${v}.dialect_spark_only",
+                k.m ? "no executable SQL representation" : null)
+        probe("${c}_spark_only_desc", "DESC ${v}.dialect_spark_only", null)
+        probe("${c}_drift", "SELECT * FROM ${v}.dialect_drift", k.m ? "Schema drift" : null)
+        probe("${c}_nested", "SELECT * FROM ${c}.${nestedDb}.dialect_nested", k.m ? null : "does not exist")
+        if (k.m) {
+            // Without dialect mode a view that reads itself still recurses as it always did, so it is not probed.
+            probe("${c}_cycle", "SELECT * FROM ${v}.dialect_cycle", "Circular external view reference")
+        }
+        probe("${c}_definer", "SELECT * FROM ${v}.dialect_definer", k.m ? "requires definer rights" : null)
+        probe("${c}_mapped", "SELECT * FROM ${v}.dialect_mapped",
+                k.m && !k.c ? "Missing catalog mapping for spark_cat" : null)
+        probe("${c}_cross", "SELECT * FROM ${v}.dialect_cross",
+                !k.m ? "Catalog src_cat does not exist" : (k.c ? null : "Missing catalog mapping for src_cat"))
+        probe("${c}_show_create_view", "SHOW CREATE VIEW ${v}.dialect_standard", k.m ? null : "is not VIEW")
+        probe("${c}_show_create_table", "SHOW CREATE TABLE ${v}.dialect_standard", null)
+        probe("${c}_spark_only_show_create_table", "SHOW CREATE TABLE ${v}.dialect_spark_only",
+                k.m ? "no executable SQL representation" : null)
+        probe("${c}_show_dialects", "SHOW VIEW DIALECTS FROM ${v}.dialect_standard", null)
+        probe("${c}_spark_only_show_dialects", "SHOW VIEW DIALECTS FROM ${v}.dialect_spark_only", null)
+    }
+    for (k in combos) {
+        String c = comboName("rest", k)
+        sql "DROP CATALOG IF EXISTS ${c}"
+        String create = "CREATE CATALOG ${c} PROPERTIES (${restProps}${viewProps(c, k)})"
+        if (k.h) {
+            test {
+                sql create
+                exception hiveViewRejected
+            }
+            continue
+        }
+        sql create
+        restProbes(c, k)
+    }
+    sql "DROP CATALOG IF EXISTS view_p0_rest_explicit_defaults"
+    sql "CREATE CATALOG view_p0_rest_explicit_defaults PROPERTIES (${restProps}${explicitDefaults})"
+    restProbes("view_p0_rest_explicit_defaults", defaults)
+
+    sql "DROP CATALOG IF EXISTS view_p0_rest_invalid"
     test {
-        sql "SELECT * FROM view_p0_rest.${viewDb}.dialect_spark_only"
-        exception "no executable SQL representation"
+        sql "CREATE CATALOG view_p0_rest_invalid PROPERTIES (${restProps}, 'iceberg.view.dialect-mode' = 'compatible')"
+        exception "The parameter iceberg.view.dialect-mode is wrong"
     }
     test {
-        sql "SELECT * FROM view_p0_rest.${viewDb}.dialect_drift"
-        exception "Schema drift"
-    }
-    test {
-        sql "SELECT * FROM view_p0_rest.${viewDb}.dialect_cycle"
-        exception "Circular external view reference"
+        sql """CREATE CATALOG view_p0_rest_invalid PROPERTIES (${restProps},
+                'iceberg.view.compatible-dialects' = 'spark,hive')"""
+        exception "iceberg.view.compatible-dialects currently accepts only spark"
     }
 
+    // Turning the switch on or off with ALTER CATALOG changes how the catalog reads views.
+    sql "DROP CATALOG IF EXISTS view_p0_rest_alter"
+    sql "CREATE CATALOG view_p0_rest_alter PROPERTIES (${restProps})"
+    order_qt_rest_alter_default "SELECT * FROM view_p0_rest_alter.${viewDb}.dialect_standard"
+    sql "ALTER CATALOG view_p0_rest_alter SET PROPERTIES ('iceberg.view.dialect-mode' = 'true')"
+    order_qt_rest_alter_on "SELECT * FROM view_p0_rest_alter.${viewDb}.dialect_standard"
+    test {
+        sql "ALTER CATALOG view_p0_rest_alter SET PROPERTIES ('iceberg.view.dialect-mode' = 'compatible')"
+        exception "The parameter iceberg.view.dialect-mode is wrong"
+    }
+    sql "ALTER CATALOG view_p0_rest_alter SET PROPERTIES ('iceberg.view.dialect-mode' = 'false')"
+    order_qt_rest_alter_off "SELECT * FROM view_p0_rest_alter.${viewDb}.dialect_standard"
+
+    // Dialect mode checks the caller's privileges on what a view reads; without it the view's privilege suffices.
+    String restOff = comboName("rest", defaults)
+    String restOn = comboName("rest", defaults + [m: true])
     sql "DROP USER IF EXISTS 'view_p0_invoker'"
     sql "CREATE USER 'view_p0_invoker' IDENTIFIED BY 'ViewP0_invoker123!'"
     sql "GRANT SELECT_PRIV ON regression_test TO view_p0_invoker"
-    sql "GRANT SELECT_PRIV ON view_p0_rest.${nestedDb}.dialect_nested TO view_p0_invoker"
+    sql "GRANT SELECT_PRIV ON ${restOff}.${viewDb}.dialect_priv TO view_p0_invoker"
+    sql "GRANT SELECT_PRIV ON ${restOn}.${viewDb}.dialect_priv TO view_p0_invoker"
     connect("view_p0_invoker", "ViewP0_invoker123!", context.config.jdbcUrl) {
+        order_qt_rest_invoker_off "SELECT * FROM ${restOff}.${viewDb}.dialect_priv"
         test {
-            sql "SELECT * FROM view_p0_rest.${nestedDb}.dialect_nested"
+            sql "SELECT * FROM ${restOn}.${viewDb}.dialect_priv"
             exception "[dialect_standard].[declared_col]"
         }
     }
-    sql "GRANT SELECT_PRIV ON view_p0_rest.${viewDb}.dialect_standard TO view_p0_invoker"
+    sql "GRANT SELECT_PRIV ON ${restOn}.${viewDb}.dialect_standard TO view_p0_invoker"
     connect("view_p0_invoker", "ViewP0_invoker123!", context.config.jdbcUrl) {
-        order_qt_rest_invoker "SELECT * FROM view_p0_rest.${nestedDb}.dialect_nested"
+        order_qt_rest_invoker_on "SELECT * FROM ${restOn}.${viewDb}.dialect_priv"
     }
 
-    sql "DROP CATALOG IF EXISTS view_p0_rest_legacy"
-    sql """
-        CREATE CATALOG view_p0_rest_legacy PROPERTIES (
-            'type' = 'iceberg', 'iceberg.catalog.type' = 'rest', 'iceberg.view.dialect-mode' = 'legacy',
-            'uri' = 'http://${host}:${config.get('iceberg_rest_uri_port')}'
-        )
-    """
-    order_qt_rest_legacy "SELECT * FROM view_p0_rest_legacy.${viewDb}.dialect_standard"
-
+    // REFRESH picks up a new view version in both modes.
     sql "SET enable_sql_cache = true"
-    order_qt_rest_before_refresh "SELECT * FROM view_p0_rest.${viewDb}.dialect_refresh"
-    restView("dialect_refresh", [sparkSql, sqlRepresentation("doris", "SELECT CAST(43 AS INT) AS updated_value")])
-    sql "REFRESH TABLE view_p0_rest.${viewDb}.dialect_refresh"
-    order_qt_rest_after_refresh "SELECT * FROM view_p0_rest.${viewDb}.dialect_refresh"
+    order_qt_rest_refresh_off_before "SELECT * FROM ${restOff}.${viewDb}.dialect_refresh"
+    order_qt_rest_refresh_on_before "SELECT * FROM ${restOn}.${viewDb}.dialect_refresh"
+    restView("dialect_refresh", [sqlRepresentation("spark", "SELECT CAST(8 AS INT) AS spark_value"),
+                                 sqlRepresentation("doris", "SELECT CAST(43 AS INT) AS updated_value")])
+    sql "REFRESH TABLE ${restOff}.${viewDb}.dialect_refresh"
+    sql "REFRESH TABLE ${restOn}.${viewDb}.dialect_refresh"
+    order_qt_rest_refresh_off_after "SELECT * FROM ${restOff}.${viewDb}.dialect_refresh"
+    order_qt_rest_refresh_on_after "SELECT * FROM ${restOn}.${viewDb}.dialect_refresh"
     sql "SET enable_sql_cache = false"
 
     if (!"true".equalsIgnoreCase(config.get("enableHiveTest"))) {
         return
     }
+    // ---------- Hive Metastore: Iceberg HMS and Hive catalogs ----------
     setHivePrefix("hive3")
     String hmsUri = "thrift://${host}:${config.get('hive3HmsPort')}"
     String hdfs = "hdfs://${host}:${config.get('hive3HdfsPort')}"
-    String warehouse = "/user/hive/warehouse/${viewDb}.db"
     String webHdfs = "http://${host}:${config.get('hive3HdfsHttpPort') ?: '9870'}/webhdfs/v1"
-    hive_docker "CREATE DATABASE IF NOT EXISTS ${viewDb}"
-    hive_docker "DROP VIEW IF EXISTS ${viewDb}.dialect_standard"
-    hive_docker "DROP VIEW IF EXISTS ${viewDb}.traditional_view"
-    hive_docker "CREATE VIEW ${viewDb}.dialect_standard AS SELECT CAST(7 AS INT) AS spark_value"
+    String dropDb = "${viewDb}_drop"
+    // An Iceberg view registered the way Iceberg's HiveCatalog does: a VIRTUAL_VIEW entry whose view text is a copy
+    // of one SQL, marked ICEBERG-VIEW and pointing to the view's metadata file. Returns that file's HDFS path.
+    def icebergHmsView = { String db, String name, String hiveSql, List representations, Map viewSchema ->
+        hive_docker "DROP VIEW IF EXISTS ${db}.${name}"
+        hive_docker "CREATE VIEW ${db}.${name} AS ${hiveSql}"
+        String warehouse = "/user/hive/warehouse/${db}.db"
+        String metadataPath = "${warehouse}/${name}.metadata.json"
+        def version = viewVersion(representations)
+        def viewMetadata = ["format-version": 1, "view-uuid": UUID.randomUUID().toString(),
+                            location: "${hdfs}${warehouse}/${name}", schemas: [viewSchema],
+                            "current-version-id": 1, versions: [version],
+                            "version-log": [["version-id": 1, "timestamp-ms": version["timestamp-ms"]]]]
+        String destination = request("PUT", "${webHdfs}${metadataPath}?op=CREATE&overwrite=true&user.name=hive",
+                null, [307])
+        request("PUT", destination, viewMetadata, [201])
+        hive_docker """
+            ALTER VIEW ${db}.${name} SET TBLPROPERTIES (
+                'table_type' = 'ICEBERG-VIEW', 'metadata_location' = '${hdfs}${metadataPath}'
+            )
+        """
+        return metadataPath
+    }
+    def metadataFileExists = { String path ->
+        HttpURLConnection conn = (HttpURLConnection) new URL(
+                "${webHdfs}${path}?op=GETFILESTATUS&user.name=hive").openConnection()
+        conn.connectTimeout = 10000
+        conn.readTimeout = 10000
+        try {
+            return conn.responseCode == 200
+        } finally {
+            conn.disconnect()
+        }
+    }
+    // Both metastore databases belong to this suite; start them empty so listings hold only its objects.
+    hive_docker "DROP DATABASE IF EXISTS ${viewDb} CASCADE"
+    hive_docker "DROP DATABASE IF EXISTS ${dropDb} CASCADE"
+    hive_docker "CREATE DATABASE ${viewDb}"
+    hive_docker "CREATE DATABASE ${dropDb}"
     hive_docker "CREATE VIEW ${viewDb}.traditional_view AS SELECT CAST(9 AS INT) AS hive_value"
+    icebergHmsView(viewDb, "dialect_standard", "SELECT CAST(7 AS INT) AS spark_value", [sparkSql, dorisSql],
+            schemaOf("declared_col"))
+    icebergHmsView(viewDb, "dialect_cross", "SELECT CAST(5 AS INT) AS k", [crossSql], schemaOf("k"))
 
-    // The Hive entry is a real VIRTUAL_VIEW. Store the standard Iceberg metadata as a separate HDFS object.
-    String metadataPath = "${warehouse}/dialect_standard.metadata.json"
-    def version = viewVersion([sparkSql, dorisSql])
-    def viewMetadata = ["format-version": 1, "view-uuid": UUID.randomUUID().toString(),
-                        location: "${hdfs}${warehouse}/dialect_standard", schemas: [schema],
-                        "current-version-id": 1, versions: [version],
-                        "version-log": [["version-id": 1, "timestamp-ms": version["timestamp-ms"]]]]
-    String destination = request("PUT", "${webHdfs}${metadataPath}?op=CREATE&overwrite=true&user.name=hive",
-            null, [307])
-    request("PUT", destination, viewMetadata, [201])
-    hive_docker """
-        ALTER VIEW ${viewDb}.dialect_standard SET TBLPROPERTIES (
-            'table_type' = 'ICEBERG-VIEW', 'metadata_location' = '${hdfs}${metadataPath}'
-        )
-    """
-
-    sql "DROP CATALOG IF EXISTS view_p0_hms_default"
-    sql """
-        CREATE CATALOG view_p0_hms_default PROPERTIES (
-            'type' = 'iceberg', 'iceberg.catalog.type' = 'hms', 'hive.metastore.uris' = '${hmsUri}',
-            'hadoop.username' = 'hive'
-        )
-    """
+    String hmsProps = "'type' = 'iceberg', 'iceberg.catalog.type' = 'hms', 'hive.metastore.uris' = '${hmsUri}', " +
+            "'hadoop.username' = 'hive'"
+    def hmsProbes = { String c, Map k ->
+        String v = "${c}.${viewDb}"
+        probe("${c}_standard", "SELECT * FROM ${v}.dialect_standard", null)
+        probe("${c}_traditional", "SELECT * FROM ${v}.traditional_view",
+                k.h ? null : (k.m ? "iceberg.hms.hive-view.enabled=true or a Hive catalog" : "does not exist"))
+        probe("${c}_show_tables", "SHOW TABLES FROM ${v}", null)
+        probe("${c}_desc", "DESC ${v}.dialect_standard", null)
+        probe("${c}_show_create_view", "SHOW CREATE VIEW ${v}.dialect_standard", k.m ? null : "is not VIEW")
+        probe("${c}_show_create_table", "SHOW CREATE TABLE ${v}.dialect_standard", null)
+        probe("${c}_show_dialects", "SHOW VIEW DIALECTS FROM ${v}.dialect_standard", null)
+        probe("${c}_cross", "SELECT * FROM ${v}.dialect_cross",
+                !k.m ? "Catalog src_cat does not exist" : (k.c ? null : "Missing catalog mapping for src_cat"))
+        if (k.h) {
+            // Visible Hive views are never dropped through an Iceberg catalog.
+            probe("${c}_drop_traditional", "DROP VIEW ${v}.traditional_view",
+                    "Use a Hive catalog for traditional Hive views")
+        }
+    }
+    for (k in combos) {
+        String c = comboName("iceberg_hms", k)
+        sql "DROP CATALOG IF EXISTS ${c}"
+        sql "CREATE CATALOG ${c} PROPERTIES (${hmsProps}${viewProps(c, k)})"
+        hmsProbes(c, k)
+    }
+    sql "DROP CATALOG IF EXISTS view_p0_iceberg_hms_explicit_defaults"
+    sql "CREATE CATALOG view_p0_iceberg_hms_explicit_defaults PROPERTIES (${hmsProps}${explicitDefaults})"
+    hmsProbes("view_p0_iceberg_hms_explicit_defaults", defaults)
+    sql "DROP CATALOG IF EXISTS view_p0_iceberg_hms_invalid"
     test {
-        sql "SELECT * FROM view_p0_hms_default.${viewDb}.traditional_view"
-        exception "iceberg.hms.hive-view.enabled=true or a Hive catalog"
+        sql """CREATE CATALOG view_p0_iceberg_hms_invalid PROPERTIES (${hmsProps},
+                'iceberg.hms.hive-view.enabled' = 'yes')"""
+        exception "The parameter iceberg.hms.hive-view.enabled is wrong"
+    }
+    test {
+        sql """CREATE CATALOG view_p0_iceberg_hms_invalid PROPERTIES (${hmsProps},
+                'iceberg.view.dialect-mode' = 'legacy')"""
+        exception "The parameter iceberg.view.dialect-mode is wrong"
+    }
+    // Other Iceberg catalog types cannot read views by dialect, so they reject the switch.
+    sql "DROP CATALOG IF EXISTS view_p0_iceberg_hadoop_invalid"
+    test {
+        sql """
+            CREATE CATALOG view_p0_iceberg_hadoop_invalid PROPERTIES (
+                'type' = 'iceberg', 'iceberg.catalog.type' = 'hadoop', 'warehouse' = '${hdfs}/tmp/view_p0_hadoop',
+                'iceberg.view.dialect-mode' = 'true'
+            )
+        """
+        exception "iceberg.view.dialect-mode=true is supported only by Iceberg REST and HMS catalogs"
     }
 
-    sql "DROP CATALOG IF EXISTS view_p0_hive"
-    sql "DROP CATALOG IF EXISTS view_p0_iceberg_hms"
-    sql """
-        CREATE CATALOG view_p0_hive PROPERTIES (
-            'type' = 'hms', 'hive.metastore.uris' = '${hmsUri}', 'hadoop.username' = 'hive'
-        )
-    """
-    sql """
-        CREATE CATALOG view_p0_iceberg_hms PROPERTIES (
-            'type' = 'iceberg', 'iceberg.catalog.type' = 'hms', 'hive.metastore.uris' = '${hmsUri}',
-            'hadoop.username' = 'hive', 'iceberg.hms.hive-view.enabled' = 'true'
-        )
-    """
-    order_qt_hive_catalog "SELECT * FROM view_p0_hive.${viewDb}.dialect_standard"
-    order_qt_iceberg_hms_catalog "SELECT * FROM view_p0_iceberg_hms.${viewDb}.dialect_standard"
-    order_qt_hive_traditional "SELECT * FROM view_p0_hive.${viewDb}.traditional_view"
-    order_qt_iceberg_hms_traditional "SELECT * FROM view_p0_iceberg_hms.${viewDb}.traditional_view"
-    test {
-        sql "DROP VIEW view_p0_iceberg_hms.${viewDb}.traditional_view"
-        exception "Use a Hive catalog"
+    String hiveProps = "'type' = 'hms', 'hive.metastore.uris' = '${hmsUri}', 'hadoop.username' = 'hive'"
+    def hiveProbes = { String c, Map k ->
+        String v = "${c}.${viewDb}"
+        probe("${c}_standard", "SELECT * FROM ${v}.dialect_standard", null)
+        probe("${c}_traditional", "SELECT * FROM ${v}.traditional_view", null)
+        probe("${c}_desc", "DESC ${v}.dialect_standard", null)
+        probe("${c}_show_create_view", "SHOW CREATE VIEW ${v}.dialect_standard", k.m ? null : "is not VIEW")
+        probe("${c}_show_create_table", "SHOW CREATE TABLE ${v}.dialect_standard", null)
+        probe("${c}_show_dialects", "SHOW VIEW DIALECTS FROM ${v}.dialect_standard", null)
+        probe("${c}_traditional_show_create_view", "SHOW CREATE VIEW ${v}.traditional_view",
+                k.m ? null : "is not VIEW")
+        probe("${c}_cross", "SELECT * FROM ${v}.dialect_cross",
+                k.m && !k.c ? "Missing catalog mapping for src_cat" : null)
     }
+    for (k in combos) {
+        String c = comboName("hive", k)
+        sql "DROP CATALOG IF EXISTS ${c}"
+        String create = "CREATE CATALOG ${c} PROPERTIES (${hiveProps}${viewProps(c, k)})"
+        if (k.h) {
+            test {
+                sql create
+                exception hiveViewRejected
+            }
+            continue
+        }
+        sql create
+        hiveProbes(c, k)
+    }
+    sql "DROP CATALOG IF EXISTS view_p0_hive_explicit_defaults"
+    sql "CREATE CATALOG view_p0_hive_explicit_defaults PROPERTIES (${hiveProps}${explicitDefaults})"
+    hiveProbes("view_p0_hive_explicit_defaults", defaults)
+    sql "DROP CATALOG IF EXISTS view_p0_hive_invalid"
+    test {
+        sql "CREATE CATALOG view_p0_hive_invalid PROPERTIES (${hiveProps}, 'iceberg.view.dialect-mode' = 'on')"
+        exception "The parameter iceberg.view.dialect-mode is wrong"
+    }
+    test {
+        sql """CREATE CATALOG view_p0_hive_invalid PROPERTIES (${hiveProps},
+                'iceberg.view.compatible-dialects' = 'hive')"""
+        exception "iceberg.view.compatible-dialects currently accepts only spark"
+    }
+
+    // DROP VIEW of an Iceberg view through a Hive catalog: without dialect mode only the metastore entry goes, as
+    // before; with it Iceberg drops the view and deletes its current metadata file.
+    String dropOffMetadata = icebergHmsView(dropDb, "drop_off", "SELECT CAST(1 AS INT) AS k", [crossSql],
+            schemaOf("k"))
+    String dropOnMetadata = icebergHmsView(dropDb, "drop_on", "SELECT CAST(1 AS INT) AS k", [crossSql],
+            schemaOf("k"))
+    String hiveOff = comboName("hive", defaults)
+    String hiveOn = comboName("hive", defaults + [m: true])
+    sql "REFRESH DATABASE ${hiveOff}.${dropDb}"
+    sql "REFRESH DATABASE ${hiveOn}.${dropDb}"
+    sql "DROP VIEW ${hiveOff}.${dropDb}.drop_off"
+    sql "DROP VIEW ${hiveOn}.${dropDb}.drop_on"
+    order_qt_hive_drop_metadata_kept """
+        SELECT ${metadataFileExists(dropOffMetadata) ? 1 : 0} AS off_kept,
+               ${metadataFileExists(dropOnMetadata) ? 1 : 0} AS on_kept
+    """
 }
