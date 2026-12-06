@@ -2005,8 +2005,6 @@ struct TMasterAddressRequest {
 struct TMasterAddressResult {
     1: optional Status.TStatus status
     2: optional Types.TNetworkAddress master_address
-    // Capabilities of the responding Master, present only on a successful Master response.
-    // 3 reserved: removed heartbeat_flags from PR #71158.
 }
 
 struct TSyncCloudTabletStatsRequest {

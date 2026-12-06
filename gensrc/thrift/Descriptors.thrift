@@ -339,7 +339,6 @@ struct TOlapTablePartitionParam {
     13: optional bool partitions_is_fake = false
     // remote insert fe master address
     14: optional Types.TNetworkAddress master_address
-    // 15 reserved: removed master_heartbeat_flags from PR #71158.
 }
 
 struct TOlapTableIndex {
