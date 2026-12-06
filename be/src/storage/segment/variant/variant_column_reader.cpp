@@ -40,6 +40,7 @@
 #include "exec/common/variant_util.h"
 #include "io/fs/file_reader.h"
 #include "runtime/descriptors.h"
+#include "runtime/runtime_profile.h"
 #include "storage/key_coder.h"
 #include "storage/olap_common.h"
 #include "storage/segment/column_meta_accessor.h"
@@ -186,6 +187,21 @@ private:
 };
 
 } // namespace
+
+Status BinaryColumnCache::seek_to_ordinal(ordinal_t ord, OlapReaderStatistics& stats) {
+    if (state == State::SEEKED_NEXT_BATCHED && offset == ord) {
+        return Status::OK();
+    }
+    reset(State::SEEKED_NEXT_BATCHED);
+    // A cold seek can load the only pages needed by the next batch. Account for those
+    // pages here, after the shared-cache check so another path at the same ordinal adds no I/O.
+    SCOPED_RAW_TIMER(&stats.variant_scan_sparse_column_timer_ns);
+    const int64_t bytes_before = stats.uncompressed_bytes_read;
+    RETURN_IF_ERROR(binary_column_iterator->seek_to_ordinal(ord));
+    stats.variant_scan_sparse_column_bytes += stats.uncompressed_bytes_read - bytes_before;
+    offset = ord;
+    return Status::OK();
+}
 
 const SubcolumnColumnMetaInfo::Node* VariantColumnReader::get_subcolumn_meta_by_path(
         const PathInData& relative_path) const {

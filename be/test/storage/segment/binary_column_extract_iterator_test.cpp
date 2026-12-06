@@ -56,8 +56,9 @@ struct SparseReadCounters {
 
 class FixedSparseIterator final : public ColumnIterator {
 public:
-    FixedSparseIterator(MutableColumnPtr source, std::shared_ptr<SparseReadCounters> counters)
-            : _source(std::move(source)), _counters(std::move(counters)) {}
+    FixedSparseIterator(MutableColumnPtr source, std::shared_ptr<SparseReadCounters> counters,
+                        int64_t seek_bytes = 0)
+            : _source(std::move(source)), _counters(std::move(counters)), _seek_bytes(seek_bytes) {}
 
     Status init(const ColumnIteratorOptions& opts) override {
         ++_counters->init;
@@ -66,6 +67,9 @@ public:
 
     Status seek_to_ordinal(ordinal_t ord) override {
         ++_counters->seek;
+        if (_seek_bytes != 0) {
+            _opts.stats->uncompressed_bytes_read += _seek_bytes;
+        }
         _ordinal = ord;
         return Status::OK();
     }
@@ -106,6 +110,7 @@ public:
 private:
     MutableColumnPtr _source;
     std::shared_ptr<SparseReadCounters> _counters;
+    int64_t _seek_bytes;
     ordinal_t _ordinal = 0;
 };
 
@@ -224,9 +229,10 @@ TEST(BinaryColumnExtractIteratorV2Test, RejectsNonV2Destination) {
 }
 
 TEST(BinaryColumnExtractIteratorV2Test, SharedCacheProducesTypedAndEncodedResults) {
+    constexpr int64_t seek_bytes = 4096;
     auto counters = std::make_shared<SparseReadCounters>();
     auto cache = std::make_shared<BinaryColumnCache>(
-            std::make_unique<FixedSparseIterator>(make_sparse_input(), counters),
+            std::make_unique<FixedSparseIterator>(make_sparse_input(), counters, seek_bytes),
             variant_util::create_variant_binary_column());
     OlapReaderStatistics stats;
     StorageReadOptions read_options(stats);
@@ -238,7 +244,11 @@ TEST(BinaryColumnExtractIteratorV2Test, SharedCacheProducesTypedAndEncodedResult
     ASSERT_TRUE(extract_a->init(iterator_options).ok());
     ASSERT_TRUE(extract_b->init(iterator_options).ok());
     ASSERT_TRUE(extract_a->seek_to_ordinal(0).ok());
+    const auto first_seek_time = stats.variant_scan_sparse_column_timer_ns;
+    EXPECT_GT(first_seek_time, 0);
+    EXPECT_EQ(stats.variant_scan_sparse_column_bytes, seek_bytes);
     ASSERT_TRUE(extract_b->seek_to_ordinal(0).ok());
+    EXPECT_EQ(stats.variant_scan_sparse_column_timer_ns, first_seek_time);
 
     auto a = make_v2_destination();
     size_t rows = 3;
@@ -272,6 +282,8 @@ TEST(BinaryColumnExtractIteratorV2Test, SharedCacheProducesTypedAndEncodedResult
     EXPECT_EQ(counters->init, 1);
     EXPECT_EQ(counters->seek, 1);
     EXPECT_EQ(counters->next_batch, 1);
+    EXPECT_EQ(stats.uncompressed_bytes_read, seek_bytes);
+    EXPECT_EQ(stats.variant_scan_sparse_column_bytes, seek_bytes);
 }
 
 TEST(BinaryColumnExtractIteratorV2Test, PhysicalAndEncodedNullUseVersionNativeSemantics) {
