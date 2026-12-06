@@ -281,10 +281,11 @@ public enum ConnectorCapability {
      */
     SUPPORTS_SORT_ORDER,
     /**
-     * Indicates the connector accepts {@code VARBINARY} columns, top-level or nested, in {@code CREATE TABLE}.
+     * Indicates the connector accepts {@code VARBINARY} nested in complex types in {@code CREATE TABLE}.
      *
-     * <p>fe-core rejects VARBINARY for every other target, because OLAP tables cannot store it. The connector
-     * owns the type mapping.</p>
+     * <p>fe-core rejects nested VARBINARY for every other target. Top-level VARBINARY is rejected only for
+     * OLAP tables, which cannot store it; other connectors validate it themselves. The connector owns the
+     * type mapping.</p>
      *
      * <p><b>Scope: catalog-wide only.</b> Like {@link #SUPPORTS_SORT_ORDER}, the table does not exist yet.</p>
      */

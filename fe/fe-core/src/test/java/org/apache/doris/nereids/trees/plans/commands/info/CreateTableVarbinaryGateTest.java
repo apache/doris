@@ -82,12 +82,11 @@ public class CreateTableVarbinaryGateTest extends TestWithFeService {
     }
 
     @Test
-    public void nonDeclaringCatalogKeepsTheOldErrors() {
+    public void nonDeclaringCatalogRejectsOnlyNestedVarbinary() {
         declares.set(false);
         try {
-            AnalysisException top = Assertions.assertThrows(AnalysisException.class,
-                    () -> validate("create table plugin_ctl.db1.t (id int, b varbinary)"));
-            Assertions.assertTrue(top.getMessage().contains(OLD_ERROR), top.getMessage());
+            // top-level VARBINARY on an external catalog is left to its connector
+            Assertions.assertDoesNotThrow(() -> validate("create table plugin_ctl.db1.t (id int, b varbinary)"));
             AnalysisException nested = Assertions.assertThrows(AnalysisException.class,
                     () -> validate("create table plugin_ctl.db1.t (id int, b array<varbinary>)"));
             Assertions.assertTrue(nested.getMessage().contains("unsupported sub-type"), nested.getMessage());
