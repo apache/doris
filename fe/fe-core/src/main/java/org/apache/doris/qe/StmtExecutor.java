@@ -551,6 +551,12 @@ public class StmtExecutor {
                 && (!Env.getCurrentEnv().canRead() || debugForwardAllQueries()
                         || Config.force_forward_all_queries
                         || context.getSessionVariable().isForceForwardAllQueries())) {
+            // Query EXPLAIN is a local diagnostic on a readable Flight follower:
+            // the master proxies MySQL query packets, which Flight cannot replay.
+            if (!isQuery() && Env.getCurrentEnv().canRead()
+                    && !context.getProtocolAdapter().canReplayForwardedQueryResult()) {
+                return false;
+            }
             return true;
         }
 

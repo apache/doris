@@ -27,6 +27,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.MysqlProto;
@@ -195,6 +196,38 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
             }
             Assertions.assertTrue(forwarded.hasForwardedToMaster());
         } finally {
+            Deencapsulation.setField(env, "feType", originalFeType);
+            canRead.set(originalCanRead);
+            Config.force_forward_all_queries = originalForceForward;
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
+    public void testQueryExplainRunsLocallyOnReadableFlightFollower() throws Exception {
+        Env env = Env.getCurrentEnv();
+        FrontendNodeType originalFeType = env.getFeType();
+        AtomicBoolean canRead = Deencapsulation.getField(env, "canRead");
+        boolean originalCanRead = canRead.get();
+        boolean originalForceForward = Config.force_forward_all_queries;
+        Deencapsulation.setField(env, "feType", FrontendNodeType.FOLLOWER);
+        canRead.set(true);
+        Config.force_forward_all_queries = false;
+        ConnectContext flight = flightContext();
+        flight.getSessionVariable().forceForwardAllQueries = true;
+        flight.getSessionVariable().setEnableSpmRewrite(false);
+        try (FlightSqlConnectProcessor processor = new FlightSqlConnectProcessor(flight)) {
+            processor.handleQuery("EXPLAIN SELECT 1");
+            Assertions.assertNotEquals(MysqlStateType.ERR, flight.getState().getStateType(),
+                    flight.getState().getErrorMessage());
+            Assertions.assertTrue(flight.isReturnResultFromLocal());
+            var result = flight.getFlightSqlChannel().getResult(DebugUtil.printId(flight.queryId()));
+            Assertions.assertNotNull(result);
+            Assertions.assertTrue(result.getVectorSchemaRoot().getRowCount() > 0);
+            Assertions.assertTrue(result.getVectorSchemaRoot().getSchema().getFields().get(0).getName()
+                    .contains("Explain String"));
+        } finally {
+            flight.getFlightSqlChannel().close();
             Deencapsulation.setField(env, "feType", originalFeType);
             canRead.set(originalCanRead);
             Config.force_forward_all_queries = originalForceForward;

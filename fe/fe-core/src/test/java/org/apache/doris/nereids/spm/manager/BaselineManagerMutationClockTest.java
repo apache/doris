@@ -99,6 +99,8 @@ public class BaselineManagerMutationClockTest {
         private boolean hideNextOpen;
         private int invisibleProbes;
         private Runnable visibilityProbeHook;
+        private RuntimeException slotFailure;
+        private RuntimeException appendFailure;
 
         void seedOpenWindow(long lastId, long tick) {
             rows.add(new ClockRow(lastId, tick, tick, System.currentTimeMillis(), FOREIGN_OWNER));
@@ -122,6 +124,9 @@ public class BaselineManagerMutationClockTest {
 
         @Override
         public long[] slotState() {
+            if (slotFailure != null) {
+                throw slotFailure;
+            }
             long maxId = 0;
             long maxTick = 0;
             for (ClockRow row : rows) {
@@ -149,6 +154,9 @@ public class BaselineManagerMutationClockTest {
 
         @Override
         public void append(long lastId, long tick, long pending, String owner) {
+            if (pending != 0 && appendFailure != null) {
+                throw appendFailure;
+            }
             ClockRow row = new ClockRow(lastId, tick, pending, System.currentTimeMillis(), owner);
             if (pending != 0 && hideNextOpen) {
                 hideNextOpen = false;
@@ -516,8 +524,9 @@ public class BaselineManagerMutationClockTest {
         }
     }
 
-    @Test
-    public void testFailedSameStatusRetryRetainsEarlierCommittedFence() {
+    @ParameterizedTest
+    @ValueSource(strings = {"visibility", "slot", "append"})
+    public void testFailedSameStatusRetryRetainsEarlierCommittedFence(String phase) {
         manager = newManager();
         BaselineManagerTestAccess.clear(manager);
         MutationClockSimulator clock = new MutationClockSimulator();
@@ -540,13 +549,26 @@ public class BaselineManagerMutationClockTest {
             clock.rows.replaceAll(row -> new MutationClockSimulator.ClockRow(row.watermark(), row.tick(),
                     row.pending(), System.currentTimeMillis() - OPEN_WINDOW_MAX_AGE_MILLIS - 1000, row.owner()));
             doubles.byIdReader = ignored -> List.of(old);
-            clock.makeWindowsInvisible(100);
+            String expectedError;
+            if ("slot".equals(phase)) {
+                clock.slotFailure = new IllegalStateException("slot read failed");
+                expectedError = "slot read failed";
+            } else if ("append".equals(phase)) {
+                clock.appendFailure = new IllegalStateException("marker append failed");
+                expectedError = "marker append failed";
+            } else {
+                clock.makeWindowsInvisible(100);
+                expectedError = "not READABLE";
+            }
             int dispatched = store.operations.size();
             RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
                     () -> manager.updateStatus(id, BaselineStatus.DISABLED));
-            Assertions.assertTrue(failure.getMessage().contains("not READABLE"), failure.getMessage());
+            Assertions.assertTrue(failure.getMessage().contains(expectedError), failure.getMessage());
+            clock.slotFailure = null;
+            clock.appendFailure = null;
             Assertions.assertEquals(dispatched, store.operations.size(), "retry never dispatched a row write");
-            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+            Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id),
+                    "a pre-dispatch failure must retain the earlier committed fence");
 
             manager.applyRefreshedBaselines(Map.of(id, old));
             Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));

@@ -30,6 +30,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -42,6 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * The matching-path row cache (round-59 refactor):
@@ -348,6 +350,76 @@ public class BaselineManagerCacheTest {
             manager.refreshFromInternalTable();
             Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L).size());
         }
+    }
+
+    @Test
+    public void testCloudMismatchDuringSnapshotMergeRemainsSuspended() throws Exception {
+        enableCloudFixture();
+        AtomicLong version = new AtomicLong(1);
+        store.cloudVersionReader = () -> Map.of(1L, version.get(), 2L, 1L, 3L, 1L);
+        BaselinePlan hot = cloudRow(101L, "hot", 11L, BaselineStatus.ENABLED);
+        BaselinePlan cold = cloudRow(102L, "cold", 12L, BaselineStatus.ENABLED);
+        store.snapshotReader = () -> Map.of(101L, hot, 102L, cold);
+        store.byHashReader = hash -> List.of(hot);
+        BaselineManagerTestAccess.prepareLoad(manager);
+        manager.loadFromInternalTable();
+        Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L).size());
+
+        CountDownLatch readStarted = new CountDownLatch(1);
+        CountDownLatch finishRead = new CountDownLatch(1);
+        store.byHashReader = hash -> {
+            readStarted.countDown();
+            awaitLatch(finishRead);
+            return List.of(cold);
+        };
+        FutureTask<List<BaselinePlan>> lookup = new FutureTask<>(
+                () -> manager.findCandidateBaselines("cold", 12L, System.currentTimeMillis() + 10000));
+        Thread reader = new Thread(lookup, "spm-cloud-mismatch-during-merge");
+        reader.start();
+
+        CountDownLatch merging = new CountDownLatch(1);
+        CountDownLatch finishMerge = new CountDownLatch(1);
+        ReentrantReadWriteLock.WriteLock writeLock = BaselineManagerTestAccess.stateWriteLock(manager);
+        BaselinePlan delayed = Mockito.spy(hot.copyPersistedScalars());
+        AtomicBoolean first = new AtomicBoolean(true);
+        Mockito.doAnswer(invocation -> {
+            if (writeLock.isHeldByCurrentThread() && first.compareAndSet(true, false)) {
+                // This getter runs in applyRefreshedBaselinesLocked, after final version validation.
+                merging.countDown();
+                awaitLatch(finishMerge);
+            }
+            return invocation.callRealMethod();
+        }).when(delayed).getBindSqlHash();
+        long oldVersion = manager.getStateVersion();
+        FutureTask<Boolean> publish = new FutureTask<>(() ->
+                manager.applyRefreshedSnapshotIfUnchanged(oldVersion, Map.of(101L, delayed, 102L, cold)));
+        Thread publisher = new Thread(publish, "spm-cloud-old-publication");
+        try {
+            Assertions.assertTrue(readStarted.await(5, TimeUnit.SECONDS));
+            publisher.start();
+            Assertions.assertTrue(merging.await(5, TimeUnit.SECONDS));
+            version.incrementAndGet();
+            finishRead.countDown();
+            Assertions.assertTrue(lookup.get(2, TimeUnit.SECONDS).isEmpty());
+            Assertions.assertFalse(manager.hasBaselines());
+            finishMerge.countDown();
+            Assertions.assertTrue(publish.get(5, TimeUnit.SECONDS));
+            Assertions.assertFalse(manager.hasBaselines(), "publishing V1 must not erase the V2 suspension");
+            Assertions.assertTrue(manager.findCandidateBaselines("hot", 11L).isEmpty());
+        } finally {
+            finishRead.countDown();
+            finishMerge.countDown();
+            reader.join(10000);
+            publisher.join(10000);
+        }
+        BaselinePlan disabled = hot.copyPersistedScalars();
+        disabled.setStatus(BaselineStatus.DISABLED);
+        store.snapshotReader = () -> Map.of(101L, disabled, 102L, cold);
+        store.byHashReader = hash -> hash == 11L ? List.of(disabled) : List.of(cold);
+        manager.refreshFromInternalTable();
+        Assertions.assertTrue(manager.hasBaselines());
+        Assertions.assertTrue(manager.findCandidateBaselines("hot", 11L).isEmpty());
+        Assertions.assertEquals(1, manager.findCandidateBaselines("cold", 12L).size());
     }
 
     @Test

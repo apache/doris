@@ -2754,6 +2754,20 @@ public final class SPMPlanTreeSupport {
         if (bind.children().isEmpty() || bind.getExpressions().isEmpty()) {
             return true;
         }
+        // GROUP BY resolves names in the aggregate's own output list as well as its input.
+        // Only grouping references consume these labels; other output expressions may vary.
+        if (bind instanceof LogicalAggregate || bind instanceof LogicalRepeat) {
+            Set<List<String>> ownChanged = new HashSet<>();
+            collectChangedDerivedNames(outputItemsOf(bind), outputItemsOf(user), null, null, ownChanged);
+            if (!ownChanged.isEmpty()) {
+                Set<List<String>> groupingReferences = new HashSet<>();
+                collectGroupingReferences(bind, groupingReferences);
+                collectGroupingReferences(user, groupingReferences);
+                if (!Collections.disjoint(ownChanged, groupingReferences)) {
+                    return false;
+                }
+            }
+        }
         Set<List<String>> changedNames = new HashSet<>();
         for (int i = 0; i < bind.children().size(); i++) {
             collectChangedDerivedOutputNames(bind.child(i), user.child(i), null, null, changedNames,
@@ -2770,6 +2784,20 @@ public final class SPMPlanTreeSupport {
             collectOutputReferences(expression, referenced);
         }
         return Collections.disjoint(changedNames, referenced);
+    }
+
+    private static void collectGroupingReferences(Plan aggregate, Set<List<String>> references) {
+        if (aggregate instanceof LogicalAggregate) {
+            for (Expression key : ((LogicalAggregate<?>) aggregate).getGroupByExpressions()) {
+                collectOutputReferences(key, references);
+            }
+        } else {
+            for (List<Expression> set : ((LogicalRepeat<?>) aggregate).getGroupingSets()) {
+                for (Expression key : set) {
+                    collectOutputReferences(key, references);
+                }
+            }
+        }
     }
 
     /**

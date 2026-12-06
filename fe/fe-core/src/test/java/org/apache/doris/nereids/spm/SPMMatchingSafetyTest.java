@@ -1642,6 +1642,23 @@ public class SPMMatchingSafetyTest {
     }
 
     @Test
+    public void testGroupingConsumesOwnDerivedOutputLabel() throws Exception {
+        for (String groupBy : List.of("GROUP BY `k + 1`", "GROUP BY GROUPING SETS ((`k + 1`),())")) {
+            String bind = "SELECT n FROM (SELECT k + 1, COUNT(*) AS n FROM t INDEX t " + groupBy + ") s";
+            String variant = bind.replace("SELECT k + 1,", "SELECT k + 2,");
+            Assertions.assertTrue(matchesParameterized(bind, bind), bind);
+            Assertions.assertFalse(matchesParameterized(bind, variant), variant);
+
+            String stable = bind.replace("SELECT k + 1,", "SELECT k + 1 AS x,").replace("`k + 1`", "x");
+            Assertions.assertTrue(matchesParameterized(stable, stable.replace("SELECT k + 1 AS x",
+                    "SELECT k + 2 AS x")), stable);
+            String inputKey = bind.replace("`k + 1`", "k");
+            Assertions.assertTrue(matchesParameterized(inputKey,
+                    inputKey.replace("SELECT k + 1,", "SELECT k + 2,")), inputKey);
+        }
+    }
+
+    @Test
     public void testRawStarCannotExposeCapturedDerivedLabel() {
         String bind = "SELECT s.* FROM (SELECT id, k + 1 FROM t INDEX t) s";
         String caller = bind.replace("k + 1", "k + 2");

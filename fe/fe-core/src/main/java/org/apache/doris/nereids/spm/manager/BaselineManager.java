@@ -3317,11 +3317,11 @@ public class BaselineManager {
             // its way therefore accepted a no-op success that this row could reverse. The id
             // is unresolved from the moment the statement may commit; the outcome below
             // replaces / removes the entry.
+            assertLeaderForWrite();
             boolean insertWritten;
             PendingMutationFence dispatchFence = null;
             PendingMutationFence priorFence = null;
             try {
-                assertLeaderForWrite();
                 // FENCE FROM DISPATCH: the statement may commit from the moment it is sent,
                 // but the PROCESS-LOCAL fence used to be recorded only when it FAILED. A
                 // successor ALTER that read a MATCHING status while this write was still on
@@ -4246,6 +4246,7 @@ public class BaselineManager {
             advanceStoreGeneration();
             long epochAtRead = invalidationEpoch;
             syncJournalWithMaster(ConnectContext.get());
+            final long versionAtRead = storeEpoch.get().version;
             final Map<Long, BaselinePlan> snapshot;
             try {
                 snapshot = readPersistedSnapshot(epochAtRead);
@@ -4256,7 +4257,7 @@ public class BaselineManager {
             }
             // Publish the confirmed read even on a cold cache. The background load can need
             // writerLock to settle DROP fences, so do not wait for its load slot here.
-            return sortedRows(applyRefreshedBaselines(snapshot, true, epochAtRead).values());
+            return sortedRows(applyRefreshedBaselines(snapshot, true, epochAtRead, versionAtRead).values());
         }
     }
 
@@ -4376,8 +4377,11 @@ public class BaselineManager {
         storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation, epoch.version + 1, epoch.suspended));
     }
 
-    private void publishStoreSnapshot() {
-        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation + 1, epoch.version + 1, false));
+    private void publishStoreSnapshot(long versionAtRead) {
+        // A foreground mismatch may suspend replay after the final validation and
+        // while the snapshot is being merged. An older snapshot cannot clear it.
+        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation + 1, epoch.version + 1,
+                epoch.suspended && epoch.version != versionAtRead));
     }
 
     private void suspendCloudReplay(long generationAtRead) {
@@ -4530,7 +4534,7 @@ public class BaselineManager {
                                 + " snapshot was being read (will retry against the current table)");
                         return null;
                     }
-                    Map<Long, BaselinePlan> visible = publishLoadedSnapshot(snapshot, settledFences);
+                    Map<Long, BaselinePlan> visible = publishLoadedSnapshot(snapshot, settledFences, versionAtRead);
                     loaded = true;
                     return visible;
                 } finally {
@@ -4670,7 +4674,8 @@ public class BaselineManager {
      * fence settlement / tombstone filter / duplicate collapse / id watermark above need
      * the scalars only.
      */
-    private Map<Long, BaselinePlan> publishLoadedSnapshot(Map<Long, BaselinePlan> loadedPlans, Set<Long> fenced) {
+    private Map<Long, BaselinePlan> publishLoadedSnapshot(Map<Long, BaselinePlan> loadedPlans, Set<Long> fenced,
+            long versionAtRead) {
         // Pending mutation fences mask contradicting rows here as well: a
         // reload after an invalidation must not republish a row whose dropped / disabled
         // outcome is still owed.
@@ -4701,7 +4706,7 @@ public class BaselineManager {
         if (maxId >= idGenerator.get()) {
             idGenerator.set(maxId + 1);
         }
-        publishStoreSnapshot();
+        publishStoreSnapshot(versionAtRead);
         LOG.info("SPM loaded {} baselines from internal table", loadedPlans.size());
         return loadedPlans;
     }
@@ -5224,14 +5229,29 @@ public class BaselineManager {
             // outcome is confirmed with bounded re-reads. Publish the accepted snapshot
             // directly even on a cold cache, since a background load can need writerLock.
             for (int attempt = 0; ; attempt++) {
-                final Map<Long, BaselinePlan> snapshot;
-                final boolean terminalDrop;
+                final long versionAtRead = storeEpoch.get().version;
                 try {
-                    snapshot = readPersistedSnapshot(epochAtRead);
-                    terminalDrop = expected != null && expected.getStatus() != null
+                    Map<Long, BaselinePlan> snapshot = readPersistedSnapshot(epochAtRead);
+                    boolean terminalDrop = expected != null && expected.getStatus() != null
                             && !snapshot.containsKey(expected.getId())
                             && readDroppedIdentitiesDurable(Set.of(expected.getId()))
                                     .contains(droppedIdKey(expected.getId()));
+                    if (expected == null || expected.isSatisfiedBy(snapshot) || terminalDrop) {
+                        // Resolve fences against the actual snapshot, not the order in which
+                        // forwarded callbacks arrived. A newer committed write may still be invisible.
+                        // Merge a confirmed DROP as an absence expectation too: that terminal
+                        // outcome supersedes any older status fence, which cannot be satisfied
+                        // by an absent row on its own.
+                        if (expected != null && pendingMutationFences.containsKey(expected.getId())) {
+                            if (terminalDrop) {
+                                recordConfirmedMutationFence(expected.getId(), null, 0L);
+                            } else {
+                                recordForwardedDdlFence(expected);
+                            }
+                        }
+                        applyRefreshedBaselines(snapshot, true, epochAtRead, versionAtRead);
+                        return;
+                    }
                 } catch (Throwable t) {
                     // Never pretend the local cache reflects the committed DDL: fence the
                     // (possibly pre-DDL) published rows out and surface a retryable failure.
@@ -5239,22 +5259,6 @@ public class BaselineManager {
                     invalidatePublishedStore();
                     throw new IllegalStateException("SPM baseline cache cannot be confirmed after"
                             + " the forwarded DDL (please retry later): " + t.getMessage(), t);
-                }
-                if (expected == null || expected.isSatisfiedBy(snapshot) || terminalDrop) {
-                    // Resolve fences against the actual snapshot, not the order in which
-                    // forwarded callbacks arrived. A newer committed write may still be invisible.
-                    // Merge a confirmed DROP as an absence expectation too: that terminal
-                    // outcome supersedes any older status fence, which cannot be satisfied
-                    // by an absent row on its own.
-                    if (expected != null && pendingMutationFences.containsKey(expected.getId())) {
-                        if (terminalDrop) {
-                            recordConfirmedMutationFence(expected.getId(), null, 0L);
-                        } else {
-                            recordForwardedDdlFence(expected);
-                        }
-                    }
-                    applyRefreshedBaselines(snapshot, true, epochAtRead);
-                    return;
                 }
                 if (attempt >= FORWARDED_DDL_CONFIRM_ATTEMPTS) {
                     // The committed DDL's outcome never became visible. Publishing this
@@ -5328,7 +5332,7 @@ public class BaselineManager {
                 if (storeEpoch.get().version != versionAtRead) {
                     return false;
                 }
-                applyRefreshedBaselinesLocked(persisted, fenced);
+                applyRefreshedBaselinesLocked(persisted, fenced, versionAtRead);
                 return true;
             } finally {
                 stateLock.writeLock().unlock();
@@ -5366,13 +5370,13 @@ public class BaselineManager {
      */
     public Map<Long, BaselinePlan> applyRefreshedBaselines(Map<Long, BaselinePlan> persisted) {
         synchronized (writerLock) {
-            return applyRefreshedBaselines(persisted, false, invalidationEpoch);
+            return applyRefreshedBaselines(persisted, false, invalidationEpoch, storeEpoch.get().version);
         }
     }
 
     /** A confirmed management snapshot can also initialize the store while a background load is pending. */
     private Map<Long, BaselinePlan> applyRefreshedBaselines(Map<Long, BaselinePlan> persisted, boolean initialize,
-            long epochAtRead) {
+            long epochAtRead, long versionAtRead) {
         checkSnapshotEpoch(epochAtRead);
         // Converge the same-key twins outside the lock (the repair I/O must not run under
         // the state lock; see collapseDuplicateKeyRows), then settle the fence obligations
@@ -5387,11 +5391,11 @@ public class BaselineManager {
                 throw new IllegalStateException("SPM baseline snapshot was superseded; please retry later");
             }
             if (initialize && !loaded) {
-                Map<Long, BaselinePlan> visible = publishLoadedSnapshot(persisted, fenced);
+                Map<Long, BaselinePlan> visible = publishLoadedSnapshot(persisted, fenced, versionAtRead);
                 loaded = true;
                 return visible;
             }
-            return applyRefreshedBaselinesLocked(persisted, fenced);
+            return applyRefreshedBaselinesLocked(persisted, fenced, versionAtRead);
         } finally {
             stateLock.writeLock().unlock();
         }
@@ -5558,7 +5562,7 @@ public class BaselineManager {
 
     /** Applies a snapshot; the caller must hold the write lock (see refreshFromInternalTable). */
     private Map<Long, BaselinePlan> applyRefreshedBaselinesLocked(Map<Long, BaselinePlan> persisted,
-            Set<Long> fenced) {
+            Set<Long> fenced, long versionAtRead) {
         // Never merge two rows of one key into the cache (see collapseDuplicateKeyRows;
         // the durable repair ran before the lock).
         Map<Long, BaselinePlan> visible = visibleSnapshotRows(persisted, fenced);
@@ -5596,7 +5600,7 @@ public class BaselineManager {
         if (maxId >= idGenerator.get()) {
             idGenerator.set(maxId + 1);
         }
-        publishStoreSnapshot();
+        publishStoreSnapshot(versionAtRead);
         if (added > 0 || removed > 0 || !applied.changedHashes.isEmpty()) {
             LOG.info("SPM baseline refresh applied: added={}, removed={}, changedHashes={},"
                     + " cacheRowsChanged={}, knownHashes={}", added, removed,
@@ -6325,6 +6329,10 @@ public class BaselineManager {
     private static final class MutationWindowUnavailableException extends RuntimeException {
         MutationWindowUnavailableException(String message) {
             super(message);
+        }
+
+        MutationWindowUnavailableException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 
@@ -8822,7 +8830,17 @@ public class BaselineManager {
         }
         // open the mutation window BEFORE the status statement and close it after (see
         // beginRowMutation): a snapshot read that overlaps the flip must retry
-        long mutation = beginRowMutation();
+        final long mutation;
+        try {
+            mutation = beginRowMutation();
+        } catch (MutationWindowUnavailableException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // Even if the window marker may have committed, the status INSERT
+            // cannot have been dispatched. Restore the prior local fence.
+            throw new MutationWindowUnavailableException("SPM cannot open status mutation window: "
+                    + e.getMessage(), e);
+        }
         boolean windowHeld = false;
         try {
             try {

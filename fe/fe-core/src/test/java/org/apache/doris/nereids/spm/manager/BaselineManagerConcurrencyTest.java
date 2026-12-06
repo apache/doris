@@ -4983,6 +4983,58 @@ public class BaselineManagerConcurrencyTest {
         }
     }
 
+    @Test
+    public void testConfirmedForwardedApplyFailureFencesCommittedAlter() {
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        doubles.durableOverride = true;
+        BaselinePlan a = withId(baseline("apply-failure-a", "select 1"), 7L);
+        a.setUpdateTime(1000L);
+        BaselinePlan b = withId(baseline("apply-failure-b", "select 2"), 8L);
+        b.setUpdateTime(1000L);
+        BaselinePlan disabled = a.copyPersistedScalars();
+        disabled.setStatus(BaselineStatus.DISABLED);
+        disabled.setUpdateTime(2000L);
+        doubles.snapshotReader = () -> Map.of(7L, a, 8L, b);
+        try {
+            gateway.forwardedDdlSync = () -> {
+                throw new IllegalStateException("journal sync failed");
+            };
+            Assertions.assertThrows(IllegalStateException.class, () -> manager.refreshAfterForwardedDdl(null,
+                    BaselineManager.ForwardedDdlExpectation.status(8L, BaselineStatus.DISABLED, 2000L)));
+            gateway.forwardedDdlSync = null;
+            manager.loadFromInternalTable();
+            Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, 8L));
+            Assertions.assertEquals(1, manager.findCandidateBaselines(a.getBindSqlDigest(), a.getBindSqlHash()).size());
+
+            // A is confirmed by the read; B's missing-row tombstone query fails only in apply.
+            doubles.snapshotReader = () -> Map.of(7L, disabled);
+            doubles.droppedIdentityReader = ids -> {
+                if (ids.contains(8L)) {
+                    throw new IllegalStateException("drop marker read failed");
+                }
+                return Set.of();
+            };
+            IllegalStateException failure = Assertions.assertThrows(IllegalStateException.class,
+                    () -> manager.refreshAfterForwardedDdl(null,
+                            BaselineManager.ForwardedDdlExpectation.status(7L, BaselineStatus.DISABLED, 2000L)));
+            Assertions.assertTrue(failure.getMessage().contains("drop marker read failed"), failure.getMessage());
+            Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, 7L));
+            Assertions.assertTrue(manager.findCandidateBaselines(a.getBindSqlDigest(), a.getBindSqlHash()).isEmpty());
+
+            // Even a later read of the old row must not republish A as enabled.
+            doubles.droppedIdentityReader = ids -> Set.of("8||0");
+            doubles.snapshotReader = () -> Map.of(7L, a);
+            manager.loadFromInternalTable();
+            Assertions.assertTrue(manager.findCandidateBaselines(a.getBindSqlDigest(), a.getBindSqlHash()).isEmpty());
+        } finally {
+            gateway.forwardedDdlSync = null;
+            doubles.snapshotReader = null;
+            doubles.droppedIdentityReader = null;
+            BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
     // ==================== comment 1: the mutation window is observable ====================
 
     /**

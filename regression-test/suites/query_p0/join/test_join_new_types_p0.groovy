@@ -137,4 +137,30 @@ suite("test_join_new_types_p0", "p0") {
                 MARK_SLOT m
         ORDER BY a NULLS LAST, b
     """
+
+    // A WHERE predicate on the build side must not turn a nonempty build into
+    // an empty one that manufactures a false mark row.
+    sql "SET enable_spm_rewrite=false"
+    sql "DROP TABLE IF EXISTS t_mark_where_l"
+    sql "DROP TABLE IF EXISTS t_mark_where_r"
+    sql """CREATE TABLE t_mark_where_l(a INT) DUPLICATE KEY(a)
+        DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql """CREATE TABLE t_mark_where_r(c INT) DUPLICATE KEY(c)
+        DISTRIBUTED BY HASH(c) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql "INSERT INTO t_mark_where_l VALUES(1)"
+    sql "INSERT INTO t_mark_where_r VALUES(-1)"
+    order_qt_cross_mark_where_empty """
+        SELECT l.a, IFNULL(m,FALSE) FROM t_mark_where_l l
+            CROSS MARK JOIN t_mark_where_r r MARK_SLOT m WHERE r.c > 0
+    """
+    order_qt_cross_mark_where_pass """
+        SELECT l.a, IFNULL(m,FALSE) FROM t_mark_where_l l
+            CROSS MARK JOIN t_mark_where_r r MARK_SLOT m WHERE r.c < 0
+    """
+    // The null-extended row from an originally empty build still participates in WHERE.
+    order_qt_cross_mark_where_null """
+        SELECT l.a, IFNULL(m,FALSE) FROM t_mark_where_l l
+            CROSS MARK JOIN (SELECT * FROM t_mark_where_r WHERE c > 0) r MARK_SLOT m
+        WHERE r.c IS NULL
+    """
 }

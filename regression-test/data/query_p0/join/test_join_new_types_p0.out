@@ -56,3 +56,11 @@
 2	20	false
 3	30	false
 
+-- !cross_mark_where_empty --
+
+-- !cross_mark_where_pass --
+1	true
+
+-- !cross_mark_where_null --
+1	false
+

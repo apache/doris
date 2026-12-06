@@ -22,12 +22,14 @@ import org.apache.doris.nereids.spm.BaselineStatus;
 import org.apache.doris.qe.ConnectContext;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -223,6 +225,7 @@ public final class BaselineTestDoubles {
         public java.util.function.BiFunction<Long, Integer, List<BaselinePlan>>
                 byHashTimedReader;
         public Supplier<Map<Long, BaselinePlan>> snapshotReader;
+        public Function<Collection<Long>, Set<String>> droppedIdentityReader;
         public Supplier<Map<Long, Long>> cloudVersionReader;
         public LongFunction<Map<Long, Long>> cloudVersionTimedReader;
         public boolean snapshotUsesDurableHashReads;
@@ -514,6 +517,9 @@ public final class BaselineTestDoubles {
 
         @Override
         public Set<String> readDroppedIdentities(java.util.Collection<Long> ids) {
+            if (droppedIdentityReader != null) {
+                return droppedIdentityReader.apply(ids);
+            }
             return idAllocatorStore == null ? Set.of()
                     : new HashSet<>(idAllocatorStore.droppedMarkers());
         }
