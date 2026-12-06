@@ -482,6 +482,8 @@ private:
     // Identity selector for the dense short-circuit evaluation; the survivors are mapped
     // back onto _sel_rowid_idx so downstream stages keep the original row positions.
     std::vector<uint16_t> _short_circuit_sel_idx;
+    // Original positions before DELETE compacts _sel_rowid_idx, reused across batches.
+    std::vector<uint16_t> _pre_delete_sel_rowid_idx;
 
     // Rows already produced by this iterator. Used together with
     // _opts.read_limit to compute the remaining per-batch budget.

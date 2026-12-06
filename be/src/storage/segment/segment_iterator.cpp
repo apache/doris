@@ -3439,25 +3439,26 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
             // step 3: evaluate delete condition after every short-circuit predicate has
             // shrunken the selector, so a highly selective deferred predicate reduces the
             // rows the delete condition has to inspect.
-            if (_selected_size > 0 && !_short_circuit_ordinals.empty() &&
-                _opts.delete_condition_predicates->num_of_column_predicate() > 0) {
-                // The delete condition compacts _sel_rowid_idx in place; compact the dense
-                // selector in lockstep so the deferred columns stay aligned with it.
-                std::vector<uint16_t> sel_rowid_idx_snapshot(
-                        _sel_rowid_idx.begin(), _sel_rowid_idx.begin() + _selected_size);
-                _selected_size =
-                        _evaluate_delete_condition(_sel_rowid_idx.data(), _selected_size);
+            const uint16_t size_before_delete = _selected_size;
+            const bool preserve_positions =
+                    size_before_delete > 0 && !_short_circuit_ordinals.empty() &&
+                    _opts.delete_condition_predicates->num_of_column_predicate() > 0;
+            if (preserve_positions) {
+                _pre_delete_sel_rowid_idx.assign(_sel_rowid_idx.begin(),
+                                                 _sel_rowid_idx.begin() + size_before_delete);
+            }
+            _selected_size = _evaluate_delete_condition(_sel_rowid_idx.data(), _selected_size);
+            // DELETE keeps a stable subsequence of the original selector. If every row survives,
+            // the two selectors are still aligned. Otherwise compact the dense selector too.
+            if (preserve_positions && _selected_size < size_before_delete) {
                 size_t snapshot_pos = 0;
                 for (uint16_t i = 0; i < _selected_size; ++i) {
-                    while (sel_rowid_idx_snapshot[snapshot_pos] != _sel_rowid_idx[i]) {
+                    while (_pre_delete_sel_rowid_idx[snapshot_pos] != _sel_rowid_idx[i]) {
                         ++snapshot_pos;
                     }
                     _short_circuit_sel_idx[i] = _short_circuit_sel_idx[snapshot_pos];
                     ++snapshot_pos;
                 }
-            } else {
-                _selected_size =
-                        _evaluate_delete_condition(_sel_rowid_idx.data(), _selected_size);
             }
 
             VLOG_DEBUG << fmt::format("After evaluate predicates, selected size: {} ",

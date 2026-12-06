@@ -502,6 +502,51 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, ShortCircuitOrderWithDeleteC
     EXPECT_EQ(predicate_on_delete_column->_predicate_input_rows_counter->value(), 8);
 }
 
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseSelectorAcrossDeleteBatches) {
+    StorageReadOptions options(_stats);
+    options.runtime_state = &_state;
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    options.block_row_max = kDenseSelectorBlockRows;
+    options.column_predicates = {
+            ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(37)),
+            NullPredicate::create_shared(1, "c1", false, TYPE_INT)};
+    options.delete_condition_predicates->add_column_predicate(
+            SingleColumnBlockPredicate::create_unique(
+                    ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
+                            2, "c2", Field::create_field<TYPE_INT>(1045))));
+    ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+    auto& iterator = assert_cast<SegmentIterator&>(*_reader);
+    auto block = _schema->create_read_block();
+
+    auto check_batch = [&](int32_t first_id, size_t expected_rows) {
+        ASSERT_TRUE(_reader->next_batch(&block).ok());
+        ASSERT_EQ(block.rows(), expected_rows);
+        const auto& ids = assert_cast<const ColumnInt32&>(*block.get_by_position(0).column);
+        const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        const auto& values = assert_cast<const ColumnInt32&>(nullable.get_nested_column());
+        size_t row = 0;
+        for (int32_t id = first_id; id < first_id + kDenseSelectorBlockRows; ++id) {
+            if (id % 8 == 0 || id == 37 || id == 45) {
+                continue;
+            }
+            EXPECT_EQ(ids.get_data()[row], id);
+            EXPECT_FALSE(nullable.is_null_at(row));
+            EXPECT_EQ(values.get_data()[row], id * 10);
+            ++row;
+        }
+        EXPECT_EQ(row, block.rows());
+    };
+
+    ASSERT_NO_FATAL_FAILURE(check_batch(0, 28));
+    EXPECT_EQ(_stats.rows_vec_del_cond_filtered, 0);
+    const auto* selector_storage = iterator._pre_delete_sel_rowid_idx.data();
+    ASSERT_FALSE(iterator._pre_delete_sel_rowid_idx.empty());
+    ASSERT_NO_FATAL_FAILURE(check_batch(32, 26));
+    EXPECT_EQ(_stats.rows_vec_del_cond_filtered, 1);
+    EXPECT_EQ(iterator._pre_delete_sel_rowid_idx.data(), selector_storage);
+}
+
 TEST_F(SegmentIteratorDenseSelectorIntegrationTest, EmptyBatchAdvancesRuntimeFilterSamplingViaScan) {
     StorageReadOptions options(_stats);
     options.runtime_state = &_state;
