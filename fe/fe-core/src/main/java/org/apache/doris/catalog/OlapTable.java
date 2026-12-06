@@ -868,6 +868,28 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return Status.OK;
     }
 
+    public boolean hasSameStorageSchema(OlapTable other) {
+        if (indexNameToId.size() != other.indexNameToId.size()
+                || getEnableUniqueKeyMergeOnWrite() != other.getEnableUniqueKeyMergeOnWrite()
+                || getInvertedIndexFileStorageFormat() != other.getInvertedIndexFileStorageFormat()) {
+            return false;
+        }
+        for (Map.Entry<String, Long> entry : indexNameToId.entrySet()) {
+            Long otherIdxId = other.indexNameToId.get(entry.getKey());
+            if (otherIdxId == null
+                    || !Lists.transform(getSchemaByIndexId(entry.getValue(), true), ColumnToThrift::toThrift).equals(
+                    Lists.transform(other.getSchemaByIndexId(otherIdxId, true), ColumnToThrift::toThrift))) {
+                return false;
+            }
+        }
+        List<Column> baseSchema = getBaseSchema(true);
+        List<Column> otherBaseSchema = other.getBaseSchema(true);
+        return getIndexes().stream().collect(Collectors.toMap(
+                        Index::getIndexName, idx -> IndexToThriftConvertor.toThrift(idx, baseSchema)))
+                .equals(other.getIndexes().stream().collect(Collectors.toMap(
+                        Index::getIndexName, idx -> IndexToThriftConvertor.toThrift(idx, otherBaseSchema))));
+    }
+
     /**
      * Set the related properties when is_being_synced properties is true.
      *

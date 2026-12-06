@@ -959,4 +959,52 @@ public class OlapTableTest {
             Config.restore_reset_index_id = origResetConfig;
         }
     }
+
+    @Test
+    public void testHasSameStorageSchema() {
+        OlapTable local = createStorageSchemaRestoreTable();
+        Assertions.assertTrue(local.hasSameStorageSchema(createStorageSchemaRestoreTable()));
+
+        // Comments never reach the storage layer.
+        OlapTable remote = createStorageSchemaRestoreTable();
+        remote.getBaseSchema(true).get(2).setComment("another comment");
+        remote.getIndexes().get(0).setComment("another comment");
+        Assertions.assertTrue(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.getBaseSchema(true).get(2).setUniqueId(5);
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.getBaseSchema(true).get(2).setType(ScalarType.createType(PrimitiveType.FLOAT));
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.getIndexes().get(0).setIndexId(7002L);
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.getIndexes().get(0).setProperties(Maps.newHashMap(Map.of("parser", "unicode")));
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.setIndexes(Lists.newArrayList());
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        remote = createStorageSchemaRestoreTable();
+        remote.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V3);
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
+    }
+
+    private static OlapTable createStorageSchemaRestoreTable() {
+        Database db = UnitTestUtil.createDb(10L, 20L, 30L, 40L, 50L, 60L, 1L);
+        OlapTable table = (OlapTable) db.getTables().get(0);
+        List<Column> columns = table.getBaseSchema(true);
+        for (int i = 0; i < columns.size(); i++) {
+            columns.get(i).setUniqueId(i);
+        }
+        table.setIndexes(Lists.newArrayList(new Index(7001L, "idx_v", Lists.newArrayList("v"), IndexType.INVERTED,
+                Maps.newHashMap(Map.of("parser", "english")), "")));
+        return table;
+    }
 }

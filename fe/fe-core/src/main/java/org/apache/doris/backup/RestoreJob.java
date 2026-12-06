@@ -763,7 +763,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                         String remoteTblSignature = remoteOlapTbl.getSignature(
                                 BackupHandler.SIGNATURE_VERSION, intersectPartNames);
                         if (!localTblSignature.equals(remoteTblSignature)
-                                || !aggStateSignatures(localOlapTbl).equals(aggStateSignatures(remoteOlapTbl))) {
+                                || !aggStateSignatures(localOlapTbl).equals(aggStateSignatures(remoteOlapTbl))
+                                || (!isAtomicRestore && !localOlapTbl.hasSameStorageSchema(remoteOlapTbl))) {
                             if (isForceReplace) {
                                 LOG.info("Table {} already exists but with different schema, will force replace, "
                                         + "local table: {}, remote table: {}",
