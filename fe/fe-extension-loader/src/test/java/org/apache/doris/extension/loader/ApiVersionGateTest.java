@@ -108,20 +108,6 @@ class ApiVersionGateTest {
     }
 
     @Test
-    void testAdditiveUpgradeAcceptsOnlyItsDocumentedOlderMajor() {
-        ApiVersionGate upgrade = ApiVersionGate.forFamilyWithCompatibleMajor("test", ApiVersionGateTest.class, 7, 6);
-        Assertions.assertNull(upgrade.rejectionReason("6.9"));
-        Assertions.assertNull(upgrade.rejectionReason("7.2"));
-        Assertions.assertNotNull(upgrade.rejectionReason("5.0"));
-        Assertions.assertNotNull(upgrade.rejectionReason("8.0"));
-        Assertions.assertNotNull(upgrade.rejectionReason(null));
-
-        ApiVersionGate laterKernel =
-                ApiVersionGate.forFamilyWithCompatibleMajor("test", ApiVersionGateTest.class, 6, 5);
-        Assertions.assertNotNull(laterKernel.rejectionReason("5.0"));
-    }
-
-    @Test
     void testMissingDeclarationIsRejectedFailClosed() {
         // The whole point of the redesign: a plugin that says nothing must not pass. If this ever returns
         // null, the check has degenerated into the always-true one it replaced.

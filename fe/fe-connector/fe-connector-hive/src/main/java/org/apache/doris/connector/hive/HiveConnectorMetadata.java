@@ -755,7 +755,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
      * port of legacy {@code HMSExternalTable.isView}: an object carrying view text is a view, and any metastore
      * failure, including a missing object, answers {@code false}. In dialect mode the HMS markers classify the
      * object, an Iceberg view counts as a view with or without a copy of its SQL, and only a missing object
-     * answers {@code false}; other failures propagate so the engine retries instead of treating a view as a table.
+     * answers {@code false}; other failures propagate and fail the statement instead of answering {@code false}.
      */
     @Override
     public boolean viewExists(ConnectorSession session, String dbName, String viewName) {

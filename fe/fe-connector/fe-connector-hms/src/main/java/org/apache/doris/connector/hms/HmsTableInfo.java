@@ -152,6 +152,17 @@ public final class HmsTableInfo {
         return RelationKind.TABLE;
     }
 
+    /**
+     * Whether this entry is a traditional Hive view by its markers alone: a {@code VIRTUAL_VIEW} that carries no
+     * Iceberg {@code table_type}. Unlike {@link #getRelationKind} it never throws, so that one malformed entry
+     * cannot fail a whole listing; {@link #getRelationKind} still validates a relation when it is opened or dropped.
+     */
+    public boolean isMarkedHiveView() {
+        String marker = parameters.get(TABLE_TYPE_PARAMETER);
+        return VIRTUAL_VIEW.equalsIgnoreCase(tableType)
+                && !ICEBERG_VIEW.equalsIgnoreCase(marker) && !ICEBERG_TABLE.equalsIgnoreCase(marker);
+    }
+
     public String getLocation() {
         return location;
     }

@@ -1012,7 +1012,8 @@ public interface IcebergCatalogOps {
                     }
                     return client.getTableObjectsByName(dbName, names).stream()
                             .map(table -> ThriftHmsClient.toTableInfo(table, HmsTypeMapping.Options.DEFAULT))
-                            .filter(table -> table.getRelationKind() == HmsTableInfo.RelationKind.HIVE_VIEW)
+                            // Markers only: a malformed Iceberg view fails when it is opened, not the listing.
+                            .filter(HmsTableInfo::isMarkedHiveView)
                             .map(HmsTableInfo::getTableName).toList();
                 }, true);
             } catch (InterruptedException e) {

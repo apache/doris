@@ -191,13 +191,15 @@ public class HiveConnectorMetadataViewTest {
             Assertions.assertTrue(metadata.viewExists(session, DB, view));
             Assertions.assertTrue(metadata.getTableHandle(session, DB, view).isEmpty());
             Assertions.assertSame(sibling.definition, metadata.getViewDefinition(session, DB, view));
+            Assertions.assertSame(sibling.viewMetadata, metadata.getViewMetadata(session, DB, view));
             metadata.dropView(session, DB, view);
         }
 
         Assertions.assertEquals(2, client.getTableCalls, "each HMS relation is read once per statement");
         Assertions.assertEquals(1, sibling.metadataCalls, "both views share the sibling's statement metadata");
-        Assertions.assertEquals(List.of("db.with_mirror", "db.without_mirror"), sibling.loaded);
-        Assertions.assertEquals(sibling.loaded, sibling.dropped);
+        Assertions.assertEquals(List.of("db.with_mirror", "db.with_mirror", "db.without_mirror",
+                "db.without_mirror"), sibling.loaded);
+        Assertions.assertEquals(List.of("db.with_mirror", "db.without_mirror"), sibling.dropped);
         Assertions.assertTrue(client.droppedTables.isEmpty());
     }
 
@@ -321,6 +323,8 @@ public class HiveConnectorMetadataViewTest {
     private static final class RecordingViewSibling implements Connector, ConnectorMetadata {
         private final ConnectorViewDefinition definition =
                 new ConnectorViewDefinition("SELECT 42", "doris", List.of(col("value", "INT")));
+        private final ConnectorViewMetadata viewMetadata = ConnectorViewMetadata.unversioned(
+                ConnectorViewMetadata.Kind.ICEBERG_VIEW, DB, "sibling_view", definition);
         private final List<String> loaded = new ArrayList<>();
         private final List<String> dropped = new ArrayList<>();
         private int metadataCalls;
@@ -335,6 +339,12 @@ public class HiveConnectorMetadataViewTest {
         public ConnectorViewDefinition getViewDefinition(ConnectorSession session, String dbName, String viewName) {
             loaded.add(dbName + "." + viewName);
             return definition;
+        }
+
+        @Override
+        public ConnectorViewMetadata getViewMetadata(ConnectorSession session, String dbName, String viewName) {
+            loaded.add(dbName + "." + viewName);
+            return viewMetadata;
         }
 
         @Override

@@ -267,6 +267,32 @@ suite("test_iceberg_view_query_p0", "p0,external,iceberg,external_docker,externa
     order_qt_rest_refresh_on_after "SELECT * FROM ${restOn}.${viewDb}.dialect_refresh"
     sql "SET enable_sql_cache = false"
 
+    // Dialect mode names and counts a view's columns by the version the statement reads, also while the schema
+    // cached for the table, here by DESC and without a REFRESH, still describes an earlier version.
+    restView("dialect_widen", [dorisSql])
+    order_qt_rest_widen_desc_before "DESC ${restOn}.${viewDb}.dialect_widen"
+    def widenedSchema = [type: "struct", "schema-id": 0,
+                         fields: [[id: 1, name: "declared_col", required: true, type: "int"],
+                                  [id: 2, name: "added_col", required: true, type: "int"]]]
+    restView("dialect_widen", [sqlRepresentation("doris", "SELECT CAST(42 AS INT) AS a, CAST(43 AS INT) AS b")],
+            [schema: widenedSchema])
+    order_qt_rest_widen_after "SELECT * FROM ${restOn}.${viewDb}.dialect_widen"
+    order_qt_rest_widen_added_col "SELECT added_col FROM ${restOn}.${viewDb}.dialect_widen"
+
+    // A dialect-mode view that reads a view of a catalog without dialect mode: the inner view's names resolve in
+    // its own catalog and database, here a namespace the outer view's saved namespace does not contain.
+    restView("legacy_inner_src", [sqlRepresentation("spark", "SELECT CAST(9 AS INT) AS spark_value")],
+            [namespace: nestedDb, schema: schemaOf("spark_value")])
+    restView("legacy_inner", [sqlRepresentation("spark", "SELECT spark_value FROM legacy_inner_src")],
+            [namespace: nestedDb, schema: schemaOf("spark_value")])
+    restView("dialect_to_legacy",
+            [sqlRepresentation("doris", "SELECT spark_value FROM off_cat.${nestedDb}.legacy_inner")],
+            [schema: schemaOf("spark_value")])
+    sql "DROP CATALOG IF EXISTS view_p0_rest_to_legacy"
+    sql """CREATE CATALOG view_p0_rest_to_legacy PROPERTIES (${restProps}, 'iceberg.view.dialect-mode' = 'true',
+            'iceberg.view.catalog-mapping.off_cat' = '${restOff}')"""
+    order_qt_rest_to_legacy "SELECT * FROM view_p0_rest_to_legacy.${viewDb}.dialect_to_legacy"
+
     if (!"true".equalsIgnoreCase(config.get("enableHiveTest"))) {
         return
     }

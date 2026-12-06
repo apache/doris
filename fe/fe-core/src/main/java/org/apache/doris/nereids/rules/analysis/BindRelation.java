@@ -1053,11 +1053,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
         StatementContext statement = context.getStatementContext();
         statement.getSqlCacheContext().ifPresent(cache -> cache.setHasUnsupportedTables(true));
         String currentCatalog = table.getCatalog().getName();
-        String qualifiedName = Utils.qualifiedNameWithBackquote(
-                List.of(currentCatalog, table.getRemoteDbName(), table.getRemoteName()));
-        String identity = view.version() == null ? qualifiedName : view.version().uuid();
+        String identity = connectorViewIdentity(table, view);
         if (!statement.enterExternalView(identity)) {
-            throw new AnalysisException("Circular external view reference: " + qualifiedName);
+            throw new AnalysisException("Circular external view reference: " + qualifiedConnectorViewName(table));
         }
         Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(
                 view.legacyDefinition() == null ? names -> qualifyConnectorView(view, currentCatalog, names) : null);
@@ -1084,11 +1082,21 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 projects.add(new Alias(slot, column.getName()));
             }
             Plan projected = new LogicalProject<>(projects, body);
-            return new LogicalView<>(new ExternalView(table, selection.sql(), true), projected);
+            return new LogicalView<>(new ExternalView(table, selection.sql(), columns), projected);
         } finally {
             statement.exchangeExternalViewQualifier(previous);
             statement.leaveExternalView(identity);
         }
+    }
+
+    /** Identifies a view on the current expansion path: its UUID when it is versioned, otherwise its name. */
+    static String connectorViewIdentity(PluginDrivenExternalTable table, ConnectorViewMetadata view) {
+        return view.version() == null ? qualifiedConnectorViewName(table) : view.version().uuid();
+    }
+
+    private static String qualifiedConnectorViewName(PluginDrivenExternalTable table) {
+        return Utils.qualifiedNameWithBackquote(
+                List.of(table.getCatalog().getName(), table.getRemoteDbName(), table.getRemoteName()));
     }
 
     static List<String> qualifyConnectorView(ConnectorViewMetadata view, String currentCatalog, List<String> name) {
@@ -1115,6 +1123,10 @@ public class BindRelation extends OneAnalysisRuleFactory {
         ConnectContext ctx = cascadesContext.getConnectContext();
         NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
         String convertedSql = SqlDialectHelper.convertSqlByDialect(ddlSql, ctx.getSessionVariable());
+        // The names in this view resolve in its own catalog and database, also when it is read from the body of a
+        // view whose names resolve in a saved namespace.
+        StatementContext statement = cascadesContext.getStatementContext();
+        Function<List<String>, List<String>> previousQualifier = statement.exchangeExternalViewQualifier(null);
         // change catalog and db to external catalog and db,
         // so that we can parse and analyze the view sql in external context.
         try {
@@ -1125,6 +1137,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         } finally {
             // Also restore failed namespace entry without masking analysis errors with metadata IO.
             ctx.restoreNameSpaceContext(previousNamespace);
+            statement.exchangeExternalViewQualifier(previousQualifier);
         }
     }
 

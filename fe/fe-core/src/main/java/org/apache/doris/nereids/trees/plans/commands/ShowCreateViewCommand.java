@@ -144,8 +144,12 @@ public class ShowCreateViewCommand extends ShowCommand {
             if (selection.diagnostic() != null) {
                 throw new AnalysisException(selection.diagnostic());
             }
+            // The declared columns name the view's output, not the aliases in its SQL.
+            String columns = metadata.columns().stream()
+                    .map(column -> "`" + column.getName().replace("`", "``") + "`")
+                    .collect(Collectors.joining(", "));
             return new ShowResultSet(getMetaData(), List.of(List.of(view.getName(),
-                    "CREATE VIEW `" + view.getName().replace("`", "``") + "` AS " + selection.sql(),
+                    "CREATE VIEW `" + view.getName().replace("`", "``") + "` (" + columns + ") AS " + selection.sql(),
                     "utf8mb4", "utf8mb4_0900_bin")));
         }
         if (showDialects) {
