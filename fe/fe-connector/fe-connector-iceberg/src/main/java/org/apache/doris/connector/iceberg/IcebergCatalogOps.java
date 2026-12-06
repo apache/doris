@@ -134,8 +134,17 @@ public interface IcebergCatalogOps {
         throw new UnsupportedOperationException("Not an HMS catalog");
     }
 
-    default List<String> hmsHiveViews(String dbName) {
-        return List.of();
+    /**
+     * HMS only: the names of a database's Iceberg views and traditional Hive views, from one enumeration of its
+     * {@code VIRTUAL_VIEW} entries, classified by their markers alone.
+     */
+    default List<String> hmsViewNames(String dbName) {
+        throw new UnsupportedOperationException("Not an HMS catalog");
+    }
+
+    /** HMS only: the names of a database's Iceberg tables and of its {@link #hmsViewNames views}. */
+    default List<String> hmsRelationNames(String dbName) {
+        throw new UnsupportedOperationException("Not an HMS catalog");
     }
 
     default List<String> viewNamespace(String dbName) {
@@ -304,6 +313,8 @@ public interface IcebergCatalogOps {
 
         // The iceberg namespace-metadata key carrying the database location (legacy NAMESPACE_LOCATION_PROP).
         private static final String NAMESPACE_LOCATION_PROP = "location";
+        // Iceberg's HiveCatalog fetches view objects from the metastore in batches of this size.
+        private static final int HMS_VIEW_BATCH_SIZE = 100;
 
         private final Catalog catalog;
         // Explicit view catalog for the session-aware (iceberg.rest.session=user) path: a per-request
@@ -1002,19 +1013,31 @@ public interface IcebergCatalogOps {
             }
         }
 
+        /**
+         * Lists the views once, where Iceberg's own {@code listViews} and a separate Hive-view pass would each fetch
+         * every entry: objects are fetched in batches of {@link #HMS_VIEW_BATCH_SIZE}, as Iceberg does, and only
+         * their markers are read. Iceberg views follow {@code HiveCatalog.listViews}; a malformed one is listed and
+         * fails when it is opened, not the listing.
+         */
         @Override
-        public List<String> hmsHiveViews(String dbName) {
+        public List<String> hmsViewNames(String dbName) {
+            boolean icebergViews = isViewCatalogEnabled();
             try {
                 return IcebergHmsClientPool.clients((HiveCatalog) catalog).run(client -> {
                     List<String> names = client.getTables(dbName, ".*", TableType.VIRTUAL_VIEW);
-                    if (names.isEmpty()) {
-                        return List.of();
+                    List<String> views = new ArrayList<>();
+                    for (int start = 0; start < names.size(); start += HMS_VIEW_BATCH_SIZE) {
+                        List<String> batch = names.subList(start, Math.min(start + HMS_VIEW_BATCH_SIZE, names.size()));
+                        for (org.apache.hadoop.hive.metastore.api.Table table
+                                : client.getTableObjectsByName(dbName, batch)) {
+                            if (HmsTableInfo.isMarkedHiveView(table.getTableType(), table.getParameters())
+                                    || (icebergViews && HmsTableInfo.isMarkedIcebergView(
+                                            table.getTableType(), table.getParameters()))) {
+                                views.add(table.getTableName());
+                            }
+                        }
                     }
-                    return client.getTableObjectsByName(dbName, names).stream()
-                            .map(table -> ThriftHmsClient.toTableInfo(table, HmsTypeMapping.Options.DEFAULT))
-                            // Markers only: a malformed Iceberg view fails when it is opened, not the listing.
-                            .filter(HmsTableInfo::isMarkedHiveView)
-                            .map(HmsTableInfo::getTableName).toList();
+                    return views;
                 }, true);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -1022,6 +1045,15 @@ public interface IcebergCatalogOps {
             } catch (shade.doris.hive.org.apache.thrift.TException e) {
                 throw new DorisConnectorException("Failed to list HMS views in " + dbName, e);
             }
+        }
+
+        @Override
+        public List<String> hmsRelationNames(String dbName) {
+            LinkedHashSet<String> names = catalog.listTables(toNamespace(dbName)).stream()
+                    .map(TableIdentifier::name)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            names.addAll(hmsViewNames(dbName));
+            return new ArrayList<>(names);
         }
 
         @Override

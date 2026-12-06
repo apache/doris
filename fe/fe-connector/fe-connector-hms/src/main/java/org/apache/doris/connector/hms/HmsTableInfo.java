@@ -158,9 +158,23 @@ public final class HmsTableInfo {
      * cannot fail a whole listing; {@link #getRelationKind} still validates a relation when it is opened or dropped.
      */
     public boolean isMarkedHiveView() {
-        String marker = parameters.get(TABLE_TYPE_PARAMETER);
+        return isMarkedHiveView(tableType, parameters);
+    }
+
+    /** {@link #isMarkedHiveView()} on the raw metastore fields, so a listing need not convert an entry's columns. */
+    public static boolean isMarkedHiveView(String tableType, Map<String, String> parameters) {
+        String marker = parameters == null ? null : parameters.get(TABLE_TYPE_PARAMETER);
         return VIRTUAL_VIEW.equalsIgnoreCase(tableType)
                 && !ICEBERG_VIEW.equalsIgnoreCase(marker) && !ICEBERG_TABLE.equalsIgnoreCase(marker);
+    }
+
+    /**
+     * Whether the raw metastore fields mark an Iceberg view, by the rule Iceberg's {@code HiveCatalog.listViews}
+     * applies: a {@code VIRTUAL_VIEW} whose {@code table_type} is {@code ICEBERG-VIEW}, in any case.
+     */
+    public static boolean isMarkedIcebergView(String tableType, Map<String, String> parameters) {
+        return VIRTUAL_VIEW.equalsIgnoreCase(tableType) && parameters != null
+                && ICEBERG_VIEW.equalsIgnoreCase(parameters.get(TABLE_TYPE_PARAMETER));
     }
 
     public String getLocation() {

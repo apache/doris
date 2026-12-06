@@ -264,8 +264,9 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     // read from FE Config. The default getEnvironment() is an empty map, so direct-construction tests that
     // pass a bare context degrade to the hard-coded fallbacks in createTable.
     private final ConnectorContext context;
-    // Supplies the embedded iceberg SIBLING connector BY TYPE, for the getTableHandle ICEBERG divert only (an
-    // iceberg-detected table has no handle yet to route by, so the sibling is force-built and asked directly).
+    // Supplies the embedded iceberg SIBLING connector BY TYPE, for the getTableHandle ICEBERG divert (an
+    // iceberg-detected table has no handle yet to route by, so the sibling is force-built and asked directly) and,
+    // with iceberg.view.dialect-mode, for reading and dropping Iceberg views through their Iceberg metadata.
     // Lazy: HiveConnector.getOrCreateIcebergSibling builds it only on first use, so a pure-hive query never
     // triggers it. Used ONLY through the parent-first Connector / ConnectorMetadata interfaces — its concrete
     // iceberg types are never cast here (cross-loader CCE).
@@ -866,12 +867,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     }
 
     private ConnectorViewDefinition readHiveViewDefinition(HmsTableInfo relation) {
-        String sql = HmsViewText.resolveViewText(relation);
-        if (sql == null || sql.isBlank()) {
-            throw new DorisConnectorException("Hive view " + relation.getDbName() + "." + relation.getTableName()
-                    + " has no view definition text");
-        }
-        return new ConnectorViewDefinition(sql, HIVE_VIEW_DIALECT, buildColumns(relation));
+        return HmsViewText.toViewDefinition(relation, HIVE_VIEW_DIALECT, buildColumns(relation));
     }
 
     private <T> T withIcebergViewMetadata(ConnectorSession session, Function<ConnectorMetadata, T> operation) {

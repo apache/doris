@@ -17,6 +17,10 @@
 
 package org.apache.doris.connector.hms;
 
+import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.DorisConnectorException;
+
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import org.apache.logging.log4j.LogManager;
@@ -24,6 +28,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.List;
 
 /** Decodes the traditional view text stored in Hive Metastore. */
 public final class HmsViewText {
@@ -47,6 +52,20 @@ public final class HmsViewText {
             return expanded;
         }
         return parseTrinoViewDefinition(tableInfo.getViewOriginalText());
+    }
+
+    /**
+     * The definition of a traditional Hive view: its {@link #resolveViewText resolved SQL} under {@code dialect}, with
+     * {@code columns}. A view without definition text fails here rather than producing an empty body.
+     */
+    public static ConnectorViewDefinition toViewDefinition(HmsTableInfo tableInfo, String dialect,
+            List<ConnectorColumn> columns) {
+        String sql = resolveViewText(tableInfo);
+        if (sql == null || sql.isBlank()) {
+            throw new DorisConnectorException("Hive view " + tableInfo.getDbName() + "." + tableInfo.getTableName()
+                    + " has no view definition text");
+        }
+        return new ConnectorViewDefinition(sql, dialect, columns);
     }
 
     /**

@@ -354,12 +354,15 @@ public enum ConnectorCapability {
      */
     SUPPORTS_WRITE_ONLY_DEFAULTS,
     /**
-     * Indicates the engine reads this catalog's views through {@link ConnectorViewOps#getViewMetadata}: it picks
-     * the SQL representation itself, binds it in the namespace saved in the view, checks the result against the
-     * declared columns and the caller's privileges on the relations the view reads, and serves SHOW CREATE VIEW.
-     * Without it the engine keeps the original contract: one {@link ConnectorViewOps#getViewDefinition} per read,
-     * analyzed in the catalog and database that hold the view. Only meaningful together with
-     * {@link #SUPPORTS_VIEW}.
+     * Indicates the engine reads this catalog's views through {@link ConnectorViewOps#getViewMetadata} and serves
+     * SHOW CREATE VIEW for them. For a view read through its SQL representations it picks the representation itself,
+     * binds it in the namespace saved in the view, checks the result against the declared columns, and checks the
+     * caller's privileges on the relations the view reads (invoker rights). A view whose snapshot carries a stored
+     * definition ({@link ConnectorViewMetadata#legacyDefinition()}), such as a traditional Hive view, is analyzed in
+     * the catalog and database that hold it and keeps the view-level privilege contract, which then also covers what
+     * it reads, views read through representations included. Without the capability the engine keeps the original
+     * contract for every view: one {@link ConnectorViewOps#getViewDefinition} per read, analyzed in the catalog and
+     * database that hold the view. Only meaningful together with {@link #SUPPORTS_VIEW}.
      *
      * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for
      * {@code iceberg.view.dialect-mode=true}), and the engine needs the answer before it reads any view.</p>

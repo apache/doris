@@ -126,6 +126,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
             ConnectorViewOps.class,
+            ConnectorViewDefinition.class,
             ConnectorViewMetadata.class,
             ConnectorViewMetadata.Representation.class,
             ConnectorViewMetadata.Version.class,

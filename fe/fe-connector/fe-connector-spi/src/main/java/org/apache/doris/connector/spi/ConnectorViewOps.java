@@ -81,8 +81,14 @@ public interface ConnectorViewOps {
     }
 
     /**
-     * Reports a connector-specific reason a named view is unavailable after a relation lookup misses. The engine
-     * calls it only for connectors declaring {@link ConnectorCapability#SUPPORTS_VIEW_METADATA}.
+     * Explains a relation lookup that found nothing, for a name that may be a view this catalog does not serve,
+     * such as a Hive view its settings hide. To report a reason, throw a {@link DorisConnectorException} carrying
+     * it; returning normally lets the engine report the name as not found. The engine calls it only for connectors
+     * declaring {@link ConnectorCapability#SUPPORTS_VIEW_METADATA}, only where the miss is reported as an error,
+     * and only for a caller with SHOW privilege on the name.
+     *
+     * @param dbName the remote name of the database that was searched
+     * @param viewName the name as the statement looked it up, which need not exist remotely
      */
     default void checkViewLookupMiss(ConnectorSession session, String dbName, String viewName) {
     }

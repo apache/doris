@@ -173,12 +173,11 @@ public class ShowCreateTableCommand extends ShowCommand {
         try {
             if (table instanceof PluginDrivenExternalTable && ((PluginDrivenExternalTable) table).isView()) {
                 // Flipped iceberg view: reproduce the legacy ICEBERG_EXTERNAL_TABLE view arm above on the
-                // neutral plugin path (only iceberg declares SUPPORTS_VIEW). Render the same bytes as
-                // IcebergUtils.showCreateView ("CREATE VIEW `name` AS " + view body) and return the same
-                // 2-column META_DATA result set, so SHOW CREATE on a flipped view stays byte-faithful.
+                // neutral plugin path (only iceberg declares SUPPORTS_VIEW). Without SUPPORTS_VIEW_METADATA render
+                // the same bytes as IcebergUtils.showCreateView ("CREATE VIEW `name` AS " + view body); with it,
+                // the statement SHOW CREATE VIEW prints. Both return the 2-column META_DATA result set.
                 rows.add(Arrays.asList(table.getName(),
-                        String.format("CREATE VIEW `%s` AS ", table.getName())
-                                + ((PluginDrivenExternalTable) table).getViewText()));
+                        ((PluginDrivenExternalTable) table).getCreateViewStatement()));
                 return new ShowResultSet(META_DATA, rows);
             }
             if (table instanceof PluginDrivenExternalTable) {

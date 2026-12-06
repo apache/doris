@@ -18,10 +18,16 @@
 package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalDatabase;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
@@ -36,17 +42,26 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSchemaScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
+import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.PlanRewriter;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
@@ -93,19 +108,22 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
                 List.of("nested", "db"), "spark", Map.of("warehouse", "mapped"),
                 List.of("spark"), null, false);
         Assertions.assertEquals(List.of("current", "nested.db", "t"),
-                BindRelation.qualifyConnectorView(view, "current", List.of("t")));
+                BindRelation.qualifyConnectorView(view, "`lake`.`db`.`v`", "current", List.of("t")));
         Assertions.assertEquals(List.of("current", "other", "t"),
-                BindRelation.qualifyConnectorView(view, "current", List.of("other", "t")));
-        Assertions.assertEquals(List.of("mapped", "parent.child", "t"),
-                BindRelation.qualifyConnectorView(view, "current", List.of("warehouse", "parent", "child", "t")));
-        Assertions.assertThrows(AnalysisException.class,
-                () -> BindRelation.qualifyConnectorView(view, "current", List.of("unmapped", "db", "t")));
+                BindRelation.qualifyConnectorView(view, "`lake`.`db`.`v`", "current", List.of("other", "t")));
+        Assertions.assertEquals(List.of("mapped", "parent.child", "t"), BindRelation.qualifyConnectorView(view,
+                "`lake`.`db`.`v`", "current", List.of("warehouse", "parent", "child", "t")));
+        AnalysisException unmapped = Assertions.assertThrows(AnalysisException.class, () -> BindRelation
+                .qualifyConnectorView(view, "`lake`.`db`.`v`", "current", List.of("unmapped", "db", "t")));
+        // The error names the view with its catalog and namespace, not only its bare name.
+        Assertions.assertTrue(unmapped.getMessage().contains("Missing catalog mapping for unmapped in view `lake`"),
+                unmapped.getMessage());
         // A default catalog that names neither this catalog nor its backend needs a mapping even for a bare name.
         ConnectorViewMetadata foreignDefault = new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW,
                 "v", List.of("db"), List.of(), List.of(), null, "spark_cat", List.of("db"), "current", Map.of(),
                 List.of("spark"), null, false);
         Assertions.assertThrows(AnalysisException.class,
-                () -> BindRelation.qualifyConnectorView(foreignDefault, "current", List.of("t")));
+                () -> BindRelation.qualifyConnectorView(foreignDefault, "v", "current", List.of("t")));
     }
 
     @Test
@@ -194,6 +212,217 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
         Mockito.verify(target, Mockito.never()).isView();
     }
 
+    @Test
+    void collectionExpandsViewsOutsideDialectModeInsideAnExternalView() {
+        // WHY (review F-02, shape a): binding expands every view it meets, also a view of a catalog without
+        // dialect mode inside a dialect-mode view, so that view's body has to be collected before the locks too;
+        // outside an external view the off-mode view stays uncollected and isView() unasked, as before.
+        // MUTATION: drop the inExternalViewExpansion() alternative -> not collected -> red.
+        LogicalPlan query = new NereidsParser().parseSingle("SELECT * FROM lake.lake_db.v");
+        UnboundRelation relation = query.<UnboundRelation>collectFirst(UnboundRelation.class::isInstance).get();
+        PluginDrivenExternalTable offView = pluginView(false);
+        CollectRelation collector = collectFrom(query, relation, offView, StatementContext.TableFrom.QUERY, true);
+        Mockito.verify(collector).parseAndCollectFromConnectorView(Mockito.same(offView), Mockito.any());
+        // A table, not a view: nothing to expand.
+        PluginDrivenExternalTable offTable = pluginView(false);
+        Mockito.when(offTable.isView()).thenReturn(false);
+        collector = collectFrom(query, relation, offTable, StatementContext.TableFrom.QUERY, true);
+        Mockito.verify(collector, Mockito.never()).parseAndCollectFromConnectorView(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void storedViewDefinitionIsCollectedInTheViewsOwnNamespace() {
+        // WHY (review F-02, shape a): a view whose snapshot carries a stored definition (a Hive view in a
+        // dialect-mode catalog) is analyzed by binding in its own catalog and database, without the enclosing view's
+        // resolver, so its tables, and the dialect views it reads, must be collected that way before the locks.
+        // MUTATION: return early for a stored definition -> db1.t missing -> red; keep the session's namespace ->
+        // "t" does not resolve -> red.
+        ConnectorViewMetadata hiveView = ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.HIVE_VIEW,
+                DB1, "hv", new ConnectorViewDefinition("SELECT a FROM t", "hive", List.of()));
+        PluginDrivenExternalTable table = connectorViewTable(hiveView);
+        PluginDrivenExternalCatalog internalCatalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        Mockito.when(internalCatalog.getName()).thenReturn("internal");
+        Mockito.when(table.getCatalog()).thenReturn(internalCatalog);
+        PluginDrivenExternalDatabase database = Mockito.mock(PluginDrivenExternalDatabase.class);
+        Mockito.when(database.getFullName()).thenReturn(DB1);
+        Mockito.when(table.getDatabase()).thenReturn(database);
+        StatementContext statement = createStatementCtx("SELECT 1");
+        Function<List<String>, List<String>> enclosing = names -> {
+            throw new AssertionError("resolved in the enclosing view's namespace: " + names);
+        };
+        statement.exchangeExternalViewQualifier(enclosing);
+        String catalogBefore = connectContext.getDefaultCatalog();
+        String databaseBefore = connectContext.getDatabase();
+
+        new CollectRelation(false).parseAndCollectFromConnectorView(table, cascadesContextOf(statement));
+
+        Assertions.assertTrue(statement.getTables().containsKey(List.of("internal", DB1, "t")));
+        Assertions.assertSame(enclosing, statement.exchangeExternalViewQualifier(null));
+        Assertions.assertEquals(catalogBefore, connectContext.getDefaultCatalog());
+        Assertions.assertEquals(databaseBefore, connectContext.getDatabase());
+    }
+
+    @Test
+    void connectorViewSqlIsCollectedWhereverItIsNestedAndHoweverTheReaderSetsSqlMode() {
+        // WHY (review F-02, shape d; F-14): the collection must read the text binding reads. A view's Doris SQL is
+        // parsed under the default SQL mode in both phases, so a reader or an enclosing Doris view with
+        // NO_BACKSLASH_ESCAPES does not turn 'it\'s' into a different text; CTEs and expression subqueries in it
+        // are collected like plan children. MUTATION: parse with the session's mode -> parse error -> red; skip
+        // CTE or subquery plans -> db1.tagg missing -> red.
+        long sqlMode = connectContext.getSessionVariable().getSqlMode();
+        connectContext.getSessionVariable().setSqlMode(sqlMode | SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES);
+        try {
+            ConnectorViewMetadata view = connectorView("doris", "WITH s AS (SELECT a FROM src_cat.db1.t "
+                    + "WHERE b <> 'it\\'s') SELECT a FROM s WHERE a IN (SELECT a FROM src_cat.db1.tagg)");
+            StatementContext statement = createStatementCtx("SELECT 1");
+
+            new CollectRelation(false).parseAndCollectFromConnectorView(connectorViewTable(view),
+                    cascadesContextOf(statement));
+
+            Assertions.assertTrue(statement.getTables().containsKey(List.of("internal", DB1, "t")));
+            Assertions.assertTrue(statement.getTables().containsKey(List.of("internal", DB1, "tagg")));
+            LogicalPlan parsed = BindRelation.parseConnectorViewSql("SELECT 'it\\'s' AS v");
+            Assertions.assertTrue(parsed.anyMatch(node -> ((Plan) node).getExpressions().stream().anyMatch(
+                    expression -> expression.anyMatch(e -> e instanceof Literal
+                            && "it's".equals(((Literal) e).getStringValue())))), parsed.treeString());
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(sqlMode);
+        }
+    }
+
+    @Test
+    void connectorViewBodiesThatWriteFilesAreNotQueries() {
+        // WHY (review F-06): CREATE VIEW refuses SELECT ... INTO OUTFILE; a view body of that shape is not a query
+        // either, so binding reports it like a command and the collection skips it. MUTATION: drop the
+        // LogicalFileSink check -> collected, and binding fails later without a message -> red.
+        String outfile = "SELECT a FROM src_cat.db1.t INTO OUTFILE 'file:///tmp/view_p0_' FORMAT AS CSV";
+        Assertions.assertFalse(BindRelation.isQuery(new NereidsParser().parseSingle(outfile)));
+        Assertions.assertFalse(BindRelation.isQuery(new NereidsParser().parseSingle("DROP TABLE db1.t")));
+        Assertions.assertTrue(BindRelation.isQuery(new NereidsParser().parseSingle("SELECT a FROM db1.t")));
+        ConnectorViewMetadata view = connectorView("doris", outfile);
+        PluginDrivenExternalTable table = connectorViewTable(view);
+        Mockito.when(table.getNameWithFullQualifiers()).thenReturn("lake.lake_db.v");
+        StatementContext statement = createStatementCtx("SELECT 1");
+
+        new CollectRelation(false).parseAndCollectFromConnectorView(table, cascadesContextOf(statement));
+        Assertions.assertTrue(statement.getTables().isEmpty());
+
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> Deencapsulation.invoke(
+                new BindRelation(), "parseAndAnalyzeView", table, outfile, cascadesContextOf(statement), true));
+        Assertions.assertTrue(error.getMessage().contains("View lake.lake_db.v must contain a query"),
+                error.getMessage());
+    }
+
+    @Test
+    void tablesFirstResolvedInsideAnExternalViewAfterTheLocksAreRefused() {
+        // WHY (review F-02, backstop): lock() read-locks only what was collected before it. A table that binding
+        // resolves afterwards while it expands an external view holds no lock, so it is refused rather than planned
+        // unlocked; outside external views, and before or after the locks, resolution is unchanged.
+        // MUTATION: drop the check -> db1.t is returned -> red; drop the expansion scope or the lock condition ->
+        // the outside or before-lock resolution fails -> red.
+        StatementContext statement = createStatementCtx("SELECT 1");
+        statement.getAndCacheTable(List.of("internal", DB1, "tagg"), StatementContext.TableFrom.QUERY,
+                Optional.empty());
+        Assertions.assertTrue(statement.enterExternalView("collected-view"));
+        statement.getAndCacheTable(List.of("internal", DB1, "t"), StatementContext.TableFrom.QUERY,
+                Optional.empty());
+        statement.leaveExternalView("collected-view");
+        StatementContext locked = createStatementCtx("SELECT 1");
+        locked.getAndCacheTable(List.of("internal", DB1, "tagg"), StatementContext.TableFrom.QUERY,
+                Optional.empty());
+        locked.lock();
+        try {
+            Assertions.assertTrue(locked.enterExternalView("uncollected-view"));
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> locked.getAndCacheTable(List.of("internal", DB1, "t"), StatementContext.TableFrom.QUERY,
+                            Optional.empty()));
+            Assertions.assertTrue(error.getMessage().contains("Cannot read table internal.db1.t from an external "
+                    + "view"), error.getMessage());
+            // Collected before the locks: served from the statement.
+            Assertions.assertNotNull(locked.getAndCacheTable(List.of("internal", DB1, "tagg"),
+                    StatementContext.TableFrom.QUERY, Optional.empty()));
+            locked.leaveExternalView("uncollected-view");
+            // Outside an external view later resolutions keep their behavior.
+            Assertions.assertNotNull(locked.getAndCacheTable(List.of("internal", DB1, "t"),
+                    StatementContext.TableFrom.QUERY, Optional.empty()));
+        } finally {
+            locked.releasePlannerResources();
+        }
+    }
+
+    @Test
+    void bindingFollowsTheViewDecisionsOfTheCollection() {
+        // WHY (review F-02, shapes b and c): an ALTER CATALOG or a REFRESH between the collection and binding must
+        // not make binding expand a view body the collection did not read, so both phases take the first answer.
+        // MUTATION: ask the catalog again -> true -> red; ask isView() again -> false -> red.
+        StatementContext statement = createStatementCtx("SELECT 1");
+        Assertions.assertFalse(statement.viewMetadataMode(7L, () -> false));
+        Assertions.assertFalse(statement.viewMetadataMode(7L, () -> true), "ALTER CATALOG in between");
+        Assertions.assertTrue(statement.viewMetadataMode(8L, () -> true), "per catalog");
+        PluginDrivenExternalTable view = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(view.isView()).thenReturn(true);
+        Assertions.assertTrue(statement.recordConnectorView(view));
+        Mockito.when(view.isView()).thenReturn(false);
+        Assertions.assertTrue(statement.isConnectorView(view), "REFRESH in between");
+        PluginDrivenExternalTable unrecorded = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(unrecorded.isView()).thenReturn(true);
+        Assertions.assertTrue(statement.isConnectorView(unrecorded), "no record: the table answers, as before");
+        // A new planning attempt asks again.
+        statement.resetConnectorStatementScope();
+        Assertions.assertTrue(statement.viewMetadataMode(7L, () -> true));
+        Assertions.assertFalse(statement.isConnectorView(view));
+    }
+
+    @Test
+    void unqualifiedFunctionsInAViewReadThroughViewMetadataResolveGlobally() throws Exception {
+        // WHY (review F-07): a view read through view metadata resolves its names in its saved namespace, so an
+        // unqualified function must not resolve in the reader's current database, which would make one view run
+        // different functions for different readers; a qualified one still names its database.
+        // MUTATION: keep the reader's database in scope -> db1's function found -> red.
+        createFunction("CREATE ALIAS FUNCTION db1.view_scope_fn(INT) WITH PARAMETER(x) AS abs(x)");
+        connectContext.setDatabase(DB1);
+        StatementContext statement = createStatementCtx("SELECT 1");
+        FunctionRegistry registry = Env.getCurrentEnv().getFunctionRegistry();
+        Assertions.assertFalse(registry.findUdfBuilder(null, "view_scope_fn").isEmpty(), "the reader's database");
+        statement.exchangeExternalViewQualifier(names -> names);
+        try {
+            Assertions.assertTrue(registry.findUdfBuilder(null, "view_scope_fn").isEmpty());
+            Assertions.assertFalse(registry.findUdfBuilder(DB1, "view_scope_fn").isEmpty());
+        } finally {
+            statement.exchangeExternalViewQualifier(null);
+        }
+    }
+
+    @Test
+    void declaredColumnsAcceptWideningResultsAndCastToThem() {
+        // WHY (review F-01, F-11): Doris derives other types than a view declares for ordinary bodies, such as a
+        // string literal (VARCHAR(3)) for STRING or an integer literal (TINYINT) for INT; those widen and are cast to
+        // the declared type. Narrowing or a change of family still fails, naming both types in Doris notation.
+        // MUTATION: compare types exactly -> the widening body fails -> red; skip the cast -> VARCHAR(3) output ->
+        // red.
+        Plan body = new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(), ImmutableList.of(
+                new Alias(new VarcharLiteral("web"), "channel"), new Alias(new TinyIntLiteral((byte) 42), "answer")));
+        List<Column> declared = List.of(new Column("channel", Type.STRING), new Column("answer", Type.INT));
+
+        Plan projected = BindRelation.projectDeclaredColumns("`lake`.`db`.`v`", declared, body);
+        Assertions.assertEquals(List.of("channel", "answer"), projected.getOutput().stream()
+                .map(Slot::getName).collect(Collectors.toList()));
+        Assertions.assertEquals(List.of(StringType.INSTANCE, IntegerType.INSTANCE), projected.getOutput().stream()
+                .map(Slot::getDataType).collect(Collectors.toList()));
+
+        AnalysisException narrowing = Assertions.assertThrows(AnalysisException.class,
+                () -> BindRelation.projectDeclaredColumns("`lake`.`db`.`v`",
+                        List.of(new Column("channel", Type.STRING), new Column("answer", Type.TINYINT)),
+                        new LogicalOneRowRelation(StatementScopeIdGenerator.newRelationId(), ImmutableList.of(
+                                new Alias(new VarcharLiteral("web"), "channel"),
+                                new Alias(new IntegerLiteral(42), "answer")))));
+        Assertions.assertEquals("View `lake`.`db`.`v`: column answer returns INT, which does not widen to its "
+                + "declared type TINYINT", narrowing.getMessage());
+        AnalysisException count = Assertions.assertThrows(AnalysisException.class,
+                () -> BindRelation.projectDeclaredColumns("`lake`.`db`.`v`", declared.subList(0, 1), body));
+        Assertions.assertEquals("View `lake`.`db`.`v` returns 2 columns, but declares 1", count.getMessage());
+    }
+
     private static PluginDrivenExternalTable pluginView(boolean viewMetadata) {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.getType()).thenReturn(TableType.PLUGIN_EXTERNAL_TABLE);
@@ -204,6 +433,11 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
 
     private static CollectRelation collectFrom(Plan plan, UnboundRelation relation, PluginDrivenExternalTable table,
             StatementContext.TableFrom tableFrom) {
+        return collectFrom(plan, relation, table, tableFrom, false);
+    }
+
+    private static CollectRelation collectFrom(Plan plan, UnboundRelation relation, PluginDrivenExternalTable table,
+            StatementContext.TableFrom tableFrom, boolean insideExternalView) {
         ConnectContext connectContext = Mockito.mock(ConnectContext.class);
         Mockito.when(connectContext.getCurrentUserIdentity()).thenReturn(UserIdentity.ROOT);
         StatementContext statementContext = Mockito.mock(StatementContext.class);
@@ -218,6 +452,9 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
         Mockito.when(statementContext.getAndCacheTable(Mockito.eq(relation.getNameParts()), Mockito.eq(tableFrom),
                 Mockito.any())).thenReturn(table);
         Mockito.when(statementContext.getPlannerHooks()).thenReturn(Collections.emptySet());
+        Mockito.when(statementContext.recordConnectorView(Mockito.any())).thenAnswer(
+                invocation -> invocation.<PluginDrivenExternalTable>getArgument(0).isView());
+        Mockito.when(statementContext.inExternalViewExpansion()).thenReturn(insideExternalView);
         CollectRelation collector = Mockito.spy(new CollectRelation(false));
         Mockito.doNothing().when(collector).parseAndCollectFromConnectorView(Mockito.any(), Mockito.any());
         // A query names its relation; an INSERT target reaches the collector without one, as from an INSERT sink.

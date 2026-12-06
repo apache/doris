@@ -24,10 +24,10 @@ dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spar
 dialect_spark_only	CREATE VIEW `dialect_spark_only` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_rest_m0_h0_c0_d0_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m0_h0_c0_d0_spark_only_show_dialects --
-dialect_spark_only	LEGACY		spark	spark	
+dialect_spark_only	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m0_h0_c0_d1_standard --
 7
@@ -54,10 +54,10 @@ dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spar
 dialect_spark_only	CREATE VIEW `dialect_spark_only` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_rest_m0_h0_c0_d1_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m0_h0_c0_d1_spark_only_show_dialects --
-dialect_spark_only	LEGACY		spark	spark	
+dialect_spark_only	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m0_h0_c1_d0_standard --
 7
@@ -84,10 +84,10 @@ dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spar
 dialect_spark_only	CREATE VIEW `dialect_spark_only` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_rest_m0_h0_c1_d0_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m0_h0_c1_d0_spark_only_show_dialects --
-dialect_spark_only	LEGACY		spark	spark	
+dialect_spark_only	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m0_h0_c1_d1_standard --
 7
@@ -114,10 +114,10 @@ dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spar
 dialect_spark_only	CREATE VIEW `dialect_spark_only` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_rest_m0_h0_c1_d1_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m0_h0_c1_d1_spark_only_show_dialects --
-dialect_spark_only	LEGACY		spark	spark	
+dialect_spark_only	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m1_h0_c0_d0_standard --
 42
@@ -135,13 +135,14 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_rest_m1_h0_c0_d0_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_rest_m1_h0_c0_d0_show_dialects --
-dialect_standard	ICEBERG_VIEW	2	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	2	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	2	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m1_h0_c0_d0_spark_only_show_dialects --
-dialect_spark_only	ICEBERG_VIEW	2	spark		View dialect_spark_only: no executable SQL representation. Stored dialects: [spark], enabled converters: []
+dialect_spark_only	ICEBERG_VIEW	2	spark	false	SELECT CAST(7 AS INT) AS spark_value	View dialect_spark_only: no executable SQL representation. Stored dialects: [spark], enabled converters: []
 
 -- !view_p0_rest_m1_h0_c0_d1_standard --
 42
@@ -159,13 +160,14 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_rest_m1_h0_c0_d1_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_rest_m1_h0_c0_d1_show_dialects --
-dialect_standard	ICEBERG_VIEW	2	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	2	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	2	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m1_h0_c0_d1_spark_only_show_dialects --
-dialect_spark_only	ICEBERG_VIEW	2	spark		View dialect_spark_only: no executable SQL representation. Stored dialects: [spark], enabled converters: []
+dialect_spark_only	ICEBERG_VIEW	2	spark	false	SELECT CAST(7 AS INT) AS spark_value	View dialect_spark_only: no executable SQL representation. Stored dialects: [spark], enabled converters: []
 
 -- !view_p0_rest_m1_h0_c1_d0_standard --
 42
@@ -189,13 +191,14 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_rest_m1_h0_c1_d0_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_rest_m1_h0_c1_d0_show_dialects --
-dialect_standard	ICEBERG_VIEW	2	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	2	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	2	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m1_h0_c1_d0_spark_only_show_dialects --
-dialect_spark_only	ICEBERG_VIEW	2	spark		View dialect_spark_only: no executable SQL representation. Stored dialects: [spark], enabled converters: []
+dialect_spark_only	ICEBERG_VIEW	2	spark	false	SELECT CAST(7 AS INT) AS spark_value	View dialect_spark_only: no executable SQL representation. Stored dialects: [spark], enabled converters: []
 
 -- !view_p0_rest_m1_h0_c1_d1_standard --
 42
@@ -219,13 +222,14 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_rest_m1_h0_c1_d1_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_rest_m1_h0_c1_d1_show_dialects --
-dialect_standard	ICEBERG_VIEW	2	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	2	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	2	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_m1_h0_c1_d1_spark_only_show_dialects --
-dialect_spark_only	ICEBERG_VIEW	2	spark		View dialect_spark_only: no executable SQL representation. Stored dialects: [spark], enabled converters: []
+dialect_spark_only	ICEBERG_VIEW	2	spark	false	SELECT CAST(7 AS INT) AS spark_value	View dialect_spark_only: no executable SQL representation. Stored dialects: [spark], enabled converters: []
 
 -- !view_p0_rest_explicit_defaults_standard --
 7
@@ -252,10 +256,10 @@ dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spar
 dialect_spark_only	CREATE VIEW `dialect_spark_only` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_rest_explicit_defaults_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_rest_explicit_defaults_spark_only_show_dialects --
-dialect_spark_only	LEGACY		spark	spark	
+dialect_spark_only	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !rest_alter_default --
 7
@@ -271,6 +275,15 @@ dialect_spark_only	LEGACY		spark	spark
 
 -- !rest_invoker_on --
 42
+
+-- !rest_invoker_cross --
+6
+
+-- !rest_invoker_cross_cte --
+6
+
+-- !rest_invoker_cross_in --
+6
 
 -- !rest_refresh_off_before --
 7
@@ -296,6 +309,28 @@ declared_col	int	No	true	\N
 -- !rest_to_legacy --
 9
 
+-- !rest_widened_types --
+6	alice	GOLD	web	42	2024-01-02T03:04:05	1.50	1.5
+
+-- !rest_widened_types_desc --
+amount	decimal(20,2)	Yes	true	\N	
+answer	int	Yes	true	\N	
+channel	text	Yes	true	\N	
+k	int	Yes	true	\N	
+name	text	Yes	true	\N	
+note_uc	text	Yes	true	\N	
+ratio	double	Yes	true	\N	
+ts	datetime(6)	Yes	true	\N	
+
+-- !rest_udf_reader_db --
+6
+
+-- !rest_udf_global --
+-1
+
+-- !rest_to_legacy_internal --
+6
+
 -- !view_p0_iceberg_hms_m0_h0_c0_d0_standard --
 7
 
@@ -310,7 +345,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_m0_h0_c0_d0_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m0_h0_c0_d1_standard --
 7
@@ -326,7 +361,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_m0_h0_c0_d1_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m0_h0_c1_d0_standard --
 7
@@ -342,7 +377,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_m0_h0_c1_d0_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m0_h0_c1_d1_standard --
 7
@@ -358,7 +393,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_m0_h0_c1_d1_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m0_h1_c0_d0_standard --
 7
@@ -378,7 +413,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_m0_h1_c0_d0_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m0_h1_c0_d1_standard --
 7
@@ -398,7 +433,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_m0_h1_c0_d1_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m0_h1_c1_d0_standard --
 7
@@ -418,7 +453,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_m0_h1_c1_d0_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m0_h1_c1_d1_standard --
 7
@@ -438,7 +473,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_m0_h1_c1_d1_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h0_c0_d0_standard --
 42
@@ -454,10 +489,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_iceberg_hms_m1_h0_c0_d0_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_iceberg_hms_m1_h0_c0_d0_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h0_c0_d1_standard --
 42
@@ -473,10 +509,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_iceberg_hms_m1_h0_c0_d1_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_iceberg_hms_m1_h0_c0_d1_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h0_c1_d0_standard --
 42
@@ -492,10 +529,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_iceberg_hms_m1_h0_c1_d0_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_iceberg_hms_m1_h0_c1_d0_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h0_c1_d0_cross --
 6
@@ -514,10 +552,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_iceberg_hms_m1_h0_c1_d1_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_iceberg_hms_m1_h0_c1_d1_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h0_c1_d1_cross --
 6
@@ -540,10 +579,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_iceberg_hms_m1_h1_c0_d0_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_iceberg_hms_m1_h1_c0_d0_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h1_c0_d1_standard --
 42
@@ -563,10 +603,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_iceberg_hms_m1_h1_c0_d1_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_iceberg_hms_m1_h1_c0_d1_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h1_c1_d0_standard --
 42
@@ -586,10 +627,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_iceberg_hms_m1_h1_c1_d0_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_iceberg_hms_m1_h1_c1_d0_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h1_c1_d0_cross --
 6
@@ -612,10 +654,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_iceberg_hms_m1_h1_c1_d1_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_iceberg_hms_m1_h1_c1_d1_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_iceberg_hms_m1_h1_c1_d1_cross --
 6
@@ -634,7 +677,7 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS spark_value
 
 -- !view_p0_iceberg_hms_explicit_defaults_show_dialects --
-dialect_standard	LEGACY		spark	spark	
+dialect_standard	LEGACY		spark	true	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_hive_m0_h0_c0_d0_standard --
 7
@@ -649,7 +692,7 @@ spark_value	int	Yes	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS `spark_value`
 
 -- !view_p0_hive_m0_h0_c0_d0_show_dialects --
-dialect_standard	LEGACY		hive	hive	
+dialect_standard	LEGACY		hive	true	SELECT CAST(7 AS INT) AS `spark_value`	
 
 -- !view_p0_hive_m0_h0_c0_d0_cross --
 5
@@ -667,7 +710,7 @@ spark_value	int	Yes	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS `spark_value`
 
 -- !view_p0_hive_m0_h0_c0_d1_show_dialects --
-dialect_standard	LEGACY		hive	hive	
+dialect_standard	LEGACY		hive	true	SELECT CAST(7 AS INT) AS `spark_value`	
 
 -- !view_p0_hive_m0_h0_c0_d1_cross --
 5
@@ -685,7 +728,7 @@ spark_value	int	Yes	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS `spark_value`
 
 -- !view_p0_hive_m0_h0_c1_d0_show_dialects --
-dialect_standard	LEGACY		hive	hive	
+dialect_standard	LEGACY		hive	true	SELECT CAST(7 AS INT) AS `spark_value`	
 
 -- !view_p0_hive_m0_h0_c1_d0_cross --
 5
@@ -703,7 +746,7 @@ spark_value	int	Yes	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS `spark_value`
 
 -- !view_p0_hive_m0_h0_c1_d1_show_dialects --
-dialect_standard	LEGACY		hive	hive	
+dialect_standard	LEGACY		hive	true	SELECT CAST(7 AS INT) AS `spark_value`	
 
 -- !view_p0_hive_m0_h0_c1_d1_cross --
 5
@@ -721,10 +764,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_hive_m1_h0_c0_d0_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_hive_m1_h0_c0_d0_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_hive_m1_h0_c0_d0_traditional_show_create_view --
 traditional_view	CREATE VIEW `traditional_view` (`hive_value`) AS SELECT CAST(9 AS INT) AS `hive_value`	utf8mb4	utf8mb4_0900_bin
@@ -742,10 +786,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_hive_m1_h0_c0_d1_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_hive_m1_h0_c0_d1_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_hive_m1_h0_c0_d1_traditional_show_create_view --
 traditional_view	CREATE VIEW `traditional_view` (`hive_value`) AS SELECT CAST(9 AS INT) AS `hive_value`	utf8mb4	utf8mb4_0900_bin
@@ -763,10 +808,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_hive_m1_h0_c1_d0_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_hive_m1_h0_c1_d0_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_hive_m1_h0_c1_d0_traditional_show_create_view --
 traditional_view	CREATE VIEW `traditional_view` (`hive_value`) AS SELECT CAST(9 AS INT) AS `hive_value`	utf8mb4	utf8mb4_0900_bin
@@ -787,10 +833,11 @@ declared_col	int	No	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value	utf8mb4	utf8mb4_0900_bin
 
 -- !view_p0_hive_m1_h0_c1_d1_show_create_table --
-dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(42 AS INT) AS doris_value
+dialect_standard	CREATE VIEW `dialect_standard` (`declared_col`) AS SELECT CAST(42 AS INT) AS doris_value
 
 -- !view_p0_hive_m1_h0_c1_d1_show_dialects --
-dialect_standard	ICEBERG_VIEW	1	spark,DoRiS	DoRiS	
+dialect_standard	ICEBERG_VIEW	1	DoRiS	true	SELECT CAST(42 AS INT) AS doris_value	
+dialect_standard	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS spark_value	
 
 -- !view_p0_hive_m1_h0_c1_d1_traditional_show_create_view --
 traditional_view	CREATE VIEW `traditional_view` (`hive_value`) AS SELECT CAST(9 AS INT) AS `hive_value`	utf8mb4	utf8mb4_0900_bin
@@ -811,10 +858,26 @@ spark_value	int	Yes	true	\N
 dialect_standard	CREATE VIEW `dialect_standard` AS SELECT CAST(7 AS INT) AS `spark_value`
 
 -- !view_p0_hive_explicit_defaults_show_dialects --
-dialect_standard	LEGACY		hive	hive	
+dialect_standard	LEGACY		hive	true	SELECT CAST(7 AS INT) AS `spark_value`	
 
 -- !view_p0_hive_explicit_defaults_cross --
 5
+
+-- !iceberg_hms_hive_db_tables --
+hive_over_dialect
+hive_over_table
+
+-- !hive_over_table --
+3
+
+-- !hive_over_dialect_off --
+5
+
+-- !hive_over_dialect_on --
+6
+
+-- !iceberg_hms_hive_over_dialect --
+6
 
 -- !hive_drop_metadata_kept --
 1	0

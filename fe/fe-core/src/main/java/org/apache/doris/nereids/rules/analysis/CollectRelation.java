@@ -21,6 +21,7 @@ import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.NameSpaceContext;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
@@ -44,6 +45,7 @@ import org.apache.doris.nereids.analyzer.UnboundTVFTableSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.Rule;
@@ -56,7 +58,6 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
-import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
@@ -66,6 +67,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.AutoCloseSessionVariable;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -254,14 +256,19 @@ public class CollectRelation implements AnalysisRuleFactory {
         if (table instanceof View) {
             parseAndCollectFromView(tableQualifier, (View) table, cascadesContext);
         }
-        // Mirrors the view branch of BindRelation, which rejects time travel on a view. Without
-        // SUPPORTS_VIEW_METADATA an external view's body is never collected and isView() is not asked, as before.
+        // Mirrors the view branch of BindRelation, which rejects time travel on a view. An external view's body is
+        // collected when its catalog reads views through SUPPORTS_VIEW_METADATA, or when it is met inside the body of
+        // an external view being collected, whose tables all have to be locked. Elsewhere it is not collected and
+        // isView() is not asked here, as before. Binding follows the isView() answer recorded here.
         if (tableFrom == TableFrom.QUERY && unboundRelation.isPresent()
                 && !unboundRelation.get().getTableSnapshot().isPresent()
-                && table instanceof PluginDrivenExternalTable && table.getType() == TableType.PLUGIN_EXTERNAL_TABLE
-                && ((PluginDrivenExternalTable) table).usesViewMetadata()
-                && ((PluginDrivenExternalTable) table).isView()) {
-            parseAndCollectFromConnectorView((PluginDrivenExternalTable) table, cascadesContext);
+                && table instanceof PluginDrivenExternalTable && table.getType() == TableType.PLUGIN_EXTERNAL_TABLE) {
+            PluginDrivenExternalTable external = (PluginDrivenExternalTable) table;
+            StatementContext statement = cascadesContext.getStatementContext();
+            if ((external.usesViewMetadata() || statement.inExternalViewExpansion())
+                    && statement.recordConnectorView(external)) {
+                parseAndCollectFromConnectorView(external, cascadesContext);
+            }
         }
         // we need to collect stream table's base table as well
         if (table instanceof BaseTableStream) {
@@ -338,28 +345,35 @@ public class CollectRelation implements AnalysisRuleFactory {
             parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
         }
         // A Doris view's names resolve in the session's namespace, also inside a view read through view metadata,
-        // as BindRelation.parseAndAnalyzeDorisView binds them.
+        // as BindRelation.parseAndAnalyzeDorisView binds them. Binding analyzes the body, and the stored view
+        // definitions nested in it, under the view's saved session variables, so those are read under them here too.
         StatementContext statement = parentContext.getStatementContext();
         Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(null);
+        Map<String, String> previousVariables = statement.exchangeCollectedViewSessionVariables(
+                viewInfo.second == null || viewInfo.second.isEmpty()
+                        ? statement.getCollectedViewSessionVariables() : viewInfo.second);
         try {
             collectFromViewBody(parsedViewPlan, parentContext);
         } finally {
+            statement.exchangeCollectedViewSessionVariables(previousVariables);
             statement.exchangeExternalViewQualifier(previous);
         }
     }
 
     /**
-     * Collects the tables the body of a view read through view metadata reads, from the per-statement snapshot that
-     * BindRelation.analyzeConnectorView expands, with the same name resolution. This puts them in the statement
-     * before the read locks are taken: an internal table reached through iceberg.view.catalog-mapping is locked like
-     * any other, and the view's metadata is read outside the locks. A view that binding rejects (no Doris SQL,
-     * definer rights, a cycle, a body that is not a query) is skipped; binding reports it. A view read through its
-     * Hive definition, which binding analyzes in the view's own catalog and database, is not collected, as before.
+     * Collects the tables an external view's body reads, the way binding analyzes that body, so that they are in the
+     * statement before the read locks are taken: an internal table reached through iceberg.view.catalog-mapping is
+     * locked like any other, and the view's metadata is read outside the locks. A body read through view metadata
+     * comes from the per-statement snapshot BindRelation.analyzeConnectorView expands, with the same name
+     * resolution; a stored definition (a Hive view, or a view of a catalog without SUPPORTS_VIEW_METADATA) is
+     * converted by the session dialect and resolved in the view's own catalog and database, as
+     * BindRelation.parseAndAnalyzeExternalView does. A view that binding rejects (no Doris SQL, definer rights, a
+     * cycle, a body that is not a query) is skipped; binding reports it.
      */
     protected void parseAndCollectFromConnectorView(PluginDrivenExternalTable table, CascadesContext parentContext) {
         ConnectorViewMetadata view = table.getViewMetadata();
         ExternalViewDialect.Selection selection = ExternalViewDialect.select(view, Set.of());
-        if (selection.diagnostic() != null || view.requiresDefinerRights() || view.legacyDefinition() != null) {
+        if (selection.diagnostic() != null || view.requiresDefinerRights()) {
             return;
         }
         StatementContext statement = parentContext.getStatementContext();
@@ -367,21 +381,59 @@ public class CollectRelation implements AnalysisRuleFactory {
         if (!statement.enterExternalView(identity)) {
             return;
         }
-        String currentCatalog = table.getCatalog().getName();
-        Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(
-                names -> BindRelation.qualifyConnectorView(view, currentCatalog, names));
         try {
-            LogicalPlan parsedViewPlan = new NereidsParser().parseSingle(selection.sql());
-            if (parsedViewPlan instanceof Command) {
+            if (view.legacyDefinition() != null) {
+                collectFromStoredDefinition(table, selection.sql(), parentContext);
                 return;
             }
-            if (parsedViewPlan instanceof UnboundResultSink) {
-                parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
+            String currentCatalog = table.getCatalog().getName();
+            String viewName = BindRelation.qualifiedConnectorViewName(table);
+            Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(
+                    names -> BindRelation.qualifyConnectorView(view, viewName, currentCatalog, names));
+            try {
+                LogicalPlan parsedViewPlan = BindRelation.parseConnectorViewSql(selection.sql());
+                if (!BindRelation.isQuery(parsedViewPlan)) {
+                    return;
+                }
+                if (parsedViewPlan instanceof UnboundResultSink) {
+                    parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
+                }
+                collectFromViewBody(parsedViewPlan, parentContext);
+            } finally {
+                statement.exchangeExternalViewQualifier(previous);
             }
+        } finally {
+            statement.leaveExternalView(identity);
+        }
+    }
+
+    /**
+     * Collects a view's stored definition the way BindRelation.parseAndAnalyzeExternalView analyzes it. Inside a
+     * Doris view binding converts and parses it under that view's saved session variables, whose SQL mode and
+     * dialect decide what the text means, so it is read under them here too.
+     */
+    private void collectFromStoredDefinition(PluginDrivenExternalTable table, String ddlSql,
+            CascadesContext parentContext) {
+        ConnectContext ctx = parentContext.getConnectContext();
+        LogicalPlan parsedViewPlan;
+        try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(ctx,
+                parentContext.getStatementContext().getCollectedViewSessionVariables())) {
+            parsedViewPlan = new NereidsParser().parseSingle(
+                    SqlDialectHelper.convertSqlByDialect(ddlSql, ctx.getSessionVariable()));
+        }
+        if (parsedViewPlan instanceof UnboundResultSink) {
+            parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
+        }
+        StatementContext statement = parentContext.getStatementContext();
+        NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
+        Function<List<String>, List<String>> previousQualifier = statement.exchangeExternalViewQualifier(null);
+        try {
+            ctx.changeDefaultCatalog(table.getCatalog().getName());
+            ctx.setDatabase(table.getDatabase().getFullName());
             collectFromViewBody(parsedViewPlan, parentContext);
         } finally {
-            statement.exchangeExternalViewQualifier(previous);
-            statement.leaveExternalView(identity);
+            ctx.restoreNameSpaceContext(previousNamespace);
+            statement.exchangeExternalViewQualifier(previousQualifier);
         }
     }
 

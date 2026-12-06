@@ -17,11 +17,13 @@
 
 package org.apache.doris.connector.hms;
 
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Map;
 
 class HmsTableInfoRelationKindTest {
@@ -51,6 +53,37 @@ class HmsTableInfoRelationKindTest {
                 missingLocation::getRelationKind).getMessage().contains("metadata_location"));
         Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
                 tableMarkedAsView::getRelationKind).getMessage().contains("Conflicting HMS types"));
+    }
+
+    @Test
+    void rawMarkersFollowTheListingRules() {
+        // WHY (review F-09): one listing pass classifies entries on the raw metastore fields, without converting
+        // their columns: an Iceberg view by HiveCatalog.listViews' rule (ICEBERG-VIEW in any case), a Hive view as
+        // a VIRTUAL_VIEW without an Iceberg table_type. MUTATION: drop the VIRTUAL_VIEW or marker test -> red.
+        Assertions.assertTrue(HmsTableInfo.isMarkedIcebergView(VIRTUAL_VIEW, Map.of("table_type", "iceberg-view")));
+        Assertions.assertFalse(HmsTableInfo.isMarkedIcebergView("EXTERNAL_TABLE",
+                Map.of("table_type", "ICEBERG-VIEW")));
+        Assertions.assertFalse(HmsTableInfo.isMarkedIcebergView(VIRTUAL_VIEW, null));
+        Assertions.assertTrue(HmsTableInfo.isMarkedHiveView(VIRTUAL_VIEW, null));
+        Assertions.assertFalse(HmsTableInfo.isMarkedHiveView(VIRTUAL_VIEW, Map.of("table_type", "ICEBERG-VIEW")));
+        Assertions.assertFalse(HmsTableInfo.isMarkedHiveView(VIRTUAL_VIEW, Map.of("table_type", "ICEBERG")));
+        Assertions.assertFalse(HmsTableInfo.isMarkedHiveView("MATERIALIZED_VIEW", Map.of()));
+    }
+
+    @Test
+    void hiveViewDefinitionNeedsItsText() {
+        // WHY (review F-22): the Hive and Iceberg connectors build a Hive view's definition with one helper; a view
+        // without text fails with its name instead of producing an empty body.
+        HmsTableInfo view = HmsTableInfo.builder().dbName("db").tableName("hv").tableType(VIRTUAL_VIEW)
+                .parameters(Map.of()).viewOriginalText("SELECT 9").viewExpandedText("SELECT 9 AS h").build();
+        ConnectorViewDefinition definition = HmsViewText.toViewDefinition(view, "hive", List.of());
+        Assertions.assertEquals("SELECT 9 AS h", definition.getSql());
+        Assertions.assertEquals("hive", definition.getDialect());
+        HmsTableInfo blank = HmsTableInfo.builder().dbName("db").tableName("hv").tableType(VIRTUAL_VIEW)
+                .parameters(Map.of()).viewExpandedText(" ").build();
+        Assertions.assertEquals("Hive view db.hv has no view definition text", Assertions.assertThrows(
+                DorisConnectorException.class, () -> HmsViewText.toViewDefinition(blank, "hive", List.of()))
+                .getMessage());
     }
 
     private static HmsTableInfo relation(String name, String hmsType, Map<String, String> parameters) {

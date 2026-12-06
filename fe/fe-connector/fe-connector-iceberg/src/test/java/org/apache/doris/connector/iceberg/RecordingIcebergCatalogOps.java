@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
 import org.apache.doris.connector.spi.ddl.DropRefChange;
@@ -67,6 +68,10 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
     boolean viewExists;
     /** Canned SDK view returned by {@link #loadView(String, String)}. */
     View view;
+    /** HMS entries by name, for an Iceberg HMS catalog; {@code null} for any other catalog type. */
+    Map<String, HmsTableInfo> hmsRelations;
+    /** Canned answer of {@link #hmsViewNames(String)}. */
+    List<String> hmsViews = new ArrayList<>();
     RuntimeException loadViewFailure;
     /** The (dbName, viewName) the metadata layer passed to the most recent {@link #loadView}. */
     String lastLoadViewDb;
@@ -205,6 +210,31 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
         lastLoadViewDb = dbName;
         lastLoadViewName = viewName;
         return view;
+    }
+
+    @Override
+    public boolean supportsHmsRelations() {
+        return hmsRelations != null;
+    }
+
+    @Override
+    public Optional<HmsTableInfo> hmsRelation(String dbName, String name) {
+        log.add("hmsRelation:" + dbName + "." + name);
+        return Optional.ofNullable(hmsRelations.get(name));
+    }
+
+    @Override
+    public List<String> hmsViewNames(String dbName) {
+        log.add("hmsViewNames:" + dbName);
+        return hmsViews;
+    }
+
+    @Override
+    public List<String> hmsRelationNames(String dbName) {
+        log.add("hmsRelationNames:" + dbName);
+        List<String> names = new ArrayList<>(tables);
+        names.addAll(hmsViews);
+        return names;
     }
 
     @Override

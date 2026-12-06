@@ -92,6 +92,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -952,15 +953,21 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * Whether the connector serves this catalog's views through {@link ConnectorMetadata#getViewMetadata}
      * ({@link ConnectorCapability#SUPPORTS_VIEW_METADATA}). Without it every view path keeps the original
      * contract: one {@code getViewDefinition} per read, analyzed in the catalog and database holding the view.
+     * Within a statement the first answer for the catalog holds, so that every phase of planning takes the same path.
      */
     public boolean usesViewMetadata() {
-        return ((PluginDrivenExternalCatalog) catalog).hasConnectorCapability(
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        BooleanSupplier current = () -> pluginCatalog.hasConnectorCapability(
                 ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        ConnectContext context = ConnectContext.get();
+        return context == null || context.getStatementContext() == null ? current.getAsBoolean()
+                : context.getStatementContext().viewMetadataMode(pluginCatalog.getId(), current);
     }
 
     /**
      * Reads this view. With {@link #usesViewMetadata()} the connector's snapshot is shared by the whole statement;
-     * otherwise the single stored definition is wrapped as a {@code LEGACY} snapshot, which only diagnostics read.
+     * otherwise the single stored definition is wrapped as a {@code LEGACY} snapshot, from which
+     * {@link #getViewText()} takes the SQL every such view runs.
      */
     public ConnectorViewMetadata getViewMetadata() {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
@@ -995,6 +1002,26 @@ public class PluginDrivenExternalTable extends ExternalTable {
             throw new DorisConnectorException(selection.diagnostic());
         }
         return selection.sql();
+    }
+
+    /**
+     * The statement SHOW CREATE TABLE and SHOW CREATE VIEW print for this view. Without {@link #usesViewMetadata()}
+     * it is {@code CREATE VIEW `name` AS <stored SQL>}, as before. With it the declared columns name the output, not
+     * the aliases in the SQL, and the SQL is the one Doris runs; a view without one fails with the reason.
+     */
+    public String getCreateViewStatement() {
+        if (!usesViewMetadata()) {
+            return String.format("CREATE VIEW `%s` AS ", getName()) + getViewText();
+        }
+        ConnectorViewMetadata view = getViewMetadata();
+        ExternalViewDialect.Selection selection = ExternalViewDialect.select(view, Set.of());
+        if (selection.diagnostic() != null) {
+            throw new DorisConnectorException(selection.diagnostic());
+        }
+        String columns = view.columns().stream()
+                .map(column -> "`" + column.getName().replace("`", "``") + "`")
+                .collect(Collectors.joining(", "));
+        return "CREATE VIEW `" + getName().replace("`", "``") + "` (" + columns + ") AS " + selection.sql();
     }
 
     /**

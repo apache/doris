@@ -900,6 +900,15 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertSame(first, statement.getOrLoadExternalView(reader, "db", "v", () -> first));
         Assertions.assertSame(first, statement.getOrLoadExternalView(reader, "db", "v", () -> second));
         Assertions.assertSame(second, statement.getOrLoadExternalView(otherReader, "db", "v", () -> second));
+        // Review F-19: the same reader in another catalog, or in another query of a reused statement, reads anew.
+        ConnectorSession otherCatalog = noneScopedSession();
+        Mockito.when(otherCatalog.getUser()).thenReturn("reader");
+        Mockito.when(otherCatalog.getCatalogId()).thenReturn(2L);
+        Assertions.assertSame(second, statement.getOrLoadExternalView(otherCatalog, "db", "v", () -> second));
+        ConnectorSession otherQuery = noneScopedSession();
+        Mockito.when(otherQuery.getUser()).thenReturn("reader");
+        Mockito.when(otherQuery.getQueryId()).thenReturn("q2");
+        Assertions.assertSame(second, statement.getOrLoadExternalView(otherQuery, "db", "v", () -> second));
         statement.resetConnectorStatementScope();
         Assertions.assertSame(second, statement.getOrLoadExternalView(reader, "db", "v", () -> second));
     }
@@ -929,6 +938,67 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertEquals("declared", result.get().getSchema().get(0).getName());
         Mockito.verify(metadata, Mockito.never())
                 .getViewDefinition(Mockito.any(), Mockito.anyString(), Mockito.anyString());
+    }
+
+    @Test
+    public void createViewStatementNamesTheDeclaredColumnsOnlyInDialectMode() {
+        // WHY (review F-03, F-04): SHOW CREATE TABLE and SHOW CREATE VIEW print this one statement. In dialect mode
+        // the declared columns name the output, not the SQL's aliases, and a view without Doris SQL fails with the
+        // reason; without the capability the statement is byte-identical to before. MUTATION: render only the SQL
+        // in dialect mode -> no column list -> red.
+        ConnectorViewDefinition stored = new ConnectorViewDefinition("SELECT 7 AS spark_value", "spark",
+                ImmutableList.of());
+        PluginDrivenExternalTable off = initSchemaViewTable(stored, true);
+        Deencapsulation.setField(off, "name", "v1");
+        Assertions.assertEquals("CREATE VIEW `v1` AS SELECT 7 AS spark_value", off.getCreateViewStatement());
+
+        PluginDrivenExternalTable on = initSchemaViewTable(stored, true);
+        Deencapsulation.setField(on, "name", "v1");
+        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) on.getCatalog();
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_VIEW_METADATA)).thenReturn(true);
+        ConnectorMetadata metadata = catalog.getConnector().getMetadata(null);
+        List<ConnectorColumn> declared = ImmutableList.of(
+                new ConnectorColumn("declared_col", ConnectorType.of("INT"), "", true, null, true),
+                new ConnectorColumn("a`b", ConnectorType.of("INT"), "", true, null, true));
+        Mockito.when(metadata.getViewMetadata(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1"))).thenReturn(
+                new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v1", List.of("db1"), declared,
+                        List.of(new ConnectorViewMetadata.Representation("sql", "spark", "SELECT 7, 8"),
+                                new ConnectorViewMetadata.Representation("sql", "doris", "SELECT 42 AS x, 43")),
+                        null, null, List.of("db1"), null, Map.of(), List.of("spark"), null, false));
+        Assertions.assertEquals("CREATE VIEW `v1` (`declared_col`, `a``b`) AS SELECT 42 AS x, 43",
+                on.getCreateViewStatement());
+
+        Mockito.when(metadata.getViewMetadata(Mockito.any(), Mockito.eq("db1"), Mockito.eq("v1"))).thenReturn(
+                new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v1", List.of("db1"), declared,
+                        List.of(new ConnectorViewMetadata.Representation("sql", "spark", "SELECT 7, 8")),
+                        null, null, List.of("db1"), null, Map.of(), List.of("spark"), null, false));
+        DorisConnectorException noDorisSql = Assertions.assertThrows(DorisConnectorException.class,
+                on::getCreateViewStatement);
+        Assertions.assertTrue(noDorisSql.getMessage().contains("no executable SQL representation"),
+                noDorisSql.getMessage());
+    }
+
+    @Test
+    public void viewMetadataModeHoldsForTheWholeStatement() {
+        // WHY (review F-02, shape b): an ALTER CATALOG between the table collection and binding must not make one
+        // phase read a view through view metadata and the other through its stored definition, so within a
+        // statement the first answer holds; outside one the catalog answers each time. MUTATION: ask the catalog
+        // each time -> the second answer is false -> red.
+        PluginDrivenExternalTable table = initSchemaViewTable(
+                new ConnectorViewDefinition("SELECT 7", "spark", ImmutableList.of()), true);
+        PluginDrivenExternalCatalog catalog = (PluginDrivenExternalCatalog) table.getCatalog();
+        Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_VIEW_METADATA))
+                .thenReturn(true, false, false);
+        ConnectContext context = new ConnectContext();
+        context.setStatementContext(new StatementContext(context, null));
+        context.setThreadLocalInfo();
+        try {
+            Assertions.assertTrue(table.usesViewMetadata());
+            Assertions.assertTrue(table.usesViewMetadata(), "ALTER CATALOG turned the switch off in between");
+        } finally {
+            ConnectContext.remove();
+        }
+        Assertions.assertFalse(table.usesViewMetadata());
     }
 
     @Test

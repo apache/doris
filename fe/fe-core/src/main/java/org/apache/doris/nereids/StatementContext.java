@@ -141,6 +141,7 @@ import java.util.Stack;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.GuardedBy;
@@ -333,9 +334,19 @@ public class StatementContext implements Closeable {
     // save view's def and sql mode to avoid them change before lock
     private final Map<List<String>, Pair<String, Map<String, String>>> viewInfos = Maps.newHashMap();
     private volatile Map<ExternalViewLookup, ConnectorViewMetadata> externalViews = new ConcurrentHashMap<>();
+    // Per planning attempt, what the table collection decided before the read locks, so that binding expands the same
+    // view bodies: each catalog's SUPPORTS_VIEW_METADATA answer, and whether each external relation is a view.
+    private volatile Map<Long, Boolean> viewMetadataModes = new ConcurrentHashMap<>();
+    private volatile Map<PluginDrivenExternalTable, Boolean> connectorViews =
+            Collections.synchronizedMap(new IdentityHashMap<>());
 
     private final Set<String> activeExternalViews = new HashSet<>();
     private Function<List<String>, List<String>> externalViewQualifier;
+    // The saved session variables of the innermost Doris view whose body the table collection is reading. Binding
+    // analyzes that body, and the view bodies nested in it, under them.
+    private Map<String, String> collectedViewSessionVariables;
+    // True while the read locks that lock() took for the collected tables are held.
+    private volatile boolean readLocksTaken;
 
     // save insert into schema to avoid schema changed between two read locks
     private final List<Column> insertTargetSchema = new ArrayList<>();
@@ -546,12 +557,69 @@ public class StatementContext implements Closeable {
         return externalViews.computeIfAbsent(lookup, ignored -> loader.get());
     }
 
+    /**
+     * Whether a catalog reads views through SUPPORTS_VIEW_METADATA. The first answer holds for the rest of the planning
+     * attempt, so that the table collection and binding take the same path even when ALTER CATALOG changes the switch
+     * in between.
+     */
+    public boolean viewMetadataMode(long catalogId, BooleanSupplier current) {
+        Boolean mode = viewMetadataModes.get(catalogId);
+        if (mode == null) {
+            boolean answer = current.getAsBoolean();
+            mode = viewMetadataModes.putIfAbsent(catalogId, answer);
+            return mode == null ? answer : mode;
+        }
+        return mode;
+    }
+
+    /**
+     * Records whether an external relation the table collection reads is a view, and returns it. Binding follows the
+     * record ({@link #isConnectorView}), so a REFRESH that lands between the two phases cannot make binding expand a
+     * view body the collection did not read.
+     */
+    public boolean recordConnectorView(PluginDrivenExternalTable table) {
+        Boolean recorded = connectorViews.get(table);
+        if (recorded == null) {
+            boolean view = table.isView();
+            recorded = connectorViews.putIfAbsent(table, view);
+            return recorded == null ? view : recorded;
+        }
+        return recorded;
+    }
+
+    /** Whether an external relation is a view: as the table collection recorded it, otherwise as the table says. */
+    public boolean isConnectorView(PluginDrivenExternalTable table) {
+        Boolean recorded = connectorViews.get(table);
+        return recorded != null ? recorded : table.isView();
+    }
+
+    /**
+     * Installs the saved session variables of the Doris view whose body the table collection reads, and returns the
+     * previous ones. Only a view that saved variables replaces them, as
+     * {@link org.apache.doris.qe.AutoCloseSessionVariable} does for binding.
+     */
+    public Map<String, String> exchangeCollectedViewSessionVariables(Map<String, String> variables) {
+        Map<String, String> previous = collectedViewSessionVariables;
+        collectedViewSessionVariables = variables;
+        return previous;
+    }
+
+    /** The session variables binding analyzes the view body being collected under, or null for the session's own. */
+    public Map<String, String> getCollectedViewSessionVariables() {
+        return collectedViewSessionVariables;
+    }
+
     /** Installs the namespace resolver for the current view body. */
     public Function<List<String>, List<String>> exchangeExternalViewQualifier(
             Function<List<String>, List<String>> qualifier) {
         Function<List<String>, List<String>> previous = externalViewQualifier;
         externalViewQualifier = qualifier;
         return previous;
+    }
+
+    /** Whether analysis is inside the body of an external view that is being expanded or collected. */
+    public boolean inExternalViewExpansion() {
+        return !activeExternalViews.isEmpty();
     }
 
     /** Whether analysis is inside the body of a view whose names resolve in the view's saved namespace. */
@@ -1003,8 +1071,27 @@ public class StatementContext implements Closeable {
             default:
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
-        return tables.computeIfAbsent(
-                tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+        return tables.computeIfAbsent(tableQualifier, k -> {
+            TableIf table = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
+            if (tableFrom == TableFrom.QUERY) {
+                requireCollectedBeforeLocks(k, table);
+            }
+            return table;
+        });
+    }
+
+    /**
+     * lock() takes the read locks of the tables collected before it. A table that binding first resolves afterwards,
+     * while it expands an external view, was not collected and holds no lock, so it is refused instead of being
+     * planned without its lock. Outside external views later resolutions keep their existing behavior.
+     */
+    private void requireCollectedBeforeLocks(List<String> tableQualifier, TableIf table) {
+        if (readLocksTaken && !activeExternalViews.isEmpty() && table.needReadLockWhenPlan()) {
+            throw new AnalysisException("Cannot read table " + String.join(".", tableQualifier)
+                    + " from an external view: it was not collected before the statement took its read locks. This "
+                    + "happens when a view outside iceberg.view.dialect-mode reads a dialect-mode view, or when a "
+                    + "catalog or view changed during planning");
+        }
     }
 
     public void setConnectContext(ConnectContext connectContext) {
@@ -1319,6 +1406,8 @@ public class StatementContext implements Closeable {
         closeConnectorStatementScope();
         this.connectorStatementScope = null;
         this.externalViews = new ConcurrentHashMap<>();
+        this.viewMetadataModes = new ConcurrentHashMap<>();
+        this.connectorViews = Collections.synchronizedMap(new IdentityHashMap<>());
         this.connectorSessionProperties = null;
         this.connectorSessionPropertySource = null;
         this.connectorWriteSchemas.clear();
@@ -1676,10 +1765,12 @@ public class StatementContext implements Closeable {
                     resourceName, Thread.currentThread().getName(),
                     originStatement == null ? null : originStatement.originStmt, tableIf::readUnlock));
         }
+        readLocksTaken = true;
     }
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
+        readLocksTaken = false;
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {
             try {
