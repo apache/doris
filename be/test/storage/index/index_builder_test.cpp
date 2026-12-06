@@ -53,6 +53,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -63,13 +64,13 @@ using namespace testing;
 class ScopedIndexBuilderDebugPoints {
 public:
     ScopedIndexBuilderDebugPoints() : _debug_points_enabled(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->clear();
     }
 
     ~ScopedIndexBuilderDebugPoints() {
         DebugPoints::instance()->clear();
-        config::enable_debug_points = _debug_points_enabled;
+        test::set_config(config::enable_debug_points, _debug_points_enabled);
     }
 
     void enable(const std::string& name) { DebugPoints::instance()->add(name); }
@@ -4578,14 +4579,8 @@ TEST_F(IndexBuilderTest, BuildArrayIndexAfterAllEmptyBlock) {
 TEST_F(IndexBuilderTest, BuildAnnIndexRejectsAllEmptyBlock) {
     // The [] rows must fill exactly the first read batch, which the adaptive predictor could cut
     // short of block_row_max.
-    const bool saved_adaptive = config::enable_adaptive_batch_size;
-    const bool saved_empty_array = config::enable_ann_index_empty_array;
-    Defer restore_config {[&] {
-        config::enable_adaptive_batch_size = saved_adaptive;
-        config::enable_ann_index_empty_array = saved_empty_array;
-    }};
-    config::enable_adaptive_batch_size = false;
-    config::enable_ann_index_empty_array = false;
+    test::set_config(config::enable_adaptive_batch_size, false);
+    test::set_config(config::enable_ann_index_empty_array, false);
 
     const auto tablet_path = _absolute_dir + "/15703";
     auto tablet_schema = create_ann_tablet_schema();

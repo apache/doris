@@ -72,8 +72,6 @@ struct TBackendInfo {
     12: optional bool supports_native_file_encryption
     // Explicit vector search modes must not be silently ignored by older readers.
     13: optional bool supports_lance_approx_mode
-    // This BE can produce and merge adaptive Decimal128 SUM/AVG state format v1.
-    14: optional bool supports_adaptive_decimal_agg_v1
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

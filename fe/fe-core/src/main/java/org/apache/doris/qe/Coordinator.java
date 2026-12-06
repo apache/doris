@@ -83,7 +83,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 
 /** Coordinator */
@@ -157,28 +156,6 @@ public class Coordinator implements CoordInterface {
                 && coordinatorContext.connectContext.getSessionVariable().isEnableLocalShufflePlanner());
     }
 
-    static final class AdaptiveDecimalReplanException extends UserException {
-        AdaptiveDecimalReplanException(long backendId) {
-            super("Backend " + backendId + " cannot prepare the planned adaptive Decimal aggregate"
-                    + "; retry the query with a new plan.");
-        }
-    }
-
-    static void validateAdaptiveDecimalBackend(List<PlanFragment> fragments, LongFunction<Backend> lookup)
-            throws AdaptiveDecimalReplanException {
-        for (PlanFragment fragment : fragments) {
-            PlanFragment.AdaptiveDecimalBackend planned = fragment.getAdaptiveDecimalBackend();
-            if (planned == null) {
-                continue;
-            }
-            Backend backend = lookup.apply(planned.id());
-            if (backend == null || backend.getProcessEpoch() != planned.processEpoch()
-                    || !backend.isAdaptiveDecimalAggV1Supported()) {
-                throw new AdaptiveDecimalReplanException(planned.id());
-            }
-        }
-    }
-
     @Override
     public void exec() throws Exception {
         Status status = getQueryStatus();
@@ -186,8 +163,6 @@ public class Coordinator implements CoordInterface {
             throw new UserException(status.getErrorMsg());
         }
         enqueue(coordinatorContext.connectContext);
-        // Admission may have waited across a restart or downgrade of the assigned BE.
-        coordinatorContext.validateAdaptiveDecimalBackend();
 
         processTopSink(coordinatorContext, coordinatorContext.topDistributedPlan);
         status = getQueryStatus();

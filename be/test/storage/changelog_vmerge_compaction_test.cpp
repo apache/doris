@@ -66,6 +66,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -519,10 +520,7 @@ TEST_P(RowTtlFullCompactionTest, RespectsDeleteBitmapAtCompactionVersion) {
         ASSERT_TRUE(rowset->create_reader(&reader).ok());
         readers.push_back(std::move(reader));
     }
-    auto old_group_size = config::vertical_compaction_num_columns_per_group;
-    config::vertical_compaction_num_columns_per_group = 1;
-    Defer restore_group_size(
-            [&] { config::vertical_compaction_num_columns_per_group = old_group_size; });
+    test::set_config(config::vertical_compaction_num_columns_per_group, 1);
     Merger::Statistics stats;
     Status status;
     if (vertical) {

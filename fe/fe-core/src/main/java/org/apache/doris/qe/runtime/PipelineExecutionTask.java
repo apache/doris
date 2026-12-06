@@ -25,7 +25,6 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.proto.InternalService.PExecPlanFragmentResult;
-import org.apache.doris.proto.Types.PStatus;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.qe.SimpleScheduler;
 import org.apache.doris.rpc.BackendServiceProxy;
@@ -129,8 +128,6 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
 
     private void sendAndWaitPhaseOneRpc() throws UserException, RpcException {
         List<RpcInfo> rpcs = Lists.newArrayList();
-        // Fragment serialization may have outlived the BE process checked after admission.
-        coordinatorContext.validateAdaptiveDecimalBackend();
         for (MultiFragmentsPipelineTask fragmentsTask : childrenTasks.allTasks()) {
             // Include uncertain RPC outcomes, but never a planned backend whose dispatch was not attempted.
             dispatchedBackendIds.add(fragmentsTask.getBackend().getId());
@@ -141,7 +138,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
             );
         }
         Map<TNetworkAddress, List<Long>> rpcPhase1Latency = waitPipelineRpc(rpcs,
-                timeoutDeadline - System.currentTimeMillis(), true);
+                timeoutDeadline - System.currentTimeMillis(), "send fragments");
 
         coordinatorContext.updateProfileIfPresent(profile -> profile.updateFragmentRpcCount(rpcs.size()));
         coordinatorContext.updateProfileIfPresent(SummaryProfile::setFragmentSendPhase1Time);
@@ -163,7 +160,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
         }
 
         Map<TNetworkAddress, List<Long>> rpcPhase2Latency = waitPipelineRpc(rpcs,
-                timeoutDeadline - System.currentTimeMillis(), false);
+                timeoutDeadline - System.currentTimeMillis(), "send execution start");
         coordinatorContext.updateProfileIfPresent(profile -> profile.updateFragmentRpcCount(rpcs.size()));
         coordinatorContext.updateProfileIfPresent(SummaryProfile::setFragmentSendPhase2Time);
         coordinatorContext.updateProfileIfPresent(profile -> profile.setRpcPhase2Latency(rpcPhase2Latency));
@@ -171,8 +168,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
 
     private Map<TNetworkAddress, List<Long>> waitPipelineRpc(
             List<RpcInfo> rpcs,
-            long leftTimeMs, boolean firstPhase) throws RpcException, UserException {
-        String operation = firstPhase ? "send fragments" : "send execution start";
+            long leftTimeMs, String operation) throws RpcException, UserException {
         TQueryOptions queryOptions = coordinatorContext.queryOptions;
         TUniqueId queryId = coordinatorContext.queryId;
 
@@ -205,7 +201,6 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
         long timeoutMs = Math.min(leftTimeMs, Config.remote_fragment_exec_timeout_ms);
         for (RpcInfo rpc : rpcs) {
             TStatusCode code;
-            PStatus replyStatus = null;
             String errMsg = null;
             Exception exception = null;
 
@@ -221,8 +216,7 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                                 result.getExecutionTime() - result.getReceivedTime(),
                                 result.getExecutionDoneTime() - result.getExecutionTime(),
                                 rpcDone - result.getExecutionDoneTime()));
-                replyStatus = result.getStatus();
-                code = TStatusCode.findByValue(replyStatus.getStatusCode());
+                code = TStatusCode.findByValue(result.getStatus().getStatusCode());
                 if (code == null) {
                     code = TStatusCode.INTERNAL_ERROR;
                 }
@@ -259,12 +253,6 @@ public class PipelineExecutionTask extends AbstractRuntimeTask<BackendWorker, Mu
                 Status cancelStatus = new Status(TStatusCode.INTERNAL_ERROR, errMsg);
                 coordinatorContext.updateStatusIfOk(cancelStatus);
                 coordinatorContext.cancelSchedule(cancelStatus);
-                if (firstPhase && coordinatorContext.twoPhaseExecution()
-                        && replyStatus != null && code == TStatusCode.INTERNAL_ERROR) {
-                    // An old process can accept RPCs before its heartbeat reaches the FE.
-                    coordinatorContext.checkAdaptiveDecimalPrepareFailure(beId, replyStatus);
-                    coordinatorContext.validateAdaptiveDecimalBackend();
-                }
                 switch (code) {
                     case TIMEOUT:
                         MetricRepo.BE_COUNTER_QUERY_RPC_FAILED.getOrAdd(brpcAddress.hostname)

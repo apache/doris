@@ -29,9 +29,6 @@ import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.catalog.Function;
-import org.apache.doris.catalog.PrimitiveType;
-import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
@@ -56,11 +53,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
-import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -82,7 +75,6 @@ public class AggregationNode extends PlanNode {
     private boolean useStreamingPreagg;
 
     private SortInfo sortByGroupKey;
-    private boolean adaptiveDecimalStates;
 
     private boolean queryCacheCandidate;
 
@@ -141,14 +133,7 @@ public class AggregationNode extends PlanNode {
         List<TSortInfo> aggSortInfos = Lists.newArrayList();
         // only serialize agg exprs that are being materialized
         for (FunctionCallExpr e : aggInfo.getMaterializedAggregateExprs()) {
-            TExpr wireExpr = ExprToThriftVisitor.treeToThrift(e);
-            if (adaptiveDecimalStates && usesDecimal128Accumulator(e)) {
-                String name = adaptiveWireName(e);
-                wireExpr.nodes.get(0).fn.name.function_name = name;
-                // Legacy BEs report the signature (not the lookup name) for an unknown aggregate.
-                wireExpr.nodes.get(0).fn.setSignature(name);
-            }
-            aggregateFunctions.add(wireExpr);
+            aggregateFunctions.add(ExprToThriftVisitor.treeToThrift(e));
             List<TExpr> orderingExpr = Lists.newArrayList();
             List<Boolean> isAscs = Lists.newArrayList();
             List<Boolean> nullFirsts = Lists.newArrayList();
@@ -258,13 +243,6 @@ public class AggregationNode extends PlanNode {
                         .append(StringUtils.join(labels, ", ")).append("\n");
             }
         }
-        if (adaptiveDecimalStates) {
-            Map<String, Long> counts = aggInfo.getMaterializedAggregateExprs().stream()
-                    .filter(AggregationNode::usesDecimal128Accumulator)
-                    .collect(Collectors.groupingBy(AggregationNode::adaptiveWireName,
-                            TreeMap::new, Collectors.counting()));
-            output.append(detailPrefix).append("adaptive decimal state: ").append(counts).append("\n");
-        }
         // TODO: group by can be very long. Break it into multiple lines
         output.append(detailPrefix).append("group by: ")
                 .append(getExplainString(aggInfo.getGroupingExprs()))
@@ -290,11 +268,6 @@ public class AggregationNode extends PlanNode {
 
     public boolean isColocate() {
         return isColocate;
-    }
-
-    boolean usesAdaptiveDecimalStates() {
-        return adaptiveDecimalStates && aggInfo.getMaterializedAggregateExprs().stream()
-                .anyMatch(AggregationNode::usesDecimal128Accumulator);
     }
 
     public void setSortByGroupKey(SortInfo sortByGroupKey) {
@@ -325,7 +298,6 @@ public class AggregationNode extends PlanNode {
         // Each branch mirrors the corresponding BE operator's required_data_distribution()
         // check order 1:1. The helper baseClassRequire() expands BE's base class behavior.
         LocalExchangeTypeRequire requireChild;
-        AggregationNode pairedMerge = null;
         if (canUseDistinctStreamingAgg(sessionVariable)) {
             // DistinctStreamingAggOperatorX.  Two flavors share this operator class:
             //   - streaming preagg (useStreamingPreagg=true): performance-only,
@@ -352,17 +324,11 @@ public class AggregationNode extends PlanNode {
             }
         } else if (useStreamingPreagg) {
             // StreamingAggOperatorX
-            Supplier<Double> inputRows = translatorContext.getBlockAggregationInputRows(getId());
-            AggregationNode candidateMerge = null;
             if (children.get(0) instanceof HashJoinNode
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
-                    && parent == null && inputRows != null && canDistributePartialGroups(translatorContext)
-                    && (aggInfo.getAggregateExprs().stream().noneMatch(AggregationNode::usesDecimal128Accumulator)
-                            || (candidateMerge = matchingDecimalMerge()) != null)
-                    && hasEnoughBlockAggregationRows(inputRows.get())) {
-                pairedMerge = candidateMerge;
+                    && parent == null && canDistributePartialGroups(translatorContext)) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
                     && !childBreaksLocalKeyDistribution(connectContext)) {
@@ -429,182 +395,8 @@ public class AggregationNode extends PlanNode {
 
         Pair<PlanNode, LocalExchangeType> enforceResult
                 = enforceRequire(translatorContext, children.get(0), 0, requireChild);
-        if (pairedMerge != null) {
-            if (enforceResult.first instanceof LocalExchangeNode
-                    && ((LocalExchangeNode) enforceResult.first).getExchangeType() == LocalExchangeType.PASSTHROUGH) {
-                adaptiveDecimalStates = true;
-                pairedMerge.adaptiveDecimalStates = true;
-            } else {
-                enforceResult = enforceRequire(translatorContext, children.get(0), 0,
-                        LocalExchangeTypeRequire.requireHash());
-            }
-        }
         children = Lists.newArrayList(enforceResult.first);
         return Pair.of(this, enforceResult.second);
-    }
-
-    private static boolean hasEnoughBlockAggregationRows(double rows) {
-        return Double.isFinite(rows) && rows >= MIN_PARTIAL_AGG_INPUT_ROWS;
-    }
-
-    // Let each scan task contribute partial states when hashing a few groups would idle tasks.
-    // The outgoing stream routes all partial states for the same group to the same final reducer.
-    private boolean canDistributePartialGroups(PlanTranslatorContext context) {
-        if (!context.isBlockAggregationEligible() || queryCacheCandidate
-                || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
-                || (projectList != null && !projectList.isEmpty())
-                || !(getChild(0) instanceof FileQueryScanNode) || getChild(0).hasLimit()
-                || !getChild(0).isSerialOperatorOnBe(context.getConnectContext())
-                || getFragment() == null || getFragment().getPlanRoot() != this
-                || !(getFragment().getSink() instanceof DataStreamSink)) {
-            return false;
-        }
-
-        FileQueryScanNode scan = (FileQueryScanNode) getChild(0);
-        // Grouping NDVs are cached by table and column, without a snapshot or scan selector.
-        if (scan.getQueryTableSnapshot() != null || scan.getScanParams() != null
-                || !getFragment().getTargetRuntimeFilterIds().isEmpty()) {
-            return false;
-        }
-        DataPartition partition = getFragment().getSink().getOutputPartition();
-        List<Expr> keys = aggInfo.getGroupingExprs();
-        if (partition == null || partition.getType() != TPartitionType.HASH_PARTITIONED
-                || keys.size() != 2 || partition.getPartitionExprs().size() != keys.size()
-                || aggInfo.getOutputTupleDesc().getSlots().size() < keys.size()) {
-            return false;
-        }
-        for (int i = 0; i < keys.size(); i++) {
-            Expr output = partition.getPartitionExprs().get(i);
-            SlotDescriptor group = aggInfo.getOutputTupleDesc().getSlots().get(i);
-            if (!(keys.get(i) instanceof SlotRef) || !keys.get(i).getType().isStringType()
-                    || !(output instanceof SlotRef) || ((SlotRef) output).getDesc() == null
-                    || !group.getId().equals(((SlotRef) output).getSlotId())
-                    || !aggInfo.getOutputTupleId().equals(((SlotRef) output).getDesc().getParentId())) {
-                return false;
-            }
-        }
-
-        List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
-        return !aggregates.isEmpty() && aggregates.stream().allMatch(AggregationNode::canRepartitionAggregate)
-                && scan.getTableIf() instanceof PluginDrivenExternalTable
-                && ((PluginDrivenExternalTable) scan.getTableIf()).hasPinnedIcebergDataSchema();
-    }
-
-    /**
-     * Only a one-to-one state channel between a local producer and its direct final reducer can
-     * select the private ABI. Merge functions may consume a different ordering of slots.
-     */
-    AggregationNode matchingDecimalMerge() {
-        PlanFragment fragment = getFragment();
-        ExchangeNode exchange = fragment.getDestNode();
-        PlanFragment dest = fragment.getDestFragment();
-        if (exchange == null || dest == null || fragment.getOutputExprs() != null
-                || exchange.getChildren().size() != 1 || exchange.getChild(0) != this
-                || (exchange.getProjectList() != null && !exchange.getProjectList().isEmpty())
-                || queryCacheCandidate) {
-            return null;
-        }
-        PlanNode n = dest.getPlanRoot();
-        while (n != null && n.getFragment() == dest && n.getChildren().size() == 1
-                && !(n instanceof ExchangeNode)) {
-            if (n instanceof AggregationNode) {
-                AggregationNode merge = (AggregationNode) n;
-                PlanNode child = merge.getChild(0);
-                while (child instanceof LocalExchangeNode && child.getChildren().size() == 1
-                        && (child.getProjectList() == null || child.getProjectList().isEmpty())) {
-                    child = child.getChild(0);
-                }
-                return child == exchange && merge.needsFinalize && merge.aggInfo.isMerge()
-                        && !merge.queryCacheCandidate && hasMatchingStateSlots(merge) ? merge : null;
-            }
-            n = n.getChild(0);
-        }
-        return null;
-    }
-
-    private boolean hasMatchingStateSlots(AggregationNode merge) {
-        List<SlotDescriptor> slots = aggInfo.getOutputTupleDesc().getSlots();
-        List<FunctionCallExpr> producers = aggInfo.getAggregateExprs();
-        int offset = aggInfo.getGroupingExprs().size();
-        if (slots.size() != offset + producers.size() || producers.size() != merge.aggInfo.getAggregateExprs().size()) {
-            return false;
-        }
-        Map<Integer, FunctionCallExpr> bySlot = new HashMap<>();
-        for (int i = 0; i < producers.size(); i++) {
-            bySlot.put(slots.get(offset + i).getId().asInt(), producers.get(i));
-        }
-        for (FunctionCallExpr finalFn : merge.aggInfo.getAggregateExprs()) {
-            if (!finalFn.isMergeAggFn() || finalFn.getFn() == null || finalFn.getChildren().size() != 1
-                    || !(finalFn.getChild(0) instanceof SlotRef)) {
-                return false;
-            }
-            SlotRef slot = (SlotRef) finalFn.getChild(0);
-            if (slot.getDesc() == null || !aggInfo.getOutputTupleId().equals(slot.getDesc().getParentId())) {
-                return false;
-            }
-            FunctionCallExpr producer = bySlot.remove(slot.getSlotId().asInt());
-            if (producer == null || !producer.getFnName().getFunction().equals(finalFn.getFnName().getFunction())
-                    || !Arrays.equals(producer.getFn().getArgs(), finalFn.getFn().getArgs())
-                    || !producer.getFn().getReturnType().equals(finalFn.getFn().getReturnType())) {
-                return false;
-            }
-        }
-        return bySlot.isEmpty();
-    }
-
-    public boolean sendsAdaptiveDecimalFunction(String wireName) {
-        return adaptiveDecimalStates && aggInfo.getMaterializedAggregateExprs().stream()
-                .filter(AggregationNode::usesDecimal128Accumulator)
-                .anyMatch(call -> adaptiveWireName(call).equals(wireName));
-    }
-
-    private static String adaptiveWireName(FunctionCallExpr call) {
-        return "__doris_adaptive_decimal_" + call.getFnName().getFunction();
-    }
-
-    private static boolean usesDecimal128Accumulator(FunctionCallExpr call) {
-        Function fn = call.getFn();
-        String name = call.getFnName().getFunction();
-        if (fn == null || !("sum".equals(name) || "avg".equals(name)) || fn.getArgs().length != 1
-                || !fn.getArgs()[0].isDecimalV3() || fn.getArgs()[0].isScalarType(PrimitiveType.DECIMAL256)
-                || !fn.getReturnType().isScalarType(PrimitiveType.DECIMAL128)) {
-            return false;
-        }
-        int inputScale = ((ScalarType) fn.getArgs()[0]).getScalarScale();
-        ScalarType result = (ScalarType) fn.getReturnType();
-        return inputScale >= 0 && result.getScalarPrecision() == 38
-                && result.getScalarScale() == ("sum".equals(name) ? inputScale : Math.max(4, inputScale));
-    }
-
-    private static boolean canRepartitionAggregate(FunctionCallExpr call) {
-        Function fn = call.getFn();
-        if (fn == null || fn.getBinaryType() != Function.BinaryType.BUILTIN
-                || call.getParams().isDistinct() || !call.getOrderByElements().isEmpty()) {
-            return false;
-        }
-        String name = call.getFnName().getFunction();
-        switch (name) {
-            case "count":
-                return true;
-            case "sum":
-            case "avg":
-                Type[] args = fn.getArgs();
-                if (args.length != 1) {
-                    return false;
-                }
-                Type input = args[0];
-                // Reordering partials can overflow an ordinary integer SUM even if the final sum fits.
-                // AVG(BIGINT) sums Int64 values in Int128, enough for its UInt64 non-null count.
-                if (!input.isDecimalV3()) {
-                    return "avg".equals(name) && input.isBigIntType();
-                }
-                // Int256 can hold all Decimal128-or-narrower inputs summed over a UInt64 row count.
-                return !input.isScalarType(PrimitiveType.DECIMAL256)
-                        && (fn.getReturnType().isScalarType(PrimitiveType.DECIMAL256)
-                            || usesDecimal128Accumulator(call));
-            default:
-                return false;
-        }
     }
 
     /** BE base class required_data_distribution: serial child → PASSTHROUGH, else → NOOP. */
@@ -708,6 +500,59 @@ public class AggregationNode extends PlanNode {
         // down via inheritedShuffled. A solo finalize agg satisfies hash distribution
         // through its own child requirement.
         return needsFinalize && !getLocalExchangeDistributeExprs(0, false).isEmpty();
+    }
+
+    // Let each scan task contribute partial states when hashing a few groups would idle tasks.
+    // The outgoing stream routes all partial states for the same group to the same final reducer.
+    private boolean canDistributePartialGroups(PlanTranslatorContext context) {
+        Supplier<Double> inputRows = context.getBlockAggregationInputRows(getId());
+        if (inputRows == null || !context.isBlockAggregationEligible() || queryCacheCandidate
+                || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
+                || (projectList != null && !projectList.isEmpty())
+                || !(getChild(0) instanceof FileQueryScanNode) || getChild(0).hasLimit()
+                || !getChild(0).isSerialOperatorOnBe(context.getConnectContext())
+                || getFragment() == null || getFragment().getPlanRoot() != this
+                || !(getFragment().getSink() instanceof DataStreamSink)) {
+            return false;
+        }
+
+        FileQueryScanNode scan = (FileQueryScanNode) getChild(0);
+        // Grouping NDVs are cached by table and column, without a snapshot or scan selector.
+        if (scan.getQueryTableSnapshot() != null || scan.getScanParams() != null
+                || !getFragment().getTargetRuntimeFilterIds().isEmpty()) {
+            return false;
+        }
+        DataPartition partition = getFragment().getSink().getOutputPartition();
+        List<Expr> keys = aggInfo.getGroupingExprs();
+        if (partition == null || partition.getType() != TPartitionType.HASH_PARTITIONED
+                || keys.size() != 2 || partition.getPartitionExprs().size() != keys.size()
+                || aggInfo.getOutputTupleDesc().getSlots().size() < keys.size()) {
+            return false;
+        }
+        for (int i = 0; i < keys.size(); i++) {
+            Expr output = partition.getPartitionExprs().get(i);
+            SlotDescriptor group = aggInfo.getOutputTupleDesc().getSlots().get(i);
+            if (!(keys.get(i) instanceof SlotRef) || !keys.get(i).getType().isStringType()
+                    || !(output instanceof SlotRef) || ((SlotRef) output).getDesc() == null
+                    || !group.getId().equals(((SlotRef) output).getSlotId())
+                    || !aggInfo.getOutputTupleId().equals(((SlotRef) output).getDesc().getParentId())) {
+                return false;
+            }
+        }
+
+        List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
+        // COUNT partials can be combined in any order using the ordinary BE state.
+        // A mixed node must retain its original distribution for every aggregate.
+        if (aggregates.isEmpty() || !aggregates.stream().allMatch(call -> call.getFn() != null
+                && call.getFn().getBinaryType() == Function.BinaryType.BUILTIN
+                && "count".equals(call.getFnName().getFunction())
+                && !call.getParams().isDistinct() && call.getOrderByElements().isEmpty())
+                || !(scan.getTableIf() instanceof PluginDrivenExternalTable)
+                || !((PluginDrivenExternalTable) scan.getTableIf()).hasPinnedIcebergDataSchema()) {
+            return false;
+        }
+        double rows = inputRows.get();
+        return Double.isFinite(rows) && rows >= MIN_PARTIAL_AGG_INPUT_ROWS;
     }
 
     private boolean canUseDistinctStreamingAgg(SessionVariable sessionVariable) {

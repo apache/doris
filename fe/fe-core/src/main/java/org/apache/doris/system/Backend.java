@@ -158,8 +158,6 @@ public class Backend implements Writable {
     // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
-    private transient volatile long adaptiveDecimalHeartbeatTimeMs;
-    private transient volatile long adaptiveDecimalBackendEpoch;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -277,15 +275,7 @@ public class Backend implements Writable {
     }
 
     public boolean isNativeFileEncryptionSupported() {
-        return isFreshCapabilityHeartbeat(fileEncryptionHeartbeatTimeMs);
-    }
-
-    public boolean isAdaptiveDecimalAggV1Supported() {
-        return adaptiveDecimalBackendEpoch > 0 && adaptiveDecimalBackendEpoch == lastStartTime
-                && isFreshCapabilityHeartbeat(adaptiveDecimalHeartbeatTimeMs);
-    }
-
-    private boolean isFreshCapabilityHeartbeat(long heartbeatTimeMs) {
+        long heartbeatTimeMs = fileEncryptionHeartbeatTimeMs;
         if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
             return false;
         }
@@ -924,16 +914,6 @@ public class Backend implements Writable {
      * return true if any port changed, or alive state is changed.
      */
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
-        // Only the FE polling this backend has a live observation of its wire format.
-        // A stale journal, image, failed heartbeat, or downgrade must not enable a private state.
-        if (!isReplay && hbResponse.getStatus() == HbStatus.OK && hbResponse.getBeStartTime() > 0
-                && hbResponse.isAdaptiveDecimalAggV1Supported()) {
-            adaptiveDecimalBackendEpoch = hbResponse.getBeStartTime();
-            adaptiveDecimalHeartbeatTimeMs = hbResponse.getHbTime();
-        } else {
-            adaptiveDecimalHeartbeatTimeMs = 0;
-            adaptiveDecimalBackendEpoch = 0;
-        }
         long previousCapabilityTime = fileEncryptionHeartbeatTimeMs;
         fileEncryptionHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isNativeFileEncryptionSupported() ? hbResponse.getHbTime() : 0;

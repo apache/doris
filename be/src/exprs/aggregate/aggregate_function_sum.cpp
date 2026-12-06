@@ -20,7 +20,6 @@
 
 #include "exprs/aggregate/aggregate_function_sum.h"
 
-#include "exprs/aggregate/aggregate_function_promoting_decimal.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/helpers.h"
 
@@ -46,8 +45,6 @@ void register_aggregate_function_sum(AggregateFunctionSimpleFactory& factory) {
         }
     };
     factory.register_function_both("sum", creator);
-    factory.register_function_both("__doris_adaptive_decimal_sum",
-                                   PromotingDecimalFactory<false>::create);
     factory.register_alias("sum", "sum0");
 }
 

@@ -28,13 +28,15 @@
 #     --coverage         generate coverage report, does not take effect if --gdb is specified
 #     --compile-bench    time a cold, cache-free build of the unit tests (see
 #                        build-support/compile-bench/README.md); does not run the tests
-#     -j                 build parallel
+#     -j                 build parallel; with --run, also the number of test processes
+#                        that run at the same time
 #     -h                 print this help message
 #
 # All BE tests must use "_test" as the file suffix, and add the file
 # to be/test/CMakeLists.txt.
 #
-# GTest result xml files will be in "be/ut_build_ASAN/gtest_output/"
+# GTest result xml files will be in "be/ut_build_ASAN/gtest_output/"; a parallel
+# run also keeps the console log of every test process in its parallel/ subdir.
 #####################################################################
 
 set -eo pipefail
@@ -128,11 +130,17 @@ Usage: $0 <options>
      --coverage         generage coverage after run ut, DOES NOT take effect if --gdb is specified
      --compile-bench    time a cold, cache-free build of the unit tests in be/ut_build_<type>_compile_bench
                         and write a report to be/compile-bench-results/; DOES NOT run the tests
-     -j                 build parallel
+     -j                 build parallel; with --run, also the number of test processes that run at the
+                        same time, each one a batch of whole test suites (see
+                        build-support/run-be-ut-parallel.py). One process runs every test, as before,
+                        with -j 1, --gdb, --coverage, --gen_out, --gen_regression_case, GTEST_REPEAT,
+                        or a filter that names a single test suite
      -h                 print this help message
 
   Environment:
-    DORIS_BE_UT_EXECUTABLE  Existing test binary to run after the build, for benchmark comparisons.
+    DORIS_BE_UT_EXECUTABLE    Existing test binary to run after the build, for benchmark comparisons.
+    DORIS_BE_UT_TEST_TIMEOUT  Parallel runs: kill a test process that starts or ends no test for this
+                              many seconds (default 1200) and report the test as timed out.
 
   Eg.
     $0                                                              build tests
@@ -166,6 +174,7 @@ GDB=0
 DENABLE_CLANG_COVERAGE='OFF'
 BUILD_AZURE='ON'
 FILTER=""
+FILTER_PATTERN=""
 GEN_OUT=""
 GEN_REGRESSION_CASE=""
 if [[ "$#" != 1 ]]; then
@@ -205,6 +214,7 @@ if [[ "$#" != 1 ]]; then
             ;;
         -f | --filter)
             FILTER="--gtest_filter=$2"
+            FILTER_PATTERN="$2"
             shift 2
             ;;
         -j)
@@ -664,9 +674,53 @@ if [[ ${GDB} -ge 1 ]]; then
     exit
 fi
 
+# True when every positive pattern of the gtest filter names the same test suite
+# literally: such a run is one process either way, and listing the tests to
+# schedule them would only add a process start.
+filter_names_one_suite() {
+    local pattern suite=""
+    local -a patterns=()
+    IFS=':' read -r -a patterns <<<"${1%%-*}"
+    for pattern in "${patterns[@]}"; do
+        if [[ "${pattern}" != *.* || "${pattern%%.*}" == *[*?]* ]]; then
+            return 1
+        fi
+        if [[ -n "${suite}" && "${suite}" != "${pattern%%.*}" ]]; then
+            return 1
+        fi
+        suite="${pattern%%.*}"
+    done
+    [[ -n "${suite}" ]]
+}
+
+# Whether to spread the tests over -j processes (build-support/run-be-ut-parallel.py).
+# (--gdb never gets here: it runs the debugger and exits above.)
+run_in_parallel() {
+    [[ "${PARALLEL}" -gt 1 && "_${DENABLE_CLANG_COVERAGE}" != "_ON" ]] || return 1
+    [[ -z "${GEN_OUT}${GEN_REGRESSION_CASE}" && "${GTEST_REPEAT:-1}" == 1 ]] || return 1
+    ! filter_names_one_suite "${FILTER_PATTERN:-${GTEST_FILTER:-}}"
+}
+
 file_name="${test##*/}"
 if [[ -f "${test}" ]]; then
-    if [[ "_${DENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
+    if run_in_parallel; then
+        if ! command -v python3 >/dev/null; then
+            echo "Running the tests in parallel needs python3; -j 1 runs them in one process"
+            exit 1
+        fi
+        runner_args=(--binary "${test}" --jobs "${PARALLEL}" --root "${ROOT}"
+            --test-dir "${DORIS_TEST_BINARY_DIR}" --output "${GTEST_OUTPUT_DIR}/${file_name}.xml")
+        if [[ -n "${FILTER_PATTERN}" ]]; then
+            runner_args+=(--filter "${FILTER_PATTERN}")
+        fi
+        if [[ -n "${DORIS_BE_UT_TEST_TIMEOUT}" ]]; then
+            runner_args+=(--test-timeout "${DORIS_BE_UT_TEST_TIMEOUT}")
+        fi
+        # SIP strips DYLD_* from a protected interpreter such as /usr/bin/python3:
+        # hand the test processes their library path (libjvm) under another name.
+        DORIS_BE_UT_DYLD_LIBRARY_PATH="${DYLD_LIBRARY_PATH}" \
+            python3 "${ROOT}/build-support/run-be-ut-parallel.py" "${runner_args[@]}"
+    elif [[ "_${DENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
         LLVM_PROFILE_FILE="${profraw}" "${test}" --gtest_output="xml:${GTEST_OUTPUT_DIR}/${file_name}.xml" --gtest_print_time=true "${FILTER}" "${GEN_OUT}" "${GEN_REGRESSION_CASE}"
         if [[ -d "${DORIS_TEST_BINARY_DIR}"/report ]]; then
             rm -rf "${DORIS_TEST_BINARY_DIR}"/report

@@ -35,6 +35,7 @@
 #include "io/fs/hdfs_file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -115,20 +116,14 @@ TEST(HdfsFileSystemTest, Write) {
     io::FileCacheFactory factory;
     auto* env = ExecEnv::GetInstance();
     auto* saved_factory = env->file_cache_factory();
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    const auto saved_batch_size_mb = config::hdfs_write_batch_buffer_size_mb;
-    Defer restore_cache {[&] {
-        env->set_file_cache_factory(saved_factory);
-        config::enable_file_cache = saved_enable_file_cache;
-        config::hdfs_write_batch_buffer_size_mb = saved_batch_size_mb;
-    }};
+    Defer restore_cache {[&] { env->set_file_cache_factory(saved_factory); }};
     auto settings = io::get_file_cache_settings(32 * MB, 0);
     settings.storage = "memory";
     settings.max_file_block_size = MB;
     ASSERT_TRUE(factory.create_file_cache("memory", settings).ok());
     env->set_file_cache_factory(&factory);
-    config::enable_file_cache = true;
-    config::hdfs_write_batch_buffer_size_mb = 1;
+    test::set_config(config::enable_file_cache, true);
+    test::set_config(config::hdfs_write_batch_buffer_size_mb, 1);
 
     io::FileWriterOptions opts {.write_file_cache = true};
     auto hdfs_file_writer = std::make_unique<io::HdfsFileWriter>("mock_hdfs_file", nullptr, nullptr,

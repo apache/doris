@@ -57,8 +57,6 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private boolean supportsNativeFileEncryption;
     @SerializedName("supportsLanceApproxMode")
     private boolean supportsLanceApproxMode;
-    // Only a direct heartbeat can authorize a new state format. Followers use the legacy plan.
-    private transient boolean supportsAdaptiveDecimalAggV1;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -166,14 +164,6 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setPaimonRustReaderSupported(boolean supported) {
         this.supportsPaimonRustReader = supported;
-    }
-
-    public boolean isAdaptiveDecimalAggV1Supported() {
-        return supportsAdaptiveDecimalAggV1;
-    }
-
-    public void setAdaptiveDecimalAggV1Supported(boolean supported) {
-        supportsAdaptiveDecimalAggV1 = supported;
     }
 
     public boolean isLanceApproxModeSupported() {

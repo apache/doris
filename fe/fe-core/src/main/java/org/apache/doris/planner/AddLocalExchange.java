@@ -18,7 +18,6 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.common.Pair;
-import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
@@ -33,6 +32,7 @@ import org.apache.doris.planner.LocalExchangeNode.RequireHash;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.Backend;
 
+import com.google.common.base.Supplier;
 import com.google.common.base.Suppliers;
 
 import java.util.HashMap;
@@ -40,8 +40,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 /**
  * FE-side local exchange planner — inserts {@link LocalExchangeNode} into each fragment's
@@ -89,67 +87,46 @@ public class AddLocalExchange {
      *  (global=2, per-BE=1), causing pipeline task mismatch and deadlock. */
     public void addLocalExchange(FragmentIdMapping<DistributedPlan> distributedPlans,
             PlanTranslatorContext context) {
-        // Most queries never need this check. Inspect assignments only for a candidate scan fragment.
-        Supplier<PlanFragment.AdaptiveDecimalBackend> oneCapableBackend = Suppliers.memoize(
-                () -> getAdaptiveDecimalBackend(distributedPlans, context.getConnectContext()));
+        Supplier<Boolean> singleWorker = Suppliers.memoize(() -> isSingleWorkerResultQuery(distributedPlans));
         for (DistributedPlan plan : distributedPlans.values()) {
             PipelineDistributedPlan pipePlan = (PipelineDistributedPlan) plan;
-            List<AssignedJob> jobs = pipePlan.getInstanceJobs();
-            long maxPerBeInstances = jobs.stream()
-                    .collect(Collectors.groupingBy(j -> j.getAssignedWorker().id(), Collectors.counting()))
+            long maxPerBeInstances = pipePlan.getInstanceJobs().stream()
+                    .collect(java.util.stream.Collectors.groupingBy(
+                            j -> j.getAssignedWorker().id(), java.util.stream.Collectors.counting()))
                     .values().stream().mapToLong(Long::longValue).max().orElse(0);
             if (maxPerBeInstances <= 1) {
                 continue;
             }
-            PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
-            PlanNode root = fragment.getPlanRoot();
-            context.setBlockAggregationEligible(root instanceof AggregationNode
-                    && jobs.size() == AggregationNode.BLOCK_AGGREGATION_TASKS
-                    && oneCapableBackend.get() != null);
             context.setCurrentFragmentBucketUpgradeEligible(
                     isBucketUpgradeEligible(pipePlan, maxPerBeInstances, context));
+            PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
+            context.setBlockAggregationEligible(fragment.getPlanRoot() instanceof AggregationNode
+                    && context.getBlockAggregationInputRows(fragment.getPlanRoot().getId()) != null
+                    && pipePlan.getInstanceJobs().size() == AggregationNode.BLOCK_AGGREGATION_TASKS
+                    && maxPerBeInstances == AggregationNode.BLOCK_AGGREGATION_TASKS && singleWorker.get());
             addLocalExchangeForFragment(fragment, context);
-            if (context.isBlockAggregationEligible() && ((AggregationNode) root).usesAdaptiveDecimalStates()) {
-                fragment.setAdaptiveDecimalBackend(oneCapableBackend.get());
-            }
         }
     }
 
-    private static PlanFragment.AdaptiveDecimalBackend getAdaptiveDecimalBackend(
-            FragmentIdMapping<DistributedPlan> plans, ConnectContext connect) {
-        if (connect == null || connect.getEnv() == null || !connect.getEnv().isMaster()) {
-            return null;
+    private static boolean isSingleWorkerResultQuery(FragmentIdMapping<DistributedPlan> plans) {
+        if (!(plans.lastEntry().getValue().getFragmentJob().getFragment().getSink() instanceof ResultSink)) {
+            return false;
         }
-        // Fragment ids are ordered bottom-up, as in CoordinatorContext. Only client result
-        // queries can use this optimization. An intermediate stream also feeds writes and OUTFILE.
-        if (!(plans.lastEntry().getValue().getFragmentJob().getFragment().getSink() instanceof ResultSink)
-                || !connect.getProtocolAdapter().canRetryQuery(connect)) {
-            return null;
-        }
-        StatementContext statement = connect.getStatementContext();
-        if (statement != null && statement.isAdaptiveDecimalReplan()) {
-            return null;
-        }
-        Backend assigned = null;
+        Backend backend = null;
         for (DistributedPlan plan : plans.values()) {
             for (AssignedJob job : ((PipelineDistributedPlan) plan).getInstanceJobs()) {
                 DistributedPlanWorker worker = job.getAssignedWorker();
                 if (!(worker instanceof BackendWorker)) {
-                    return null;
+                    return false;
                 }
-                if (assigned == null) {
-                    assigned = ((BackendWorker) worker).getBackend();
-                } else if (worker.id() != assigned.getId()) {
-                    return null;
+                if (backend == null) {
+                    backend = ((BackendWorker) worker).getBackend();
+                } else if (worker.id() != backend.getId()) {
+                    return false;
                 }
             }
         }
-        if (assigned == null || assigned.getPipelineExecutorSize() < AggregationNode.BLOCK_AGGREGATION_TASKS) {
-            return null;
-        }
-        long epoch = assigned.getProcessEpoch();
-        return assigned.isAdaptiveDecimalAggV1Supported() ? new PlanFragment.AdaptiveDecimalBackend(assigned.getId(),
-                epoch) : null;
+        return backend != null && backend.getPipelineExecutorSize() >= AggregationNode.BLOCK_AGGREGATION_TASKS;
     }
 
     /**
@@ -188,8 +165,7 @@ public class AddLocalExchange {
             bucketsPerWorker.computeIfAbsent(workerId, k -> new HashSet<>())
                     .addAll(((LocalShuffleBucketJoinAssignedJob) job).getAssignedJoinBucketIndexes());
             instancesPerWorker.merge(workerId, 1, Integer::sum);
-            coresPerWorker.computeIfAbsent(workerId,
-                    k -> resolveWorkerCores(job.getAssignedWorker(), Integer.MAX_VALUE));
+            coresPerWorker.computeIfAbsent(workerId, k -> resolveWorkerCores(job.getAssignedWorker()));
         }
         // Conservative: every worker that owns buckets must clear the gain bar. The gain is
         // computed on EFFECTIVE parallelism (capped by the BE's executor threads): when the
@@ -214,13 +190,13 @@ public class AddLocalExchange {
 
     /**
      * Effective execution threads of the worker's backend (pipelineExecutorSize, falling
-     * back to cpuCores). The caller selects the fallback for workers without a heartbeat capacity.
+     * back to cpuCores). Values <= 1 mean the heartbeat has not reported yet — treat the
+     * capacity as unknown/uncapped rather than blocking the upgrade.
      */
     private static int resolveWorkerCores(
-            DistributedPlanWorker worker, int unknownCapacity) {
+            DistributedPlanWorker worker) {
         if (worker instanceof BackendWorker) {
-            org.apache.doris.system.Backend backend =
-                    ((BackendWorker) worker).getBackend();
+            Backend backend = ((BackendWorker) worker).getBackend();
             int size = backend.getPipelineExecutorSize();
             if (size <= 1) {
                 size = backend.getCputCores();
@@ -229,7 +205,7 @@ public class AddLocalExchange {
                 return size;
             }
         }
-        return unknownCapacity;
+        return Integer.MAX_VALUE;
     }
 
     /**
