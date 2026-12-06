@@ -562,8 +562,17 @@ public class SqlCacheContext {
     }
 
     /** doComputeCacheKeyMd5 */
-    public synchronized PUniqueId doComputeCacheKeyMd5(
-            Set<Variable> usedVariables, SessionVariable sessionVariable) {
+    public PUniqueId doComputeCacheKeyMd5(Set<Variable> usedVariables, SessionVariable sessionVariable) {
+        return computeCacheKeyMd5(usedVariables, sessionVariable, resultExecVersion);
+    }
+
+    /** FE looks up a variable variant before planning can register the result's execution version. */
+    public PUniqueId computeVariableCacheKeyMd5(Iterable<Variable> variables, SessionVariable sessionVariable) {
+        return computeCacheKeyMd5(variables, sessionVariable, null);
+    }
+
+    private synchronized PUniqueId computeCacheKeyMd5(Iterable<Variable> usedVariables, SessionVariable sessionVariable,
+            Integer execVersion) {
         StringBuilder cacheKey = new StringBuilder(NereidsParser.removeCommentAndTrimBlank(originSql.trim()));
         for (Entry<TableReference, TableVersion> entry : usedTables.entrySet()) {
             TableVersion tableVersion = entry.getValue();
@@ -617,8 +626,8 @@ public class SqlCacheContext {
                     .append(entry.getValue().map(Object::toString).orElse(""));
         }
 
-        if (resultExecVersion != null) {
-            cacheKey.append("|resultExecVersion=").append(resultExecVersion);
+        if (execVersion != null) {
+            cacheKey.append("|resultExecVersion=").append(execVersion);
         }
         cacheKey.append(computeAffectQueryResultVariables(sessionVariable));
 

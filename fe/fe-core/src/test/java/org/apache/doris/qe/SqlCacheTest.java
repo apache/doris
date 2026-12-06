@@ -17,10 +17,16 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.SetType;
+import org.apache.doris.analysis.SetVar;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.nereids.SqlCacheContext;
+import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
 import org.apache.doris.proto.Types.PUniqueId;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
@@ -28,7 +34,12 @@ import org.apache.doris.utframe.TestWithFeService;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.Mockito;
 
+import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public class SqlCacheTest extends TestWithFeService {
@@ -60,6 +71,48 @@ public class SqlCacheTest extends TestWithFeService {
         );
         PUniqueId key3 = cacheContext3.doComputeCacheKeyMd5(ImmutableSet.of(), sessionVariable);
         Assertions.assertNotEquals(key1, key3);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, 0, 0", "true, 0, 0", "false, -1, 0", "true, 0, -1"})
+    public void testReplayAfterOverflowModeChange(boolean initialOverflow, int initialOffset, int nextOffset)
+            throws Exception {
+        String sql = "select sum(amount) from t";
+        ConnectContext connection = new ConnectContext();
+        connection.setEnv(Env.getCurrentEnv());
+        connection.setCurrentUserIdentity(UserIdentity.ROOT);
+        connection.getSessionVariable().setEnableSqlCache(true);
+        NereidsSqlCacheManager manager = new NereidsSqlCacheManager();
+        for (int request = 0; request < 3; request++) {
+            boolean overflow = request == 0 ? initialOverflow : !initialOverflow;
+            int version = Config.be_exec_version + (request == 0 ? initialOffset : nextOffset);
+            VariableMgr.setVar(connection.getSessionVariable(), new SetVar(SetType.SESSION,
+                    SessionVariable.CHECK_OVERFLOW_FOR_DECIMAL, new StringLiteral(Boolean.toString(overflow))));
+            connection.setQueryId(new TUniqueId(0, request));
+            try (StatementContext statement = createStatementCtx(sql, connection)) {
+                statement.initializeBeExecVersion(version);
+                Optional<LogicalSqlCache> hit = manager.tryParseSql(connection, sql);
+                if (request == 2) {
+                    Assertions.assertEquals(Optional.of(new TUniqueId(0, 1)), hit.map(LogicalSqlCache::getQueryId));
+                } else {
+                    Assertions.assertFalse(hit.isPresent());
+                    SqlCacheContext candidate = statement.getSqlCacheContext().orElseThrow();
+                    if (overflow) {
+                        candidate.recordResultExecVersion(version);
+                    }
+                    candidate.setColLabels(List.of());
+                    candidate.setFieldInfos(List.of());
+                    candidate.setResultExprs(List.of());
+                    candidate.setPhysicalPlan(sql);
+                    candidate.setResultSetInFe(Mockito.mock(ResultSet.class));
+                    manager.tryAddFeSqlCache(connection, sql);
+                    if (request == 0) {
+                        Assertions.assertEquals(Optional.of(connection.queryId()),
+                                manager.tryParseSql(connection, sql).map(LogicalSqlCache::getQueryId));
+                    }
+                }
+            }
+        }
     }
 
     @Test
