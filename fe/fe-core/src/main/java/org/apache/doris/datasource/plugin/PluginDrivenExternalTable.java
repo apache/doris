@@ -57,6 +57,7 @@ import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.TablePartitionValues;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
@@ -587,6 +588,24 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return connector.getCapabilities().contains(capability) || tableCapabilities().contains(capability);
     }
 
+    /**
+     * The partial aggregation cost rule is calibrated for ordinary Iceberg data scans. Read the
+     * physical table format of this statement's main-table pin, including scans with lazy splits.
+     * A missing pin or schema is deliberately left unknown; never load metadata to establish it.
+     */
+    public boolean hasPinnedIcebergDataSchema() {
+        if (this instanceof PluginDrivenSysExternalTable) {
+            return false;
+        }
+        Optional<MvccSnapshot> pin = MvccUtil.getSnapshotFromContext(this, Optional.empty(), Optional.empty());
+        if (!pin.isPresent() || !(pin.get() instanceof PluginDrivenMvccSnapshot)) {
+            return false;
+        }
+        SchemaCacheValue schema = ((PluginDrivenMvccSnapshot) pin.get()).getPinnedSchema();
+        return schema instanceof PluginDrivenSchemaCacheValue
+                && "ICEBERG".equals(((PluginDrivenSchemaCacheValue) schema).getTableFormatType());
+    }
+
     /** The connector-declared per-table capability set, from the cached schema; empty on any miss. */
     protected Set<ConnectorCapability> tableCapabilities() {
         makeSureInitialized();
@@ -871,7 +890,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         }
         return new PluginDrivenSchemaCacheValue(columns, partitionColumns, partitionColumnRemoteNames,
                 tableSchema.getProperties(), tableSchema.getTableCapabilities(),
-                tableSchema.getWriteMetadataIdentity(), displayColumns);
+                tableSchema.getWriteMetadataIdentity(), displayColumns, tableSchema.getTableFormatType());
     }
 
     /**

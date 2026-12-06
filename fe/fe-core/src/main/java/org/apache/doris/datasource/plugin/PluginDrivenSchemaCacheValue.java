@@ -77,6 +77,7 @@ public class PluginDrivenSchemaCacheValue extends SchemaCacheValue {
     // schema (same Column instance) whenever the connector declares no divergence, and are full copies
     // otherwise. Identical to the read schema for every connector that does not opt in.
     private final List<Column> displayColumns;
+    private final String tableFormatType;
 
     public PluginDrivenSchemaCacheValue(List<Column> schema, List<Column> partitionColumns,
             List<String> partitionColumnRemoteNames) {
@@ -106,13 +107,26 @@ public class PluginDrivenSchemaCacheValue extends SchemaCacheValue {
             List<String> partitionColumnRemoteNames, Map<String, String> tableProperties,
             Set<ConnectorCapability> tableCapabilities, String writeMetadataIdentity,
             List<Column> displayColumns) {
+        this(schema, partitionColumns, partitionColumnRemoteNames, tableProperties,
+                tableCapabilities, writeMetadataIdentity, displayColumns, null);
+    }
+
+    PluginDrivenSchemaCacheValue(List<Column> schema, List<Column> partitionColumns,
+            List<String> partitionColumnRemoteNames, Map<String, String> tableProperties,
+            Set<ConnectorCapability> tableCapabilities, String writeMetadataIdentity,
+            List<Column> displayColumns, String tableFormatType) {
         super(schema);
+        this.tableFormatType = tableFormatType;
         this.partitionColumns = partitionColumns;
         this.partitionColumnRemoteNames = partitionColumnRemoteNames;
         this.tableProperties = tableProperties == null ? Collections.emptyMap() : tableProperties;
         this.tableCapabilities = tableCapabilities == null ? Collections.emptySet() : tableCapabilities;
         this.writeMetadataIdentity = writeMetadataIdentity;
         this.displayColumns = displayColumns == null ? schema : displayColumns;
+    }
+
+    String getTableFormatType() {
+        return tableFormatType;
     }
 
     public List<Column> getPartitionColumns() {

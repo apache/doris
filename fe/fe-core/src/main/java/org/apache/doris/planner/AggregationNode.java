@@ -28,7 +28,10 @@ import org.apache.doris.analysis.JoinOperator;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
+import org.apache.doris.catalog.Function;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
@@ -40,6 +43,7 @@ import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TNormalizedAggregateNode;
 import org.apache.doris.thrift.TNormalizedPlanNode;
+import org.apache.doris.thrift.TPartitionType;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TSortInfo;
@@ -50,12 +54,16 @@ import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
  * Aggregation computation.
  */
 public class AggregationNode extends PlanNode {
+    public static final int BLOCK_AGGREGATION_TASKS = 4;
+    private static final long MIN_PARTIAL_AGG_INPUT_ROWS = 2_097_152L;
+
     private final AggregateInfo aggInfo;
 
     // Set to true if this aggregation node needs to run the Finalize step. This
@@ -320,6 +328,9 @@ public class AggregationNode extends PlanNode {
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
+                    && parent == null && canDistributePartialGroups(translatorContext)) {
+                requireChild = LocalExchangeTypeRequire.requirePassthrough();
+            } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
                     && !childBreaksLocalKeyDistribution(connectContext)) {
                 // PR #66222: keep the inherited distribution by default, but still reshuffle
                 // after a child that breaks the grouping-key distribution.
@@ -489,6 +500,59 @@ public class AggregationNode extends PlanNode {
         // down via inheritedShuffled. A solo finalize agg satisfies hash distribution
         // through its own child requirement.
         return needsFinalize && !getLocalExchangeDistributeExprs(0, false).isEmpty();
+    }
+
+    // Let each scan task contribute partial states when hashing a few groups would idle tasks.
+    // The outgoing stream routes all partial states for the same group to the same final reducer.
+    private boolean canDistributePartialGroups(PlanTranslatorContext context) {
+        Supplier<Double> inputRows = context.getBlockAggregationInputRows(getId());
+        if (inputRows == null || !context.isBlockAggregationEligible() || queryCacheCandidate
+                || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
+                || (projectList != null && !projectList.isEmpty())
+                || !(getChild(0) instanceof FileQueryScanNode) || getChild(0).hasLimit()
+                || !getChild(0).isSerialOperatorOnBe(context.getConnectContext())
+                || getFragment() == null || getFragment().getPlanRoot() != this
+                || !(getFragment().getSink() instanceof DataStreamSink)) {
+            return false;
+        }
+
+        FileQueryScanNode scan = (FileQueryScanNode) getChild(0);
+        // Grouping NDVs are cached by table and column, without a snapshot or scan selector.
+        if (scan.getQueryTableSnapshot() != null || scan.getScanParams() != null
+                || !getFragment().getTargetRuntimeFilterIds().isEmpty()) {
+            return false;
+        }
+        DataPartition partition = getFragment().getSink().getOutputPartition();
+        List<Expr> keys = aggInfo.getGroupingExprs();
+        if (partition == null || partition.getType() != TPartitionType.HASH_PARTITIONED
+                || keys.size() != 2 || partition.getPartitionExprs().size() != keys.size()
+                || aggInfo.getOutputTupleDesc().getSlots().size() < keys.size()) {
+            return false;
+        }
+        for (int i = 0; i < keys.size(); i++) {
+            Expr output = partition.getPartitionExprs().get(i);
+            SlotDescriptor group = aggInfo.getOutputTupleDesc().getSlots().get(i);
+            if (!(keys.get(i) instanceof SlotRef) || !keys.get(i).getType().isStringType()
+                    || !(output instanceof SlotRef) || ((SlotRef) output).getDesc() == null
+                    || !group.getId().equals(((SlotRef) output).getSlotId())
+                    || !aggInfo.getOutputTupleId().equals(((SlotRef) output).getDesc().getParentId())) {
+                return false;
+            }
+        }
+
+        List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
+        // COUNT partials can be combined in any order using the ordinary BE state.
+        // A mixed node must retain its original distribution for every aggregate.
+        if (aggregates.isEmpty() || !aggregates.stream().allMatch(call -> call.getFn() != null
+                && call.getFn().getBinaryType() == Function.BinaryType.BUILTIN
+                && "count".equals(call.getFnName().getFunction())
+                && !call.getParams().isDistinct() && call.getOrderByElements().isEmpty())
+                || !(scan.getTableIf() instanceof PluginDrivenExternalTable)
+                || !((PluginDrivenExternalTable) scan.getTableIf()).hasPinnedIcebergDataSchema()) {
+            return false;
+        }
+        double rows = inputRows.get();
+        return Double.isFinite(rows) && rows >= MIN_PARTIAL_AGG_INPUT_ROWS;
     }
 
     private boolean canUseDistinctStreamingAgg(SessionVariable sessionVariable) {
