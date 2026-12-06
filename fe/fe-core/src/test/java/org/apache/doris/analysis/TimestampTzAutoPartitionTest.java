@@ -28,12 +28,24 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.AutoBucketCalculator;
+import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
+import org.apache.doris.nereids.load.NereidsStreamLoadTask;
+import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
+import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TCreatePartitionRequest;
 import org.apache.doris.thrift.TCreatePartitionResult;
+import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileFormatType;
+import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNullableStringLiteral;
+import org.apache.doris.thrift.TOlapTablePartitionParam;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStreamLoadPutRequest;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Range;
@@ -49,6 +61,11 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 class TimestampTzAutoPartitionTest extends TestWithFeService {
@@ -85,6 +102,204 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         return table.getPartitionInfo().getIdToItem(false).values().stream()
                 .map(item -> ((RangePartitionItem) item).getItems())
                 .sorted(Comparator.comparing(Range::lowerEndpoint)).collect(Collectors.toList());
+    }
+
+    private TCreatePartitionRequest rangeRequest(OlapTable table, String floor, String... originalValues)
+            throws Exception {
+        TCreatePartitionRequest request = new TCreatePartitionRequest();
+        request.setDbId(Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto").getId());
+        request.setTableId(table.getId());
+        for (String value : originalValues) {
+            request.addToPartitionValues(List.of(new TNullableStringLiteral().setValue(floor)));
+            request.addToOriginalPartitionValues(List.of(new TNullableStringLiteral().setValue(value)));
+        }
+        return request;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void namedInsertTargetsDisableAutomaticExpansion(int target) throws Exception {
+        OlapTable table = create("named_target_" + target, "RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION other_jan5 VALUES [('2024-01-05 00:00:00+00:00'), "
+                + "('2024-01-06 00:00:00+00:00')))");
+        alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD TEMPORARY PARTITION staging_jan4 "
+                + "VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00'))");
+        String[] targets = {"", " PARTITION(other_jan5)", " TEMPORARY PARTITION(staging_jan4)"};
+        AbstractInsertExecutor executor = PlanChecker.from(connectContext).getInsertExecutor(
+                "INSERT INTO tz_auto." + table.getName() + targets[target]
+                        + " VALUES (1, '2024-01-05 12:00:00+00:00')");
+        OlapTableSink sink = (OlapTableSink) executor.getCoordinator().getFragments().get(0).getSink();
+        Assertions.assertEquals(target == 0, sink.getOlapTablePartitionParam().isEnableAutomaticPartition());
+        if (target != 0) {
+            Assertions.assertEquals(1, sink.getOlapTablePartitionParam().getPartitionsSize());
+            Assertions.assertEquals(table.getPartition(target == 1 ? "other_jan5" : "staging_jan4",
+                    target == 2).getId(), sink.getOlapTablePartitionParam().getPartitions().get(0).getId());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void namedLoadTargetsDisableExpansionButWherePruningDoesNot(int target) throws Exception {
+        OlapTable table = create("load_target_" + target, "RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION other_jan5 VALUES [('2024-01-05 00:00:00+00:00'), "
+                + "('2024-01-06 00:00:00+00:00')), PARTITION other_jan6 VALUES "
+                + "[('2024-01-06 00:00:00+00:00'), ('2024-01-07 00:00:00+00:00')))");
+        alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD TEMPORARY PARTITION staging_jan4 "
+                + "VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00'))");
+        TUniqueId id = new TUniqueId(1, target + 1);
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest().setLoadId(id).setTxnId(3)
+                .setFileType(TFileType.FILE_STREAM).setFormatType(TFileFormatType.FORMAT_CSV_PLAIN)
+                .setCompressType(TFileCompressType.UNKNOWN);
+        if (target == 0) {
+            request.setWhere("ts >= cast('2024-01-05 00:00:00+00:00' as TIMESTAMPTZ(6)) "
+                    + "and ts < cast('2024-01-06 00:00:00+00:00' as TIMESTAMPTZ(6))");
+        } else {
+            request.setPartitions(target == 1 ? "other_jan5" : "staging_jan4").setIsTempPartition(target == 2);
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
+        connectContext.setStatementContext(null);
+        table.readLock();
+        try {
+            TOlapTablePartitionParam partition = new NereidsStreamLoadPlanner(db, table,
+                    NereidsStreamLoadTask.fromTStreamLoadPutRequest(request)).plan(id)
+                    .getFragment().getOutputSink().getOlapTableSink().getPartition();
+            Assertions.assertEquals(target == 0, partition.isEnableAutomaticPartition());
+            Assertions.assertEquals(1, partition.getPartitionsSize());
+            Assertions.assertEquals(table.getPartition(target == 2 ? "staging_jan4" : "other_jan5",
+                    target == 2).getId(), partition.getPartitions().get(0).getId());
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void listReusesNullAfterMetadataReplay(boolean planBeforeReplay) throws Exception {
+        String name = "list_replayed_null_" + planBeforeReplay;
+        createTable("CREATE TABLE tz_auto." + name + " (id INT, ts TIMESTAMPTZ(6) NULL) "
+                + "DUPLICATE KEY(id) AUTO PARTITION BY LIST(ts) (PARTITION pX VALUES IN (NULL)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto")
+                .getTableOrAnalysisException(name);
+        long id = table.getPartition("pX").getId();
+        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
+        values.add(List.of(new TNullableStringLiteral().setIsNull(true)));
+        PartitionExprUtil.AutoPartitionPlan plan = planBeforeReplay
+                ? PartitionExprUtil.planAutomaticPartitions(table, values, table.getPartitionInfo()) : null;
+        table.writeLock();
+        try {
+            ListPartitionItem original = (ListPartitionItem) table.getPartitionInfo().getItem(id);
+            ListPartitionItem replayed = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(original),
+                    ListPartitionItem.class);
+            Assertions.assertEquals(original, replayed);
+            table.getPartitionInfo().setItem(id, false, replayed);
+        } finally {
+            table.writeUnlock();
+        }
+        if (!planBeforeReplay) {
+            plan = PartitionExprUtil.planAutomaticPartitions(table, values, table.getPartitionInfo());
+        }
+        table.readLock();
+        try {
+            Assertions.assertTrue(plan.getNewPartitionNames().isEmpty());
+            Assertions.assertEquals(Set.of(id), plan.getPartitionIds(table));
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    @Test
+    void rangeReusesCoveringRowAtPartitionLimit() throws Exception {
+        OlapTable table = create("range_covered_cap", "RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION p20240104000000 VALUES [('2024-01-04 00:00:00+00:00'), "
+                + "('2024-01-04 08:00:00+00:00')))");
+        int oldLimit = Config.max_auto_partition_num;
+        try {
+            Config.max_auto_partition_num = 1;
+            TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                    rangeRequest(table, "2024-01-04 00:00:00+00:00", "2024-01-04 02:00:00+00:00"));
+            Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+            Assertions.assertEquals(1, table.getPartitionNum());
+            Assertions.assertEquals(table.getPartition("p20240104000000").getId(),
+                    result.getPartitions().get(0).getId());
+        } finally {
+            Config.max_auto_partition_num = oldLimit;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rangeCreatesOnlyGapsContainingOriginalRows(boolean bothGaps) throws Exception {
+        OlapTable table = create("range_needed_gaps_" + bothGaps, "RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION middle VALUES [('2024-01-04 08:00:00+00:00'), "
+                + "('2024-01-04 16:00:00+00:00')))");
+        String[] originals = bothGaps
+                ? new String[] {"2024-01-04 02:00:00+00:00", "2024-01-04 20:00:00+00:00"}
+                : new String[] {"2024-01-04 02:00:00+00:00"};
+        TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                rangeRequest(table, "2024-01-04 00:00:00+00:00", originals));
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+        Assertions.assertEquals(originals.length + 1, table.getPartitionNum());
+        Assertions.assertEquals(originals.length, result.getPartitionsSize());
+        Assertions.assertTrue(result.getPartitions().stream()
+                .noneMatch(partition -> partition.getId() == table.getPartition("middle").getId()));
+    }
+
+    @Test
+    void concurrentMixedBoundaryModesUseOneUtcPartition() throws Exception {
+        OlapTable table = create("range_mixed_modes", "RANGE (date_trunc(ts, 'day')) ()");
+        TCreatePartitionRequest legacy = rangeRequest(table, "2024-01-05 00:00:00+08:00",
+                "2024-01-04 20:00:00+00:00");
+        TCreatePartitionRequest utc = rangeRequest(table, "2024-01-04 00:00:00+00:00",
+                "2024-01-04 20:00:00+00:00");
+        CyclicBarrier beforePublication = new CyclicBarrier(2);
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            beforePublication.await(30, TimeUnit.SECONDS);
+            return invocation.callRealMethod();
+        }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        try {
+            List<Future<TCreatePartitionResult>> results = new ArrayList<>();
+            for (TCreatePartitionRequest request : List.of(legacy, utc)) {
+                results.add(workers.submit(() -> {
+                    try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+                        mocked.when(Env::getCurrentEnv).thenReturn(env);
+                        return new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(request);
+                    }
+                }));
+            }
+            for (Future<TCreatePartitionResult> pending : results) {
+                TCreatePartitionResult result = pending.get(60, TimeUnit.SECONDS);
+                Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+            }
+            Assertions.assertEquals(1, table.getPartitionNum());
+            Assertions.assertEquals("2024-01-04 00:00:00.000000+00:00",
+                    ranges(table).get(0).lowerEndpoint().getKeys().get(0).getStringValue());
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void originalRowsUseDorisYearZeroWeekBoundaries() throws Exception {
+        OlapTable table = create("range_original_zero_week", "RANGE (date_trunc(ts, 'week')) ()");
+        TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                rangeRequest(table, "0000-01-01 00:00:00+00:00",
+                        "0000-01-01 20:00:00+00:00", "0000-01-02 20:00:00+00:00"));
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+        Assertions.assertEquals(2, table.getPartitionNum());
+        Assertions.assertEquals("0000-01-02 00:00:00.000000+00:00",
+                ranges(table).get(0).upperEndpoint().getKeys().get(0).getStringValue());
+        Assertions.assertEquals(ranges(table).get(0).upperEndpoint(), ranges(table).get(1).lowerEndpoint());
+        TCreatePartitionResult march = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                rangeRequest(table, "0000-02-28 00:00:00+00:00", "0000-03-01 12:00:00+00:00"));
+        Assertions.assertEquals(TStatusCode.OK, march.getStatus().getStatusCode(), march.toString());
+        Assertions.assertEquals("0000-02-27 00:00:00.000000+00:00",
+                ranges(table).get(2).lowerEndpoint().getKeys().get(0).getStringValue());
+        Assertions.assertEquals("0000-03-06 00:00:00.000000+00:00",
+                ranges(table).get(2).upperEndpoint().getKeys().get(0).getStringValue());
     }
 
     @Test

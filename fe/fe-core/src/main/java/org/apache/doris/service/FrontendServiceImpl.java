@@ -4843,7 +4843,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         PartitionExprUtil.AutoPartitionPlan partitionPlan;
         try {
-            partitionPlan = PartitionExprUtil.planAutomaticPartitions(olapTable, partitionValues, partitionInfo);
+            partitionPlan = PartitionExprUtil.planAutomaticPartitions(olapTable, partitionValues, partitionInfo,
+                    request.getOriginalPartitionValues());
         } catch (AnalysisException ex) {
             errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
             result.setStatus(errorStatus);

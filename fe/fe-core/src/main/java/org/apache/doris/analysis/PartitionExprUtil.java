@@ -220,6 +220,12 @@ public class PartitionExprUtil {
     public static AutoPartitionPlan planAutomaticPartitions(
             OlapTable olapTable, ArrayList<List<TNullableStringLiteral>> partitionValues, PartitionInfo partitionInfo)
             throws AnalysisException {
+        return planAutomaticPartitions(olapTable, partitionValues, partitionInfo, null);
+    }
+
+    public static AutoPartitionPlan planAutomaticPartitions(OlapTable olapTable,
+            ArrayList<List<TNullableStringLiteral>> partitionValues, PartitionInfo partitionInfo,
+            List<List<TNullableStringLiteral>> originalPartitionValues) throws AnalysisException {
         AutoPartitionPlan result = new AutoPartitionPlan();
         ArrayList<Expr> partitionExprs = partitionInfo.getPartitionExprs();
         PartitionType partitionType = partitionInfo.getType();
@@ -228,9 +234,22 @@ public class PartitionExprUtil {
         boolean hasTimestampTz = partitionColumn.stream().anyMatch(column -> column.getType().isTimeStampTz());
         PartitionLookup lookup = hasTimestampTz ? new PartitionLookup(olapTable, partitionInfo) : null;
         FunctionIntervalInfo intervalInfo = getFunctionIntervalInfo(partitionExprs, partitionType);
+        if (originalPartitionValues != null) {
+            if (!hasTimestampTz || partitionType != PartitionType.RANGE
+                    || !"date_trunc".equals(intervalInfo.fnName)) {
+                throw new AnalysisException("Original partition values require TIMESTAMPTZ date_trunc RANGE");
+            }
+            if (originalPartitionValues.size() != partitionValues.size()
+                    || originalPartitionValues.stream().anyMatch(row -> row.size() != 1)) {
+                throw new AnalysisException("Original partition values must align with single-column RANGE values");
+            }
+        }
         Set<String> filterPartitionValues = new HashSet<String>();
 
-        for (List<TNullableStringLiteral> partitionValueList : partitionValues) {
+        // Different rows in one bucket can need different gaps. Deduplicate original keys,
+        // not floors, when the writer provides them; old requests retain their boundary semantics.
+        for (List<TNullableStringLiteral> partitionValueList
+                : originalPartitionValues == null ? partitionValues : originalPartitionValues) {
             PartitionKeyDesc partitionKeyDesc = null;
             String partitionName = "p";
             ArrayList<String> curPartitionValues = new ArrayList<>();
@@ -275,6 +294,12 @@ public class PartitionExprUtil {
                 LocalDateTime beginLocalDateTime = beginDateTime instanceof DateLiteral
                         ? ((DateLiteral) beginDateTime).getTimeFormatter()
                         : ((TimeStampNsLiteral) beginDateTime).toLocalDateTime();
+                if (originalPartitionValues != null) {
+                    // New writers can retain either heartbeat mode. Resolve one UTC bucket at
+                    // the Master so concurrent requests for the same row use the same ADD name.
+                    beginLocalDateTime = timestampTzDateTrunc((DateLiteral) beginDateTime, intervalInfo.timeUnit);
+                    beginDateTime = new DateLiteral(beginLocalDateTime, partitionColumnType);
+                }
                 partitionName += String.format(DATETIME_NAME_FORMATTER,
                         beginLocalDateTime.getYear(), beginLocalDateTime.getMonthValue(),
                         beginLocalDateTime.getDayOfMonth(), beginLocalDateTime.getHour(),
@@ -334,7 +359,7 @@ public class PartitionExprUtil {
             if (partitionType == PartitionType.RANGE && partitionColumn.get(0).getType().isTimeStampTz()
                     && "date_trunc".equalsIgnoreCase(intervalInfo.fnName)) {
                 descriptions = timestampTzRangePartitions(lookup, partitionInfo, partitionName, partitionKeyDesc,
-                        result);
+                        result, originalPartitionValues == null ? null : typedKey);
             } else {
                 descriptions.put(partitionName, partitionKeyDesc);
             }
@@ -433,24 +458,37 @@ public class PartitionExprUtil {
     }
 
     private static Map<String, PartitionKeyDesc> timestampTzRangePartitions(PartitionLookup lookup,
-            PartitionInfo partitionInfo, String canonicalName, PartitionKeyDesc requestedDesc, AutoPartitionPlan plan)
+            PartitionInfo partitionInfo, String canonicalName, PartitionKeyDesc requestedDesc, AutoPartitionPlan plan,
+            PartitionKey originalKey)
             throws AnalysisException {
+        Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
+        if (originalKey != null) {
+            String coveringName = lookup.ranges.get(originalKey);
+            if (coveringName != null) {
+                plan.expectedRanges.put(coveringName, lookup.fullRanges.get(coveringName));
+                return descriptions;
+            }
+        }
         List<Column> columns = partitionInfo.getPartitionColumns();
         Range<PartitionKey> requested = Range.closedOpen(
                 PartitionKey.createPartitionKey(requestedDesc.getLowerValues(), columns),
                 PartitionKey.createPartitionKey(requestedDesc.getUpperValues(), columns));
         RangeSet<PartitionKey> missing = TreeRangeSet.create();
         missing.add(requested);
-        Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
         for (Map.Entry<Range<PartitionKey>, String> entry
                 : lookup.ranges.subRangeMap(requested).asMapOfRanges().entrySet()) {
             missing.remove(entry.getKey());
             // subRangeMap clips the bounds; validate the original complete range at result lookup.
-            plan.expectedRanges.put(entry.getValue(), lookup.fullRanges.get(entry.getValue()));
+            if (originalKey == null) {
+                plan.expectedRanges.put(entry.getValue(), lookup.fullRanges.get(entry.getValue()));
+            }
         }
         // A legacy range [08:00,16:00) leaves two gaps. Index new gaps after consuming
         // the overlap view so later buckets in this request cannot plan overlapping ADDs.
         for (Range<PartitionKey> gap : missing.asRanges()) {
+            if (originalKey != null && !gap.contains(originalKey)) {
+                continue;
+            }
             String baseName = gap.equals(requested) ? canonicalName
                     : "p" + timestampTzBoundaryName(gap.lowerEndpoint())
                             + "_" + timestampTzBoundaryName(gap.upperEndpoint());
@@ -555,6 +593,22 @@ public class PartitionExprUtil {
             default:
                 throw new AnalysisException("Unsupported date_trunc time unit: " + timeUnit);
         }
+    }
+
+    private static LocalDateTime timestampTzDateTrunc(DateLiteral value, String timeUnit) throws AnalysisException {
+        LocalDateTime utc = value.getTimeFormatter();
+        LocalDateTime floor = "week".equals(timeUnit)
+                ? utc.minusDays((value.daynr() + 5) % 7).withHour(0).withMinute(0).withSecond(0).withNano(0)
+                : dateTrunc(utc, timeUnit);
+        // Java subtraction crosses Feb 29 in year zero. Doris March 1 belongs to
+        // the week starting Feb 27, not the Java result Feb 28.
+        LocalDateTime march = LocalDateTime.of(0, 3, 1, 0, 0);
+        if ("week".equals(timeUnit) && !utc.isBefore(march) && floor.isBefore(march)) {
+            floor = floor.minusDays(1);
+        }
+        // Doris year zero is not leap, and its first week starts at the type's lower bound.
+        LocalDateTime minimum = LocalDateTime.of(0, 1, 1, 0, 0);
+        return floor.isBefore(minimum) ? minimum : floor;
     }
 
     private static String getFormatPartitionValue(String value) {

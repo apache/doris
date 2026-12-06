@@ -302,6 +302,59 @@ TEST(VRowDistributionTest, TimestampTzRangeSerializesYearZeroBoundary) {
     }
 }
 
+TEST(VRowDistributionTest, TimestampTzRangeRequestsKeepOriginalRowsWithinEachBatch) {
+    for (int64_t flags :
+         {int64_t {0}, g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT}) {
+        OperatorContext ctx;
+        ctx.state.set_timezone("Asia/Shanghai");
+        TOlapTableSchemaParam schema;
+        TTupleId tuple_id = 0;
+        int64_t index_id = 0;
+        _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+        auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                     schema.slot_descs[0].id);
+        partition.partitions.clear();
+        partition.__set_partition_function_exprs(
+                {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+        auto h = _build_vrow_distribution_harness(
+                ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1,
+                &_noop_create_partition_callback, nullptr, flags);
+        auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 1, 0, 0, 0),
+                                         make_timestamptz(2024, 1, 4, 2, 0, 0, 0),
+                                         make_timestamptz(2024, 1, 4, 1, 0, 0, 0)});
+        std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
+                [&](TCreatePartitionRequest* request, TCreatePartitionResult* result) {
+                    EXPECT_TRUE(request->__isset.original_partition_values);
+                    ASSERT_EQ(request->original_partition_values.size(), 2);
+                    ASSERT_EQ(request->partitionValues.size(), 2);
+                    EXPECT_EQ(request->original_partition_values[0][0].value,
+                              "2024-01-04 01:00:00.000000+00:00");
+                    EXPECT_EQ(request->original_partition_values[1][0].value,
+                              "2024-01-04 02:00:00.000000+00:00");
+                    for (const auto& row : request->partitionValues) {
+                        EXPECT_EQ(row[0].value, flags == 0 ? "2024-01-04 00:00:00.000000+08:00"
+                                                          : "2024-01-04 00:00:00.000000+00:00");
+                    }
+                    result->status.__set_status_code(TStatusCode::OK);
+                };
+        config::enable_debug_points = true;
+        DebugPoints::instance()->add_with_callback(
+                "VRowDistribution.automatic_create_partition.inject_result", create);
+        for (int batch = 0; batch < 2; ++batch) {
+            std::shared_ptr<Block> converted;
+            std::vector<RowPartTabletIds> rows;
+            int64_t count = input.rows();
+            auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+            EXPECT_TRUE(status.ok()) << status;
+            EXPECT_TRUE(h->row_distribution.automatic_create_partition().ok());
+            h->row_distribution.clear_batching_stats();
+            h->row_distribution._batching_block->clear_column_data();
+        }
+        DebugPoints::instance()->remove("VRowDistribution.automatic_create_partition.inject_result");
+        config::enable_debug_points = false;
+    }
+}
+
 TEST(VRowDistributionTest, TimestampTzRangeAlwaysRoutesOriginalInstants) {
     for (int64_t flags :
          {int64_t {0}, g_HeartbeatService_constants.USE_UTC_TIMESTAMPTZ_AUTO_PARTITION_BIT}) {

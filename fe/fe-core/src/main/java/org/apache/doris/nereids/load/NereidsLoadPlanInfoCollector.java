@@ -332,6 +332,10 @@ public class NereidsLoadPlanInfoCollector extends DefaultPlanVisitor<Void, PlanT
                     taskInfo.getSendBatchParallelism(),
                     taskInfo.isLoadToSingleTablet(), taskInfo.isStrictMode(), timeout, uniquekeyUpdateMode,
                     uniquekeyUpdateNewRowPolicy, partialUpdateInputColumns);
+            // Named targets restrict writes; IDs selected only by WHERE pruning do not.
+            if (taskInfo.getPartitionNamesInfo() != null) {
+                loadPlanInfo.olapTableSink.setAutoPartition(false);
+            }
         } catch (UserException e) {
             throw new AnalysisException(e.getMessage(), e.getCause());
         }

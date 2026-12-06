@@ -146,7 +146,7 @@ public class OlapInsertExecutor extends AbstractInsertExecutor {
         OlapTableSink olapTableSink = (OlapTableSink) sink;
         PhysicalOlapTableSink physicalOlapTableSink = (PhysicalOlapTableSink) physicalSink;
         OlapInsertCommandContext olapInsertCtx = (OlapInsertCommandContext) insertCtx.orElse(
-                new OlapInsertCommandContext(true));
+                new OlapInsertCommandContext(physicalOlapTableSink.getPartitionIds().isEmpty()));
 
         boolean isStrictMode = ctx.getSessionVariable().getEnableInsertStrict()
                 && physicalOlapTableSink.isPartialUpdate()

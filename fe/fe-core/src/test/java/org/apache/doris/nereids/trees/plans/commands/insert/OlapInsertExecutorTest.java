@@ -30,12 +30,17 @@ import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.Profile;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.doris.RemoteDorisExternalDatabase;
+import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.job.manager.JobManager;
 import org.apache.doris.job.manager.StreamingTaskManager;
 import org.apache.doris.load.EtlJobType;
 import org.apache.doris.load.loadv2.LoadManager;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
+import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.planner.RemoteOlapTableSink;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.InsertResult;
@@ -55,6 +60,7 @@ import com.google.common.collect.Lists;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -108,6 +114,39 @@ class OlapInsertExecutorTest {
             Assertions.assertNotNull(result);
             Assertions.assertEquals(originalTxnId, result.txnId);
             Assertions.assertEquals(TransactionStatus.VISIBLE, result.txnStatus);
+        }
+    }
+
+    @Test
+    void remoteNamedTargetsRespectExplicitOverwriteAuthorization() throws Exception {
+        for (int mode = 0; mode < 3; mode++) {
+            ConnectContext ctx = createExecutorContext();
+            Env env = createCurrentEnv(Mockito.mock(LoadManager.class));
+            try (MockedStatic<EnvFactory> factory = Mockito.mockStatic(EnvFactory.class);
+                    MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+                prepareFactoryMocks(factory, mockedEnv, createCoordinator(),
+                        Mockito.mock(GlobalTransactionMgrIface.class), Mockito.mock(TransactionState.class), env);
+                ctx.setEnv(env);
+                RemoteOlapTable table = Mockito.mock(RemoteOlapTable.class);
+                RemoteDorisExternalDatabase db = Mockito.mock(RemoteDorisExternalDatabase.class);
+                Mockito.when(db.getId()).thenReturn(1L);
+                Mockito.when(db.getFullName()).thenReturn("test_db");
+                Mockito.when(table.getDatabase()).thenReturn(db);
+                Mockito.when(table.getId()).thenReturn(2L);
+                Mockito.when(table.getName()).thenReturn("test_tbl");
+                RemoteOlapInsertExecutor executor = new RemoteOlapInsertExecutor(ctx, table, "label_test",
+                        Mockito.mock(NereidsPlanner.class), mode == 2
+                                ? Optional.of(new OlapInsertCommandContext(true, true)) : Optional.empty(), false, 0);
+                PhysicalOlapTableSink<?> physical = Mockito.mock(PhysicalOlapTableSink.class);
+                Mockito.when(physical.getPartitionIds()).thenReturn(mode == 0 ? List.of() : List.of(3L));
+                RemoteOlapTableSink sink = Mockito.mock(RemoteOlapTableSink.class);
+                executor.finalizeSink(Mockito.mock(PlanFragment.class), sink, physical);
+                ArgumentCaptor<OlapInsertCommandContext> context =
+                        ArgumentCaptor.forClass(OlapInsertCommandContext.class);
+                Mockito.verify(sink).init(Mockito.any(), Mockito.anyLong(), Mockito.anyLong(), Mockito.anyLong(),
+                        Mockito.anyInt(), Mockito.eq(false), Mockito.eq(false), Mockito.anyLong(), context.capture());
+                Assertions.assertEquals(mode != 1, context.getValue().isAllowAutoPartition());
+            }
         }
     }
 

@@ -73,6 +73,10 @@ Status VRowDistribution::_save_missing_values(
     RETURN_IF_ERROR(
             _batching_block->add_rows(&input_block, filter.data(), filter.data() + filter.size()));
     std::vector<TNullableStringLiteral> cur_row_values;
+    std::vector<TNullableStringLiteral> original_values;
+    const auto utc = cctz::utc_time_zone();
+    auto original_format = DataTypeSerDe::get_default_format_options();
+    original_format.timezone = &utc;
     for (int row = 0; row < col_strs[0].size(); ++row) {
         cur_row_values.clear();
         for (int col = 0; col < col_size; ++col) {
@@ -87,9 +91,24 @@ Status VRowDistribution::_save_missing_values(
             }
             cur_row_values.push_back(node);
         }
-        if (!_deduper.contains(cur_row_values)) {
-            _deduper.insert(cur_row_values);
+        const auto* dedup_values = &cur_row_values;
+        if (_is_timestamptz_auto_range) {
+            // Different rows in one bucket can need different gaps. Keep each original key
+            // together with its legacy floor so an old Master can still process the request.
+            original_values = cur_row_values;
+            const auto& original = block->get_by_position(_vpartition->get_partition_keys()[0]);
+            const auto& [column, is_const] = unpack_if_const(original.column);
+            if (!original_values[0].is_null) {
+                original_values[0].__set_value(original.type->to_string(
+                        *column, index_check_const(filter[row], is_const), original_format));
+            }
+            dedup_values = &original_values;
+        }
+        if (_deduper.insert(*dedup_values).second) {
             _partitions_need_create.emplace_back(cur_row_values);
+            if (_is_timestamptz_auto_range) {
+                _original_partition_values.emplace_back(original_values);
+            }
         }
     }
 
@@ -105,6 +124,11 @@ Status VRowDistribution::_save_missing_values(
 
 void VRowDistribution::clear_batching_stats() {
     _partitions_need_create.clear();
+    _original_partition_values.clear();
+    if (_is_timestamptz_auto_range) {
+        // Raw keys can be distinct for every row; retain them only for this request batch.
+        _deduper.clear();
+    }
     _batching_rows = 0;
     _batching_bytes = 0;
 }
@@ -124,6 +148,9 @@ Status VRowDistribution::automatic_create_partition() {
     request.__set_db_id(_vpartition->db_id());
     request.__set_table_id(_vpartition->table_id());
     request.__set_partitionValues(_partitions_need_create);
+    if (_is_timestamptz_auto_range) {
+        request.__set_original_partition_values(_original_partition_values);
+    }
     request.__set_be_endpoint(be_endpoint);
     request.__set_load_to_single_tablet(_tablet_finder->is_find_tablet_every_sink());
     request.__set_enable_adaptive_random_bucket(_tablet_finder->is_adaptive_random_bucket());

@@ -243,6 +243,7 @@ private:
     bool _use_utc_boundaries = false;
     bool _is_timestamptz_auto_range = false;
     std::vector<std::vector<TNullableStringLiteral>> _partitions_need_create;
+    std::vector<std::vector<TNullableStringLiteral>> _original_partition_values;
     size_t _batching_rows = 0, _batching_bytes = 0;
     std::unordered_set<std::vector<TNullableStringLiteral>, NullableStringListHash> _deduper;
 

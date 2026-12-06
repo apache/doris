@@ -72,6 +72,12 @@ public class NullLiteral extends LiteralExpr {
     }
 
     @Override
+    public int hashCode() {
+        // NULL equality ignores its type, including the scale restored by metadata replay.
+        return 0;
+    }
+
+    @Override
     public int compareLiteral(LiteralExpr expr) {
         if (expr instanceof PlaceHolderExpr) {
             return this.compareLiteral(((PlaceHolderExpr) expr).getLiteral());
