@@ -26,6 +26,7 @@ import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Version;
+import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.UnboundException;
@@ -78,12 +79,12 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 
 import java.time.DateTimeException;
-import java.time.ZoneId;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * The purpose of this class is to add session var guards to all expressions that require guarding
@@ -547,7 +548,8 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
 
     /**
      * Whether two time-zone spellings denote the same zone. UTC / Etc/UTC / GMT / +00:00 are all the
-     * same instant-zone and must compare equal even though their persisted strings differ.
+     * same instant-zone and must compare equal even though their persisted strings differ. Resolve
+     * Doris aliases (such as CST and PRC) with the same map used by the session and coordinator.
      */
     public static boolean timeZonesEquivalent(String tzA, String tzB) {
         if (Objects.equals(tzA, tzB)) {
@@ -557,7 +559,8 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
             return false;
         }
         try {
-            return ZoneId.of(tzA).normalized().equals(ZoneId.of(tzB).normalized());
+            return TimeUtils.getOrSystemTimeZone(tzA).toZoneId().normalized()
+                    .equals(TimeUtils.getOrSystemTimeZone(tzB).toZoneId().normalized());
         } catch (DateTimeException e) {
             return false;
         }
@@ -752,7 +755,8 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
         // local calendar values in the session zone.
         return SESSION_ZONE_EPOCH_FUNCTIONS.contains(name)
                 || ("unix_timestamp".equals(name) && arity > 0)
-                || (arity == 1 && ("uuid_v7_to_datetime".equals(name) || "uuidv7todatetime".equals(name)));
+                || (arity == 1 && ("uuid_v7_to_datetime".equals(name) || "uuidv7todatetime".equals(name)
+                        || "datetime_to_uuid_v7".equals(name) || "datetimetouuidv7".equals(name)));
     }
 
     /**
@@ -810,9 +814,16 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
                 return false;
             }
         }
-        // Offset-bearing character input is parsed as an instant and rendered in the session calendar.
-        // Direct DATE casts only extract the input's calendar date (the DATE parser ignores the offset).
-        if (from.isStringType() && (to.isDatetime() || to.isDatetimeV2() || to.isTimeStampNs())) {
+        // TIME has no calendar date. These casts use the statement's date in the session zone,
+        // just as Nereids Cast.isDeterministic recognizes the statement-date dependency.
+        if (from.isTimeType() && to.isDateType()) {
+            return true;
+        }
+        // Offset-bearing character input is rendered in the session calendar. Parsing serialized
+        // arrays, maps and structs forwards the same session zone to their leaf deserializers.
+        // Direct DATE casts only extract calendar date (the DATE parser ignores the offset).
+        if (from.isStringType() && containsCatalogType(to,
+                type -> type.isDatetime() || type.isDatetimeV2() || type.isTimeStampNs())) {
             return true;
         }
         boolean fromHasTimeStampTz = containsTimeStampTz(from);
@@ -837,20 +848,26 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
     }
 
     private static boolean containsTimeStampTz(org.apache.doris.catalog.Type type) {
-        if (type.isTimeStampTz()) {
+        return containsCatalogType(type, org.apache.doris.catalog.Type::isTimeStampTz);
+    }
+
+    private static boolean containsCatalogType(org.apache.doris.catalog.Type type,
+            Predicate<org.apache.doris.catalog.Type> predicate) {
+        if (predicate.test(type)) {
             return true;
         }
         if (type.isArrayType()) {
-            return containsTimeStampTz(((org.apache.doris.catalog.ArrayType) type).getItemType());
+            return containsCatalogType(((org.apache.doris.catalog.ArrayType) type).getItemType(), predicate);
         }
         if (type.isMapType()) {
             org.apache.doris.catalog.MapType mapType = (org.apache.doris.catalog.MapType) type;
-            return containsTimeStampTz(mapType.getKeyType()) || containsTimeStampTz(mapType.getValueType());
+            return containsCatalogType(mapType.getKeyType(), predicate)
+                    || containsCatalogType(mapType.getValueType(), predicate);
         }
         if (type.isStructType()) {
             for (org.apache.doris.catalog.StructField field
                     : ((org.apache.doris.catalog.StructType) type).getFields()) {
-                if (containsTimeStampTz(field.getType())) {
+                if (containsCatalogType(field.getType(), predicate)) {
                     return true;
                 }
             }

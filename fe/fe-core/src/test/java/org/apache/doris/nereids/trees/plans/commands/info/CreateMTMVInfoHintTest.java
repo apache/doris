@@ -77,6 +77,18 @@ public class CreateMTMVInfoHintTest {
     }
 
     @Test
+    public void testDorisTimeZoneAliasesInSeveralScopes() {
+        Assertions.assertEquals("CST", hintedTimeZone("select /*+ SET_VAR(time_zone='CST') */ d from "
+                + "(select /*+ SET_VAR(TIME_ZONE='Asia/Shanghai') */ date_trunc(ts, 'day') as d from t) x"));
+        Assertions.assertEquals("Asia/Shanghai",
+                hintedTimeZone("select /*+ SET_VAR(time_zone='Asia/Shanghai') */ d from "
+                        + "(select /*+ SET_VAR(TIME_ZONE='CST') */ date_trunc(ts, 'day') as d from t) x"));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> hintedTimeZone("select /*+ SET_VAR(time_zone='CST') */ d from "
+                        + "(select /*+ SET_VAR(time_zone='UTC') */ date_trunc(ts, 'day') as d from t) x"));
+    }
+
+    @Test
     public void testConflictingZonesInSeveralScopes() {
         AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                 () -> hintedTimeZone("select /*+ SET_VAR(time_zone='+08:00') */ d from "

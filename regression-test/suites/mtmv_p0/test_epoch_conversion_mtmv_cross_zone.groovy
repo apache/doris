@@ -29,7 +29,8 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
             micros BIGINT,
             u UUID,
             offset_string STRING,
-            offset_array ARRAY<STRING>
+            offset_array ARRAY<STRING>,
+            serialized_array STRING
         )
         DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -44,7 +45,7 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         (1, '2024-01-01 00:00:00', '2024-01-01', '2024-01-01 00:00:00',
          1704067200, 1704067200000, 1704067200000000,
          CAST('018cc251f40070008000000000000000' AS UUID), '2023-12-31 20:00:00+00:00',
-         ['2023-12-31 20:00:00+00:00'])
+         ['2023-12-31 20:00:00+00:00'], '["2023-12-31 20:00:00+00:00"]')
     """
     sql "SET time_zone = '+08:00'"
     sql """
@@ -52,7 +53,7 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         (2, '2024-01-01 00:00:00', '2024-01-01', '2024-01-01 00:00:00',
          1704067200, 1704067200000, 1704067200000000,
          CAST('018cc251f40070008000000000000000' AS UUID), '2023-12-31 20:00:00+00:00',
-         ['2023-12-31 20:00:00+00:00'])
+         ['2023-12-31 20:00:00+00:00'], '["2023-12-31 20:00:00+00:00"]')
     """
     sql "SYNC"
 
@@ -71,6 +72,8 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         cast_datetime: 'cast(offset_string as DATETIME(6))',
         cast_date: 'cast(offset_string as DATE)',
         cast_array: 'cast(offset_array as ARRAY<DATETIME(6)>)',
+        cast_serialized_array: 'cast(serialized_array as ARRAY<DATETIME(6)>)',
+        cast_serialized_dates: 'cast(serialized_array as ARRAY<DATE>)',
         uuid_explicit: "uuid_v7_to_datetime(u, 'UTC')"
     ]
     for (def entry : conversions) {
@@ -90,7 +93,7 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         "order_qt_utc_${entry.key}"(query)
 
         sql "SET time_zone = '+08:00'"
-        if (entry.key in ['uuid_explicit', 'cast_date']) {
+        if (entry.key in ['uuid_explicit', 'cast_date', 'cast_serialized_dates']) {
             mv_rewrite_success(query, mvName)
         } else {
             mv_rewrite_fail(query, mvName)

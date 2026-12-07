@@ -136,7 +136,8 @@ suite("test_timestamptz_mtmv_definition_time_zone_hint","mtmv") {
         exception "conflicting time zones"
     }
 
-    // The same zone pinned by both scopes is consistent and stays allowed.
+    // Doris resolves CST to Asia/Shanghai rather than America/Chicago. The two hint spellings
+    // designate the same zone and should permit creation, refresh and rewrite.
     def nestedMvName = "timestamptz_mtmv_definition_time_zone_hint_nested_mv"
     sql "DROP MATERIALIZED VIEW IF EXISTS ${nestedMvName}"
     sql """
@@ -145,13 +146,16 @@ suite("test_timestamptz_mtmv_definition_time_zone_hint","mtmv") {
         DISTRIBUTED BY RANDOM BUCKETS 1
         PROPERTIES('replication_num' = '1')
         AS
-        SELECT /*+ SET_VAR(time_zone='${hintedTz}') */ id, d
+        SELECT /*+ SET_VAR(time_zone='CST') */ id, d
         FROM (
-            SELECT /*+ SET_VAR(time_zone='${hintedTz}') */ id, date_trunc(ts, 'day') AS d
+            SELECT /*+ SET_VAR(time_zone='Asia/Shanghai') */ id, date_trunc(ts, 'day') AS d
             FROM ${tableName}
         ) t
     """
     waitingMTMVTaskFinishedByMvName(nestedMvName, dbName)
+    sql "SET time_zone = 'Asia/Shanghai'"
+    mv_rewrite_success(query, nestedMvName)
+    order_qt_alias_hint "SELECT id, CAST(d AS STRING) FROM ${nestedMvName} ORDER BY id"
 
     // A scalar subquery owns its plan on the expression rather than as a child node, and its hint is applied
     // while the subquery is analyzed even though the subquery folds away to a constant afterwards. A

@@ -203,8 +203,9 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
         }
     }
 
-    // Offset-bearing strings and UUIDv7 values can be rendered in the write session's calendar.
-    // Reject implicit and explicit string-to-date conversions, including complex leaves.
+    // Offset-bearing strings, UUIDv7 conversions and TIME-to-calendar casts depend on the write session.
+    // Include serialized collections separately from casts of typed arrays. A UUID constructor remains
+    // sensitive even when only its nullness is stored; TIME-to-calendar uses the statement's date.
     sql "DROP TABLE IF EXISTS gencol_calendar_conversion"
     for (def zone : ['+00:00', '+08:00']) {
         sql "SET time_zone = '${zone}'"
@@ -212,11 +213,17 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
                 'g DATETIME(6) GENERATED ALWAYS AS (s)',
                 'g DATETIME(6) GENERATED ALWAYS AS (cast(s as DATETIME(6)))',
                 'g ARRAY<DATETIME(6)> GENERATED ALWAYS AS (arr)',
-                'g DATETIME(3) GENERATED ALWAYS AS (uuid_v7_to_datetime(u))']) {
+                'g ARRAY<DATETIME(6)> GENERATED ALWAYS AS (cast(s as ARRAY<DATETIME(6)>))',
+                'g ARRAY<DATETIME(6)> GENERATED ALWAYS AS (s)',
+                'g DATETIME(3) GENERATED ALWAYS AS (uuid_v7_to_datetime(u))',
+                'g BOOLEAN GENERATED ALWAYS AS (datetime_to_uuid_v7(dt1) IS NULL)',
+                'g BOOLEAN GENERATED ALWAYS AS (datetimetouuidv7(dt1) IS NULL)',
+                'g DATETIME(6) GENERATED ALWAYS AS (cast(timediff(dt1, dt2) as DATETIME(6)))',
+                'g DATE GENERATED ALWAYS AS (cast(timediff(dt1, dt2) as DATE))']) {
             test {
                 sql """
                     CREATE TABLE gencol_calendar_conversion (
-                        id INT, s STRING, arr ARRAY<STRING>, u UUID,
+                        id INT, s STRING, arr ARRAY<STRING>, u UUID, dt1 DATETIME, dt2 DATETIME,
                         ${definition}
                     )
                     DUPLICATE KEY(id)
@@ -232,19 +239,28 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
     sql "DROP TABLE IF EXISTS gencol_uuid_explicit"
     sql """
         CREATE TABLE gencol_uuid_explicit (
-            id INT, u UUID, s STRING,
+            id INT, u UUID, s STRING, serialized STRING,
             g DATETIME(3) GENERATED ALWAYS AS (uuid_v7_to_datetime(u, 'UTC')),
-            d DATE GENERATED ALWAYS AS (s)
+            d DATE GENERATED ALWAYS AS (s),
+            dates ARRAY<DATE> GENERATED ALWAYS AS (cast(serialized as ARRAY<DATE>))
         )
         DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES('replication_num' = '1')
     """
     sql "SET time_zone = '+00:00'"
-    sql "INSERT INTO gencol_uuid_explicit(id,u,s) VALUES (1,CAST('018cc251f40070008000000000000000' AS UUID),'2023-12-31 20:00:00+00:00')"
+    sql """
+        INSERT INTO gencol_uuid_explicit(id,u,s,serialized)
+        VALUES (1,CAST('018cc251f40070008000000000000000' AS UUID),'2023-12-31 20:00:00+00:00',
+                '["2023-12-31 20:00:00+00:00"]')
+    """
     sql "SET time_zone = '+08:00'"
-    sql "INSERT INTO gencol_uuid_explicit(id,u,s) VALUES (2,CAST('018cc251f40070008000000000000000' AS UUID),'2023-12-31 20:00:00+00:00')"
-    order_qt_uuid_explicit "SELECT id,g,d FROM gencol_uuid_explicit ORDER BY id"
+    sql """
+        INSERT INTO gencol_uuid_explicit(id,u,s,serialized)
+        VALUES (2,CAST('018cc251f40070008000000000000000' AS UUID),'2023-12-31 20:00:00+00:00',
+                '["2023-12-31 20:00:00+00:00"]')
+    """
+    order_qt_uuid_explicit "SELECT id,g,d,dates FROM gencol_uuid_explicit ORDER BY id"
 
     // A struct cast is compared leaf by leaf: keeping one TIMESTAMPTZ field while rendering another into a
     // zone-free representation still depends on the write session zone. Must be rejected.

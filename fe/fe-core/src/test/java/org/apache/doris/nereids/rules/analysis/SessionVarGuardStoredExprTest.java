@@ -282,6 +282,57 @@ public class SessionVarGuardStoredExprTest {
     }
 
     @Test
+    public void testSessionLocalUuidConstructorIsSensitiveThroughNullCheck() {
+        Type dateTime = ScalarType.createDatetimeV2Type(6);
+        SlotRef dt = new SlotRef(null, "dt");
+        dt.setType(dateTime);
+        for (String name : Lists.newArrayList("datetime_to_uuid_v7", "datetimetouuidv7")) {
+            ScalarFunction function = ScalarFunction.createBuiltinOperator(name,
+                    Lists.newArrayList(dateTime), Type.UUID);
+            FunctionCallExpr call = new FunctionCallExpr(function, new FunctionParams(Lists.newArrayList(dt)), true);
+            Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(call));
+            Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                    new IsNullPredicate(call, false)));
+        }
+    }
+
+    @Test
+    public void testTimeToCalendarCasts() {
+        SlotRef time = new SlotRef(null, "duration");
+        time.setType(Type.TIMEV2);
+        Type dateTime = ScalarType.createDatetimeV2Type(6);
+        for (Type target : Lists.newArrayList(dateTime, ScalarType.createDateV2Type(), Type.TIMESTAMP_NS)) {
+            Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                    new CastExpr(target, time, true)), target.toSql());
+        }
+        Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(Type.TIMEV2, time, true)));
+        time.setType(ArrayType.create(Type.TIMEV2));
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(ArrayType.create(dateTime), time, true)));
+    }
+
+    @Test
+    public void testSerializedTextToComplexCalendarCasts() {
+        SlotRef text = new SlotRef(null, "serialized");
+        text.setType(Type.STRING);
+        Type dateTime = ScalarType.createDatetimeV2Type(6);
+        Type nested = new StructType(new StructField("a",
+                ArrayType.create(new MapType(Type.STRING, dateTime))));
+        for (Type target : Lists.newArrayList(ArrayType.create(dateTime),
+                new MapType(dateTime, Type.STRING), new MapType(Type.STRING, dateTime),
+                nested, ArrayType.create(Type.TIMESTAMP_NS))) {
+            Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                    new CastExpr(target, text, true)), target.toSql());
+        }
+        // DATE parsing keeps the input's date even when it is inside a serialized collection.
+        Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(ArrayType.create(ScalarType.createDateV2Type()), text, true)));
+        Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(new MapType(Type.STRING, Type.INT), text, true)));
+    }
+
+    @Test
     public void testCharacterToCalendarCasts() {
         Type dateTime = ScalarType.createDatetimeV2Type(6);
         SlotRef source = new SlotRef(null, "s");

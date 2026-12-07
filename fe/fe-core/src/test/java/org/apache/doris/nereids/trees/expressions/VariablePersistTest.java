@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AvgMap;
 import org.apache.doris.nereids.trees.expressions.functions.agg.SumMap;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTimeToUuidV7;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTrunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FromMicrosecond;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FromMillisecond;
@@ -66,6 +67,7 @@ import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
+import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.UuidType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -760,6 +762,7 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
         SlotReference date = new SlotReference("d", DateV2Type.INSTANCE);
         SlotReference str = new SlotReference("s", StringType.INSTANCE);
         SlotReference uuid = new SlotReference("u", UuidType.INSTANCE);
+        SlotReference time = new SlotReference("duration", TimeV2Type.SYSTEM_DEFAULT);
         SlotReference strings = new SlotReference("arr", ArrayType.of(StringType.INSTANCE));
         SlotReference map = new SlotReference("m", MapType.of(StringType.INSTANCE, StringType.INSTANCE));
         SlotReference struct = new SlotReference("st", new StructType(ImmutableList.of(
@@ -769,8 +772,13 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
                 new UnixTimestamp(dt), new UnixTimestamp(date),
                 new UnixTimestamp(str, new VarcharLiteral("%Y-%m-%d")),
                 new SecondTimestamp(dt), new MilliSecondTimestamp(dt), new MicroSecondTimestamp(dt),
-                new UuidV7ToDateTime(uuid), new Cast(str, DateTimeV2Type.SYSTEM_DEFAULT),
-                new Cast(str, TimeStampNsType.INSTANCE),
+                new UuidV7ToDateTime(uuid), new DateTimeToUuidV7(dt),
+                new Cast(time, DateTimeV2Type.SYSTEM_DEFAULT), new Cast(time, DateV2Type.INSTANCE),
+                new Cast(str, DateTimeV2Type.SYSTEM_DEFAULT), new Cast(str, TimeStampNsType.INSTANCE),
+                new Cast(str, ArrayType.of(DateTimeV2Type.SYSTEM_DEFAULT)),
+                new Cast(str, MapType.of(StringType.INSTANCE, DateTimeV2Type.SYSTEM_DEFAULT)),
+                new Cast(str, new StructType(ImmutableList.of(new StructField("a",
+                        ArrayType.of(DateTimeV2Type.SYSTEM_DEFAULT), true, "")))),
                 new Cast(strings, ArrayType.of(DateTimeV2Type.SYSTEM_DEFAULT)),
                 new Cast(map, MapType.of(StringType.INSTANCE, DateTimeV2Type.SYSTEM_DEFAULT)),
                 new Cast(struct, new StructType(ImmutableList.of(
@@ -803,6 +811,10 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
         Assertions.assertEquals(dateCast, dateCast.accept(zoneGuard, Boolean.FALSE));
         Expression dateArray = new Cast(strings, ArrayType.of(DateV2Type.INSTANCE));
         Assertions.assertEquals(dateArray, dateArray.accept(zoneGuard, Boolean.FALSE));
+        Expression serializedDates = new Cast(str, ArrayType.of(DateV2Type.INSTANCE));
+        Assertions.assertEquals(serializedDates, serializedDates.accept(zoneGuard, Boolean.FALSE));
+        Expression serializedStrings = new Cast(str, ArrayType.of(StringType.INSTANCE));
+        Assertions.assertEquals(serializedStrings, serializedStrings.accept(zoneGuard, Boolean.FALSE));
     }
 
     /**
@@ -822,6 +834,22 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
         Assertions.assertFalse(rewritten instanceof SessionVarGuardExpr,
                 "equivalent time-zone spellings should not cause a guard");
         Assertions.assertEquals(dateTruncOnTz, rewritten);
+    }
+
+    @Test
+    public void testDorisTimeZoneAliasesNotGuarded() {
+        Map<String, String> persisted = ImmutableMap.of(SessionVariable.TIME_ZONE, "CST");
+        Map<String, String> current = ImmutableMap.of(SessionVariable.TIME_ZONE, "Asia/Shanghai");
+        Assertions.assertEquals(SessionVarGuardRewriter.GUARD_NONE,
+                SessionVarGuardRewriter.computeGuardMask(current, persisted));
+        Assertions.assertTrue(SessionVarGuardRewriter.timeZonesEquivalent("PRC", "CST"));
+        Assertions.assertFalse(SessionVarGuardRewriter.timeZonesEquivalent("CST", "UTC"));
+        Assertions.assertFalse(SessionVarGuardRewriter.timeZonesEquivalent("CST", "invalid_zone"));
+        Expression conversion = new DateTrunc(new SlotReference("ts", TimeStampTzType.of(6)),
+                new VarcharLiteral("day"));
+        SessionVarGuardRewriter.AddSessionVarGuardRewriter rewriter =
+                new SessionVarGuardRewriter.AddSessionVarGuardRewriter(persisted, current);
+        Assertions.assertEquals(conversion, conversion.accept(rewriter, Boolean.FALSE));
     }
 
     /**
