@@ -1986,7 +1986,6 @@ public class MTMVTask extends AbstractTask {
     public void runTask() throws JobException {
         LOG.info("mtmv task runTask, taskId: {}", super.getTaskId());
         MTMVJob job = (MTMVJob) getJobOrJobException();
-        boolean changed = false;
         if (LOG.isDebugEnabled()) {
             LOG.debug("mtmv task get writeLock start, taskId: {}", super.getTaskId());
         }
@@ -1998,7 +1997,7 @@ public class MTMVTask extends AbstractTask {
             Env.getCurrentEnv().getMtmvService().beginRefresh(mtmvId);
             super.runTask();
         } finally {
-            changed = Env.getCurrentEnv().getMtmvService().finishRefresh(mtmvId);
+            boolean changed = Env.getCurrentEnv().getMtmvService().finishRefresh(mtmvId);
             job.writeUnlock();
             if (LOG.isDebugEnabled()) {
                 LOG.debug("mtmv task release writeLock, taskId: {}", super.getTaskId());
