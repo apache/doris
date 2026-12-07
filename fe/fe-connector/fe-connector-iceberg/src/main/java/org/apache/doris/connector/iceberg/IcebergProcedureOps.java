@@ -36,13 +36,19 @@ import org.apache.doris.kerberos.HadoopAuthenticator;
 
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.LocationProvider;
 
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -201,14 +207,18 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         // Resolve the per-request ops before the auth scope so a session=user fail-closed surfaces the
         // DorisConnectorException verbatim (not wrapped by executeAuthenticated's catch).
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
+        Function<Table, ConnectorProcedureResult> execute = table -> {
+            Table guarded = fenceProcedureFormat(wrapTableForProcedure(table));
+            IcebergWriterHelper.validateWriteFormat(guarded);
+            return action.execute(guarded, session);
+        };
         ConnectorProcedureResult result;
         if (context == null) {
-            result = ops.withTable(handle.getDbName(), handle.getTableName(), table -> action.execute(table, session));
+            result = ops.withTable(handle.getDbName(), handle.getTableName(), execute);
         } else {
             try {
                 result = context.executeAuthenticated(() ->
-                        ops.withTable(handle.getDbName(), handle.getTableName(),
-                                table -> action.execute(wrapTableForProcedure(table), session)));
+                        ops.withTable(handle.getDbName(), handle.getTableName(), execute));
             } catch (DorisConnectorException e) {
                 throw e;
             } catch (Exception e) {
@@ -237,16 +247,21 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         // Resolve the per-request ops before the auth scope (see runInAuthScope): a session=user fail-closed
         // surfaces verbatim.
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
+        Function<Table, List<RewriteDataGroup>> planTasks = table -> {
+            IcebergWriterHelper.validateWriteFormat(table);
+            IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
+            return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
+                    ? table : wrapTableForProcedure(table));
+        };
         List<RewriteDataGroup> groups;
         if (context == null) {
-            groups = ops.withTable(handle.getDbName(), handle.getTableName(), planner::planAndOrganizeTasks);
+            groups = ops.withTable(handle.getDbName(), handle.getTableName(), planTasks);
         } else {
             try {
                 // A server-planned table (RESTTable) keeps its own newScan(), which asks the REST server for the
                 // file scan tasks; rebuilding it as a plain BaseTable would plan from local manifests instead.
                 groups = context.executeAuthenticated(() -> ops.withTable(handle.getDbName(), handle.getTableName(),
-                        table -> planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
-                                ? table : wrapTableForProcedure(table))));
+                        planTasks));
             } catch (DorisConnectorException e) {
                 throw e;
             } catch (Exception e) {
@@ -284,7 +299,97 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         TableOperations rawOps = baseTable.operations();
         return new BaseTable(new IcebergAuthenticatedTableOperations(rawOps,
                 IcebergAuthenticatedFileIO.withPrefixOperations(rawOps.io(), auth)),
-                table.name(), baseTable.reporter());
+                table.name(), baseTable.reporter(), baseTable.labels());
+    }
+
+    private Table fenceProcedureFormat(Table table) {
+        if (!(table instanceof BaseTable)) {
+            return table;
+        }
+        BaseTable base = (BaseTable) table;
+        TableOperations ops = base.operations();
+        return new BaseTable(new ProcedureTableOperations(ops, ops.current().formatVersion()),
+                table.name(), base.reporter(), base.labels());
+    }
+
+    private static final class ProcedureTableOperations implements TableOperations {
+        private final TableOperations delegate;
+        private final int admittedFormat;
+        private volatile boolean committed;
+
+        private ProcedureTableOperations(TableOperations delegate, int admittedFormat) {
+            this.delegate = delegate;
+            this.admittedFormat = admittedFormat;
+        }
+
+        private TableMetadata validate(TableMetadata metadata) {
+            Objects.requireNonNull(metadata, "Procedure table no longer exists");
+            if (metadata.formatVersion() != admittedFormat) {
+                // A definite precommit refusal must be CleanableFailure so the SDK deletes staged metadata.
+                throw new ValidationException("Iceberg table format changed during procedure: admitted %s, found %s",
+                        admittedFormat, metadata.formatVersion());
+            }
+            return metadata;
+        }
+
+        @Override
+        public TableMetadata current() {
+            TableMetadata metadata = delegate.current();
+            // SDK result events and expired-file cleanup read metadata after the mutation has succeeded.
+            return committed ? metadata : validate(metadata);
+        }
+
+        @Override
+        public TableMetadata refresh() {
+            TableMetadata metadata = delegate.refresh();
+            return committed ? metadata : validate(metadata);
+        }
+
+        @Override
+        public void commit(TableMetadata base, TableMetadata metadata) {
+            // A previous successful mutation must not authorize another commit in a different format.
+            committed = false;
+            validate(base);
+            validate(metadata);
+            // The SDK refreshes before applying and after CAS conflicts, through this guard on every retry.
+            IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
+            committed = true;
+        }
+
+        @Override
+        public FileIO io() {
+            return delegate.io();
+        }
+
+        @Override
+        public EncryptionManager encryption() {
+            return delegate.encryption();
+        }
+
+        @Override
+        public String metadataFileLocation(String fileName) {
+            return delegate.metadataFileLocation(fileName);
+        }
+
+        @Override
+        public LocationProvider locationProvider() {
+            return delegate.locationProvider();
+        }
+
+        @Override
+        public TableOperations temp(TableMetadata metadata) {
+            return new ProcedureTableOperations(delegate.temp(validate(metadata)), admittedFormat);
+        }
+
+        @Override
+        public long newSnapshotId() {
+            return delegate.newSnapshotId();
+        }
+
+        @Override
+        public boolean requireStrictCleanup() {
+            return delegate.requireStrictCleanup();
+        }
     }
 
     private <T> T withCatalogLease(Supplier<T> operation) {

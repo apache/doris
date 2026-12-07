@@ -44,6 +44,7 @@
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -60,7 +61,7 @@ const std::vector<std::string> kRows = {
 };
 const std::vector<uint32_t> kExpectedPhraseDocs = {0, 2};
 
-class SniiNoBigramWriter : public testing::Test {
+class SniiNoBigramWriter : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
         auto fs = io::global_local_filesystem();
@@ -71,9 +72,12 @@ protected:
         paths.emplace_back(kTmpRoot, 1024 * 1024);
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
-        // ExecEnv retains this owner process-wide, so its root outlives the suite.
+        _suite_tmp_file_dirs.install(std::move(tmp_file_dirs));
     }
+
+    static void TearDownTestSuite() { _suite_tmp_file_dirs.restore(); }
+
+    inline static test::ScopedTmpFileDirs _suite_tmp_file_dirs;
 
     void SetUp() override {
         auto fs = io::global_local_filesystem();

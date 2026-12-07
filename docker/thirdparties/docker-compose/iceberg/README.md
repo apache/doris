@@ -24,6 +24,30 @@ tools:
     save_docker.sh: save the current docker state
 ```
 
+## Spark SQL fixture
+
+The Spark SQL service uses Spark 4.1.4 (Scala 2.13), Paimon 2.1.1, and
+Iceberg 1.11.0. Use the Spark 4.1 connectors for both table formats. The
+Paimon 2.1.x Spark 4.0 bundle refers to a Spark 4.1 Catalyst method when
+resolving `paimon_incremental_query`, which fails on Spark 4.0.
+Iceberg 1.11.0 retains the generic writer API used by the UNKNOWN and UUID
+fixtures and supports reading newly added VARIANT columns before another write.
+
+The launcher prepares all JARs through `prepare-jars.sh`. It downloads from
+`MAVEN_REPOSITORY_URL` and verifies SHA-256 before writing to `cache/jars`.
+Spark SQL and the separate encryption fixture each load their matching Iceberg
+Spark runtime and AWS bundle from that cache. The REST catalog uses the cached
+PostgreSQL driver.
+
+The fixture data comes from the existing `iceberg_data_spark40_paimon142.zip`,
+using `s3BucketName` and `s3Endpoint` from `custom_settings.env`. The launcher
+extracts the archive on the first start and reuses the data across JAR upgrades.
+
+The Paimon catalog explicitly enables path-style S3 access for the standalone
+MinIO service.
+
+The Fluss image and Hive compatibility fixtures retain their own Paimon versions.
+
 ## Trino JDBC regressions
 
 The Iceberg stack publishes Trino on `TRINO_JDBC_PORT` (8080 by default in
@@ -165,3 +189,69 @@ its own tables. The bucket remains in MinIO's existing data volume.
 This bug regression does not simulate an additional server row policy. A
 client-supplied filter and a server-imposed policy are different contracts;
 server-forced planning mode is covered separately by real RESTCatalog unit tests.
+
+## Encrypted HMS metadata regression
+
+The stack also starts a separate Hive metastore, disposable Moto KMS and reference
+fixture for `test_iceberg_encrypted_hms_metadata`. The reference service and its
+Spark subprocess load the checksum-pinned Iceberg 1.12.0 JARs from the shared cache.
+
+| Environment option | Default port | Regression option |
+| --- | --- | --- |
+| `ICEBERG_ENCRYPTION_HMS_PORT` | 18383 | `iceberg_encryption_metastore_port` |
+| `ICEBERG_ENCRYPTION_KMS_PORT` | 18384 | `iceberg_encryption_kms_port` |
+| `ICEBERG_ENCRYPTION_FIXTURE_PORT` | 18385 | `iceberg_encryption_fixture_port` |
+
+The encryption fixture uses the stack's existing MinIO endpoint. Start the stack,
+set `enableIcebergTest=true`, and run:
+
+```sh
+bash run-regression-test.sh --run -d external_table_p0/iceberg \
+    -s test_iceberg_encrypted_hms_metadata
+```
+
+The suite resets only its own two HMS tables before use and keeps them afterward.
+It checks encrypted Parquet/manifest/manifest-list samples using both Iceberg SDK
+and Spark SQL historical reads, then validates Doris's default-off admission and
+plaintext compatibility. KMS credentials and keys are synthetic; never use these
+services or the fixture credential provider in a production deployment. Missing
+services, decryption failures or incorrect reference results fail the enabled suite.
+See the connector's [metadata validation contract](../../../../fe/fe-connector/docs/iceberg-encryption-read.md#hmskms-metadata-validation)
+for the KMS failure coverage and encrypted-query boundary.
+
+The fixture reset removes only the two fixture HMS entries and their dedicated
+object prefixes, without decrypting old manifests. This also handles `stop`/`up`:
+HMS retains its entries while the disposable KMS starts with new keys. Run the
+lifecycle regression against an isolated stack (it restarts the fixture and KMS):
+
+```sh
+bash docker/thirdparties/docker-compose/iceberg/encryption/test_restart.sh \
+    docker/thirdparties/docker-compose/iceberg/iceberg.yaml \
+    isolated-project http://localhost:18385
+```
+
+The test requires the first reset after restart to succeed and then checks the
+SDK/Spark snapshot results and KMS failure cases again. It never retries reset.
+
+## Paimon vector regressions
+
+The Spark service uses the Paimon 2.1.1 runtime described above, with
+`paimon-vector` 2.1.1 and `paimon-vector-index-java` 0.5.0. In addition to the
+shared runtime JARs, `start_iceberg` downloads these two vector artifacts through
+`prepare-paimon-jars.sh` into `cache/paimon` and verifies their pinned SHA-256
+checksums. Set `MAVEN_REPOSITORY_URL` to use a Maven mirror. The older Paimon
+jars in the fixture archive are not mounted.
+
+With this stack running and `enablePaimonTest=true`, run
+`test_paimon_pk_vector_ann` and `test_paimon_pk_vector_exact_read` under
+`external_table_p0/paimon`. The suites create and compact deterministic tables
+through Spark at runtime; no generated vector table data is checked in. The ANN
+suite builds real IVF-RQ indexes and compares them with ordinary scalar reads.
+The exact-read suite covers batches, projections, nullable vectors and empty
+results using `use_index=false`.
+
+For Paimon `vector_search`, `metric='l2'` returns squared L2 in `_distance`,
+whereas `l2_distance_approximate` returns L2. `metric='dot'` returns the negative
+inner product so smaller `_distance` is better. The Paimon `filter` argument is
+a Doris SQL scalar predicate over the table columns; it rejects subqueries,
+aggregates and window functions. Lance uses its native filter dialect.

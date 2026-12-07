@@ -68,24 +68,19 @@ public:
                                      format::ColumnDefinition* column) const override;
     std::string debug_string() const override;
     format::TableColumnMappingMode mapping_mode() const override {
-        const bool has_field_ids = supports_iceberg_scan_semantics_v1(_scan_params)
-                                           ? schema_has_any_field_id(_data_reader.file_schema)
-                                           : schema_has_all_field_ids(_data_reader.file_schema);
-        if (!_data_reader.file_schema.empty() && has_field_ids) {
-            return format::TableColumnMappingMode::BY_FIELD_ID;
-        }
-        if (!_data_reader.file_schema.empty() && supports_iceberg_scan_semantics_v2(_scan_params) &&
-            !_scan_has_any_authoritative_name_mapping()) {
-            // ID-less migrated files are name-readable only while Iceberg's explicit default name
-            // mapping exists; current names must not resurrect file fields after it is removed.
-            return format::TableColumnMappingMode::BY_FIELD_ID;
-        }
-        return format::TableColumnMappingMode::BY_NAME;
+        return _mapping_mode(_data_reader.file_schema);
     }
 
 protected:
     // Iceberg UUID uses the same 16-byte STRING/VARBINARY carrier in data, defaults and deletes.
     bool preserve_binary_uuid() const override { return true; }
+    bool parquet_spatial_annotations_as_bytes() const override { return false; }
+
+    const TFileEncryptionInfo* file_encryption_info() const override {
+        return _iceberg_params.has_value() && _iceberg_params->__isset.encryption_info
+                       ? &_iceberg_params->encryption_info
+                       : nullptr;
+    }
 
     Status validate_file_mapping(const format::TableColumnMapper& mapper) const override;
 
@@ -103,13 +98,14 @@ protected:
     // Iceberg's positional fallback matches an ID-less Parquet file by physical ordinals, so the
     // same table column can bind a different file column when the table's
     // `schema.name-mapping.default` is added or removed without touching the data file. The
-    // condition cache key covers the file identity and the table-level predicate digest only, so it
-    // cannot tell those bindings apart; keep such splits out of the cache (neither read nor
-    // written) instead of reusing a verdict produced by the other binding.
-    bool _should_enable_condition_cache(
+    // localized predicate still names the same physical ordinal; neither digest represents the
+    // changed table-field binding. Keep these splits out of the cache entirely.
+    std::optional<uint64_t> _condition_cache_localized_digest(
             const format::FileScanRequest& file_request) const override {
-        return !_positional_id_fallback &&
-               format::TableReader::_should_enable_condition_cache(file_request);
+        if (_positional_id_fallback) {
+            return std::nullopt;
+        }
+        return format::TableReader::_condition_cache_localized_digest(file_request);
     }
 
     void configure_mapper_options(format::TableColumnMapperOptions* options) const override {
@@ -149,6 +145,29 @@ private:
     static constexpr size_t ICEBERG_ROW_POS_BLOCK_POSITION = 1;
 
     bool _scan_has_any_authoritative_name_mapping() const;
+    // annotate_file_schema() runs before TableReader stores the file schema, so the mode is also
+    // computable from the schema being annotated.
+    format::TableColumnMappingMode _mapping_mode(
+            const std::vector<format::ColumnDefinition>& file_schema) const {
+        const bool has_field_ids = supports_iceberg_scan_semantics_v1(_scan_params)
+                                           ? schema_has_any_field_id(file_schema)
+                                           : schema_has_all_field_ids(file_schema);
+        if (!file_schema.empty() && has_field_ids) {
+            return format::TableColumnMappingMode::BY_FIELD_ID;
+        }
+        if (!file_schema.empty() && supports_iceberg_scan_semantics_v2(_scan_params) &&
+            !_scan_has_any_authoritative_name_mapping()) {
+            // ID-less migrated files are name-readable only while Iceberg's explicit default name
+            // mapping exists; current names must not resurrect file fields after it is removed.
+            return format::TableColumnMappingMode::BY_FIELD_ID;
+        }
+        return format::TableColumnMappingMode::BY_NAME;
+    }
+    void _apply_positional_id_fallback(std::vector<format::ColumnDefinition>* file_schema);
+    Status _apply_equality_delete_data_binary_types(
+            std::vector<format::ColumnDefinition>* file_schema);
+    Status _apply_table_timestamp_semantics(std::vector<format::ColumnDefinition>* file_schema,
+                                            format::TableColumnMappingMode mode) const;
 
     class PositionDeleteRowsCollector final {
     public:
@@ -189,9 +208,10 @@ private:
     Status _build_converted_equality_delete_filter(const EqualityDeleteFilter& filter,
                                                    const DataTypes& comparison_types,
                                                    EqualityDeleteFilter* result) const;
-    Status _find_equality_delete_data_field(const EqualityDeleteFilter& filter, size_t key_idx,
-                                            EqualityDeleteColumnPath* data_path,
-                                            bool* complete_path) const;
+    Status _find_equality_delete_data_field(
+            const EqualityDeleteFilter& filter, size_t key_idx,
+            const std::vector<format::ColumnDefinition>& file_schema,
+            EqualityDeleteColumnPath* data_path, bool* complete_path) const;
     Status _find_equality_delete_table_field(const EqualityDeleteFilter& filter, size_t key_idx,
                                              format::ColumnDefinition* table_field) const;
     void _append_equality_delete_row_count_carrier(format::FileScanRequest* request);
@@ -213,7 +233,8 @@ private:
                                       IcebergDeleteFileIOContext* delete_io_ctx,
                                       EqualityDeleteFilter* result);
     Status _resolve_equality_delete_fields(const TIcebergDeleteFileDesc& delete_file,
-                                           const std::vector<format::ColumnDefinition>& schema,
+                                           format::FileReader& reader,
+                                           std::vector<format::ColumnDefinition>& schema,
                                            std::vector<EqualityDeleteColumnPath>* delete_paths,
                                            EqualityDeleteFilter* result) const;
     Status _read_position_delete_file(const TIcebergDeleteFileDesc& delete_file,
@@ -257,7 +278,8 @@ private:
         std::vector<DataTypePtr> delete_key_types;
         Block delete_block;
         std::shared_ptr<const EqualityDeleteHashIndex> hash_index;
-        // Split-cache key of this filter, extended by the comparison types for converted copies.
+        // Empty for encrypted filters: neither the original nor converted plaintext may be cached.
+        // Other filters extend this split-cache key with the comparison types for converted copies.
         std::string cache_key;
     };
     std::vector<EqualityDeleteFilter> _equality_delete_filters;

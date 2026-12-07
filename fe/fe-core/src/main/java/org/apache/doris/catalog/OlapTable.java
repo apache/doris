@@ -577,8 +577,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         indexNameToId.put(indexName, indexId);
     }
 
-    // rebuild the full schema of table
-    // the order of columns in fullSchema is meaningless
+    // Keep base columns first, then append index columns in a deterministic order.
     public void rebuildFullSchema() {
         fullSchema.clear();
         nameToColumn.clear();
@@ -586,7 +585,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             fullSchema.add(baseColumn);
             nameToColumn.put(baseColumn.getName(), baseColumn);
         }
-        for (MaterializedIndexMeta indexMeta : getIndexIdToMeta().values()) {
+        // Fresh and Gson-restored metadata can have different map iteration orders.
+        // Group commit producers and consumers planned on different FEs need the same layout.
+        for (MaterializedIndexMeta indexMeta : new TreeMap<>(getIndexIdToMeta()).values()) {
             for (Column column : indexMeta.getSchema()) {
                 if (!nameToColumn.containsKey(column.getDefineName())) {
                     fullSchema.add(column);
@@ -1120,6 +1121,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             }
         }
 
+        // Remapping IDs can change index order. Rebuild before publishing the table
+        // so its layout matches the schema reconstructed by Gson on other FEs.
+        rebuildFullSchema();
         return Status.OK;
     }
 
@@ -2074,6 +2078,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             sb.append(indexMeta.getStorageType());
         }
 
+        if (getVariantEscapeDotsInKeys()) {
+            sb.append("variant_escape_dots_in_keys=true");
+        }
+
         // bloom filter
         if (bfColumns != null && !bfColumns.isEmpty()) {
             for (String bfCol : bfColumns) {
@@ -2806,6 +2814,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         tableProperty.buildPartitionRetentionCount();
     }
 
+    public boolean requiresColumnUniqueIds() {
+        return getEnableLightSchemaChange() || hasChangelog();
+    }
+
     public boolean getEnableLightSchemaChange() {
         if (tableProperty != null) {
             return tableProperty.getUseSchemaLightChange();
@@ -2929,6 +2941,18 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_VARIANT_ENABLE_FLATTEN_NESTED,
                 Boolean.valueOf(flattenNested).toString());
         tableProperty.buildVariantEnableFlattenNested();
+    }
+
+    public boolean getVariantEscapeDotsInKeys() {
+        return tableProperty != null && tableProperty.getVariantEscapeDotsInKeys();
+    }
+
+    public void setVariantEscapeDotsInKeys(boolean value) {
+        if (value) {
+            TableProperty property = getOrCreatTableProperty();
+            property.modifyTableProperties(PropertyAnalyzer.PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS, "true");
+            property.buildVariantEscapeDotsInKeys();
+        }
     }
 
     @Deprecated
@@ -3458,9 +3482,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         tableProperty.buildReplicaAllocation();
     }
 
-    // for light schema change
+    // Changelog writes also require stable source UIDs when light schema change DDL is disabled.
     public void initSchemaColumnUniqueId() {
-        if (!getEnableLightSchemaChange()) {
+        if (!requiresColumnUniqueIds()) {
             return;
         }
 
@@ -4169,23 +4193,48 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getInvertedIndex(column, subPath, null);
     }
 
-    public Index getInvertedIndex(Column column, List<String> subPath, String analyzer) {
+    public boolean hasVariantValuesIndex(Column column) {
+        return indexes != null && getInvertedIndexes(column).stream().anyMatch(Index::isVariantValuesIndex);
+    }
+
+    /**
+     * The VARIANT values index that serves whole-document MATCH for the given analyzer.
+     */
+    public Index getVariantValuesIndex(Column column, String analyzer) {
         if (indexes == null) {
             return null;
         }
-        List<Index> invertedIndexes = new ArrayList<>();
-        for (Index index : indexes.getIndexes()) {
-            if (index.getIndexType() == IndexType.INVERTED) {
-                List<String> columns = index.getColumns();
-                if (columns != null && !columns.isEmpty() && column.getName().equals(columns.get(0))) {
-                    invertedIndexes.add(index);
-                }
-            }
+        List<Index> candidates = filterIndexesByAnalyzer(getInvertedIndexes(column).stream()
+                .filter(Index::isVariantValuesIndex).collect(Collectors.toList()), analyzer);
+        return candidates.size() == 1 ? candidates.get(0) : null;
+    }
+
+    /** Look up an index using logical key components, encoding only at the storage metadata boundary. */
+    public Index getInvertedIndex(Column column, List<String> subPath, String analyzer) {
+        return getInvertedIndexByStoragePath(column, toVariantStoragePath(subPath), analyzer);
+    }
+
+    /** Variant sub path components in storage spelling: each key is escaped when the table escapes dots. */
+    public List<String> toVariantStoragePath(List<String> subPath) {
+        if (subPath == null || !getVariantEscapeDotsInKeys()) {
+            return subPath;
         }
+        return subPath.stream().map(PropertyAnalyzer::encodeVariantPathComponent).collect(Collectors.toList());
+    }
+
+    /** Look up an index using a sub path already in storage spelling, such as a translated slot's. */
+    public Index getInvertedIndexByStoragePath(Column column, List<String> storagePath, String analyzer) {
+        if (indexes == null) {
+            return null;
+        }
+        // Generic index lookup serves paths and SEARCH. Only root MATCH uses the explicit
+        // getVariantValuesIndex entry point.
+        List<Index> invertedIndexes = getInvertedIndexes(column).stream()
+                .filter(index -> !index.isVariantValuesIndex()).collect(Collectors.toList());
 
         List<Index> filteredInvertedIndexes = filterIndexesByAnalyzer(invertedIndexes, analyzer);
 
-        if (subPath == null || subPath.isEmpty()) {
+        if (storagePath == null || storagePath.isEmpty()) {
             return filteredInvertedIndexes.size() == 1 ? filteredInvertedIndexes.get(0)
                 : filteredInvertedIndexes.stream().filter(Index::isAnalyzedInvertedIndex).findFirst().orElse(null);
         }
@@ -4194,7 +4243,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         // The first match wins, the same as the BE writer that picks the physical index of a subcolumn
         // (variant_util.cpp), so a write and a query on one path land on the same index even when
         // the predefined patterns overlap.
-        String subPathString = String.join(".", subPath);
+        String subPathString = String.join(".", storagePath);
         String fieldPattern = "";
         if (column.getChildren() != null) {
             for (Column child : column.getChildren()) {
@@ -4220,13 +4269,10 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         }
 
         List<Index> invertedIndexesWithFieldPattern = new ArrayList<>();
-        for (Index index : indexes.getIndexes()) {
-            if (index.getIndexType() == IndexType.INVERTED) {
-                List<String> columns = index.getColumns();
-                if (columns != null && !columns.isEmpty() && column.getName().equals(columns.get(0))
-                                        && fieldPattern.equals(index.getInvertedIndexFieldPattern())) {
-                    invertedIndexesWithFieldPattern.add(index);
-                }
+        // Reuse the same root-excluded candidates for the field-pattern path.
+        for (Index index : invertedIndexes) {
+            if (fieldPattern.equals(index.getInvertedIndexFieldPattern())) {
+                invertedIndexesWithFieldPattern.add(index);
             }
         }
         List<Index> filteredFieldPatternIndexes = filterIndexesByAnalyzer(invertedIndexesWithFieldPattern, analyzer);
@@ -4238,6 +4284,19 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                                         : filteredFieldPatternIndexes.stream()
                                         .filter(Index::isAnalyzedInvertedIndex).findFirst().orElse(null);
         }
+    }
+
+    private List<Index> getInvertedIndexes(Column column) {
+        List<Index> invertedIndexes = new ArrayList<>();
+        for (Index index : indexes.getIndexes()) {
+            if (index.getIndexType() == IndexType.INVERTED) {
+                List<String> columns = index.getColumns();
+                if (columns != null && !columns.isEmpty() && column.getName().equalsIgnoreCase(columns.get(0))) {
+                    invertedIndexes.add(index);
+                }
+            }
+        }
+        return invertedIndexes;
     }
 
     /**

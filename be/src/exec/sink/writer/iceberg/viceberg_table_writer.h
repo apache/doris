@@ -20,10 +20,13 @@
 #include <gen_cpp/DataSinks_types.h>
 #include <gtest/gtest_prod.h>
 
+#include <optional>
+
 #include "common/atomic_shared_ptr.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/column/column.h"
+#include "exec/sink/writer/iceberg/iceberg_output_location.h"
 #include "exec/sink/writer/iceberg/partition_data.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exprs/vexpr_fwd.h"
@@ -130,7 +133,8 @@ private:
     std::string _partition_to_writer_key(const doris::iceberg::StructLike& data);
     std::string _partition_to_path(const doris::iceberg::StructLike& data);
     std::string _escape(const std::string& path);
-    std::vector<std::string> _partition_values(const doris::iceberg::StructLike& data);
+    std::vector<std::optional<std::string>> _partition_values(
+            const doris::iceberg::StructLike& data);
 
     // Initialize static partition values from Thrift config
     void _init_static_partition_values();
@@ -164,6 +168,8 @@ private:
     TDataSink _t_sink;
     RuntimeState* _state = nullptr;
     RuntimeProfile* _operator_profile = nullptr;
+    // The table's data location, set by open(); partition writers write under its subdirectories.
+    std::optional<IcebergOutputLocation> _output_location;
 
     // Target file size in bytes for controlling when to split files
     int64_t _target_file_size_bytes = 0;
@@ -192,7 +198,7 @@ private:
     // Pre-computed static partition path prefix (for full static mode, this is the complete path)
     std::string _static_partition_path;
     // Pre-computed static partition value list (for full static mode only)
-    std::vector<std::string> _static_partition_value_list;
+    std::vector<std::optional<std::string>> _static_partition_value_list;
 
     std::unordered_map<std::string, std::shared_ptr<IPartitionWriterBase>> _partitions_to_writers;
     // Rolled writers are no longer active, so retain their physical paths until statement outcome is known.

@@ -79,6 +79,8 @@ public:
         int32_t doc_hash_shard_count = 64;
 
         bool enable_nested_group = false;
+
+        VariantSerializeTypePB serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     };
 
     TabletColumn();
@@ -187,6 +189,7 @@ public:
     std::string get_aggregation_name() const { return _aggregation_name; }
     bool get_result_is_nullable() const { return _result_is_nullable; }
     int get_be_exec_version() const { return _be_exec_version; }
+    const DataTypePtr& get_agg_state_result_type() const { return _agg_state_result_type; }
     bool has_path_info() const { return _column_path != nullptr && !_column_path->empty(); }
     const PathInDataPtr& path_info_ptr() const { return _column_path; }
     // If it is an extracted column from variant column
@@ -284,6 +287,10 @@ public:
 
     void set_variant_enable_nested_group(bool val) { _variant.enable_nested_group = val; }
 
+    VariantSerializeTypePB variant_serialize_type() const { return _variant.serialize_type; }
+
+    void set_variant_serialize_type(VariantSerializeTypePB val) { _variant.serialize_type = val; }
+
     bool is_decimal() const { return _is_decimal; }
 
 private:
@@ -323,6 +330,7 @@ private:
 
     bool _result_is_nullable = false;
     int _be_exec_version = -1;
+    DataTypePtr _agg_state_result_type;
 
     // The extracted sub-columns from "variant" contain the following information:
     int32_t _parent_col_unique_id = -1; // "variant" -> col_unique_id
@@ -367,9 +375,12 @@ public:
 
     const std::string& get_index_suffix() const { return _escaped_index_suffix_path; }
 
-    void set_escaped_escaped_index_suffix_path(const std::string& name);
+    void set_escaped_escaped_index_suffix_path(const std::string& name,
+                                               bool escape_percent = false);
 
     bool is_inverted_index() const { return _index_type == IndexType::INVERTED; }
+
+    bool is_variant_values_index() const;
 
     bool is_ann_index() const { return _index_type == IndexType::ANN; }
 
@@ -434,6 +445,8 @@ public:
     }
     void to_schema_pb(TabletSchemaPB* tablet_meta_pb) const;
     void append_column(TabletColumn column, ColumnType col_type = ColumnType::NORMAL);
+
+    bool variant_escape_dots_in_keys() const { return _variant_escape_dots_in_keys; }
     void append_index(TabletIndex&& index);
     void remove_index(int64_t index_id);
     void clear_index();
@@ -824,6 +837,7 @@ private:
     // Contains column ids of which columns should be encoded into row store.
     // ATTN: For compability reason empty cids means all columns of tablet schema are encoded to row column
     std::vector<int32_t> _row_store_column_unique_ids;
+    bool _variant_escape_dots_in_keys = false;
     bool _deprecated_enable_variant_flatten_nested = false;
 
     std::map<size_t, int32_t> _vir_col_idx_to_unique_id;

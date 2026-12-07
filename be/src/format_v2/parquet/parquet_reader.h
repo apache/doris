@@ -43,20 +43,29 @@ struct ParquetReaderScanState;
 // ============================================================================
 class ParquetReader : public format::FileReader {
 public:
+    // Generic readers retain the physical bytes. Iceberg opts into typed spatial decoding.
     ParquetReader(std::shared_ptr<io::FileSystemProperties>& system_properties,
                   std::unique_ptr<io::FileDescription>& file_description,
                   std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                   std::optional<format::GlobalRowIdContext> global_rowid_context = std::nullopt,
-                  bool enable_mapping_timestamp_tz = false, bool enable_mapping_varbinary = false,
+                  bool enable_mapping_timestamp_tz = false,
                   std::optional<std::string> hive_parquet_time_zone = std::nullopt,
-                  bool preserve_binary_uuid = false, ParquetProfileCache* profile_cache = nullptr);
+                  bool preserve_binary_uuid = false, ParquetProfileCache* profile_cache = nullptr,
+                  std::optional<TFileEncryptionInfo> encryption_info = std::nullopt,
+                  std::shared_ptr<const FileContext> file_context = nullptr,
+                  int64_t format_split_id = -1, int64_t format_split_id_end = -1,
+                  bool spatial_annotations_as_bytes = true);
     ~ParquetReader() override;
 
     Status init(RuntimeState* state) override;
 
+    Status build_physical_splits(std::vector<PhysicalFileSplit>* splits,
+                                 bool* was_split) const override;
+
     void set_batch_size(size_t batch_size) override;
 
     Status get_schema(std::vector<format::ColumnDefinition>* file_schema) const override;
+    Status apply_spatial_binary_types(format::ColumnDefinition* file_column) override;
 
     std::unique_ptr<format::TableColumnMapper> create_column_mapper(
             format::TableColumnMapperOptions options) const override;
@@ -65,6 +74,7 @@ public:
     Status open(std::shared_ptr<format::FileScanRequest> request) override;
 
     bool supports_scan_request_refresh() const override { return true; }
+    bool uses_predicate_snapshot_digest() const override { return true; }
 
     Status queue_scan_request(std::shared_ptr<format::FileScanRequest> request) override;
 
@@ -72,6 +82,8 @@ public:
 
     Status get_aggregate_result(const format::FileAggregateRequest& request,
                                 format::FileAggregateResult* result) override;
+    Status get_metadata_aggregate_result(const format::FileAggregateRequest& request,
+                                         format::FileAggregateResult* result) override;
 
     void set_condition_cache_context(std::shared_ptr<ConditionCacheContext> ctx) override;
 
@@ -84,6 +96,7 @@ protected:
 
 private:
     void _sync_page_cache_profile();
+    void _clear_decryption_parameters();
     bool _should_stop() const;
     Status _stop_status_if_requested(const Status& status) const;
 
@@ -98,10 +111,14 @@ private:
     std::optional<format::GlobalRowIdContext> _global_rowid_context; // global RowId context
     size_t _batch_size = ParquetScanScheduler::DEFAULT_READ_BATCH_SIZE;
     bool _enable_mapping_timestamp_tz = false; // whether UTC timestamps are mapped to TIMESTAMPTZ
-    bool _enable_mapping_varbinary = false;    // whether raw BYTE_ARRAY is mapped to VARBINARY
     bool _preserve_binary_uuid = false;        // retain the 16-byte carrier for table compatibility
     // nullopt preserves legacy session conversion; an engaged empty value explicitly disables it.
     std::optional<std::string> _hive_parquet_time_zone;
+    std::optional<TFileEncryptionInfo> _encryption_info;
+    std::shared_ptr<const FileContext> _file_context;
+    int64_t _format_split_id = -1;
+    int64_t _format_split_id_end = -1;
+    bool _spatial_annotations_as_bytes = true;
 };
 
 } // namespace doris::format::parquet

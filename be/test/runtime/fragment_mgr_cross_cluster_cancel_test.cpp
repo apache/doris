@@ -26,8 +26,10 @@
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/index_policy/index_policy_mgr.h"
+#include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "storage/id_manager.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -230,9 +232,8 @@ TEST(FragmentMgrRerunnableParamsTest, StopReleasesLastQueryContextRefOutsideLock
 
 TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount) {
     auto* fragment_mgr = _exec_env.fragment_mgr();
-    const bool previous_enable_debug_points = config::enable_debug_points;
     constexpr auto debug_point_name = "fault_inject::PipelineFragmentContext::prepare.skip";
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add(debug_point_name);
 
     TUniqueId query_id;
@@ -241,7 +242,6 @@ TEST_F(FragmentMgrCrossClusterCancelTest, RebuildRestoresFragmentExecutingCount)
     constexpr int fragment_id = 1;
     Defer cleanup([&] {
         DebugPoints::instance()->remove(debug_point_name);
-        config::enable_debug_points = previous_enable_debug_points;
         fragment_mgr->remove_pipeline_context({query_id, fragment_id});
         fragment_mgr->remove_query_context(query_id);
     });

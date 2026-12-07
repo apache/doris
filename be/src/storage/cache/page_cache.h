@@ -42,9 +42,6 @@ class MemoryTrackedPageBase : public LRUCacheValueBase {
 public:
     MemoryTrackedPageBase() = default;
     MemoryTrackedPageBase(size_t b, bool use_cache, segment_v2::PageTypePB page_type);
-    // Construct with an explicit mem-tracker (for caches outside StoragePageCache,
-    // e.g. AnnIndexIVFListCache).
-    MemoryTrackedPageBase(size_t b, std::shared_ptr<MemTrackerLimiter> mem_tracker);
 
     MemoryTrackedPageBase(const MemoryTrackedPageBase&) = delete;
     MemoryTrackedPageBase& operator=(const MemoryTrackedPageBase&) = delete;
@@ -62,8 +59,6 @@ protected:
 class MemoryTrackedPageWithPageEntity : Allocator<false>, public MemoryTrackedPageBase<char*> {
 public:
     MemoryTrackedPageWithPageEntity(size_t b, bool use_cache, segment_v2::PageTypePB page_type);
-    // Construct with an explicit mem-tracker.
-    MemoryTrackedPageWithPageEntity(size_t b, std::shared_ptr<MemTrackerLimiter> mem_tracker);
 
     size_t capacity() { return this->_capacity; }
 
@@ -183,9 +178,8 @@ public:
     // size should be the size of the page instead of shared_ptr.
     // Internal implementation will wrap shared_ptr with MemoryTrackedPageWithPagePtr
     // Since we are using std::shared_ptr, so lify cycle of the page is not managed by
-    // this cache alone.
-    // User could store a weak_ptr to the page, and lock it when needed.
-    // See Segment::_get_segment_footer for example.
+    // this cache alone. Access the page through cache lookup (PageCacheHandle) so the
+    // cache observes accesses and the LRU order reflects actual usage.
     template <typename T>
     void insert(const CacheKey& key, T data, size_t size, PageCacheHandle* handle,
                 segment_v2::PageTypePB page_type, bool in_memory = false);

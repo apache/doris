@@ -52,6 +52,7 @@
 #include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
 #include "storage/index/inverted/snii/writer/term_posting_source.h"
 #include "storage/index/inverted/snii/writer/term_posting_test_utils.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace {
@@ -395,22 +396,16 @@ Status begin_scoring_session_from_local_input(SniiCompoundWriter* compound,
 // unconditionally -- yet it was the one write path with no padding coverage. Both paths share
 // write_tail(), and the point of the test is to keep it that way: a divergence here would mean
 // compaction and load produce different images for the same input.
-TEST(SniiStreamedWriterSessionTest, StreamedContainerPadsIdenticallyToOrdinary) {
-    const int64_t saved_block = doris::config::file_cache_each_block_size;
-    const std::string saved_deploy_mode = doris::config::deploy_mode;
-    const std::string saved_cloud_unique_id = doris::config::cloud_unique_id;
-    doris::Defer restore {[&] {
-        doris::config::file_cache_each_block_size = saved_block;
-        doris::config::deploy_mode = saved_deploy_mode;
-        doris::config::cloud_unique_id = saved_cloud_unique_id;
-    }};
+DORIS_TEST_CONFIG(SniiStreamedWriterSessionTest, StreamedContainerPadsIdenticallyToOrdinary) {
     doris::config::cloud_unique_id.clear();
-
     // Measure the unpadded size first, outside cloud mode where nothing is padded, then pick a
     // block the gate must accept: the container spans at least kMinPaddingLeverage blocks (we start
     // the search at 2x that leverage and walk the block size up), and pad is asserted to be both due
     // and worth paying.
     doris::config::deploy_mode = "";
+}
+
+TEST(SniiStreamedWriterSessionTest, StreamedContainerPadsIdenticallyToOrdinary) {
     MemoryFile unpadded_file;
     assert_ok(write_streamed_index(representative_input(), &unpadded_file));
     const size_t unpadded = unpadded_file.data().size();
@@ -430,8 +425,8 @@ TEST(SniiStreamedWriterSessionTest, StreamedContainerPadsIdenticallyToOrdinary) 
     ASSERT_LT(2 * pad, block_size) << "the gate would decline this padding as not worth its cost";
     const auto block = static_cast<int64_t>(block_size);
 
-    doris::config::deploy_mode = "cloud";
-    doris::config::file_cache_each_block_size = block;
+    doris::test::set_config(doris::config::deploy_mode, "cloud");
+    doris::test::set_config(doris::config::file_cache_each_block_size, block);
     MemoryFile ordinary;
     MemoryFile streamed;
     assert_ok(write_ordinary_index(representative_input(), &ordinary));
@@ -1022,7 +1017,12 @@ TEST(SniiStreamedWriterSessionTest, TermHashGrowthIsReservedBeforeAllocation) {
 
 TEST(SniiStreamedWriterSessionTest, FinalizesAfterPersistentVocabularyCrossesSpillThreshold) {
     constexpr uint64_t kReporterCap = 384U << 10;
-    constexpr uint32_t kTermCount = 3000;
+    // The vocabulary must stay above the cap even after the forced spill frees the arena, with
+    // either standard library: its strings are charged by sizeof(std::string), 32 bytes with
+    // libstdc++ and 24 with libc++. With libc++ the forced case accounts 371,332 bytes for 3000
+    // terms, under the 393,216-byte cap, and 421,332 for 4000. The in-memory arena stays at
+    // 64 KiB, below the cap / 4 that a spill needs, so the in-memory case still never spills.
+    constexpr uint32_t kTermCount = 4000;
     for (bool force_spill : {false, true}) {
         writer::MemoryReporter reporter(
                 /*consume_release=*/nullptr, kReporterCap,
@@ -1067,14 +1067,17 @@ TEST(SniiStreamedWriterSessionTest, FinalizesAfterPersistentVocabularyCrossesSpi
         uint64_t prx_base = 0;
         assert_ok(index.lookup("term_100000", &found, &entry, &frq_base, &prx_base));
         EXPECT_TRUE(found);
-        assert_ok(index.lookup("term_102999", &found, &entry, &frq_base, &prx_base));
+        assert_ok(index.lookup("term_" + std::to_string(100000 + kTermCount - 1), &found, &entry,
+                               &frq_base, &prx_base));
         EXPECT_TRUE(found);
     }
 }
 
 TEST(SniiStreamedWriterSessionTest, TerminalDrainReleasesLookupStateWithoutUnderAccountingIds) {
     constexpr uint64_t kReporterCap = 384U << 10;
-    constexpr uint32_t kTermCount = 3000;
+    // Sized as in FinalizesAfterPersistentVocabularyCrossesSpillThreshold, so that the
+    // vocabulary exceeds the cap with libc++ as well.
+    constexpr uint32_t kTermCount = 4000;
     for (bool force_spill : {false, true}) {
         writer::MemoryReporter reporter(
                 /*consume_release=*/nullptr, kReporterCap,

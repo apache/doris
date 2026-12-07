@@ -65,6 +65,7 @@ import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.hive.HiveHadoopUtil;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.SupportsStorageCredentials;
+import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.rest.RESTSessionCatalog;
@@ -250,6 +251,8 @@ public class IcebergConnector implements Connector {
     private volatile boolean pluginAuthComputed;
 
     public IcebergConnector(Map<String, String> properties, ConnectorContext context) {
+        // Configure the SDK before any catalog/scan/commit can initialize its static worker pool.
+        IcebergWorkerPool.initialize(context);
         this.properties = Collections.unmodifiableMap(properties);
         // Both before isUserSessionEnabled(), which the cache fields below gate on.
         this.catalogProps = IcebergCatalogProperties.of(this.properties);
@@ -897,6 +900,10 @@ public class IcebergConnector implements Connector {
         // (CREATE TABLE ... ORDER BY (...)). fe-core admits the ORDER BY clause for a plugin-driven CREATE TABLE
         // ONLY under this capability (replacing the legacy engine-name "iceberg" gate); the sort-column validation
         // (existence / type / duplicates) runs connector-side in IcebergConnectorMetadata.createTable.
+        // SUPPORTS_WRITE_ONLY_DEFAULTS: an iceberg write-default applies to new rows only, so it lives in the
+        // writer schema (IcebergWriteSchemaContext) and not in the read schema. fe-core resolves DEFAULT(column)
+        // against the writer schema pinned for the write target and rejects it in a plain SELECT, instead of
+        // answering NULL from the read schema.
         EnumSet<ConnectorCapability> capabilities = EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT,
                 ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE,
                 ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE,
@@ -907,7 +914,9 @@ public class IcebergConnector implements Connector {
                 ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING,
                 ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
                 ConnectorCapability.SUPPORTS_SORT_ORDER,
-                ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE);
+                ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE,
+                ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES,
+                ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS);
         // SUPPORTS_USER_SESSION: only a REST catalog configured iceberg.rest.session=user projects the querying
         // user's delegated credential onto a per-request Iceberg REST SessionCatalog (#63068 re-migration). This
         // gates FE credential injection + shared-cache bypass; every other flavor/config authenticates with a
@@ -1075,11 +1084,13 @@ public class IcebergConnector implements Connector {
                 break;
             default:
                 // rest / hadoop / glue: FileIO needs the bound storage configuration, including
-                // native GCS credentials when ResolvingFileIO falls back to HadoopFileIO, plus raw
-                // fs./dfs./hadoop. passthrough.
+                // native GCS credentials for the gs:// paths NativeGcsResolvingFileIO keeps on
+                // HadoopFileIO, plus raw fs./dfs./hadoop. passthrough.
                 conf = IcebergCatalogFactory.buildHadoopConfiguration(properties, storageHadoopConfig);
                 break;
         }
+
+        IcebergCatalogFactory.preserveHadoopGcsFileIO(catalogProps, catalogOptions, conf);
 
         // Every REST catalog (plain or iceberg.rest.session=user) is built as a session-aware RESTSessionCatalog
         // (not the all-in-one RESTCatalog) wrapped for 401 re-authentication. The default (non-delegated) catalog
@@ -1117,13 +1128,35 @@ public class IcebergConnector implements Connector {
         if (!chosenS3.isPresent() || !"OSS".equals(chosenS3.get().providerName())) {
             throw new DorisConnectorException("Iceberg dlf catalog requires OSS storage properties");
         }
+        Map<String, String> storageHadoopConfig = buildStorageHadoopConfig();
         DlfMetaStoreProperties dlf = (DlfMetaStoreProperties) MetaStoreProviders.bindForType(
-                IcebergCatalogProperties.TYPE_DLF, properties, buildStorageHadoopConfig());
-        Configuration conf = IcebergCatalogFactory.buildDlfConfiguration(dlf.toDlfCatalogConf());
+                IcebergCatalogProperties.TYPE_DLF, properties, storageHadoopConfig);
+        Map<String, String> dlfConf = dlf.toDlfCatalogConf();
+        Configuration conf;
+        AbstractHmsMetaStoreProperties proxyHms;
+        if ("DLF_ONLY".equals(dlfConf.get("dlf.catalog.proxyMode"))) {
+            conf = IcebergCatalogFactory.buildDlfConfiguration(dlfConf);
+            proxyHms = null;
+        } else {
+            // Proxy modes also open HMS clients: preserve their URI, resources and metadata identity
+            // without running FileIO under that identity or repeating the storage overlay afterwards.
+            AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(
+                    IcebergCatalogProperties.TYPE_HMS, properties, storageHadoopConfig);
+            Map<String, String> overrides = hms.toHiveConfOverrides(IcebergConf.metastoreClientTimeoutSecond(context));
+            dlfConf.forEach((key, value) -> {
+                if (key.startsWith("dlf.")) {
+                    overrides.put(key, value);
+                }
+            });
+            conf = IcebergCatalogFactory.buildDlfConfiguration(hms.getConfResources(), overrides);
+            proxyHms = hms;
+        }
         Map<String, String> catalogOptions =
                 IcebergCatalogFactory.buildBaseCatalogProperties(properties, hasMetaCacheWeightLimit());
         return buildCatalogAuthenticated(IcebergCatalogProperties.TYPE_DLF, () -> {
-            DLFCatalog catalog = new DLFCatalog(chosenS3.get());
+            // Authenticator construction can initialize Hadoop UGI, so it must run under the plugin TCCL.
+            HadoopAuthenticator hmsAuth = proxyHms == null ? null : buildHmsAuthenticator(proxyHms);
+            DLFCatalog catalog = new DLFCatalog(chosenS3.get(), hmsAuth);
             catalog.setConf(conf);
             catalog.initialize(catalogName, catalogOptions);
             return catalog;
@@ -1208,11 +1241,12 @@ public class IcebergConnector implements Connector {
     /** Builds and initializes a bare Iceberg {@link RESTSessionCatalog} (fresh REST client + OAuth2 token fetch). */
     private RESTSessionCatalog newRestSessionCatalog(String catalogName, Map<String, String> props,
             Configuration conf) {
-        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog(config -> HTTPClient.builder(config)
+        RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
                 .uri(config.get(CatalogProperties.URI))
                 .withHeaders(RESTUtil.configHeaders(config))
-                .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper())
-                .build(), null);
+                .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
+                        restProperties.isFormatVersionFenceEnabled()))
+                .build(), IcebergConnector::restCatalogFileIO);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);
         return sessionCatalog;
@@ -1459,6 +1493,10 @@ public class IcebergConnector implements Connector {
         }
         AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(
                 IcebergCatalogProperties.TYPE_HMS, properties, storageHadoopConfig);
+        return buildHmsAuthenticator(hms);
+    }
+
+    private static HadoopAuthenticator buildHmsAuthenticator(AbstractHmsMetaStoreProperties hms) {
         Optional<KerberosAuthSpec> spec = hms.kerberos();
         if (spec.isPresent() && spec.get().hasCredentials()) {
             Configuration conf = IcebergCatalogFactory.assembleHiveConf(

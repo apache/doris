@@ -17,10 +17,7 @@
 
 package org.apache.doris.mtmv;
 
-import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.ChangelogConfig;
@@ -36,6 +33,8 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.cloud.qe.ComputeGroupException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.FeConstants;
@@ -61,6 +60,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -85,6 +85,7 @@ import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
@@ -93,9 +94,11 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -109,6 +112,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
@@ -151,6 +155,27 @@ public class MTMVPlanUtil {
         // After 1, this logic is no longer needed. This is to be compatible with older versions
         setCatalogAndDb(ctx, mtmv);
         return ctx;
+    }
+
+    /**
+     * The compute group of the current session, which a manual refresh of an MV that declares none
+     * borrows. Null outside cloud mode, without a session, or when the session resolves none.
+     */
+    @Nullable
+    public static String getSessionComputeGroup() {
+        if (!Config.isCloudMode()) {
+            return null;
+        }
+        ConnectContext ctx = ConnectContext.get();
+        if (ctx == null) {
+            return null;
+        }
+        try {
+            return ctx.getCloudCluster(false);
+        } catch (ComputeGroupException e) {
+            LOG.warn("failed to resolve compute group for refresh mtmv", e);
+            return null;
+        }
     }
 
     /**
@@ -398,6 +423,13 @@ public class MTMVPlanUtil {
     public static List<ColumnDefinition> generateColumns(Plan plan, ConnectContext ctx, String partitionCol,
             Set<String> distributionColumnNames, List<SimpleColumnDefinition> simpleColumnDefinitions,
             Map<String, String> properties) {
+        return generateColumns(plan, null, ctx, partitionCol, distributionColumnNames,
+                simpleColumnDefinitions, properties);
+    }
+
+    private static List<ColumnDefinition> generateColumns(Plan plan, Plan analyzedPlan, ConnectContext ctx,
+            String partitionCol, Set<String> distributionColumnNames,
+            List<SimpleColumnDefinition> simpleColumnDefinitions, Map<String, String> properties) {
         List<ColumnDefinition> columns = Lists.newArrayList();
         List<Slot> slots = plan.getOutput();
         if (slots.isEmpty()) {
@@ -429,6 +461,8 @@ public class MTMVPlanUtil {
                     "simpleColumnDefinitions size is not equal to the query's");
         }
         // 1. User-visible column definitions
+        Map<ExprId, Expression> exprDefinitions = null;
+        List<Slot> analyzedUserSlots = null;
         Set<String> colNames = Sets.newHashSet();
         for (int i = 0; i < userSlots.size(); i++) {
             Slot userSlot = userSlots.get(i);
@@ -444,7 +478,25 @@ public class MTMVPlanUtil {
             } else {
                 colNames.add(colName);
             }
-            DataType dataType = getDataType(userSlot, i, ctx, partitionCol, distributionColumnNames);
+            Slot slotForVariant = userSlot;
+            if (userSlot.getDataType().conversion() instanceof VariantType) {
+                Plan sourcePlan = analyzedPlan != null ? analyzedPlan : plan;
+                if (exprDefinitions == null) {
+                    exprDefinitions = VariantType.collectExprDefinitions(sourcePlan);
+                }
+                if (analyzedPlan != null) {
+                    if (analyzedUserSlots == null) {
+                        analyzedUserSlots = getAnalyzedUserSlots(analyzedPlan);
+                        Preconditions.checkState(analyzedUserSlots.size() == userSlots.size(),
+                                "analyzed user output size %s does not match user output size %s",
+                                analyzedUserSlots.size(), userSlots.size());
+                    }
+                    slotForVariant = analyzedUserSlots.get(i);
+                }
+            }
+            DataType dataType = getDataType(userSlot, slotForVariant,
+                    exprDefinitions == null ? ImmutableMap.of() : exprDefinitions,
+                    i, ctx, partitionCol, distributionColumnNames);
             // If datatype is AggStateType, AggregateType should be generic, or column definition check will fail
             columns.add(new ColumnDefinition(
                     colName,
@@ -494,7 +546,12 @@ public class MTMVPlanUtil {
      */
     public static DataType getDataType(Slot s, int i, ConnectContext ctx, String partitionCol,
             Set<String> distributionColumnNames) {
-        DataType dataType = s.getDataType().conversion();
+        return getDataType(s, s, ImmutableMap.of(), i, ctx, partitionCol, distributionColumnNames);
+    }
+
+    private static DataType getDataType(Slot s, Slot analyzedSlot, Map<ExprId, Expression> exprDefinitions, int i,
+            ConnectContext ctx, String partitionCol, Set<String> distributionColumnNames) {
+        DataType dataType = VariantType.resolveForNewColumn(analyzedSlot, exprDefinitions, ctx, true);
         // first column can not be TEXT, should transfer to varchar
         if (i == 0 && dataType.isStringType()) {
             dataType = VarcharType.createVarcharType(ScalarType.MAX_VARCHAR_LENGTH);
@@ -538,15 +595,8 @@ public class MTMVPlanUtil {
     public static MTMVAnalyzeQueryInfo analyzeQueryWithSql(MTMV mtmv, ConnectContext ctx,
             Map<String, String> mvProperties, Optional<IvmRewriteContext> ivmRewriteContext) throws UserException {
         String querySql = mtmv.getQuerySql();
-        MTMVPartitionInfo mvPartitionInfo = mtmv.getMvPartitionInfo();
-        MTMVPartitionDefinition mtmvPartitionDefinition = new MTMVPartitionDefinition();
-        mtmvPartitionDefinition.setPartitionCol(mvPartitionInfo.getPartitionCol());
-        mtmvPartitionDefinition.setPartitionType(mvPartitionInfo.getPartitionType());
-        Expr expr = mvPartitionInfo.getExpr();
-        if (expr != null) {
-            mtmvPartitionDefinition.setFunctionCallExpression(new NereidsParser().parseExpression(
-                    expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE)));
-        }
+        MTMVPartitionDefinition mtmvPartitionDefinition =
+                MTMVPartitionDefinition.forReanalysis(mtmv.getMvPartitionInfo());
         List<String> keys = mtmv.getBaseSchema(false).stream()
                 .filter(Column::isKey)
                 .map(Column::getName)
@@ -592,6 +642,7 @@ public class MTMVPlanUtil {
             ivmRewriteContext.ifPresent(rewriteContext -> {
                 rewriteContext.setUseFullKeys(MTMVPropertyUtil.isIvmUseFullKeys(mvProperties));
                 rewriteContext.setForceMow(MTMVPropertyUtil.isIvmForceMow(mvProperties));
+                rewriteContext.setMinMaxTopK(MTMVPropertyUtil.getIvmMinMaxTopK(mvProperties).orElse(null));
             });
             NereidsPlanner planner = new NereidsPlanner(statementContext);
             // this is for expression column name infer when not use alias
@@ -640,11 +691,22 @@ public class MTMVPlanUtil {
                 }
             }
             MTMVPartitionInfo mvPartitionInfo = mvPartitionDefinition.analyzeAndTransferToMTMVPartitionInfo(planner);
-            List<ColumnDefinition> columns = MTMVPlanUtil.generateColumns(plan, ctx, mvPartitionInfo.getPartitionCol(),
+            List<ColumnDefinition> columns = MTMVPlanUtil.generateColumns(
+                    plan, analyzedPlan, ctx, mvPartitionInfo.getPartitionCol(),
                     (distribution == null || CollectionUtils.isEmpty(distribution.getCols())) ? Sets.newHashSet()
                             : Sets.newHashSet(distribution.getCols()),
                     simpleColumnDefinitions, properties);
             Optional<IvmRewriteResult> ivmRewriteResult = planner.getCascadesContext().getIvmRewriteResult();
+            // CREATE persists the capacity normalize resolved, so a later refresh reads the same
+            // value instead of re-deriving it. NORMALIZE/INCREMENTAL read the MV's own property and
+            // must not mutate it here (the change would bypass journaling).
+            ivmRewriteContext.ifPresent(rewriteContext -> {
+                Long resolved = rewriteContext.getResolvedMinMaxTopK();
+                if (rewriteContext.isCreate() && resolved != null
+                        && !mvProperties.containsKey(PropertyAnalyzer.PROPERTIES_IVM_MINMAX_TOPK)) {
+                    mvProperties.put(PropertyAnalyzer.PROPERTIES_IVM_MINMAX_TOPK, String.valueOf(resolved));
+                }
+            });
             boolean appendOnlyDup = isAppendOnlyDup(ivmRewriteResult.orElse(null));
             // The table model decides both: only the unique-key model merges on write, and only it has IVM
             // hidden columns to lay out. An append-only detail MV is laid out as a plain DUP table.
@@ -1057,9 +1119,24 @@ public class MTMVPlanUtil {
         } catch (Exception e) {
             throw new JobException(e.getMessage(), e);
         }
-        checkColumnIfChange(mtmv, mtmvAnalyzedQueryInfo.getColumnDefinitions());
+        checkColumnIfChange(mtmv, mtmvAnalyzedQueryInfo);
         checkMTMVPartitionInfo(mtmv, mtmvAnalyzedQueryInfo.getMvPartitionInfo());
+        checkVariantEscapeDotsInKeys(mtmv, mtmvAnalyzedQueryInfo.getRelation());
         return mtmvAnalyzedQueryInfo;
+    }
+
+    private static void checkVariantEscapeDotsInKeys(MTMV mtmv, MTMVRelation relation) throws JobException {
+        try {
+            List<TableIf> baseTables = Lists.newArrayList();
+            for (BaseTableInfo baseTable : relation.getBaseTables()) {
+                baseTables.add(MTMVUtil.getTable(baseTable));
+            }
+            PropertyAnalyzer.inheritVariantEscapeDotsInKeys(ImmutableMap.of(
+                    PropertyAnalyzer.PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS,
+                    Boolean.toString(mtmv.getVariantEscapeDotsInKeys())), baseTables, true);
+        } catch (org.apache.doris.common.AnalysisException e) {
+            throw new JobException(e.getMessage(), e);
+        }
     }
 
     private static void checkMTMVPartitionInfo(MTMV mtmv, MTMVPartitionInfo analyzedMvPartitionInfo)
@@ -1098,9 +1175,16 @@ public class MTMVPlanUtil {
         return true;
     }
 
-    private static void checkColumnIfChange(MTMV mtmv, List<ColumnDefinition> analyzedColumnDefinitions)
+    private static List<Slot> getAnalyzedUserSlots(Plan analyzedPlan) {
+        return analyzedPlan.getOutput().stream()
+                .filter(slot -> !Column.IVM_ROW_ID_COL.equals(slot.getName())
+                        && !IvmUtil.isIvmHiddenColumn(slot.getName()))
+                .collect(Collectors.toList());
+    }
+
+    private static void checkColumnIfChange(MTMV mtmv, MTMVAnalyzeQueryInfo analyzedQueryInfo)
             throws JobException {
-        List<Column> analyzedColumns = buildExpectedPhysicalSchema(mtmv, analyzedColumnDefinitions);
+        List<Column> analyzedColumns = buildExpectedPhysicalSchema(mtmv, analyzedQueryInfo.getColumnDefinitions());
         List<Column> originalColumns = mtmv.getBaseSchema(true);
         if (analyzedColumns.size() != originalColumns.size()) {
             throw new JobException(String.format(
@@ -1108,6 +1192,9 @@ public class MTMVPlanUtil {
                             + "original length is: %s, current length is: %s",
                     originalColumns.size(), analyzedColumns.size()));
         }
+        Plan analyzedPlan = analyzedQueryInfo.getAnalyzedPlan();
+        List<Slot> analyzedUserSlots = analyzedPlan == null ? ImmutableList.of() : getAnalyzedUserSlots(analyzedPlan);
+        Map<ExprId, Expression> exprDefinitions = null;
         if (!mtmv.isIvm()) {
             // Positional, as this check has always been for a plain MV: nothing lays its schema out twice,
             // so the analysed list is the stored one in order. Matching these by name is not a refinement
@@ -1116,7 +1203,18 @@ public class MTMVPlanUtil {
             // persists x/y while re-analysing that query yields a/b. The change this check is for is a
             // column that disappeared or changed type, and position plus type is what detects it.
             for (int i = 0; i < originalColumns.size(); i++) {
-                if (!isTypeLike(originalColumns.get(i).getType(), analyzedColumns.get(i).getType())) {
+                boolean allowLegacyDerivedTemplateDrop = false;
+                if (analyzedPlan != null && i < analyzedUserSlots.size()
+                        && needsLegacyDerivedCheck(originalColumns.get(i).getType(),
+                                analyzedColumns.get(i).getType())) {
+                    if (exprDefinitions == null) {
+                        exprDefinitions = VariantType.collectExprDefinitions(analyzedPlan);
+                    }
+                    allowLegacyDerivedTemplateDrop = VariantType.isLegacyDerivedVariantOutput(
+                            analyzedUserSlots.get(i), exprDefinitions);
+                }
+                if (!isTypeLike(originalColumns.get(i).getType(), analyzedColumns.get(i).getType(),
+                        allowLegacyDerivedTemplateDrop)) {
                     throw new JobException(String.format(
                             "column type not same, please check whether columns of base table have changed, "
                                     + "column name is: %s, original type is: %s, current type is: %s",
@@ -1137,15 +1235,34 @@ public class MTMVPlanUtil {
         for (Column column : originalColumns) {
             originalByName.put(column.getName().toLowerCase(Locale.ROOT), column);
         }
+        Map<String, Slot> analyzedSlotByName = null;
         for (Column analyzedColumn : analyzedColumns) {
-            Column originalColumn = originalByName.get(analyzedColumn.getName().toLowerCase(Locale.ROOT));
+            String lowerName = analyzedColumn.getName().toLowerCase(Locale.ROOT);
+            Column originalColumn = originalByName.get(lowerName);
             if (originalColumn == null) {
                 throw new JobException(String.format(
                         "column not found, please check whether columns of base table have changed, "
                                 + "column name is: %s",
                         analyzedColumn.getName()));
             }
-            if (!isTypeLike(originalColumn.getType(), analyzedColumn.getType())) {
+            boolean allowLegacyDerivedTemplateDrop = false;
+            if (analyzedPlan != null
+                    && needsLegacyDerivedCheck(originalColumn.getType(), analyzedColumn.getType())) {
+                if (exprDefinitions == null) {
+                    exprDefinitions = VariantType.collectExprDefinitions(analyzedPlan);
+                }
+                if (analyzedSlotByName == null) {
+                    analyzedSlotByName = Maps.newHashMap();
+                    for (Slot slot : analyzedUserSlots) {
+                        analyzedSlotByName.put(slot.getName().toLowerCase(Locale.ROOT), slot);
+                    }
+                }
+                Slot analyzedSlot = analyzedSlotByName.get(lowerName);
+                allowLegacyDerivedTemplateDrop = analyzedSlot != null
+                        && VariantType.isLegacyDerivedVariantOutput(analyzedSlot, exprDefinitions);
+            }
+            if (!isTypeLike(originalColumn.getType(), analyzedColumn.getType(),
+                    allowLegacyDerivedTemplateDrop)) {
                 throw new JobException(String.format(
                         "column type not same, please check whether columns of base table have changed, "
                                 + "column name is: %s, original type is: %s, current type is: %s",
@@ -1170,9 +1287,42 @@ public class MTMVPlanUtil {
         return analyzedColumns;
     }
 
-    private static boolean isTypeLike(Type type, Type typeOther) {
+    private static boolean needsLegacyDerivedCheck(Type storedType, Type analyzedType) {
+        if (!(storedType instanceof org.apache.doris.catalog.VariantType)
+                || !(analyzedType instanceof org.apache.doris.catalog.VariantType)) {
+            return false;
+        }
+        org.apache.doris.catalog.VariantType storedVariant = (org.apache.doris.catalog.VariantType) storedType;
+        org.apache.doris.catalog.VariantType analyzedVariant = (org.apache.doris.catalog.VariantType) analyzedType;
+        return storedVariant.getVariantSerializeType() == TVariantSerializeType.V1
+                && analyzedVariant.getVariantSerializeType() == TVariantSerializeType.V2
+                && (!Objects.equals(storedVariant.getPredefinedFields(), analyzedVariant.getPredefinedFields())
+                        || storedVariant.getEnableNestedGroup() != analyzedVariant.getEnableNestedGroup());
+    }
+
+    private static boolean isTypeLike(Type type, Type typeOther, boolean allowLegacyDerivedTemplateDrop) {
         if (type.isStringType()) {
             return typeOther.isStringType();
+        } else if (type instanceof org.apache.doris.catalog.VariantType
+                && typeOther instanceof org.apache.doris.catalog.VariantType) {
+            // Storage layout knobs (serialize type, subcolumn budget, doc/sparse mode, shard count,
+            // row threshold, stats size) only govern how each table shreds its own physical column;
+            // they can differ across upgrades, internal reanalysis contexts, or light schema changes
+            // without changing the query's logical VARIANT type.
+            org.apache.doris.catalog.VariantType storedVariant = (org.apache.doris.catalog.VariantType) type;
+            org.apache.doris.catalog.VariantType analyzedVariant = (org.apache.doris.catalog.VariantType) typeOther;
+            if (allowLegacyDerivedTemplateDrop
+                    && storedVariant.getVariantSerializeType() == TVariantSerializeType.V1
+                    && analyzedVariant.getVariantSerializeType() == TVariantSerializeType.V2
+                    && analyzedVariant.getPredefinedFields().isEmpty()
+                    && !analyzedVariant.getEnableNestedGroup()) {
+                // Pre-4.2 MVs persisted parent-column templates or NestedGroup onto derived VARIANT
+                // outputs such as pruned sub-paths (stored as V1), whereas 4.2 resolves derived
+                // expressions to fresh V2 defaults; direct column projections retain template checks.
+                return true;
+            }
+            return Objects.equals(storedVariant.getPredefinedFields(), analyzedVariant.getPredefinedFields())
+                    && storedVariant.getEnableNestedGroup() == analyzedVariant.getEnableNestedGroup();
         } else {
             return type.equals(typeOther);
         }

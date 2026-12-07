@@ -19,10 +19,13 @@
 
 #include <arrow/api.h>
 #include <arrow/extension/parquet_variant.h>
+#include <arrow/io/file.h>
 #include <arrow/io/memory.h>
 #include <arrow/ipc/api.h>
 #include <arrow/util/compression.h>
 #include <gtest/gtest.h>
+#include <parquet/api/writer.h>
+#include <parquet/arrow/writer.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -54,11 +57,14 @@
 #include "format/arrow/arrow_row_batch.h"
 #include "format_v2/schema_reader.h"
 #include "io/fs/kafka_consumer_pipe.h"
+#include "load/delta_writer/push_handler.h"
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "load/stream_load/stream_load_context.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
+#include "util/defer_op.h"
 
 namespace doris::format {
 namespace {
@@ -182,6 +188,8 @@ private:
 
 class LoadReaderTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"load_reader_test"};
+
     void SetUp() override {
         TTupleDescriptor tuple;
         tuple.__set_id(0);
@@ -556,6 +564,104 @@ protected:
         }
         ASSERT_TRUE(reader.close().ok());
     }
+    // Reads one IPC batch of 64 rows of LIST<INT> (container 0), FIXED_SIZE_LIST<INT, 2> (1),
+    // MAP<INT, INT> (2) or STRUCT<a: INT> (3) four rows per block. Rows 1, 5, 9, ... are NULL.
+    // The NULL list, fixed-size-list and struct rows hold valid child values, as a producer that
+    // does not compact NULL lists and Arrow's fixed-size-list and struct builders write them; the
+    // NULL map rows own no entries, as Arrow's map builder writes them. Each block used to
+    // allocate a validity bitmap as long as the child from the pool that the SerDes mask with.
+    // Now no block allocates there, and the blocks read what one SerDe call over the batch reads.
+    void check_null_container_batch_in_blocks(int container) {
+        constexpr int64_t rows = 64;
+        constexpr int64_t block_rows = 4;
+        const auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+        const auto type = make_nullable(
+                container == 2   ? DataTypePtr(std::make_shared<DataTypeMap>(int_type, int_type))
+                : container == 3 ? DataTypePtr(std::make_shared<DataTypeStruct>(
+                                           DataTypes {int_type}, Strings {"a"}))
+                                 : DataTypePtr(std::make_shared<DataTypeArray>(int_type)));
+        set_column_type(type);
+        auto options = state.query_options();
+        options.__set_batch_size(block_rows);
+        state.set_query_options(options);
+        std::vector<uint8_t> validity(static_cast<size_t>(rows / 8), 0);
+        std::vector<int32_t> offsets {0};
+        arrow::Int32Builder builder;
+        for (int64_t row = 0; row < rows; ++row) {
+            const bool is_null = row % block_rows == 1;
+            if (!is_null) {
+                validity[row / 8] = static_cast<uint8_t>(validity[row / 8] | (1 << (row % 8)));
+            }
+            // A struct row owns one child slot, a list row two, a map row one entry or none.
+            const int width = container == 3 ? 1 : container == 2 ? (is_null ? 0 : 1) : 2;
+            for (int i = 0; i < width; ++i) {
+                ASSERT_TRUE(builder.Append(static_cast<int32_t>(row * 2 + i)).ok());
+            }
+            offsets.push_back(offsets.back() + width);
+        }
+        std::shared_ptr<arrow::Array> values;
+        ASSERT_TRUE(builder.Finish(&values).ok());
+        const auto bitmap = arrow::Buffer::FromVector(validity);
+        const auto positions = arrow::Buffer::FromVector(offsets);
+        const int64_t null_count = rows / block_rows;
+        std::shared_ptr<arrow::ArrayData> data;
+        if (container == 0) {
+            data = arrow::ArrayData::Make(arrow::list(arrow::int32()), rows, {bitmap, positions},
+                                          {values->data()}, null_count);
+        } else if (container == 1) {
+            data = arrow::ArrayData::Make(arrow::fixed_size_list(arrow::int32(), 2), rows, {bitmap},
+                                          {values->data()}, null_count);
+        } else if (container == 2) {
+            auto entries = arrow::StructArray::Make({values, values},
+                                                    {arrow::field("key", arrow::int32(), false),
+                                                     arrow::field("value", arrow::int32())});
+            ASSERT_TRUE(entries.ok()) << entries.status().ToString();
+            data = arrow::ArrayData::Make(arrow::map(arrow::int32(), arrow::int32()), rows,
+                                          {bitmap, positions}, {(*entries)->data()}, null_count);
+        } else {
+            data = arrow::ArrayData::Make(arrow::struct_({arrow::field("a", arrow::int32())}), rows,
+                                          {bitmap}, {values->data()}, null_count);
+        }
+        const auto input = arrow::MakeArray(data);
+        const auto valid = input->ValidateFull();
+        ASSERT_TRUE(valid.ok()) << valid.ToString();
+        append_batch(arrow::RecordBatch::Make(
+                arrow::schema({arrow::field("raw_value", input->type())}), rows, {input}));
+        ASSERT_TRUE(_pipe->finish().ok());
+
+        arrow::ProxyMemoryPool mask_pool(arrow::default_memory_pool());
+        auto* env = ExecEnv::GetInstance();
+        auto* previous_pool = env->_arrow_memory_pool;
+        env->_arrow_memory_pool = &mask_pool;
+        Defer restore_pool {[&] { env->_arrow_memory_pool = previous_pool; }};
+        // One SerDe call over the whole batch, as the other Arrow readers make it.
+        auto expected = type->create_column();
+        const auto whole = type->get_serde()->read_column_from_arrow(*expected, input.get(), 0,
+                                                                     rows, cctz::utc_time_zone());
+        ASSERT_TRUE(whole.ok()) << whole;
+        const auto allocations = mask_pool.num_allocations();
+
+        LoadTableReader reader(source.get(), destination.get());
+        ASSERT_TRUE(prepare(reader, FileFormat::ARROW).ok());
+        Block output(destination->slots(), 0);
+        bool eos = false;
+        for (int64_t first = 0; first < rows; first += block_rows) {
+            SCOPED_TRACE(first);
+            const auto status = reader.get_block(&output, &eos);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(output.rows(), block_rows);
+            const auto& column = *output.get_by_position(0).column;
+            for (int64_t row = 0; row < block_rows; ++row) {
+                EXPECT_EQ(column.is_null_at(row), (first + row) % block_rows == 1);
+                EXPECT_EQ(type->to_string(column, row), type->to_string(*expected, first + row));
+            }
+            EXPECT_EQ(allocations, mask_pool.num_allocations());
+        }
+        ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+        EXPECT_TRUE(eos);
+        EXPECT_EQ(output.rows(), 0);
+        ASSERT_TRUE(reader.close().ok());
+    }
     void append_batch(const std::shared_ptr<arrow::RecordBatch>& batch, bool compressed = false) {
         auto sink = arrow::io::BufferOutputStream::Create();
         ASSERT_TRUE(sink.ok());
@@ -677,7 +783,7 @@ protected:
     void check_count_state(bool variable_binary, int width = 8) {
         set_column_type(make_nullable(std::make_shared<DataTypeAggState>(
                 DataTypes {std::make_shared<DataTypeInt32>()}, false, "count",
-                BeExecVersionManager::get_newest_version())));
+                BeExecVersionManager::get_newest_version(), std::make_shared<DataTypeInt64>())));
         std::unique_ptr<arrow::ArrayBuilder> builder;
         const auto wire_type = variable_binary ? arrow::binary() : arrow::fixed_size_binary(width);
         ASSERT_TRUE(arrow::MakeBuilder(arrow::default_memory_pool(), wire_type, &builder).ok());
@@ -1148,7 +1254,47 @@ TEST_F(LoadArrowPipeTest, Date64RetainsDorisRangeValidation) {
     bool eos = false;
     const auto status = reader.get_block(&output, &eos);
     EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("Arrow column 'raw_value' (date64[ms] ->"), std::string::npos)
+            << status;
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
     EXPECT_NE(status.to_string().find("Doris DATE range"), std::string::npos) << status;
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, RejectsInvalidDate64InNullList) {
+    set_column_type(make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeDateV2>()))));
+
+    // Full Arrow validation checks the DATE64 child before Doris masks the NULL list.
+    arrow::Date64Builder dates;
+    ASSERT_TRUE(dates.AppendValues({1, 86400000}).ok());
+    auto values = dates.Finish();
+    ASSERT_TRUE(values.ok());
+    arrow::Int32Builder offsets;
+    ASSERT_TRUE(offsets.AppendValues({0, 1, 2}).ok());
+    auto positions = offsets.Finish();
+    ASSERT_TRUE(positions.ok());
+    arrow::BooleanBuilder validity;
+    ASSERT_TRUE(validity.AppendValues(std::vector<bool> {false, true}).ok());
+    auto valid = validity.Finish();
+    ASSERT_TRUE(valid.ok());
+    auto lists = arrow::ListArray::FromArrays(**positions, **values, arrow::default_memory_pool(),
+                                              (*valid)->data()->buffers[1], 1);
+    ASSERT_TRUE(lists.ok());
+    append_batch(arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("raw_value", (*lists)->type())}), 2, {*lists}));
+    ASSERT_TRUE(_pipe->finish().ok());
+
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader, FileFormat::ARROW).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    const auto status = reader.get_block(&output, &eos);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("does not represent a whole number of days"),
+              std::string::npos)
+            << status;
+    EXPECT_EQ(output.rows(), 0);
     ASSERT_TRUE(reader.close().ok());
 }
 
@@ -1221,6 +1367,22 @@ TEST_F(LoadArrowPipeTest, NullMapIgnoresOverflowingHiddenKeysAndValues) {
     check_hidden_container_values(2);
 }
 
+TEST_F(LoadArrowPipeTest, NullListBatchReadsInBlocksWithoutPerBlockMasks) {
+    check_null_container_batch_in_blocks(0);
+}
+
+TEST_F(LoadArrowPipeTest, NullFixedSizeListBatchReadsInBlocksWithoutPerBlockMasks) {
+    check_null_container_batch_in_blocks(1);
+}
+
+TEST_F(LoadArrowPipeTest, NullMapBatchReadsInBlocksWithoutPerBlockMasks) {
+    check_null_container_batch_in_blocks(2);
+}
+
+TEST_F(LoadArrowPipeTest, NullStructBatchReadsInBlocksWithoutPerBlockMasks) {
+    check_null_container_batch_in_blocks(3);
+}
+
 TEST_F(LoadArrowPipeTest, NumericIntStillRejectsAnOverflowingUInt32) {
     set_column_type(make_nullable(std::make_shared<DataTypeInt32>()));
     arrow::UInt32Builder builder;
@@ -1235,6 +1397,63 @@ TEST_F(LoadArrowPipeTest, NumericIntStillRejectsAnOverflowingUInt32) {
     Block output(destination->slots(), 0);
     bool eos = false;
     EXPECT_FALSE(reader.get_block(&output, &eos).ok());
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, ConvertsTheReportedInt32BooleanInput) {
+    set_column_type(make_nullable(std::make_shared<DataTypeUInt8>()));
+    arrow::Int32Builder builder;
+    ASSERT_TRUE(builder.AppendValues({1, 0}).ok());
+    auto values = builder.Finish();
+    ASSERT_TRUE(values.ok());
+    append_batch(arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("raw_value", arrow::int32())}), 2, {*values}));
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader, FileFormat::ARROW).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    const auto status = reader.get_block(&output, &eos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 2);
+    const auto& column = assert_cast<const ColumnNullable&>(*output.get_by_position(0).column);
+    EXPECT_EQ(column.get_nested_column().get_int(0), 1);
+    EXPECT_EQ(column.get_nested_column().get_int(1), 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, InvalidBooleanInputIncludesTheColumnAndBothTypes) {
+    set_column_type(make_nullable(std::make_shared<DataTypeUInt8>()));
+    append_stream({"not-a-boolean"}, "raw_value");
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader, FileFormat::ARROW).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    const auto status = reader.get_block(&output, &eos);
+    EXPECT_EQ(status.code(), ErrorCode::INVALID_ARGUMENT) << status;
+    EXPECT_NE(status.to_string().find("Arrow column 'raw_value' (string -> bool)"),
+              std::string::npos)
+            << status;
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, StructFieldCountErrorIncludesTheColumnAndBothTypes) {
+    set_column_type(make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeUInt8>())}, Strings {"b"})));
+    auto input = arrow::MakeArrayOfNull(arrow::struct_({}), 1);
+    ASSERT_TRUE(input.ok());
+    append_batch(arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("raw_value", (*input)->type())}), 1, {*input}));
+    ASSERT_TRUE(_pipe->finish().ok());
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader, FileFormat::ARROW).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    const auto status = reader.get_block(&output, &eos);
+    EXPECT_EQ(status.code(), ErrorCode::INVALID_ARGUMENT) << status;
+    EXPECT_NE(status.to_string().find("Arrow column 'raw_value'"), std::string::npos) << status;
+    EXPECT_NE(status.to_string().find("struct<> -> struct<b: bool>"), std::string::npos) << status;
     ASSERT_TRUE(reader.close().ok());
 }
 
@@ -1444,6 +1663,274 @@ TEST_F(LoadJsonPipeTest, EmptyFinishedPipeReturnsEof) {
     EXPECT_EQ(output.rows(), 0);
     EXPECT_EQ(io->load_filtered_rows, 0);
     ASSERT_TRUE(reader.close().ok());
+}
+
+arrow::Status write_push_parquet(const std::string& path, bool numeric) {
+    // The middle row is NULL in both physical encodings.
+    const auto validity = arrow::Buffer::FromString(std::string(1, '\x05'));
+    std::shared_ptr<arrow::Array> array;
+    if (numeric) {
+        array = std::make_shared<arrow::Int32Array>(
+                3, arrow::Buffer::FromVector(std::vector<int32_t> {7, 0, 8}), validity, 1);
+    } else {
+        array = std::make_shared<arrow::StringArray>(
+                3, arrow::Buffer::FromVector(std::vector<int32_t> {0, 1, 1, 2}),
+                arrow::Buffer::FromString("78"), validity, 1);
+    }
+    ARROW_ASSIGN_OR_RAISE(auto output, arrow::io::FileOutputStream::Open(path));
+    auto table =
+            arrow::Table::Make(arrow::schema({arrow::field("raw_value", array->type())}), {array});
+    ARROW_RETURN_NOT_OK(
+            ::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 3));
+    return output->Close();
+}
+
+void write_broker_parquet_wkb(const std::string& path, bool annotated, const std::string& wkb) {
+    auto out = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    auto field = ::parquet::schema::PrimitiveNode::Make(
+            "raw_value", ::parquet::Repetition::OPTIONAL,
+            annotated ? ::parquet::LogicalType::Geometry("OGC:CRS84")
+                      : ::parquet::LogicalType::None(),
+            ::parquet::Type::BYTE_ARRAY);
+    auto schema =
+            ::parquet::schema::GroupNode::Make("schema", ::parquet::Repetition::REQUIRED, {field});
+    auto writer = ::parquet::ParquetFileWriter::Open(
+            out, std::static_pointer_cast<::parquet::schema::GroupNode>(schema));
+    auto* group = writer->AppendRowGroup();
+    auto* column = static_cast<::parquet::ByteArrayWriter*>(group->NextColumn());
+    const int16_t levels[] = {1, 0};
+    const ::parquet::ByteArray value(wkb);
+    ASSERT_EQ(column->WriteBatch(2, levels, nullptr, &value), 1);
+    column->Close();
+    group->Close();
+    writer->Close();
+    ASSERT_TRUE(out->Close().ok());
+}
+
+void expect_broker_parquet_wkb(LoadTableReader& reader, const TupleDescriptor& destination,
+                               const std::string& path, const std::string& wkb) {
+    SplitReadOptions split;
+    split.current_split_format = FileFormat::PARQUET;
+    split.current_range.__set_path(path);
+    split.current_range.__set_start_offset(0);
+    split.current_range.__set_size(std::filesystem::file_size(path));
+    split.current_range.__set_file_size(split.current_range.size);
+    split.current_range.__set_file_type(TFileType::FILE_LOCAL);
+    split.current_range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    Block output(destination.slots(), 0);
+    bool eos = false;
+    const auto status = reader.get_block(&output, &eos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(output.rows(), 2);
+    const auto& column = *output.get_by_position(0).column;
+    EXPECT_EQ(column.get_data_at(0), StringRef(wkb));
+    EXPECT_TRUE(column.is_null_at(1));
+    ASSERT_TRUE(reader.get_block(&output, &eos).ok());
+    EXPECT_TRUE(eos);
+}
+
+TEST_F(LoadReaderTest, BrokerParquetLoadKeepsSpatialAnnotationsAsBytes) {
+    // ISO WKB TRIANGLE ((0 0, 1 0, 0 1, 0 0)) is outside the native spatial subset.
+    const std::string wkb(
+            "\x01\x11\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x00"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f"
+            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            77);
+    doris::test::ScopedTempDirectory temp("broker_parquet_wkb");
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(init(reader, FileFormat::PARQUET).ok());
+    for (const bool annotated : {false, true}) {
+        SCOPED_TRACE(annotated);
+        const auto path =
+                (temp.path() / (annotated ? "annotated.parquet" : "raw.parquet")).string();
+        ASSERT_NO_FATAL_FAILURE(write_broker_parquet_wkb(path, annotated, wkb));
+        expect_broker_parquet_wkb(reader, *destination, path, wkb);
+    }
+    EXPECT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadReaderTest, PushLoadsUseSourceConversionsAcrossParquetRanges) {
+    doris::test::ScopedTempDirectory temp("push_reader");
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        const auto path = (temp.path() / "data.parquet").string();
+        ASSERT_TRUE(write_push_parquet(path, scenario % 2 == 1).ok());
+
+        TTupleDescriptor tuple;
+        tuple.__set_id(0);
+        tuple.__set_byteSize(0);
+        tuple.__set_numNullBytes(1);
+        TDescriptorTable descriptors;
+        descriptors.tupleDescriptors.push_back(tuple);
+        tuple.__set_id(1);
+        descriptors.tupleDescriptors.push_back(tuple);
+        auto target = source_definition;
+        target.__set_id(20);
+        target.__set_parent(1);
+        target.__set_colName("value");
+        descriptors.__set_slotDescriptors({source_definition, target});
+
+        TBrokerScanRange scan;
+        scan.params.__set_src_tuple_id(0);
+        scan.params.__set_dest_tuple_id(1);
+        scan.params.__set_src_slot_ids({10});
+        scan.params.__set_expr_of_dest_slot(params.expr_of_dest_slot);
+        scan.params.__set_dest_sid_to_src_sid_without_trans({{20, 10}});
+        TBrokerRangeDesc range;
+        range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+        range.__set_file_type(TFileType::FILE_LOCAL);
+        range.__set_path(path);
+        range.__set_start_offset(0);
+        range.__set_size(-1);
+        range.__set_file_size(std::filesystem::file_size(path));
+        if (scenario < 2) {
+            range.__set_num_of_columns_from_file(1);
+        }
+        scan.__set_ranges({range, range});
+
+        PushBrokerReader reader(scan, descriptors);
+        ASSERT_TRUE(reader.init().ok());
+        std::vector<std::string> values;
+        while (!reader.eof()) {
+            Block block;
+            auto status = reader.next(&block);
+            ASSERT_TRUE(status.ok()) << status;
+            for (size_t row = 0; row < block.rows(); ++row) {
+                const auto& column = *block.get_by_position(0).column;
+                values.push_back(column.is_null_at(row) ? "NULL"
+                                                        : column.get_data_at(row).to_string());
+            }
+        }
+        EXPECT_EQ(values, (std::vector<std::string> {"7", "NULL", "8", "7", "NULL", "8"}));
+        EXPECT_TRUE(reader.close().ok());
+    }
+}
+
+void collect_push_rows(PushBrokerReader& reader, bool with_path_column,
+                       std::vector<std::string>* values) {
+    while (!reader.eof()) {
+        Block block;
+        const auto status = reader.next(&block);
+        ASSERT_TRUE(status.ok()) << status;
+        for (size_t row = 0; row < block.rows(); ++row) {
+            const auto& column = *block.get_by_position(0).column;
+            values->push_back(column.is_null_at(row) ? "NULL"
+                                                     : column.get_data_at(row).to_string());
+            if (with_path_column) {
+                EXPECT_EQ(block.get_by_position(1).column->get_data_at(row).to_string(), "route");
+            }
+        }
+    }
+}
+
+TEST_F(LoadReaderTest, PushSourceProjectionOmitsAndReordersSlots) {
+    doris::test::ScopedTempDirectory temp("push_projection");
+    const auto path = (temp.path() / "data.parquet").string();
+    ASSERT_TRUE(write_push_parquet(path, false).ok());
+    for (const bool with_path_column : {false, true}) {
+        SCOPED_TRACE(with_path_column);
+        TTupleDescriptor tuple;
+        tuple.__set_id(0);
+        tuple.__set_byteSize(0);
+        tuple.__set_numNullBytes(1);
+        TDescriptorTable descriptors;
+        descriptors.tupleDescriptors.push_back(tuple);
+        tuple.__set_id(1);
+        descriptors.tupleDescriptors.push_back(tuple);
+        auto unused = source_definition;
+        unused.__set_id(11);
+        unused.__set_colName("unused");
+        auto partition = source_definition;
+        partition.__set_id(12);
+        partition.__set_colName("path_value");
+        auto target = source_definition;
+        target.__set_id(20);
+        target.__set_parent(1);
+        target.__set_colName("value");
+        // Descriptor order deliberately differs from the broker projection; slot 11 is omitted.
+        descriptors.__set_slotDescriptors({partition, unused, source_definition, target});
+        TBrokerScanRange scan;
+        scan.params.__set_src_tuple_id(0);
+        scan.params.__set_dest_tuple_id(1);
+        scan.params.__set_src_slot_ids(with_path_column ? std::vector<int32_t> {10, 12}
+                                                        : std::vector<int32_t> {10});
+        scan.params.__set_expr_of_dest_slot(params.expr_of_dest_slot);
+        scan.params.__set_dest_sid_to_src_sid_without_trans({{20, 10}});
+        if (with_path_column) {
+            auto path_target = target;
+            path_target.__set_id(21);
+            path_target.__set_colName("partition_value");
+            path_target.__set_slotIdx(1);
+            descriptors.slotDescriptors.push_back(path_target);
+            auto expression = params.expr_of_dest_slot.at(20);
+            expression.nodes.front().slot_ref.__set_slot_id(12);
+            scan.params.expr_of_dest_slot.emplace(21, std::move(expression));
+            scan.params.dest_sid_to_src_sid_without_trans.emplace(21, 12);
+        }
+        TBrokerRangeDesc range;
+        range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+        range.__set_file_type(TFileType::FILE_LOCAL);
+        range.__set_path(path);
+        range.__set_start_offset(0);
+        range.__set_size(std::filesystem::file_size(path));
+        range.__set_file_size(std::filesystem::file_size(path));
+        if (with_path_column) {
+            range.__set_num_of_columns_from_file(1);
+            range.__set_columns_from_path({"route"});
+        }
+        scan.__set_ranges({range});
+        PushBrokerReader reader(scan, descriptors);
+        auto status = reader.init();
+        ASSERT_TRUE(status.ok()) << status;
+        std::vector<std::string> values;
+        collect_push_rows(reader, with_path_column, &values);
+        EXPECT_EQ(values, (std::vector<std::string> {"7", "NULL", "8"}));
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+TEST_F(LoadReaderTest, PushRejectsInvalidSourceProjection) {
+    TTupleDescriptor tuple;
+    tuple.__set_id(0);
+    tuple.__set_byteSize(0);
+    tuple.__set_numNullBytes(1);
+    TDescriptorTable descriptors;
+    descriptors.tupleDescriptors.push_back(tuple);
+    tuple.__set_id(1);
+    descriptors.tupleDescriptors.push_back(tuple);
+    auto target = source_definition;
+    target.__set_id(20);
+    target.__set_parent(1);
+    descriptors.__set_slotDescriptors({source_definition, target});
+    for (const auto& ids :
+         {std::vector<int32_t> {99}, std::vector<int32_t> {20}, std::vector<int32_t> {10, 10}}) {
+        TBrokerScanRange scan;
+        scan.params.__set_src_tuple_id(0);
+        scan.params.__set_dest_tuple_id(1);
+        scan.params.__set_src_slot_ids(ids);
+        scan.params.__set_expr_of_dest_slot(params.expr_of_dest_slot);
+        scan.params.__set_dest_sid_to_src_sid_without_trans({{20, 10}});
+        TBrokerRangeDesc range;
+        range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+        range.__set_file_type(TFileType::FILE_LOCAL);
+        range.__set_num_of_columns_from_file(1);
+        scan.__set_ranges({range});
+        PushBrokerReader reader(scan, descriptors);
+        const auto status = reader.init();
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    }
+}
+
+TEST_F(LoadReaderTest, QueryOnlyConnectorsRejectFileLoads) {
+    for (const char* table_format : {"adbc", "fluss"}) {
+        params.table_format_params.__set_table_format_type(table_format);
+        LoadTableReader reader(source.get(), destination.get());
+        EXPECT_TRUE(init(reader).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    }
 }
 
 TEST_F(LoadReaderTest, MissingPhysicalSourceAliasRequiresDeclaredDefault) {
@@ -1808,8 +2295,7 @@ TEST_F(LoadReaderTest, NativeReadersPreserveValidRowsAroundMalformedRecords) {
         SCOPED_TRACE(json ? "JSON" : "CSV");
         params.__set_format_type(json ? TFileFormatType::FORMAT_JSON
                                       : TFileFormatType::FORMAT_CSV_PLAIN);
-        input_path = std::filesystem::temp_directory_path() /
-                     ("v2_load_reader_" + std::to_string(getpid()));
+        input_path = scoped_temp_dir_.path() / "input";
         {
             std::ofstream file(input_path);
             file << (json ? "{\"raw_value\":1}\n{\"raw_value\":\"bad\"}\nnot-json\n"
@@ -1879,8 +2365,7 @@ TEST_F(LoadReaderTest, NativeJsonMissingFieldUsesDefaultButExplicitNullDoesNot) 
     TExpr expression;
     expression.__set_nodes({literal});
     params.__set_default_value_of_src_slot({{10, expression}});
-    input_path = std::filesystem::temp_directory_path() /
-                 ("v2_load_defaults_" + std::to_string(getpid()));
+    input_path = scoped_temp_dir_.path() / "input";
     {
         std::ofstream file(input_path);
         file << "{\"anchor\":\"a\"}\n{\"anchor\":\"b\",\"raw_value\":null}\n";

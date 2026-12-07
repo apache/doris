@@ -50,6 +50,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -71,7 +72,7 @@ public:
         char buffer[1024];
         EXPECT_NE(getcwd(buffer, sizeof(buffer)), nullptr);
         _root = std::string(buffer) + "/mow_transform_ut";
-        config::storage_root_path = _root;
+        test::set_config(config::storage_root_path, _root);
 
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->delete_directory(_root).ok());
@@ -241,9 +242,9 @@ protected:
         auto read_schema = std::make_shared<ReadSchema>(schema->columns());
         RowsetReaderContext context;
         context.read_schema = read_schema;
-        static_cast<void>(read_schema->init_from_tablet_schema(*schema,
-                                                               /*merge_by_sequence_mapping=*/false,
-                                                               /*map_changelog_columns=*/false));
+        static_cast<void>(
+                read_schema->init_from_tablet_schema(*schema,
+                                                     /*merge_by_sequence_mapping=*/false));
         context.need_ordered_result = true;
         OlapReaderStatistics statistics;
         context.stats = &statistics;

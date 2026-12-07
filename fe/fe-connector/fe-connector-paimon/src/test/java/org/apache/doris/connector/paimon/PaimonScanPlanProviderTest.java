@@ -31,14 +31,18 @@ import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.FileSystemType;
 import org.apache.doris.filesystem.properties.BackendStorageKind;
 import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.properties.StorageProperties;
+import org.apache.doris.thrift.TExternalSearchQuery;
+import org.apache.doris.thrift.TExternalSearchRequest;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TPrimitiveType;
+import org.apache.doris.thrift.TVectorSearchParams;
 import org.apache.doris.thrift.schema.external.TField;
 import org.apache.doris.thrift.schema.external.TFieldPtr;
 import org.apache.doris.thrift.schema.external.TSchema;
@@ -65,8 +69,10 @@ import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.format.FormatDataSplit;
@@ -93,6 +99,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -110,6 +117,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 /**
@@ -128,6 +136,54 @@ public class PaimonScanPlanProviderTest {
 
     private static final String PAIMON_FILE_PATH_COL = "__paimon_file_path";
     private static final String PAIMON_ROW_POSITION_COL = "__paimon_row_index";
+
+    @Test
+    public void vectorSchemaHistoryIsLoadedOncePerStatement(@TempDir Path directory) throws Exception {
+        TableSchema schema = new TableSchema(0,
+                Collections.singletonList(new DataField(0, "v", DataTypes.INT())),
+                0, Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), null);
+        FileStoreTable original = FileStoreTableFactory.create(
+                LocalFileIO.create(), new org.apache.paimon.fs.Path(directory.toUri()),
+                schema, CatalogEnvironment.empty());
+        AtomicInteger reads = new AtomicInteger();
+        FileStoreTable counted = (FileStoreTable) Proxy.newProxyInstance(
+                FileStoreTable.class.getClassLoader(), new Class<?>[] {FileStoreTable.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("schemaManager")) {
+                        reads.incrementAndGet();
+                    }
+                    return method.invoke(original, args);
+                });
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingPaimonCatalogOps());
+        PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
+        ConnectorVectorSearch search =
+                new ConnectorVectorSearch(
+                        new TExternalSearchRequest().setSearchQuery(
+                                TExternalSearchQuery.vector_search(
+                                        new TVectorSearchParams().setColumn("v"))),
+                        "_distance", true, Optional.empty());
+        ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+        Assertions.assertTrue(provider.compatibleVectorSchema(session, handle, counted, search));
+        int firstReadCount = reads.get();
+        Assertions.assertTrue(firstReadCount > 0);
+        Assertions.assertTrue(provider.compatibleVectorSchema(session, handle, counted, search));
+        Assertions.assertEquals(firstReadCount, reads.get());
+        ConnectorSession otherStatement = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
+        Assertions.assertTrue(provider.compatibleVectorSchema(otherStatement, handle, counted, search));
+        Assertions.assertTrue(reads.get() > firstReadCount);
+    }
+
+    @Test
+    public void coarseSizeIsLimitedToNativeColumnarFiles() {
+        Assertions.assertEquals(512 * MB,
+                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.parquet", "orc", 512 * MB));
+        Assertions.assertEquals(512 * MB,
+                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.orc", "parquet", 512 * MB));
+        Assertions.assertEquals(-1,
+                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.avro", "avro", 512 * MB));
+        Assertions.assertEquals(-1,
+                PaimonScanPlanProvider.coarseSplitSizeForRawFile("a.parquet", "parquet", 0));
+    }
 
     @Test
     public void scanReuseNamespaceUsesConnectorType() {
@@ -1861,9 +1917,14 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertFalse(pinnedRanges.isEmpty());
             Map<String, String> payload = pinnedRanges.get(0).getProperties();
             Assertions.assertEquals("PAIMON_RUST", payload.get("paimon.reader_type"));
-            Assertions.assertEquals("db", payload.get("paimon.database_name"));
-            Assertions.assertEquals("rust_reader_priority", payload.get("paimon.table_name"));
-            TableSchema schema = JsonSerdeUtil.fromJson(payload.get("paimon.table_schema_json"), TableSchema.class);
+            Map<String, String> scanProperties = provider.getScanNodeProperties(sessionWithProps(rustProperties),
+                    pinned, columns, Optional.empty());
+            TFileScanRangeParams scanParams = new TFileScanRangeParams();
+            provider.populateScanLevelParams(scanParams, scanProperties);
+            Assertions.assertEquals("db", scanParams.getPaimonTableDesc().getDatabaseName());
+            Assertions.assertEquals("rust_reader_priority", scanParams.getPaimonTableDesc().getTableName());
+            TableSchema schema = JsonSerdeUtil.fromJson(scanParams.getPaimonTableDesc().getSchemaJson(),
+                    TableSchema.class);
             Assertions.assertFalse(schema.options().containsKey(CoreOptions.SCAN_SNAPSHOT_ID.key()));
             int expectedParallelism = Math.min(17,
                     PaimonReaderOptions.backendManifestParallelismCap(table).getAsInt());
@@ -1926,7 +1987,7 @@ public class PaimonScanPlanProviderTest {
         // A binlog/audit_log sys handle: forceJni=true. Its DataSplit WOULD support native (raw
         // parquet files present), but the binlog/audit_log read semantics (pack/merge, rowkind/
         // sequence-number projection) are not reproducible by the native ORC/Parquet reader.
-        Optional<java.util.List<RawFile>> rawFiles = Optional.of(
+        Optional<List<RawFile>> rawFiles = Optional.of(
                 Arrays.asList(parquetRawFile("/data/part-0.parquet")));
 
         // WHY: legacy forces binlog/audit_log to JNI (PaimonScanNode.shouldForceJniForSystemTable,
@@ -1944,7 +2005,7 @@ public class PaimonScanPlanProviderTest {
     public void nonForcedSplitWithRawFilesStillTakesNativePath() {
         // A normal table (or a non-forced DataTable sys table like "ro"): forceJni=false. With raw
         // files that support the native reader, it must still be allowed the native path.
-        Optional<java.util.List<RawFile>> rawFiles = Optional.of(
+        Optional<List<RawFile>> rawFiles = Optional.of(
                 Arrays.asList(parquetRawFile("/data/part-0.parquet")));
 
         // WHY: the gate must be the forceJni flag ONLY — over-forcing JNI for non-forced splits
@@ -1972,7 +2033,7 @@ public class PaimonScanPlanProviderTest {
         // native reader must STILL route to JNI when the session sets force_jni_scanner=true — this is the
         // user escape hatch legacy honors (PaimonScanNode.getSplits gate: !forceJniScanner && ...). Without
         // it the native-reader bug the user is trying to dodge stays on the native path.
-        Optional<java.util.List<RawFile>> rawFiles = Optional.of(
+        Optional<List<RawFile>> rawFiles = Optional.of(
                 Arrays.asList(parquetRawFile("/data/part-0.parquet")));
 
         // WHY: routing-correctness — force_jni_scanner is a sibling of the handle name-force, ANDed into
@@ -3179,7 +3240,7 @@ public class PaimonScanPlanProviderTest {
                     .build();
             // The local Paimon test writer cannot materialize Variant values. Keep its real ORC
             // split while overriding only the planning schema so this test reaches Doris routing.
-            Table planningTable = (Table) java.lang.reflect.Proxy.newProxyInstance(
+            Table planningTable = (Table) Proxy.newProxyInstance(
                     Table.class.getClassLoader(), new Class<?>[] {Table.class}, (proxy, method, args) -> {
                         if ("rowType".equals(method.getName())) {
                             return variantRowType;
@@ -3253,7 +3314,7 @@ public class PaimonScanPlanProviderTest {
                     .field("id", DataTypes.INT())
                     .field("payload", new org.apache.paimon.types.VariantType())
                     .build();
-            FileStoreTable planningTable = (FileStoreTable) java.lang.reflect.Proxy.newProxyInstance(
+            FileStoreTable planningTable = (FileStoreTable) Proxy.newProxyInstance(
                     FileStoreTable.class.getClassLoader(), new Class<?>[] {FileStoreTable.class},
                     (proxy, method, args) -> {
                         if ("rowType".equals(method.getName())) {
@@ -3317,7 +3378,7 @@ public class PaimonScanPlanProviderTest {
                     .field("id", DataTypes.INT())
                     .field("payload", new org.apache.paimon.types.VariantType())
                     .build();
-            FileStoreTable pinnedBase = (FileStoreTable) java.lang.reflect.Proxy.newProxyInstance(
+            FileStoreTable pinnedBase = (FileStoreTable) Proxy.newProxyInstance(
                     FileStoreTable.class.getClassLoader(), new Class<?>[] {FileStoreTable.class},
                     (proxy, method, args) -> {
                         if ("rowType".equals(method.getName())) {
@@ -4026,7 +4087,8 @@ public class PaimonScanPlanProviderTest {
             // WHY: this is the whole fix — one scanner per large file becomes N parallel sub-ranges.
             // MUTATION: neuter computeFileSplitOffsets to a single whole-file range -> nativeRanges==1 -> red.
             ConnectorSession splitting = sessionWithProps(
-                    Collections.singletonMap("file_split_size", String.valueOf(splitSize)));
+                    Map.of("file_split_size", String.valueOf(splitSize), "enable_external_scan_task_reuse", "true"),
+                    new TestStatementScope());
             List<ConnectorScanRange> ranges = provider.planScan(splitting,
                     ConnectorScanRequest.builder(handle, noColumns)
                     .countPushdown(false).build());
@@ -4051,6 +4113,19 @@ public class PaimonScanPlanProviderTest {
             }
             Assertions.assertEquals(fileLength, expectedStart,
                     "native sub-ranges must cover exactly [0, fileLength)");
+
+            List<ConnectorScanRange> coarse = provider.planScan(splitting,
+                    ConnectorScanRequest.builder(handle, noColumns).coarseSplitSize(fileLength * 2).build());
+            Assertions.assertEquals(1, coarse.size());
+            Assertions.assertEquals(fileLength * 2, coarse.get(0).getTargetSplitSize());
+            Assertions.assertTrue(coarse.get(0).supportsBeSplitRefinement());
+
+            ConnectorSession cappedSession = sessionWithProps(Map.of("max_file_split_num", "1"));
+            List<ConnectorScanRange> capped = provider.planScan(cappedSession,
+                    ConnectorScanRequest.builder(handle, noColumns).coarseSplitSize(splitSize).build());
+            Assertions.assertEquals(1, capped.size(), "the count bound must survive coarse target selection");
+            Assertions.assertEquals(0, capped.get(0).getStart());
+            Assertions.assertEquals(fileLength, capped.get(0).getLength());
 
             // Contrast: with the default (large) split size the small file stays a SINGLE native range.
             List<ConnectorScanRange> whole = provider.planScan(sessionWithProps(Collections.emptyMap()),
@@ -4216,17 +4291,6 @@ public class PaimonScanPlanProviderTest {
                 sessionWithProps(Collections.emptyMap())), "absent flag must default to false");
         Assertions.assertFalse(PaimonScanPlanProvider.isForceJniScannerEnabled(null),
                 "a null session must default to false");
-    }
-
-    @Test
-    public void fileMetadataColumnsRequireFileScannerV2() {
-        Assertions.assertTrue(PaimonScanPlanProvider.isFileScannerV2Enabled(
-                sessionWithProps(Collections.singletonMap("enable_file_scanner_v2", "true"))));
-        Assertions.assertFalse(PaimonScanPlanProvider.isFileScannerV2Enabled(
-                sessionWithProps(Collections.singletonMap("enable_file_scanner_v2", "false"))));
-        Assertions.assertTrue(PaimonScanPlanProvider.isFileScannerV2Enabled(
-                sessionWithProps(Collections.emptyMap())));
-        Assertions.assertTrue(PaimonScanPlanProvider.isFileScannerV2Enabled(null));
     }
 
     @Test

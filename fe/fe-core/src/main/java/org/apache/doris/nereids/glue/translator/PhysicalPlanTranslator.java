@@ -133,6 +133,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalHashAggregate;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalIntersect;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterializeFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterializeOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterializeTVFScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLimit;
@@ -491,7 +492,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         PlanFragment planFragment = physicalResultSink.child().accept(this, context);
         TResultSinkType resultSinkType = context.getConnectContext() != null
                 ? context.getConnectContext().getResultSinkType() : null;
-        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType));
+        planFragment.setSink(new ResultSink(planFragment.getPlanRoot().getId(), resultSinkType,
+                context.getConnectContext() != null && context.getSessionVariable().isArrowFlightSqlMapAsList()));
         return planFragment;
     }
 
@@ -609,19 +611,19 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             outputExprs.add(slotRef);
         }
         rootFragment.setOutputExprs(outputExprs);
-        // The MERGE/UPDATE target is a PluginDrivenExternalTable: route through the connector's
-        // PluginDrivenTableSink with WriteOperation.MERGE so the connector's planWrite emits its
-        // TIcebergMergeSink dialect (which threads its own sort_fields).
-        // SQL MERGE INTO carries the cardinality requirement onto the write handle; UPDATE shares this
-        // sink dialect but has no such rule, so it threads false (see PhysicalExternalRowLevelMergeSink).
-        rootFragment.setSink(buildPluginRowLevelDmlSink(mergeSink, WriteOperation.MERGE,
+        // UPDATE and SQL MERGE share the plugin BE sink dialect, but their per-operation connector
+        // behavior differs. The existing SQL-MERGE cardinality requirement is set only by the MERGE
+        // builder, so preserve the statement identity when selecting the connector write operation.
+        WriteOperation rowLevelOperation = mergeSink.isRequireMergeCardinalityCheck()
+                ? WriteOperation.MERGE : WriteOperation.UPDATE;
+        rootFragment.setSink(buildPluginRowLevelDmlSink(mergeSink, rowLevelOperation,
                 mergeSink.isWritesDataFiles(), mergeSink.isRequireMergeCardinalityCheck(),
                 mergeSink.getBoundWriteMetadataIdentity(), context));
         return rootFragment;
     }
 
     /**
-     * Builds the plugin-driven sink for an iceberg row-level DML (DELETE / MERGE) whose target has
+     * Builds the plugin-driven sink for an iceberg row-level DML (DELETE / UPDATE / MERGE) whose target has
      * been flipped to a {@link PluginDrivenExternalTable}. Mirrors {@link #visitPhysicalConnectorTableSink}'s
      * connector resolution (catalog -&gt; connector -&gt; metadata -&gt; pinned table handle) but threads the
      * given {@link WriteOperation} so the connector's {@code planWrite} dispatches to its DELETE / MERGE BE sink
@@ -664,10 +666,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         Set<WriteOperation> writeOps = writePlanProvider == null
                 ? EnumSet.noneOf(WriteOperation.class)
                 : writePlanProvider.supportedOperations();
-        if (!(writeOps.contains(WriteOperation.DELETE) || writeOps.contains(WriteOperation.MERGE))) {
+        if (!writeOps.contains(writeOperation)) {
             throw new AnalysisException(
                     "Connector '" + catalog.getName() + "' (type: " + catalog.getType()
-                            + ") does not support row-level DML operations");
+                            + ") does not support " + writeOperation + " row-level DML");
         }
         // writeSortInfo == null: a row-level DML has no engine-resolved write sort (MERGE's sort lives in the
         // connector's TIcebergMergeSink.sort_fields, DELETE is unsorted).
@@ -847,6 +849,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             // Forward the pruned partitions so the connector reads only the surviving partitions
             // (mirrors the legacy MaxCompute / Hive branches below).
             pluginScanNode.setSelectedPartitions(fileScan.getSelectedPartitions());
+            if (fileScan instanceof PhysicalLazyMaterializeFileScan) {
+                pluginScanNode.setTopnLazyMaterializedColumns(
+                        lazyColumnNames(((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots()));
+            }
+            fileScan.getVectorSearch().ifPresent(pluginScanNode::setVectorSearch);
             // Forward TABLESAMPLE (mirrors the legacy Hive branch below). Whether it is actually applied
             // is decided in PluginDrivenScanNode by the connector's supportsTableSample() capability: a
             // connector whose split ranges carry byte lengths (Hive) samples; the others no-op with a
@@ -1154,14 +1161,23 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return exprs;
     }
 
+    static void populateSearchPrefilter(PhysicalTVFRelation relation, ScanNode node,
+            PlanTranslatorContext context) {
+        if (!relation.getSearchPrefilter().isEmpty()) {
+            ((PluginDrivenScanNode) node).setVectorPrefilter(relation.getSearchPrefilter().stream()
+                    .map(expression -> ExpressionTranslator.translate(expression, context))
+                    .collect(Collectors.toList()));
+        }
+    }
+
     @Override
     public PlanFragment visitPhysicalTVFRelation(PhysicalTVFRelation tvfRelation, PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (context.getRelationPushAggOp(tvfRelation.getRelationId()) == TPushAggOp.COUNT) {
             scanNode.setPushDownAggNoGrouping(TPushAggOp.COUNT);
             scanNode.setPushDownCountSlotIds(ImmutableList.of());
@@ -2515,32 +2531,15 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             setOperationNode.setColocate(true);
         }
 
-        // Storage-bucketed children only appear when the FE local shuffle planner is active:
-        // ChildrenPropertiesRegulator and RequestPropertyDeriver both gate the bucket-shuffle
-        // alternative on enableLocalShufflePlanner. Gate the marker on the same flag so the
-        // dependency is explicit and a future planner change that produced a STORAGE_BUCKETED
-        // distribution outside the local-shuffle planner cannot silently mark BUCKET_SHUFFLE here.
-        //
-        // Within that gate a storage-bucketed child means the regulator chose the bucket shuffle
-        // alternative (it enforces the other children onto the basic child's buckets), so the marker
-        // simply follows that decision. It must not re-check the table id independently: the basic
-        // child selection in the regulator is the single place that vets the layout, and re-checking
-        // here could suppress a bucket shuffle the property model already committed to and desync a
-        // parent that aligned to the set operation output.
-        //
-        // Unlike hash join, BUCKET_SHUFFLE is not exclusive with isColocate above: for a set
-        // operation isColocate describes the bucket-aligned scheduling of the fragment (the
-        // basic child scans buckets directly), while BUCKET_SHUFFLE describes how the other
-        // children arrive (bucket-shuffle exchanges). Both routes converge to the same
-        // bucket-hash local exchange requirement in SetOperationNode.enforceAndDeriveLocalExchange.
-        if (context.getSessionVariable() != null
-                && context.getSessionVariable().isEnableLocalShufflePlanner()) {
-            for (Plan child : setOperation.children()) {
-                PhysicalPlan childPhysicalPlan = (PhysicalPlan) child;
-                if (JoinUtils.isStorageBucketed(childPhysicalPlan.getPhysicalProperties())) {
-                    setOperationNode.setDistributionMode(DistributionMode.BUCKET_SHUFFLE);
-                    break;
-                }
+        // The regulator has already chosen whether bucket shuffle is legal and aligned the
+        // other children to the basic child's buckets. Preserve that decision even when local
+        // shuffle is disabled: scheduling still needs the marker to fill missing bucket receivers.
+        // Colocate describes the basic scan's scheduling; BUCKET_SHUFFLE describes incoming data.
+        for (Plan child : setOperation.children()) {
+            PhysicalPlan childPhysicalPlan = (PhysicalPlan) child;
+            if (JoinUtils.isStorageBucketed(childPhysicalPlan.getPhysicalProperties())) {
+                setOperationNode.setDistributionMode(DistributionMode.BUCKET_SHUFFLE);
+                break;
             }
         }
 
@@ -2881,6 +2880,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputPlanFragment;
     }
 
+    /** The names of the columns a lazily materialized scan leaves to the second phase. */
+    private static List<String> lazyColumnNames(List<Slot> lazySlots) {
+        return lazySlots.stream()
+                .map(slot -> ((SlotReference) slot).getOriginalColumn().map(Column::getName).orElse(slot.getName()))
+                .collect(Collectors.toList());
+    }
+
     static boolean canUseRowStoreForLazySlots(List<Slot> lazySlots) {
         return RowStoreFetchChecker.canUseRowStoreForLazySlots(lazySlots);
     }
@@ -2923,12 +2929,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     @Override
     public PlanFragment visitPhysicalLazyMaterializeTVFScan(PhysicalLazyMaterializeTVFScan tvfRelation,
             PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
+        if (scanNode instanceof PluginDrivenScanNode) {
+            ((PluginDrivenScanNode) scanNode).setTopnLazyMaterializedColumns(
+                    lazyColumnNames(tvfRelation.getLazySlots()));
+        }
         scanNode.setEnableConditionCache(true);
         scanNode.setDistributeExprLists(getDistributeExpr(tvfRelation));
         scanNode.setNereidsId(tvfRelation.getId());
@@ -3062,6 +3072,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         SlotDescriptor smallest = getSmallestSlot(scanNode.getTupleDesc().getSlots());
         scanNode.getTupleDesc().getSlots().removeIf(s -> !requiredWithVirtualColumns.contains(s.getId()));
         if (scanNode.getTupleDesc().getSlots().isEmpty()) {
+            // COUNT(*) hides source types from expression checks, but BE still constructs this scan slot.
+            if (smallest == null) {
+                TableIf table = scanNode.getTupleDesc().getTable();
+                throw new AnalysisException("No supported columns available to scan "
+                        + (table == null ? "tuple " + scanNode.getTupleDesc().getId()
+                                : "table '" + table.getName() + "'"));
+            }
             scanNode.getTupleDesc().getSlots().add(smallest);
         }
         if (context.getSessionVariable() != null
@@ -3209,30 +3226,26 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
 
-        if (!wrapper.getOriginTable().getChangelogConfig().getNeedHistoricalValue()) {
-            // Changelog schemas without historical values have no before-image columns, so there
-            // are no before-image storage dependencies to preserve.
-            return;
-        }
+        Map<Integer, SlotDescriptor> slotByUid = scanSlots.stream()
+                .filter(slot -> slot.getColumn() != null)
+                .collect(Collectors.toMap(slot -> slot.getColumn().getUniqueId(), slot -> slot));
         boolean preserveCompleteRow = scanType == TChangelogScanType.MIN_DELTA;
-        for (SlotDescriptor slot : scanSlots) {
-            Column column = slot.getColumn();
-            if (column == null || column.isKey() || isChangelogInternalColumn(column)
-                    || (!preserveCompleteRow && !requiredSlotIds.contains(slot.getId()))) {
+        for (Pair<Column, Column> pair : wrapper.getChangelogReadColumnPairs()) {
+            SlotDescriptor current = slotByUid.get(pair.first.getUniqueId());
+            SlotDescriptor before = slotByUid.get(pair.second.getUniqueId());
+            // A preceding lazy-materialization projection may already have removed an
+            // unrelated DETAIL pair. MIN_DELTA must retain every pair at each pruning pass.
+            if (!preserveCompleteRow && current == null && before == null) {
                 continue;
             }
-            preserveStorageSlot(slot, requiredSlotIds);
-            preserveStorageSlot(slotByName.get(Column.generateBeforeColName(column.getName())),
-                    requiredSlotIds);
+            Preconditions.checkState(current != null && before != null,
+                    "Changelog semantic slots must exist before physical pruning");
+            if (preserveCompleteRow || requiredSlotIds.contains(current.getId())
+                    || requiredSlotIds.contains(before.getId())) {
+                preserveStorageSlot(current, requiredSlotIds);
+                preserveStorageSlot(before, requiredSlotIds);
+            }
         }
-    }
-
-    private boolean isChangelogInternalColumn(Column column) {
-        String columnName = column.getName();
-        return Column.isChangelogBeforeColumn(columnName)
-                || columnName.equals(Column.CHANGELOG_LSN_COL)
-                || columnName.equals(Column.CHANGELOG_OP_COL)
-                || columnName.equals(Column.CHANGELOG_TSO_COL);
     }
 
     /**
@@ -3301,10 +3314,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     }
 
     /**
-     * Get the smallest slot in the slot list.
+     * Get the smallest slot whose type has no unsupported fields.
      *
      * @param slots slot list
-     * @return the smallest slot
+     * @return the smallest eligible slot, or null if none is available
      */
     @VisibleForTesting
     @Nullable
@@ -3312,7 +3325,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (slots == null || slots.isEmpty()) {
             return null;
         }
-        return Collections.min(slots, new SlotSizeComparator());
+        // Scan tuples still expose unused schema columns after logical expression validation.
+        return slots.stream()
+                .filter(slot -> !slot.getType().typeContainsUnsupported())
+                .min(new SlotSizeComparator())
+                .orElse(null);
     }
 
     /**

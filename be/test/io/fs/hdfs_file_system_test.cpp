@@ -26,10 +26,17 @@
 #include "cpp/sync_point.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "gen_cpp/Status_types.h"
+#include "io/cache/block_file_cache.h"
+#include "io/cache/block_file_cache_factory.h"
+#include "io/cache/file_block.h"
+#include "io/cache/file_cache_common.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/hdfs_file_writer.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/exec_env.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -105,15 +112,24 @@ TEST(HdfsFileSystemTest, Write) {
             },
             &guard4);
 
-    config::hdfs_write_batch_buffer_size_mb = 1;
-    // TODO(plat1ko): Test write file cache
+    constexpr size_t MB = 1024 * 1024;
+    io::FileCacheFactory factory;
+    auto* env = ExecEnv::GetInstance();
+    auto* saved_factory = env->file_cache_factory();
+    Defer restore_cache {[&] { env->set_file_cache_factory(saved_factory); }};
+    auto settings = io::get_file_cache_settings(32 * MB, 0);
+    settings.storage = "memory";
+    settings.max_file_block_size = MB;
+    ASSERT_TRUE(factory.create_file_cache("memory", settings).ok());
+    env->set_file_cache_factory(&factory);
+    test::set_config(config::enable_file_cache, true);
+    test::set_config(config::hdfs_write_batch_buffer_size_mb, 1);
 
     io::FileWriterOptions opts {.write_file_cache = true};
     auto hdfs_file_writer = std::make_unique<io::HdfsFileWriter>("mock_hdfs_file", nullptr, nullptr,
                                                                  "fs_name", &opts);
 
     std::string content_1000(1000, 'a');
-    constexpr size_t MB = 1024 * 1024;
     std::string content_1M(MB, 'b');
     std::string content_2M(2 * MB, 'c');
 
@@ -156,7 +172,20 @@ TEST(HdfsFileSystemTest, Write) {
     ASSERT_EQ(std::string_view(buf.get(), bytes_read), content_2M);
     offset += bytes_read;
 
-    // TODO(plat1ko): Check cached content
+    const auto key = io::BlockFileCache::hash("mock_hdfs_file");
+    const auto blocks = factory.get_by_path(key)->get_blocks_by_key(key);
+    size_t cached_bytes = 0;
+    for (const auto& [block_offset, block] : blocks) {
+        ASSERT_EQ(cached_bytes, block_offset);
+        std::string cached(block->range().size(), '\0');
+        std::string expected(cached.size(), '\0');
+        ASSERT_TRUE(block->read(Slice(cached), 0).ok());
+        ASSERT_TRUE(local_file_reader->read_at(block_offset, Slice(expected), &bytes_read).ok());
+        ASSERT_EQ(bytes_read, cached.size());
+        EXPECT_EQ(0, cached.compare(expected)) << "cache block at offset " << block_offset;
+        cached_bytes += cached.size();
+    }
+    EXPECT_EQ(local_file_reader->size(), cached_bytes);
 
     st = local_fs->delete_directory(test_dir);
 }

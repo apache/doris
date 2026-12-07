@@ -29,13 +29,13 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "core/block/block.h"
-#include "cpp/obj-client/s3_obj_storage_client.h"
+#include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
-#include "io/fs/s3_file_system.h"
-#include "io/fs/s3_file_writer.h"
+#include "io/fs/obj_storage_file_system.h"
+#include "io/fs/obj_storage_file_writer.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
@@ -45,6 +45,8 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/segment_index_file_cache_loader.h"
 #include "storage/storage_engine.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/threadpool.h"
 #include "util/time.h"
 
@@ -101,44 +103,22 @@ struct S3WriteCounters {
 
 class CloudFileCacheWriteIndexOnlyConfigTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _origin_index_only = config::enable_file_cache_write_index_file_only;
-        _origin_enable_file_cache = config::enable_file_cache;
-        _origin_cloud_unique_id = config::cloud_unique_id;
-    }
-
     void TearDown() override {
         auto sp = SyncPoint::get_instance();
         sp->disable_processing();
         sp->clear_all_call_backs();
         sp->clear_trace();
-
-        config::enable_file_cache_write_index_file_only = _origin_index_only;
-        config::enable_file_cache = _origin_enable_file_cache;
-        config::cloud_unique_id = _origin_cloud_unique_id;
     }
 
 private:
-    bool _origin_index_only = false;
-    bool _origin_enable_file_cache = false;
-    std::string _origin_cloud_unique_id;
 };
 
 class CloudFileCacheWriteIndexOnlyTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
-        _origin_index_only = config::enable_file_cache_write_index_file_only;
-        _origin_enable_file_cache = config::enable_file_cache;
-        _origin_enable_flush_file_cache_async = config::enable_flush_file_cache_async;
-        _origin_cloud_unique_id = config::cloud_unique_id;
-        _origin_enable_packed_file = config::enable_packed_file;
-
-        config::enable_file_cache_write_index_file_only = true;
-        config::enable_file_cache = true;
-        config::enable_flush_file_cache_async = false;
-        config::cloud_unique_id = "cloud_file_cache_write_index_only_e2e";
-        config::enable_packed_file = false;
-
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(std::string(kTestDir)).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(std::string(kTestDir)).ok());
 
@@ -162,27 +142,29 @@ protected:
         paths.emplace_back(std::string(kTmpDir), -1);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
-        if (ExecEnv::GetInstance()->s3_file_upload_thread_pool() == nullptr) {
+        if (ExecEnv::GetInstance()->obj_storage_upload_thread_pool() == nullptr) {
             std::unique_ptr<ThreadPool> pool;
             ASSERT_TRUE(ThreadPoolBuilder("cloud_file_cache_write_index_only_s3_upload")
                                 .set_min_threads(1)
                                 .set_max_threads(4)
                                 .build(&pool)
                                 .ok());
-            ExecEnv::GetInstance()->_s3_file_upload_thread_pool = std::move(pool);
-            _created_s3_upload_pool = true;
+            ExecEnv::GetInstance()->_obj_storage_upload_thread_pool = std::move(pool);
+            _created_upload_pool = true;
         }
 
-        S3Conf s3_conf;
-        s3_conf.client_conf.ak = "fake_ak";
-        s3_conf.client_conf.sk = "fake_sk";
-        s3_conf.client_conf.endpoint = "fake_s3_endpoint";
-        s3_conf.client_conf.region = "fake_s3_region";
-        s3_conf.bucket = "fake_s3_bucket";
-        s3_conf.prefix = "cloud_file_cache_write_index_only_e2e";
-        auto fs = io::S3FileSystem::create(std::move(s3_conf), "cloud-file-cache-index-only-ut-fs");
+        ObjStorageResourceConfig s3_conf {
+                .bucket = "fake_s3_bucket",
+                .prefix = "cloud_file_cache_write_index_only_e2e",
+                .client = AwsObjStorageConfig {
+                        .connection = {.endpoint = "fake_s3_endpoint"},
+                        .auth = {.source = AccessKeyObjStorageAuth {.access_key = "fake_ak",
+                                                                    .secret_key = "fake_sk"}},
+                        .region = "fake_s3_region"}};
+        auto fs = io::ObjStorageFileSystem::create(std::move(s3_conf),
+                                                   "cloud-file-cache-index-only-ut-fs");
         ASSERT_TRUE(fs.has_value()) << fs.error();
         _remote_fs = fs.value();
 
@@ -201,21 +183,15 @@ protected:
         _engine = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
 
-        if (_created_s3_upload_pool) {
-            ExecEnv::GetInstance()->_s3_file_upload_thread_pool.reset();
+        if (_created_upload_pool) {
+            ExecEnv::GetInstance()->_obj_storage_upload_thread_pool.reset();
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
 
         _owned_file_cache_factory.reset();
         ExecEnv::GetInstance()->_file_cache_factory = _origin_file_cache_factory;
 
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(std::string(kTestDir)).ok());
-
-        config::enable_file_cache_write_index_file_only = _origin_index_only;
-        config::enable_file_cache = _origin_enable_file_cache;
-        config::enable_flush_file_cache_async = _origin_enable_flush_file_cache_async;
-        config::cloud_unique_id = _origin_cloud_unique_id;
-        config::enable_packed_file = _origin_enable_packed_file;
     }
 
     TabletSchemaSPtr create_schema(bool with_inverted_index = false,
@@ -334,14 +310,14 @@ protected:
         sp->set_call_back(
                 "s3_client_factory::create",
                 [](auto&& args) {
-                    auto* ret = try_any_cast_ret<std::shared_ptr<io::S3ObjStorageClient>>(args);
+                    auto* ret = try_any_cast_ret<doris::ObjStorageClientBuildResult>(args);
                     ret->second = true;
                 },
                 s3_client_guard);
         sp->set_call_back(
                 "S3FileWriter::_put_object",
                 [created_files](auto&& args) {
-                    auto* writer = try_any_cast<io::S3FileWriter*>(args[0]);
+                    auto* writer = try_any_cast<io::ObjStorageFileWriter*>(args[0]);
                     for (auto& file : *created_files) {
                         if (has_suffix(writer->path().native(), file.path)) {
                             file.bytes_appended = writer->bytes_appended();
@@ -363,7 +339,8 @@ protected:
                     created_files->push_back(CreatedS3File {
                             .path = *path,
                             .file_type = *file_type,
-                            .is_s3_writer = dynamic_cast<io::S3FileWriter*>(writer) != nullptr,
+                            .is_s3_writer =
+                                    dynamic_cast<io::ObjStorageFileWriter*>(writer) != nullptr,
                             .has_cache_builder = writer->cache_builder() != nullptr,
                             .write_file_cache = opts->write_file_cache,
                             .allow_adaptive_file_cache_write =
@@ -484,23 +461,29 @@ protected:
     }
 
     StorageEngine* _engine = nullptr;
-    std::shared_ptr<io::S3FileSystem> _remote_fs;
+    std::shared_ptr<io::ObjStorageFileSystem> _remote_fs;
 
     io::FileCacheFactory* _origin_file_cache_factory = nullptr;
     std::unique_ptr<io::FileCacheFactory> _owned_file_cache_factory;
-    bool _created_s3_upload_pool = false;
+    bool _created_upload_pool = false;
 
-    bool _origin_index_only = false;
-    bool _origin_enable_file_cache = false;
-    bool _origin_enable_flush_file_cache_async = false;
-    std::string _origin_cloud_unique_id;
-    bool _origin_enable_packed_file = false;
     int64_t _next_rowset_id = 20000;
 };
 
-TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, FileWriterOptionsKeepLegacyWhenIndexOnlyDisabled) {
-    config::enable_file_cache_write_index_file_only = false;
+DORIS_TEST_SUITE_CONFIG(CloudFileCacheWriteIndexOnlyTest) {
+    config::enable_file_cache_write_index_file_only = true;
+    config::enable_file_cache = true;
+    config::enable_flush_file_cache_async = false;
+    config::cloud_unique_id = "cloud_file_cache_write_index_only_e2e";
+    config::enable_packed_file = false;
+}
 
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  FileWriterOptionsKeepLegacyWhenIndexOnlyDisabled) {
+    config::enable_file_cache_write_index_file_only = false;
+}
+
+TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, FileWriterOptionsKeepLegacyWhenIndexOnlyDisabled) {
     RowsetWriterContext context;
     context.write_file_cache = false;
     context.approximate_bytes_to_write = 12345;
@@ -516,9 +499,12 @@ TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, FileWriterOptionsKeepLegacyWhenIn
     EXPECT_EQ(index_opts.approximate_bytes_to_write, 12345);
 }
 
-TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, IndexOnlyOptionsSplitSegmentAndInvertedIndexFiles) {
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  IndexOnlyOptionsSplitSegmentAndInvertedIndexFiles) {
     config::enable_file_cache_write_index_file_only = true;
+}
 
+TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, IndexOnlyOptionsSplitSegmentAndInvertedIndexFiles) {
     RowsetWriterContext context;
     context.write_file_cache = false;
     context.approximate_bytes_to_write = 12345;
@@ -534,10 +520,13 @@ TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, IndexOnlyOptionsSplitSegmentAndIn
     EXPECT_EQ(index_opts.approximate_bytes_to_write, 0);
 }
 
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  IndexOnlyIgnoresRequestWriteFileCacheForSegmentData) {
+    config::enable_file_cache_write_index_file_only = true;
+}
+
 TEST_F(CloudFileCacheWriteIndexOnlyConfigTest,
        IndexOnlyIgnoresRequestWriteFileCacheForSegmentData) {
-    config::enable_file_cache_write_index_file_only = true;
-
     RowsetWriterContext context;
     context.write_file_cache = true;
     context.approximate_bytes_to_write = 12345;
@@ -551,10 +540,13 @@ TEST_F(CloudFileCacheWriteIndexOnlyConfigTest,
     EXPECT_FALSE(index_opts.allow_adaptive_file_cache_write);
 }
 
-TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, SegmentIndexFileCacheLoaderSkipsWhenConfigDisabled) {
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  SegmentIndexFileCacheLoaderSkipsWhenConfigDisabled) {
     config::enable_file_cache = false;
     config::enable_file_cache_write_index_file_only = true;
+}
 
+TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, SegmentIndexFileCacheLoaderSkipsWhenConfigDisabled) {
     segment_v2::SegmentIndexFileCacheLoadContext context;
     context.range = {.offset = 1, .size = 1};
     context.segment_file_size = 2;
@@ -563,20 +555,25 @@ TEST_F(CloudFileCacheWriteIndexOnlyConfigTest, SegmentIndexFileCacheLoaderSkipsW
                         .ok());
 }
 
-TEST_F(CloudFileCacheWriteIndexOnlyConfigTest,
-       SegmentIndexFileCacheLoaderSkipsEmptyRangeBeforeOpenFile) {
+DORIS_TEST_CONFIG(CloudFileCacheWriteIndexOnlyConfigTest,
+                  SegmentIndexFileCacheLoaderSkipsEmptyRangeBeforeOpenFile) {
     config::enable_file_cache = true;
     config::enable_file_cache_write_index_file_only = true;
     config::cloud_unique_id = "cloud_file_cache_empty_range_ut";
+}
 
-    S3Conf s3_conf;
-    s3_conf.client_conf.ak = "fake_ak";
-    s3_conf.client_conf.sk = "fake_sk";
-    s3_conf.client_conf.endpoint = "fake_s3_endpoint";
-    s3_conf.client_conf.region = "fake_s3_region";
-    s3_conf.bucket = "fake_s3_bucket";
-    s3_conf.prefix = "cloud_file_cache_empty_range_ut";
-    auto fs = io::S3FileSystem::create(std::move(s3_conf), "cloud-file-cache-empty-range-ut-fs");
+TEST_F(CloudFileCacheWriteIndexOnlyConfigTest,
+       SegmentIndexFileCacheLoaderSkipsEmptyRangeBeforeOpenFile) {
+    ObjStorageResourceConfig s3_conf {
+            .bucket = "fake_s3_bucket",
+            .prefix = "cloud_file_cache_empty_range_ut",
+            .client = AwsObjStorageConfig {
+                    .connection = {.endpoint = "fake_s3_endpoint"},
+                    .auth = {.source = AccessKeyObjStorageAuth {.access_key = "fake_ak",
+                                                                .secret_key = "fake_sk"}},
+                    .region = "fake_s3_region"}};
+    auto fs = io::ObjStorageFileSystem::create(std::move(s3_conf),
+                                               "cloud-file-cache-empty-range-ut-fs");
     ASSERT_TRUE(fs.has_value()) << fs.error();
 
     int open_file_count = 0;

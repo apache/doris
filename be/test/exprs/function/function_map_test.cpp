@@ -23,7 +23,9 @@
 #include <string>
 #include <vector>
 
+#include "agent/be_exec_version_manager.h"
 #include "core/assert_cast.h"
+#include "core/block/block.h"
 #include "core/column/column_array.h"
 #include "core/column/column_const.h"
 #include "core/column/column_map.h"
@@ -38,6 +40,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
 
 namespace doris {
 

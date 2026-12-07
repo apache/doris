@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
+import org.apache.doris.connector.metastore.iceberg.rest.IcebergRestMetaStoreProperties;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
@@ -27,6 +28,7 @@ import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
@@ -89,6 +91,7 @@ import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
@@ -384,15 +387,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public ConnectorViewDefinition getViewDefinition(ConnectorSession session, String dbName, String viewName) {
-        // Mirror viewExists: wrap the remote load in the auth context and normalize EVERY failure into a
-        // RuntimeException (the seam's loadView already fails loud on a non-view catalog with a
-        // DorisConnectorException, which is a RuntimeException and surfaces wrapped here). ONE remote load
-        // yields both the sql/dialect (mirroring legacy IcebergExternalTable.getViewText + getSqlDialect: the
-        // dialect is the view-version summary's "engine-name", the SQL is that dialect's representation) AND
-        // the columns (parseSchema(view.schema()), mirroring legacy IcebergUtils.loadViewSchemaCacheValue — a
-        // view has NO partition columns and NO row-lineage). The sql/dialect/column extraction lives HERE,
-        // not in the SDK-only seam, because parseSchema reads the enable.mapping.* flags that only exist in
-        // this layer's properties (mirrors the table path: seam loadTable -> metadata buildTableSchema).
+        // Resolve SQL and columns in one authenticated view load. Column conversion belongs here because
+        // it uses this catalog's type-mapping flags. A view has no partition or row-lineage columns.
         try {
             return executeAuthenticated(() -> {
                 View icebergView = catalogOps.loadView(dbName, viewName);
@@ -405,21 +401,24 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 if (summary == null) {
                     throw new DorisConnectorException(String.format("Cannot get summary for view '%s'", icebergView));
                 }
-                // "engine-name" is the iceberg view-version summary key the writing engine (e.g. spark) records.
                 String engineName = summary.get("engine-name");
-                if (engineName == null || engineName.isEmpty()) {
-                    throw new DorisConnectorException(
-                            String.format("Cannot get engine-name for view '%s'", icebergView));
-                }
-                String dialect = engineName.toLowerCase(Locale.ROOT);
-                SQLViewRepresentation sqlViewRepresentation = icebergView.sqlFor(dialect);
+                // Preserve engine-based SQL selection for existing views. Only a missing/empty engine-name
+                // uses Doris as the preference; Iceberg falls back to the first SQL if it has no match.
+                String preferredDialect = engineName == null || engineName.isEmpty()
+                        ? "doris" : engineName.toLowerCase(Locale.ROOT);
+                SQLViewRepresentation sqlViewRepresentation = icebergView.sqlFor(preferredDialect);
                 if (sqlViewRepresentation == null) {
-                    throw new DorisConnectorException("Cannot get view text from iceberg view");
+                    throw new DorisConnectorException(String.format(
+                            "Cannot get SQL representation for Iceberg view '%s.%s'", dbName, viewName));
                 }
+                String dialect = sqlViewRepresentation.dialect().toLowerCase(Locale.ROOT);
                 List<ConnectorColumn> columns = parseSchema(icebergView.schema());
                 return new ConnectorViewDefinition(sqlViewRepresentation.sql(), dialect, columns);
             });
         } catch (Exception e) {
+            if (ExceptionUtils.getThrowableList(e).stream().anyMatch(NoSuchViewException.class::isInstance)) {
+                throw new ConnectorTableNotFoundException(dbName, viewName, e);
+            }
             throw new RuntimeException("Failed to load view definition, error message is: " + e.getMessage(), e);
         }
     }
@@ -662,7 +661,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             // ADD PARTITION KEY year(ts) then month(ts)) would raise "Multiple entries with same key" and fail
             // the query at plan time. listPartitions() emits its per-partition value tuple over the SAME
             // deduped column sequence, so the two stay index-aligned (the arity checkState in
-            // PluginDrivenMvccExternalTable.toListPartitionItem).
+            // PluginDrivenExternalTable.toListPartitionItem).
             Set<String> partitionColumns = new LinkedHashSet<>();
             for (PartitionField field : table.spec().fields()) {
                 Types.NestedField source = table.schema().findField(field.sourceId());
@@ -779,23 +778,27 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * first, so the statement's read metadata and scan planning resolve the same metadata generation;
      * on a scope miss the loader consults the cross-query {@link IcebergTableCache} when enabled (else a direct
      * remote load). The remote loader's exception propagates verbatim (the cache re-throws it unwrapped), so a
-     * caller's own {@code NoSuchTableException} degradation (the partition-view readers) still fires. Callers
+     * caller can preserve confirmed table absence for guarded engine cleanup. Callers
      * needing the auth scope wrap the call in {@code executeAuthenticated} (see {@link #loadTable}). NOT used by
      * the sys-table path ({@link #loadSysTable}), which builds its metadata view from this same scoped base.
      */
     private Table resolveTableForRead(ConnectorSession session, IcebergTableHandle handle) {
+        Table table;
         if (tableCache != null) {
-            return IcebergStatementScope.sharedBorrowedTable(session, handle.getDbName(), handle.getTableName(),
+            table = IcebergStatementScope.sharedBorrowedTable(session, handle.getDbName(), handle.getTableName(),
                     () -> tableCache.borrow(TableIdentifier.of(handle.getDbName(), handle.getTableName()),
                             () -> catalogOps.loadTable(handle.getDbName(), handle.getTableName())),
                     () -> catalogOps.loadTable(handle.getDbName(), handle.getTableName()));
+        } else {
+            table = resourceTracker == null
+                    ? IcebergStatementScope.sharedTable(session, handle.getDbName(), handle.getTableName(),
+                            () -> catalogOps.loadTable(handle.getDbName(), handle.getTableName()))
+                    : IcebergStatementScope.sharedTrackedTable(session, handle.getDbName(), handle.getTableName(),
+                            resourceTracker, () -> catalogOps.loadTable(handle.getDbName(), handle.getTableName()),
+                            value -> IcebergConnector.cachedTableCleanup(value, catalogProps.getFlavor()));
         }
-        return resourceTracker == null
-                ? IcebergStatementScope.sharedTable(session, handle.getDbName(), handle.getTableName(),
-                        () -> catalogOps.loadTable(handle.getDbName(), handle.getTableName()))
-                : IcebergStatementScope.sharedTrackedTable(session, handle.getDbName(), handle.getTableName(),
-                        resourceTracker, () -> catalogOps.loadTable(handle.getDbName(), handle.getTableName()),
-                        table -> IcebergConnector.cachedTableCleanup(table, catalogProps.getFlavor()));
+        IcebergEncryptionRead.check(table, catalogProps, context);
+        return IcebergSnapshotTableOperations.v4ReadTable(table);
     }
 
     /**
@@ -903,7 +906,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      *   <li>{@code rowCount > 0} gate: legacy data-table consumer is {@code rowCount > 0 ? rowCount : UNKNOWN},
      *       but the NEW consumer takes the value whenever {@code >= 0}, so a 0-row table would wrongly report 0.
      *       Collapsing {@code <= 0} to empty pins the "0 -> UNKNOWN" semantics here (matches paimon).</li>
-     *   <li>Any failure degrades to empty (best effort): a statistics miss must never break query planning.</li>
+     *   <li>Ordinary failures degrade to empty; confirmed table absence propagates for guarded engine cleanup.</li>
      * </ul>
      */
     @Override
@@ -916,6 +919,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         long rowCount;
         try {
             rowCount = computeRowCount(loadTable(session, iceHandle));
+        } catch (ConnectorTableNotFoundException missing) {
+            throw missing;
         } catch (Exception e) {
             LOG.warn("Failed to compute Iceberg row count for {}.{}",
                     iceHandle.getDbName(), iceHandle.getTableName(), e);
@@ -943,6 +948,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         long rowCount;
         try {
             rowCount = computeRowCount(loadTable(session, iceHandle).snapshot(snapshot.getSnapshotId()));
+        } catch (ConnectorTableNotFoundException missing) {
+            throw missing;
         } catch (Exception e) {
             LOG.warn("Failed to compute Iceberg row count at snapshot {} for {}.{}",
                     snapshot.getSnapshotId(), iceHandle.getDbName(), iceHandle.getTableName(), e);
@@ -1073,7 +1080,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     /**
      * Drops an iceberg namespace, mirroring legacy {@code IcebergMetadataOps.performDropDb}. With
-     * {@code force} the contained tables are dropped (purged) first so a non-empty namespace can be removed;
+     * {@code force} the contained tables are dropped first, respecting the REST catalog's purge option;
      * the namespace location is captured BEFORE the drop and its empty directory shell pruned afterwards
      * (HMS only). Existence / IF EXISTS is resolved upstream by {@code PluginDrivenExternalCatalog.dropDb}, so
      * {@code ifExists} is accepted for SPI parity but not re-checked here.
@@ -1091,8 +1098,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     location = isHmsCatalog()
                             ? catalogOps.loadNamespaceLocation(dbName) : Optional.empty();
                     if (force) {
+                        boolean purge = shouldPurgeOnDrop();
                         for (String table : catalogOps.listTableNames(dbName)) {
-                            catalogOps.dropTable(dbName, table, true);
+                            catalogOps.dropTable(dbName, table, purge);
                         }
                         // Cascade the views too, mirroring legacy IcebergMetadataOps.performDropDb: iceberg
                         // VIEWS live in their own namespace (listTableNames subtracts them), so without this the
@@ -1146,6 +1154,15 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         rejectReservedRowLineageColumns(request);
         validateSortOrder(request);
         Schema schema = IcebergSchemaBuilder.buildSchema(request.getColumns());
+        boolean spatial = false;
+        for (Types.NestedField field : schema.columns()) {
+            spatial |= IcebergSpatialSchemaValidator.containsSpatial(field.type());
+        }
+        if (spatial) {
+            IcebergSpatialSchemaValidator.validateTable(schema,
+                    IcebergSchemaBuilder.getEffectiveFormatVersion(request.getProperties(), properties),
+                    IcebergSchemaBuilder.getEffectiveFileFormatName(request.getProperties(), properties));
+        }
         PartitionSpec partitionSpec = IcebergSchemaBuilder.buildPartitionSpec(request.getPartitionSpec(), schema);
         SortOrder sortOrder = IcebergSchemaBuilder.buildSortOrder(request.getSortOrder(), schema);
         // Pass the catalog properties so a catalog-level table-default/override.format-version is respected
@@ -1305,8 +1322,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     /**
      * Drops an iceberg table, mirroring legacy {@code IcebergMetadataOps.performDropTable}: the table location
-     * is captured BEFORE the drop (HMS only), the table is dropped with {@code purge=true} (iceberg deletes the
-     * data + metadata files), then the empty directory shell is pruned. {@code PluginDrivenExternalCatalog}
+     * is captured BEFORE the drop (HMS only), then the table is dropped and the empty directory shell pruned.
+     * REST catalogs can opt out of purging the data and metadata files. {@code PluginDrivenExternalCatalog}
      * has already resolved the handle / IF EXISTS upstream.
      *
      * <p>This handles TABLES only: a DROP on an iceberg view is routed to {@link #dropView} by
@@ -1322,7 +1339,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 Optional<String> location = isHmsCatalog()
                         ? catalogOps.loadTableLocation(iceHandle.getDbName(), iceHandle.getTableName())
                         : Optional.empty();
-                catalogOps.dropTable(iceHandle.getDbName(), iceHandle.getTableName(), true);
+                catalogOps.dropTable(iceHandle.getDbName(), iceHandle.getTableName(), shouldPurgeOnDrop());
                 return location;
             });
         } catch (Exception e) {
@@ -1331,6 +1348,12 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         tableLocation.ifPresent(location ->
                 storage().cleanupEmptyManagedLocation(location, IcebergSchemaBuilder.tableLocationChildDirs()));
+    }
+
+    private boolean shouldPurgeOnDrop() {
+        // REST can unregister without deleting files; HadoopCatalog may delete its directory even with purge=false.
+        return !IcebergCatalogProperties.TYPE_REST.equals(catalogType())
+                || IcebergRestMetaStoreProperties.of(properties).isDropWithPurgeEnabled();
     }
 
     /**
@@ -1365,6 +1388,17 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
         try {
             executeAuthenticated(() -> {
+                if (IcebergSpatialSchemaValidator.containsFormatProperty(properties)) {
+                    // The preflight owns its load even when spatial format validation rejects it.
+                    catalogOps.withTable(iceHandle.getDbName(), iceHandle.getTableName(), table -> {
+                        if (IcebergSpatialSchemaValidator.containsSpatial(table.schema())) {
+                            IcebergSpatialSchemaValidator.validateTable(
+                                    getEffectiveFormatVersion(table, properties),
+                                    getEffectiveFileFormat(table, properties));
+                        }
+                        return null;
+                    });
+                }
                 catalogOps.setTableProperties(iceHandle.getDbName(), iceHandle.getTableName(), properties);
                 return null;
             });
@@ -1373,6 +1407,28 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     + iceHandle.getDbName() + "." + iceHandle.getTableName()
                     + ": " + ExceptionUtils.getRootCauseMessage(e), e);
         }
+    }
+
+    private static int getEffectiveFormatVersion(Table table, Map<String, String> properties) {
+        String version = properties.get(TableProperties.FORMAT_VERSION);
+        if (version == null) {
+            return getFormatVersion(table);
+        }
+        try {
+            return Integer.parseInt(version);
+        } catch (NumberFormatException ignored) {
+            return getFormatVersion(table);
+        }
+    }
+
+    private static String getEffectiveFileFormat(Table table, Map<String, String> properties) {
+        Map<String, String> effective = new HashMap<>(table.properties());
+        effective.putAll(properties);
+        String format = effective.get("write-format");
+        if (format == null) {
+            format = effective.get(TableProperties.DEFAULT_FILE_FORMAT);
+        }
+        return format == null ? IcebergWriterHelper.getFileFormat(table).name() : format;
     }
 
     // ========== Column evolution (B2) — mirror legacy IcebergMetadataOps add/drop/rename/modify/reorder ==========
@@ -1391,6 +1447,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         IcebergColumnChange change = toAddColumnChange(column);
         try {
             executeAuthenticated(() -> {
+                validateSpatialColumnChanges(iceHandle, Collections.singletonList(change));
                 catalogOps.addColumn(iceHandle.getDbName(), iceHandle.getTableName(), change, position);
                 return null;
             });
@@ -1412,6 +1469,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         try {
             executeAuthenticated(() -> {
+                validateSpatialColumnChanges(iceHandle, changes);
                 catalogOps.addColumns(iceHandle.getDbName(), iceHandle.getTableName(), changes);
                 return null;
             });
@@ -1492,6 +1550,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         boolean commentSpecified = column.isCommentSpecified();
         try {
             executeAuthenticated(() -> {
+                validateSpatialColumnChanges(iceHandle, Collections.singletonList(change));
                 catalogOps.modifyColumn(iceHandle.getDbName(), iceHandle.getTableName(), change,
                         nullableSpecified, commentSpecified, position);
                 return null;
@@ -1613,6 +1672,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 column.getComment(), null, column.isNullable());
         try {
             executeAuthenticated(() -> {
+                validateSpatialColumnChanges(iceHandle, Collections.singletonList(change));
                 catalogOps.addNestedColumn(iceHandle.getDbName(), iceHandle.getTableName(), path, change, position);
                 return null;
             });
@@ -1709,6 +1769,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         boolean commentSpecified = column.isCommentSpecified();
         try {
             executeAuthenticated(() -> {
+                validateSpatialColumnChanges(iceHandle, Collections.singletonList(change));
                 catalogOps.modifyNestedColumn(iceHandle.getDbName(), iceHandle.getTableName(), path, change,
                         nullableSpecified, commentSpecified, position);
                 return null;
@@ -1888,6 +1949,22 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 column.isNullable());
     }
 
+    /** Runs inside the caller's authentication scope; ordinary columns do not require an extra load. */
+    private void validateSpatialColumnChanges(IcebergTableHandle handle, List<IcebergColumnChange> changes) {
+        boolean spatial = false;
+        for (IcebergColumnChange change : changes) {
+            spatial |= IcebergSpatialSchemaValidator.containsSpatial(change.getType());
+            IcebergSpatialSchemaValidator.validateSpatialCrs(change.getType());
+        }
+        if (spatial) {
+            catalogOps.withTable(handle.getDbName(), handle.getTableName(), table -> {
+                IcebergSpatialSchemaValidator.validateTable(getFormatVersion(table),
+                        IcebergWriterHelper.getFileFormat(table).name());
+                return null;
+            });
+        }
+    }
+
     /** Rejects aggregated / auto-increment columns on iceberg, mirroring legacy {@code validateCommonColumnInfo}. */
     private static void validateCommonColumnInfo(ConnectorColumn column) {
         if (column.isAggregated()) {
@@ -2061,6 +2138,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 return;
         }
         Table table = loadTable(session, (IcebergTableHandle) handle);
+        IcebergWriterHelper.validateWriteFormat(table);
         String mode = table.properties().getOrDefault(modeProperty, defaultMode);
         if (RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode)) {
             throw new DorisConnectorException(String.format(
@@ -2134,7 +2212,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             // "must have format version 2 or higher for position deletes"); keep that behavior.
             return OptionalLong.empty();
         }
+        IcebergWriterHelper.validateWriteFormat(table);
         validateBoundWriteGeneration(table, boundWriteMetadataIdentity);
+        IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
         Expression deleteExpr = predicate.isPresent()
                 ? wholeFileDeleteExpression(table, session, predicate.get())
                 : Expressions.alwaysTrue();
@@ -2176,6 +2256,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // metadata delete (the row-level fallback then reports an exact affected-row count).
         Transaction transaction = IcebergConnectorTransaction.openTransaction(
                 table, context, null, false, boundWriteMetadataIdentity, refreshedSnapshotId);
+        IcebergSchemaUtils.validateNoUnknownForWrite(transaction.table().schema());
         DeleteFiles deleteFiles = transaction.newDelete().deleteFromRowFilter(deleteExpr);
         if (isCancelled.getAsBoolean()) {
             return OptionalLong.empty();
@@ -2477,20 +2558,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     // ========== Predicate pushdown ==========
 
     /**
-     * Iceberg accepts CAST-bearing predicates ({@code true}, the SPI default, stated here rather than
-     * inherited).
-     *
-     * <p>This is a conscious acceptance of the risk the SPI documents, not a claim of safety: the residual
-     * predicate is converted by {@code IcebergPredicateConverter} and handed to the {@code TableScan}, so it
-     * prunes manifests and data files AT THE SOURCE, and the engine has already unwrapped the CAST — a
-     * comparison whose literal iceberg binds differently than Doris coerced it can skip files that hold
-     * matching rows, which BE cannot recover. It stays {@code true} for parity with the legacy
-     * {@code IcebergScanNode}, which pushed the same converted predicate; no defect has been observed. A
-     * connector added later should default to {@code false} instead (see the SPI javadoc).</p>
+     * Keep CAST predicates in Doris: the neutral converter unwraps CASTs, so source-side pruning
+     * would compare the original column values instead of the cast results. For example, adjacent
+     * DECIMAL values can become equal after conversion to DOUBLE; comparing the uncast values can
+     * discard a file containing matching rows. Independent predicates without CAST remain pushable.
      */
     @Override
     public boolean supportsCastPredicatePushdown(ConnectorSession session) {
-        return true;
+        return false;
     }
 
     @Override
@@ -2500,6 +2575,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         try {
             return executeAuthenticated(() -> {
                 Table table = resolveTableForRead(session, iceHandle);
+                // Stable metadata does not attest current KMS authorization. Throwing rejects both result-cache
+                // admission and replay; an empty token would instead fall back to legacy freshness caching.
+                if (IcebergEncryptionRead.isEncrypted(table)) {
+                    throw new UnsupportedOperationException("Iceberg encryption [SQL_CACHE_UNAVAILABLE]");
+                }
                 String version = metadataVersion(table, iceHandle).orElseThrow(
                         () -> new UnsupportedOperationException("Iceberg SQL cache requires published table metadata"));
                 long updateMillis = iceHandle.getSnapshotId() < 0 ? 0
@@ -2599,21 +2679,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * form — iceberg does not declare {@code SUPPORTS_PARTITION_STATS}). Post-cutover this restores real rows
      * for partitioned tables (master rejected iceberg SHOW PARTITIONS outright, so the SPI default empty list
      * would otherwise return silently zero rows). The remote PARTITIONS scan runs inside the auth context; a
-     * concurrent drop yields an empty list.
+     * concurrent drop preserves confirmed table absence for guarded FE lookup repair.
      */
     @Override
     public List<String> listPartitionNames(ConnectorSession session, ConnectorTableHandle handle) {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
         try {
             return executeAuthenticated(() -> {
-                Table table;
-                try {
-                    table = resolveTableForRead(session, iceHandle);
-                } catch (NoSuchTableException e) {
-                    LOG.warn("Iceberg table not found while listing partitions: {}.{}",
-                            iceHandle.getDbName(), iceHandle.getTableName(), e);
-                    return Collections.<String>emptyList();
-                }
+                Table table = resolveTableForRead(session, iceHandle);
                 return IcebergPartitionUtils.listPartitionNames(table,
                         TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()), partitionCache);
             });
@@ -2661,7 +2734,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * {@code PluginDrivenExternalTable.getNameToPartitionItems} can populate {@code selectedPartitionNum}
      * (EXPLAIN {@code partition=N/M} + SQL-block-rule {@code partition_num} enforcement). Mirrors
      * {@link #listPartitionNames}: the remote PARTITIONS scan runs inside the auth context; a concurrent drop
-     * yields an empty list. The {@code filter} is ignored (iceberg planScan is predicate-driven; the reported
+     * propagates as typed table absence for guarded engine cleanup. The {@code filter} is ignored
+     * (iceberg planScan is predicate-driven; the reported
      * partition count is display/enforcement metadata only, never the read set). Unpartitioned tables map to
      * the SPI default empty list via {@link IcebergPartitionUtils#listPartitions}.
      */
@@ -2683,14 +2757,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 if (listPartitionsViewCache == null || filter.isPresent()) {
                     return listPartitionsUncached(session, iceHandle);
                 }
-                Table table;
-                try {
-                    table = resolveTableForRead(session, iceHandle);
-                } catch (NoSuchTableException e) {
-                    LOG.warn("Iceberg table not found while listing partitions: {}.{}",
-                            iceHandle.getDbName(), iceHandle.getTableName(), e);
-                    return Collections.<ConnectorPartitionInfo>emptyList();
-                }
+                Table table = resolveTableForRead(session, iceHandle);
                 ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
                         iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
                         table.spec().specId());
@@ -2706,20 +2773,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
 
     /**
      * Builds the derived partition-info list live (no cache-A layer): the same resolveTableForRead + remote
-     * PARTITIONS build the pre-cache code ran, including the concurrent-drop degrade (a {@code NoSuchTableException}
-     * yields an empty list). Extracted so it can serve as cache A's per-miss loader. MUST run inside
+     * PARTITIONS build the pre-cache code ran. Confirmed table absence must reach the caller's guarded cleanup.
+     * Extracted so it can serve as cache A's per-miss loader. MUST run inside
      * {@code context.executeAuthenticated} (the caller wraps it).
      */
     private List<ConnectorPartitionInfo> listPartitionsUncached(
             ConnectorSession session, IcebergTableHandle iceHandle) {
-        Table table;
-        try {
-            table = resolveTableForRead(session, iceHandle);
-        } catch (NoSuchTableException e) {
-            LOG.warn("Iceberg table not found while listing partitions: {}.{}",
-                    iceHandle.getDbName(), iceHandle.getTableName(), e);
-            return Collections.<ConnectorPartitionInfo>emptyList();
-        }
+        Table table = resolveTableForRead(session, iceHandle);
         return listPartitions(table, iceHandle);
     }
 
@@ -2813,6 +2873,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     }
 
     private IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(Table table) {
+        IcebergEncryptionRead.check(table, catalogProps, context);
         Snapshot current = table.currentSnapshot();
         ConnectorMvccPartitionView.Style emptyPartitionStyle = IcebergPartitionUtils.isValidRelatedTable(table)
                 ? ConnectorMvccPartitionView.Style.RANGE

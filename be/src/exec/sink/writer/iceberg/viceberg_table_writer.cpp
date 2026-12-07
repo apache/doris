@@ -61,6 +61,18 @@ Status VIcebergTableWriter::open(RuntimeState* state, RuntimeProfile* profile) {
 
     RETURN_IF_ERROR(validate_external_file_report_ack(state->query_options()));
 
+    // Every FE version sends both forms of the data location (see IcebergOutputLocation). A plan
+    // without the table's own form leaves no path to commit the files under: the commit used to
+    // record a relative path such as /p=1/xxx.parquet that no engine can open.
+    const auto& iceberg_sink = _t_sink.iceberg_table_sink;
+    if (iceberg_sink.output_path.empty() || iceberg_sink.original_output_path.empty()) {
+        return Status::InternalError(
+                "Iceberg table sink must carry output_path and original_output_path, got '{}' "
+                "and '{}'",
+                iceberg_sink.output_path, iceberg_sink.original_output_path);
+    }
+    _output_location.emplace(iceberg_sink.output_path, iceberg_sink.original_output_path);
+
     // Get target file size from query options
     // If value is 0 or not set, use config::iceberg_sink_max_file_size
     _target_file_size_bytes = config::iceberg_sink_max_file_size;
@@ -343,7 +355,17 @@ void VIcebergTableWriter::_init_static_partition_values() {
 
     // For full static mode, build complete partition value list
     if (_is_full_static_partition) {
-        _static_partition_value_list = _partition_column_static_values;
+        _static_partition_value_list.clear();
+        _static_partition_value_list.reserve(num_cols);
+        for (size_t i = 0; i < num_cols; ++i) {
+            // The textual placeholder for a static SQL NULL is also a valid STRING value.
+            if (iceberg_sink.static_partition_null_keys.contains(
+                        _iceberg_partition_columns[i].field().name())) {
+                _static_partition_value_list.emplace_back(std::nullopt);
+            } else {
+                _static_partition_value_list.emplace_back(_partition_column_static_values[i]);
+            }
+        }
     }
 }
 
@@ -797,17 +819,25 @@ std::string VIcebergTableWriter::_escape(const std::string& path) {
     return IcebergPartitionPath::escape(path);
 }
 
-std::vector<std::string> VIcebergTableWriter::_partition_values(
+std::vector<std::optional<std::string>> VIcebergTableWriter::_partition_values(
         const doris::iceberg::StructLike& data) {
-    std::vector<std::string> partition_values;
+    std::vector<std::optional<std::string>> partition_values;
     partition_values.reserve(_iceberg_partition_columns.size());
     for (size_t i = 0; i < _iceberg_partition_columns.size(); i++) {
         auto& iceberg_partition_column = _iceberg_partition_columns[i];
 
         // In hybrid mode, check if this column is statically specified
         if (_has_static_partition && _partition_column_is_static[i]) {
-            // Use static partition value
-            partition_values.emplace_back(_partition_column_static_values[i]);
+            // Static fields have empty placeholders in data; their NULL state comes from the sink.
+            if (_t_sink.iceberg_table_sink.static_partition_null_keys.contains(
+                        iceberg_partition_column.field().name())) {
+                partition_values.emplace_back(std::nullopt);
+            } else {
+                partition_values.emplace_back(_partition_column_static_values[i]);
+            }
+        } else if (!data.get(i).has_value()) {
+            // Preserve SQL NULL before human rendering can turn it into the literal "null".
+            partition_values.emplace_back(std::nullopt);
         } else {
             // Compute from data (dynamic partition)
             partition_values.emplace_back(
@@ -822,47 +852,29 @@ std::vector<std::string> VIcebergTableWriter::_partition_values(
 
 std::shared_ptr<IPartitionWriterBase> VIcebergTableWriter::_create_partition_writer(
         Block* transformed_block, int position, const std::string* file_name, int file_name_index) {
+    DORIS_CHECK(_output_location.has_value());
     auto& iceberg_table_sink = _t_sink.iceberg_table_sink;
-    std::vector<std::string> partition_values;
-    const std::string& output_path = iceberg_table_sink.output_path;
-    std::string write_path;
-    std::string original_write_path;
-    std::string target_path;
+    std::vector<std::optional<std::string>> partition_values;
+    // Relative to the data location, e.g. "year=2023/month=12"; empty when the file goes to the
+    // data location itself.
+    std::string partition_path;
 
     // Case 1: Full static partition - use pre-computed static partition path and values
     if (_is_full_static_partition) {
         partition_values = _static_partition_value_list;
-        if (!_static_partition_path.empty()) {
-            original_write_path = fmt::format("{}/{}", iceberg_table_sink.original_output_path,
-                                              _static_partition_path);
-            target_path = fmt::format("{}/{}", output_path, _static_partition_path);
-            write_path = fmt::format("{}/{}", output_path, _static_partition_path);
-        } else {
-            original_write_path = iceberg_table_sink.original_output_path;
-            target_path = output_path;
-            write_path = output_path;
-        }
+        partition_path = _static_partition_path;
     } else if (transformed_block != nullptr) {
         // Case 2: Dynamic partition or Hybrid mode (partial static + partial dynamic)
         // _partition_to_path and _partition_values already handle hybrid mode internally
         IcebergPartitionData partition_data = _get_partition_data(transformed_block, position);
-        std::string partition_path = _partition_to_path(partition_data);
+        partition_path = _partition_to_path(partition_data);
         partition_values = _partition_values(partition_data);
-        original_write_path =
-                fmt::format("{}/{}", iceberg_table_sink.original_output_path, partition_path);
-        target_path = fmt::format("{}/{}", output_path, partition_path);
-        write_path = fmt::format("{}/{}", output_path, partition_path);
-    } else {
-        // Case 3: Non-partitioned table
-        original_write_path = iceberg_table_sink.original_output_path;
-        target_path = output_path;
-        write_path = output_path;
     }
+    // Case 3: Non-partitioned table, written to the data location itself
 
     IPartitionWriterBase::WriteInfo write_info = {
-            .write_path = std::move(write_path),
-            .original_write_path = std::move(original_write_path),
-            .target_path = std::move(target_path),
+            .location = partition_path.empty() ? *_output_location
+                                               : _output_location->subdirectory(partition_path),
             .file_type = iceberg_table_sink.file_type,
             .broker_addresses = {}};
     if (iceberg_table_sink.__isset.broker_addresses) {

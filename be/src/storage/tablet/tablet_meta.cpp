@@ -39,6 +39,7 @@
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
 #include "common/config.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "storage/compaction/cumulative_compaction_changelog_policy.h"
@@ -324,6 +325,12 @@ void TabletMeta::init_column_from_tcolumn(uint32_t unique_id, const TColumn& tco
     column->set_precision(tcolumn.column_type.precision);
     column->set_frac(tcolumn.column_type.scale);
 
+    // Persist the producer's signature so later sessions reconstruct the same accumulator width.
+    if (tcolumn.__isset.agg_state_result_type) {
+        DataTypeFactory::instance()
+                .create_data_type(tcolumn.agg_state_result_type, false)
+                ->to_protobuf(column->mutable_agg_state_result_type());
+    }
     if (tcolumn.__isset.result_is_nullable) {
         column->set_result_is_nullable(tcolumn.result_is_nullable);
     }
@@ -397,6 +404,16 @@ void TabletMeta::init_column_from_tcolumn(uint32_t unique_id, const TColumn& tco
     if (tcolumn.column_type.__isset.variant_enable_doc_mode) {
         column->set_variant_enable_doc_mode(tcolumn.column_type.variant_enable_doc_mode);
     }
+    if (tcolumn.__isset.variant_serialize_type) {
+        switch (tcolumn.variant_serialize_type) {
+        case TVariantSerializeType::V1:
+            column->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V1);
+            break;
+        case TVariantSerializeType::V2:
+            column->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+            break;
+        }
+    }
     if (tcolumn.__isset.variant_doc_materialization_min_rows) {
         column->set_variant_doc_materialization_min_rows(
                 tcolumn.variant_doc_materialization_min_rows);
@@ -419,6 +436,7 @@ void TabletMeta::init_schema_from_thrift(const TTabletSchema& tablet_schema,
             schema_create_options.inverted_index_file_storage_format;
     uint32_t next_unique_id = schema_create_options.next_unique_id;
 
+    tablet_schema_pb->set_variant_escape_dots_in_keys(tablet_schema.variant_escape_dots_in_keys);
     tablet_schema_pb->set_num_short_key_columns(tablet_schema.short_key_column_count);
     tablet_schema_pb->set_num_rows_per_row_block(config::default_num_rows_per_column_file_block);
     tablet_schema_pb->set_sequence_col_idx(tablet_schema.sequence_col_idx);

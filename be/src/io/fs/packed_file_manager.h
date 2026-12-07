@@ -18,7 +18,6 @@
 #pragma once
 
 #include <butil/macros.h>
-#include <gen_cpp/cloud.pb.h>
 #include <glog/logging.h>
 
 #include <atomic>
@@ -39,6 +38,10 @@
 #include "io/fs/packed_slice_location.h"
 #include "io/fs/path.h"
 #include "util/slice.h"
+
+namespace doris::cloud {
+class PackedFileInfoPB;
+}
 
 namespace doris::io {
 
@@ -240,8 +243,13 @@ public:
     int64_t packed_file_total_count_for_test() const;
     int64_t packed_file_total_small_file_num_for_test() const;
     int64_t packed_file_total_size_bytes_for_test() const;
-    double packed_file_avg_small_file_num_for_test() const;
-    double packed_file_avg_file_size_for_test() const;
+    struct PackedFileMetricSamples {
+        int64_t small_file_sum;
+        int64_t small_file_sample_count;
+        int64_t size_sum;
+        int64_t size_sample_count;
+    };
+    PackedFileMetricSamples packed_file_metric_samples_for_test() const;
     void record_packed_file_metrics_for_test(const PackedFileContext* packed_file);
 
     // Test-only helpers to introspect/clear internal state
