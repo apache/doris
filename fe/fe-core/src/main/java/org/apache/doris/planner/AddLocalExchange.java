@@ -22,12 +22,18 @@ import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
+import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
 import org.apache.doris.nereids.trees.plans.distribute.worker.job.LocalShuffleBucketJoinAssignedJob;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.planner.LocalExchangeNode.RequireHash;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.system.Backend;
+
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -81,6 +87,7 @@ public class AddLocalExchange {
      *  (global=2, per-BE=1), causing pipeline task mismatch and deadlock. */
     public void addLocalExchange(FragmentIdMapping<DistributedPlan> distributedPlans,
             PlanTranslatorContext context) {
+        Supplier<Backend> singleWorker = Suppliers.memoize(() -> getSingleResultWorker(distributedPlans));
         for (DistributedPlan plan : distributedPlans.values()) {
             PipelineDistributedPlan pipePlan = (PipelineDistributedPlan) plan;
             long maxPerBeInstances = pipePlan.getInstanceJobs().stream()
@@ -93,8 +100,39 @@ public class AddLocalExchange {
             context.setCurrentFragmentBucketUpgradeEligible(
                     isBucketUpgradeEligible(pipePlan, maxPerBeInstances, context));
             PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
+            int blockParallelism = 0;
+            if (maxPerBeInstances == pipePlan.getInstanceJobs().size()
+                    && fragment.getPlanRoot() instanceof AggregationNode
+                    && context.getBlockAggregationInputRows(fragment.getPlanRoot().getId()) != null) {
+                Backend backend = singleWorker.get();
+                if (backend != null && backend.getPipelineExecutorSize() >= maxPerBeInstances) {
+                    blockParallelism = pipePlan.getInstanceJobs().size();
+                }
+            }
+            context.setBlockAggregationParallelism(blockParallelism);
             addLocalExchangeForFragment(fragment, context);
         }
+    }
+
+    private static Backend getSingleResultWorker(FragmentIdMapping<DistributedPlan> plans) {
+        if (!(plans.lastEntry().getValue().getFragmentJob().getFragment().getSink() instanceof ResultSink)) {
+            return null;
+        }
+        Backend backend = null;
+        for (DistributedPlan plan : plans.values()) {
+            for (AssignedJob job : ((PipelineDistributedPlan) plan).getInstanceJobs()) {
+                DistributedPlanWorker worker = job.getAssignedWorker();
+                if (!(worker instanceof BackendWorker)) {
+                    return null;
+                }
+                if (backend == null) {
+                    backend = ((BackendWorker) worker).getBackend();
+                } else if (worker.id() != backend.getId()) {
+                    return null;
+                }
+            }
+        }
+        return backend;
     }
 
     /**
@@ -162,10 +200,9 @@ public class AddLocalExchange {
      * capacity as unknown/uncapped rather than blocking the upgrade.
      */
     private static int resolveWorkerCores(
-            org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker worker) {
-        if (worker instanceof org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker) {
-            org.apache.doris.system.Backend backend =
-                    ((org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker) worker).getBackend();
+            DistributedPlanWorker worker) {
+        if (worker instanceof BackendWorker) {
+            Backend backend = ((BackendWorker) worker).getBackend();
             int size = backend.getPipelineExecutorSize();
             if (size <= 1) {
                 size = backend.getCputCores();

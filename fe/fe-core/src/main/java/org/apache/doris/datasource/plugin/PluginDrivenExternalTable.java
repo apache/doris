@@ -57,6 +57,7 @@ import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.TablePartitionValues;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
@@ -585,6 +586,32 @@ public class PluginDrivenExternalTable extends ExternalTable {
             return false;
         }
         return connector.getCapabilities().contains(capability) || tableCapabilities().contains(capability);
+    }
+
+    /** Reads only this statement's ordinary main-table pin; ANALYZE does not load metadata to tag its result. */
+    private Optional<PluginDrivenMvccSnapshot> getPinnedDataSnapshot() {
+        if (this instanceof PluginDrivenSysExternalTable) {
+            return Optional.empty();
+        }
+        return MvccUtil.getSnapshotFromContext(this, Optional.empty(), Optional.empty())
+                .filter(PluginDrivenMvccSnapshot.class::isInstance)
+                .map(PluginDrivenMvccSnapshot.class::cast);
+    }
+
+    /** A connector may identify statistics for its snapshot without opting this scan into block distribution. */
+    public Optional<String> getPinnedStatisticsVersion() {
+        return getPinnedDataSnapshot().map(PluginDrivenMvccSnapshot::getConnectorSnapshot)
+                .flatMap(ConnectorMvccSnapshot::getStatisticsVersion);
+    }
+
+    /** Only an already materialized per-table capability can opt the selected data scan into this cost rule. */
+    public Optional<ConnectorMvccSnapshot> getBlockAggregationSnapshot() {
+        return getPinnedDataSnapshot().filter(pin -> {
+            SchemaCacheValue schema = pin.getPinnedSchema();
+            return schema instanceof PluginDrivenSchemaCacheValue
+                    && ((PluginDrivenSchemaCacheValue) schema).getTableCapabilities()
+                            .contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION);
+        }).map(PluginDrivenMvccSnapshot::getConnectorSnapshot);
     }
 
     /** The connector-declared per-table capability set, from the cached schema; empty on any miss. */
