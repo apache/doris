@@ -517,3 +517,208 @@ TEST(MetaServerTest, InstanceWatcherEvictsDeletedInstance) {
                !resource_mgr->has_cached_version(instance_id);
     }));
 }
+
+TEST(MetaServerTest, InstanceWatcherEvictsPendingFirstPublication) {
+    class TrackingResourceManager : public cloud::ResourceManager {
+    public:
+        using cloud::ResourceManager::ResourceManager;
+
+        std::pair<MetaServiceCode, std::string> evict_deleted_instance(
+                const std::string& instance_id) override {
+            auto ret = cloud::ResourceManager::evict_deleted_instance(instance_id);
+            if (ret.first == MetaServiceCode::OK) {
+                std::lock_guard<std::mutex> l(evict_mu_);
+                evicted_ids_.insert(instance_id);
+                evict_cv_.notify_all();
+            }
+            return ret;
+        }
+
+        bool wait_for_eviction(const std::string& instance_id, int timeout_ms = 5000) {
+            std::unique_lock<std::mutex> l(evict_mu_);
+            return evict_cv_.wait_for(l, std::chrono::milliseconds(timeout_ms), [&]() {
+                return evicted_ids_.count(instance_id) > 0;
+            });
+        }
+
+    private:
+        std::mutex evict_mu_;
+        std::condition_variable evict_cv_;
+        std::unordered_set<std::string> evicted_ids_;
+    };
+
+    auto txn_kv = std::make_shared<cloud::MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+    auto resource_mgr = std::make_shared<TrackingResourceManager>(txn_kv);
+    ASSERT_EQ(resource_mgr->init(), 0);
+
+    const std::string instance_id = "watcher_pending_first_pub";
+    const std::string node_uid = "watcher_pending_first_pub_uid";
+    const std::string inst_key = cloud::instance_key({instance_id});
+
+    cloud::InstanceInfoPB instance_pb;
+    instance_pb.set_instance_id(instance_id);
+    instance_pb.set_status(cloud::InstanceInfoPB::DELETED);
+    instance_pb.set_multi_version_status(cloud::MultiVersionStatus::MULTI_VERSION_ENABLED);
+    auto* cluster = instance_pb.add_clusters();
+    cluster->set_cluster_id("cluster_pending");
+    cluster->set_cluster_name("cluster_pending_name");
+    cluster->set_type(cloud::ClusterPB::COMPUTE);
+    auto* node = cluster->add_nodes();
+    node->set_cloud_unique_id(node_uid);
+    node->set_ip("10.0.2.2");
+    node->set_host("10.0.2.2");
+    node->set_heartbeat_port(9050);
+
+    // Seed KV without bumping watch key so watcher has not observed instance_id yet.
+    {
+        std::unique_ptr<cloud::Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(inst_key, instance_pb.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    auto* sp = SyncPoint::get_instance();
+    sp->clear_all_call_backs();
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+
+    std::atomic<bool> reader_paused {false};
+    std::atomic<bool> release_reader {false};
+    std::atomic<bool> reader_done {false};
+    sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish", [&](auto&&) {
+        if (!reader_paused.exchange(true)) {
+            while (!release_reader.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    });
+
+    std::pair<MetaServiceCode, std::string> reader_ret {MetaServiceCode::OK, ""};
+    std::thread reader([&]() {
+        DORIS_CLOUD_DEFER {
+            reader_done.store(true);
+        };
+        reader_ret = resource_mgr->refresh_instance(instance_id);
+    });
+    DORIS_CLOUD_DEFER {
+        release_reader.store(true);
+        if (reader.joinable()) {
+            reader.join();
+        }
+    };
+
+    {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!reader_paused.load() && !reader_done.load() &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!reader_paused.load()) {
+            release_reader.store(true);
+            reader.join();
+            FAIL() << "first refresh did not pause, code=" << reader_ret.first
+                   << " msg=" << reader_ret.second;
+        }
+    }
+
+    auto watcher = std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, resource_mgr);
+    ASSERT_EQ(watcher->start(), 0);
+    DORIS_CLOUD_DEFER {
+        watcher->stop();
+    };
+
+    // Physically delete instance_id and bump watch key while the first publication is paused.
+    {
+        std::unique_ptr<cloud::Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->remove(inst_key);
+        txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    ASSERT_TRUE(resource_mgr->wait_for_eviction(instance_id, 5000));
+    EXPECT_TRUE(resource_mgr->has_cached_version(instance_id));
+
+    // Resume delayed first REFRESH: it must not publish cached state and must reclaim on exit.
+    release_reader.store(true);
+    reader.join();
+    ASSERT_EQ(reader_ret.first, MetaServiceCode::OK) << reader_ret.second;
+
+    std::vector<cloud::NodeInfo> nodes;
+    EXPECT_NE(resource_mgr->get_node(node_uid, &nodes), "");
+    EXPECT_FALSE(resource_mgr->is_version_read_enabled(instance_id));
+    EXPECT_FALSE(resource_mgr->has_cached_version(instance_id));
+}
+
+TEST(MetaServerTest, InstanceWatcherEvictsInitSeededDeletedInstance) {
+    auto txn_kv = std::make_shared<cloud::MemTxnKv>();
+    ASSERT_EQ(txn_kv->init(), 0);
+
+    const std::string instance_id = "watcher_init_seeded_inst";
+    const std::string node_uid = "watcher_init_seeded_uid";
+    const std::string inst_key = cloud::instance_key({instance_id});
+
+    cloud::InstanceInfoPB instance_pb;
+    instance_pb.set_instance_id(instance_id);
+    instance_pb.set_status(cloud::InstanceInfoPB::NORMAL);
+    instance_pb.set_multi_version_status(cloud::MultiVersionStatus::MULTI_VERSION_ENABLED);
+    auto* cluster = instance_pb.add_clusters();
+    cluster->set_cluster_id("cluster_init");
+    cluster->set_cluster_name("cluster_init_name");
+    cluster->set_type(cloud::ClusterPB::COMPUTE);
+    auto* node = cluster->add_nodes();
+    node->set_cloud_unique_id(node_uid);
+    node->set_ip("10.0.2.3");
+    node->set_host("10.0.2.3");
+    node->set_heartbeat_port(9050);
+
+    {
+        std::unique_ptr<cloud::Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->put(inst_key, instance_pb.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    auto resource_mgr = std::make_shared<cloud::ResourceManager>(txn_kv);
+    ASSERT_EQ(resource_mgr->init(), 0);
+
+    std::vector<cloud::NodeInfo> nodes;
+    ASSERT_EQ(resource_mgr->get_node(node_uid, &nodes), "");
+    ASSERT_EQ(nodes.size(), 1);
+    ASSERT_TRUE(resource_mgr->is_version_read_enabled(instance_id));
+    ASSERT_FALSE(resource_mgr->has_cached_version(instance_id));
+
+    // Remove the key before the watcher starts so its first scan never sees instance_id in KV.
+    {
+        std::unique_ptr<cloud::Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        txn->remove(inst_key);
+        txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+
+    auto watcher = std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, resource_mgr);
+    ASSERT_EQ(watcher->start(), 0);
+    DORIS_CLOUD_DEFER {
+        watcher->stop();
+    };
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        nodes.clear();
+        if (!resource_mgr->get_node(node_uid, &nodes).empty() &&
+            !resource_mgr->is_version_read_enabled(instance_id)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    nodes.clear();
+    EXPECT_NE(resource_mgr->get_node(node_uid, &nodes), "");
+    EXPECT_FALSE(resource_mgr->is_version_read_enabled(instance_id));
+    EXPECT_FALSE(resource_mgr->has_cached_version(instance_id));
+}

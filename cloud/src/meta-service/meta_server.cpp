@@ -372,9 +372,9 @@ TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
             disappeared_ids.insert(id);
         }
     }
-    for (auto& id : resource_manager_->get_active_version_instance_ids()) {
+    for (const auto& id : resource_manager_->get_cached_instance_ids()) {
         if (new_instance_kvs.find(id) == new_instance_kvs.end()) {
-            disappeared_ids.insert(std::move(id));
+            disappeared_ids.insert(id);
         }
     }
     for (const auto& id : disappeared_ids) {

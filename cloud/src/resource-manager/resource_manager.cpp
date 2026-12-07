@@ -1655,14 +1655,22 @@ void ResourceManager::evict_deleted_instance_with_version(const std::string& ins
     }
 }
 
-std::vector<std::string> ResourceManager::get_active_version_instance_ids() const {
+std::unordered_set<std::string> ResourceManager::get_cached_instance_ids() const {
     std::shared_lock l(mtx_);
-    std::vector<std::string> ids;
-    ids.reserve(instance_cache_version_.size());
-    for (const auto& [id, ver] : instance_cache_version_) {
-        if (ver.version >= 0 && !ver.deleted) {
-            ids.push_back(id);
-        }
+    std::unordered_set<std::string> ids;
+    ids.reserve(instance_cache_version_.size() + instance_multi_version_status_.size() +
+                instance_source_snapshot_info_.size());
+    for (const auto& [id, _] : instance_cache_version_) {
+        ids.insert(id);
+    }
+    for (const auto& [_, node] : node_info_) {
+        ids.insert(node.instance_id);
+    }
+    for (const auto& [id, _] : instance_multi_version_status_) {
+        ids.insert(id);
+    }
+    for (const auto& [id, _] : instance_source_snapshot_info_) {
+        ids.insert(id);
     }
     return ids;
 }

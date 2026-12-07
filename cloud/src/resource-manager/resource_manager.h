@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "meta-store/txn_kv.h"
@@ -294,9 +295,10 @@ public:
             const std::string& instance_id);
 
     /**
-     * Returns instance_ids that currently hold a non-deleted version watermark in memory.
+     * Returns all instance_ids currently tracked in cache (including startup-seeded entries and
+     * entries with in-flight publishers or pending deleted watermarks).
      */
-    std::vector<std::string> get_active_version_instance_ids() const;
+    std::unordered_set<std::string> get_cached_instance_ids() const;
 
     bool has_cached_version(const std::string& instance_id) const;
 

@@ -1818,6 +1818,109 @@ TEST(ResourceManagerTest, DeletedInstanceWatermarkReclaimedAfterInFlightPublishe
     nodes.clear();
     EXPECT_NE(resource_mgr->get_node("uid_reclaim_4_1", &nodes), "");
     EXPECT_FALSE(resource_mgr->has_cached_version(inst4));
+
+    // Case 5: Second physical deletion while an earlier deleted watermark still has in-flight
+    // publishers must stay discoverable via get_cached_instance_ids() and advance the deleted
+    // watermark so a second incarnation reader paused before publish is also rejected.
+    const std::string inst5 = "inst_reclaim_5";
+    put_and_publish(inst5, make_instance(inst5, "uid_reclaim_5_v1", "10.0.1.7"));
+    {
+        std::atomic<int> paused_count {0};
+        std::atomic<bool> release_all {false};
+        std::atomic<bool> r1_done {false};
+        std::atomic<bool> r2_done {false};
+        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
+                          [&](auto&&) {
+                              paused_count.fetch_add(1);
+                              while (!release_all.load()) {
+                                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                              }
+                          });
+        DORIS_CLOUD_DEFER {
+            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
+        };
+
+        auto wait_paused_count = [](const std::atomic<int>& count, int target,
+                                    const std::atomic<bool>& done) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (count.load() < target && !done.load() &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return count.load() >= target;
+        };
+
+        std::pair<MetaServiceCode, std::string> r1_ret {MetaServiceCode::OK, ""};
+        std::thread r1([&]() {
+            DORIS_CLOUD_DEFER {
+                r1_done.store(true);
+            };
+            r1_ret = resource_mgr->refresh_instance(inst5);
+        });
+        DORIS_CLOUD_DEFER {
+            release_all.store(true);
+            if (r1.joinable()) {
+                r1.join();
+            }
+        };
+
+        if (!wait_paused_count(paused_count, 1, r1_done)) {
+            release_all.store(true);
+            r1.join();
+            FAIL() << "r1 did not pause, code=" << r1_ret.first << " msg=" << r1_ret.second;
+        }
+
+        // First deletion leaves a deleted watermark pinned by r1.
+        remove_key(inst5);
+        ASSERT_EQ(resource_mgr->evict_deleted_instance(inst5).first, MetaServiceCode::OK);
+        EXPECT_EQ(resource_mgr->get_cached_instance_ids().count(inst5), 1);
+
+        // Recreate inst5 in KV (without publishing) and pause r2 holding the v2 snapshot.
+        {
+            InstanceInfoPB pb5_v2 = make_instance(inst5, "uid_reclaim_5_v2", "10.0.1.8");
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+            txn->put(instance_key({inst5}), pb5_v2.SerializeAsString());
+            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        }
+
+        std::pair<MetaServiceCode, std::string> r2_ret {MetaServiceCode::OK, ""};
+        std::thread r2([&]() {
+            DORIS_CLOUD_DEFER {
+                r2_done.store(true);
+            };
+            r2_ret = resource_mgr->refresh_instance(inst5);
+        });
+        DORIS_CLOUD_DEFER {
+            release_all.store(true);
+            if (r2.joinable()) {
+                r2.join();
+            }
+        };
+
+        if (!wait_paused_count(paused_count, 2, r2_done)) {
+            release_all.store(true);
+            r2.join();
+            FAIL() << "r2 did not pause, code=" << r2_ret.first << " msg=" << r2_ret.second;
+        }
+
+        // Second physical deletion must still discover inst5 and advance its deleted watermark.
+        remove_key(inst5);
+        ASSERT_EQ(resource_mgr->get_cached_instance_ids().count(inst5), 1);
+        ASSERT_EQ(resource_mgr->evict_deleted_instance(inst5).first, MetaServiceCode::OK);
+
+        release_all.store(true);
+        r2.join();
+        r1.join();
+        ASSERT_EQ(r1_ret.first, MetaServiceCode::OK) << r1_ret.second;
+        ASSERT_EQ(r2_ret.first, MetaServiceCode::OK) << r2_ret.second;
+    }
+
+    nodes.clear();
+    EXPECT_NE(resource_mgr->get_node("uid_reclaim_5_v1", &nodes), "");
+    nodes.clear();
+    EXPECT_NE(resource_mgr->get_node("uid_reclaim_5_v2", &nodes), "");
+    EXPECT_FALSE(resource_mgr->has_cached_version(inst5));
 }
 
 } // namespace doris::cloud
