@@ -616,7 +616,8 @@ Status Compaction::execute_merge(const std::vector<RowsetReaderSharedPtr>& input
                                         segment_range);
     }
 
-    _tablet->last_compaction_error_code.store(status.code());
+    _tablet->last_compaction_status.update_if(status,
+                                              [](const Status&, const Status&) { return true; });
     return status;
 }
 

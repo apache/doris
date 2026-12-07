@@ -485,9 +485,9 @@ public:
     std::vector<CompactionSampleInfo> cumu_sample_infos;
     std::vector<CompactionSampleInfo> base_sample_infos;
     std::vector<CompactionSampleInfo> full_sample_infos;
-    // Base and cumulative compactions run concurrently. Only the latest error code is
-    // needed for memory sizing; a successful merge must clear a previous memory error.
-    std::atomic<int> last_compaction_error_code {ErrorCode::OK};
+    // Base and cumulative compactions run concurrently. Keep the latest merge result;
+    // a successful merge must clear a previous memory error.
+    AtomicStatus last_compaction_status;
 
     std::mutex& get_sample_info_lock(ReaderType reader_type) {
         switch (reader_type) {
