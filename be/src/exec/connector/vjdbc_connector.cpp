@@ -122,8 +122,11 @@ Status JdbcConnector::open(RuntimeState* state, bool read) {
     Jni::LocalStringBufferGuard executor_name_str;
     RETURN_IF_ERROR(executor_name.get_string_chars(env, &executor_name_str));
 
-    RETURN_IF_ERROR(
-            Jni::Util::get_jni_scanner_class(env, executor_name_str.get(), &_executor_clazz));
+    RETURN_IF_ERROR(Jni::Util::get_jni_scanner_class(
+            env,
+            state == nullptr ? "org/apache/doris/jdbc/JdbcConnectionTester"
+                             : executor_name_str.get(),
+            &_executor_clazz));
 
 #undef GET_BASIC_JAVA_CLAZZ
     RETURN_IF_ERROR(_register_func_id(env));
