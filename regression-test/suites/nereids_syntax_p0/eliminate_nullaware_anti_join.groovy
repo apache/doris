@@ -60,7 +60,9 @@ suite("eliminate_nullaware_anti_join") {
 
     explain {
         sql("select * from eliminate_nullaware_anti_join_A where eliminate_nullaware_anti_join_A.a not in (select b from eliminate_nullaware_anti_join_B);")
-        contains "LEFT ANTI JOIN"
+        containsAny "LEFT ANTI JOIN"
+        containsAny "RIGHT ANTI JOIN"
+        notContains "NULL AWARE LEFT ANTI JOIN"
     }
 
     explain {
@@ -82,7 +84,8 @@ suite("eliminate_nullaware_anti_join") {
                 group by b having count(*) > 1
             )
         """
-        contains "LEFT ANTI JOIN"
+        containsAny "LEFT ANTI JOIN"
+        containsAny "RIGHT ANTI JOIN"
         notContains "NULL AWARE LEFT ANTI JOIN"
     }
 

@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -38,6 +39,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -89,6 +91,13 @@ class EliminateNullAwareLeftAntiJoinTest extends TestWithFeService implements Me
         LogicalOlapScan right = scan("build_nullable");
         List<Expression> hash = ImmutableList.of(new EqualTo(left.getOutput().get(0), right.getOutput().get(0)));
         Assertions.assertEquals(JoinType.NULL_AWARE_LEFT_ANTI_JOIN, rewrite(antiJoin(left, right, hash)).getJoinType());
+
+        Plan nullBuild = new LogicalProject<>(ImmutableList.of(new Alias(new NullLiteral(IntegerType.INSTANCE), "k")),
+                right);
+        Slot nullKey = nullBuild.getOutput().get(0);
+        Assertions.assertTrue(nullBuild.getLogicalProperties().getTrait().isUniform(nullKey));
+        Assertions.assertEquals(JoinType.NULL_AWARE_LEFT_ANTI_JOIN, rewrite(antiJoin(left, nullBuild,
+                ImmutableList.of(new EqualTo(left.getOutput().get(0), nullKey)))).getJoinType());
 
         Plan nonNullBuild = filterKey(right, 0, 2);
         Assertions.assertEquals(JoinType.LEFT_ANTI_JOIN, rewrite(antiJoin(left, nonNullBuild, hash)).getJoinType());
