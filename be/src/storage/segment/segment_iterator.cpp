@@ -3003,10 +3003,10 @@ uint16_t SegmentIterator::_evaluate_dense_short_circuit_predicate(uint16_t* sel_
                                                                   uint16_t selected_size) {
     SCOPED_RAW_TIMER(&_opts.stats->short_cond_ns);
     uint16_t original_size = selected_size;
-    for (auto predicate : _dense_short_circuit_predicates) {
+    // Runtime-filter sampling is handled by the first-read predicates.
+    for (const auto& predicate : _dense_short_circuit_predicates) {
         if (selected_size == 0) {
-            predicate->advance_selectivity_judge_counter();
-            continue;
+            break;
         }
         auto column_id = predicate->column_id();
         auto& short_cir_column = _current_columns[column_id];
@@ -3403,28 +3403,20 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
                                                         &_current_columns, false, true));
             }
 
-            if (!_dense_short_circuit_predicates.empty()) {
-                if (_selected_size > 0) {
-                    _convert_dict_code_for_predicate_if_necessary(_dense_short_circuit_predicates);
-                    // The dense columns are indexed by batch-local positions, not by the original
-                    // row positions. Evaluate with an identity selector, then map the surviving
-                    // dense positions back to the original row positions so downstream expression,
-                    // output and limit handling keep using _sel_rowid_idx.
-                    _short_circuit_sel_idx.resize(_selected_size);
-                    for (uint16_t i = 0; i < _selected_size; ++i) {
-                        _short_circuit_sel_idx[i] = i;
-                    }
-                    uint16_t dense_selected = _evaluate_dense_short_circuit_predicate(
-                            _short_circuit_sel_idx.data(), _selected_size);
-                    for (uint16_t i = 0; i < dense_selected; ++i) {
-                        _sel_rowid_idx[i] = _sel_rowid_idx[_short_circuit_sel_idx[i]];
-                    }
-                    _selected_size = dense_selected;
-                } else {
-                    // Keep advancing the deferred runtime-filter sampling window on empty
-                    // batches, without reading columns or evaluating row values.
-                    _evaluate_dense_short_circuit_predicate(nullptr, 0);
+            if (_selected_size > 0 && !_dense_short_circuit_predicates.empty()) {
+                _convert_dict_code_for_predicate_if_necessary(_dense_short_circuit_predicates);
+                // Evaluate with an identity selector over the dense columns. Map survivors
+                // back to the original batch positions for expressions, output and LIMIT.
+                _short_circuit_sel_idx.resize(_selected_size);
+                for (uint16_t i = 0; i < _selected_size; ++i) {
+                    _short_circuit_sel_idx[i] = i;
                 }
+                const uint16_t dense_selected = _evaluate_dense_short_circuit_predicate(
+                        _short_circuit_sel_idx.data(), _selected_size);
+                for (uint16_t i = 0; i < dense_selected; ++i) {
+                    _sel_rowid_idx[i] = _sel_rowid_idx[_short_circuit_sel_idx[i]];
+                }
+                _selected_size = dense_selected;
             }
 
             // step 3: evaluate delete condition after every short-circuit predicate has

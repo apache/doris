@@ -772,13 +772,42 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, EmptyBatchAdvancesRuntimeFil
             RuntimeFilterSelectivity());
     rf_pred->_rf_selectivity.set_sampling_frequency(3);
 
-    options.column_predicates = {vec_pred, rf_pred};
+    auto deferred_pred = NullPredicate::create_shared(2, "c2", false, TYPE_INT);
+    options.column_predicates = {vec_pred, rf_pred, deferred_pred};
     ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
 
     auto block = _schema->create_read_block();
     ASSERT_TRUE(_reader->next_batch(&block).ok());
     ASSERT_EQ(block.rows(), 0);
     EXPECT_EQ(rf_pred->_rf_selectivity._judge_counter, 1);
+    const auto& scan = assert_cast<const SegmentIterator&>(*_reader);
+    EXPECT_EQ(scan._dense_short_circuit_predicates,
+              (std::vector<std::shared_ptr<ColumnPredicate>> {deferred_pred}));
+}
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseShortCircuitStopsAtEmptySelection) {
+    StorageReadOptions options(_stats);
+    options.runtime_state = &_state;
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    options.block_row_max = kDenseSelectorBlockRows;
+
+    auto is_null = NullPredicate::create_shared(1, "c1", true, TYPE_INT);
+    auto is_not_null = NullPredicate::create_shared(2, "c2", false, TYPE_INT);
+    options.column_predicates = {
+            ComparisonPredicateBase<TYPE_INT, PredicateType::GT>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(0)),
+            ComparisonPredicateBase<TYPE_INT, PredicateType::LT>::create_shared(
+                    0, "c0", Field::create_field<TYPE_INT>(8)),
+            is_null, is_not_null};
+    ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+
+    auto block = _schema->create_read_block();
+    ASSERT_TRUE(_reader->next_batch(&block).ok());
+    EXPECT_EQ(block.rows(), 0);
+    // IDs 1–7 all have a non-NULL c1, so the first deferred predicate exhausts the selector.
+    EXPECT_EQ(is_null->_predicate_input_rows_counter->value(), 7);
+    EXPECT_EQ(is_not_null->_predicate_input_rows_counter->value(), 0);
+    EXPECT_EQ(_stats.rows_short_circuit_cond_filtered, 7);
 }
 
 TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DeferredVariantArraySkipsEmptyItemRange) {
