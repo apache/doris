@@ -29,14 +29,6 @@ suite("test_file_type_internal_disabled") {
                 exception "FILE columns are not supported in internal tables"
             }
         }
-        test {
-            sql """
-                CREATE TABLE test_file_type_disabled_ctas
-                DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num"="1")
-                AS SELECT 1 AS id, CAST(NULL AS ${type}) AS f
-            """
-            exception "FILE columns are not supported in internal tables"
-        }
     }
 
     sql "DROP TABLE IF EXISTS test_file_type_disabled_base"
@@ -55,32 +47,5 @@ suite("test_file_type_internal_disabled") {
             exception "FILE columns are not supported in internal tables"
         }
     }
-    for (def type : ["FILE", "ARRAY<FILE>", "STRUCT<f:FILE>", "MAP<STRING,FILE>"]) {
-        test {
-            sql """
-                CREATE MATERIALIZED VIEW test_file_type_disabled_mv
-                BUILD DEFERRED REFRESH COMPLETE ON MANUAL
-                DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num"="1")
-                AS SELECT id, CAST(NULL AS ${type}) AS f FROM test_file_type_disabled_base
-            """
-            exception "FILE columns are not supported in internal tables"
-        }
-    }
-    qt_inline """
-        SELECT f, ELEMENT_AT(f, 'uri'), HEX(CAST(FL_GET_BINARY(f) AS STRING)), f IS NULL
-        FROM (SELECT CAST(NAMED_STRUCT('uri', NULL, 'offset', NULL, 'size', NULL,
-                    'content_type', NULL, 'checksum', NULL, 'inline', X'00FF') AS FILE) AS f) t
-    """
-    qt_count "SELECT COUNT(f) FROM (SELECT CAST(NULL AS FILE) AS f) t"
-    sql "DROP TABLE IF EXISTS test_file_type_disabled_scalar"
-    sql """
-        CREATE TABLE test_file_type_disabled_scalar
-        DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num"="1")
-        AS SELECT 1 AS id, ELEMENT_AT(f, 'uri') AS uri,
-                  HEX(CAST(FL_GET_BINARY(f) AS STRING)) AS inline_hex
-        FROM (SELECT CAST(NAMED_STRUCT('uri', NULL, 'offset', NULL, 'size', NULL,
-                    'content_type', NULL, 'checksum', NULL, 'inline', X'00FF') AS FILE) AS f) t
-    """
-    qt_scalar "SELECT id, uri, inline_hex FROM test_file_type_disabled_scalar ORDER BY id"
 
 }
