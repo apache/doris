@@ -404,12 +404,17 @@ public:
         _inverted_index_query_cache = std::unique_ptr<segment_v2::InvertedIndexQueryCache>(
                 InvertedIndexQueryCache::create_global_cache(inverted_index_cache_limit, 1));
 
-        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(
-                _inverted_index_searcher_cache.get());
-        ExecEnv::GetInstance()->_inverted_index_query_cache = _inverted_index_query_cache.get();
+        auto* exec_env = ExecEnv::GetInstance();
+        exec_env->set_inverted_index_searcher_cache(_inverted_index_searcher_cache.get());
+        exec_env->set_inverted_index_query_cache(_inverted_index_query_cache.get());
     }
 
     void TearDown() override {
+        // Later tests can look up both caches through ExecEnv. Restore the
+        // previous pointers before this fixture frees the installed caches.
+        auto* exec_env = ExecEnv::GetInstance();
+        exec_env->set_inverted_index_query_cache(_previous_query_cache);
+        exec_env->set_inverted_index_searcher_cache(_previous_searcher_cache);
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
     }
 
@@ -1070,6 +1075,10 @@ public:
 private:
     std::string _current_dir;
     std::string _absolute_dir;
+    InvertedIndexSearcherCache* const _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
+    InvertedIndexQueryCache* const _previous_query_cache =
+            ExecEnv::GetInstance()->get_inverted_index_query_cache();
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
     std::unique_ptr<InvertedIndexQueryCache> _inverted_index_query_cache;
 };

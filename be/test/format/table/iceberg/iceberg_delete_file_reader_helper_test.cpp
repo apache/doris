@@ -45,6 +45,7 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"

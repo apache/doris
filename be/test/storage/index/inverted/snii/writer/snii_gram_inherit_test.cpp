@@ -74,7 +74,7 @@ struct InheritedPatternResult {
     bool has_exact_result = false;
 };
 
-class SniiGramInheritTest : public testing::Test {
+class SniiGramInheritTest : public ::testing::Test {
 protected:
     void SetUp() override {
         auto* exec_env = ExecEnv::GetInstance();

@@ -545,6 +545,16 @@ public final class PaimonScanParams {
         return pinned;
     }
 
+    static Optional<Long> boundSchemaId(Map<String, String> options) {
+        return Optional.ofNullable(options.get(BOUND_SCHEMA_ID)).map(Long::parseLong);
+    }
+
+    static Map<String, String> pinSearchSchema(Map<String, String> options, long schemaId) {
+        Map<String, String> pinned = new HashMap<>(options);
+        pinned.put(PRESERVE_BOUND_SCHEMA, Boolean.TRUE.toString());
+        return withBoundSchema(pinned, schemaId);
+    }
+
     public static Map<String, String> withBoundSchema(Map<String, String> options, long schemaId) {
         Map<String, String> bound = new HashMap<>(options);
         if (schemaId >= 0 && preservesBoundSchema(options)) {
