@@ -83,7 +83,8 @@ public class HeartbeatMgrTest {
         GenericPool<FrontendService.Client> originalPool = ClientPool.frontendHeartbeatPool;
         ClientPool.frontendHeartbeatPool = mockPool;
         try {
-            TFrontendPingFrontendRequest normalRequest = new TFrontendPingFrontendRequest(12345, "abcd");
+            TFrontendPingFrontendRequest normalRequest = new TFrontendPingFrontendRequest(12345, "abcd")
+                    .setExpectedNodeName("test").setExpectedEditLogPort(9010);
             TFrontendPingFrontendResult normalResult = new TFrontendPingFrontendResult();
             normalResult.setStatus(TFrontendPingFrontendStatusCode.OK);
             normalResult.setMsg("success");
@@ -93,7 +94,8 @@ public class HeartbeatMgrTest {
             normalResult.setArrowFlightSqlPort(9141);
             normalResult.setVersion("test");
 
-            TFrontendPingFrontendRequest badRequest = new TFrontendPingFrontendRequest(12345, "abcde");
+            TFrontendPingFrontendRequest badRequest = new TFrontendPingFrontendRequest(12345, "abcde")
+                    .setExpectedNodeName("test2").setExpectedEditLogPort(9010);
             TFrontendPingFrontendResult badResult = new TFrontendPingFrontendResult();
             badResult.setStatus(TFrontendPingFrontendStatusCode.FAILED);
             badResult.setMsg("not ready");

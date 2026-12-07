@@ -343,6 +343,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
     private static Map<String, Expression> evalOnBE(Map<String, Map<String, TExpr>> paramMap,
             Map<String, Expression> constMap, ConnectContext context) {
         Map<String, Expression> resultMap = new HashMap<>();
+        Future<PConstantExprResult> future = null;
         try {
             List<Long> backendIds = Env.getCurrentSystemInfo().getAllBackendByCurrentCluster(true);
             if (backendIds.isEmpty()) {
@@ -375,7 +376,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             tParams.setQueryId(context.queryId());
             tParams.setIsNereids(true);
 
-            Future<PConstantExprResult> future = BackendServiceProxy.getInstance().foldConstantExpr(brpcAddress,
+            future = BackendServiceProxy.getInstance().foldConstantExpr(brpcAddress,
                     tParams);
             long beFoldStartTime = 0L;
             if (context.getSessionVariable().enableProfile()) {
@@ -419,6 +420,11 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
         } catch (Exception e) {
             LOG.warn("query {} failed to get const expr value from be: {}",
                     DebugUtil.printId(context.queryId()), e.getMessage());
+        } finally {
+            // Falling back must detach executable work still waiting for authority.
+            if (future != null) {
+                future.cancel(true);
+            }
         }
         return resultMap;
     }

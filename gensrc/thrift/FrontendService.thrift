@@ -850,6 +850,8 @@ struct TFrontendPingFrontendRequest {
    1: required i32 clusterId
    2: required string token
    3: optional string deployMode
+   4: optional string expected_node_name
+   5: optional i32 expected_edit_log_port
 }
 
 struct TCloudVersionInfo {
@@ -900,6 +902,27 @@ struct TFrontendPingFrontendResult {
     9: optional i64 processUUID
     10: optional i32 arrowFlightSqlPort
     11: optional string localResourceGroup
+    12: optional string rpc_public_key
+    13: optional string node_name
+    14: optional i32 edit_log_port
+}
+
+// Membership is created by DDL first. Registration verifies the member's actual RPC endpoint.
+struct TFrontendRpcRegistrationRequest {
+    1: optional i32 cluster_id
+    2: optional string token
+    3: optional string node_name
+    4: optional string host
+    5: optional i32 edit_log_port
+    6: optional i32 rpc_port
+    7: optional string public_key
+    8: optional i64 backend_id
+    9: optional i32 timeout_ms
+}
+
+struct TFrontendRpcRegistrationResult {
+    1: optional Status.TStatus status
+    2: optional Types.TNetworkAddress master_address
 }
 
 struct TPropertyVal {
@@ -1615,6 +1638,7 @@ struct TGetBackendMetaResult {
     1: required Status.TStatus status
     2: optional list<Types.TBackend> backends
     3: optional Types.TNetworkAddress master_address
+    4: optional Types.TClusterId cluster_id
 }
 
 struct TColumnInfo {
@@ -2085,6 +2109,7 @@ service FrontendService {
     TFrontendReportAliveSessionResult getAliveSessions(1: TFrontendReportAliveSessionRequest request)
 
     TFrontendPingFrontendResult ping(1: TFrontendPingFrontendRequest request)
+    TFrontendRpcRegistrationResult registerFrontendRpcIdentity(1: TFrontendRpcRegistrationRequest request)
 
     Status.TStatus syncCloudVersion(1: TFrontendSyncCloudVersionRequest request)
 

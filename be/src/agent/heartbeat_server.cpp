@@ -125,6 +125,23 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
 Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     std::lock_guard<std::mutex> lk(_hb_mtx);
 
+    // Validate credentials before the ordering fence or any receiver identity mutation.
+    if (_cluster_info->cluster_id != -1 && _cluster_info->cluster_id != master_info.cluster_id) {
+        return Status::InternalError("invalid cluster id");
+    }
+    if (master_info.__isset.token && !_cluster_info->token.empty() &&
+        _cluster_info->token != master_info.token) {
+        return Status::InternalError("invalid token");
+    }
+    const int64_t version =
+            master_info.__isset.rpc_authority_version ? master_info.rpc_authority_version : 0;
+    // Capture ordering, not response arrival, defines authority. Keep healthy delayed
+    // heartbeats successful while discarding all their stale state, even at the same address.
+    if (master_info.epoch < _fe_epoch ||
+        (master_info.epoch == _rpc_authority_epoch && version < _rpc_authority_version)) {
+        return Status::OK();
+    }
+
     // Check cluster id
     if (_cluster_info->cluster_id == -1) {
         LOG(INFO) << "get first heartbeat. update cluster id";
@@ -201,6 +218,54 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         }
     }
 
+    if (master_info.__isset.meta_service_endpoint != config::is_cloud_mode()) {
+        LOG(WARNING) << "Detected mismatch in cloud mode configuration between FE and BE. "
+                     << "FE cloud mode: "
+                     << (master_info.__isset.meta_service_endpoint ? "true" : "false")
+                     << ", BE cloud mode: " << (config::is_cloud_mode() ? "true" : "false")
+                     << ". If fe is earlier than version 3.0.2, the message can be ignored.";
+    }
+
+    if (master_info.__isset.meta_service_endpoint) {
+        if (config::meta_service_endpoint.empty() && !master_info.meta_service_endpoint.empty()) {
+            auto st = config::set_config("meta_service_endpoint", master_info.meta_service_endpoint,
+                                         true);
+            LOG(INFO) << "set config meta_service_endpoint " << master_info.meta_service_endpoint
+                      << " " << st;
+        }
+
+        if (master_info.meta_service_endpoint != config::meta_service_endpoint) {
+            LOG(WARNING) << "Detected mismatch in meta_service_endpoint configuration between FE "
+                            "and BE. "
+                         << "FE meta_service_endpoint: " << master_info.meta_service_endpoint
+                         << ", BE meta_service_endpoint: " << config::meta_service_endpoint;
+            std::vector<std::string> old_endpoints =
+                    doris::split(config::meta_service_endpoint, ",");
+            std::vector<std::string> new_endpoints =
+                    doris::split(master_info.meta_service_endpoint, ",");
+            auto has_intersection = false;
+            for (auto endpoint : new_endpoints) {
+                if (std::ranges::find(old_endpoints, endpoint) != old_endpoints.end()) {
+                    has_intersection = true;
+                }
+            }
+            if (has_intersection) {
+                auto st = config::set_config("meta_service_endpoint",
+                                             master_info.meta_service_endpoint, true);
+                LOG(INFO) << "change config meta_service_endpoint to "
+                          << master_info.meta_service_endpoint << " " << st;
+            }
+            if (!has_intersection && config::enable_meta_service_endpoint_consistency_check) {
+                return Status::InvalidArgument<false>(
+                        "fe and be do not work in same mode or meta_service_endpoint mismatch,"
+                        "fe meta_service_endpoint: {}, be meta_service_endpoint: {}",
+                        master_info.meta_service_endpoint, config::meta_service_endpoint);
+            }
+        }
+    }
+
+    // Commit leadership only after every rejecting mode/endpoint validation. Otherwise a
+    // failed new epoch could suppress subsequent heartbeats or lose its first report trigger.
     bool need_report = false;
     if (_cluster_info->master_fe_addr.hostname != master_info.network_address.hostname ||
         _cluster_info->master_fe_addr.port != master_info.network_address.port) {
@@ -251,62 +316,6 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         _cluster_info->backend_id = master_info.backend_id;
         BackendOptions::set_backend_id(master_info.backend_id);
     }
-    if (master_info.__isset.frontend_infos) {
-        ExecEnv::GetInstance()->update_frontends(master_info.frontend_infos);
-    } else {
-        LOG_EVERY_N(WARNING, 2) << fmt::format(
-                "Heartbeat from {}:{} does not have frontend_infos, this may because we are "
-                "upgrading cluster",
-                master_info.network_address.hostname, master_info.network_address.port);
-    }
-
-    if (master_info.__isset.meta_service_endpoint != config::is_cloud_mode()) {
-        LOG(WARNING) << "Detected mismatch in cloud mode configuration between FE and BE. "
-                     << "FE cloud mode: "
-                     << (master_info.__isset.meta_service_endpoint ? "true" : "false")
-                     << ", BE cloud mode: " << (config::is_cloud_mode() ? "true" : "false")
-                     << ". If fe is earlier than version 3.0.2, the message can be ignored.";
-    }
-
-    if (master_info.__isset.meta_service_endpoint) {
-        if (config::meta_service_endpoint.empty() && !master_info.meta_service_endpoint.empty()) {
-            auto st = config::set_config("meta_service_endpoint", master_info.meta_service_endpoint,
-                                         true);
-            LOG(INFO) << "set config meta_service_endpoint " << master_info.meta_service_endpoint
-                      << " " << st;
-        }
-
-        if (master_info.meta_service_endpoint != config::meta_service_endpoint) {
-            LOG(WARNING) << "Detected mismatch in meta_service_endpoint configuration between FE "
-                            "and BE. "
-                         << "FE meta_service_endpoint: " << master_info.meta_service_endpoint
-                         << ", BE meta_service_endpoint: " << config::meta_service_endpoint;
-            std::vector<std::string> old_endpoints =
-                    doris::split(config::meta_service_endpoint, ",");
-            std::vector<std::string> new_endpoints =
-                    doris::split(master_info.meta_service_endpoint, ",");
-            auto has_intersection = false;
-            for (auto endpoint : new_endpoints) {
-                if (std::find(old_endpoints.begin(), old_endpoints.end(), endpoint) !=
-                    old_endpoints.end()) {
-                    has_intersection = true;
-                }
-            }
-            if (has_intersection) {
-                auto st = config::set_config("meta_service_endpoint",
-                                             master_info.meta_service_endpoint, true);
-                LOG(INFO) << "change config meta_service_endpoint to "
-                          << master_info.meta_service_endpoint << " " << st;
-            }
-            if (!has_intersection && config::enable_meta_service_endpoint_consistency_check) {
-                return Status::InvalidArgument<false>(
-                        "fe and be do not work in same mode or meta_service_endpoint mismatch,"
-                        "fe meta_service_endpoint: {}, be meta_service_endpoint: {}",
-                        master_info.meta_service_endpoint, config::meta_service_endpoint);
-            }
-        }
-    }
-
     if (master_info.__isset.cloud_unique_id &&
         config::cloud_unique_id != master_info.cloud_unique_id &&
         config::enable_use_cloud_unique_id_from_fe) {
@@ -353,6 +362,20 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         _engine.notify_listeners();
     }
 
+    if (master_info.__isset.frontend_infos) {
+        ExecEnv::GetInstance()->update_frontends(
+                master_info.frontend_infos,
+                master_info.__isset.backend_id ? master_info.backend_id : 0,
+                master_info.cluster_id);
+    } else {
+        LOG_EVERY_N(WARNING, 2) << fmt::format(
+                "Heartbeat from {}:{} does not have frontend_infos, this may because we are "
+                "upgrading cluster",
+                master_info.network_address.hostname, master_info.network_address.port);
+    }
+
+    _rpc_authority_epoch = master_info.epoch;
+    _rpc_authority_version = version;
     return Status::OK();
 }
 

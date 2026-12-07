@@ -167,7 +167,12 @@ public class GroupCommitPlanner {
                 rows.size(), DebugUtil.printId(loadId));
         Future<PGroupCommitInsertResponse> future = BackendServiceProxy.getInstance()
                 .groupCommitInsert(new TNetworkAddress(backend.getHost(), backend.getBrpcPort()), request);
-        return future.get();
+        try {
+            return future.get();
+        } finally {
+            // Interruption can precede admission; do not dispatch the abandoned insert later.
+            future.cancel(true);
+        }
     }
 
     static TPipelineFragmentParamsList refreshExecPlanFragmentParams(

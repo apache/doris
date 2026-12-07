@@ -38,7 +38,8 @@ suite("test_remote_doris_private_rpc_tls", "p0,nonConcurrent") {
             "-s", helper.parent, "-p", "test_private_rpc_tls_fixture.py", "-v")
             .redirectErrorStream(true).redirectOutput(new File(logs, "fixture-tests.log")).start()
     try {
-        assertTrue(fixtureTests.waitFor(30, TimeUnit.SECONDS), "Private RPC fixture tests timed out; see ${logs}")
+        // Cover the nested 120-second bundle check, certificate setup and owned-process cleanup.
+        assertTrue(fixtureTests.waitFor(240, TimeUnit.SECONDS), "Private RPC fixture tests timed out; see ${logs}")
         assertEquals(0, fixtureTests.exitValue(), "Private RPC fixture tests failed; see ${logs}")
     } finally {
         fixtureTests.destroyForcibly()

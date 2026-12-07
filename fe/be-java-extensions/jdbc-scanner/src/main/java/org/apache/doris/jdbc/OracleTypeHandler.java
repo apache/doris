@@ -21,7 +21,6 @@ import org.apache.doris.jni.spi.vec.ColumnType;
 import org.apache.doris.jni.spi.vec.ColumnValueConverter;
 import org.apache.doris.jni.toolkit.jdbc.JdbcExceptionUtils;
 
-import com.zaxxer.hikari.HikariDataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -319,8 +318,8 @@ public class OracleTypeHandler extends DefaultTypeHandler {
     }
 
     @Override
-    public void setValidationQuery(HikariDataSource ds) {
-        ds.setConnectionTestQuery("SELECT 1 FROM dual");
+    public String getValidationQuery() {
+        return "SELECT 1 FROM dual";
     }
 
     @Override

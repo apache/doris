@@ -47,7 +47,6 @@ import java.util.Map;
  * <ul>
  *   <li>jdbc_url, jdbc_user, jdbc_password, jdbc_driver_class, jdbc_driver_url</li>
  *   <li>jdbc_driver_checksum — MD5 of the driver JAR; verified once per jar, skipped when empty</li>
- *   <li>query_sql — the test query to run</li>
  *   <li>connection_pool_max_wait_time, connection_pool_max_life_time, connection_pool_keep_alive</li>
  * </ul>
  */
@@ -60,7 +59,6 @@ public class JdbcConnectionTester extends JniScanner {
     private final String jdbcDriverClass;
     private final String jdbcDriverUrl;
     private final String jdbcDriverChecksum;
-    private final String querySql;
     private final int connectionPoolMaxWaitTime;
     private final int connectionPoolMaxLifeTime;
     private final boolean connectionPoolKeepAlive;
@@ -73,7 +71,6 @@ public class JdbcConnectionTester extends JniScanner {
         this.jdbcDriverClass = params.getOrDefault("jdbc_driver_class", "");
         this.jdbcDriverUrl = params.getOrDefault("jdbc_driver_url", "");
         this.jdbcDriverChecksum = params.getOrDefault("jdbc_driver_checksum", "");
-        this.querySql = params.getOrDefault("query_sql", "SELECT 1");
         this.connectionPoolMaxWaitTime = Integer.parseInt(
                 params.getOrDefault("connection_pool_max_wait_time", "5000"));
         this.connectionPoolMaxLifeTime = Integer.parseInt(
@@ -122,8 +119,10 @@ public class JdbcConnectionTester extends JniScanner {
                 if (connectionPoolKeepAlive) {
                     ds.setKeepaliveTime(connectionPoolMaxLifeTime / 5L);
                 }
+                // A validation request must not turn caller SQL into an execution endpoint.
+                // Reuse the database-specific constant used by the pool health check.
                 try (Connection conn = ds.getConnection();
-                        PreparedStatement stmt = conn.prepareStatement(querySql);
+                        PreparedStatement stmt = conn.prepareStatement(typeHandler.getValidationQuery());
                         ResultSet rs = stmt.executeQuery()) {
                     if (!rs.next()) {
                         throw new IOException(

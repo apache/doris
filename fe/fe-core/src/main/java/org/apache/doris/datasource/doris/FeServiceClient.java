@@ -58,6 +58,11 @@ import org.apache.doris.thrift.TReplacePartitionsResult;
 import org.apache.doris.thrift.TStatus;
 import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.base.Throwables;
+import com.google.common.base.Ticker;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
@@ -70,6 +75,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Random;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -84,10 +90,17 @@ public class FeServiceClient {
     private final String password;
     private final int retryCount;
     private final int timeoutMs;
+    private volatile Integer clusterId;
+    private final Cache<Boolean, Boolean> clusterIdRefresh;
     private AtomicReference<TNetworkAddress> master =  new AtomicReference<>(null);
 
     public FeServiceClient(String name, List<TNetworkAddress> addresses, String user, String password,
                            int retryCount, int timeoutS) {
+        this(name, addresses, user, password, retryCount, timeoutS, Ticker.systemTicker());
+    }
+
+    FeServiceClient(String name, List<TNetworkAddress> addresses, String user, String password,
+                    int retryCount, int timeoutS, Ticker ticker) {
         this.name = name;
         this.addresses = addresses;
         this.user = user;
@@ -96,6 +109,10 @@ public class FeServiceClient {
         // Catalog metadata timeouts are in seconds, the pooled Thrift sockets take int milliseconds: reject a
         // timeout that does not fit instead of letting it wrap around.
         this.timeoutMs = Math.toIntExact(TimeUnit.SECONDS.toMillis(timeoutS));
+        // Bound legacy-peer polling across queries while allowing upgrade discovery after a short cooldown.
+        // Cache loaders coalesce callers and perform metadata IO outside the cache's mutation locks.
+        this.clusterIdRefresh = CacheBuilder.newBuilder().maximumSize(1).expireAfterWrite(5, TimeUnit.SECONDS)
+                .ticker(ticker).build();
     }
 
     private List<TNetworkAddress> getAddresses() {
@@ -246,6 +263,26 @@ public class FeServiceClient {
         throw new RuntimeException(errorMsg + ":" + lastMessage, lastException);
     }
 
+    public int getClusterId() {
+        Integer destination = clusterId;
+        if (destination == null) {
+            try {
+                clusterIdRefresh.get(Boolean.TRUE, () -> {
+                    if (clusterId == null) {
+                        listBackends();
+                    }
+                    return Boolean.TRUE;
+                });
+            } catch (ExecutionException | UncheckedExecutionException e) {
+                // Failed metadata calls must remain failures and must not become cached unknown identities.
+                Throwables.throwIfUnchecked(e.getCause());
+                throw new IllegalStateException("Cannot refresh remote Doris cluster identity", e.getCause());
+            }
+            destination = clusterId;
+        }
+        return destination == null ? 0 : destination;
+    }
+
     public List<Backend> listBackends() {
         TGetBackendMetaRequest request = new TGetBackendMetaRequest();
         request.setUser(user);
@@ -253,9 +290,15 @@ public class FeServiceClient {
         String msg = String.format("failed to get backends from remote doris:%s", name);
         return randomCallWithRetry(client -> {
             TGetBackendMetaResult result = client.getBackendMeta(request);
-            return result.getBackends().stream()
+            List<Backend> backends = result.getBackends().stream()
                     .map(b -> Backend.fromThrift(b))
                     .collect(Collectors.toList());
+            // Missing identity must remain refreshable after an upgrade. An older peer in a rolling
+            // upgrade must not erase the immutable cluster identity already learned from a newer peer.
+            if (result.isSetClusterId()) {
+                clusterId = result.getClusterId();
+            }
+            return backends;
         }, msg, timeoutMs);
     }
 

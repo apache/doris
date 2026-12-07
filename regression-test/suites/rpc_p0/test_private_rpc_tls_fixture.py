@@ -17,6 +17,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -49,6 +50,21 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
         output = self.package(checkout / "output")
         self.assertEqual(installed, package_root(installed))
         self.assertEqual(output, package_root(checkout))
+
+    def test_request_auth_preflight_runs_from_a_regression_bundle(self):
+        source = Path(__file__).resolve().parent
+        suite = self.root / "installed/regression-test/suites/rpc_p0"
+        suite.mkdir(parents=True)
+        for name in ("request_auth_fixture.py", "private_rpc_tls_fixture.py", "test_request_auth_fixture.py"):
+            shutil.copyfile(source / name, suite / name)
+        # Regression bundles must not require the repository's Docker bootstrap sources.
+        # Both startup-interruption tests include bounded daemon cleanup, not just assertions.
+        result = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(suite),
+                                 "-p", "test_request_auth_fixture.py", "-v"], cwd=self.root,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertRegex(result.stderr, r"Ran [1-9][0-9]* tests")
+        self.assertNotIn("skipped", result.stderr)
 
     def test_missing_packages_fail_instead_of_skipping(self):
         with self.assertRaisesRegex(RuntimeError, "requires local FE and BE packages"):

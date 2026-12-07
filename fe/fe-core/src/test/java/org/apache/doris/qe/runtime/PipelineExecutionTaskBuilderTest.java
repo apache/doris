@@ -17,11 +17,15 @@
 
 package org.apache.doris.qe.runtime;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.profile.ExecutionProfile;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.doris.FeServiceClient;
+import org.apache.doris.datasource.doris.RemoteDorisExternalCatalog;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker;
 import org.apache.doris.proto.InternalService;
@@ -56,11 +60,13 @@ import org.mockito.Mockito;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class PipelineExecutionTaskBuilderTest {
     private static CoordinatorContext contextWithTargets() {
         CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
         Deencapsulation.setField(context, "rpcTargets", new java.util.concurrent.ConcurrentHashMap<>());
+        Deencapsulation.setField(context, "remoteClusterIds", new java.util.concurrent.ConcurrentHashMap<>());
         Mockito.when(context.getBackendRpcTarget(Mockito.any())).thenCallRealMethod();
         return context;
     }
@@ -95,8 +101,9 @@ class PipelineExecutionTaskBuilderTest {
             receiver.createFuture(null);
             task.removeProxy();
             TNetworkAddress address = backend.getBrpcAddress();
-            Mockito.verify(selected).execPlanFragmentsAsync(address, ByteString.EMPTY, false);
-            Mockito.verify(selected).execPlanFragmentStartAsync(Mockito.eq(address), Mockito.any());
+            Mockito.verify(selected).execPlanFragmentsAsync(address, ByteString.EMPTY, false, backend.getId(), 0);
+            Mockito.verify(selected).execPlanFragmentStartAsync(
+                    Mockito.eq(address), Mockito.any(), Mockito.eq(backend.getId()), Mockito.eq(0));
             Mockito.verify(selected).cancelPipelineXPlanFragmentAsync(address, context.queryId, reason);
             Mockito.verify(selected, Mockito.times(2)).fetchDataAsyncWithCallback(
                     Mockito.eq(address), Mockito.any(), Mockito.isNull());
@@ -122,8 +129,10 @@ class PipelineExecutionTaskBuilderTest {
             params.put(new BackendWorker(9, backend),
                     new TPipelineFragmentParamsList().setParamsList(Collections.emptyList()));
             try (MockedStatic<BackendServiceProxy> factory = Mockito.mockStatic(BackendServiceProxy.class)) {
-                factory.when(() -> BackendServiceProxy.bindTarget(Mockito.any(TNetworkAddress.class), Mockito.anyLong()))
-                        .thenCallRealMethod();
+                factory.when(() -> BackendServiceProxy.bindTarget(Mockito.any(TNetworkAddress.class),
+                        Mockito.anyLong(), Mockito.anyLong()))
+                        .thenAnswer(call -> BackendServiceProxy.bindTarget(call.getArgument(0),
+                                call.getArgument(1), call.getArgument(2), 0));
                 factory.when(BackendServiceProxy::getInstance).thenReturn(Mockito.mock(BackendServiceProxy.class));
                 factory.when(() -> BackendServiceProxy.getInstance(false))
                         .thenReturn(Mockito.mock(BackendServiceProxy.class));
@@ -136,6 +145,101 @@ class PipelineExecutionTaskBuilderTest {
         } finally {
             Config.enable_tls = previousTls;
             Config.tls_excluded_protocols = previousExcluded;
+        }
+    }
+
+    @Test
+    void remoteWorkerBindingPreservesDestinationIdentityForBothExecutionPhases() throws Exception {
+        CoordinatorContext context = contextWithTargets();
+        Backend backend = new Backend(43, "remote.example", 9050);
+        backend.setBrpcPort(8060);
+        BackendWorker worker = new BackendWorker(9, backend);
+        BackendServiceProxy selected = Mockito.mock(BackendServiceProxy.class);
+        Env current = Mockito.mock(Env.class);
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        RemoteDorisExternalCatalog remote = Mockito.mock(RemoteDorisExternalCatalog.class);
+        FeServiceClient metadata = Mockito.mock(FeServiceClient.class);
+        Mockito.when(current.getCatalogMgr()).thenReturn(catalogs);
+        Mockito.doReturn(remote).when(catalogs).getCatalog(9);
+        Mockito.when(remote.getFeServiceClient()).thenReturn(metadata);
+        Mockito.when(metadata.getClusterId()).thenReturn(7);
+        try (MockedStatic<Env> environment = Mockito.mockStatic(Env.class);
+                MockedStatic<BackendServiceProxy> factory =
+                        Mockito.mockStatic(BackendServiceProxy.class, Mockito.CALLS_REAL_METHODS)) {
+            environment.when(Env::getCurrentEnv).thenReturn(current);
+            factory.when(() -> BackendServiceProxy.getInstance(false)).thenReturn(selected);
+            BackendRpcTarget target = context.getBackendRpcTarget(worker);
+            Assertions.assertSame(target, context.getBackendRpcTarget(worker));
+            Mockito.verify(metadata, Mockito.times(1)).getClusterId();
+            target.prepare(ByteString.EMPTY, false);
+            target.prepare(ByteString.EMPTY, true);
+            InternalService.PExecPlanFragmentStartRequest start =
+                    InternalService.PExecPlanFragmentStartRequest.newBuilder().build();
+            target.start(start);
+            Mockito.verify(selected).execPlanFragmentsAsync(backend.getBrpcAddress(), ByteString.EMPTY, false, 43, 7);
+            Mockito.verify(selected).execPlanFragmentsAsync(backend.getBrpcAddress(), ByteString.EMPTY, true, 43, 7);
+            Mockito.verify(selected).execPlanFragmentStartAsync(backend.getBrpcAddress(), start, 43, 7);
+            factory.verify(BackendServiceProxy::getInstance, Mockito.never());
+        }
+    }
+
+    @Test
+    void legacyIdentityIsResolvedOncePerCatalogPerQueryAcrossAllWorkerBindings() throws Exception {
+        Env current = Mockito.mock(Env.class);
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        RemoteDorisExternalCatalog remote = Mockito.mock(RemoteDorisExternalCatalog.class);
+        FeServiceClient metadata = Mockito.mock(FeServiceClient.class);
+        Mockito.when(current.getCatalogMgr()).thenReturn(catalogs);
+        Mockito.doReturn(remote).when(catalogs).getCatalog(9);
+        Mockito.when(remote.getFeServiceClient()).thenReturn(metadata);
+        RemoteDorisExternalCatalog otherRemote = Mockito.mock(RemoteDorisExternalCatalog.class);
+        FeServiceClient otherMetadata = Mockito.mock(FeServiceClient.class);
+        Mockito.doReturn(otherRemote).when(catalogs).getCatalog(10);
+        Mockito.when(otherRemote.getFeServiceClient()).thenReturn(otherMetadata);
+        Mockito.when(otherMetadata.getClusterId()).thenReturn(19);
+        AtomicInteger identity = new AtomicInteger();
+        Mockito.when(metadata.getClusterId()).thenAnswer(ignored -> identity.get());
+        BackendServiceProxy selected = Mockito.mock(BackendServiceProxy.class);
+        Map<DistributedPlanWorker, TPipelineFragmentParamsList> workers = new LinkedHashMap<>();
+        for (long id = 41; id <= 43; id++) {
+            Backend backend = new Backend(id, "remote" + id + ".example", 9050);
+            backend.setBrpcPort(8060);
+            for (long catalogId : new long[] {9, 10}) {
+                workers.put(new BackendWorker(catalogId, backend),
+                        new TPipelineFragmentParamsList().setParamsList(Collections.emptyList()));
+            }
+        }
+        try (MockedStatic<Env> environment = Mockito.mockStatic(Env.class);
+                MockedStatic<BackendServiceProxy> factory =
+                        Mockito.mockStatic(BackendServiceProxy.class, Mockito.CALLS_REAL_METHODS)) {
+            environment.when(Env::getCurrentEnv).thenReturn(current);
+            factory.when(() -> BackendServiceProxy.getInstance(false)).thenReturn(selected);
+            CoordinatorContext firstQuery = contextWithTargets();
+            Deencapsulation.invoke(new PipelineExecutionTaskBuilder(firstQuery),
+                    "buildMultiFragmentTasks", firstQuery, workers);
+            Mockito.verify(metadata, Mockito.times(1)).getClusterId();
+            Mockito.verify(otherMetadata, Mockito.times(1)).getClusterId();
+            // An unknown identity is stable for this query, but the next query must observe the upgrade.
+            identity.set(7);
+            InternalService.PExecPlanFragmentStartRequest start =
+                    InternalService.PExecPlanFragmentStartRequest.newBuilder().build();
+            for (DistributedPlanWorker worker : workers.keySet()) {
+                firstQuery.getBackendRpcTarget(worker).start(start);
+                Mockito.verify(selected).execPlanFragmentStartAsync(
+                        new TNetworkAddress(worker.host(), worker.brpcPort()), start, worker.id(), worker.getCatalogId() == 9 ? 0 : 19);
+            }
+            Mockito.verify(metadata, Mockito.times(1)).getClusterId();
+            Mockito.clearInvocations(selected);
+            CoordinatorContext nextQuery = contextWithTargets();
+            Deencapsulation.invoke(new PipelineExecutionTaskBuilder(nextQuery),
+                    "buildMultiFragmentTasks", nextQuery, workers);
+            Mockito.verify(metadata, Mockito.times(2)).getClusterId();
+            Mockito.verify(otherMetadata, Mockito.times(2)).getClusterId();
+            for (DistributedPlanWorker worker : workers.keySet()) {
+                nextQuery.getBackendRpcTarget(worker).start(start);
+                Mockito.verify(selected).execPlanFragmentStartAsync(
+                        new TNetworkAddress(worker.host(), worker.brpcPort()), start, worker.id(), worker.getCatalogId() == 9 ? 7 : 19);
+            }
         }
     }
 
@@ -187,8 +291,12 @@ class PipelineExecutionTaskBuilderTest {
     void localWorkersAndProviderSupportedRemoteGraphsRemainUsable() {
         try (MockedStatic<BackendServiceClient> policy = Mockito.mockStatic(BackendServiceClient.class);
                 MockedStatic<BackendServiceProxy> factory = Mockito.mockStatic(BackendServiceProxy.class)) {
-            factory.when(() -> BackendServiceProxy.bindTarget(Mockito.any(TNetworkAddress.class), Mockito.anyLong()))
-                    .thenCallRealMethod();
+            factory.when(() -> BackendServiceProxy.bindTarget(Mockito.any(TNetworkAddress.class),
+                        Mockito.anyLong(), Mockito.anyLong()))
+                    .thenAnswer(call -> BackendServiceProxy.bindTarget(call.getArgument(0),
+                            call.getArgument(1), call.getArgument(2), 0));
+            factory.when(() -> BackendServiceProxy.bindTarget(Mockito.any(TNetworkAddress.class),
+                    Mockito.anyLong(), Mockito.anyLong(), Mockito.anyInt())).thenCallRealMethod();
             factory.when(BackendServiceProxy::getInstance).thenReturn(Mockito.mock(BackendServiceProxy.class));
             factory.when(() -> BackendServiceProxy.getInstance(false))
                     .thenReturn(Mockito.mock(BackendServiceProxy.class));

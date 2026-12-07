@@ -42,6 +42,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
 #include "util/debug_util.h"
+#include "util/internal_rpc_request_auth.h"
 #include "util/threadpool.h" // ThreadPool must be complete: unique_ptr member assignment
 #include "util/time.h"
 
@@ -115,6 +116,20 @@ void ExecEnv::clear_stream_mgr() {
     }
 }
 
+std::shared_ptr<const RpcAuthSnapshot> ExecEnv::rpc_auth_snapshot() const {
+    auto snapshot = _rpc_auth_snapshot.load(std::memory_order_acquire);
+    static const auto empty = std::make_shared<const RpcAuthSnapshot>();
+    return snapshot ? snapshot : empty;
+}
+
+int32_t ExecEnv::rpc_auth_cluster_id() const {
+    return rpc_auth_snapshot()->cluster_id;
+}
+
+int64_t ExecEnv::rpc_auth_backend_id() const {
+    return rpc_auth_snapshot()->backend_id;
+}
+
 std::vector<TFrontendInfo> ExecEnv::get_frontends() {
     std::lock_guard<std::mutex> lg(_frontends_lock);
     std::vector<TFrontendInfo> infos;
@@ -124,9 +139,20 @@ std::vector<TFrontendInfo> ExecEnv::get_frontends() {
     return infos;
 }
 
-void ExecEnv::update_frontends(const std::vector<TFrontendInfo>& new_fe_infos) {
+void ExecEnv::update_frontends(const std::vector<TFrontendInfo>& new_fe_infos,
+                               int64_t rpc_backend_id, int32_t rpc_cluster_id) {
     std::lock_guard<std::mutex> lg(_frontends_lock);
 
+    // A remote FE can be trusted by clusters with overlapping backend IDs.
+    // Verify against the receiver's heartbeat identity rather than caller-supplied metadata.
+    auto snapshot = std::make_shared<RpcAuthSnapshot>();
+    snapshot->cluster_id = rpc_cluster_id;
+    snapshot->backend_id = rpc_backend_id;
+    for (const auto& frontend : new_fe_infos) {
+        if (frontend.__isset.rpc_public_key && !frontend.rpc_public_key.empty()) {
+            snapshot->keys.insert(frontend.rpc_public_key);
+        }
+    }
     std::set<TNetworkAddress> dropped_fes;
 
     for (const auto& cur_fe : *_frontends) {
@@ -154,13 +180,16 @@ void ExecEnv::update_frontends(const std::vector<TFrontendInfo>& new_fe_infos) {
                          << " is in an unknown state.";
         }
 
+        // A restart replaces the signing authority; a same-process heartbeat can also
+        // add or remove key material during an upgrade. Always refresh the full snapshot.
         if (coming_fe_info.process_uuid == itr->second.info.process_uuid) {
+            itr->second.info = coming_fe_info;
             itr->second.last_reveiving_time_ms = GetCurrentTimeMicros() / 1000;
             continue;
         }
 
         // If we get here, means this frontend has already restarted.
-        itr->second.info.process_uuid = coming_fe_info.process_uuid;
+        itr->second.info = coming_fe_info;
         itr->second.first_receiving_time_ms = GetCurrentTimeMicros() / 1000;
         itr->second.last_reveiving_time_ms = GetCurrentTimeMicros() / 1000;
         LOG(INFO) << "Update frontend " << PrintFrontendInfo(coming_fe_info);
@@ -171,6 +200,7 @@ void ExecEnv::update_frontends(const std::vector<TFrontendInfo>& new_fe_infos) {
                   << " has already been dropped, remove it";
         _frontends->erase(dropped_fe);
     }
+    _rpc_auth_snapshot.store(std::move(snapshot), std::memory_order_release);
 }
 
 std::map<TNetworkAddress, FrontendInfo> ExecEnv::get_running_frontends() {

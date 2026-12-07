@@ -22,6 +22,8 @@
 #include <butil/endpoint.h>
 #include <gen_cpp/BackendService.h>
 #include <gen_cpp/HeartbeatService.h>
+
+#include <climits>
 // IWYU pragma: no_include <bthread/errno.h>
 #include <gflags/gflags_declare.h>
 
@@ -209,6 +211,11 @@ public:
         auto processor = std::make_shared<BackendServiceProcessor>(_service);
         _server = std::make_unique<ThriftServer>("backend", processor, _port,
                                                  config::be_service_threads);
+        // A single-copy scanner capability adds at most 1024 raw trailer bytes. Reserve
+        // 4 KiB of encoded wire budget without shrinking the previous plan-size contract.
+        constexpr int reserve = 4096;
+        const int limit = config::thrift_max_message_size;
+        _server->set_max_message_size(limit > INT_MAX - reserve ? INT_MAX : limit + reserve);
         RETURN_IF_ERROR(rpc_tls::configure_thrift_server(
                 _server.get(), BackendOptions::get_service_bind_address_without_bracket(), _port));
         return _server->start();

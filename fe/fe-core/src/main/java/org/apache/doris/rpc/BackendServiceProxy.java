@@ -21,7 +21,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.ThreadPoolManager;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.doris.RemoteDorisExternalCatalog;
 import org.apache.doris.datasource.scan.FileScanEncryptionGuard;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.proto.InternalService;
@@ -43,6 +45,7 @@ import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.protobuf.ByteString;
+import io.grpc.Deadline;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
@@ -109,18 +112,50 @@ public class BackendServiceProxy {
     }
 
     public static BackendRpcTarget bindTarget(TNetworkAddress address, long catalogId) {
+        return bindTarget(address, catalogId, 0, 0);
+    }
+
+    public static BackendRpcTarget bindTarget(TNetworkAddress address, long catalogId, long backendId) {
+        return bindTarget(address, catalogId, backendId, getRemoteClusterId(catalogId));
+    }
+
+    public static int getRemoteClusterId(long catalogId) {
+        int clusterId = 0;
+        if (catalogId != InternalCatalog.INTERNAL_CATALOG_ID) {
+            CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogId);
+            if (catalog instanceof RemoteDorisExternalCatalog) {
+                RemoteDorisExternalCatalog remote = (RemoteDorisExternalCatalog) catalog;
+                remote.makeSureInitialized();
+                clusterId = remote.getFeServiceClient().getClusterId();
+            }
+        }
+        return clusterId;
+    }
+
+    public static BackendRpcTarget bindTarget(TNetworkAddress address, long catalogId, long backendId, int clusterId) {
+        // Local fan-out already knows each worker ID; retain it for constant-time live identity lookup.
         return new BackendRpcTarget(address, catalogId == InternalCatalog.INTERNAL_CATALOG_ID
-                ? getInstance() : getInstance(false));
+                ? getInstance() : getInstance(false), backendId,
+                clusterId);
     }
 
     /** A query's worker identity and cache shard stay fixed while channels can reconnect or change IP. */
     public static final class BackendRpcTarget {
         private final TNetworkAddress address;
         private final BackendServiceProxy proxy;
+        private final long backendId;
+        private final int clusterId;
 
         public BackendRpcTarget(TNetworkAddress address, BackendServiceProxy proxy) {
+            this(address, proxy, 0, 0);
+        }
+
+        private BackendRpcTarget(TNetworkAddress address, BackendServiceProxy proxy,
+                long backendId, int clusterId) {
             this.address = Objects.requireNonNull(address).deepCopy();
             this.proxy = Objects.requireNonNull(proxy);
+            this.backendId = backendId;
+            this.clusterId = clusterId;
         }
 
         public void requireFileEncryption(long backendId) {
@@ -129,12 +164,27 @@ public class BackendServiceProxy {
 
         public Future<InternalService.PExecPlanFragmentResult> prepare(ByteString fragments, boolean twoPhase)
                 throws RpcException {
-            return proxy.execPlanFragmentsAsync(address, fragments, twoPhase);
+            return backendId > 0
+                    ? proxy.execPlanFragmentsAsync(address, fragments, twoPhase, backendId, clusterId)
+                    : proxy.execPlanFragmentsAsync(address, fragments, twoPhase);
         }
 
         public Future<InternalService.PExecPlanFragmentResult> start(
                 InternalService.PExecPlanFragmentStartRequest request) throws RpcException {
-            return proxy.execPlanFragmentStartAsync(address, request);
+            return backendId > 0
+                    ? proxy.execPlanFragmentStartAsync(address, request, backendId, clusterId)
+                    : proxy.execPlanFragmentStartAsync(address, request);
+        }
+
+        public Future<InternalService.PExecPlanFragmentResult> prepare(
+                ByteString fragments, boolean twoPhase, Deadline deadline) throws RpcException {
+            return proxy.execPlanFragmentsAsync(address, fragments, twoPhase,
+                    backendId, clusterId, deadline);
+        }
+
+        public Future<InternalService.PExecPlanFragmentResult> start(
+                InternalService.PExecPlanFragmentStartRequest request, Deadline deadline) throws RpcException {
+            return proxy.execPlanFragmentStartAsync(address, request, backendId, clusterId, deadline);
         }
 
         public ListenableFuture<InternalService.PCancelPlanFragmentResult> cancel(TUniqueId queryId, Status reason)
@@ -175,6 +225,24 @@ public class BackendServiceProxy {
 
         if (serviceClientExtIp != null) {
             serviceClientExtIp.client.shutdown();
+        }
+    }
+
+    public ListenableFuture<Void> awaitExecutionAuthority(TNetworkAddress address) throws UnknownHostException {
+        return getProxy(address).awaitExecutionAuthority();
+    }
+
+    public ListenableFuture<Void> awaitExecutionAuthority(TNetworkAddress address, long backendId)
+            throws UnknownHostException {
+        return getProxy(address).awaitExecutionAuthority(backendId);
+    }
+
+    public ListenableFuture<Boolean> isFrontendKeyRegistered(TNetworkAddress address, String key) {
+        try {
+            return getProxy(address).isFrontendKeyRegistered(key);
+        } catch (UnknownHostException e) {
+            LOG.debug("Cannot reach backend while checking FE key registration: {}", address, e);
+            return com.google.common.util.concurrent.Futures.immediateFuture(null);
         }
     }
 
@@ -251,26 +319,61 @@ public class BackendServiceProxy {
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentsAsync(TNetworkAddress address,
             ByteString serializedFragments, boolean twoPhaseExecution) throws RpcException {
+        return execPlanFragmentsAsync(address, serializedFragments, twoPhaseExecution, 0, 0);
+    }
+
+    public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentsAsync(TNetworkAddress address,
+            ByteString serializedFragments, boolean twoPhaseExecution, long remoteBackendId, int remoteClusterId)
+            throws RpcException {
+        return execPlanFragmentsAsync(address, serializedFragments, twoPhaseExecution,
+                remoteBackendId, remoteClusterId, null);
+    }
+
+    private Future<InternalService.PExecPlanFragmentResult> execPlanFragmentsAsync(TNetworkAddress address,
+            ByteString serializedFragments, boolean twoPhaseExecution, long remoteBackendId, int remoteClusterId,
+            Deadline deadline) throws RpcException {
         InternalService.PExecPlanFragmentRequest.Builder builder =
                 InternalService.PExecPlanFragmentRequest.newBuilder();
         builder.setRequest(serializedFragments);
         builder.setCompact(true);
         // VERSION 3 means we send TPipelineFragmentParamsList
         builder.setVersion(InternalService.PFragmentRequestVersion.VERSION_3);
-        return execPlanFragmentsAsync(address, builder.build(), twoPhaseExecution);
+        return execPlanFragmentsAsync(address, builder.build(), twoPhaseExecution,
+                remoteBackendId, remoteClusterId, deadline);
     }
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentsAsync(TNetworkAddress address,
             InternalService.PExecPlanFragmentRequest pRequest, boolean twoPhaseExecution)
             throws RpcException {
+        return execPlanFragmentsAsync(address, pRequest, twoPhaseExecution, 0, 0);
+    }
+
+    private Future<InternalService.PExecPlanFragmentResult> execPlanFragmentsAsync(TNetworkAddress address,
+            InternalService.PExecPlanFragmentRequest pRequest, boolean twoPhaseExecution,
+            long remoteBackendId, int remoteClusterId)
+            throws RpcException {
+        return execPlanFragmentsAsync(address, pRequest, twoPhaseExecution, remoteBackendId, remoteClusterId, null);
+    }
+
+    private Future<InternalService.PExecPlanFragmentResult> execPlanFragmentsAsync(TNetworkAddress address,
+            InternalService.PExecPlanFragmentRequest pRequest, boolean twoPhaseExecution,
+            long remoteBackendId, int remoteClusterId, Deadline deadline) throws RpcException {
         MetricRepo.BE_COUNTER_QUERY_RPC_ALL.getOrAdd(address.hostname).increase(1L);
         MetricRepo.BE_COUNTER_QUERY_RPC_SIZE.getOrAdd(address.hostname).increase((long) pRequest.getSerializedSize());
         try {
             final BackendServiceClient client = getProxy(address);
+            if (deadline != null) {
+                return twoPhaseExecution
+                        ? client.execPlanFragmentPrepareAsync(pRequest, remoteBackendId, remoteClusterId, deadline)
+                        : client.execPlanFragmentAsync(pRequest, remoteBackendId, remoteClusterId, deadline);
+            }
             if (twoPhaseExecution) {
-                return client.execPlanFragmentPrepareAsync(pRequest);
+                return remoteBackendId > 0
+                        ? client.execPlanFragmentPrepareAsync(pRequest, remoteBackendId, remoteClusterId)
+                        : client.execPlanFragmentPrepareAsync(pRequest);
             } else {
-                return client.execPlanFragmentAsync(pRequest);
+                return remoteBackendId > 0 ? client.execPlanFragmentAsync(pRequest, remoteBackendId, remoteClusterId)
+                        : client.execPlanFragmentAsync(pRequest);
             }
         } catch (Throwable e) {
             LOG.warn("Execute plan fragment catch a exception, address={}:{}", address.getHostname(), address.getPort(),
@@ -281,9 +384,25 @@ public class BackendServiceProxy {
 
     public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(TNetworkAddress address,
             PExecPlanFragmentStartRequest request) throws RpcException {
+        return execPlanFragmentStartAsync(address, request, 0, 0);
+    }
+
+    public Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(TNetworkAddress address,
+            PExecPlanFragmentStartRequest request, long remoteBackendId, int remoteClusterId)
+            throws RpcException {
+        return execPlanFragmentStartAsync(address, request, remoteBackendId, remoteClusterId, null);
+    }
+
+    private Future<InternalService.PExecPlanFragmentResult> execPlanFragmentStartAsync(TNetworkAddress address,
+            PExecPlanFragmentStartRequest request, long remoteBackendId, int remoteClusterId, Deadline deadline)
+            throws RpcException {
         try {
             final BackendServiceClient client = getProxy(address);
-            return client.execPlanFragmentStartAsync(request);
+            if (deadline != null) {
+                return client.execPlanFragmentStartAsync(request, remoteBackendId, remoteClusterId, deadline);
+            }
+            return remoteBackendId > 0 ? client.execPlanFragmentStartAsync(request, remoteBackendId, remoteClusterId)
+                    : client.execPlanFragmentStartAsync(request);
         } catch (Exception e) {
             throw new RpcException(address.hostname, e.getMessage(), e);
         }

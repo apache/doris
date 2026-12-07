@@ -273,6 +273,7 @@ import org.apache.doris.resource.workloadgroup.WorkloadGroupMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyMgr;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadSchedPolicyPublisher;
+import org.apache.doris.rpc.InternalRpcRequestSigner;
 import org.apache.doris.scheduler.manager.TransientTaskManager;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
@@ -636,13 +637,34 @@ public class Env {
 
     private TSOService tsoService;
 
+    // Membership mutations and authority publication must share the catalog writer lock.
+    // Never perform network I/O while holding this lock.
+    public <T> T withFrontendRpcAuthorityLock(Supplier<T> action) {
+        tryLock(true);
+        try {
+            return action.get();
+        } finally {
+            unlock();
+        }
+    }
+
     public List<TFrontendInfo> getFrontendInfos() {
         List<TFrontendInfo> res = new ArrayList<>();
 
         for (Frontend fe : frontends.values()) {
             TFrontendInfo feInfo = new TFrontendInfo();
-            feInfo.setCoordinatorAddress(new TNetworkAddress(fe.getHost(), fe.getRpcPort()));
-            feInfo.setProcessUuid(fe.getProcessUUID());
+            boolean self = fe.getHost().equals(getSelfNode().getHost())
+                    && fe.getEditLogPort() == getSelfNode().getPort();
+            feInfo.setCoordinatorAddress(new TNetworkAddress(fe.getHost(), self ? Config.rpc_port : fe.getRpcPort()));
+            feInfo.setProcessUuid(self ? ExecuteEnv.getInstance().getProcessUUID() : fe.getProcessUUID());
+            // The promoted master may not yet have replayed a heartbeat for its new process.
+            // Colocated FEs have separate edit-log ports and must keep separate signing authorities.
+            String key = fe.getHost().equals(getSelfNode().getHost())
+                    && fe.getEditLogPort() == getSelfNode().getPort()
+                    ? InternalRpcRequestSigner.getInstance().getPublicKey() : fe.getRpcPublicKey();
+            if (key != null) {
+                feInfo.setRpcPublicKey(key);
+            }
             res.add(feInfo);
         }
 

@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "common/atomic_shared_ptr.h"
 #include "common/config.h"
 #include "common/multi_version.h"
 #include "common/status.h"
@@ -39,6 +40,7 @@ class MemoryPool;
 }
 
 namespace doris {
+struct RpcAuthSnapshot;
 class VDataStreamMgr;
 class SpillFileManager;
 class DeltaWriterV2Pool;
@@ -408,7 +410,11 @@ public:
 
     void wait_for_all_tasks_done();
 
-    void update_frontends(const std::vector<TFrontendInfo>& new_infos);
+    void update_frontends(const std::vector<TFrontendInfo>& new_infos, int64_t rpc_backend_id = 0,
+                          int32_t rpc_cluster_id = 0);
+    std::shared_ptr<const RpcAuthSnapshot> rpc_auth_snapshot() const;
+    int32_t rpc_auth_cluster_id() const;
+    int64_t rpc_auth_backend_id() const;
     std::vector<TFrontendInfo> get_frontends();
     std::map<TNetworkAddress, FrontendInfo> get_running_frontends();
 
@@ -566,6 +572,7 @@ private:
     std::unique_ptr<WriteCooldownMetaExecutors> _write_cooldown_meta_executors;
 
     std::mutex _frontends_lock;
+    atomic_shared_ptr<const RpcAuthSnapshot> _rpc_auth_snapshot;
     // ip:brpc_port -> frontend_info. Held behind unique_ptr because std::map
     // requires a complete mapped type, and frontend_info.h would drag
     // gen_cpp/HeartbeatService_types.h into every TU that includes ExecEnv.

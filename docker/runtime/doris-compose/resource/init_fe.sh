@@ -272,17 +272,28 @@ wait_process() {
 fetch_master_fe_editlog_port() {
     set +e
     while true; do
-        output=$(mysql -P $MY_QUERY_PORT -h $MASTER_FE_IP -u root -N -s --execute "select EditLogPort from frontends() where IsMaster = 'true';")
+        # Discovery must work with all BEs down; the frontends() TVF requires a query backend.
+        output=$(mysql -P $MY_QUERY_PORT -h $MASTER_FE_IP -u root --batch --raw --execute "SHOW FRONTENDS;")
         code=$?
         if [ $code -ne 0 ]; then
             health_log "get editlog port exec show frontends bad: $output"
             sleep 1
             continue
         fi
-        if [ -n "$output" ]; then
-            MASTER_EDITLOG_PORT=${output}
+        MASTER_EDITLOG_PORT=$(awk -F '\t' '
+            NR == 1 {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "EditLogPort") port = i
+                    if ($i == "IsMaster") master = i
+                }
+                next
+            }
+            port && master && $master == "true" { print $port; exit }
+        ' <<<"$output")
+        if [ -n "$MASTER_EDITLOG_PORT" ]; then
             break
         fi
+        sleep 1
     done
 }
 

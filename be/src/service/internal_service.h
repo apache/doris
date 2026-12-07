@@ -21,6 +21,7 @@
 #include <gen_cpp/internal_service.pb.h>
 
 #include <string>
+#include <string_view>
 
 #include "common/status.h"
 #include "util/work_thread_pool.hpp"
@@ -252,6 +253,16 @@ public:
                             google::protobuf::Closure* done) override;
 
 private:
+    bool _is_trusted_signing_key(std::string_view key);
+
+    bool _authorize_execution(google::protobuf::RpcController* controller,
+                              const google::protobuf::Message& request, const char* method,
+                              PStatus* status);
+
+    Status _check_request_auth(google::protobuf::RpcController* controller,
+                               const google::protobuf::Message& request, const char* method,
+                               bool* registration_required = nullptr);
+
     void _exec_plan_fragment_in_pthread(google::protobuf::RpcController* controller,
                                         const PExecPlanFragmentRequest* request,
                                         PExecPlanFragmentResult* result,

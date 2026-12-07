@@ -439,6 +439,68 @@ Out-of-scope adversaries:
 
 ## 4.8 Security properties the project provides
 
+**Signed frontend execution requests (defense in depth).** With BE
+`enable_internal_rpc_request_auth=true` (default, restart required), the
+`exec_plan_fragment`, `exec_plan_fragment_prepare`, `exec_plan_fragment_start`,
+`test_jdbc_connection`, `group_commit_insert`, `tablet_fetch_data` and
+`fold_constant_expr` receivers require an FE Ed25519 signature before queueing
+or initializing executable content. It binds the complete request, method,
+destination cluster and backend IDs, and timestamp. Ordinary RPC authorizations expire after
+60 seconds with at most 30 seconds of future clock skew; retries within that
+window are allowed. The shared cluster token is not the signing key.
+
+Each FE persists its private signing identity in its metadata directory with
+owner-only permissions and atomic replacement. Keep this file in FE metadata
+backups. The separate `.pub` file contains only the public key. Public keys
+follow the existing master-heartbeat authority; the network-isolation and
+private-RPC transport requirements for that control plane still apply. An FE
+registers its full membership identity and actual RPC endpoint with the master.
+The master independently verifies the endpoint and journals the identity before
+acknowledging it. In-flight responses from replaced identities cannot overwrite
+new registrations. Master epoch and snapshot sequence fence delayed worker heartbeats.
+
+Management listeners do not wait for worker availability. Before each target's
+first local executable request, the sender obtains a positive authority acknowledgment;
+missing publication is repaired through the master. Shared admission has bounded
+resources and each caller retains its own cancellation and overall deadline. Only
+an explicit pre-execution registration-required response permits one repair retry.
+Optional handshake fields preserve older-worker compatibility. The receiver reads
+one immutable membership and destination snapshot per request, outside the writer lock.
+
+Exported `_query_plan` scanner capabilities authenticate the exact FE-issued
+legacy Thrift prefix with a bounded, versioned authorization trailer. The payload
+is stored once; older readers retain the original plan fields. The backend Thrift
+listener reserves 4 KiB above its configured message budget for the trailer's encoded
+overhead. Upgrade BEs first to obtain this reserve. Older BE transports need their
+`thrift_max_message_size` increased by 4 KiB and a restart before consuming newly
+issued capabilities at the previous size boundary. Issuance admits every advertised
+replica after releasing metadata locks.
+Capability lifetime follows the existing snapshot/split contract rather than a new
+wall-clock cutoff: connectors can persist a plan for delayed opens and checkpoint
+recovery. A normal FE restart retains its identity and those capabilities. Removing
+the issuer's trusted key revokes them; normal tablet snapshot retention still applies.
+Enforcing receivers also accept the preceding signed-envelope format during upgrades.
+
+For a BE-first upgrade, explicitly disable enforcement on upgraded BEs until
+all FEs can sign and publish their keys. Before restoring enforcement, drain
+all reads and checkpoint recoveries that retain legacy unsigned scanner plans,
+or deliberately re-export those plans through an upgraded FE. Re-exporting can
+select a different tablet snapshot; it does not renew the original snapshot.
+Only after those legacy consumers have finished or explicitly migrated should
+operators restart BEs with enforcement restored. Saved unsigned plans are rejected
+once enforcement resumes even when every FE can issue new signed capabilities.
+Native remote-Doris catalogs keep enforcement enabled by explicitly
+configuring receiving BEs' `trusted_remote_frontend_public_keys` with the
+originating FEs' public keys. This is administrator-granted execution trust in
+those FEs, not a per-table grant to an ordinary remote SQL user. Arrow Flight
+retains remote FE planning and needs no such delegation. Never distribute an
+FE private key or use the shared cluster token to establish this trust.
+
+JDBC connection tests choose a fixed database-specific validation statement;
+caller SQL is not executed. Administrator-selected JDBC/Java UDF code remains
+trusted and runs in process. These checks neither sandbox that code nor add
+mutual authentication or single-use replay protection to every internal RPC.
+
 For each: property + condition, violation symptom, severity tier,
 provenance.
 
@@ -697,8 +759,9 @@ State plainly:
 - **No defense against a `SUPER`-privileged insider** *(maintainer,
   M3)*.
 - **No mutual authentication on internal RPC.** FE↔BE Thrift, BE↔BE
-  BRPC, FE↔Follower, FE↔Broker accept any peer that can connect at
-  the network layer.
+  BRPC, FE↔Follower, FE↔Broker generally trust network peers. The execution
+  requests and exported scanner plans in §4.8 additionally require FE signatures
+  by default; this is not mutual TLS or authentication of every internal method.
 - **No reverse-proxy auth header support** *(code-verified, M14)*.
   FE HTTP auth (`BaseController.java`) only honors `Authorization`
   header (Basic/Bearer) or `PALO_SESSION_ID` cookie; Doris does NOT
@@ -887,8 +950,9 @@ repeatedly flag that are NOT bugs given this model. **Internal
 primary; cite externally only when closing a specific report**
 *(maintainer, M18)*.
 
-- **"BE BRPC port 8060 has no authentication."** — `OUT-OF-MODEL:
-  adversary-not-in-scope` per §4.4.
+- **"BE BRPC port 8060 has no authentication."** — Most methods still trust
+  network peers (`OUT-OF-MODEL: adversary-not-in-scope` per §4.4); the execution
+  requests in §4.8 additionally require signatures when their option is enabled.
 - **"BE webserver port 8040 has no authentication."** — Same.
 - **"BE↔BE port 9060 / heartbeat 9050 / FE Edit-log 9010 / FE RPC
   9020 — no mutual TLS."** — Same.

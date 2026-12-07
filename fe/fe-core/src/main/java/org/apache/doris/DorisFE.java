@@ -46,6 +46,8 @@ import org.apache.doris.qe.QeService;
 import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.qe.SimpleScheduler;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.rpc.FrontendRpcAuthority;
+import org.apache.doris.rpc.InternalRpcRequestSigner;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.tls.server.FeServerStarterFactory;
@@ -274,6 +276,8 @@ public class DorisFE {
                 Config.rpc_port = rpcListener.getLocalPort();
             }
 
+            // Initialize the persistent key before catalog callbacks can publish our identity.
+            InternalRpcRequestSigner.getInstance();
             // init catalog and wait it be ready
             Env.getCurrentEnv().initialize(args);
             Env.getCurrentEnv().waitForReady();
@@ -290,6 +294,9 @@ public class DorisFE {
                     ? FeServerStarterFactory.createThriftServerStarter(Config.rpc_port)
                     : FeServerStarterFactory.createThriftServerStarter(rpcListener);
             thriftServerStarter.start();
+
+            // Target execution admission owns worker readiness; management remains available during repair.
+            FrontendRpcAuthority.start();
 
             if (options.enableHttpServer) {
                 httpServer = new HttpServer();
