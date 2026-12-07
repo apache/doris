@@ -260,8 +260,16 @@ protected:
         constexpr size_t MIN_FRAGMENTED_RANGES = 8;
         constexpr size_t MAX_AVERAGE_RANGE_VALUES = 4;
         constexpr size_t MAX_DECODE_EXPANSION = 8;
+        // A selection such as one id in every 20 still requires decoding and validating the
+        // other 19. When ranges split 32-value unpack batches, compact the validated ids once.
+        // Limit the additional scratch for sparse inputs to 32 KiB per decoder.
+        constexpr size_t UNPACK_VALUES = 32;
+        constexpr size_t MAX_SPARSE_BATCH_VALUES = 8192;
+        const bool short_gaps = selection.total_values <= MAX_SPARSE_BATCH_VALUES &&
+                                selection.ranges.size() > selection.total_values / UNPACK_VALUES;
         return selection.ranges.size() >= MIN_FRAGMENTED_RANGES && selection.selected_values != 0 &&
-               selection.total_values / selection.selected_values <= MAX_DECODE_EXPANSION &&
+               (short_gaps ||
+                selection.total_values / selection.selected_values <= MAX_DECODE_EXPANSION) &&
                selection.selected_values <= selection.ranges.size() * MAX_AVERAGE_RANGE_VALUES;
     }
 
