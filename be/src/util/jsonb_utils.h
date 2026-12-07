@@ -21,6 +21,8 @@
 #ifndef JSONB_JSONBUTIL_H
 #define JSONB_JSONBUTIL_H
 
+#include <cctz/civil_time.h>
+
 #include "common/status.h"
 #include "util/jsonb_document.h"
 #include "util/jsonb_stream.h"
@@ -104,6 +106,22 @@ private:
         }
         case JsonbType::T_Int128: {
             os_.write(val->unpack<JsonbInt128Val>()->val());
+            break;
+        }
+        case JsonbType::T_Date: {
+            // DATEV2 cannot represent 0000-02-29; render the Gregorian ordinal directly.
+            const cctz::civil_day day =
+                    cctz::civil_day(1970, 1, 1) + val->unpack<JsonbInt32Val>()->val();
+            // Match Variant's extended-year spelling outside 0000..9999.
+            const auto year = day.year();
+            const char* sign = year < 0 ? "-" : "";
+            // Extended positive years (for example +10000) need an explicit sign too.
+            if (year > 9999) {
+                sign = "+";
+            }
+            const auto text = fmt::format("{}{:04}-{:02}-{:02}", sign, year < 0 ? -year : year,
+                                          day.month(), day.day());
+            string_to_json(text.data(), text.size());
             break;
         }
         case JsonbType::T_String: {

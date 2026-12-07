@@ -59,11 +59,13 @@ private:
     std::unique_ptr<Impl> _impl;
 };
 
+// preserve_dates retains Gregorian DATE identity for native storage; ordinary JSONB casts use
+// the default string representation.
 // Replaces writer output with exactly one JSONB document. Legal non-canonical Variant input is
 // accepted. The caller validates shared metadata once at the encoding-unit entry; this per-row API
 // intentionally performs only O(1) metadata layout checks and validates keys referenced by the
 // row. On failure the writer is reset and contains no usable document.
 void variant_to_jsonb(VariantRef value, JsonbWriter& writer,
-                      const VariantJsonFormatOptions& options = {});
+                      const VariantJsonFormatOptions& options = {}, bool preserve_dates = false);
 
 } // namespace doris
