@@ -144,6 +144,17 @@ class Cluster:
 
     def start(self):
         self.helper("start", "--backend-host", self.args.host, "--timeout", "100")
+        wait_for("BE disk report", self.backend_disks_reported)
+
+    def backend_disks_reported(self):
+        rows = self.sql("SHOW BACKENDS", headers=True).splitlines()
+        headers = rows[0].split("\t") if rows else []
+        for row in rows[1:]:
+            backend = dict(zip(headers, row.split("\t")))
+            capacity = backend.get("TotalCapacity", "").split()
+            if backend.get("Alive") == "true" and capacity and float(capacity[0]) > 0:
+                return True
+        return False
 
     def stop(self):
         self.helper("stop")
@@ -202,9 +213,16 @@ class Cluster:
         return dict(zip(result[0].split("\t"), result[1].split("\t")))["TabletId"]
 
 
-def create_table(cluster):
+def create_table(cluster, layout):
+    variant_properties = {
+        "sparse": '"variant_max_subcolumns_count"="1"',
+        "bucket-sparse": ('"variant_max_subcolumns_count"="1", '
+                          '"variant_sparse_hash_shard_count"="3"'),
+        "doc": ('"variant_enable_doc_mode"="true", "variant_doc_hash_shard_count"="3", '
+                '"variant_doc_materialization_min_rows"="1000"'),
+    }[layout]
     cluster.sql(f"""CREATE TABLE {DB}.{TABLE} (
-      k INT NOT NULL, v VARIANT<PROPERTIES("variant_max_subcolumns_count"="1")>,
+      k INT NOT NULL, v VARIANT<PROPERTIES({variant_properties})>,
       tail BIGINT NOT NULL
     ) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
     PROPERTIES("replication_num"="1", "disable_auto_compaction"="true",
@@ -221,15 +239,22 @@ def seed(args):
     cluster.helper("configure-ports", "--priority-networks", f"{args.host}/32",
                    "--no-regression-conf")
     cluster.configure_paths()
-    expected = {}
+    if args.source_release == "4.1":
+        set_config(cluster.fe_conf, {"enable_variant_v2": "false"})
+    expected = {"source_release": args.source_release, "layout": args.layout}
     try:
         cluster.start()
         print(cluster.sql("SHOW BACKENDS", headers=True), flush=True)
         cluster.sql(f"CREATE DATABASE {DB}")
-        create_table(cluster)
+        create_table(cluster, args.layout)
         cluster.sql(f"SET group_commit=off_mode; INSERT INTO {DB}.{TABLE} VALUES {OLD_ROWS}")
         expected["committed"] = cluster.rows()
         assert [row[0] for row in expected["committed"]] == [1, 2, 3], expected
+        for record, key, original in zip(expected["committed"][:2], (1, 2), ("c1", "c2")):
+            assert record[:2] == [key, 0] and record[3:] == [str(key), original, "NULL", 1000 + key], record
+            value = json.loads(record[2])
+            assert value["hot"] == key and value["deep"] == {"old": original}, record
+        assert expected["committed"][2] == [3, 1, "NULL", "NULL", "NULL", "NULL", 1003]
         expected["tablet"] = cluster.tablet()
         assert cluster.running_be_digest() == digest(old_output / "be/lib/doris_be")
         cluster.debug(LOAD_ERROR)
@@ -240,10 +265,10 @@ def seed(args):
             expected["empty_string_root"] = True
         print(cluster.sql(f"""SET group_commit=async_mode;
                             INSERT INTO {DB}.{TABLE} VALUES {pending_rows}"""), flush=True)
-        wait_for("4.0 WAL file", cluster.pending_wals)
-        wait_for("4.0 replay parked by the debug point",
+        wait_for(f"{args.source_release} WAL file", cluster.pending_wals)
+        wait_for(f"{args.source_release} replay parked by the debug point",
                  lambda: cluster.matching_log_lines(REPLAY_STOP))
-        assert cluster.rows() == expected["committed"], "Pending WAL became visible on 4.0"
+        assert cluster.rows() == expected["committed"], "Pending WAL became visible on the source cluster"
     finally:
         cluster.stop()
     expected["wals"] = snapshot_files(root, cluster.pending_wals())
@@ -252,7 +277,8 @@ def seed(args):
     assert expected["wals"] and expected["segments"], expected
     expected["old_be_sha256"] = digest(root / "be/lib/doris_be")
     (args.state / "seed.json").write_text(json.dumps(expected, indent=2) + "\n")
-    print(f"SEED_OK WAL={len(expected['wals'])} committed_segments={len(expected['segments'])} "
+    print(f"SEED_OK writer=V1 release={args.source_release} layout={args.layout} "
+          f"WAL={len(expected['wals'])} committed_segments={len(expected['segments'])} "
           f"tablet={expected['tablet']} old_be_sha256={expected['old_be_sha256']}", flush=True)
 
 
@@ -352,13 +378,17 @@ def check(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--old-repo", type=Path, required=True, help="Checkout with 4.0 FE/BE output")
+    parser.add_argument("--old-repo", type=Path, required=True, help="Checkout with source FE/BE output")
+    parser.add_argument("--source-release", choices=("4.0", "4.1"), default="4.0",
+                        help="Source FE/BE release used for seed")
+    parser.add_argument("--layout", choices=("sparse", "bucket-sparse", "doc"), default="sparse",
+                        help="Source Variant layout used for seed")
     parser.add_argument("--state", type=Path, required=True, help="Private directory for snapshots")
     parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--host", required=True, help="Local address used for BE registration")
     parser.add_argument("action", choices=("seed", "red", "green"))
     parser.add_argument("--case", help="Unique name for the isolated upgrade run")
-    parser.add_argument("--be-package", type=Path, help="BE package replacing the 4.0 BE")
+    parser.add_argument("--be-package", type=Path, help="BE package replacing the source BE")
     parser.add_argument("--fe-package", type=Path, help="FE package for a full upgrade")
     parser.add_argument("--enable-variant-v2", action="store_true",
                         help="Enable V2 execution when upgrading to a release branch")
@@ -370,6 +400,8 @@ def main():
     args.state = args.state.resolve()
     args.old_repo = args.old_repo.resolve()
     if args.action == "seed":
+        if args.source_release == "4.0" and args.layout != "sparse":
+            parser.error("bucket-sparse and doc seed layouts require --source-release 4.1")
         seed(args)
     else:
         if args.empty_string_root:

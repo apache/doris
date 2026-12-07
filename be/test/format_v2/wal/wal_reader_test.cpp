@@ -46,6 +46,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "core/data_type_serde/data_type_serde.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/table_reader.h"
 #include "io/fs/local_file_system.h"
@@ -702,6 +703,26 @@ INSTANTIATE_TEST_SUITE_P(OutputModes, LegacyVariantWalProjectionTest, testing::B
 TEST(WalReaderV2Test, ReplaysLegacyDottedPathsWithDifferentProjections) {
     const auto int_type = make_nullable(std::make_shared<DataTypeInt64>());
     const auto variant_type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    // Keep the legacy PBlocks intact and append a block emitted by this branch's V2 writer.
+    // Different IDs expose payload replay using a stale block or physical position.
+    constexpr const char* current_payload = R"({"a":{"b":17},"a.b":19})";
+    Block current;
+    auto head_value = int_type->create_column();
+    head_value->insert(Field::create_field<TYPE_BIGINT>(101));
+    current.insert({std::move(head_value), int_type, "head"});
+    auto value = variant_type->create_column();
+    auto json = Slice(current_payload, std::strlen(current_payload));
+    DataTypeSerDe::FormatOptions options;
+    ASSERT_TRUE(
+            variant_type->get_serde()->deserialize_one_cell_from_json(*value, json, options).ok());
+    current.insert({std::move(value), variant_type, "payload"});
+    auto tail_value = int_type->create_column();
+    tail_value->insert(Field::create_field<TYPE_BIGINT>(201));
+    current.insert({std::move(tail_value), int_type, "tail"});
+    auto current_wire = serialize_block(current);
+    ASSERT_EQ(current_wire.be_exec_version(), 14);
+    ASSERT_TRUE(current_wire.column_metas(1).variant_is_v2());
+
     const auto tail = wal_projection(9, "tail", int_type);
     const std::array<std::vector<ColumnDefinition>, 3> projections {
             {{tail, wal_projection(7, "payload", variant_type),
@@ -719,7 +740,7 @@ TEST(WalReaderV2Test, ReplaysLegacyDottedPathsWithDifferentProjections) {
             WalWriter writer(path);
             ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
             ASSERT_TRUE(writer.append_header("2,7,9").ok());
-            ASSERT_TRUE(writer.append_blocks({&single, &shared}).ok());
+            ASSERT_TRUE(writer.append_blocks({&single, &shared, &current_wire}).ok());
             ASSERT_TRUE(writer.finalize().ok());
         }
 
@@ -746,7 +767,12 @@ TEST(WalReaderV2Test, ReplaysLegacyDottedPathsWithDifferentProjections) {
             for (const auto& definition : projected) {
                 output.insert({definition.type->create_column(), definition.type, definition.name});
             }
-            for (const char* payload : {R"({"a":{"b":7}})", R"({"a":{"b":1,"c":2}})"}) {
+            const std::array<std::array<const char*, 3>, 3> expected_rows {{
+                    {"100", R"({"a":{"b":7}})", "200"},
+                    {"100", R"({"a":{"b":1,"c":2}})", "200"},
+                    {"101", current_payload, "201"},
+            }};
+            for (const auto& expected : expected_rows) {
                 output.clear_column_data();
                 size_t rows = 0;
                 bool eof = true;
@@ -755,7 +781,6 @@ TEST(WalReaderV2Test, ReplaysLegacyDottedPathsWithDifferentProjections) {
                 ASSERT_EQ(rows, 1);
                 EXPECT_FALSE(eof);
                 ASSERT_EQ(output.columns(), projected.size());
-                const std::array<const char*, 3> expected {"100", payload, "200"};
                 for (const auto& [local_id, position] : positions) {
                     const auto& column = output.get_by_position(position.value());
                     EXPECT_EQ(column.type->to_string(*column.column, 0),
