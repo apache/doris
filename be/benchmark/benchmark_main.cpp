@@ -35,6 +35,7 @@
 #include "benchmark_character_encoding.hpp"
 #include "benchmark_column_array_view.hpp"
 #include "benchmark_column_array_view_distance.hpp"
+#include "benchmark_comparison_predicate.hpp"
 #include "benchmark_fastunion.hpp"
 #include "benchmark_file_cache_evict_scan.hpp"
 #include "benchmark_fmod.hpp"
