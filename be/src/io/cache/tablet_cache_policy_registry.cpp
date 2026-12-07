@@ -113,7 +113,7 @@ bool TabletCachePolicyRegistry::is_protected(int64_t tablet_id, int64_t legacy_d
     return protected_until(tablet_id, legacy_deadline, &legacy) > now;
 }
 
-std::optional<TabletCachePolicy> TabletCachePolicyRegistry::set_locked(
+std::optional<TabletCachePolicy> TabletCachePolicyRegistry::_set_policy_unlocked(
         int64_t tablet_id, const TabletCachePolicy& policy, int64_t refreshed_at_s) {
     auto [it, inserted] =
             _entries.try_emplace(tablet_id, Entry {policy, refreshed_at_s, refreshed_at_s});
@@ -132,7 +132,8 @@ std::optional<TabletCachePolicy> TabletCachePolicyRegistry::set_locked(
     return before;
 }
 
-std::optional<TabletCachePolicy> TabletCachePolicyRegistry::erase_locked(int64_t tablet_id) {
+std::optional<TabletCachePolicy> TabletCachePolicyRegistry::_erase_policy_unlocked(
+        int64_t tablet_id) {
     auto it = _entries.find(tablet_id);
     if (it == _entries.end()) {
         return std::nullopt;
@@ -202,7 +203,7 @@ void TabletCachePolicyRegistry::upsert(int64_t tablet_id, const TabletCachePolic
     std::optional<TabletCachePolicy> before;
     {
         std::unique_lock lock(_mutex);
-        before = set_locked(tablet_id, policy, now);
+        before = _set_policy_unlocked(tablet_id, policy, now);
     }
     if (before == policy) {
         return;
@@ -215,7 +216,7 @@ void TabletCachePolicyRegistry::erase(int64_t tablet_id) {
     std::optional<TabletCachePolicy> before;
     {
         std::unique_lock lock(_mutex);
-        before = erase_locked(tablet_id);
+        before = _erase_policy_unlocked(tablet_id);
     }
     if (!before.has_value()) {
         return;
@@ -234,7 +235,7 @@ void TabletCachePolicyRegistry::restore(int64_t tablet_id, const TabletCachePoli
         }
         // Never refreshed by this process, so it is due as soon as a cache path reports it;
         // counted as reported now so that it is not forgotten before the cache has loaded.
-        before = set_locked(tablet_id, policy, 0);
+        before = _set_policy_unlocked(tablet_id, policy, 0);
         _entries[tablet_id].reported_at_s = UnixSeconds();
     }
     bump_versions(before, policy);
@@ -326,7 +327,7 @@ void TabletCachePolicyRegistry::prune(int64_t now) {
             std::unique_lock lock(_mutex);
             // Checked again: it may have been refreshed or reported since.
             if (auto it = _entries.find(id); it != _entries.end() && is_unused(it->second)) {
-                before = erase_locked(id);
+                before = _erase_policy_unlocked(id);
             }
         }
         if (before.has_value()) {

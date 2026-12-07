@@ -131,10 +131,11 @@ private:
         int64_t reported_at_s = 0;
     };
 
-    // Applies the change under the exclusive lock, returns the previous policy if any.
-    std::optional<TabletCachePolicy> set_locked(int64_t tablet_id, const TabletCachePolicy& policy,
-                                                int64_t refreshed_at_s);
-    std::optional<TabletCachePolicy> erase_locked(int64_t tablet_id);
+    // Both helpers require the caller to hold _mutex exclusively and return the previous policy.
+    std::optional<TabletCachePolicy> _set_policy_unlocked(int64_t tablet_id,
+                                                          const TabletCachePolicy& policy,
+                                                          int64_t refreshed_at_s);
+    std::optional<TabletCachePolicy> _erase_policy_unlocked(int64_t tablet_id);
     // Bumps the version of each direction the change from `before` to `after` (nullopt: tablet
     // unknown) may move the tablet's blocks in.
     void bump_versions(const std::optional<TabletCachePolicy>& before,
