@@ -31,6 +31,7 @@
 #include "io/fs/buffered_reader.h"
 #include "storage/olap_define.h"
 #include "testutil/test_config.h"
+#include "util/countdown_latch.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 namespace doris::io {
@@ -9044,6 +9045,52 @@ TEST_F(BlockFileCacheTest, evict_in_advance_skip_warmup_blocks) {
     std::this_thread::sleep_for(
             std::chrono::milliseconds(config::file_cache_evict_in_advance_interval_ms * 2));
     ASSERT_EQ(cache.get_stats_unsafe()["normal_queue_curr_size"], 100000);
+}
+
+TEST_F(BlockFileCacheTest, shutdown_wakes_monitor_before_it_starts_waiting) {
+    constexpr auto timeout = std::chrono::seconds(5);
+    CountDownLatch before_wait(1);
+    CountDownLatch shutdown_notified(1);
+    CountDownLatch resume(1);
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard monitor_callback;
+    SyncPoint::CallbackGuard shutdown_callback;
+    Defer disable {[&] { sync_point->disable_processing(); }};
+    FileCacheSettings settings;
+    settings.storage = "memory";
+    settings.capacity = 1_mb;
+    auto cache = std::make_unique<BlockFileCache>("memory", settings);
+    auto* target = cache.get();
+    Defer resume_before_destroy {[&] { resume.count_down(); }};
+    sync_point->set_call_back(
+            "BlockFileCache::set_sleep_time",
+            [&, target](auto&& args) {
+                if (try_any_cast<BlockFileCache*>(args[1]) == target) {
+                    *try_any_cast<int64_t*>(args[0]) = 20000;
+                    before_wait.count_down();
+                    resume.wait();
+                }
+            },
+            &monitor_callback);
+    sync_point->set_call_back(
+            "BlockFileCache::~BlockFileCache:shutdown_notified",
+            [&, target](auto&& args) {
+                if (try_any_cast<BlockFileCache*>(args[0]) == target) {
+                    shutdown_notified.count_down();
+                }
+            },
+            &shutdown_callback);
+    sync_point->enable_processing();
+    ASSERT_TRUE(cache->initialize());
+    ASSERT_TRUE(before_wait.wait_for(timeout));
+    auto closed = std::async(std::launch::async,
+                             [owned_cache = std::move(cache)]() mutable { owned_cache.reset(); });
+    Defer resume_before_join {[&] { resume.count_down(); }};
+    // Release the monitor after the notification so only the shutdown flag can stop its wait.
+    ASSERT_TRUE(shutdown_notified.wait_for(timeout));
+    resume.count_down();
+    ASSERT_EQ(std::future_status::ready, closed.wait_for(timeout));
+    closed.get();
 }
 
 TEST_F(BlockFileCacheTest, test_check_need_evict_cache_in_advance) {
