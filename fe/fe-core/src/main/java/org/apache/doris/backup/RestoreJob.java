@@ -66,6 +66,7 @@ import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.trees.plans.commands.BackupCommand;
 import org.apache.doris.nereids.trees.plans.commands.RestoreCommand;
 import org.apache.doris.persist.ColocatePersistInfo;
@@ -2621,6 +2622,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     newOlapTbl.checkAndSetName(originName, false);
                     db.unregisterTable(originName);
                     db.registerTable(newOlapTbl);
+                    // Advance the retiring staging name's revision under the lock so a query that
+                    // resolved aliasName just before atomic replace cannot publish a stale SQL cache entry.
+                    env.getSqlCacheManager().invalidateMetadataVersionsAboutTable(newOlapTbl.getId(),
+                            new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), aliasName));
 
                     // set the olap table state to normal immediately for querying
                     newOlapTbl.setState(OlapTableState.NORMAL);
@@ -2703,6 +2708,13 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                     db.unregisterTable(originName);
                     newViewTbl.setName(originName);
                     db.registerTable(newViewTbl);
+                    // Advance the retiring staging view name and origin view revisions under the lock
+                    // so concurrent queries cannot publish stale SQL cache entries.
+                    env.getSqlCacheManager().invalidateMetadataVersionsAboutTable(newViewTbl.getId(),
+                            new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), aliasName));
+                    env.getSqlCacheManager().invalidateMetadataVersionsAboutTable(
+                            originViewTbl == null ? -1L : originViewTbl.getId(),
+                            new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), originName));
 
                     LOG.info(
                             "restore with replace view {} name to {}, origin view={}"
