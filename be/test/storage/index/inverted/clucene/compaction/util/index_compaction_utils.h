@@ -45,6 +45,7 @@
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/storage_engine.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -431,9 +432,9 @@ class IndexCompactionUtils {
                     custom_check = nullptr,
             int64_t max_rows_per_segment = 100000, int32_t output_segment_start_id = 0,
             const std::optional<StorageResource>& output_storage_resource = std::nullopt) {
-        config::inverted_index_compaction_enable = is_index_compaction;
+        test::set_config(config::inverted_index_compaction_enable, is_index_compaction);
         // control max rows in one block
-        config::compaction_batch_size = max_rows_per_segment;
+        test::set_config(config::compaction_batch_size, max_rows_per_segment);
         // only base compaction can handle delete predicate
         BaseCompaction compaction(*engine_ref, tablet);
         compaction._input_rowsets = std::move(rowsets);

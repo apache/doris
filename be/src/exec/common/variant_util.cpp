@@ -706,7 +706,13 @@ bool has_schema_index_diff(const TabletSchema* new_schema, const TabletSchema* o
         }
     }
 
-    return false;
+    // A linked schema change keeps the old segments, which have no file for a newly added ANN index.
+    const TabletIndex* new_ann_index = new_schema->ann_index(column_new);
+    const TabletIndex* old_ann_index = old_schema->ann_index(column_old);
+    if ((new_ann_index == nullptr) != (old_ann_index == nullptr)) {
+        return true;
+    }
+    return new_ann_index != nullptr && !new_ann_index->is_same_except_id(old_ann_index);
 }
 
 MutableColumnPtr create_variant_binary_column() {

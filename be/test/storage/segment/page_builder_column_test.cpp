@@ -63,6 +63,7 @@
 #include "storage/segment/plain_page.h"
 #include "storage/segment/rle_page.h"
 #include "storage/storage_layout.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -394,10 +395,11 @@ void expect_batch_rejected_before_writing(ColumnWriter& writer, const IColumn& i
 
 } // namespace
 
-TEST(PageBuilderColumnTest, StringWriterValidatesOnlySelectedNonNullRows) {
-    const auto saved_limit = config::string_type_length_soft_limit_bytes;
+DORIS_TEST_CONFIG(PageBuilderColumnTest, StringWriterValidatesOnlySelectedNonNullRows) {
     config::string_type_length_soft_limit_bytes = 8;
-    Defer restore {[&] { config::string_type_length_soft_limit_bytes = saved_limit; }};
+}
+
+TEST(PageBuilderColumnTest, StringWriterValidatesOnlySelectedNonNullRows) {
     auto strings = ColumnString::create();
     for (const std::string value :
          {"too long to store", "ok", "ignored NULL payload", "tail", "too long to store"}) {

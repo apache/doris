@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "storage/segment/variant/v2/variant_assembler.h"
+#include "core/value/variant/variant_assembler.h"
 
 #include <algorithm>
 #include <cstring>
@@ -33,11 +33,11 @@
 #include "core/column/column_vector.h"
 #include "core/column/variant_column_utils.h"
 #include "core/column/variant_v2/column_variant_v2.h"
+#include "core/value/variant/variant_assembler_internal.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
+#include "core/value/variant/variant_storage_cell.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
-#include "storage/segment/variant/v2/variant_assembler_internal.h"
-#include "storage/segment/variant/v2/variant_storage_cell.h"
 #include "util/simd/bits.h"
 
 namespace doris::segment_v2::variant_v2 {
@@ -563,14 +563,13 @@ Status assemble_hierarchical_row(StorageMapKind storage_map_kind, bool has_root,
                                  std::span<const MaterializedSlot> materialized_slots,
                                  const PreparedHierarchicalBatch& batch, size_t row_index,
                                  VariantBatchBuilder::Row* row, StorageMapRowCursor* map_cursor,
-                                 DorisVector<MergeValue>* pending, ObjectEmitter* emitter,
-                                 bool* is_outer_null) {
+                                 StorageMapRowCursor* doc_cursor, DorisVector<MergeValue>* pending,
+                                 ObjectEmitter* emitter, bool* is_outer_null) {
     const bool has_sparse = storage_map_kind == StorageMapKind::SPARSE;
-    const bool has_doc = storage_map_kind == StorageMapKind::DOC;
     const bool has_root_sidecar_value =
             has_root && (batch.root_nulls == nullptr || batch.root_nulls[row_index] == 0) &&
             batch.root_values->get_data_at(row_index).size != 0;
-    const bool has_doc_row = has_doc && !map_cursor->row_empty(row_index);
+    const bool has_doc_row = doc_cursor != nullptr && !doc_cursor->row_empty(row_index);
     const bool reads_whole_variant = requested.empty();
     const auto candidate_slots = batch.candidate_materialized_slots(row_index);
 
@@ -597,7 +596,7 @@ Status assemble_hierarchical_row(StorageMapKind storage_map_kind, bool has_root,
     const StringRef requested_raw {requested_path.data(), requested_path.size()};
     emitter->start_row(row);
     if (has_doc_row) {
-        RETURN_IF_ERROR(emit_doc_row(row_index, requested_raw, reads_whole_variant, map_cursor,
+        RETURN_IF_ERROR(emit_doc_row(row_index, requested_raw, reads_whole_variant, doc_cursor,
                                      pending, emitter));
     } else {
         RETURN_IF_ERROR(emit_merged_row(batch.materialized, has_sparse, materialized_slots,
@@ -635,6 +634,14 @@ Status assemble_hierarchical(uint32_t path_encoding, StorageMapKind storage_map_
     StorageMapRowCursor map_cursor;
     PreparedHierarchicalBatch prepared = prepare_hierarchical_batch(
             storage_map_kind, has_root, materialized_slots, batch, &map_cursor);
+    StorageMapRowCursor legacy_doc_cursor;
+    auto* doc_cursor = storage_map_kind == StorageMapKind::DOC ? &map_cursor : nullptr;
+    // V1 blocks can have sparse paths on one row and a complete doc value on
+    // another. Use the doc map when that row has one, with sparse as fallback.
+    if (batch.legacy_doc_map != nullptr) {
+        legacy_doc_cursor.bind(batch.legacy_doc_map, batch.num_rows);
+        doc_cursor = &legacy_doc_cursor;
+    }
     VariantBatchBuilder builder(
             {.rows = batch.num_rows, .metadata_keys = materialized_slots.size() + 8});
     auto outer = ColumnUInt8::create();
@@ -651,9 +658,9 @@ Status assemble_hierarchical(uint32_t path_encoding, StorageMapKind storage_map_
             continue;
         }
         bool is_outer_null = false;
-        RETURN_IF_ERROR(assemble_hierarchical_row(storage_map_kind, has_root, requested,
-                                                  materialized_slots, prepared, row_index, &row,
-                                                  &map_cursor, &pending, &emitter, &is_outer_null));
+        RETURN_IF_ERROR(assemble_hierarchical_row(
+                storage_map_kind, has_root, requested, materialized_slots, prepared, row_index,
+                &row, &map_cursor, doc_cursor, &pending, &emitter, &is_outer_null));
         outer->insert_value(is_outer_null ? 1 : 0);
         row.finish();
     }
@@ -711,9 +718,6 @@ DorisVector<MaterializedSlot> build_materialized_slots(const VariantAssemblerOpt
         return left.relative_path.empty() && !right.relative_path.empty();
     });
 
-    for (const MaterializedSlot& slot : slots) {
-        DORIS_CHECK_LE(slot.relative_path.get_parts().size(), VARIANT_MAX_NESTING_DEPTH);
-    }
     return slots;
 }
 
@@ -762,6 +766,14 @@ Result<std::unique_ptr<VariantAssembler>> VariantAssembler::create(
         VariantAssemblerOptions options) {
     RETURN_IF_ERROR_RESULT(check_options(options));
     DorisVector<MaterializedSlot> materialized = build_materialized_slots(options);
+    for (const MaterializedSlot& slot : materialized) {
+        // Older writers could materialize paths deeper than the V2 builder can encode.
+        if (slot.relative_path.get_parts().size() > VARIANT_MAX_NESTING_DEPTH) {
+            return ResultError(
+                    Status::NotSupported("Variant materialized path exceeds maximum depth {}",
+                                         VARIANT_MAX_NESTING_DEPTH));
+        }
+    }
     return std::unique_ptr<VariantAssembler>(
             new VariantAssembler(options.path_encoding, options.storage_map_kind, options.has_root,
                                  options.requested_path, std::move(materialized)));

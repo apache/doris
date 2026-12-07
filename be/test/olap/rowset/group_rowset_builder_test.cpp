@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <string>
@@ -44,10 +45,10 @@
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/tablet_info.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
-static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* engine_ref = nullptr;
 
 static void open_engine() {
@@ -64,9 +65,6 @@ static void open_engine() {
 }
 
 static void set_up() {
-    char buffer[MAX_PATH_LEN];
-    EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-    config::storage_root_path = std::string(buffer) + "/data_test";
     auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
     ASSERT_TRUE(st.ok()) << st;
     st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -97,6 +95,11 @@ public:
     static void SetUpTestSuite() { set_up(); }
     static void TearDownTestSuite() { tear_down(); }
 };
+
+// The suite's storage engine lives in ./data_test; restart_engine() opens it there again.
+DORIS_TEST_SUITE_CONFIG(GroupRowsetBuilderTest) {
+    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+}
 
 TEST_F(GroupRowsetBuilderTest, buildWithChangelogMeta) {
     std::unique_ptr<RuntimeProfile> profile = std::make_unique<RuntimeProfile>("CreateTablet");

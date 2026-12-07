@@ -38,6 +38,7 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "storage/segment/virtual_column_iterator.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2 {
 
@@ -131,6 +132,10 @@ protected:
     std::shared_ptr<MockIndexFileReader> _file_reader;
     std::shared_ptr<AnnIndexReader> _reader;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnIndexLoadTest) {
+    doris::declare_vector_search_test_config();
+}
 
 TEST_P(AnnIndexLoadTest, OpenStatusReachesIterator) {
     expect_open_failure();

@@ -33,6 +33,7 @@
 #include "storage/index/inverted/snii/snii_query_test_util.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
+#include "testutil/test_config.h"
 
 using namespace doris::snii;
 using doris::Status;
@@ -171,16 +172,17 @@ public:
     ScopedCandidateRatio(int32_t bp, int32_t min_rows)
             : _saved_bp(doris::config::gram_index_max_candidate_ratio_bp),
               _saved_min_rows(doris::config::gram_index_candidate_ratio_min_rows) {
-        doris::config::gram_index_max_candidate_ratio_bp = bp;
-        doris::config::gram_index_candidate_ratio_min_rows = min_rows;
+        doris::test::set_config(doris::config::gram_index_max_candidate_ratio_bp, bp);
+        doris::test::set_config(doris::config::gram_index_candidate_ratio_min_rows, min_rows);
     }
     ScopedCandidateRatio(const ScopedCandidateRatio&) = delete;
     ScopedCandidateRatio& operator=(const ScopedCandidateRatio&) = delete;
     ScopedCandidateRatio(ScopedCandidateRatio&&) = delete;
     ScopedCandidateRatio& operator=(ScopedCandidateRatio&&) = delete;
     ~ScopedCandidateRatio() {
-        doris::config::gram_index_max_candidate_ratio_bp = _saved_bp;
-        doris::config::gram_index_candidate_ratio_min_rows = _saved_min_rows;
+        doris::test::set_config(doris::config::gram_index_max_candidate_ratio_bp, _saved_bp);
+        doris::test::set_config(doris::config::gram_index_candidate_ratio_min_rows,
+                                _saved_min_rows);
     }
 
 private:
