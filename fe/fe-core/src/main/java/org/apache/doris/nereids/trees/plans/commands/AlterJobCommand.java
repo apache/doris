@@ -154,7 +154,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                 }
                 boolean sqlModified = isSqlModified(streamingJob.getExecuteSql());
                 if (sqlModified) {
-                    checkUnmodifiableProperties(streamingJob.getExecuteSql());
+                    checkUnmodifiableProperties(streamingJob);
                 }
                 if (!propModified && !sqlModified) {
                     throw new AnalysisException("No properties or sql changed in ALTER JOB");
@@ -308,8 +308,8 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
     /**
      * Check if there are any unmodifiable properties in TVF
      */
-    private void checkUnmodifiableProperties(String originExecuteSql) throws AnalysisException {
-        Pair<List<String>, UnboundTVFRelation> origin = getTargetTableAndTvf(originExecuteSql);
+    private void checkUnmodifiableProperties(StreamingInsertJob job) throws AnalysisException {
+        Pair<List<String>, UnboundTVFRelation> origin = getTargetTableAndTvf(job.getExecuteSql());
         Pair<List<String>, UnboundTVFRelation> input = getTargetTableAndTvf(sql);
         UnboundTVFRelation originTvf = origin.second;
         UnboundTVFRelation inputTvf = input.second;
@@ -347,8 +347,8 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                                     inputTvf.getProperties().getMap().get(unmodifiable)),
                             "The '%s' property cannot be modified in ALTER JOB for cdc_stream", unmodifiable);
                 }
-                // Validate merged resource properties as the ALTER caller, before schema discovery.
-                new CdcStreamTableValuedFunction(inputTvf.getProperties().getMap(), false)
+                // Resolve certificates in the job's database while retaining the ALTER caller's identity.
+                new CdcStreamTableValuedFunction(inputTvf.getProperties().getMap(), false, job.getDbId())
                         .checkAuth(ConnectContext.get());
                 break;
             default:

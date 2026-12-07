@@ -133,6 +133,40 @@ class TableSchemaServiceTest {
     }
 
     @Test
+    void postgresEmptyDatabaseFallsBackToUrlAndExplicitDatabaseTakesPrecedence() throws Exception {
+        for (String database : List.of("", "configured_db")) {
+            GetTableSchemasRequest request = new GetTableSchemasRequest();
+            request.setDataSource("POSTGRES");
+            request.setConfig(
+                    Map.of(
+                            DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://localhost:5433/url_db",
+                            DataSourceConfigKeys.DATABASE, database,
+                            DataSourceConfigKeys.SCHEMA, "public",
+                            DataSourceConfigKeys.USER, "source_user",
+                            DataSourceConfigKeys.PASSWORD, "secret"));
+            SQLException failure = new SQLException("stop before metadata discovery", "08001");
+            try (var driver = Mockito.mockStatic(DriverManager.class)) {
+                driver.when(
+                                () ->
+                                        DriverManager.getConnection(
+                                                Mockito.anyString(), Mockito.any(Properties.class)))
+                        .thenThrow(failure);
+                SQLException result =
+                        assertThrows(
+                                SQLException.class,
+                                () -> new TableSchemaService().getTableSchemas(request));
+                assertSame(failure, result.getCause());
+                String expectedDatabase = database.isEmpty() ? "url_db" : database;
+                driver.verify(
+                        () ->
+                                DriverManager.getConnection(
+                                        Mockito.eq("jdbc:postgresql://localhost:5433/" + expectedDatabase),
+                                        Mockito.any(Properties.class)));
+            }
+        }
+    }
+
+    @Test
     void inspectionClosesConnectionOnSuccessAndMetadataFailure() throws Exception {
         for (boolean fail : List.of(false, true)) {
             Connection connection = Mockito.mock(Connection.class);

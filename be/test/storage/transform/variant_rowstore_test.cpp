@@ -41,6 +41,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/tablet/base_tablet.h"
 #include "storage/transform/block_transform.h"
+#include "testutil/test_config.h"
 #include "testutil/variant_util.h"
 #include "util/jsonb/serialize.h"
 #include "util/jsonb_document.h"
@@ -353,9 +354,9 @@ TEST_F(VariantRowStoreTest, VariantAfterPartialUpdateFill) {
     insert_variant_json(block, 1, R"({"p":8})");
 
     auto saved = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
-    config::enable_merge_on_write_correctness_check = saved;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved);
     ASSERT_TRUE(st.ok()) << st;
 
     // the chain widened to full width and kept both rows
@@ -898,9 +899,9 @@ TEST_F(VariantRowStoreTest, RowStoreFillAfterPartialUpdate) {
     }
 
     auto saved = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
-    config::enable_merge_on_write_correctness_check = saved;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved);
     ASSERT_TRUE(st.ok()) << st;
 
     // widened to full width; generator registered on the post-fill block

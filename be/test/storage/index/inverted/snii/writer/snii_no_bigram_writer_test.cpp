@@ -61,7 +61,7 @@ const std::vector<std::string> kRows = {
 };
 const std::vector<uint32_t> kExpectedPhraseDocs = {0, 2};
 
-class SniiNoBigramWriter : public testing::Test {
+class SniiNoBigramWriter : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
         auto fs = io::global_local_filesystem();

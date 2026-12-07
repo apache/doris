@@ -52,6 +52,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/transform/block_transform.h"
 #include "storage/transform/partial_update_fill.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -149,10 +150,10 @@ protected:
     // cardinality / contains assertions are meaningful).
     Status run_flexible_fill(TransformExecContext& ctx, Block* block) {
         auto saved = config::enable_merge_on_write_correctness_check;
-        config::enable_merge_on_write_correctness_check = false;
+        test::set_config(config::enable_merge_on_write_correctness_check, false);
         FlexiblePartialUpdateFillStage stage;
         auto st = stage.apply(ctx, block);
-        config::enable_merge_on_write_correctness_check = saved;
+        test::set_config(config::enable_merge_on_write_correctness_check, saved);
         return st;
     }
 
@@ -1366,12 +1367,12 @@ TEST_F(FlexiblePartialUpdateTest, FlushCountsAggregatedAwayRows) {
     }
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     int64_t writer_num_rows = 0;
     const auto flush_status = flush_partial_rowset(schema, 3726, 3, tablet, mow, pui, &block,
                                                    &output, nullptr, &writer_num_rows);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
     EXPECT_EQ(output->rowset_meta()->num_rows(), 1);
@@ -1421,11 +1422,11 @@ TEST_F(FlexiblePartialUpdateTest, VerticalWriterPersistsFilledRows) {
     }
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     const auto flush_status =
             flush_partial_rowset(schema, 3712, 3, tablet, mow, pui, &block, &output);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
     ASSERT_EQ(output->rowset_meta()->num_rows(), 2);
@@ -1502,13 +1503,13 @@ TEST_F(FlexiblePartialUpdateTest, VerticalWriterPersistsRowsAcrossSegments) {
     Block third_segment = make_block({{3, 33, 8}});
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     int64_t writer_num_rows = 0;
     const auto flush_status = flush_partial_rowset_segments(
             schema, 3742, 3, tablet, mow, pui, {&first_segment, &second_segment, &third_segment},
             &output, nullptr, &writer_num_rows);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
     EXPECT_EQ(output->rowset_meta()->num_rows(), 3);

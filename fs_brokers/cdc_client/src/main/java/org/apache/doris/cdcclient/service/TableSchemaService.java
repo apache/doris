@@ -453,7 +453,7 @@ public class TableSchemaService {
         String database = config.get(DataSourceConfigKeys.DATABASE);
         String url;
         if (source == DataSource.POSTGRES) {
-            if (database == null) {
+            if (StringUtils.isEmpty(database)) {
                 database = props.getProperty("PGDBNAME");
             }
             props.putIfAbsent("connectTimeout", Long.toString(DEFAULT_JDBC_TIMEOUT.getSeconds()));

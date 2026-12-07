@@ -253,6 +253,9 @@ class CdcSchemaClientTest {
         postgres.setConfig(Map.of(DataSourceConfigKeys.SCHEMA, "public"));
         Assertions.assertEquals("other_db",
                 CdcSchemaClient.parseResponse(response(table), postgres).get(0).getDatabaseName());
+        postgres.setConfig(Map.of(DataSourceConfigKeys.DATABASE, "", DataSourceConfigKeys.SCHEMA, "public"));
+        Assertions.assertEquals("other_db",
+                CdcSchemaClient.parseResponse(response(table), postgres).get(0).getDatabaseName());
         table.setDatabaseName(null);
         Assertions.assertThrows(JobException.class,
                 () -> CdcSchemaClient.parseResponse(response(table), postgres));

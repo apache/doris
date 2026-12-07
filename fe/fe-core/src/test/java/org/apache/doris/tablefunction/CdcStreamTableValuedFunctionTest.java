@@ -88,7 +88,7 @@ public class CdcStreamTableValuedFunctionTest {
             contexts.when(ConnectContext::get).thenReturn(context);
             Assertions.assertThrows(AnalysisException.class,
                     () -> new CdcStreamTableValuedFunction(properties));
-            Assertions.assertDoesNotThrow(() -> new CdcStreamTableValuedFunction(properties, false));
+            Assertions.assertDoesNotThrow(() -> new CdcStreamTableValuedFunction(properties, false, null));
             context.getState().setInternal(true);
             Assertions.assertDoesNotThrow(() -> new CdcStreamTableValuedFunction(properties));
         }
@@ -229,12 +229,14 @@ public class CdcStreamTableValuedFunctionTest {
     }
 
     @Test
-    public void testCertificateUsesCurrentDatabaseWithoutChangingOriginalReference() throws Exception {
+    public void testCertificateUsesSessionOrJobDatabaseWithoutChangingOriginalReference() throws Exception {
         Env env = Mockito.mock(Env.class);
         InternalCatalog catalog = Mockito.mock(InternalCatalog.class);
         SmallFileMgr files = Mockito.mock(SmallFileMgr.class);
         ConnectContext context = new ConnectContext();
         context.setDatabase("certificate_db");
+        ConnectContext alterContext = new ConnectContext();
+        alterContext.setDatabase("other_db");
         Mockito.when(env.getInternalCatalog()).thenReturn(catalog);
         Mockito.when(env.getSmallFileMgr()).thenReturn(files);
         Mockito.when(env.getMasterHost()).thenReturn("master.example");
@@ -261,8 +263,17 @@ public class CdcStreamTableValuedFunctionTest {
                 Assertions.assertEquals("master.example:18030", request.getFrontendAddress());
                 Assertions.assertEquals("FILE:ca.pem", properties.get(DataSourceConfigKeys.SSL_ROOTCERT));
             }
+            contexts.when(ConnectContext::get).thenReturn(alterContext);
+            CdcStreamTableValuedFunction altered = new CdcStreamTableValuedFunction(properties, false, 42L);
+            FetchRecordRequest request = OBJECT_MAPPER.readValue(
+                    altered.getBackendConnectProperties().get("http.payload"), FetchRecordRequest.class);
+            Assertions.assertEquals("FILE:7:abc", request.getConfig().get(DataSourceConfigKeys.SSL_ROOTCERT));
+            Assertions.assertEquals("FILE:ca.pem", properties.get(DataSourceConfigKeys.SSL_ROOTCERT));
+            Assertions.assertSame(alterContext, ConnectContext.get());
+            Assertions.assertEquals("other_db", alterContext.getDatabase());
+            Mockito.verify(catalog, Mockito.never()).getDbNullable("other_db");
         }
-        Mockito.verify(files, Mockito.times(2))
+        Mockito.verify(files, Mockito.times(3))
                 .getSmallFile(42L, StreamingInsertJob.JOB_FILE_CATALOG, "ca.pem", true);
     }
 

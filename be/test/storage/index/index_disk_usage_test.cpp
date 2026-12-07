@@ -41,6 +41,7 @@
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -714,7 +715,7 @@ TEST_F(IndexDiskUsageCollectorTest, CollectSniiAttributesSparseNormsToTheIndex) 
     };
     auto collect = [&](bool sparse, const std::string& rowset_id) {
         const bool debug_points_were_enabled = config::enable_debug_points;
-        config::enable_debug_points = !sparse;
+        test::set_config(config::enable_debug_points, !sparse);
         DebugPoints::instance()->clear();
         if (!sparse) {
             DebugPoints::instance()->add("LogicalIndexWriter::build_norms_section.dense_norms");
@@ -725,7 +726,7 @@ TEST_F(IndexDiskUsageCollectorTest, CollectSniiAttributesSparseNormsToTheIndex) 
         const std::string prefix =
                 write_segment(InvertedIndexStorageFormatPB::SNII, rowset_id, schema, &specs);
         DebugPoints::instance()->clear();
-        config::enable_debug_points = debug_points_were_enabled;
+        test::set_config(config::enable_debug_points, debug_points_were_enabled);
         return collect_snii(prefix, schema, /*position_detail=*/false);
     };
 
@@ -916,9 +917,7 @@ TEST_F(IndexDiskUsageCollectorTest, CollectUsesPersistedV1IndexFileSize) {
 
 TEST_F(IndexDiskUsageCollectorTest, CollectSniiPositionDetailChecksCancellationPerBlock) {
     // Small dictionary blocks make the position scan cross many blocks.
-    const int32_t saved_block_bytes = config::snii_target_dict_block_bytes;
-    config::snii_target_dict_block_bytes = 256;
-    Defer restore_block_bytes {[&] { config::snii_target_dict_block_bytes = saved_block_bytes; }};
+    test::set_config(config::snii_target_dict_block_bytes, 256);
     auto schema = create_schema();
     std::vector<IndexSpec> specs {
             {.index = text_index(1, true), .column_index = 1, .feed = feed_many_text}};

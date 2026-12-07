@@ -33,6 +33,7 @@
 #include "exec/pipeline/dependency.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -499,9 +500,7 @@ TEST_F(DataStreamRecvrTest, TestRemoteMemLimitSender) {
     EXPECT_EQ(sender->_num_remaining_senders, 3);
     EXPECT_EQ(sender->_block_queue.size(), 0);
 
-    config::exchg_node_buffer_size_bytes = 1;
-
-    Defer set_([&]() { config::exchg_node_buffer_size_bytes = 20485760; });
+    test::set_config(config::exchg_node_buffer_size_bytes, 1);
 
     {
         auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});

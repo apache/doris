@@ -36,6 +36,7 @@
 #include "storage/index/index_iterator.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/inverted/inverted_index_reader.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 namespace {
@@ -116,10 +117,10 @@ TEST(LikeGramIndexTest, ConfigDisabledSkipsPushDown) {
     ColumnsWithTypeAndName args {const_string_arg("hello|world")};
 
     const bool saved_enable = config::enable_gram_index_regexp;
-    config::enable_gram_index_regexp = false;
+    test::set_config(config::enable_gram_index_regexp, false);
     const Status status =
             function.evaluate_inverted_index(args, names, {&iterator}, 100, nullptr, result);
-    config::enable_gram_index_regexp = saved_enable;
+    test::set_config(config::enable_gram_index_regexp, saved_enable);
 
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_TRUE(result.is_empty());

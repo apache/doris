@@ -38,6 +38,7 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -238,13 +239,13 @@ TEST_P(FfiPaimonPrimaryKeyWriteTest, RejectedReportAbortsFilesAndReleasesMemory)
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
 }
 
-TEST_P(FfiPaimonPrimaryKeyWriteTest, FailedPrepareAbortsFilesAndReleasesMemory) {
-    const bool previous = config::enable_debug_points;
-    Defer restore([&] {
-        DebugPoints::instance()->remove("FfiPaimonWriteBackend.prepare.fail");
-        config::enable_debug_points = previous;
-    });
+DORIS_TEST_CONFIG(FfiPaimonPrimaryKeyWriteTest, FailedPrepareAbortsFilesAndReleasesMemory) {
     config::enable_debug_points = true;
+}
+
+TEST_P(FfiPaimonPrimaryKeyWriteTest, FailedPrepareAbortsFilesAndReleasesMemory) {
+    Defer remove_debug_point(
+            [] { DebugPoints::instance()->remove("FfiPaimonWriteBackend.prepare.fail"); });
     ASSERT_TRUE(open().ok());
     auto block = input();
     ASSERT_TRUE(write(block).ok());
@@ -275,10 +276,11 @@ TEST_P(FfiPaimonPrimaryKeyWriteTest, OverwritePreparesAbortableFiles) {
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
 }
 
-TEST_P(FfiPaimonPrimaryKeyWriteTest, ExhaustedKeyValueBufferReleasesMemory) {
-    const auto previous = config::paimon_rust_writer_memory_limit_bytes;
-    Defer restore([&] { config::paimon_rust_writer_memory_limit_bytes = previous; });
+DORIS_TEST_CONFIG(FfiPaimonPrimaryKeyWriteTest, ExhaustedKeyValueBufferReleasesMemory) {
     config::paimon_rust_writer_memory_limit_bytes = 32 * 1024;
+}
+
+TEST_P(FfiPaimonPrimaryKeyWriteTest, ExhaustedKeyValueBufferReleasesMemory) {
     auto schema = _sink.table_desc.schema_json;
     schema.replace(schema.find("\"1 b\""), 5, "\"16 mb\"");
     _sink.table_desc.__set_schema_json(schema);
@@ -307,13 +309,13 @@ TEST_P(FfiPaimonPrimaryKeyWriteTest, ExhaustedKeyValueBufferReleasesMemory) {
 
 INSTANTIATE_TEST_SUITE_P(BucketModes, FfiPaimonPrimaryKeyWriteTest, testing::Values("2", "-1"));
 
-TEST_F(FfiPaimonWriteBackendTest, FailedPrepareAbortsRolledFilesAndReleasesBudget) {
-    const bool previous = config::enable_debug_points;
-    Defer restore([&] {
-        DebugPoints::instance()->remove("FfiPaimonWriteBackend.prepare.fail");
-        config::enable_debug_points = previous;
-    });
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, FailedPrepareAbortsRolledFilesAndReleasesBudget) {
     config::enable_debug_points = true;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, FailedPrepareAbortsRolledFilesAndReleasesBudget) {
+    Defer remove_debug_point(
+            [] { DebugPoints::instance()->remove("FfiPaimonWriteBackend.prepare.fail"); });
     ASSERT_TRUE(open().ok());
     auto block = input();
     ASSERT_TRUE(write(block).ok());
@@ -496,10 +498,11 @@ TEST_F(FfiPaimonWriteBackendTest, WideRowsUseIndividualBatches) {
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
 }
 
-TEST_F(FfiPaimonWriteBackendTest, RowAboveBudgetFailsBeforeArrowAllocationAndCanRetry) {
-    const auto previous = config::paimon_rust_writer_memory_limit_bytes;
-    Defer restore([&] { config::paimon_rust_writer_memory_limit_bytes = previous; });
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, RowAboveBudgetFailsBeforeArrowAllocationAndCanRetry) {
     config::paimon_rust_writer_memory_limit_bytes = 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, RowAboveBudgetFailsBeforeArrowAllocationAndCanRetry) {
     auto json = _sink.table_desc.schema_json;
     json.replace(json.find("\"INT\""), 5, "\"STRING\"");
     json.replace(json.find("\"1 b\""), 5, "\"128 mb\"");
@@ -520,7 +523,7 @@ TEST_F(FfiPaimonWriteBackendTest, RowAboveBudgetFailsBeforeArrowAllocationAndCan
     ASSERT_TRUE(_backend.close().ok());
     EXPECT_EQ(file_count(), 0);
 
-    config::paimon_rust_writer_memory_limit_bytes = 64 * 1024 * 1024;
+    test::set_config(config::paimon_rust_writer_memory_limit_bytes, 64 * 1024 * 1024);
     RuntimeProfile retry_profile {"retry-wide-row"};
     FfiPaimonWriteBackend retry;
     ASSERT_TRUE(retry.open(_sink, _state.get(), &retry_profile).ok());
@@ -616,10 +619,11 @@ TEST_F(FfiPaimonWriteBackendTest, AbortBeforePublicationRemovesPreparedFiles) {
     EXPECT_EQ(file_count(), 0);
 }
 
-TEST_F(FfiPaimonWriteBackendTest, DictionaryEncodedInputFlushesBeforeExhaustingBudget) {
-    const auto previous = config::paimon_rust_writer_memory_limit_bytes;
-    Defer restore([&] { config::paimon_rust_writer_memory_limit_bytes = previous; });
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, DictionaryEncodedInputFlushesBeforeExhaustingBudget) {
     config::paimon_rust_writer_memory_limit_bytes = 16 * 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, DictionaryEncodedInputFlushesBeforeExhaustingBudget) {
     auto json = _sink.table_desc.schema_json;
     json.replace(json.find("\"INT\""), 5, "\"STRING\"");
     json.replace(json.find("\"1 b\""), 5, "\"128 mb\"");
@@ -651,10 +655,12 @@ TEST_F(FfiPaimonWriteBackendTest, DictionaryEncodedInputFlushesBeforeExhaustingB
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
 }
 
-TEST_F(FfiPaimonWriteBackendTest, ResourceExhaustionReleasesBudgetAndAllowsRetryAfterOnlineUpdate) {
-    const auto previous = config::paimon_rust_writer_memory_limit_bytes;
-    Defer restore([&] { config::paimon_rust_writer_memory_limit_bytes = previous; });
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest,
+                  ResourceExhaustionReleasesBudgetAndAllowsRetryAfterOnlineUpdate) {
     config::paimon_rust_writer_memory_limit_bytes = 128 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, ResourceExhaustionReleasesBudgetAndAllowsRetryAfterOnlineUpdate) {
     const auto before = _state->query_mem_tracker()->consumption();
     ASSERT_TRUE(open().ok());
     auto block = input();
@@ -675,7 +681,7 @@ TEST_F(FfiPaimonWriteBackendTest, ResourceExhaustionReleasesBudgetAndAllowsRetry
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), before);
 
     // New writers must observe the updated limit without restarting the BE.
-    config::paimon_rust_writer_memory_limit_bytes = 4 * 1024 * 1024;
+    test::set_config(config::paimon_rust_writer_memory_limit_bytes, 4 * 1024 * 1024);
     RuntimeProfile retry_profile {"retry-after-memory-update"};
     FfiPaimonWriteBackend retry;
     ASSERT_TRUE(retry.open(_sink, _state.get(), &retry_profile).ok());
@@ -713,10 +719,11 @@ TEST_F(FfiPaimonWriteBackendTest, CancellationDoesNotSendAnotherBatch) {
     EXPECT_EQ(file_count(), 0);
 }
 
-TEST_F(FfiPaimonWriteBackendTest, AdmissionSlotIsReturnedAfterClose) {
-    const auto previous = config::paimon_rust_writer_max_concurrency;
-    Defer restore([&] { config::paimon_rust_writer_max_concurrency = previous; });
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, AdmissionSlotIsReturnedAfterClose) {
     config::paimon_rust_writer_max_concurrency = 1;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, AdmissionSlotIsReturnedAfterClose) {
     ASSERT_TRUE(open().ok());
     RuntimeProfile second_profile {"rejected-writer"};
     FfiPaimonWriteBackend second;
@@ -733,10 +740,12 @@ TEST_F(FfiPaimonWriteBackendTest, AdmissionSlotIsReturnedAfterClose) {
     ASSERT_TRUE(third.close().ok());
 }
 
-TEST_F(FfiPaimonWriteBackendTest, OnlineConcurrencyIncreaseAdmitsWriterWithoutClosingActiveOne) {
-    const auto previous = config::paimon_rust_writer_max_concurrency;
-    Defer restore([&] { config::paimon_rust_writer_max_concurrency = previous; });
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest,
+                  OnlineConcurrencyIncreaseAdmitsWriterWithoutClosingActiveOne) {
     config::paimon_rust_writer_max_concurrency = 1;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, OnlineConcurrencyIncreaseAdmitsWriterWithoutClosingActiveOne) {
     ASSERT_TRUE(open().ok());
     const auto active_memory = _state->query_mem_tracker()->consumption();
     RuntimeProfile rejected_profile {"concurrency-rejection"};
@@ -747,7 +756,7 @@ TEST_F(FfiPaimonWriteBackendTest, OnlineConcurrencyIncreaseAdmitsWriterWithoutCl
     ASSERT_TRUE(rejected.close().ok());
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), active_memory);
 
-    config::paimon_rust_writer_max_concurrency = 2;
+    test::set_config(config::paimon_rust_writer_max_concurrency, 2);
     RuntimeProfile retry_profile {"concurrency-retry"};
     FfiPaimonWriteBackend retry;
     ASSERT_TRUE(retry.open(_sink, _state.get(), &retry_profile).ok());
@@ -762,10 +771,11 @@ TEST_F(FfiPaimonWriteBackendTest, OnlineConcurrencyIncreaseAdmitsWriterWithoutCl
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
 }
 
-TEST_F(FfiPaimonWriteBackendTest, FailedOpenReturnsBudgetAndAdmissionSlot) {
-    const auto previous = config::paimon_rust_writer_max_concurrency;
-    Defer restore([&] { config::paimon_rust_writer_max_concurrency = previous; });
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, FailedOpenReturnsBudgetAndAdmissionSlot) {
     config::paimon_rust_writer_max_concurrency = 1;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, FailedOpenReturnsBudgetAndAdmissionSlot) {
     auto tracker = _state->query_mem_tracker();
     const auto before = tracker->consumption();
     {

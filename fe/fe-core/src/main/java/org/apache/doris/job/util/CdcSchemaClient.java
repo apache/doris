@@ -132,7 +132,7 @@ public final class CdcSchemaClient {
             databaseMatches = database.toLowerCase(Locale.ROOT).equals(table.getDatabaseName());
         }
         if (StringUtils.isBlank(table.getDatabaseName())
-                || ((database != null || !postgres) && !databaseMatches)
+                || ((StringUtils.isNotEmpty(database) || !postgres) && !databaseMatches)
                 || !Objects.equals(schema, table.getSchemaName())) {
             throw new JobException("Unexpected source database/schema in getTableSchemas response: "
                     + table.getDatabaseName() + "." + table.getSchemaName() + "." + table.getTableName());

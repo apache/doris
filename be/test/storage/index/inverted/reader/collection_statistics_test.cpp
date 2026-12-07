@@ -67,6 +67,7 @@
 #include "storage/rowset/rowset_reader.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"

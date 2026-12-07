@@ -63,11 +63,11 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
     private final boolean includeDeleteSign;
 
     public CdcStreamTableValuedFunction(Map<String, String> properties) throws AnalysisException {
-        this(properties, ConnectContext.get() == null || !ConnectContext.get().getState().isInternal());
+        this(properties, ConnectContext.get() == null || !ConnectContext.get().getState().isInternal(), null);
     }
 
-    /** ALTER may reuse an unchanged URL after checking source identity. */
-    public CdcStreamTableValuedFunction(Map<String, String> properties, boolean validateJdbcUrl)
+    /** ALTER reuses the validated URL and resolves certificates in the job's database. */
+    public CdcStreamTableValuedFunction(Map<String, String> properties, boolean validateJdbcUrl, Long dbId)
             throws AnalysisException {
         properties = StreamingJobUtils.normalizeSourceTableProperties(properties);
         validateProperties(properties);
@@ -81,20 +81,23 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
             }
         }
         includeDeleteSign = Boolean.parseBoolean(properties.getOrDefault(INCLUDE_DELETE_SIGN, "false"));
-        processProps(properties);
+        processProps(properties, dbId);
     }
 
-    private void processProps(Map<String, String> properties) throws AnalysisException {
+    private void processProps(Map<String, String> properties, Long dbId) throws AnalysisException {
         Map<String, String> copyProps;
         try {
             copyProps = new HashMap<>(properties);
             String certificate = properties.get(DataSourceConfigKeys.SSL_ROOTCERT);
             if (certificate != null) {
-                var database = Env.getCurrentEnv().getInternalCatalog()
-                        .getDbNullable(ConnectContext.get().getDatabase());
-                Preconditions.checkNotNull(database,
-                        "A current database is required to resolve ssl_rootcert");
-                copyProps = StreamingJobUtils.convertCertFile(database.getId(), properties);
+                if (dbId == null) {
+                    var database = Env.getCurrentEnv().getInternalCatalog()
+                            .getDbNullable(ConnectContext.get().getDatabase());
+                    Preconditions.checkNotNull(database,
+                            "A current database is required to resolve ssl_rootcert");
+                    dbId = database.getId();
+                }
+                copyProps = StreamingJobUtils.convertCertFile(dbId, properties);
             }
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e);
