@@ -20,6 +20,7 @@ package org.apache.doris.nereids.types;
 import org.apache.doris.catalog.BuiltinAggregateFunctions;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
@@ -30,7 +31,11 @@ import org.apache.doris.nereids.util.TypeCoercionUtils;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterators;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -44,6 +49,8 @@ import java.util.stream.Collectors;
 public class AggStateType extends DataType {
 
     public static final int WIDTH = 16;
+    // Budget per state descriptor, including container, argument and serialized result nodes.
+    static final int MAX_SIGNATURE_NODES = 8192;
 
     private static final Map<String, String> aliasToName = ImmutableMap.<String, String>builder()
             .put("substr", "substring")
@@ -75,6 +82,8 @@ public class AggStateType extends DataType {
     private final DataType resultType;
     // Legacy columns omit the result type in their catalog and wire representations.
     private final boolean resultTypeInferredFromLegacy;
+    // Shared argument and result types occupy separate nodes in the serialized descriptor.
+    private final int expandedNodeCount;
 
     /**
      * Constructor for AggStateType
@@ -85,7 +94,7 @@ public class AggStateType extends DataType {
      */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, null);
+        this(functionName, subTypes, subTypeNullables, returnNullable, null, false);
     }
 
     /** Constructor retaining the producer's result signature. */
@@ -109,6 +118,42 @@ public class AggStateType extends DataType {
         Preconditions.checkState(subTypes.size() == subTypeNullables.size(),
                 "AggStateType' subTypes.size()!=subTypeNullables.size()");
         this.returnNullable = returnNullable;
+        this.expandedNodeCount = countSignatureNodes();
+        if (expandedNodeCount > MAX_SIGNATURE_NODES) {
+            throw new AnalysisException("AGG_STATE signature for " + functionName + " exceeds the limit of "
+                    + MAX_SIGNATURE_NODES + " type nodes");
+        }
+    }
+
+    private int countSignatureNodes() {
+        int nodes = 1; // The AGG_STATE node itself.
+        Deque<Iterator<DataType>> pending = new ArrayDeque<>();
+        pending.push(subTypes.iterator());
+        if (resultType != null && !resultTypeInferredFromLegacy) {
+            pending.push(Iterators.singletonIterator(resultType));
+        }
+        while (!pending.isEmpty() && nodes <= MAX_SIGNATURE_NODES) {
+            Iterator<DataType> children = pending.peek();
+            if (!children.hasNext()) {
+                pending.pop();
+                continue;
+            }
+            DataType type = children.next();
+            if (type instanceof AggStateType) {
+                nodes += ((AggStateType) type).expandedNodeCount;
+                continue;
+            }
+            nodes++;
+            if (type instanceof ArrayType) {
+                pending.push(Iterators.singletonIterator(((ArrayType) type).getItemType()));
+            } else if (type instanceof MapType) {
+                MapType map = (MapType) type;
+                pending.push(Iterators.forArray(map.getKeyType(), map.getValueType()));
+            } else if (type instanceof StructType) {
+                pending.push(Iterators.transform(((StructType) type).getFields().iterator(), StructField::getDataType));
+            }
+        }
+        return Math.min(nodes, MAX_SIGNATURE_NODES + 1);
     }
 
     /** Record a declaration without binding functions or consulting the session in the parser. */
