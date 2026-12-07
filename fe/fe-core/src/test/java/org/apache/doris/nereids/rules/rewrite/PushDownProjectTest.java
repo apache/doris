@@ -20,6 +20,8 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -28,7 +30,9 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.PreferPushDownProject;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -40,6 +44,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
@@ -49,6 +54,7 @@ import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Test;
 
@@ -239,5 +245,32 @@ public class PushDownProjectTest implements MemoPatternMatchSupported {
                                     && rewrittenPredicate.anyMatch(SlotReference.class::isInstance)
                                     && !rewrittenPredicate.anyMatch(PreferPushDownProject.class::isInstance);
                         }));
+    }
+
+    @Test
+    public void shouldNotPushDownPreferPushDownProjectInsideLambda() {
+        LogicalPlan rStudent = new LogicalOlapScan(PlanConstructor.getNextRelationId(), PlanConstructor.student,
+                ImmutableList.of(""));
+        LogicalPlan rScore = new LogicalOlapScan(PlanConstructor.getNextRelationId(), PlanConstructor.score,
+                ImmutableList.of(""));
+        SlotReference arrSlot = new SlotReference("arr", ArrayType.of(ArrayType.of(TinyIntType.INSTANCE)));
+        ArrayItemReference itemRef = new ArrayItemReference("x", arrSlot);
+        Expression elementAtInLambda = new ElementAt(itemRef.toSlot(), Literal.of(1));
+        Expression arrayMap = new ArrayMap(
+                new Lambda(ImmutableList.of("x"), elementAtInLambda, ImmutableList.of(itemRef)));
+        Expression filterPredicate = new EqualTo(arrayMap, arrayMap);
+
+        LogicalPlan plan = new LogicalPlanBuilder(rStudent)
+                .joinEmptyOn(rScore, JoinType.INNER_JOIN)
+                .filter(filterPredicate)
+                .build();
+
+        PlanChecker.from(connectContext, plan)
+                .applyTopDown(new PushDownProject())
+                .matchesFromRoot(logicalFilter(
+                        logicalJoin(
+                                logicalOlapScan(),
+                                logicalOlapScan()))
+                        .when(filter -> filter.getConjuncts().equals(ImmutableSet.of(filterPredicate))));
     }
 }
