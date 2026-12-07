@@ -440,7 +440,7 @@ std::string VDataStreamRecvr::debug_string() {
     fmt::memory_buffer debug_string_buffer;
     fmt::format_to(debug_string_buffer,
                    "fragment_instance_id: {}, _dest_node_id: {}, _is_merging: {}, _is_closed: {}",
-                   print_id(_fragment_instance_id), _dest_node_id, _is_merging, _is_closed);
+                   print_id(_fragment_instance_id), _dest_node_id, _is_merging, is_closed());
     for (size_t i = 0; i < _sender_queues.size(); i++) {
         fmt::format_to(debug_string_buffer, "No. {} queue: {}", i,
                        _sender_queues[i]->debug_string());
@@ -512,10 +512,10 @@ bool VDataStreamRecvr::queue_exceeds_limit(size_t queue_byte_size) const {
 }
 
 void VDataStreamRecvr::close() {
-    if (_is_closed) {
+    // Signal EOF to local senders and let only one caller clean up the receiver.
+    if (_is_closed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    _is_closed = true;
     for (auto& it : _sender_to_local_channel_dependency) {
         it->set_always_ready();
     }
