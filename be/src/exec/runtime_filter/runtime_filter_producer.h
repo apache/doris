@@ -149,10 +149,6 @@ public:
         return nullptr;
     }
 
-    // Set from the HashJoin build operator's plan, not the RF descriptor alone. For example,
-    // a descriptor used by a set-operation producer does not prove a complete broadcast input.
-    void set_is_broadcast_hash_join(bool value) { _is_broadcast_hash_join = value; }
-
 private:
     RuntimeFilterProducer(const QueryContext* query_ctx, const TRuntimeFilterDesc* desc)
             : RuntimeFilter(desc), _is_broadcast_join(desc->is_broadcast_join) {}
@@ -186,7 +182,6 @@ private:
 
     const bool _is_broadcast_join;
     bool _need_sync_filter_size = false;
-    bool _is_broadcast_hash_join = false;
 
     int64_t _synced_size = -1;
     std::shared_ptr<CountedFinishDependency> _dependency;

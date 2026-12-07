@@ -26,8 +26,11 @@
 #include "exec/operator/mock_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
+#include "exec/runtime_filter/runtime_filter_consumer.h"
+#include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exprs/vslot_ref.h"
+#include "testutil/column_helper.h"
 
 namespace doris {
 
@@ -77,6 +80,50 @@ TEST_F(RuntimeFilterProducerHelperCrossTest, basic) {
 
     Blocks blocks = {block};
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(helper.process(_runtime_states[0].get(), blocks));
+}
+
+TEST_F(RuntimeFilterProducerHelperCrossTest,
+       local_broadcast_min_max_publishes_without_other_instance) {
+    int id = 0;
+    for (auto type : {TMinMaxRuntimeFilterType::MIN, TMinMaxRuntimeFilterType::MAX}) {
+        auto desc = TRuntimeFilterDescBuilder(id)
+                            .set_type(TRuntimeFilterType::MIN_MAX)
+                            .set_is_broadcast_join(true)
+                            .add_planId_to_target_expr(0)
+                            .build();
+        desc.__set_min_max_type(type);
+        VExprContextSPtr ctx;
+        ASSERT_TRUE(
+                VExpr::create_expr_tree(TRuntimeFilterDescBuilder::get_default_expr(), ctx).ok());
+        assert_cast<VSlotRef*>(ctx->root().get())->_column_id = 0;
+        RuntimeFilterProducerHelperCross helper0, helper1;
+        ASSERT_TRUE(helper0.init(_runtime_states[0].get(), {ctx}, {desc}).ok());
+        ASSERT_TRUE(helper1.init(_runtime_states[1].get(), {ctx}, {desc}).ok());
+        std::shared_ptr<RuntimeFilterConsumer> c0, c1;
+        ASSERT_TRUE(_runtime_states[0]->register_consumer_runtime_filter(desc, true, 0, &c0).ok());
+        desc.__set_force_local_merge(true);
+        ASSERT_TRUE(_runtime_states[1]->register_consumer_runtime_filter(desc, false, 0, &c1).ok());
+        auto wrapper = helper1._producers[0]->wrapper();
+        Blocks blocks = {Block({{ColumnHelper::create_column<DataTypeInt32>({5, 6}),
+                                 std::make_shared<DataTypeInt32>(), "k"}})};
+        ASSERT_TRUE(helper1.process(_runtime_states[1].get(), blocks).ok());
+        EXPECT_EQ(c0->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+        ASSERT_EQ(c1->_rf_state, RuntimeFilterConsumer::State::READY);
+        EXPECT_EQ(c1->_wrapper, wrapper);
+        PMinMaxFilter bounds;
+        ASSERT_TRUE(wrapper->to_protobuf(&bounds).ok());
+        if (type == TMinMaxRuntimeFilterType::MIN) {
+            EXPECT_EQ(bounds.min_val().intval(), 5);
+        } else {
+            EXPECT_EQ(bounds.max_val().intval(), 6);
+        }
+        EXPECT_TRUE(_query_ctx->runtime_filter_mgr()->get_consume_filters(id).empty());
+        std::shared_ptr<LocalMergeContext> context;
+        ASSERT_TRUE(
+                _query_ctx->runtime_filter_mgr()->get_local_merge_context(id, 0, &context).ok());
+        EXPECT_EQ(context, nullptr);
+        ++id;
+    }
 }
 
 } // namespace doris

@@ -88,4 +88,29 @@ suite("local_broadcast_rf_direct_publish") {
         SELECT p.k,p.tag,b.tag FROM rf_bb_probe_parallel p
         JOIN [shuffle] rf_bb_build b ON p.k=b.k
     """
+    // NLJ descriptors are broadcast for both replicated and Gather build plans.
+    sql "SET runtime_filter_type=4"
+    for (def planner : [true, false]) {
+        sql "SET enable_local_shuffle_planner=${planner}"
+        for (def mode : ["OFF", "LOCAL", "GLOBAL"]) {
+            sql "SET runtime_filter_mode=${mode}"
+            "order_qt_nlj_max_${planner}_${mode}" """
+                SELECT p.k,p.tag,b.k,b.tag FROM rf_bb_probe_parallel p
+                JOIN rf_bb_build b ON p.k < b.k
+            """
+            "order_qt_nlj_min_${planner}_${mode}" """
+                SELECT p.k,p.tag,b.k,b.tag FROM rf_bb_probe_parallel p
+                JOIN rf_bb_build b ON p.k > b.k
+            """
+            "order_qt_gather_nlj_max_${planner}_${mode}" """
+                SELECT p.k,p.tag FROM rf_bb_probe_parallel p
+                LEFT SEMI JOIN rf_bb_build b ON p.k < b.k
+            """
+            "order_qt_gather_nlj_min_${planner}_${mode}" """
+                SELECT p.k,p.tag FROM rf_bb_probe_parallel p
+                LEFT SEMI JOIN rf_bb_build b ON p.k > b.k
+            """
+        }
+    }
+
 }

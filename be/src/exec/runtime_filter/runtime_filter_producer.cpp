@@ -66,13 +66,7 @@ Status RuntimeFilterProducer::publish(RuntimeState* state, bool build_hash_table
             return Status::OK();
         }
         bool ready = false;
-        // A local broadcast hash join supplies a complete build-side RF per producer.
-        // Keep arrival/DISABLED coordination, but never union or copy these full replicas.
-        if (!_has_remote_target && _is_broadcast_join && _is_broadcast_hash_join) {
-            RETURN_IF_ERROR(context->merger->arrive_complete_broadcast(this, &ready));
-        } else {
-            RETURN_IF_ERROR(context->merger->merge_from(this, &ready));
-        }
+        RETURN_IF_ERROR(context->merger->merge_from(this, &ready));
         if (ready) {
             if (_has_remote_target) {
                 RETURN_IF_ERROR(_send_to_remote_targets(state, context->merger.get()));
@@ -86,8 +80,8 @@ Status RuntimeFilterProducer::publish(RuntimeState* state, bool build_hash_table
     if (!_has_remote_target) {
         // A runtime filter may have multiple targets and some of those are local-merge RF and others are not.
         // So for all runtime filters' producers, `publish` should notify all consumers in global RF mgr which manages local-merge RF and local RF mgr which manages others.
-        // The merger either copies partial inputs or shares a complete broadcast input read-only,
-        // so instance-local consumers can always read their own producer wrapper independently.
+        // The merger copies this wrapper before later merges, so plain local consumers can read
+        // the producer wrapper independently, including with mixed local and merge targets.
         RETURN_IF_ERROR(do_merge());
         RETURN_IF_ERROR(_send_to_local_targets(state, this, false));
     } else if (build_hash_table) {

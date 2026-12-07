@@ -56,20 +56,19 @@ Status RuntimeFilterProducerHelper::init(
 
 Status RuntimeFilterProducerHelper::init(
         RuntimeState* state, const VExprContextSPtrs& build_expr_ctxs,
-        const std::vector<TRuntimeFilterDesc>& runtime_filter_descs, const RowDescriptor& row_desc,
-        bool is_broadcast_hash_join) {
-    return _init(state, build_expr_ctxs, runtime_filter_descs, &row_desc, is_broadcast_hash_join);
+        const std::vector<TRuntimeFilterDesc>& runtime_filter_descs,
+        const RowDescriptor& row_desc) {
+    return _init(state, build_expr_ctxs, runtime_filter_descs, &row_desc);
 }
 
 Status RuntimeFilterProducerHelper::_init(
         RuntimeState* state, const VExprContextSPtrs& build_expr_ctxs,
-        const std::vector<TRuntimeFilterDesc>& runtime_filter_descs, const RowDescriptor* row_desc,
-        bool is_broadcast_hash_join) {
+        const std::vector<TRuntimeFilterDesc>& runtime_filter_descs,
+        const RowDescriptor* row_desc) {
     _producers.resize(runtime_filter_descs.size());
     for (size_t i = 0; i < runtime_filter_descs.size(); i++) {
         RETURN_IF_ERROR(
                 state->register_producer_runtime_filter(runtime_filter_descs[i], &_producers[i]));
-        _producers[i]->set_is_broadcast_hash_join(is_broadcast_hash_join);
     }
     RETURN_IF_ERROR(_init_expr(build_expr_ctxs, runtime_filter_descs));
     if (_decoupled_filter_indices.empty()) {

@@ -219,7 +219,8 @@ Status RuntimeFilterWrapper::merge(const RuntimeFilterWrapper* other) {
 Status RuntimeFilterWrapper::clone(std::shared_ptr<RuntimeFilterWrapper>* res) const {
     auto cloned = std::make_shared<RuntimeFilterWrapper>(_column_return_type, _filter_type,
                                                          _filter_id, _state.load(), _max_in_num);
-    cloned->_disable_always_true_logic = _disable_always_true_logic;
+    cloned->_disable_always_true_logic.store(disable_always_true_logic(),
+                                             std::memory_order_relaxed);
     cloned->_reason.update(_reason.status());
     if (_hybrid_set) {
         cloned->_hybrid_set.reset(create_set(_column_return_type, _hybrid_set->null_aware()));

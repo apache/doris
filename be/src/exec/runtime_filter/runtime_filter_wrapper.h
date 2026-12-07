@@ -96,7 +96,9 @@ public:
     std::shared_ptr<const std::vector<uint32_t>> get_or_compute_bucket_prune_hashes(
             const DataTypePtr& target_type) const;
 
-    bool disable_always_true_logic() const { return _disable_always_true_logic; }
+    bool disable_always_true_logic() const {
+        return _disable_always_true_logic.load(std::memory_order_relaxed);
+    }
 
     std::string debug_string() const;
 
@@ -142,7 +144,9 @@ public:
         return true;
     }
 
-    void set_disable_always_true_logic() { _disable_always_true_logic = true; }
+    void set_disable_always_true_logic() {
+        _disable_always_true_logic.store(true, std::memory_order_relaxed);
+    }
 
 private:
     // used by shuffle runtime filter
@@ -164,7 +168,9 @@ private:
 
     // disable always_true logic if detected in filter
     // to make left_semi_direct_return_opt work correctly
-    bool _disable_always_true_logic = false;
+    // Shared hash-table instances can set this concurrently after another instance publishes.
+    // This monotonic flag does not publish payload data; each instance sets it before its signal.
+    std::atomic_bool _disable_always_true_logic = false;
 
     // Wrapper is the core structure of runtime filter. If filter is local, wrapper may be shared
     // by producer and consumer. To avoid read-write conflict, we need a rwlock to ensure operations
