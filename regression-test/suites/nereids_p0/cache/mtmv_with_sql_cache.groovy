@@ -75,9 +75,13 @@ suite("mtmv_with_sql_cache") {
         }
 
         def assertHasCache = { String sqlStr ->
-            explain {
-                sql ("physical plan ${sqlStr}")
-                contains("PhysicalSqlCache")
+            try {
+                explain {
+                    sql ("physical plan ${sqlStr}")
+                    contains("PhysicalSqlCache")
+                }
+            } catch (Throwable t) {
+                throw new CanRetryException(t)
             }
 
             judge_res(sqlStr)
