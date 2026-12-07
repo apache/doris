@@ -216,7 +216,7 @@ TEST(ColumnStringStandaloneTest, crc32c_batch_matches_single) {
             }
         }
     };
-    for (size_t min_length : {0, 64}) {
+    for (size_t min_length : {0, 64, 240, 8192}) {
         check(ColumnString::create(), min_length);
         check(ColumnString64::create(), min_length);
     }

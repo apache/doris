@@ -297,58 +297,49 @@ void ColumnStr<T>::update_crcs_with_value(uint32_t* __restrict hashes, doris::Pr
     }
 }
 
-#if defined(__x86_64__) && defined(__SSE4_2__)
 namespace {
-constexpr size_t SHORT_CRC32C_BYTES = 32;
-
-inline uint32_t extend_short_crc32c(uint32_t seed, const uint8_t* data, size_t len) {
-    if (len > SHORT_CRC32C_BYTES) {
-        return crc32c_extend(seed, data, len);
+inline uint32_t extend_string_crc32c(uint32_t seed, const uint8_t* data, size_t len) {
+#if defined(__SSE4_2__) || (defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
+    // Keep long inputs on the library path, which can process multiple CRC streams in parallel.
+    constexpr size_t MAX_INLINE_CRC32C_BYTES = 256;
+    if (len <= MAX_INLINE_CRC32C_BYTES) {
+        // crc32c_extend complements both the incoming and outgoing hardware state.
+        uint32_t crc = ~seed;
+        while (len >= 8) {
+            crc = HashUtil::crc32c_fixed(unaligned_load<uint64_t>(data), crc);
+            data += 8;
+            len -= 8;
+        }
+        if (len & 4) {
+            crc = HashUtil::crc32c_fixed(unaligned_load<uint32_t>(data), crc);
+            data += 4;
+        }
+        if (len & 2) {
+            crc = HashUtil::crc32c_fixed(unaligned_load<uint16_t>(data), crc);
+            data += 2;
+        }
+        if (len & 1) {
+            crc = HashUtil::crc32c_fixed(*data, crc);
+        }
+        return ~crc;
     }
-    // crc32c_extend complements both the incoming and outgoing hardware state.
-    uint32_t crc = ~seed;
-    while (len >= 8) {
-        crc = HashUtil::crc32c_fixed(unaligned_load<uint64_t>(data), crc);
-        data += 8;
-        len -= 8;
-    }
-    if (len & 4) {
-        crc = HashUtil::crc32c_fixed(unaligned_load<uint32_t>(data), crc);
-        data += 4;
-    }
-    if (len & 2) {
-        crc = HashUtil::crc32c_fixed(unaligned_load<uint16_t>(data), crc);
-        data += 2;
-    }
-    if (len & 1) {
-        crc = HashUtil::crc32c_fixed(*data, crc);
-    }
-    return ~crc;
+#endif
+    return crc32c_extend(seed, data, len);
 }
 } // namespace
-#endif
 
 template <typename T>
 void ColumnStr<T>::update_crc32c_batch(uint32_t* __restrict hashes,
                                        const uint8_t* __restrict null_map) const {
     const auto rows = size();
-    auto update = [&](auto extend) {
-        for (size_t i = 0; i < rows; ++i) {
-            if (null_map && null_map[i]) {
-                continue;
-            }
-            const auto ref = get_data_at(i);
-            hashes[i] = extend(hashes[i], reinterpret_cast<const uint8_t*>(ref.data), ref.size);
+    for (size_t i = 0; i < rows; ++i) {
+        if (null_map && null_map[i]) {
+            continue;
         }
-    };
-#if defined(__x86_64__) && defined(__SSE4_2__)
-    // Avoid a per-row length check for batches dominated by long strings.
-    if (chars.size() <= rows * SHORT_CRC32C_BYTES) {
-        update(extend_short_crc32c);
-        return;
+        const auto ref = get_data_at(i);
+        hashes[i] = extend_string_crc32c(hashes[i], reinterpret_cast<const uint8_t*>(ref.data),
+                                         ref.size);
     }
-#endif
-    update(crc32c_extend);
 }
 
 template <typename T>
