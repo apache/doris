@@ -89,6 +89,36 @@ TEST_F(IndexStorageVariantCompactionSchemaTest, DescReadsOnlyTheCapturedRowsets)
     EXPECT_FALSE(schema_has_extracted_variant_path(*previous.value(), 2, "extra"));
 }
 
+TEST_F(IndexStorageVariantCompactionSchemaTest, DescUsesNewerCapturedRowsetSchema) {
+    std::vector<RowsetSharedPtr> rowsets;
+    const auto status = write_desc_rowsets(rowsets);
+    ASSERT_TRUE(status.ok()) << status;
+
+    TabletSchemaPB cached_schema_pb;
+    tablet_schema()->to_schema_pb(&cached_schema_pb);
+    ASSERT_EQ(2, cached_schema_pb.column_size());
+    cached_schema_pb.mutable_column()->RemoveLast();
+    auto cached_schema = std::make_shared<TabletSchema>();
+    cached_schema->init_from_pb(cached_schema_pb);
+
+    for (const auto& rowset : rowsets) {
+        rowset->tablet_schema()->set_schema_version(cached_schema->schema_version() + 1);
+    }
+
+    auto schema = variant_util::VariantCompactionUtil::calculate_variant_extended_schema(
+            rowsets, cached_schema);
+    ASSERT_TRUE(schema.has_value()) << schema.error();
+    EXPECT_TRUE(schema_has_extracted_variant_path(*schema.value(), 2, "existing"));
+    EXPECT_TRUE(schema_has_extracted_variant_path(*schema.value(), 2, "extra"));
+
+    // A newer cached schema can already know that the root was dropped.
+    cached_schema->set_schema_version(schema.value()->schema_version() + 1);
+    auto dropped = variant_util::VariantCompactionUtil::calculate_variant_extended_schema(
+            rowsets, cached_schema);
+    ASSERT_TRUE(dropped.has_value()) << dropped.error();
+    EXPECT_FALSE(schema_has_extracted_variant_path(*dropped.value(), 2, "existing"));
+}
+
 TEST_F(IndexStorageVariantCompactionSchemaTest, DescFailsOnUnreadableExternalMetadata) {
     std::vector<RowsetSharedPtr> rowsets;
     const auto status = write_desc_rowsets(rowsets, 110056);

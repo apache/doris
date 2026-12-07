@@ -57,6 +57,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -69,6 +70,7 @@ public class FetchRemoteTabletSchemaUtil {
     private static final Logger LOG = LogManager.getLogger(FetchRemoteTabletSchemaUtil.class);
 
     private final Map<Long, TabletReplicas> tabletReplicas = Maps.newLinkedHashMap();
+    private final Optional<Set<Integer>> variantRootIds;
 
     private record TabletReplicas(List<Replica> replicas, long visibleVersion) {
     }
@@ -77,7 +79,8 @@ public class FetchRemoteTabletSchemaUtil {
     }
 
     /** Capture the candidate replica lists under the table lock and resolve Cloud routes during fetch. */
-    public FetchRemoteTabletSchemaUtil(List<VersionedTablet> tablets) {
+    public FetchRemoteTabletSchemaUtil(List<VersionedTablet> tablets, Optional<Set<Integer>> variantRootIds) {
+        this.variantRootIds = variantRootIds;
         for (VersionedTablet target : tablets) {
             Tablet tablet = target.tablet();
             tabletReplicas.put(tablet.getId(),
@@ -374,6 +377,14 @@ public class FetchRemoteTabletSchemaUtil {
     private List<Column> decodeColumns(TabletSchemaPB schemaPB) throws AnalysisException {
         List<Column> tableColumns = Lists.newArrayListWithCapacity(schemaPB.getColumnCount());
         for (ColumnPB columnPB : schemaPB.getColumnList()) {
+            // The FE catalog may have dropped or replaced the root before any rowset used the new schema.
+            if (variantRootIds.isPresent() && columnPB.hasColumnPathInfo()) {
+                var path = columnPB.getColumnPathInfo();
+                if (path.hasParrentColumnUniqueId() && path.getParrentColumnUniqueId() >= 0
+                        && !variantRootIds.get().contains(path.getParrentColumnUniqueId())) {
+                    continue;
+                }
+            }
             tableColumns.add(initColumnFromPB(columnPB));
         }
         tableColumns.sort(Comparator.comparing(Column::getName));

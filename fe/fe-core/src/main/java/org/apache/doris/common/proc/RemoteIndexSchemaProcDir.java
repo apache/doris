@@ -33,7 +33,9 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /*
  * SHOW PROC /dbs/dbId/tableId/index_schema/indexId"
@@ -87,18 +89,27 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
             Collection<Partition> partitions = sampleByPartition
                     ? table.getPartitions() : getNamedPartitions(partitionNames);
             List<Column> schema = table.getSchemaByIndexId(indexId);
+            Optional<Set<Integer>> variantRootIds = Optional.empty();
+            if (table.requiresColumnUniqueIds()) {
+                Set<Integer> ids = schema.stream().filter(column -> column.getType().isVariantType())
+                        .map(Column::getUniqueId).collect(Collectors.toUnmodifiableSet());
+                if (!ids.contains(Column.COLUMN_UNIQUE_ID_INIT_VALUE)) {
+                    variantRootIds = Optional.of(ids);
+                }
+            }
             Set<String> bfColumns = IndexInfoProcDir.getBloomFilterColumns(table);
             ProcResult baseSchema = IndexSchemaProcNode.createResult(schema, bfColumns, List.of());
             List<PartitionTablets> partitionTablets = FetchRemoteTabletSchemaUtil.snapshotPartitions(partitions);
-            return new RemoteIndexSchemaProcNode(
-                    baseSchema, bfColumns, () -> fetchRemoteSchema(partitionTablets, generation, sampleByPartition));
+            Optional<Set<Integer>> capturedVariantRootIds = variantRootIds;
+            return new RemoteIndexSchemaProcNode(baseSchema, bfColumns,
+                    () -> fetchRemoteSchema(partitionTablets, generation, sampleByPartition, capturedVariantRootIds));
         } finally {
             table.readUnlock();
         }
     }
 
     private List<Column> fetchRemoteSchema(List<PartitionTablets> partitions, SchemaGeneration generation,
-            boolean sampleByPartition) throws AnalysisException {
+            boolean sampleByPartition, Optional<Set<Integer>> variantRootIds) throws AnalysisException {
         if (partitions.isEmpty()) {
             return List.of();
         }
@@ -111,7 +122,7 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
             if (tablets.isEmpty()) {
                 return List.of();
             }
-            fetcher = new FetchRemoteTabletSchemaUtil(tablets);
+            fetcher = new FetchRemoteTabletSchemaUtil(tablets, variantRootIds);
         } finally {
             table.readUnlock();
         }

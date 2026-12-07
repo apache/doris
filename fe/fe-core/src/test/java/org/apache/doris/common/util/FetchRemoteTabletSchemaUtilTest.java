@@ -49,6 +49,7 @@ import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.util.concurrent.Futures;
+import doris.segment_v2.SegmentV2.ColumnPathInfo;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -57,6 +58,8 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -91,7 +94,8 @@ class FetchRemoteTabletSchemaUtilTest {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> withBackends(proxy, true, true, () -> {
                     ConnectContext.get().getSessionVariable().fetchRemoteSchemaTimeoutSeconds = 0;
-                    return new FetchRemoteTabletSchemaUtil(List.of(new VersionedTablet(tablet, 2L))).fetch();
+                    return new FetchRemoteTabletSchemaUtil(
+                            List.of(new VersionedTablet(tablet, 2L)), Optional.empty()).fetch();
                 }));
         Assertions.assertTrue(error.getMessage().contains("Remote schema RPC timed out"));
         Assertions.assertTrue(pending.isCancelled());
@@ -204,7 +208,7 @@ class FetchRemoteTabletSchemaUtilTest {
 
     @Test
     void emptyTabletListIsValid() throws Exception {
-        Assertions.assertEquals(List.of(), new FetchRemoteTabletSchemaUtil(List.of()).fetch());
+        Assertions.assertEquals(List.of(), new FetchRemoteTabletSchemaUtil(List.of(), Optional.empty()).fetch());
     }
 
     @ParameterizedTest
@@ -308,6 +312,34 @@ class FetchRemoteTabletSchemaUtilTest {
             Assertions.assertEquals(List.of(new VersionedTablet(tablet, Partition.PARTITION_INIT_VERSION + 1)),
                     FetchRemoteTabletSchemaUtil.sampleTablets(partitions, false));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void filtersDroppedAndRecreatedVariantRootsByParentId(boolean verified) throws Exception {
+        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        ColumnPB.Builder path = ColumnPB.newBuilder().setUniqueId(-1).setType("INT");
+        PFetchRemoteSchemaResponse.Builder reply = PFetchRemoteSchemaResponse.newBuilder().setStatus(OK)
+                .setMergedSchema(TabletSchemaPB.newBuilder()
+                        .addColumn(path.setName("extra.old_key").setColumnPathInfo(
+                                ColumnPathInfo.newBuilder().setParrentColumnUniqueId(17)))
+                        .addColumn(path.setName("extra.new_key").setColumnPathInfo(
+                                ColumnPathInfo.newBuilder().setParrentColumnUniqueId(18)))
+                        .addColumn(path.setName("removed.key").setColumnPathInfo(
+                                ColumnPathInfo.newBuilder().setParrentColumnUniqueId(19)))
+                        .addColumn(path.setName("v.legacy").setColumnPathInfo(
+                                ColumnPathInfo.newBuilder().setPath("v.legacy"))));
+        if (verified) {
+            reply.setTabletVersionsVerified(true);
+        }
+        Mockito.when(proxy.fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any()))
+                .thenReturn(Futures.immediateFuture(reply.build()));
+
+        List<Column> columns = withBackends(proxy, true, false,
+                () -> new FetchRemoteTabletSchemaUtil(List.of(new VersionedTablet(tabletWithReplicas(101), 2L)),
+                        Optional.of(Set.of(18))).fetch());
+        Assertions.assertEquals(List.of("extra.new_key", "v.legacy"),
+                columns.stream().map(Column::getName).toList());
     }
 
     @Test
@@ -446,7 +478,8 @@ class FetchRemoteTabletSchemaUtilTest {
     private List<Column> fetch(BackendServiceProxy proxy, boolean firstAlive, boolean secondAlive) throws Exception {
         Tablet tablet = tabletWithReplicas(101);
         return withBackends(proxy, firstAlive, secondAlive,
-                () -> new FetchRemoteTabletSchemaUtil(List.of(new VersionedTablet(tablet, 2L))).fetch());
+                () -> new FetchRemoteTabletSchemaUtil(
+                        List.of(new VersionedTablet(tablet, 2L)), Optional.empty()).fetch());
     }
 
     private Tablet tabletWithReplicas(long tabletId) {

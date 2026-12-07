@@ -1670,7 +1670,14 @@ static Status collect_rowset_variant_schemas(const RowsetSharedPtr& rs,
 Result<TabletSchemaSPtr> VariantCompactionUtil::calculate_variant_extended_schema(
         const std::vector<RowsetSharedPtr>& rowsets, const TabletSchemaSPtr& base_schema) {
     std::vector<TabletSchemaSPtr> schemas;
+    TabletSchemaSPtr latest_schema = base_schema;
     for (const auto& rs : rowsets) {
+        // A Cloud reader can capture a rowset written after a light schema change
+        // while its tablet still holds the earlier schema.
+        const auto& rowset_schema = rs->tablet_schema();
+        if (rowset_schema && rowset_schema->schema_version() > latest_schema->schema_version()) {
+            latest_schema = rowset_schema;
+        }
         if (rs->num_segments() == 0) {
             continue;
         }
@@ -1684,7 +1691,7 @@ Result<TabletSchemaSPtr> VariantCompactionUtil::calculate_variant_extended_schem
     }
     TabletSchemaSPtr least_common_schema;
     RETURN_IF_ERROR_RESULT(
-            get_least_common_schema(schemas, base_schema, least_common_schema, false));
+            get_least_common_schema(schemas, latest_schema, least_common_schema, false));
     return least_common_schema;
 }
 
