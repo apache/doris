@@ -38,6 +38,7 @@ import org.apache.doris.nereids.trees.expressions.VolatileExpression;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AIAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
@@ -514,42 +515,21 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         chain.add((LogicalAggregate<?>) below);
         Plan belowAggregate = below.child(0);
         LogicalFilter<Plan> domainFilter = null;
+        boolean hasComputedProjectionBelowAggregate = false;
         while (true) {
             if (belowAggregate instanceof LogicalProject) {
-                // the projections between the aggregates of the chain are kept by the rewrite, which
-                // exposes the keys through them (see rebuildTheAggregationChain), so a projection
-                // which computes its columns is accepted when it reads the rows of an aggregate of
-                // the chain: the aggregation below it and the aggregation above it are rebuilt
-                // around it. The projection which carries the columns of the rows below the
-                // aggregation of the domain into that aggregation, on the other hand, is dropped
-                // together with the filter of the WHERE clause (the rewritten aggregation reads the
-                // child of that filter), so it may only pass those columns through. For example the
-                // projection of the subquery of
-                //
-                //     select o.k, (select count(*) + 1 from i where i.k = o.k group by i.g) from o
-                //
-                // computes the value which the wrapper aggregation of the scalar subquery reads
-                // (count(*) + 1), and it sits between that aggregation and the aggregation of the
-                // count: it is kept, while the projection of the example of locateAggregate may only
-                // carry the column below it (the sum of the subquery aggregates that column).
-                Plan belowTheProjections = belowAggregate.child(0);
-                while (belowTheProjections instanceof LogicalProject) {
-                    belowTheProjections = belowTheProjections.child(0);
-                }
-                if (!(belowTheProjections instanceof LogicalAggregate)) {
-                    for (NamedExpression project : ((LogicalProject<?>) belowAggregate).getProjects()) {
-                        if (!(project instanceof Slot)) {
-                            // the projection computes the columns of the nodes above it itself, so it
-                            // cannot be replaced together with the aggregation below it
-                            return Optional.empty();
-                        }
-                    }
-                }
+                // Projections between aggregates are rebuilt with the chain, even when a HAVING
+                // filter separates the projection from the lower aggregate. Only projections
+                // below the domain aggregate are dropped. Defer checking them until we know
+                // whether the next filter is HAVING or the domain's WHERE.
+                hasComputedProjectionBelowAggregate |= ((LogicalProject<?>) belowAggregate).getProjects()
+                        .stream().anyMatch(project -> !(project instanceof Slot));
                 belowAggregate = belowAggregate.child(0);
                 continue;
             }
             if (belowAggregate instanceof LogicalAggregate) {
                 chain.add((LogicalAggregate<?>) belowAggregate);
+                hasComputedProjectionBelowAggregate = false;
                 belowAggregate = belowAggregate.child(0);
                 continue;
             }
@@ -565,6 +545,11 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
                     filtersAboveTheAggregation.add((LogicalFilter<Plan>) belowAggregate);
                     belowAggregate = belowAggregate.child(0);
                     continue;
+                }
+                if (hasComputedProjectionBelowAggregate) {
+                    // The domain rewrite reads the child of this filter directly. It cannot
+                    // reproduce any computed column between this filter and its aggregate.
+                    return Optional.empty();
                 }
                 // The filter restricts the rows of the subquery (the predicate which defines the
                 // domain of an outer row is one of its conjuncts), and the filters below it restrict
@@ -2439,7 +2424,10 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      * which only decorates an output that nothing reads is accepted.
      */
     private static boolean containsNonRepeatableExpression(Expression expression) {
+        // AIAgg can return different summaries for the same rows, without implementing
+        // VolatileExpression (its isDeterministic() is false).
         return expression.anyMatch(node -> node instanceof AnyValue || node instanceof MinBy || node instanceof MaxBy
+                || node instanceof AIAgg
                 || node instanceof WindowExpression
                         && assignsAValueOfItsOwnToTheTiedRows((WindowExpression) node));
     }

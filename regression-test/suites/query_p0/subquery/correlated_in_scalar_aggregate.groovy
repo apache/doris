@@ -208,6 +208,25 @@ suite("correlated_in_scalar_aggregate") {
     order_qt_scalar_grouped_count """
         SELECT o.k, (SELECT count(*) FROM cisa_i i WHERE i.k = o.k GROUP BY i.g) AS c FROM cisa_o o ORDER BY o.k
     """
+    // The computed scalar value belongs above the grouped aggregate and its HAVING filter.
+    order_qt_scalar_grouped_computed_having """
+        SELECT o.k, (SELECT count(*) + 1 FROM cisa_i i WHERE i.k = o.k
+            GROUP BY i.g HAVING count(*) > 0) AS c FROM cisa_o o ORDER BY o.k
+    """
+    order_qt_scalar_grouped_computed_having_rejects """
+        SELECT o.k, (SELECT count(*) + 1 FROM cisa_i i WHERE i.k = o.k
+            GROUP BY i.g HAVING count(*) > 1) AS c FROM cisa_o o ORDER BY o.k
+    """
+    // A computed projection below the domain aggregate is a different, unsupported shape.
+    test {
+        sql """SELECT o.k, (SELECT count(z) FROM (SELECT i.g, i.k + 1 z FROM cisa_i i
+            WHERE i.k = o.k) p GROUP BY p.g) FROM cisa_o o"""
+        exception "access outer query's column before a projection below the aggregation is not supported"
+    }
+    order_qt_scalar_grouped_passthrough_domain_projection """
+        SELECT o.k, (SELECT count(k) FROM (SELECT i.g, i.k FROM cisa_i i
+            WHERE i.k = o.k) p GROUP BY p.g) FROM cisa_o o ORDER BY o.k
+    """
     // a HAVING clause of a global aggregation decides whether the row of the domain survives: the
     // aggregation of the empty domain (the count 0) satisfies the HAVING clause of this subquery, so
     // those outer rows return the count of their empty domain

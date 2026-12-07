@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.Udf;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AIAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
@@ -737,6 +738,35 @@ class UnCorrelatedApplyAggregateFilterTest {
             Assertions.assertThrows(AnalysisException.class,
                     () -> rewriteWithOuter(outer, ImmutableList.of(value.toSlot())));
         }
+    }
+
+    @Test
+    public void testAiAggregateCorrelationKeyIsRejected() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "texts", 1);
+        Alias summary = new Alias(new AIAgg(new VarcharLiteral("resource"),
+                left.getOutput().get(1), new VarcharLiteral("Summarize")), "k");
+        Plan outer = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(summary), left);
+        LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "empty_i", 1);
+        Plan where = new LogicalFilter<>(ImmutableSet.of(
+                new EqualTo(right.getOutput().get(1), summary.toSlot())), right);
+        Alias count = new Alias(new Count(), "c");
+        Plan aggregate = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(count), where);
+        Plan having = new LogicalFilter<>(ImmutableSet.of(new EqualTo(count.toSlot(), new BigIntLiteral(0))),
+                aggregate);
+        LogicalApply<?, ?> apply = new LogicalApply<>(ImmutableList.of(summary.toSlot()),
+                LogicalApply.SubQueryType.EXITS_SUBQUERY, false, Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), false, false, outer, having);
+        // AIAgg is not a VolatileExpression, but copying the summary key is unsafe.
+        Assertions.assertThrows(AnalysisException.class, () -> applyTheRule(apply));
+    }
+
+    @Test
+    public void testObservableAiAggregateUnderScalarWrapperIsRejected() {
+        // The grouped aggregate is not guarded with a synthetic NULL input. The only reason to
+        // reject this plan is that the observable AI value cannot be shared between outer rows.
+        Assertions.assertThrows(AnalysisException.class,
+                () -> rewriteScalarWithSensitiveOutput(slot -> new AIAgg(new VarcharLiteral("resource"),
+                        new VarcharLiteral("text"), new VarcharLiteral("Summarize")), true));
     }
 
     @Test
@@ -1497,7 +1527,15 @@ class UnCorrelatedApplyAggregateFilterTest {
         // aggregation of the domain, so the rewrite has to carry that projection and to read the
         // value it computes (the projection is not a projection which only passes the columns below it
         // through, see locateAggregate)
-        Plan rewritten = rewriteAScalarSubqueryWhichComputesItsValue();
+        assertScalarComputedProjectionRewritten(rewriteAScalarSubqueryWhichComputesItsValue(false));
+    }
+
+    @Test
+    public void testScalarComputedProjectionAboveHavingIsRewritten() {
+        assertScalarComputedProjectionRewritten(rewriteAScalarSubqueryWhichComputesItsValue(true));
+    }
+
+    private static void assertScalarComputedProjectionRewritten(Plan rewritten) {
         List<LogicalApply<?, ?>> applies = rewritten.collectToList(LogicalApply.class::isInstance);
         Assertions.assertEquals(1, applies.size(),
                 "the scalar subquery has to stay an apply for the rule which unnests it");
@@ -2003,7 +2041,7 @@ class UnCorrelatedApplyAggregateFilterTest {
      * which computes that value (count(*) + 1), the aggregation of the rows below it and the filter
      * of the WHERE clause, and apply the rule.
      */
-    private static Plan rewriteAScalarSubqueryWhichComputesItsValue() {
+    private static Plan rewriteAScalarSubqueryWhichComputesItsValue(boolean withHaving) {
         LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "t1", 1);
         Slot x = left.getOutput().get(0); // t1.id
         LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "t2", 1);
@@ -2013,6 +2051,10 @@ class UnCorrelatedApplyAggregateFilterTest {
         LogicalFilter<LogicalOlapScan> where = new LogicalFilter<>(ImmutableSet.of(new EqualTo(r1, x)), right);
         Alias count = new Alias(new Count(), "c");
         Plan aggregation = new LogicalAggregate<>(ImmutableList.of(r2), ImmutableList.of(r2, count), where);
+        if (withHaving) {
+            aggregation = new LogicalFilter<>(
+                    ImmutableSet.of(new GreaterThan(count.toSlot(), new BigIntLiteral(0))), aggregation);
+        }
         Alias computed = new Alias(new Add(count.toSlot(), new BigIntLiteral(1)), "v");
         Plan projection = new LogicalProject<>(ImmutableList.of(computed), aggregation);
         Alias wrapperCount = new Alias(new Count(), "cnt");

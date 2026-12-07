@@ -231,18 +231,8 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
                         "access outer query's column before join is not supported "
                                 + analyzedResult.getLogicalPlan());
             }
-            if (containsAComputedProjectionBelowTheAggregation(analyzedResult.getLogicalPlan(),
-                    ImmutableSet.copyOf(analyzedResult.correlatedSlots))) {
-                // The projection computes the columns which the aggregation above it reads from the
-                // rows of the domain of an outer row, and the rewrite drops the projections between
-                // the filter of the WHERE clause and the aggregation (it reads the columns of the
-                // domain from the child of that filter): the computed columns of the projection
-                // would be missing below the aggregation, so the subquery is reported instead of
-                // building a plan which reads a column no node below the aggregation produces.
-                throw new AnalysisException(
-                        "access outer query's column before a projection below the aggregation is "
-                                + "not supported " + analyzedResult.getLogicalPlan());
-            }
+            rejectComputedProjectionBelowTheAggregation(analyzedResult.getLogicalPlan(),
+                    ImmutableSet.copyOf(analyzedResult.correlatedSlots), false);
         }
 
         return new InSubquery(
@@ -296,6 +286,8 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
             List<PlanNodeCorrelatedInfo> nodeInfoList = new ArrayList<>(16);
             Set<LogicalAggregate> topAgg = new HashSet<>();
             validateSubquery(analyzedResult.logicalPlan, validator, nodeInfoList, topAgg);
+            rejectComputedProjectionBelowTheAggregation(analyzedResult.getLogicalPlan(),
+                    ImmutableSet.copyOf(analyzedResult.correlatedSlots), true);
             // A lateral view which sits above the correlated predicate is reported by the walk above
             // (see validateNodeInfoList), and a generator which reads an outer slot is reported here:
             // the generator of the lateral view of an outer row explodes the arrays of the rows of
@@ -809,6 +801,17 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
                 .anyMatch(child -> containsAJoinAboveTheCorrelatedPredicate(child, correlatedSlots));
     }
 
+    private static void rejectComputedProjectionBelowTheAggregation(Plan plan,
+            ImmutableSet<Slot> correlatedSlots, boolean isScalar) {
+        if (containsAComputedProjectionBelowTheAggregation(plan, correlatedSlots, isScalar)) {
+            // The rewrite reads the child of the domain filter directly, so computed columns
+            // between that filter and the innermost aggregation would be lost.
+            throw new AnalysisException(
+                    "access outer query's column before a projection below the aggregation is not supported "
+                            + plan);
+        }
+    }
+
     /**
      * Whether a projection below the innermost aggregation of the subquery computes its own columns
      * from the rows of the correlated domain (see visitInSubquery), instead of passing the columns of
@@ -832,7 +835,7 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
      * is accepted.
      */
     private static boolean containsAComputedProjectionBelowTheAggregation(Plan plan,
-            ImmutableSet<Slot> correlatedSlots) {
+            ImmutableSet<Slot> correlatedSlots, boolean isScalar) {
         List<Plan> path = new ArrayList<>(8);
         // A correlated HAVING above another aggregate is not the end of the correlated path.
         // Continue until no child reads the outer slots, so the innermost domain is checked.
@@ -856,7 +859,10 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
                 continue;
             }
             for (NamedExpression project : ((LogicalProject<?>) path.get(i)).getProjects()) {
-                if (project instanceof Slot) {
+                if (project instanceof Slot || (isScalar && project instanceof Alias
+                        && project.child(0) instanceof Slot)) {
+                    // The existing scalar rewrite supports simple column renaming (alias_scalar).
+                    // Keep that support, without expanding the existing IN admission boundary.
                     // a projection which passes a column of its child through is redundant below the
                     // aggregation of the domain: the rewrite reads that column from the child of the
                     // filter of the WHERE clause

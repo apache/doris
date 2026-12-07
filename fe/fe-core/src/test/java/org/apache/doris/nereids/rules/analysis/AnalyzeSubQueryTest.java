@@ -560,6 +560,28 @@ public class AnalyzeSubQueryTest extends TestWithFeService implements MemoPatter
     }
 
     @Test
+    public void testScalarComputedProjectionBelowDomainAggregationIsRejected() {
+        String sql = "SELECT T1.id, (SELECT count(z) FROM"
+                + " (SELECT T2.id, T2.score + 1 z FROM T2 WHERE T2.id = T1.id) p"
+                + " GROUP BY p.id) FROM T1";
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> PlanChecker.from(connectContext).analyze(sql));
+        Assertions.assertTrue(exception.getMessage().contains("projection below the aggregation"));
+    }
+
+    @Test
+    public void testScalarPassthroughProjectionBelowDomainAggregationIsAccepted() {
+        PlanChecker.from(connectContext).analyze(
+                "SELECT T1.id, (SELECT count(score) FROM"
+                        + " (SELECT T2.id, T2.score FROM T2 WHERE T2.id = T1.id) p"
+                        + " GROUP BY p.id) FROM T1");
+        // A pure rename is not a computed column: scalar subqueries already support it.
+        PlanChecker.from(connectContext).analyze(
+                "SELECT T1.id FROM T1 WHERE T1.id < (SELECT max(aa) FROM"
+                        + " (SELECT T2.id AS aa FROM T2 WHERE T2.score = T1.id) p)");
+    }
+
+    @Test
     public void testProjectionOfTheDomainBelowTheAggregationIsAccepted() {
         // a projection which only passes the columns of its child through is redundant below the
         // aggregation of the domain, so the rewrite drops it and keeps the subquery

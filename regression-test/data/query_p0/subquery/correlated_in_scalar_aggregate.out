@@ -164,6 +164,27 @@
 2	1
 7	\N
 
+-- !scalar_grouped_computed_having --
+\N	\N
+-1	\N
+1	2
+2	2
+7	\N
+
+-- !scalar_grouped_computed_having_rejects --
+\N	\N
+-1	\N
+1	\N
+2	\N
+7	\N
+
+-- !scalar_grouped_passthrough_domain_projection --
+\N	\N
+-1	\N
+1	1
+2	1
+7	\N
+
 -- !scalar_having_count_eq_0 --
 \N	0
 -1	0
