@@ -130,7 +130,7 @@ public:
         ExecEnv* exec_env = doris::ExecEnv::GetInstance();
         l_engine = nullptr;
         exec_env->set_storage_engine(nullptr);
-        exec_env->set_inverted_index_searcher_cache(nullptr);
+        exec_env->set_inverted_index_searcher_cache(_previous_searcher_cache);
     }
 
 protected:
@@ -430,6 +430,8 @@ protected:
 
 private:
     std::unique_ptr<DataDir> _data_dir;
+    InvertedIndexSearcherCache* const _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
 };
 
