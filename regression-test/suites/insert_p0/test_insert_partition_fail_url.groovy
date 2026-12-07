@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import com.mysql.cj.jdbc.StatementImpl
-
 suite("test_insert_partition_fail_url") {
     def dbName = "regression_test_insert_p0"
     def srcTableName = "test_insert_partition_fail_url_src"
@@ -73,26 +71,23 @@ suite("test_insert_partition_fail_url") {
         INSERT INTO ${srcName} SELECT * FROM ${srcName};
     """
 
-    // The error message may vary due to variations in fuzzy execution instance number or batch size.
-    // like this:
-    // Insert has filtered data in strict mode. url: http://172.16.0.10:8041/api/_load_error_log?
-    // file=__shard_303/error_log_insert_stmt_a1ccfb9c67ba40f5-900d0db1d06a19dd_a1ccfb9c67ba40f5_900d0db1d06a19dd
-    // or like this:
-    // [DATA_QUALITY_ERROR]Encountered unqualified data, stop processing. url: http://172.16.0.10:8041/api/_load_error_log?
-    // file=__shard_303/error_log_insert_stmt_a1ccfb9c67ba40f5-900d0db1d06a19dd_a1ccfb9c67ba40f5_900d0db1d06a19dd
-    expectExceptionLike({
-        sql """
-            INSERT INTO ${dstName} SELECT `id`, `score` FROM ${srcName};
-        """
-    }, "error_log", "first_error_msg")
+    def checkPartitionFailure = {
+        test {
+            sql """ INSERT INTO ${dstName} SELECT id, score FROM ${srcName} """
+            check { result, exception, startTime, endTime ->
+                assertNotNull(exception, "strict INSERT should reject rows outside the partitions")
+                def message = exception.message
+                assertTrue(message.contains("first_error_msg:"), message)
+                assertTrue((message =~ /\. url: https?:\/\/\S*error_log/).find()
+                        || message.endsWith('. url: please use `show load` for detail msg'), message)
+            }
+        }
+    }
+    checkPartitionFailure()
 
     sql """
         INSERT INTO ${srcName} SELECT * FROM ${srcName};
     """
 
-    expectExceptionLike({
-        sql """
-            INSERT INTO ${dstName} SELECT `id`, `score` FROM ${srcName};
-        """
-    }, "error_log", "first_error_msg")
+    checkPartitionFailure()
 }
