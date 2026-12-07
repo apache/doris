@@ -153,6 +153,26 @@ class IvmJoinDeltaHandlerTest extends IvmDeltaTestBase {
     }
 
     @Test
+    void testLeftSemiJoinRightDeltaChecksBothMatchTransitions() {
+        LogicalOlapScan left = buildSnapshotScanForTable(10, "semi_left");
+        LogicalOlapScan right = buildScanForTable(20, "semi_right");
+        LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                ImmutableList.of(new EqualTo(left.getOutput().get(0), right.getOutput().get(0))),
+                left, right, JoinReorderContext.EMPTY);
+        IvmDeltaRewriteResult result = new TestableIvmJoinDeltaHandler()
+                .exposeRewritePlan(join, newRefreshContext(join));
+        List<LogicalJoin<?, ?>> antiJoins = result.plan.collectToList(
+                plan -> plan instanceof LogicalJoin && ((LogicalJoin<?, ?>) plan).getJoinType().isAntiJoin());
+        Assertions.assertEquals(2, antiJoins.size());
+        Assertions.assertEquals(1, antiJoins.stream()
+                .filter(anti -> anti.right().anyMatch(
+                        plan -> plan instanceof LogicalOlapTableStreamScan && ((LogicalOlapTableStreamScan) plan)
+                                .isSnapshot()))
+                .count(), "The two membership transitions must exclude different right snapshots");
+        Assertions.assertEquals(join.getOutput().size() + 2, result.plan.getOutput().size());
+    }
+
+    @Test
     void testInnerJoinDmlFactorPropagationLeft() {
         LogicalOlapScan scanDelta = buildScan();
         LogicalOlapScan scanSnapshot = buildSnapshotScanForTable(2, "t2");

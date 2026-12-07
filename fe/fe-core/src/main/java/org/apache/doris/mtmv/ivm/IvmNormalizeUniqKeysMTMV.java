@@ -547,14 +547,14 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
     }
 
     /**
-     * Handles inner join / cross join / left/right/full outer join normalization.
+     * Normalizes inner, cross, outer and left semi joins.
      *
      * <ol>
-     *   <li>Validates join type is INNER_JOIN, CROSS_JOIN, LEFT/RIGHT/FULL_OUTER_JOIN</li>
+     *   <li>Validates the join type and the condition of a left semi join</li>
      *   <li>Normalizes nested outer joins on either side; null-side pre/post snapshots may make the
      *       incremental refresh plan substantially larger</li>
      *   <li>Normalizes both children (first non-sink = false)</li>
-     *   <li>Composes a single row_id = hash(left_row_id, right_row_id)</li>
+     *   <li>Keeps the left row_id for a semi join, or composes the two row_ids otherwise</li>
      *   <li>Wraps with Project that replaces child row_id slots with the composed one</li>
      * </ol>
      *
@@ -571,6 +571,18 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         NormalizeContext childContext = context.enterJoin();
         Plan newLeft = join.left().accept(this, childContext);
         Plan newRight = join.right().accept(this, childContext);
+        if (joinType == JoinType.LEFT_SEMI_JOIN) {
+            Slot leftRowId = IvmUtil.findRowIdSlot(newLeft.getOutput(), "left child of semi join");
+            if (!context.isInsideAggregate && !rewriteResult.isDeterministic(leftRowId)) {
+                throw new IvmException(IvmFailureReason.NON_DETERMINISTIC_ROW_ID,
+                        "IVM LEFT SEMI JOIN requires a deterministic left row_id");
+            }
+            Plan semiJoin = join.withChildren(newLeft, newRight);
+            if (useFullKeys && !context.isInsideAggregate) {
+                identityKeysByNode.put(semiJoin, identityKeysByNode.get(newLeft));
+            }
+            return semiJoin;
+        }
 
         // Inject a constant-1 match flag on each null side of an outer join (LOJ: right,
         // ROJ: left, FULL: both; inner/cross: none). The join's null filling turns the flag
