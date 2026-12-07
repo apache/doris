@@ -580,7 +580,8 @@ public:
 
     Status seek_to_ordinal(ordinal_t ord) override;
 
-    bool supports_sequential_read_for_rowids() const override { return true; }
+    // Legacy prefetch advances at the per-page seeks in read_by_rowids.
+    bool supports_sequential_read_for_rowids() const override { return !_enable_prefetch; }
 
     Status seek_to_page_start();
 

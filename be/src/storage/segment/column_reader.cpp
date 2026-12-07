@@ -3289,10 +3289,6 @@ Status FileColumnIterator::_load_next_page(bool* eos) {
         return Status::OK();
     }
 
-    if (_enable_prefetch) {
-        _trigger_prefetch_if_eligible(_current_ordinal);
-    }
-
     RETURN_IF_ERROR(_read_data_page(_page_iter));
     RETURN_IF_ERROR(_seek_to_pos_in_page(&_page, 0));
     *eos = false;

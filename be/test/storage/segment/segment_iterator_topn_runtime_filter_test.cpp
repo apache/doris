@@ -19,11 +19,14 @@
 
 #include <algorithm>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "cloud/config.h"
+#include "common/config.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
@@ -33,9 +36,14 @@
 #include "core/value/variant/variant_canonical.h"
 #include "exec/common/variant_util.h"
 #include "exec/pipeline/thrift_builder.h"
+#include "io/cache/block_file_cache.h"
+#include "io/cache/block_file_cache_factory.h"
+#include "io/cache/cached_remote_file_reader.h"
+#include "io/cache/file_cache_common.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/descriptors.h"
+#include "runtime/exec_env.h"
 #include "runtime/runtime_predicate.h"
 #include "runtime/thread_context.h"
 #include "storage/index/zone_map/zone_map_index.h"
@@ -47,12 +55,15 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
+#include "storage/segment/segment_prefetcher.h"
 #include "storage/segment/test_segment_writer.h"
 #include "storage/segment/variant/binary_column_extract_iterator.h"
 #include "storage/segment/variant/hierarchical_data_iterator.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/variant_util.h"
+#include "util/defer_op.h"
+#include "util/threadpool.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -344,6 +355,109 @@ TEST_F(SegmentIteratorTopNRuntimeFilterTest, ConcurrentSnapshotsPairEachVersionW
     }
     writer.join();
     EXPECT_EQ(1001, shared->version());
+}
+
+class SegmentIteratorLegacyPrefetchTest : public SegmentIteratorTopNRuntimeFilterTest {
+protected:
+    static constexpr size_t kCacheBlockSize = 4096;
+    static constexpr int kPrefetchWindow = 3;
+
+    void check_limit_scan(io::BlockFileCache& cache, const io::UInt128Wrapper& cache_key) {
+        StorageReadOptions options(_stats);
+        options.runtime_state = &_state;
+        options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        options.io_ctx.bypass_peer_read = true;
+        options.use_page_cache = false;
+        ASSERT_TRUE(_segment->_create_column_meta_once(&_stats, &options.io_ctx).ok());
+        std::shared_ptr<ColumnReader> column;
+        ASSERT_TRUE(
+                _segment->get_column_reader_for_pruning(_tablet_schema->column(0), options, &column)
+                        .ok());
+
+        // End the first batch one row into the second cache block. The three-block initial
+        // window is allowed, but there is no later batch that could use the fourth block.
+        SegmentPrefetcher layout({kPrefetchWindow, kCacheBlockSize});
+        ASSERT_TRUE(layout.init(column, options).ok());
+        layout.build_all_data_blocks();
+        const auto& data_blocks = layout._block_sequence;
+        ASSERT_GT(data_blocks.size(), kPrefetchWindow);
+        const size_t extra_offset = data_blocks[kPrefetchWindow].block_id * kCacheBlockSize;
+        ASSERT_FALSE(cache.get_blocks_by_key(cache_key).contains(extra_offset));
+        options.read_limit = data_blocks[1].first_rowid + 1;
+        options.block_row_max = cast_set<uint32_t>(options.read_limit + 1);
+        options.preferred_block_size_bytes = 0;
+
+        ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+        ASSERT_NO_FATAL_FAILURE(check_limited_rows(options.read_limit));
+
+        ExecEnv::GetInstance()->segment_prefetch_thread_pool()->wait();
+        const auto cached = cache.get_blocks_by_key(cache_key);
+        for (size_t i = 0; i < kPrefetchWindow; ++i) {
+            EXPECT_TRUE(cached.contains(data_blocks[i].block_id * kCacheBlockSize));
+        }
+        EXPECT_FALSE(cached.contains(extra_offset)) << "unused block offset " << extra_offset;
+    }
+
+    void check_limited_rows(size_t read_limit) {
+        _block = _schema->create_read_block();
+        std::vector<int32_t> ids;
+        ASSERT_TRUE(read(&ids).ok());
+        std::vector<int32_t> expected(read_limit);
+        std::iota(expected.begin(), expected.end(), 0);
+        EXPECT_EQ(ids, expected);
+        const auto& scan = assert_cast<const SegmentIterator&>(*_reader);
+        EXPECT_FALSE(scan._column_iterators[0]->supports_sequential_read_for_rowids());
+        EXPECT_TRUE(read(&ids).is<ErrorCode::END_OF_FILE>());
+        EXPECT_EQ(_stats.raw_rows_read, read_limit);
+    }
+};
+
+TEST_F(SegmentIteratorLegacyPrefetchTest, LimitKeepsInitialPrefetchWindow) {
+    auto* env = ExecEnv::GetInstance();
+    io::FileCacheFactory factory;
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_TRUE(ThreadPoolBuilder("segment_prefetch_test")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&pool)
+                        .ok());
+
+    const auto old_cloud_id = config::cloud_unique_id;
+    const auto old_enable_prefetch = config::enable_query_segment_file_cache_prefetch;
+    const auto old_prefetch_blocks = config::query_segment_file_cache_prefetch_block_size;
+    const auto old_block_size = config::file_cache_each_block_size;
+    auto* old_factory = env->file_cache_factory();
+    pool.swap(env->_segment_prefetch_thread_pool);
+    Defer restore {[&] {
+        env->segment_prefetch_thread_pool()->wait();
+        _reader.reset();
+        _segment.reset();
+        pool.swap(env->_segment_prefetch_thread_pool);
+        env->set_file_cache_factory(old_factory);
+        config::cloud_unique_id = old_cloud_id;
+        config::enable_query_segment_file_cache_prefetch = old_enable_prefetch;
+        config::query_segment_file_cache_prefetch_block_size = old_prefetch_blocks;
+        config::file_cache_each_block_size = old_block_size;
+    }};
+    config::cloud_unique_id = "SegmentIteratorLegacyPrefetchTest";
+    config::enable_query_segment_file_cache_prefetch = true;
+    config::query_segment_file_cache_prefetch_block_size = kPrefetchWindow - 1;
+    config::file_cache_each_block_size = kCacheBlockSize;
+
+    auto settings = io::get_file_cache_settings(4 * 1024 * 1024, 0);
+    settings.storage = "memory";
+    ASSERT_TRUE(factory.create_file_cache("memory", settings).ok());
+    env->set_file_cache_factory(&factory);
+    io::FileReaderOptions reader_options;
+    reader_options.cache_type = io::FileCachePolicy::FILE_BLOCK_CACHE;
+    reader_options.cache_write_mode = io::CacheWriteMode::SYNC_WRITE;
+    reader_options.is_doris_table = true;
+    reader_options.tablet_id = 100;
+    _segment->_file_reader =
+            std::make_shared<io::CachedRemoteFileReader>(_segment->file_reader(), reader_options);
+    const auto cache_key =
+            io::BlockFileCache::hash(_segment->file_reader()->path().filename().native());
+    ASSERT_NO_FATAL_FAILURE(check_limit_scan(*factory.get_by_path(cache_key), cache_key));
 }
 
 class SegmentIteratorDenseSelectorIntegrationTest : public testing::Test {
