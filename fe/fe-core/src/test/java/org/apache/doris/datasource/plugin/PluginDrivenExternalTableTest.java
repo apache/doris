@@ -86,34 +86,41 @@ public class PluginDrivenExternalTableTest {
             new ConnectorColumn("__syn_write_col__", ConnectorType.of("BIGINT"), "", false, null, false).invisible();
 
     @Test
-    public void blockAggregationRequiresAnAlreadyPinnedIcebergDataSchema() {
+    public void blockAggregationRequiresOptInOnThePinnedDataSchema() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class, Mockito.CALLS_REAL_METHODS);
         StatementContext statement = Mockito.mock(StatementContext.class);
         ConnectContext connect = new ConnectContext();
         connect.setStatementContext(statement);
         connect.setThreadLocalInfo();
-        Assertions.assertFalse(table.hasPinnedIcebergDataSchema());
+        Assertions.assertFalse(table.getBlockAggregationSnapshot().isPresent());
 
+        ConnectorMvccSnapshot connectorPin = ConnectorMvccSnapshot.builder()
+                .snapshotId(12L).rowCount(4096L).statisticsVersion("example-generation").build();
         PluginDrivenMvccSnapshot snapshot = Mockito.mock(PluginDrivenMvccSnapshot.class);
+        Mockito.when(snapshot.getConnectorSnapshot()).thenReturn(connectorPin);
         Mockito.when(statement.getSnapshot(table, Optional.empty(), Optional.empty()))
                 .thenReturn(Optional.of(snapshot));
-        Assertions.assertFalse(table.hasPinnedIcebergDataSchema());
-        PluginDrivenSchemaCacheValue schema = Mockito.mock(PluginDrivenSchemaCacheValue.class);
-        Mockito.when(snapshot.getPinnedSchema()).thenReturn(schema);
-        Assertions.assertFalse(table.hasPinnedIcebergDataSchema());
-        ConnectorMvccSnapshot connectorPin = ConnectorMvccSnapshot.builder().snapshotId(12L).rowCount(4096L).build();
-        Mockito.when(snapshot.getConnectorSnapshot()).thenReturn(connectorPin);
-        Mockito.when(schema.getTableFormatType()).thenReturn("HIVE", "ICEBERG");
-        Assertions.assertFalse(table.hasPinnedIcebergDataSchema());
-        Assertions.assertSame(connectorPin, table.getPinnedIcebergDataSnapshot().orElseThrow());
-        Assertions.assertTrue(table.hasPinnedIcebergDataSchema());
+        Assertions.assertFalse(table.getBlockAggregationSnapshot().isPresent());
+
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        ConnectorTableSchema unmarked = new ConnectorTableSchema("t", List.of(), "ICEBERG", Map.of());
+        PluginDrivenSchemaCacheValue noCapability = table.toSchemaCacheValue(metadata, null, "db", "t", unmarked);
+        Mockito.when(snapshot.getPinnedSchema()).thenReturn(noCapability);
+        Assertions.assertFalse(table.getBlockAggregationSnapshot().isPresent());
+        Assertions.assertEquals(Optional.of("example-generation"), table.getPinnedStatisticsVersion());
+        ConnectorTableSchema optedIn = new ConnectorTableSchema("t", List.of(), "custom", Map.of(),
+                EnumSet.of(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
+        PluginDrivenSchemaCacheValue converted = table.toSchemaCacheValue(metadata, null, "db", "t", optedIn);
+        Mockito.when(snapshot.getPinnedSchema()).thenReturn(converted);
+        Assertions.assertSame(connectorPin, table.getBlockAggregationSnapshot().orElseThrow());
         Mockito.verify(table, Mockito.never()).getSchemaCacheValue();
 
         PluginDrivenSysExternalTable system = Mockito.mock(PluginDrivenSysExternalTable.class,
                 Mockito.CALLS_REAL_METHODS);
         Mockito.when(statement.getSnapshot(system, Optional.empty(), Optional.empty()))
                 .thenReturn(Optional.of(snapshot));
-        Assertions.assertFalse(system.hasPinnedIcebergDataSchema());
+        Assertions.assertFalse(system.getBlockAggregationSnapshot().isPresent());
+        Assertions.assertFalse(system.getPinnedStatisticsVersion().isPresent());
     }
 
     @AfterEach

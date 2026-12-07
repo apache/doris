@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.iceberg.BaseTable;
@@ -123,7 +124,10 @@ public class IcebergConnectorMetadataStatisticsTest {
         Assertions.assertEquals(100L, stats.get().getRowCount());
         // Legacy getIcebergRowCount computes ONLY row count; data size stays unknown (-1).
         Assertions.assertEquals(-1L, stats.get().getDataSize());
-        Assertions.assertEquals(100L, metadata.beginQuerySnapshot(null, handle()).orElseThrow().getRowCount());
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, handle()).orElseThrow();
+        Assertions.assertEquals(100L, pin.getRowCount());
+        String version = table.uuid() + ":" + table.currentSnapshot().snapshotId() + ":" + table.schema().schemaId();
+        Assertions.assertEquals(version, pin.getStatisticsVersion().orElseThrow());
     }
 
     @Test

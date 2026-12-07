@@ -22,48 +22,24 @@ import org.apache.doris.analysis.AssertNumRowsElement;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
-import org.apache.doris.analysis.FunctionParams;
 import org.apache.doris.analysis.GroupingInfo;
 import org.apache.doris.analysis.JoinOperator;
 import org.apache.doris.analysis.OrderByElement;
 import org.apache.doris.analysis.SlotDescriptor;
-import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
-import org.apache.doris.analysis.TableScanParams;
-import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
-import org.apache.doris.catalog.AggregateFunction;
-import org.apache.doris.catalog.Column;
-import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.FunctionName;
-import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
-import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
-import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
-import org.apache.doris.nereids.trees.expressions.Alias;
-import org.apache.doris.nereids.trees.expressions.Cast;
-import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.DaysAdd;
 import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
 import org.apache.doris.nereids.trees.plans.WindowFuncType;
-import org.apache.doris.nereids.trees.plans.distribute.DistributedPlan;
-import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
-import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
-import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
-import org.apache.doris.nereids.trees.plans.distribute.worker.job.AssignedJob;
-import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
-import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TPartitionType;
 import org.apache.doris.thrift.TPlanNode;
@@ -77,7 +53,6 @@ import org.mockito.Mockito;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class LocalShuffleNodeCoverageTest {
@@ -1142,267 +1117,6 @@ public class LocalShuffleNodeCoverageTest {
                 "inherited intermediate agg must hash by the child's distribution key");
         Assertions.assertNotEquals(Collections.singletonList(groupingExpr), exchangeNode.getDistributeExprLists(),
                 "the grouping key must not replace the inherited child distribution key");
-    }
-
-    /** Build the file scan -> local COUNT fragment after the group slots have been renumbered. */
-    private static class FilePartialAggregatePlan {
-        final SessionVariable session = new SessionVariable();
-        final AtomicInteger inputEstimates = new AtomicInteger();
-        final PlanTranslatorContext ctx = Mockito.spy(new PlanTranslatorContext());
-        final AggregateInfo info = Mockito.mock(AggregateInfo.class);
-        final FunctionCallExpr count = plainAggregateFunction("count");
-        final TupleDescriptor input = new TupleDescriptor(new TupleId(19));
-        final TupleDescriptor output = new TupleDescriptor(new TupleId(71));
-        final SlotRef inputKey = addStringSlot(input, 93);
-        final SlotRef inputStatus = addStringSlot(input, 101);
-        final SlotRef outputKey = addStringSlot(output, 14);
-        final SlotRef outputStatus = addStringSlot(output, 32);
-        final AggregationNode agg;
-        final FileQueryScanNode scan;
-        final DataStreamSink sink = new DataStreamSink(nextPlanNodeId());
-        final PlanFragment fragment;
-
-        FilePartialAggregatePlan() {
-            session.setEnableLocalShufflePlanner(true);
-            session.setEnableLocalShuffle(true);
-            ConnectContext connect = Mockito.mock(ConnectContext.class);
-            Mockito.when(connect.getSessionVariable()).thenReturn(session);
-            Mockito.doReturn(connect).when(ctx).getConnectContext();
-            ctx.setBlockAggregationEligible(true);
-
-            scan = Mockito.mock(FileQueryScanNode.class, Mockito.withSettings()
-                    .useConstructor(nextPlanNodeId(), input, "FILE_SCAN", ScanContext.EMPTY, false, session)
-                    .defaultAnswer(Mockito.CALLS_REAL_METHODS));
-            PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
-            Mockito.when(table.hasPinnedIcebergDataSchema()).thenReturn(true);
-            input.setTable(table);
-            Mockito.doReturn(true).when(scan).isSerialNode();
-            Mockito.doReturn(true).when(scan).isSerialOperatorOnBe(connect);
-
-            AggregateFunction fn = Mockito.mock(AggregateFunction.class);
-            Mockito.when(fn.getBinaryType()).thenReturn(Function.BinaryType.BUILTIN);
-            Mockito.when(count.getFn()).thenReturn(fn);
-            Mockito.when(count.getParams()).thenReturn(new FunctionParams(false, Collections.emptyList()));
-            Mockito.when(info.getOutputTupleId()).thenReturn(output.getId());
-            Mockito.when(info.getOutputTupleDesc()).thenReturn(output);
-            Mockito.when(info.isFirstPhase()).thenReturn(true);
-            Mockito.when(info.getGroupingExprs()).thenReturn(Lists.newArrayList(inputKey, inputStatus));
-            Mockito.when(info.getAggregateExprs()).thenReturn(Lists.newArrayList(count));
-            agg = new AggregationNode(nextPlanNodeId(), scan, info);
-            agg.unsetNeedsFinalize();
-            agg.setUseStreamingPreagg(true);
-            setEstimates(4, 2_097_152);
-            fragment = new PlanFragment(new PlanFragmentId(5), agg, DataPartition.RANDOM);
-            fragment.setSink(sink);
-            partitionBy(outputKey, outputStatus);
-        }
-
-        private static SlotRef addStringSlot(TupleDescriptor tuple, int slotId) {
-            SlotDescriptor slot = new SlotDescriptor(new SlotId(slotId), tuple.getId());
-            slot.setType(Type.STRING);
-            tuple.addSlot(slot);
-            return new SlotRef(slot);
-        }
-
-        SlotReference scanColumn(String name, Type type) {
-            return SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), input.getTable(),
-                    new Column(name, type), List.of());
-        }
-
-        void setEstimates(double groups, double rows) {
-            setEstimates(groups, rows, scanColumn("k", Type.STRING), scanColumn("status", Type.STRING));
-        }
-
-        void setEstimates(double groups, double rows, Expression firstKey, Expression secondKey) {
-            ctx.setBlockAggregationInputRows(agg.getId(), groups, List.of(firstKey, secondKey), () -> {
-                inputEstimates.incrementAndGet();
-                return rows;
-            });
-        }
-
-        void partitionBy(Expr first, Expr second) {
-            DataPartition partition = new DataPartition(TPartitionType.HASH_PARTITIONED,
-                    Lists.newArrayList(first, second));
-            fragment.setOutputPartition(partition);
-            sink.setOutputPartition(partition);
-        }
-
-        void assertExchange(LocalExchangeType expected) {
-            agg.enforceAndDeriveLocalExchange(ctx, null, LocalExchangeTypeRequire.noRequire());
-            assertChildLocalExchangeType(agg, 0, expected);
-        }
-    }
-
-    @Test
-    public void testLowCardinalityFilePartialAggregateUsesPassthrough() {
-        new FilePartialAggregatePlan().assertExchange(LocalExchangeType.PASSTHROUGH);
-    }
-
-    @Test
-    public void testFilePartialAggregateRetainsHashForOtherConnectorsAndCache() {
-        FilePartialAggregatePlan otherConnector = new FilePartialAggregatePlan();
-        otherConnector.input.setTable(Mockito.mock(PluginDrivenExternalTable.class));
-        otherConnector.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-
-        FilePartialAggregatePlan cached = new FilePartialAggregatePlan();
-        cached.agg.setQueryCacheCandidate(true);
-        cached.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-    }
-
-    @Test
-    public void testFilePartialAggregateGroupKeyLineage() {
-        FilePartialAggregatePlan alias = new FilePartialAggregatePlan();
-        alias.setEstimates(2.25, 2_240_000, new Alias(alias.scanColumn("k", Type.STRING), "g").toSlot(),
-                alias.scanColumn("status", Type.STRING));
-        alias.assertExchange(LocalExchangeType.PASSTHROUGH);
-
-        FilePartialAggregatePlan computed = new FilePartialAggregatePlan();
-        Expression date = new DaysAdd(computed.scanColumn("d", Type.DATEV2),
-                computed.scanColumn("offset_days", Type.INT));
-        computed.setEstimates(2.25, 2_240_000, new Alias(new Cast(date, StringType.INSTANCE), "g").toSlot(),
-                computed.scanColumn("status", Type.STRING));
-        computed.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-    }
-
-    @Test
-    public void testFilePartialAggregateRetainsHashForVersionedScans() {
-        for (TableSnapshot snapshot : List.of(TableSnapshot.versionOf("123"), TableSnapshot.timeOf("2026-01-01"))) {
-            FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
-            plan.scan.setQueryTableSnapshot(snapshot);
-            plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-        }
-        FilePartialAggregatePlan branch = new FilePartialAggregatePlan();
-        branch.scan.setScanParams(new TableScanParams("options", Map.of("branch", "dev"), Collections.emptyList()));
-        branch.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-    }
-
-    @Test
-    public void testFilePartialAggregateRetainsHashForOtherOutgoingKeys() {
-        FilePartialAggregatePlan reordered = new FilePartialAggregatePlan();
-        reordered.partitionBy(reordered.outputStatus, reordered.outputKey);
-        reordered.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-
-        FilePartialAggregatePlan wrongTuple = new FilePartialAggregatePlan();
-        SlotRef sameIdInOtherTuple = FilePartialAggregatePlan.addStringSlot(
-                wrongTuple.input, wrongTuple.outputKey.getSlotId().asInt());
-        wrongTuple.partitionBy(sameIdInOtherTuple, wrongTuple.outputStatus);
-        wrongTuple.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-
-        FilePartialAggregatePlan broadcast = new FilePartialAggregatePlan();
-        broadcast.sink.setOutputPartition(DataPartition.UNPARTITIONED);
-        broadcast.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-    }
-
-    @Test
-    public void testFilePartialCountKeepsHashOutsideCardinalityBounds() {
-        for (int groups : List.of(0, 5)) {
-            FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
-            plan.setEstimates(groups, 4_000_000);
-            plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-            Assertions.assertEquals(0, plan.inputEstimates.get());
-        }
-        FilePartialAggregatePlan small = new FilePartialAggregatePlan();
-        small.setEstimates(4, 2_097_151);
-        small.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-    }
-
-    @Test
-    public void testFilePartialCountKeepsHashForMixedAndDistinctAggregates() {
-        for (String name : List.of("sum", "avg")) {
-            FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
-            FunctionCallExpr other = plainAggregateFunction(name);
-            AggregateFunction builtin = Mockito.mock(AggregateFunction.class);
-            Type decimal = ScalarType.createDecimalV3Type(38, 6);
-            Mockito.when(builtin.getBinaryType()).thenReturn(Function.BinaryType.BUILTIN);
-            Mockito.when(builtin.getArgs()).thenReturn(new Type[] {decimal});
-            Mockito.when(builtin.getReturnType()).thenReturn(decimal);
-            Mockito.when(other.getFn()).thenReturn(builtin);
-            Mockito.when(other.getParams()).thenReturn(new FunctionParams(false, Collections.emptyList()));
-            Mockito.when(other.getOrderByElements()).thenReturn(Collections.emptyList());
-            Mockito.when(plan.info.getAggregateExprs()).thenReturn(Lists.newArrayList(plan.count, other));
-            plan.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-            Assertions.assertEquals(0, plan.inputEstimates.get());
-        }
-        FilePartialAggregatePlan distinct = new FilePartialAggregatePlan();
-        Mockito.when(distinct.count.getParams()).thenReturn(new FunctionParams(true, Collections.emptyList()));
-        distinct.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-    }
-
-    @Test
-    public void testFilePartialDecimalRequiresExactState() {
-        Type amount = ScalarType.createDecimalV3Type(15, 2);
-        Type wideInput = ScalarType.createDecimalV3Type(38, 6);
-        Type wideResult = ScalarType.createDecimalV3Type(76, 6);
-        assertDecimalDistribution("sum", wideInput, wideResult, LocalExchangeType.PASSTHROUGH);
-        assertDecimalDistribution("sum", wideInput, wideInput, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-        assertDecimalDistribution("avg", amount, ScalarType.createDecimalV3Type(38, 4),
-                LocalExchangeType.PASSTHROUGH);
-        assertDecimalDistribution("avg", wideInput, wideInput, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-    }
-
-    private void assertDecimalDistribution(String name, Type input, Type result, LocalExchangeType expected) {
-        FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
-        Mockito.when(plan.count.getFnName().getFunction()).thenReturn(name);
-        Function fn = plan.count.getFn();
-        Mockito.when(fn.getArgs()).thenReturn(new Type[] {input});
-        Mockito.when(fn.getReturnType()).thenReturn(result);
-        plan.assertExchange(expected);
-    }
-
-    @Test
-    public void testFilePartialCountRequiresSingleWorkerAndResultSink() {
-        assertCountDistribution(4, List.of(4), false, Mockito.mock(ResultSink.class), LocalExchangeType.PASSTHROUGH);
-        assertCountDistribution(4, List.of(4), true, Mockito.mock(ResultSink.class),
-                LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-        assertCountDistribution(2, List.of(4, 4), false, Mockito.mock(ResultSink.class),
-                LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-        assertCountDistribution(4, List.of(2), false, Mockito.mock(ResultSink.class),
-                LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-        assertCountDistribution(4, List.of(4), false, Mockito.mock(ResultFileSink.class),
-                LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-    }
-
-    private void assertCountDistribution(int perWorker, List<Integer> capacities, boolean separateReceiver,
-            DataSink sink, LocalExchangeType expected) {
-        FilePartialAggregatePlan plan = new FilePartialAggregatePlan();
-        FragmentIdMapping<DistributedPlan> fragments = new FragmentIdMapping<>();
-        List<AssignedJob> jobs = new ArrayList<>();
-        for (int capacity : capacities) {
-            Backend backend = Mockito.mock(Backend.class);
-            Mockito.when(backend.getId()).thenReturn((long) jobs.size() + 1);
-            Mockito.when(backend.getPipelineExecutorSize()).thenReturn(capacity);
-            AssignedJob job = Mockito.mock(AssignedJob.class);
-            Mockito.when(job.getAssignedWorker()).thenReturn(new BackendWorker(0, backend));
-            jobs.addAll(Collections.nCopies(perWorker, job));
-        }
-        PipelineDistributedPlan producer = Mockito.mock(PipelineDistributedPlan.class, Mockito.RETURNS_DEEP_STUBS);
-        Mockito.when(producer.getInstanceJobs()).thenReturn(jobs);
-        Mockito.when(producer.getFragmentJob().getFragment()).thenReturn(plan.fragment);
-        fragments.put(plan.fragment.getFragmentId(), producer);
-        AssignedJob receiver = jobs.get(0);
-        if (separateReceiver) {
-            Backend other = Mockito.mock(Backend.class);
-            Mockito.when(other.getId()).thenReturn(99L);
-            receiver = Mockito.mock(AssignedJob.class);
-            Mockito.when(receiver.getAssignedWorker()).thenReturn(new BackendWorker(0, other));
-        }
-        PipelineDistributedPlan top = Mockito.mock(PipelineDistributedPlan.class, Mockito.RETURNS_DEEP_STUBS);
-        Mockito.when(top.getInstanceJobs()).thenReturn(List.of(receiver));
-        Mockito.when(top.getFragmentJob().getFragment().getSink()).thenReturn(sink);
-        fragments.put(new PlanFragmentId(9), top);
-        new AddLocalExchange().addLocalExchange(fragments, plan.ctx);
-        assertChildLocalExchangeType(plan.agg, 0, expected);
-    }
-
-    @Test
-    public void testFilePartialAggregateRetainsHashForLimitsAndExplicitShuffle() {
-        FilePartialAggregatePlan limited = new FilePartialAggregatePlan();
-        limited.agg.setLimit(1);
-        limited.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
-
-        FilePartialAggregatePlan forced = new FilePartialAggregatePlan();
-        forced.session.enableLocalExchangeBeforeStreamingAgg = true;
-        forced.assertExchange(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
     }
 
     @Test

@@ -100,6 +100,8 @@ public class ColumnStatistic {
      */
     @SerializedName("original")
     public final ColumnStatistic original;
+    // Set only on the original full ANALYZE measurement. Derived estimates retain that object.
+    public final String analyzedSnapshot;
 
     @SerializedName("minExpr")
     public final LiteralExpr minExpr;
@@ -122,6 +124,15 @@ public class ColumnStatistic {
             double numNulls, double dataSize, double minValue, double maxValue,
             LiteralExpr minExpr, LiteralExpr maxExpr, boolean isUnKnown,
             String updatedTime, Map<Literal, Float> hotValues) {
+        this(count, ndv, original, avgSizeByte, numNulls, dataSize, minValue, maxValue, minExpr, maxExpr,
+                isUnKnown, updatedTime, hotValues, null);
+    }
+
+    ColumnStatistic(double count, double ndv, ColumnStatistic original, double avgSizeByte,
+            double numNulls, double dataSize, double minValue, double maxValue,
+            LiteralExpr minExpr, LiteralExpr maxExpr, boolean isUnKnown,
+            String updatedTime, Map<Literal, Float> hotValues, String analyzedSnapshot) {
+        this.analyzedSnapshot = analyzedSnapshot;
         this.count = count;
         this.ndv = ndv;
         this.original = original;

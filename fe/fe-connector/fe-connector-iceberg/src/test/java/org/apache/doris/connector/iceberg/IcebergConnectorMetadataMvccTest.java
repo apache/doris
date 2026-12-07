@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
@@ -460,6 +461,9 @@ public class IcebergConnectorMetadataMvccTest {
                 ConnectorMvccSnapshot.builder().snapshotId(f.s1).schemaId(f.schemaIdS1).build());
         ConnectorTableSchema atV1 = md.getTableSchema(null, handle(),
                 ConnectorMvccSnapshot.builder().snapshotId(f.s2).schemaId(f.schemaIdS2).build());
+        Assertions.assertTrue(atV0.getTableCapabilities().contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
+        Assertions.assertTrue(md.getTableSchema(null, handle()).getTableCapabilities()
+                .contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
         Assertions.assertEquals(java.util.Arrays.asList("id", "name", "_file", "_pos"), columnNames(atV0));
         Assertions.assertEquals(java.util.Arrays.asList("id", "fullname", "_file", "_pos"), columnNames(atV1));
     }

@@ -108,7 +108,6 @@ public class SqlCacheContext {
     private volatile List<FieldInfo> fieldInfos;
 
     private volatile PUniqueId cacheKeyMd5;
-    private volatile Integer resultExecVersion;
     private volatile ResultSet resultSetInFe;
 
     private volatile CacheKeyType cacheKeyType = CacheKeyType.SQL;
@@ -172,15 +171,6 @@ public class SqlCacheContext {
 
     public boolean supportSqlCache() {
         return !containsCannotProcessExpression() && !hasUnsupportedTables();
-    }
-
-    /** Only plans whose SQL results depend on the execution protocol register this dependency. */
-    public void recordResultExecVersion(int version) {
-        resultExecVersion = version;
-    }
-
-    public boolean matchesResultExecVersion(int version) {
-        return resultExecVersion == null || resultExecVersion == version;
     }
 
     public boolean metadataVersionsMatch() {
@@ -562,17 +552,8 @@ public class SqlCacheContext {
     }
 
     /** doComputeCacheKeyMd5 */
-    public PUniqueId doComputeCacheKeyMd5(Set<Variable> usedVariables, SessionVariable sessionVariable) {
-        return computeCacheKeyMd5(usedVariables, sessionVariable, resultExecVersion);
-    }
-
-    /** FE looks up a variable variant before planning can register the result's execution version. */
-    public PUniqueId computeVariableCacheKeyMd5(Iterable<Variable> variables, SessionVariable sessionVariable) {
-        return computeCacheKeyMd5(variables, sessionVariable, null);
-    }
-
-    private synchronized PUniqueId computeCacheKeyMd5(Iterable<Variable> usedVariables, SessionVariable sessionVariable,
-            Integer execVersion) {
+    public synchronized PUniqueId doComputeCacheKeyMd5(
+            Set<Variable> usedVariables, SessionVariable sessionVariable) {
         StringBuilder cacheKey = new StringBuilder(NereidsParser.removeCommentAndTrimBlank(originSql.trim()));
         for (Entry<TableReference, TableVersion> entry : usedTables.entrySet()) {
             TableVersion tableVersion = entry.getValue();
@@ -626,9 +607,6 @@ public class SqlCacheContext {
                     .append(entry.getValue().map(Object::toString).orElse(""));
         }
 
-        if (execVersion != null) {
-            cacheKey.append("|resultExecVersion=").append(execVersion);
-        }
         cacheKey.append(computeAffectQueryResultVariables(sessionVariable));
 
         for (Entry<String, String> kv : externalCatalogConfigs.entrySet()) {

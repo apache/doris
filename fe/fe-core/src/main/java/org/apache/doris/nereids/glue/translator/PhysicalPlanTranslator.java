@@ -1323,14 +1323,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (aggregate.getStats() != null) {
             aggregationNode.setCardinality((long) aggregate.getStats().getRowCount());
             Statistics input = aggregate.child().getStats();
-            if (input != null && aggregate.getGroupByExpressions().size() == 2
-                    && aggregate.getGroupByExpressions().stream().allMatch(key -> {
-                        ColumnStatistic column = input.findColumnStatistics(key);
-                        return column != null && !column.isUnKnown && Double.isFinite(column.ndv) && column.ndv > 0;
-                    })) {
+            if (input != null && !aggregate.getGroupByExpressions().isEmpty()) {
                 Plan inputPlan = aggregate.child();
-                context.setBlockAggregationInputRows(aggregationNode.getId(), aggregate.getStats().getRowCount(),
-                        groupByExpressions, () -> partialAggInputRows(inputPlan));
+                double groups = partialAggGroupNdv(input, aggregate.getGroupByExpressions());
+                context.setBlockAggregationInputRows(aggregationNode.getId(), groups, groupByExpressions,
+                        () -> partialAggInputRows(inputPlan, groupByExpressions));
             }
         }
         updateLegacyPlanIdToPhysicalPlan(inputPlanFragment.getPlanRoot(), aggregate);
@@ -1342,10 +1339,28 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputPlanFragment;
     }
 
+    @VisibleForTesting
+    static double partialAggGroupNdv(Statistics input, List<? extends Expression> keys) {
+        double groups = 1;
+        for (Expression key : keys) {
+            ColumnStatistic column = input.findColumnStatistics(key);
+            if (column == null || column.isUnKnown || !Double.isFinite(column.ndv) || column.ndv < 0
+                    || !Double.isFinite(column.numNulls) || column.numNulls < 0) {
+                return -1;
+            }
+            double groupsForColumn = column.ndv + (column.numNulls > 0 ? 1 : 0);
+            if (groupsForColumn == 0) {
+                return -1;
+            }
+            groups *= Math.max(1, groupsForColumn);
+        }
+        return groups;
+    }
+
     // Use the filtered cardinality seen by the aggregate. A table-level scan estimate can
     // still be large after a highly selective filter.
     @VisibleForTesting
-    static double partialAggInputRows(Plan input) {
+    static double partialAggInputRows(Plan input, List<Expression> groupingKeys) {
         if (input.getStats() == null) {
             return -1;
         }
@@ -1367,9 +1382,14 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (!(table instanceof PluginDrivenExternalTable)) {
             return -1;
         }
-        long pinnedRows = ((PluginDrivenExternalTable) table).getPinnedIcebergDataSnapshot()
-                .map(ConnectorMvccSnapshot::getRowCount).orElse(-1L);
-        if (pinnedRows < 0 || pinnedRows != node.getStats().getRowCount()) {
+        Optional<ConnectorMvccSnapshot> pin = ((PluginDrivenExternalTable) table).getBlockAggregationSnapshot();
+        if (!pin.isPresent() || pin.get().getRowCount() < 0
+                || pin.get().getRowCount() != node.getStats().getRowCount()) {
+            return -1;
+        }
+        String version = pin.get().getStatisticsVersion().orElse(null);
+        if (version == null || groupingKeys.stream().anyMatch(
+                key -> !analyzedOnSnapshot(input.getStats().findColumnStatistics(key), version))) {
             return -1;
         }
         if (filterInputPath.isEmpty()) {
@@ -1389,7 +1409,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 return -1;
             }
             for (Expression predicate : filter.getConjuncts()) {
-                if (!hasStatsBasedFilterEstimate(predicate, stats)) {
+                if (!hasStatsBasedFilterEstimate(predicate, stats, version)) {
                     return -1;
                 }
             }
@@ -1399,7 +1419,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return Math.min(input.getStats().getRowCount(), stats.getRowCount());
     }
 
-    private static boolean hasStatsBasedFilterEstimate(Expression predicate, Statistics inputStats) {
+    private static boolean analyzedOnSnapshot(ColumnStatistic column, String version) {
+        return column != null && !column.isUnKnown && column.original != null
+                && version.equals(column.original.analyzedSnapshot);
+    }
+
+    private static boolean hasStatsBasedFilterEstimate(Expression predicate, Statistics inputStats, String version) {
         if (!(predicate instanceof ComparisonPredicate)) {
             return false;
         }
@@ -1409,7 +1434,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             left = right;
             right = predicate.child(0);
         }
-        if (!(left instanceof SlotReference) || !(right instanceof Literal) || right.isNullLiteral()
+        // Some computed slots (e.g. LEAST) inherit only their first operand's column statistics.
+        if (!(left instanceof SlotReference) || !((SlotReference) left).getOriginalColumn().isPresent()
+                || !(right instanceof Literal) || right.isNullLiteral()
                 || ColumnStatistic.isUnsupportedType(right.getDataType().toCatalogDataType())
                 || !Double.isFinite(((Literal) right).getDouble())) {
             return false;
@@ -1420,7 +1447,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             return false;
         }
         ColumnStatistic column = inputStats.findColumnStatistics(left);
-        return column != null && !column.isUnKnown && Double.isFinite(column.ndv) && column.ndv >= 1
+        return analyzedOnSnapshot(column, version) && Double.isFinite(column.ndv) && column.ndv >= 1
                 && Double.isFinite(column.minValue) && Double.isFinite(column.maxValue)
                 && column.minValue <= column.maxValue;
     }

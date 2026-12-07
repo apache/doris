@@ -87,7 +87,7 @@ public class AddLocalExchange {
      *  (global=2, per-BE=1), causing pipeline task mismatch and deadlock. */
     public void addLocalExchange(FragmentIdMapping<DistributedPlan> distributedPlans,
             PlanTranslatorContext context) {
-        Supplier<Boolean> singleWorker = Suppliers.memoize(() -> isSingleWorkerResultQuery(distributedPlans));
+        Supplier<Backend> singleWorker = Suppliers.memoize(() -> getSingleResultWorker(distributedPlans));
         for (DistributedPlan plan : distributedPlans.values()) {
             PipelineDistributedPlan pipePlan = (PipelineDistributedPlan) plan;
             long maxPerBeInstances = pipePlan.getInstanceJobs().stream()
@@ -100,33 +100,39 @@ public class AddLocalExchange {
             context.setCurrentFragmentBucketUpgradeEligible(
                     isBucketUpgradeEligible(pipePlan, maxPerBeInstances, context));
             PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
-            context.setBlockAggregationEligible(fragment.getPlanRoot() instanceof AggregationNode
-                    && context.getBlockAggregationInputRows(fragment.getPlanRoot().getId()) != null
-                    && pipePlan.getInstanceJobs().size() == AggregationNode.BLOCK_AGGREGATION_TASKS
-                    && maxPerBeInstances == AggregationNode.BLOCK_AGGREGATION_TASKS && singleWorker.get());
+            int blockParallelism = 0;
+            if (maxPerBeInstances == pipePlan.getInstanceJobs().size()
+                    && fragment.getPlanRoot() instanceof AggregationNode
+                    && context.getBlockAggregationInputRows(fragment.getPlanRoot().getId()) != null) {
+                Backend backend = singleWorker.get();
+                if (backend != null && backend.getPipelineExecutorSize() >= maxPerBeInstances) {
+                    blockParallelism = pipePlan.getInstanceJobs().size();
+                }
+            }
+            context.setBlockAggregationParallelism(blockParallelism);
             addLocalExchangeForFragment(fragment, context);
         }
     }
 
-    private static boolean isSingleWorkerResultQuery(FragmentIdMapping<DistributedPlan> plans) {
+    private static Backend getSingleResultWorker(FragmentIdMapping<DistributedPlan> plans) {
         if (!(plans.lastEntry().getValue().getFragmentJob().getFragment().getSink() instanceof ResultSink)) {
-            return false;
+            return null;
         }
         Backend backend = null;
         for (DistributedPlan plan : plans.values()) {
             for (AssignedJob job : ((PipelineDistributedPlan) plan).getInstanceJobs()) {
                 DistributedPlanWorker worker = job.getAssignedWorker();
                 if (!(worker instanceof BackendWorker)) {
-                    return false;
+                    return null;
                 }
                 if (backend == null) {
                     backend = ((BackendWorker) worker).getBackend();
                 } else if (worker.id() != backend.getId()) {
-                    return false;
+                    return null;
                 }
             }
         }
-        return backend != null && backend.getPipelineExecutorSize() >= AggregationNode.BLOCK_AGGREGATION_TASKS;
+        return backend;
     }
 
     /**

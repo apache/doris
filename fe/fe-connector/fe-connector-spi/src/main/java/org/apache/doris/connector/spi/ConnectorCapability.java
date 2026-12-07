@@ -101,6 +101,12 @@ public enum ConnectorCapability {
      */
     SUPPORTS_TOPN_LAZY_MATERIALIZE,
     /**
+     * A data scan of this table can distribute streaming partial aggregation by block. Only the
+     * per-table capability set in the statement's pinned schema is consulted. The planner also
+     * requires compatible aggregates, placement, and statistics from the same snapshot.
+     */
+    SUPPORTS_BLOCK_AGGREGATION,
+    /**
      * Indicates the connector's table/database properties are user-facing and safe to render in
      * {@code SHOW CREATE TABLE} / {@code SHOW CREATE DATABASE}.
      *

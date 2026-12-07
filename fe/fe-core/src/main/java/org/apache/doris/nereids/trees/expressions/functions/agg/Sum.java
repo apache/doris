@@ -18,13 +18,11 @@
 package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.catalog.FunctionSignature;
-import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NeedSessionVarGuard;
 import org.apache.doris.nereids.trees.expressions.functions.ComputePrecisionForSum;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.window.SupportWindowAnalytic;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
@@ -88,53 +86,6 @@ public class Sum extends NullableAggregateFunction
     /** constructor for withChildren and reuse signature */
     private Sum(NullableAggregateFunctionParams functionParams) {
         super(functionParams);
-    }
-
-    /** Preserve the SQL return type and nullability when the physical sum is widened. */
-    public Expression withExactDecimalResult() {
-        Expression narrowed = new Cast(new WideDecimalSum(child(), isAlwaysNullable()), getDataType(), false, true);
-        // A strict narrowing of a non-null sum either succeeds or reports overflow.
-        return nullable() ? narrowed : new NonNullable(narrowed);
-    }
-
-    /** A physical accumulator type for an already bound Decimal128 sum. */
-    public static final class WideDecimalSum extends Sum {
-        public WideDecimalSum(Expression input, boolean alwaysNullable) {
-            this(input, alwaysNullable, false);
-        }
-
-        private WideDecimalSum(Expression input, boolean alwaysNullable, boolean skew) {
-            super(false, alwaysNullable, skew, input);
-        }
-
-        @Override
-        public FunctionSignature computePrecision(FunctionSignature signature) {
-            DecimalV3Type input = (DecimalV3Type) getArgumentType(0);
-            return signature.withArgumentType(0, input).withReturnType(
-                    DecimalV3Type.createDecimalV3TypeNotCheck256(DecimalV3Type.MAX_DECIMAL256_PRECISION,
-                            input.getScale()));
-        }
-
-        @Override
-        public Sum withDistinctAndChildren(boolean distinct, List<Expression> children) {
-            Preconditions.checkArgument(!distinct && children.size() == 1);
-            return new WideDecimalSum(children.get(0), isAlwaysNullable(), isSkew());
-        }
-
-        @Override
-        public NullableAggregateFunction withAlwaysNullable(boolean alwaysNullable) {
-            return new WideDecimalSum(child(), alwaysNullable, isSkew());
-        }
-
-        @Override
-        public Expression withIsSkew(boolean skew) {
-            return new WideDecimalSum(child(), isAlwaysNullable(), skew);
-        }
-
-        @Override
-        public boolean canRollUp() {
-            return false;
-        }
     }
 
     @Override

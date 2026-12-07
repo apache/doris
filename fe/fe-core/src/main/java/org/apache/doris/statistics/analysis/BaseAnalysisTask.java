@@ -17,6 +17,7 @@
 
 package org.apache.doris.statistics.analysis;
 
+import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
@@ -30,15 +31,19 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.qe.AuditLogHelper;
 import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.statistics.StatisticConstants;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisMethod;
 import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.repository.ColStatsData;
+import org.apache.doris.statistics.repository.ResultRow;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
 import org.apache.doris.thrift.TStatusCode;
@@ -677,8 +682,21 @@ public abstract class BaseAnalysisTask {
         String queryId = "";
         try (AutoCloseConnectContext a  = StatisticsUtil.buildConnectContext(false)) {
             a.connectContext.getState().setPlanWithUnKnownColumnStats(true);
-            stmtExecutor = new StmtExecutor(a.connectContext, sql);
-            ColStatsData colStatsData = new ColStatsData(stmtExecutor.executeInternalQuery().get(0));
+            boolean pinAnalysis = tbl instanceof PluginDrivenMvccExternalTable && tableSample == null;
+            if (pinAnalysis) {
+                // The connector scan reads its pin from the connection; plan on that same parsed context.
+                StatementBase parsed = new NereidsParser().parseSQL(sql, a.connectContext.getSessionVariable()).get(0);
+                parsed.setOrigStmt(new OriginStatement(sql, 0));
+                stmtExecutor = new StmtExecutor(a.connectContext, parsed);
+                a.connectContext.setExecutor(stmtExecutor);
+            } else {
+                stmtExecutor = new StmtExecutor(a.connectContext, sql);
+            }
+            ResultRow result = stmtExecutor.executeInternalQuery().get(0);
+            // Use the completed ANALYZE query's own pin. Another writer can advance latest before publication.
+            String snapshot = pinAnalysis
+                    ? ((PluginDrivenMvccExternalTable) tbl).getPinnedStatisticsVersion().orElse(null) : null;
+            ColStatsData colStatsData = new ColStatsData(result, snapshot);
             if (!colStatsData.isValid()) {
                 if (MetricRepo.isInit) {
                     MetricRepo.COUNTER_STATISTICS_INVALID_STATS.increase(1L);

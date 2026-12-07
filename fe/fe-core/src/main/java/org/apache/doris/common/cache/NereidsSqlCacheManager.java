@@ -235,7 +235,10 @@ public class NereidsSqlCacheManager {
         }
         SessionVariable sessionVariable = connectContext.getSessionVariable();
         sqlCacheContext.setQueryId(connectContext.queryId());
-        String key = publicationKey(connectContext, sql, sqlCacheContext);
+        String key = sqlCacheContext.getCacheKeyType() == CacheKeyType.SQL
+                ? generateCacheKey(connectContext, normalizeSql(sql))
+                : generateCacheKey(connectContext,
+                        DebugUtil.printId(sqlCacheContext.getOrComputeCacheKeyMd5(sessionVariable)));
         if (sqlCaches.getIfPresent(key) == null && sqlCacheContext.getOrComputeCacheKeyMd5(sessionVariable) != null
                 && sqlCacheContext.getResultSetInFe().isPresent()) {
             sqlCacheContext.setAffectQueryResultVariables(sessionVariable);
@@ -266,7 +269,11 @@ public class NereidsSqlCacheManager {
         }
         SessionVariable sessionVariable = connectContext.getSessionVariable();
         sqlCacheContext.setQueryId(connectContext.queryId());
-        String key = publicationKey(connectContext, sql, sqlCacheContext);
+        String key = sqlCacheContext.getCacheKeyType() == CacheKeyType.SQL
+                ? generateCacheKey(connectContext, normalizeSql(sql))
+                : generateCacheKey(connectContext,
+                        DebugUtil.printId(sqlCacheContext.getOrComputeCacheKeyMd5(sessionVariable))
+                );
         if (sqlCaches.getIfPresent(key) == null && sqlCacheContext.getOrComputeCacheKeyMd5(sessionVariable) != null) {
             SqlCache cache = (SqlCache) analyzer.getCache();
             sqlCacheContext.setSumOfPartitionNum(cache.getSumOfPartitionNum());
@@ -317,8 +324,8 @@ public class NereidsSqlCacheManager {
         List<Variable> currentVariables = resolveUserVariables(sqlCacheContext);
         SessionVariable sessionVariable = connectContext.getSessionVariable();
         if (usedVariablesChanged(currentVariables, sqlCacheContext, sessionVariable)) {
-            String md5 = DebugUtil.printId(sqlCacheContext.computeVariableCacheKeyMd5(
-                    Utils.fastToImmutableSet(currentVariables), sessionVariable));
+            String md5 = DebugUtil.printId(
+                    sqlCacheContext.doComputeCacheKeyMd5(Utils.fastToImmutableSet(currentVariables), sessionVariable));
             String md5CacheKey = generateCacheKey(connectContext, md5);
             SqlCacheContext sqlCacheContextWithVariable = sqlCaches.getIfPresent(md5CacheKey);
 
@@ -337,15 +344,6 @@ public class NereidsSqlCacheManager {
         } else {
             return tryParseSql(connectContext, key, sqlCacheContext, currentUserIdentity, false);
         }
-    }
-
-    private String publicationKey(ConnectContext connection, String sql, SqlCacheContext context) {
-        if (context.getCacheKeyType() == CacheKeyType.SQL) {
-            return generateCacheKey(connection, normalizeSql(sql));
-        }
-        PUniqueId md5 = context.computeVariableCacheKeyMd5(
-                context.getUsedVariables(), connection.getSessionVariable());
-        return generateCacheKey(connection, DebugUtil.printId(md5));
     }
 
     private String generateCacheKey(ConnectContext connectContext, String sqlOrMd5) {
@@ -473,9 +471,7 @@ public class NereidsSqlCacheManager {
     // cached queries while transaction publication or replay holds table write locks. Metadata journals also
     // advance the independent revision fence because their mutations need not change data versions.
     private IsChanged dependenciesChanged(Env env, SqlCacheContext context, StatementContext statement) {
-        int version = statement != null && statement.hasBeExecVersion()
-                ? statement.getBeExecVersion() : Config.be_exec_version;
-        if (!context.metadataVersionsMatch() || !context.matchesResultExecVersion(version)) {
+        if (!context.metadataVersionsMatch()) {
             return IsChanged.CHANGED_AND_INVALIDATE_CACHE;
         }
         IsChanged tables = tablesOrDataChanged(env, context, statement);

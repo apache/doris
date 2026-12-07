@@ -588,31 +588,30 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return connector.getCapabilities().contains(capability) || tableCapabilities().contains(capability);
     }
 
-    /**
-     * The partial aggregation cost rule is calibrated for ordinary Iceberg data scans. Read the
-     * physical table format of this statement's main-table pin, including scans with lazy splits.
-     * A missing pin or schema is deliberately left unknown; never load metadata to establish it.
-     */
-    public boolean hasPinnedIcebergDataSchema() {
-        return getPinnedIcebergDataSnapshot().isPresent();
-    }
-
-    /** Returns the already materialized ordinary Iceberg pin, without loading table metadata. */
-    public Optional<ConnectorMvccSnapshot> getPinnedIcebergDataSnapshot() {
+    /** Reads only this statement's ordinary main-table pin; ANALYZE does not load metadata to tag its result. */
+    private Optional<PluginDrivenMvccSnapshot> getPinnedDataSnapshot() {
         if (this instanceof PluginDrivenSysExternalTable) {
             return Optional.empty();
         }
-        Optional<MvccSnapshot> pin = MvccUtil.getSnapshotFromContext(this, Optional.empty(), Optional.empty());
-        if (!pin.isPresent() || !(pin.get() instanceof PluginDrivenMvccSnapshot)) {
-            return Optional.empty();
-        }
-        PluginDrivenMvccSnapshot snapshot = (PluginDrivenMvccSnapshot) pin.get();
-        SchemaCacheValue schema = snapshot.getPinnedSchema();
-        if (schema instanceof PluginDrivenSchemaCacheValue
-                && "ICEBERG".equals(((PluginDrivenSchemaCacheValue) schema).getTableFormatType())) {
-            return Optional.of(snapshot.getConnectorSnapshot());
-        }
-        return Optional.empty();
+        return MvccUtil.getSnapshotFromContext(this, Optional.empty(), Optional.empty())
+                .filter(PluginDrivenMvccSnapshot.class::isInstance)
+                .map(PluginDrivenMvccSnapshot.class::cast);
+    }
+
+    /** A connector may identify statistics for its snapshot without opting this scan into block distribution. */
+    public Optional<String> getPinnedStatisticsVersion() {
+        return getPinnedDataSnapshot().map(PluginDrivenMvccSnapshot::getConnectorSnapshot)
+                .flatMap(ConnectorMvccSnapshot::getStatisticsVersion);
+    }
+
+    /** Only an already materialized per-table capability can opt the selected data scan into this cost rule. */
+    public Optional<ConnectorMvccSnapshot> getBlockAggregationSnapshot() {
+        return getPinnedDataSnapshot().filter(pin -> {
+            SchemaCacheValue schema = pin.getPinnedSchema();
+            return schema instanceof PluginDrivenSchemaCacheValue
+                    && ((PluginDrivenSchemaCacheValue) schema).getTableCapabilities()
+                            .contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION);
+        }).map(PluginDrivenMvccSnapshot::getConnectorSnapshot);
     }
 
     /** The connector-declared per-table capability set, from the cached schema; empty on any miss. */
@@ -899,7 +898,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         }
         return new PluginDrivenSchemaCacheValue(columns, partitionColumns, partitionColumnRemoteNames,
                 tableSchema.getProperties(), tableSchema.getTableCapabilities(),
-                tableSchema.getWriteMetadataIdentity(), displayColumns, tableSchema.getTableFormatType());
+                tableSchema.getWriteMetadataIdentity(), displayColumns);
     }
 
     /**

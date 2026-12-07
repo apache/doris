@@ -41,6 +41,16 @@ public class ConnectorMvccSnapshotTest {
     }
 
     @Test
+    public void statisticsVersionIsOptionalAndPartOfThePin() {
+        ConnectorMvccSnapshot unknown = fullSnapshot();
+        ConnectorMvccSnapshot v1 = fullSnapshotBuilder().statisticsVersion("table:1:2").build();
+        ConnectorMvccSnapshot v2 = fullSnapshotBuilder().statisticsVersion("other-table:1:2").build();
+        Assertions.assertFalse(unknown.getStatisticsVersion().isPresent());
+        Assertions.assertEquals("table:1:2", v1.getStatisticsVersion().orElseThrow());
+        Assertions.assertNotEquals(v1, v2);
+    }
+
+    @Test
     public void schemaPublicationRequiresExplicitOptIn() {
         ConnectorMvccSnapshot ordinary = ConnectorMvccSnapshot.builder().schemaId(3).build();
         ConnectorMvccSnapshot retained = ConnectorMvccSnapshot.builder().schemaId(3).retainSchema(true).build();
