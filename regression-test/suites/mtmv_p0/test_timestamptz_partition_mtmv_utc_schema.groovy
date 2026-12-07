@@ -173,6 +173,23 @@ suite("test_timestamptz_partition_mtmv_utc_schema","mtmv") {
         exception "SET_VAR"
     }
 
+    // CTE bodies are not regular plan children. A hint in the CTE must not bypass the UTC requirement.
+    test {
+        sql """
+            CREATE MATERIALIZED VIEW ${hintedMvName}
+            BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL
+            PARTITION BY(day_ts)
+            DISTRIBUTED BY RANDOM BUCKETS 1
+            PROPERTIES('replication_num' = '1')
+            AS
+            WITH c AS (SELECT /*+ SET_VAR(time_zone='+08:00') */ id, ts FROM ${tableName})
+            SELECT date_trunc(ts, 'day') AS day_ts, SUM(id) AS total
+            FROM c
+            GROUP BY date_trunc(ts, 'day')
+        """
+        exception "materialized in UTC"
+    }
+
     // A hint that pins UTC agrees with the effective zone and stays allowed.
     sql """
         CREATE MATERIALIZED VIEW ${hintedMvName}

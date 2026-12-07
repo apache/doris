@@ -104,4 +104,27 @@ public class CreateMTMVInfoHintTest {
                         + " date_trunc(ts, 'day') as d from t) x"
                         + " where (select /*+ SET_VAR(TIME_ZONE='+08:00') */ 1) = 1"));
     }
+
+    @Test
+    public void testHintInCteDefinition() {
+        Assertions.assertEquals("+08:00", hintedTimeZone(
+                "with c as (select /*+ SET_VAR(time_zone='+08:00') */ ts from t) select ts from c"));
+        Assertions.assertEquals("UTC", hintedTimeZone(
+                "with c as (select /*+ SET_VAR(time_zone='UTC') */ ts from t)"
+                        + " select /*+ SET_VAR(TIME_ZONE='+00:00') */ ts from c"));
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class, () -> hintedTimeZone(
+                "with c as (select /*+ SET_VAR(time_zone='+08:00') */ ts from t)"
+                        + " select /*+ SET_VAR(time_zone='UTC') */ ts from c"));
+        Assertions.assertTrue(exception.getMessage().contains("conflicting time zones"), exception.getMessage());
+    }
+
+    @Test
+    public void testCteHintInScalarSubquery() {
+        String subquery = " where (with c as (select /*+ SET_VAR(TIME_ZONE='+08:00') */ 1 as n)"
+                + " select n from c) = 1";
+        Assertions.assertEquals("+08:00", hintedTimeZone("select ts from t" + subquery));
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> hintedTimeZone("select /*+ SET_VAR(time_zone='UTC') */ ts from t" + subquery));
+        Assertions.assertTrue(exception.getMessage().contains("conflicting time zones"), exception.getMessage());
+    }
 }

@@ -152,7 +152,7 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
         exception "time-zone sensitive"
     }
 
-    // Both epoch conversions read the session's calendar even though their argument is a BIGINT.
+    // Epoch conversions read the session calendar even though their argument is a BIGINT.
     sql "SET time_zone = '+00:00'"
     order_qt_epoch_calendar_utc "SELECT from_unixtime(1704067200), hour_from_unixtime(1704067200)"
     sql "SET time_zone = '+08:00'"
@@ -160,7 +160,8 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
     sql "DROP TABLE IF EXISTS gencol_epoch_calendar"
     for (def zone : ['+00:00', '+08:00']) {
         sql "SET time_zone = '${zone}'"
-        for (def expression : ['from_unixtime(epoch)', 'hour_from_unixtime(epoch)']) {
+        for (def expression : ['from_unixtime(epoch)', 'hour_from_unixtime(epoch)',
+                'from_second(epoch)', 'from_millisecond(epoch)', 'from_microsecond(epoch)']) {
             test {
                 sql """
                     CREATE TABLE gencol_epoch_calendar (
@@ -169,6 +170,31 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
                     )
                     DUPLICATE KEY(epoch)
                     DISTRIBUTED BY HASH(epoch) BUCKETS 1
+                    PROPERTIES('replication_num' = '1')
+                """
+                exception "time-zone sensitive"
+            }
+        }
+    }
+
+    // The inverse conversion interprets a local calendar value in the load session's zone.
+    // Reject the stored expression in both zones, including DATE and formatted STRING inputs.
+    sql "DROP TABLE IF EXISTS gencol_local_epoch"
+    for (def zone : ['+00:00', '+08:00']) {
+        sql "SET time_zone = '${zone}'"
+        for (def expression : ['unix_timestamp(dt)', 'unix_timestamp(d)', 'unix_timestamp(s)',
+                "unix_timestamp(s, '%Y-%m-%d %H:%i:%s')"]) {
+            test {
+                sql """
+                    CREATE TABLE gencol_local_epoch (
+                        id INT,
+                        dt DATETIME,
+                        d DATE,
+                        s STRING,
+                        epoch BIGINT GENERATED ALWAYS AS (${expression})
+                    )
+                    DUPLICATE KEY(id)
+                    DISTRIBUTED BY HASH(id) BUCKETS 1
                     PROPERTIES('replication_num' = '1')
                 """
                 exception "time-zone sensitive"

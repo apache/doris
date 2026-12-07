@@ -219,7 +219,8 @@ public class SessionVarGuardStoredExprTest {
     @Test
     public void testEpochToLocalCalendarFunctionsAreSensitive() {
         IntLiteral epoch = new IntLiteral(1704067200L);
-        for (String name : Lists.newArrayList("from_unixtime", "HOUR_FROM_UNIXTIME")) {
+        for (String name : Lists.newArrayList("from_unixtime", "HOUR_FROM_UNIXTIME",
+                "from_second", "from_millisecond", "FROM_MICROSECOND")) {
             FunctionCallExpr call = new FunctionCallExpr(name, Lists.newArrayList(epoch), false);
             Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(call), name);
         }
@@ -228,6 +229,24 @@ public class SessionVarGuardStoredExprTest {
         FunctionCallExpr seconds = new FunctionCallExpr(secondFromUnixtime,
                 new FunctionParams(Lists.newArrayList(epoch)), false);
         Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(seconds));
+    }
+
+    @Test
+    public void testLocalCalendarToEpochFunctionsAreSensitive() {
+        for (Type type : Lists.newArrayList(ScalarType.createDateV2Type(),
+                ScalarType.createDatetimeV2Type(6), ScalarType.createVarcharType(40))) {
+            SlotRef local = new SlotRef(null, "local_time");
+            local.setType(type);
+            Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                    new FunctionCallExpr("UNIX_TIMESTAMP", Lists.newArrayList(local), false)));
+        }
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new FunctionCallExpr("unix_timestamp", Lists.newArrayList(
+                        new StringLiteral("2024-01-01"), new StringLiteral("%Y-%m-%d")), false)));
+        ScalarFunction currentInstant = ScalarFunction.createBuiltinOperator("unix_timestamp",
+                Lists.newArrayList(), Type.BIGINT, NullableMode.DEPEND_ON_ARGUMENT);
+        Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new FunctionCallExpr(currentInstant, new FunctionParams(Lists.newArrayList()), false)));
     }
 
     /**

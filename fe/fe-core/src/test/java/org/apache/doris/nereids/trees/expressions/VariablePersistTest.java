@@ -31,8 +31,14 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.SumMap;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DateTrunc;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromMicrosecond;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromMillisecond;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromSecond;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.FromUnixtime;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.HourFromUnixtime;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.UnixTimestamp;
 import org.apache.doris.nereids.trees.expressions.functions.window.RowNumber;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
@@ -41,10 +47,13 @@ import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StringType;
@@ -732,6 +741,41 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
         Expression rewrittenCast = castOnTz.accept(rewriter, Boolean.FALSE);
         Assertions.assertTrue(rewrittenCast instanceof SessionVarGuardExpr,
                 "cast of TIMESTAMPTZ should be guarded when session vars differ");
+    }
+
+    @Test
+    public void testEpochConversionsGetTimeZoneCacheGuard() {
+        Map<String, String> persisted = ImmutableMap.of("time_zone", "UTC");
+        SlotReference epoch = new SlotReference("epoch", BigIntType.INSTANCE);
+        SlotReference dt = new SlotReference("dt", DateTimeV2Type.SYSTEM_DEFAULT);
+        SlotReference date = new SlotReference("d", DateV2Type.INSTANCE);
+        SlotReference str = new SlotReference("s", StringType.INSTANCE);
+        for (Expression conversion : ImmutableList.of(new FromUnixtime(epoch), new HourFromUnixtime(epoch),
+                new FromSecond(epoch), new FromMillisecond(epoch), new FromMicrosecond(epoch),
+                new UnixTimestamp(dt), new UnixTimestamp(date),
+                new UnixTimestamp(str, new VarcharLiteral("%Y-%m-%d")))) {
+            LogicalProject<Plan> project = new LogicalProject<>(ImmutableList.of(new Alias(conversion, "converted")),
+                    PlanConstructor.newLogicalOlapScan(0, "t", 0));
+            Assertions.assertTrue(SessionVarGuardRewriter.containsTimeZoneSensitiveExpression(project),
+                    conversion.toSql());
+            SessionVarGuardRewriter rewriter = new SessionVarGuardRewriter(
+                    persisted, SessionVarGuardRewriter.GUARD_TIME_ZONE, cascadesContext);
+            Plan guarded = SessionVarGuardRewriter.rewritePlanTree(rewriter, project);
+            Expression guardedConversion = guarded.getExpressions().get(0).child(0);
+            Assertions.assertTrue(guardedConversion instanceof SessionVarGuardExpr, conversion.toSql());
+            Assertions.assertTrue(((SessionVarGuardExpr) guardedConversion).isCacheGuard());
+            Assertions.assertEquals(conversion, guardedConversion.child(0));
+
+            SessionVarGuardRewriter.AddSessionVarGuardRewriter sameZone =
+                    new SessionVarGuardRewriter.AddSessionVarGuardRewriter(persisted,
+                            ImmutableMap.of("time_zone", "+00:00"));
+            Assertions.assertEquals(conversion, conversion.accept(sameZone, Boolean.FALSE));
+        }
+        SessionVarGuardRewriter.AddSessionVarGuardRewriter zoneGuard =
+                new SessionVarGuardRewriter.AddSessionVarGuardRewriter(
+                        persisted, SessionVarGuardRewriter.GUARD_TIME_ZONE);
+        UnixTimestamp currentInstant = new UnixTimestamp();
+        Assertions.assertEquals(currentInstant, currentInstant.accept(zoneGuard, Boolean.FALSE));
     }
 
     /**

@@ -151,4 +151,22 @@ suite("test_timestamptz_mtmv_definition_time_zone_hint","mtmv") {
         """
         exception "conflicting time zones"
     }
+
+    // A CTE inside a scalar subquery is analyzed by BindExpression after the outer hint.
+    // The nested hint must not silently override the outer persisted zone.
+    test {
+        sql """
+            CREATE MATERIALIZED VIEW ${subqueryMvName}
+            BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL
+            DISTRIBUTED BY RANDOM BUCKETS 1
+            PROPERTIES('replication_num' = '1')
+            AS
+            SELECT /*+ SET_VAR(time_zone='UTC') */ date_trunc(ts, 'day') AS d, SUM(id) AS s
+            FROM ${tableName}
+            WHERE (WITH c AS (SELECT /*+ SET_VAR(TIME_ZONE='+08:00') */ 1 AS n)
+                   SELECT MAX(n) FROM c) = 1
+            GROUP BY date_trunc(ts, 'day')
+        """
+        exception "conflicting time zones"
+    }
 }

@@ -74,6 +74,7 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo.AnalyzerForCreateView;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo.PlanSlotFinder;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.types.BigIntType;
@@ -543,9 +544,9 @@ public class CreateMTMVInfo extends CreateTableInfo {
      * decide which branch is materialized in which zone and the stored map would claim one zone for content
      * produced in another. Such a definition is rejected instead.
      *
-     * <p>The scan covers the hints of scalar subqueries as well: a subquery's plan is owned by its expression
-     * rather than by a child node, and its hint is applied while the subquery is analyzed even when the
-     * subquery itself folds away to a constant. Hint parameter keys are compared case-insensitively, because
+     * <p>The scan also covers CTE definitions and expression-owned subqueries, neither of which is a normal
+     * child of its owning plan node. Their hints are applied during analysis even when the subquery folds
+     * away to a constant. Hint parameter keys are compared case-insensitively, because
      * parsing preserves the spelling the user wrote and the variable lookup itself ignores case.
      */
     String hintedTimeZone() {
@@ -590,6 +591,12 @@ public class CreateMTMVInfo extends CreateTableInfo {
                             pinnedTimeZones.add(hinted);
                         }
                     }
+                }
+            }
+            // CTE definitions live in aliasQueries rather than in children().
+            if (node instanceof LogicalCTE) {
+                for (Plan aliasQuery : ((LogicalCTE<?>) node).getAliasQueries()) {
+                    collectHintTimeZones(aliasQuery, pinnedTimeZones);
                 }
             }
             // A scalar subquery owns its plan on the expression, not as a child node, so its hints are only

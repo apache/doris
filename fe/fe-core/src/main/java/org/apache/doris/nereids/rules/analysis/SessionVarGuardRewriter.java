@@ -112,9 +112,9 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
             "current_date", "curdate", "current_time", "curtime", "now", "current_timestamp",
             "localtime", "localtimestamp", "sysdate");
 
-    // These functions convert epoch seconds to session-local calendar values.
+    // These functions convert epoch values to session-local calendar values.
     private static final Set<String> SESSION_ZONE_EPOCH_FUNCTIONS = ImmutableSet.of(
-            "from_unixtime", "hour_from_unixtime");
+            "from_unixtime", "hour_from_unixtime", "from_second", "from_millisecond", "from_microsecond");
 
     /** The leading {@code major.minor.revision} of a Doris version string. */
     private static final java.util.regex.Pattern DORIS_RELEASE_VERSION =
@@ -324,7 +324,7 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
                 return ((TimestampTzLiteral) expr).isFromSessionTimeZone();
             }
             if (expr instanceof ScalarFunction
-                    && SESSION_ZONE_EPOCH_FUNCTIONS.contains(((ScalarFunction) expr).getName())) {
+                    && isSessionZoneConversion(((ScalarFunction) expr).getName(), expr.arity())) {
                 return true;
             }
             if (expr instanceof Slot || expr instanceof Literal || expr instanceof NamedExpression
@@ -778,7 +778,14 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
             return false;
         }
         String name = functionCall.getFnName().getFunction().toLowerCase(Locale.ROOT);
-        return SESSION_ZONE_CLOCK_FUNCTIONS.contains(name) || SESSION_ZONE_EPOCH_FUNCTIONS.contains(name);
+        return SESSION_ZONE_CLOCK_FUNCTIONS.contains(name)
+                || isSessionZoneConversion(name, functionCall.getChildren().size());
+    }
+
+    private static boolean isSessionZoneConversion(String name, int arity) {
+        // UNIX_TIMESTAMP() reads the current instant, while its argument-taking overloads interpret
+        // local calendar values in the session zone.
+        return SESSION_ZONE_EPOCH_FUNCTIONS.contains(name) || ("unix_timestamp".equals(name) && arity > 0);
     }
 
     /**
