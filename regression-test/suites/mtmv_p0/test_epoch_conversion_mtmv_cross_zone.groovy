@@ -26,7 +26,10 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
             s STRING,
             epoch BIGINT,
             millis BIGINT,
-            micros BIGINT
+            micros BIGINT,
+            u UUID,
+            offset_string STRING,
+            offset_array ARRAY<STRING>
         )
         DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -39,13 +42,17 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
     sql """
         INSERT INTO epoch_conversion_base VALUES
         (1, '2024-01-01 00:00:00', '2024-01-01', '2024-01-01 00:00:00',
-         1704067200, 1704067200000, 1704067200000000)
+         1704067200, 1704067200000, 1704067200000000,
+         CAST('018cc251f40070008000000000000000' AS UUID), '2023-12-31 20:00:00+00:00',
+         ['2023-12-31 20:00:00+00:00'])
     """
     sql "SET time_zone = '+08:00'"
     sql """
         INSERT INTO epoch_conversion_base VALUES
         (2, '2024-01-01 00:00:00', '2024-01-01', '2024-01-01 00:00:00',
-         1704067200, 1704067200000, 1704067200000000)
+         1704067200, 1704067200000, 1704067200000000,
+         CAST('018cc251f40070008000000000000000' AS UUID), '2023-12-31 20:00:00+00:00',
+         ['2023-12-31 20:00:00+00:00'])
     """
     sql "SYNC"
 
@@ -56,7 +63,15 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         unix_datetime: 'unix_timestamp(dt)',
         unix_date: 'unix_timestamp(d)',
         unix_string: 'unix_timestamp(s)',
-        unix_format: "unix_timestamp(s, '%Y-%m-%d %H:%i:%s')"
+        unix_format: "unix_timestamp(s, '%Y-%m-%d %H:%i:%s')",
+        second_timestamp: 'second_timestamp(dt)',
+        millisecond_timestamp: 'millisecond_timestamp(dt)',
+        microsecond_timestamp: 'microsecond_timestamp(dt)',
+        uuid_local: 'uuid_v7_to_datetime(u)',
+        cast_datetime: 'cast(offset_string as DATETIME(6))',
+        cast_date: 'cast(offset_string as DATE)',
+        cast_array: 'cast(offset_array as ARRAY<DATETIME(6)>)',
+        uuid_explicit: "uuid_v7_to_datetime(u, 'UTC')"
     ]
     for (def entry : conversions) {
         def mvName = "epoch_conversion_mv_${entry.key}"
@@ -75,7 +90,11 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         "order_qt_utc_${entry.key}"(query)
 
         sql "SET time_zone = '+08:00'"
-        mv_rewrite_fail(query, mvName)
+        if (entry.key in ['uuid_explicit', 'cast_date']) {
+            mv_rewrite_success(query, mvName)
+        } else {
+            mv_rewrite_fail(query, mvName)
+        }
         "order_qt_plus_eight_${entry.key}"(query)
     }
 }

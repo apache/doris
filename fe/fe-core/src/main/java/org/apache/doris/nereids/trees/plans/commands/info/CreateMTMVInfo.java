@@ -478,34 +478,25 @@ public class CreateMTMVInfo extends CreateTableInfo {
         // analyzed and re-applied on every later parse (refresh command and rewrite cache), so it - not the
         // creating session - decides the zone the content is materialized in.
         String hintedTimeZone = hintedTimeZone();
-        if (MTMVPlanUtil.usesUtcTimeStampTzPartition(mvPartitionInfo)) {
-            // Persisting UTC only works if every FE can interpret it: an older FE does not know time_zone as
-            // a plan variable and would refresh this MV in its own default zone.
+        boolean utcPartition = MTMVPlanUtil.usesUtcTimeStampTzPartition(mvPartitionInfo);
+        if (utcPartition && hintedTimeZone != null
+                && !SessionVarGuardRewriter.timeZonesEquivalent(hintedTimeZone, utcTimeZone)) {
+            throw new AnalysisException("The materialized view definition pins time_zone='" + hintedTimeZone
+                    + "' with a SET_VAR hint, but a time-zone dependent TIMESTAMPTZ partition key is"
+                    + " materialized in UTC. Remove the hint or pin a UTC value.");
+        }
+        String effectiveTimeZone = utcPartition ? utcTimeZone : hintedTimeZone;
+        if (effectiveTimeZone != null) {
             SessionVarGuardRewriter.checkClusterSupportsPlanTimeZoneFence();
-            // A conflicting hint would silently override the UTC session the partition boundaries are
-            // derived in whenever the SQL is parsed again, so it cannot be honoured.
-            if (hintedTimeZone != null
-                    && !SessionVarGuardRewriter.timeZonesEquivalent(hintedTimeZone, utcTimeZone)) {
-                throw new AnalysisException("The materialized view definition pins time_zone='" + hintedTimeZone
-                        + "' with a SET_VAR hint, but a time-zone dependent TIMESTAMPTZ partition key is"
-                        + " materialized in UTC. Remove the hint or pin a UTC value.");
-            }
-            // Derive the stored schema in the effective (UTC) session, then restore the caller's zone. The
-            // inputs are rewound first: the stored schema is whatever the definition yields in UTC, so the
-            // re-analysis has to start from the parsed definition rather than from the state the previous
-            // analysis left behind, and it needs a fresh parse because analysis binds the tree in place.
+            // Even if the original parser captured the hinted zone, it visited SELECT expressions before
+            // applying SET_VAR. Typed offset-bearing TIMESTAMP literals can already have been converted
+            // in the caller's zone. Reparse and rederive the schema in the effective refresh zone.
             String previousTimeZone = ctx.getSessionVariable().getTimeZone();
-            // enableIvm is an input of the analysis rather than one of its outputs: the AUTO arm settles it
-            // before the analysis runs, so it must survive the rewind.
             boolean effectiveIvm = isEnableIvm();
             try {
                 creationState.restore(this);
                 this.enableIvm = effectiveIvm;
-                // The zone has to be in effect before parsing as well: typed timestamp literals with an
-                // explicit offset are converted while parsing, so a literal parsed in the creation zone would
-                // keep that zone's value and the derived schema would disagree with the refresh, which
-                // reparses the definition in UTC.
-                ctx.getSessionVariable().setTimeZone(utcTimeZone);
+                ctx.getSessionVariable().setTimeZone(effectiveTimeZone);
                 this.logicalQuery = parseFreshLogicalQuery();
                 resetStatementContext(ctx);
                 analyzeQuery(ctx);
@@ -513,21 +504,9 @@ public class CreateMTMVInfo extends CreateTableInfo {
                 ctx.getSessionVariable().setTimeZone(previousTimeZone);
             }
             Map<String, String> effectiveSessionVariables = Maps.newHashMap(sessionVariables);
-            effectiveSessionVariables.put(SessionVariable.TIME_ZONE, utcTimeZone);
+            effectiveSessionVariables.put(SessionVariable.TIME_ZONE, effectiveTimeZone);
             this.sessionVariables = effectiveSessionVariables;
             return;
-        }
-        if (hintedTimeZone != null
-                && !SessionVarGuardRewriter.timeZonesEquivalent(hintedTimeZone,
-                        sessionVariables.get(SessionVariable.TIME_ZONE))) {
-            // The definition pins a zone of its own, so the content is materialized in that zone even though
-            // the creating session ran in another one. Persist the zone the content actually corresponds to:
-            // otherwise a query in the creating zone matches the persisted map, takes the unguarded cache
-            // and reads values truncated in the hinted zone.
-            SessionVarGuardRewriter.checkClusterSupportsPlanTimeZoneFence();
-            Map<String, String> effectiveSessionVariables = Maps.newHashMap(sessionVariables);
-            effectiveSessionVariables.put(SessionVariable.TIME_ZONE, hintedTimeZone);
-            this.sessionVariables = effectiveSessionVariables;
         }
         if (SessionVarGuardRewriter.containsTimeZoneSensitiveExpression(analyzedPlan)) {
             // The rewrite cache of such an MV carries time-zone guards, which only a fenced FE can interpret.

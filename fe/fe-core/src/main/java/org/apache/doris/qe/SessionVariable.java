@@ -1430,10 +1430,9 @@ public class SessionVariable implements Serializable, Writable {
     // Stored expressions (generated columns, synchronous MV columns and WHERE) whose value depends on the
     // time zone are rejected at creation instead, because BE evaluates them in the write/load session zone
     // and the captured zone cannot survive execution. Objects created before this key was persisted have
-    // no time_zone entry; SessionVarGuardRewriter treats that as an unknown creation zone and always
-    // guards their time-zone sensitive expressions (metadata compatibility fence), so they never match a
-    // query session unconditionally and must be recreated to be rewritten across zones. The reverse
-    // upgrade direction is covered by {@link #PLAN_SESSION_VAR_FENCE_VERSION} below.
+    // no time_zone entry; materialized SQL definitions with an unknown creation zone cannot be used for
+    // rewrite, because constant folding can erase time-zone dependencies before guards are added.
+    // The reverse upgrade direction is covered by {@link #PLAN_SESSION_VAR_FENCE_VERSION} below.
     @VarAttrDef.VarAttr(name = TIME_ZONE, needForward = true, affectQueryResultInPlan = true,
             affectQueryResultInExecution = true)
     public String timeZone = TimeUtils.getSystemTimeZone().getID();
@@ -1446,11 +1445,11 @@ public class SessionVariable implements Serializable, Writable {
      * is read back, which makes the upgrade/downgrade fence explicit instead of an incidental difference:
      *
      * <ul>
-     *   <li>old metadata (no stamp): the creation semantics are unknown, so the object's time-zone sensitive
-     *       expressions are guarded permanently and it must be recreated to be rewritten across zones;</li>
+     *   <li>old metadata without time_zone: creation-zone semantics are unknown, so materialized SQL
+     *       definitions must be recreated before they can be used for rewrite;</li>
      *   <li>a stamp newer than {@link #CURRENT_PLAN_SESSION_VAR_FENCE_VERSION}: the metadata was written by a
-     *       newer FE (a downgrade). This FE cannot interpret that plan-variable set, so it must not rewrite
-     *       from the object at all and both guard families are selected (fail closed).</li>
+     *       newer FE (a downgrade). This FE cannot interpret that plan-variable set, so it must not rebind,
+     *       refresh or rewrite the object (fail closed).</li>
      * </ul>
      *
      * <p>The opposite direction - a new-metadata object read by an <em>old</em> FE - cannot be repaired from

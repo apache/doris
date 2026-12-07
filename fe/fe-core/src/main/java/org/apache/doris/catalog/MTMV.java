@@ -67,7 +67,6 @@ import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.OperationType;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -784,13 +783,10 @@ public class MTMV extends OlapTable {
      */
     public MTMVCache getOrGenerateCache(ConnectContext connectionContext) throws
             org.apache.doris.nereids.exceptions.AnalysisException {
+        checkRewriteSessionReadable();
         // The rewrite caches are keyed by the session-variable dependency family that differs between the
         // query session and the MV creation session (mask 0 = no guard, 1 = time zone, 2 = other variables,
-        // 3 = both). Mask 0 is used when the session variables match, so rewriting is possible; the guarded
-        // caches carry SessionVarGuardExpr around the affected family's expressions so a cross-family query
-        // session cannot rewrite stale materialized values. Objects whose persisted session variables do not
-        // carry time_zone (pre-change metadata) always need the time-zone guard cache: their creation time
-        // zone is unknown, so time-zone sensitive expressions must never be rewritten (compatibility fence).
+        // 3 = both). Guarded caches carry SessionVarGuardExpr around the affected family's expressions.
         Map<String, String> currentSessionVars =
                 connectionContext.getSessionVariable().getAffectQueryResultInPlanVariables();
         int guardMask = SessionVarGuardRewriter.computeGuardMask(currentSessionVars, this.sessionVariables);
@@ -1715,20 +1711,21 @@ public class MTMV extends OlapTable {
     }
 
     protected MTMVCache createRewriteCache(ConnectContext currentContext, boolean needLock, int guardMask) {
-        if (SessionVarGuardRewriter.isPlanSessionVarFenceNewer(this.sessionVariables)) {
-            // The definition was persisted by a newer FE, so planning its stored SQL here can only
-            // mis-analyze it: a newer function or session setting is unknown, and a dependency this FE does
-            // not classify would stay unguarded in the cache. Both the lazy query path and the refresh
-            // pre-generation path callers treat the failure as "no cache", which just disables rewrite.
-            throw new org.apache.doris.nereids.exceptions.AnalysisException("materialized view " + getName()
-                    + " was written by a newer Doris version (plan session variable fence "
-                    + SessionVarGuardRewriter.planSessionVarFenceVersion(this.sessionVariables)
-                    + ", this frontend supports " + SessionVariable.CURRENT_PLAN_SESSION_VAR_FENCE_VERSION
-                    + "), so it is not used for rewrite until all frontends are upgraded.");
-        }
+        checkRewriteSessionReadable();
         return MTMVCache.from(this.getQuerySql(),
                 MTMVPlanUtil.createMTMVContext(this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE),
                 true, needLock, currentContext, guardMask);
+    }
+
+    private void checkRewriteSessionReadable() {
+        SessionVarGuardRewriter.checkPlanSessionVarFenceReadable("materialized view '" + getName() + "'",
+                sessionVariables);
+        // Legacy definitions may fold zone-dependent expressions to ordinary literals before cache guards
+        // are added. No cache (even a guarded one) can establish the zone of the existing materialization.
+        if (!SessionVarGuardRewriter.isCreationSessionKnown(sessionVariables)) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException("materialized view " + getName()
+                    + " has an unknown creation time zone and cannot be used for rewrite. Recreate it first.");
+        }
     }
 
     /**

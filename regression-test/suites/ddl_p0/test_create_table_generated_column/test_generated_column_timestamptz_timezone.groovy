@@ -183,7 +183,8 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
     for (def zone : ['+00:00', '+08:00']) {
         sql "SET time_zone = '${zone}'"
         for (def expression : ['unix_timestamp(dt)', 'unix_timestamp(d)', 'unix_timestamp(s)',
-                "unix_timestamp(s, '%Y-%m-%d %H:%i:%s')"]) {
+                "unix_timestamp(s, '%Y-%m-%d %H:%i:%s')",
+                'second_timestamp(dt)', 'millisecond_timestamp(dt)', 'microsecond_timestamp(dt)']) {
             test {
                 sql """
                     CREATE TABLE gencol_local_epoch (
@@ -201,6 +202,49 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
             }
         }
     }
+
+    // Offset-bearing strings and UUIDv7 values can be rendered in the write session's calendar.
+    // Reject implicit and explicit string-to-date conversions, including complex leaves.
+    sql "DROP TABLE IF EXISTS gencol_calendar_conversion"
+    for (def zone : ['+00:00', '+08:00']) {
+        sql "SET time_zone = '${zone}'"
+        for (def definition : [
+                'g DATETIME(6) GENERATED ALWAYS AS (s)',
+                'g DATETIME(6) GENERATED ALWAYS AS (cast(s as DATETIME(6)))',
+                'g ARRAY<DATETIME(6)> GENERATED ALWAYS AS (arr)',
+                'g DATETIME(3) GENERATED ALWAYS AS (uuid_v7_to_datetime(u))']) {
+            test {
+                sql """
+                    CREATE TABLE gencol_calendar_conversion (
+                        id INT, s STRING, arr ARRAY<STRING>, u UUID,
+                        ${definition}
+                    )
+                    DUPLICATE KEY(id)
+                    DISTRIBUTED BY HASH(id) BUCKETS 1
+                    PROPERTIES('replication_num' = '1')
+                """
+                exception "time-zone sensitive"
+            }
+        }
+    }
+
+    // The constant-zone UUID overload and direct STRING-to-DATE cast are independent of the write session.
+    sql "DROP TABLE IF EXISTS gencol_uuid_explicit"
+    sql """
+        CREATE TABLE gencol_uuid_explicit (
+            id INT, u UUID, s STRING,
+            g DATETIME(3) GENERATED ALWAYS AS (uuid_v7_to_datetime(u, 'UTC')),
+            d DATE GENERATED ALWAYS AS (s)
+        )
+        DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES('replication_num' = '1')
+    """
+    sql "SET time_zone = '+00:00'"
+    sql "INSERT INTO gencol_uuid_explicit(id,u,s) VALUES (1,CAST('018cc251f40070008000000000000000' AS UUID),'2023-12-31 20:00:00+00:00')"
+    sql "SET time_zone = '+08:00'"
+    sql "INSERT INTO gencol_uuid_explicit(id,u,s) VALUES (2,CAST('018cc251f40070008000000000000000' AS UUID),'2023-12-31 20:00:00+00:00')"
+    order_qt_uuid_explicit "SELECT id,g,d FROM gencol_uuid_explicit ORDER BY id"
 
     // A struct cast is compared leaf by leaf: keeping one TIMESTAMPTZ field while rendering another into a
     // zone-free representation still depends on the write session zone. Must be rejected.

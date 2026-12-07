@@ -29,15 +29,20 @@ import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Function.NullableMode;
+import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.ScalarFunction;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.system.Frontend;
+import org.apache.doris.system.SystemInfoService.HostInfo;
 
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 /**
  * Unit tests for {@link SessionVarGuardRewriter#isTimeZoneSensitiveStoredExpr} over the legacy expression
@@ -247,6 +252,77 @@ public class SessionVarGuardStoredExprTest {
                 Lists.newArrayList(), Type.BIGINT, NullableMode.DEPEND_ON_ARGUMENT);
         Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
                 new FunctionCallExpr(currentInstant, new FunctionParams(Lists.newArrayList()), false)));
+    }
+
+    @Test
+    public void testRemainingEpochConversions() {
+        SlotRef dt = new SlotRef(null, "dt");
+        Type dateTime = ScalarType.createDatetimeV2Type(6);
+        dt.setType(dateTime);
+        for (String name : Lists.newArrayList("second_timestamp", "millisecond_timestamp",
+                "microsecond_timestamp")) {
+            ScalarFunction function = ScalarFunction.createBuiltinOperator(name,
+                    Lists.newArrayList(dateTime), Type.BIGINT);
+            Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                    new FunctionCallExpr(function, new FunctionParams(Lists.newArrayList(dt)), false)), name);
+        }
+        SlotRef uuid = new SlotRef(null, "u");
+        uuid.setType(Type.UUID);
+        for (String name : Lists.newArrayList("uuid_v7_to_datetime", "uuidv7todatetime")) {
+            ScalarFunction implicit = ScalarFunction.createBuiltinOperator(name,
+                    Lists.newArrayList(Type.UUID), dateTime);
+            ScalarFunction explicit = ScalarFunction.createBuiltinOperator(name,
+                    Lists.newArrayList(Type.UUID, Type.STRING), dateTime);
+            Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                    new FunctionCallExpr(implicit, new FunctionParams(Lists.newArrayList(uuid)), false)));
+            Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                    new FunctionCallExpr(explicit, new FunctionParams(
+                            Lists.newArrayList(uuid, new StringLiteral("UTC"))), false)));
+        }
+    }
+
+    @Test
+    public void testCharacterToCalendarCasts() {
+        Type dateTime = ScalarType.createDatetimeV2Type(6);
+        SlotRef source = new SlotRef(null, "s");
+        source.setType(Type.STRING);
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(dateTime, source, true)));
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(Type.TIMESTAMP_NS, source, true)));
+        // The direct DATE parser extracts calendar fields from the input without converting the offset.
+        Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(ScalarType.createDateV2Type(), source, true)));
+        source.setType(ArrayType.create(Type.STRING));
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(ArrayType.create(dateTime), source, true)));
+        Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(ArrayType.create(ScalarType.createDateV2Type()), source, true)));
+        source.setType(new MapType(Type.STRING, Type.STRING));
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(new MapType(Type.STRING, dateTime), source, true)));
+        source.setType(new StructType(new StructField("a", Type.STRING)));
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(new StructType(new StructField("a", dateTime)), source, true)));
+    }
+
+    @Test
+    public void testSameReleaseDifferentBuildDoesNotEstablishCapability() {
+        Frontend peer = Mockito.mock(Frontend.class);
+        Mockito.when(peer.getHost()).thenReturn("peer");
+        Mockito.when(peer.getEditLogPort()).thenReturn(9030);
+        HostInfo self = new HostInfo("self", 9030);
+        String local = "doris-4.1.4-rc02-abc";
+        Mockito.when(peer.getVersion()).thenReturn(local);
+        Assertions.assertDoesNotThrow(() -> SessionVarGuardRewriter.checkClusterSupportsPlanTimeZoneFence(
+                Lists.newArrayList(peer), self, local));
+        for (String build : Lists.newArrayList("doris-4.1.4-rc01-abc", "doris-4.1.4-rc02-def",
+                "doris-4.1.4-hotfix1-abc", "doris-4.1.5-abc")) {
+            Mockito.when(peer.getVersion()).thenReturn(build);
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> SessionVarGuardRewriter.checkClusterSupportsPlanTimeZoneFence(
+                            Lists.newArrayList(peer), self, local), build);
+        }
     }
 
     /**

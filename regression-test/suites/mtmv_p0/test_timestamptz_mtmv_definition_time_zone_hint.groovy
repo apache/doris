@@ -94,6 +94,27 @@ suite("test_timestamptz_mtmv_definition_time_zone_hint","mtmv") {
     Assert.assertTrue("expected the UTC day boundary 2024-01-01T00:00Z, got " + guarded[0][1],
             guarded[0][1].toString().contains("2024-01-01 00:00:00"));
 
+    // The parser visits typed TIMESTAMP literals before applying the outer SET_VAR hint.
+    // Refresh starts from the persisted +08:00 zone, so the explicit-offset literal renders at
+    // 08:00 and c is NULL. Re-derive the physical schema in that same zone.
+    sql "SET time_zone = '+00:00'"
+    def typedLiteralMvName = "timestamptz_mtmv_hinted_typed_literal_mv"
+    sql "DROP MATERIALIZED VIEW IF EXISTS ${typedLiteralMvName}"
+    sql """
+        CREATE MATERIALIZED VIEW ${typedLiteralMvName}
+        BUILD IMMEDIATE REFRESH COMPLETE ON MANUAL
+        DISTRIBUTED BY RANDOM BUCKETS 1
+        PROPERTIES('replication_num' = '1')
+        AS
+        SELECT /*+ SET_VAR(time_zone='+08:00') */ id,
+            IF(TIMESTAMP '2024-01-01 00:00:00+00:00'
+                = TIMESTAMP '2024-01-01 00:00:00', 1, NULL) AS c
+        FROM ${tableName}
+    """
+    waitingMTMVTaskFinishedByMvName(typedLiteralMvName, dbName)
+    order_qt_hinted_typed_literal "SELECT id,c FROM ${typedLiteralMvName} ORDER BY id"
+    order_qt_caller_zone "SELECT @@time_zone"
+
     // Every hint scope is applied to the shared statement session while that scope is analyzed, so two
     // scopes pinning different zones would materialize different branches in different zones while the
     // definition can only persist one. Such a definition is rejected.

@@ -36,6 +36,7 @@ import org.apache.doris.mtmv.MTMVService;
 import org.apache.doris.mtmv.MTMVStatus;
 import org.apache.doris.mtmv.ivm.IvmInfo;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.SessionVarGuardRewriter;
 import org.apache.doris.nereids.rules.exploration.mv.AsyncMaterializationContext;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializationContext;
@@ -290,8 +291,34 @@ public class MTMVCacheTest extends SqlTestBase {
     }
 
     @Test
+    void testUnknownCreationZoneCannotUseFoldedCache() throws Exception {
+        String previousZone = connectContext.getSessionVariable().getTimeZone();
+        try {
+            connectContext.getSessionVariable().setTimeZone("UTC");
+            createMvByNereids("create materialized view legacy_folded_mv BUILD DEFERRED "
+                    + "REFRESH COMPLETE ON MANUAL DISTRIBUTED BY RANDOM BUCKETS 1 "
+                    + "PROPERTIES ('replication_num' = '1') "
+                    + "as select id from T1 where id < hour_from_unixtime(1704067200)");
+            MTMV mtmv = (MTMV) Env.getCurrentInternalCatalog()
+                    .getDbOrAnalysisException(connectContext.getDatabase())
+                    .getTableOrAnalysisException("legacy_folded_mv");
+            // A legacy MV may already contain rows from a refresh under an unknown default zone.
+            setPrivateField(mtmv, "sessionVariables", ImmutableMap.of(SessionVariable.SQL_MODE, "0"));
+            for (String zone : ImmutableList.of("UTC", "+08:00")) {
+                connectContext.getSessionVariable().setTimeZone(zone);
+                AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                        () -> mtmv.getOrGenerateCache(connectContext));
+                Assertions.assertTrue(exception.getMessage().contains("unknown creation time zone"));
+            }
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(previousZone);
+        }
+    }
+
+    @Test
     void testInvalidateShouldNotPublishInFlightRewriteCache() throws Exception {
         ControlledCacheMTMV mtmv = new ControlledCacheMTMV();
+        setPrivateField(mtmv, "sessionVariables", ImmutableMap.of(SessionVariable.TIME_ZONE, "+00:00"));
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
             Future<MTMVCache> cacheFuture = executor.submit(() -> mtmv.getOrGenerateCache(connectContext));

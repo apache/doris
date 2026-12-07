@@ -26,7 +26,6 @@ import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Version;
-import org.apache.doris.common.util.DigitalVersion;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.UnboundException;
@@ -38,6 +37,7 @@ import org.apache.doris.nereids.rules.expression.ExpressionRewriteRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleExecutor;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Between;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
@@ -84,7 +84,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Matcher;
 
 /**
  * The purpose of this class is to add session var guards to all expressions that require guarding
@@ -112,13 +111,10 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
             "current_date", "curdate", "current_time", "curtime", "now", "current_timestamp",
             "localtime", "localtimestamp", "sysdate");
 
-    // These functions convert epoch values to session-local calendar values.
+    // These functions convert between epoch values and session-local calendar values.
     private static final Set<String> SESSION_ZONE_EPOCH_FUNCTIONS = ImmutableSet.of(
-            "from_unixtime", "hour_from_unixtime", "from_second", "from_millisecond", "from_microsecond");
-
-    /** The leading {@code major.minor.revision} of a Doris version string. */
-    private static final java.util.regex.Pattern DORIS_RELEASE_VERSION =
-            java.util.regex.Pattern.compile("(\\d+)\\.(\\d+)\\.(\\d+)");
+            "from_unixtime", "hour_from_unixtime", "from_second", "from_millisecond", "from_microsecond",
+            "second_timestamp", "millisecond_timestamp", "microsecond_timestamp");
 
     private final List<Rule> rules;
     private final CascadesContext cascadesContext;
@@ -349,6 +345,10 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
                 return false;
             }
             try {
+                if (expr instanceof Cast && isTimeZoneSensitiveTypeConversion(
+                        expr.child(0).getDataType().toCatalogDataType(), expr.getDataType().toCatalogDataType())) {
+                    return true;
+                }
                 return containsTimeStampTz(expr);
             } catch (UnboundException e) {
                 return false;
@@ -434,15 +434,9 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
     /**
      * Whether the persisted session-variable map identifies the creation time zone.
      *
-     * <p>A missing, empty or time_zone-less map means the creation zone is unknown: the object was created
-     * before time_zone was persisted (old FE), or its metadata was replayed by a new FE without the key.
-     * Such an object is the old-metadata -> new-FE upgrade direction of the metadata compatibility fence:
-     * its zone-sensitive expressions are guarded forever and it must be recreated on the new FE before it
-     * can participate in a cross-zone rewrite. The reverse direction (new metadata read by an old FE)
-     * cannot be repaired from the new code: an old read-serving FE neither registers this key nor
-     * classifies TIMESTAMPTZ functions, so it keeps building its nominal-mismatch cache without the time
-     * zone guard. New-metadata objects therefore have to be rebuilt/recreated before an old FE serves
-     * their reads, or the old FE must not be used for reads until it is upgraded.
+     * <p>A missing, empty or time_zone-less map means the creation zone is unknown. Materialized values
+     * cannot safely be rewritten from such definitions: planning in a new default zone can fold away the
+     * dependency before guards are added. Stored non-materialized expressions still use the guard mask.
      */
     public static boolean isCreationSessionKnown(Map<String, String> persistSessionVars) {
         return persistSessionVars != null && !persistSessionVars.isEmpty()
@@ -461,9 +455,8 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
     public static int computeGuardMask(Map<String, String> currentSessionVars,
             Map<String, String> persistSessionVars) {
         if (isPlanSessionVarFenceNewer(persistSessionVars)) {
-            // The persisted plan-variable set was written by a newer FE (metadata produced before a
-            // downgrade). This FE cannot interpret it, so it must not build a rewrite cache that any
-            // session could consume: select both guard families.
+            // A newer persisted plan-variable set is unreadable. Materialization entry points reject it
+            // before planning; retain the conservative mask for callers comparing the maps themselves.
             return GUARD_TIME_ZONE | GUARD_OTHER;
         }
         int mask = GUARD_NONE;
@@ -497,7 +490,8 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
             return 0;
         }
         try {
-            return Integer.parseInt(version.trim());
+            int parsed = Integer.parseInt(version.trim());
+            return parsed < 0 ? Integer.MAX_VALUE : parsed;
         } catch (NumberFormatException e) {
             return Integer.MAX_VALUE;
         }
@@ -618,37 +612,27 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
      * what it cannot classify. Heartbeat and replay do not check the capability either, so liveness is not a
      * usable proxy for "will never read this metadata".
      *
-     * <p>A peer must report a comparable release or the same development build. An unknown version can
-     * belong to an incompatible FE, including before the peer's first heartbeat.
+     * <p>Require the same complete build identity. A release triplet cannot distinguish an earlier RC,
+     * hotfix or build from this one, and a peer reporting a newer release is not proof of capability.
+     * Compare against the running binary rather than the possibly stale self heartbeat.
      */
     public static void checkClusterSupportsPlanTimeZoneFence() throws AnalysisException {
         Env env = Env.getCurrentEnv();
         if (env == null) {
             return;
         }
-        List<Frontend> frontends = env.getFrontends(null);
-        HostInfo self = env.getSelfNode();
-        Frontend selfFrontend = null;
-        String localBuild = Version.DORIS_BUILD_VERSION + "-" + Version.DORIS_BUILD_SHORT_HASH;
+        checkClusterSupportsPlanTimeZoneFence(env.getFrontends(null), env.getSelfNode(),
+                Version.DORIS_BUILD_VERSION + "-" + Version.DORIS_BUILD_SHORT_HASH);
+    }
+
+    static void checkClusterSupportsPlanTimeZoneFence(List<Frontend> frontends, HostInfo self, String localBuild) {
         for (Frontend frontend : frontends) {
             if (self != null && self.getHost().equals(frontend.getHost())
                     && self.getPort() == frontend.getEditLogPort()) {
-                selfFrontend = frontend;
-                if (frontend.getVersion() != null) {
-                    localBuild = frontend.getVersion();
-                }
-                break;
-            }
-        }
-        DigitalVersion selfVersion = parseReleaseVersion(localBuild);
-        for (Frontend frontend : frontends) {
-            if (frontend == selfFrontend) {
                 continue;
             }
             String peerBuild = frontend.getVersion();
-            DigitalVersion version = parseReleaseVersion(peerBuild);
-            if (version == null || selfVersion == null
-                    || (selfVersion.id == 0 ? !localBuild.equals(peerBuild) : version.before(selfVersion))) {
+            if (!localBuild.equals(peerBuild)) {
                 throw new AnalysisException("frontend " + frontend.getHost() + ":" + frontend.getEditLogPort()
                         + " reports version " + peerBuild + ", which cannot be verified to support the session"
                         + " time-zone semantics of this object (local version " + localBuild + ")."
@@ -660,13 +644,9 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
     /**
      * Rejects a persisted object whose plan-variable set was written by a newer FE than this one.
      *
-     * <p>For a rewrite cache a newer fence is harmless: {@link #computeGuardMask} selects both guard
-     * families, so the cache can never match an unguarded query and the materialized value is simply not
-     * used. Rebinding a stored object is different. A view, generated column, synchronous materialized view
-     * column or alias UDF is re-analyzed with <em>this</em> FE's expressions, and a dependency the newer FE
-     * introduced (a new affectQueryResult variable, a new TIMESTAMPTZ-sensitive function, a new guard
-     * family) has no representation here, so it cannot be guarded at all - the object would be served with
-     * silently different semantics. Such an object is rejected instead, which fails closed.
+     * <p>A newer setting or dependency has no representation in this FE. Reject before binding a
+     * stored object or analyzing a materialized view definition for refresh or rewrite; a guard added
+     * after constant folding cannot recover missing semantics.
      *
      * @param objectDescription the object being read, used in the error message
      * @param persistSessionVars the plan-variable map persisted with the object
@@ -686,21 +666,6 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
     public static boolean isPlanSessionVarFenceNewer(Map<String, String> persistSessionVars) {
         return planSessionVarFenceVersion(persistSessionVars)
                 > SessionVariable.CURRENT_PLAN_SESSION_VAR_FENCE_VERSION;
-    }
-
-    private static DigitalVersion parseReleaseVersion(String version) {
-        if (version == null) {
-            return null;
-        }
-        Matcher matcher = DORIS_RELEASE_VERSION.matcher(version);
-        if (!matcher.find()) {
-            return null;
-        }
-        try {
-            return DigitalVersion.fromString(matcher.group(0));
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
     }
 
     /**
@@ -785,7 +750,9 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
     private static boolean isSessionZoneConversion(String name, int arity) {
         // UNIX_TIMESTAMP() reads the current instant, while its argument-taking overloads interpret
         // local calendar values in the session zone.
-        return SESSION_ZONE_EPOCH_FUNCTIONS.contains(name) || ("unix_timestamp".equals(name) && arity > 0);
+        return SESSION_ZONE_EPOCH_FUNCTIONS.contains(name)
+                || ("unix_timestamp".equals(name) && arity > 0)
+                || (arity == 1 && ("uuid_v7_to_datetime".equals(name) || "uuidv7todatetime".equals(name)));
     }
 
     /**
@@ -804,8 +771,8 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
     }
 
     /**
-     * Whether converting {@code from} into {@code to} renders or interprets a TIMESTAMPTZ instant in the
-     * session zone.
+     * Whether converting {@code from} into {@code to} renders or interprets an instant in the session zone,
+     * including offset-bearing strings cast to local calendar types.
      *
      * <p>Array, map and struct conversions are compared leaf by leaf. A presence-only check is not enough:
      * casting {@code STRUCT&lt;a:TIMESTAMPTZ, b:TIMESTAMPTZ&gt;} to
@@ -842,6 +809,11 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
                 }
                 return false;
             }
+        }
+        // Offset-bearing character input is parsed as an instant and rendered in the session calendar.
+        // Direct DATE casts only extract the input's calendar date (the DATE parser ignores the offset).
+        if (from.isStringType() && (to.isDatetime() || to.isDatetimeV2() || to.isTimeStampNs())) {
+            return true;
         }
         boolean fromHasTimeStampTz = containsTimeStampTz(from);
         boolean toHasTimeStampTz = containsTimeStampTz(to);

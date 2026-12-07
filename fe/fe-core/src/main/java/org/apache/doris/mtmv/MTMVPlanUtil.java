@@ -148,6 +148,8 @@ public class MTMVPlanUtil {
     public static final List<RuleType> DISABLE_RULES_WHEN_RUN_MTMV_TASK = DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE;
 
     public static ConnectContext createMTMVContext(MTMV mtmv, List<RuleType> disableRules) {
+        SessionVarGuardRewriter.checkPlanSessionVarFenceReadable("materialized view '" + mtmv.getName() + "'",
+                mtmv.getSessionVariables());
         ConnectContext ctx = createBasicMvContext(null, disableRules, effectiveSessionVariables(mtmv));
         Optional<String> workloadGroup = mtmv.getWorkloadGroup();
         if (workloadGroup.isPresent()) {
@@ -188,9 +190,7 @@ public class MTMVPlanUtil {
      * map onto a fresh system-default session. For an MTMV whose boundaries are UTC-aligned (date_trunc on
      * a TIMESTAMPTZ column) that would compute the partition key in the FE default zone and route the row
      * outside every MV partition, so such a legacy MV is refreshed in UTC. Its creation zone stays
-     * unknown, which the rewrite guard already treats as a mismatch
-     * ({@link SessionVarGuardRewriter#computeGuardMask}), so no cross-zone rewrite can consume the
-     * refreshed values.
+     * unknown, so the materialization remains ineligible for rewrite even after a refresh.
      */
     private static Map<String, String> effectiveSessionVariables(MTMV mtmv) {
         Map<String, String> sessionVariables = mtmv.getSessionVariables();

@@ -29,6 +29,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.job.exception.JobException;
+import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.nereids.StatementContext;
@@ -51,6 +52,7 @@ import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -69,6 +71,23 @@ public class MTMVPlanUtilTest extends SqlTestBase {
     protected void runBeforeAll() throws Exception {
         super.runBeforeAll();
         Config.enable_table_stream = true;
+    }
+
+    @Test
+    public void testUnsupportedPlanSessionFenceRejectsRefresh() {
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getName()).thenReturn("future_mv");
+        ConnectContext previous = ConnectContext.get();
+        for (String stamp : Lists.newArrayList(
+                Integer.toString(SessionVariable.CURRENT_PLAN_SESSION_VAR_FENCE_VERSION + 1), "malformed", "-1")) {
+            Mockito.when(mtmv.getSessionVariables()).thenReturn(Map.of(
+                    SessionVariable.TIME_ZONE, "UTC", SessionVariable.PLAN_SESSION_VAR_FENCE_VERSION, stamp));
+            AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                    () -> MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK));
+            Assertions.assertTrue(exception.getMessage().contains("newer Doris version"), exception.getMessage());
+            Assertions.assertThrows(AnalysisException.class, () -> new MTMVTask(mtmv, null, null).run());
+            Assertions.assertSame(previous, ConnectContext.get());
+        }
     }
 
     @Test

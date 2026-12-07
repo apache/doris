@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.expressions;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.Version;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -38,7 +39,11 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.FromUnixtime;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.HourFromUnixtime;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MicroSecondTimestamp;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MilliSecondTimestamp;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.SecondTimestamp;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UnixTimestamp;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.UuidV7ToDateTime;
 import org.apache.doris.nereids.trees.expressions.functions.window.RowNumber;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
@@ -57,7 +62,11 @@ import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
+import org.apache.doris.nereids.types.UuidType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
@@ -750,10 +759,22 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
         SlotReference dt = new SlotReference("dt", DateTimeV2Type.SYSTEM_DEFAULT);
         SlotReference date = new SlotReference("d", DateV2Type.INSTANCE);
         SlotReference str = new SlotReference("s", StringType.INSTANCE);
+        SlotReference uuid = new SlotReference("u", UuidType.INSTANCE);
+        SlotReference strings = new SlotReference("arr", ArrayType.of(StringType.INSTANCE));
+        SlotReference map = new SlotReference("m", MapType.of(StringType.INSTANCE, StringType.INSTANCE));
+        SlotReference struct = new SlotReference("st", new StructType(ImmutableList.of(
+                new StructField("a", StringType.INSTANCE, true, ""))));
         for (Expression conversion : ImmutableList.of(new FromUnixtime(epoch), new HourFromUnixtime(epoch),
                 new FromSecond(epoch), new FromMillisecond(epoch), new FromMicrosecond(epoch),
                 new UnixTimestamp(dt), new UnixTimestamp(date),
-                new UnixTimestamp(str, new VarcharLiteral("%Y-%m-%d")))) {
+                new UnixTimestamp(str, new VarcharLiteral("%Y-%m-%d")),
+                new SecondTimestamp(dt), new MilliSecondTimestamp(dt), new MicroSecondTimestamp(dt),
+                new UuidV7ToDateTime(uuid), new Cast(str, DateTimeV2Type.SYSTEM_DEFAULT),
+                new Cast(str, TimeStampNsType.INSTANCE),
+                new Cast(strings, ArrayType.of(DateTimeV2Type.SYSTEM_DEFAULT)),
+                new Cast(map, MapType.of(StringType.INSTANCE, DateTimeV2Type.SYSTEM_DEFAULT)),
+                new Cast(struct, new StructType(ImmutableList.of(
+                        new StructField("a", DateTimeV2Type.SYSTEM_DEFAULT, true, "")))))) {
             LogicalProject<Plan> project = new LogicalProject<>(ImmutableList.of(new Alias(conversion, "converted")),
                     PlanConstructor.newLogicalOlapScan(0, "t", 0));
             Assertions.assertTrue(SessionVarGuardRewriter.containsTimeZoneSensitiveExpression(project),
@@ -776,6 +797,12 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
                         persisted, SessionVarGuardRewriter.GUARD_TIME_ZONE);
         UnixTimestamp currentInstant = new UnixTimestamp();
         Assertions.assertEquals(currentInstant, currentInstant.accept(zoneGuard, Boolean.FALSE));
+        Expression explicitZone = new UuidV7ToDateTime(uuid, new VarcharLiteral("UTC"));
+        Assertions.assertEquals(explicitZone, explicitZone.accept(zoneGuard, Boolean.FALSE));
+        Expression dateCast = new Cast(str, DateV2Type.INSTANCE);
+        Assertions.assertEquals(dateCast, dateCast.accept(zoneGuard, Boolean.FALSE));
+        Expression dateArray = new Cast(strings, ArrayType.of(DateV2Type.INSTANCE));
+        Assertions.assertEquals(dateArray, dateArray.accept(zoneGuard, Boolean.FALSE));
     }
 
     /**
@@ -1170,46 +1197,29 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
         Env env = Mockito.mock(Env.class);
         HostInfo selfNode = new HostInfo("fe-self", 9030);
         Mockito.when(env.getSelfNode()).thenReturn(selfNode);
-        Frontend self = mockFrontend("fe-self", "doris-4.1.4-rc01-abc", true);
+        String localBuild = Version.DORIS_BUILD_VERSION + "-" + Version.DORIS_BUILD_SHORT_HASH;
+        Frontend self = mockFrontend("fe-self", "stale-self-heartbeat", true);
+        Frontend sameBuild = mockFrontend("fe-peer", localBuild, true);
         Frontend olderAlive = mockFrontend("fe-old", "doris-4.1.3-release-abc", true);
         Frontend olderRegisteredButDown = mockFrontend("fe-old-down", "doris-4.1.3-release-abc", false);
         Frontend newerAlive = mockFrontend("fe-new", "doris-4.1.5-rc01-abc", true);
-        Frontend selfDev = mockFrontend("fe-self", "doris-0.0.0-abcdef", true);
 
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
-            // same or newer frontends are fine
-            Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(self, newerAlive));
+            Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(self, sameBuild));
             Assertions.assertDoesNotThrow(SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence);
-            // an older registered frontend blocks even while it is not alive: it may come back and replay
-            Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(self, olderRegisteredButDown));
-            Assertions.assertThrows(AnalysisException.class,
-                    SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence);
-            // an older live frontend blocks creating new-metadata objects
-            Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(self, olderAlive));
-            AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
-                    SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence);
-            Assertions.assertTrue(exception.getMessage().contains("Upgrade all frontends first"),
-                    exception.getMessage());
             Frontend unreported = mockFrontend("fe-pending", null, false);
             Frontend unparseable = mockFrontend("fe-vendor", "unknown-build", true);
             Frontend sameHostUnreported = mockFrontend("fe-self", null, false);
             Mockito.when(sameHostUnreported.getEditLogPort()).thenReturn(9031);
-            for (Frontend unknown : ImmutableList.of(unreported, unparseable, sameHostUnreported)) {
-                Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(self, unknown));
-                Assertions.assertThrows(AnalysisException.class,
+            for (Frontend peer : ImmutableList.of(olderAlive, olderRegisteredButDown, newerAlive,
+                    unreported, unparseable, sameHostUnreported)) {
+                Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(self, peer));
+                AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                         SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence);
+                Assertions.assertTrue(exception.getMessage().contains("Upgrade all frontends first"),
+                        exception.getMessage());
             }
-            // Development builds have no release ordering. Only peers on the same build are comparable.
-            Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(selfDev, olderAlive));
-            Assertions.assertThrows(AnalysisException.class,
-                    SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence);
-            Frontend peerDev = mockFrontend("fe-dev", "doris-0.0.0-abcdef", true);
-            Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(selfDev, peerDev));
-            Assertions.assertDoesNotThrow(SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence);
-            Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(selfDev, unreported));
-            Assertions.assertThrows(AnalysisException.class,
-                    SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence);
             Frontend selfWithoutHeartbeat = mockFrontend("fe-self", null, false);
             Mockito.when(env.getFrontends(null)).thenReturn(ImmutableList.of(selfWithoutHeartbeat));
             Assertions.assertDoesNotThrow(SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence);
