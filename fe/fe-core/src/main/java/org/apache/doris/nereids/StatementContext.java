@@ -59,6 +59,7 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -1132,8 +1133,20 @@ public class StatementContext implements Closeable {
             default:
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
-        TableIf table = tables.computeIfAbsent(
-                tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+        TableIf table = tables.computeIfAbsent(tableQualifier, k -> {
+            // Register exact metadata revision cells before resolving the table so concurrent
+            // invalidations (including cold external refreshes) hit an existing cell without
+            // needing any global counter or cross-table fence.
+            boolean watchSqlCache = tableFrom != TableFrom.INSERT_TARGET && shouldWatchSqlCacheMetadata();
+            if (watchSqlCache) {
+                watchTableNameBeforeResolve(k);
+            }
+            TableIf resolved = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
+            if (watchSqlCache) {
+                watchResolvedTable(k, resolved);
+            }
+            return resolved;
+        });
         if (tableFrom == TableFrom.QUERY) {
             if (externalViewQualifier instanceof StoredViewQualifier qualifier
                     && unboundRelation.isPresent() && unboundRelation.get().getNameParts().size() == 1) {
@@ -1158,6 +1171,45 @@ public class StatementContext implements Closeable {
                     + "happens when a view outside iceberg.view.dialect-mode reads a dialect-mode view, or when a "
                     + "catalog or view changed during planning");
         }
+    }
+
+    private boolean shouldWatchSqlCacheMetadata() {
+        if (sqlCacheContext == null || isInsert) {
+            return false;
+        }
+        if (connectContext != null) {
+            MysqlCommand command = connectContext.getCommand();
+            if (command == MysqlCommand.COM_STMT_PREPARE || command == MysqlCommand.COM_STMT_EXECUTE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Pre-watch a resolved table or candidate MTMV before acquiring table read locks. */
+    public void watchTableMetadata(TableIf table) {
+        if (table != null && shouldWatchSqlCacheMetadata()) {
+            sqlCacheContext.watchTable(table);
+        }
+    }
+
+    private void watchResolvedTable(List<String> tableQualifier, TableIf table) {
+        if (table == null || !shouldWatchSqlCacheMetadata()) {
+            return;
+        }
+        if (tableQualifier != null && tableQualifier.size() == 3) {
+            sqlCacheContext.watchTable(table, tableQualifier.get(0), tableQualifier.get(1), tableQualifier.get(2));
+        } else {
+            sqlCacheContext.watchTable(table);
+        }
+    }
+
+    private void watchTableNameBeforeResolve(List<String> tableQualifier) {
+        if (tableQualifier == null || tableQualifier.size() != 3 || !shouldWatchSqlCacheMetadata()) {
+            return;
+        }
+        sqlCacheContext.watchTableNameBeforeResolve(
+                tableQualifier.get(0), tableQualifier.get(1), tableQualifier.get(2));
     }
 
     public void setConnectContext(ConnectContext connectContext) {
@@ -1909,6 +1961,12 @@ public class StatementContext implements Closeable {
         // a split producer still running after the close is refused by the closed scope.
         if (connectorStatementScope != null && connectContext != null && connectContext.isReturnResultFromLocal()) {
             connectorStatementScope.closeAll();
+        }
+        // Always release temporary pre-lookup watches at statement end. Remote Arrow Flight
+        // queries (!isReturnResultFromLocal()) only defer coordinator/scan cleanup for DoGet
+        // and never publish SQL cache entries after execute() returns.
+        if (sqlCacheContext != null) {
+            sqlCacheContext.clearWatchedMetadataVersions();
         }
     }
 
