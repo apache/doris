@@ -217,15 +217,15 @@ public class PaimonRustWriteSupportTest {
         List<String> columns = Collections.singletonList("id");
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
         Map<String, String> storage = new HashMap<>();
-        storage.put("AWS_ACCESS_KEY", "test-access");
-        storage.put("AWS_SECRET_KEY", "test-secret");
+        storage.put("s3.access-key", "test-access");
+        storage.put("s3.secret-key", "test-secret");
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, storage));
-        storage.put("AWS_REGION", "us-east-1");
+        storage.put("s3.region", "us-east-1");
         Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, storage));
-        storage.put("AWS_ROLE_ARN", "role");
+        storage.put("s3.assumed.role.arn", "role");
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, storage));
-        storage.remove("AWS_ROLE_ARN");
-        storage.put("AWS_ACCESS_KEY", "");
+        storage.remove("s3.assumed.role.arn");
+        storage.put("s3.access-key", "");
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, storage));
     }
 
@@ -291,8 +291,8 @@ public class PaimonRustWriteSupportTest {
         AppendOnlyFileStoreTable table = table("s3://bucket/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.INT()));
         Map<String, String> storage = new HashMap<>();
-        storage.put("AWS_ACCESS_KEY", "test-access");
-        storage.put("AWS_SECRET_KEY", "test-secret");
+        storage.put("s3.access-key", "test-access");
+        storage.put("s3.secret-key", "test-secret");
         Map<String, String> writerOptions = new HashMap<>(table.schema().options());
         writerOptions.put("write.parquet-buffer-size", "8 mb");
         TPaimonTableDesc desc = PaimonTableDescriptor.describe(

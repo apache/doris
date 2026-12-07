@@ -303,6 +303,38 @@ public class PluginDrivenTransactionManagerTest {
     }
 
     @Test
+    public void lateReportAfterRollbackNeverReachesConnector() throws UserException {
+        PluginDrivenTransactionManager manager = new PluginDrivenTransactionManager();
+        RecordingConnectorTransaction connectorTx = new RecordingConnectorTransaction(90005L);
+        long txnId = manager.begin(connectorTx);
+        Transaction inFlightReport = manager.getTransaction(txnId);
+        byte[] accepted = {1};
+        inFlightReport.addCommitData(accepted);
+
+        manager.rollback(txnId);
+
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> inFlightReport.addCommitData(new byte[] {2}));
+        Assertions.assertEquals(1, connectorTx.commitFragments.size());
+        Assertions.assertSame(accepted, connectorTx.commitFragments.get(0));
+        assertNotRegistered(txnId);
+    }
+
+    @Test
+    public void lateReportAfterCommitNeverReachesConnector() throws UserException {
+        PluginDrivenTransactionManager manager = new PluginDrivenTransactionManager();
+        RecordingConnectorTransaction connectorTx = new RecordingConnectorTransaction(90006L);
+        long txnId = manager.begin(connectorTx);
+        Transaction inFlightReport = manager.getTransaction(txnId);
+        manager.commit(txnId);
+
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> inFlightReport.addCommitData(new byte[] {2}));
+        Assertions.assertTrue(connectorTx.commitFragments.isEmpty());
+        assertNotRegistered(txnId);
+    }
+
+    @Test
     public void commitStillDeregistersWhenConnectorCommitThrows() {
         PluginDrivenTransactionManager manager = new PluginDrivenTransactionManager();
         RecordingConnectorTransaction connectorTx = new RecordingConnectorTransaction(90004L);

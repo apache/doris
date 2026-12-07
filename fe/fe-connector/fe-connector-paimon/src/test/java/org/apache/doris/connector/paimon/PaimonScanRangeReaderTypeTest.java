@@ -18,7 +18,9 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TPaimonReaderType;
+import org.apache.doris.thrift.TPaimonTableDesc;
 import org.apache.doris.thrift.TPaimonVectorPayloadType;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
@@ -89,15 +91,19 @@ public class PaimonScanRangeReaderTypeTest {
     @Test
     public void vectorSplitKeepsBucketPayloadAndRustDispatch() {
         byte[] payload = new byte[] {1, 2, 3};
+        TPaimonTableDesc descriptor = new TPaimonTableDesc().setTablePath("file:///vector_table");
         PaimonScanRange range = new PaimonScanRange.Builder()
                 .fileFormat("parquet")
                 .selfSplitWeight(7)
                 .vectorSplit(payload, "table:snapshot:partition:0")
+                .tableDescriptor(descriptor)
                 .build();
         payload[0] = 99;
         TFileRangeDesc fileRange = new TFileRangeDesc();
         TTableFormatFileDesc format = new TTableFormatFileDesc();
-        range.populateRangeParams(format, fileRange);
+        TFileScanRangeParams scan = new TFileScanRangeParams();
+        range.populateRangeParams(format, fileRange, scan);
+        Assertions.assertSame(descriptor, scan.getPaimonTableDesc());
         Assertions.assertEquals(TPaimonReaderType.PAIMON_RUST, format.getPaimonParams().getReaderType());
         Assertions.assertEquals("", format.getPaimonParams().getPaimonSplit());
         Assertions.assertFalse(format.getPaimonParams().isSetPaimonTable());

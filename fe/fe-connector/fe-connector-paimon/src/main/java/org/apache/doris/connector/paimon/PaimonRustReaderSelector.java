@@ -41,6 +41,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Chooses the Rust reader only for table, split, storage and backend shapes it can read safely.
@@ -62,8 +63,7 @@ final class PaimonRustReaderSelector {
 
     private final FileStoreTable table;
     private final PaimonRustReaderCapabilities capabilities;
-    private final Map<String, String> backendStorageProperties;
-    private final boolean scanCompatible;
+    private final PaimonRustReaderReason scanReason;
     private final boolean partialUpdateOrAggregateWithDeletionVectors;
     private final boolean deletionVectorsMergeOnRead;
 
@@ -71,8 +71,15 @@ final class PaimonRustReaderSelector {
             FileStoreTable table, List<ConnectorColumnHandle> columns,
             Map<String, String> backendStorageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
+        this(session, backendsSupportRust, table, columns, usesFallbackRead, incrementalRead,
+                projectedVariant, () -> backendStorageProperties);
+    }
+
+    PaimonRustReaderSelector(ConnectorSession session, boolean backendsSupportRust,
+            FileStoreTable table, List<ConnectorColumnHandle> columns, boolean usesFallbackRead,
+            boolean incrementalRead, boolean projectedVariant,
+            Supplier<Map<String, String>> backendStorageProperties) {
         this.table = table;
-        this.backendStorageProperties = backendStorageProperties;
         CoreOptions options = table.coreOptions();
         CoreOptions.MergeEngine mergeEngine = options.mergeEngine();
         partialUpdateOrAggregateWithDeletionVectors = options.deletionVectorsEnabled()
@@ -97,37 +104,64 @@ final class PaimonRustReaderSelector {
                 .options().get(CoreOptions.SCAN_MODE.key());
         boolean scanModeSupported = scanMode == null || "default".equalsIgnoreCase(scanMode);
 
-        scanCompatible = enabled && !forceJniScanner
-                && backendsSupportRust
-                && !usesFallbackRead && !incrementalRead && !projectedVariant
-                && !options.queryAuthEnabled() && !restTokenTable
-                && !(partialUpdateOrAggregateWithDeletionVectors && deletionVectorsMergeOnRead)
-                && !deduplicateIgnoreDelete
-                && !unsupportedMergeOption && scanModeSupported
-                && isRustVerifiedLocationScheme(location)
-                && (!isHdfsLocationScheme(location)
-                        || isRustVerifiedHdfsBackend(backendStorageProperties))
-                && isCredentialProviderTranslatable(location, backendStorageProperties);
+        if (forceJniScanner) {
+            scanReason = PaimonRustReaderReason.FORCED_JNI;
+        } else if (!enabled) {
+            scanReason = PaimonRustReaderReason.DISABLED;
+        } else if (!backendsSupportRust) {
+            scanReason = PaimonRustReaderReason.BACKEND_CAPABILITY;
+        } else if (usesFallbackRead) {
+            scanReason = PaimonRustReaderReason.FALLBACK_READ;
+        } else if (incrementalRead) {
+            scanReason = PaimonRustReaderReason.INCREMENTAL_READ;
+        } else if (projectedVariant) {
+            scanReason = PaimonRustReaderReason.VARIANT_PROJECTION;
+        } else if (options.queryAuthEnabled()) {
+            scanReason = PaimonRustReaderReason.QUERY_AUTH;
+        } else if (restTokenTable) {
+            scanReason = PaimonRustReaderReason.REST_TOKEN;
+        } else if (partialUpdateOrAggregateWithDeletionVectors && deletionVectorsMergeOnRead) {
+            scanReason = PaimonRustReaderReason.DELETION_VECTOR_MODE;
+        } else if (deduplicateIgnoreDelete || unsupportedMergeOption) {
+            scanReason = PaimonRustReaderReason.MERGE_SEMANTICS;
+        } else if (!scanModeSupported) {
+            scanReason = PaimonRustReaderReason.SCAN_MODE;
+        } else if (!isRustVerifiedLocationScheme(location)) {
+            scanReason = PaimonRustReaderReason.STORAGE_SCHEME;
+        } else if (isHdfsLocationScheme(location) && !isRustVerifiedHdfsBackend(backendStorageProperties.get())) {
+            scanReason = PaimonRustReaderReason.HDFS_CONFIGURATION;
+        } else if (!isCredentialProviderTranslatable(location, backendStorageProperties.get())) {
+            scanReason = PaimonRustReaderReason.STORAGE_CREDENTIALS;
+        } else {
+            scanReason = PaimonRustReaderReason.SUPPORTED;
+        }
         capabilities = new PaimonRustReaderCapabilities(table, columns);
     }
 
     boolean canPlanVectorSearch() {
-        return scanCompatible;
+        return scanReason == PaimonRustReaderReason.SUPPORTED;
     }
 
     boolean canRead(DataSplit split) {
-        if (!scanCompatible || splitHasExternalFiles(split)) {
-            return false;
+        return rejectionReason(split) == PaimonRustReaderReason.SUPPORTED;
+    }
+
+    PaimonRustReaderReason rejectionReason(DataSplit split) {
+        if (scanReason != PaimonRustReaderReason.SUPPORTED) {
+            return scanReason;
+        }
+        if (splitHasExternalFiles(split)) {
+            return PaimonRustReaderReason.EXTERNAL_FILE;
         }
         if (splitHasOrcFile(split) && table.schema().fields().stream()
                 .anyMatch(field -> containsTimestampLtz(field.type()))) {
-            return false;
+            return PaimonRustReaderReason.ORC_TIMESTAMP_LTZ;
         }
         if (partialUpdateOrAggregateWithDeletionVectors && !deletionVectorsMergeOnRead
                 && !isFullyMaterializedPkDvSplit(split)) {
-            return false;
+            return PaimonRustReaderReason.DELETION_VECTOR_MODE;
         }
-        return capabilities.canRead(split);
+        return capabilities.rejectionReason(split);
     }
 
     static boolean isRustVerifiedLocationScheme(String location) {

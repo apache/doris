@@ -20,8 +20,11 @@ package org.apache.doris.connector;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.FileSystemType;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
+import org.apache.doris.filesystem.properties.HadoopStorageProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
+import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
+import org.apache.doris.foundation.property.ConnectorProperty;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.fs.FileSystemPluginManager;
 import org.apache.doris.kerberos.ExecutionAuthenticator;
@@ -34,6 +37,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -99,6 +103,28 @@ public class DefaultConnectorContextStoragePropsTest {
         Assertions.assertEquals("oss-cn-beijing.aliyuncs.com", provider.capturedRawMap.get("oss.endpoint"));
     }
 
+    @Test
+    public void rustStorageUsesTypedRebindingAndLayerPrecedence() {
+        CapturingProvider provider = new CapturingProvider();
+        FileSystemPluginManager manager = new FileSystemPluginManager();
+        manager.registerProvider(provider);
+        FileSystemFactory.initPluginManager(manager);
+        Map<String, String> catalog = Collections.singletonMap("AWS_ACCESS_KEY", "catalog-ak");
+        DefaultConnectorContext context = new DefaultConnectorContext("c", 1L, NOOP_AUTH,
+                Collections::emptyMap, () -> catalog);
+        Map<String, String> table = new HashMap<>();
+        table.put("s3.access-key", "table-ak");
+        table.put("bucket", "4");
+        table.put("write-buffer-size", "1 gb");
+        Assertions.assertEquals("table-ak", context.getRustStorageOptions("file:/tmp/t", table,
+                Collections.emptyMap()).get("fs.fixture.access.key"));
+        Assertions.assertFalse(provider.capturedRawMap.containsKey("bucket"));
+        Assertions.assertFalse(provider.capturedRawMap.containsKey("write-buffer-size"));
+        Assertions.assertEquals("vended-ak", context.getRustStorageOptions("file:/tmp/t", table,
+                Collections.singletonMap("AWS_ACCESS_KEY", "vended-ak")).get("fs.fixture.access.key"));
+        Assertions.assertEquals("catalog-ak", catalog.get("AWS_ACCESS_KEY"));
+    }
+
     private static final class CapturingProvider implements FileSystemProvider<FileSystemProperties> {
         private Map<String, String> capturedRawMap;
 
@@ -118,7 +144,7 @@ public class DefaultConnectorContextStoragePropsTest {
         @Override
         public FileSystemProperties bind(Map<String, String> properties) {
             this.capturedRawMap = properties;
-            return new FakeFsProps();
+            return new FakeFsProps(properties);
         }
 
         @Override
@@ -133,6 +159,18 @@ public class DefaultConnectorContextStoragePropsTest {
     }
 
     private static final class FakeFsProps implements FileSystemProperties {
+        @ConnectorProperty(names = {"s3.access_key", "AWS_ACCESS_KEY", "s3.access-key"}, required = false)
+        private String accessKey = "";
+
+        private FakeFsProps(Map<String, String> properties) {
+            ConnectorPropertiesUtils.bindConnectorProperties(this, properties);
+        }
+
+        @Override
+        public Optional<HadoopStorageProperties> toHadoopProperties() {
+            return Optional.of(() -> Collections.singletonMap("fs.fixture.access.key", accessKey));
+        }
+
         @Override
         public String providerName() {
             return "FAKE";

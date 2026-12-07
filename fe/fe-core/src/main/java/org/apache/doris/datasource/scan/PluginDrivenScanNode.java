@@ -206,6 +206,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // Populated from ConnectorScanPlanProvider.getScanNodePropertiesResult()
     private ScanNodePropertiesResult cachedPropertiesResult;
     private Map<String, String> scanNodeProperties;
+    private final List<ConnectorScanProfile> connectorScanProfiles =
+            Collections.synchronizedList(new ArrayList<>());
     // Maps filtered conjunct indices (after CAST removal) back to original conjunct indices
     private List<Integer> filteredToOriginalIndex;
 
@@ -565,6 +567,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         if (profiles == null || profiles.isEmpty()) {
             return;
         }
+        connectorScanProfiles.addAll(profiles);
         SummaryProfile summaryProfile = SummaryProfile.getSummaryProfile(ConnectContext.get());
         if (summaryProfile == null) {
             return;
@@ -802,7 +805,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                     explainProps.put(ScanNodePropertyKeys.SYNTHETIC_EXPLAIN_VERBOSE, "true");
                 }
                 onPluginClassLoader(scanProvider, () -> {
-                    scanProvider.appendExplainInfo(output, prefix, explainProps);
+                    scanProvider.appendExplainInfo(output, prefix, explainProps,
+                            new ArrayList<>(connectorScanProfiles));
                     return null;
                 });
             }
@@ -2680,7 +2684,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         tableFormatFileDesc.setTableFormatType(scanRange.getTableFormatType());
 
         // Delegate format-specific Thrift construction to the connector SPI
-        scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
+        scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc, params);
         if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET_PME) {
             // Some old readers inspect only shared params; a per-range marker alone is insufficient.
             params.setFormatType(TFileFormatType.FORMAT_PARQUET_PME);

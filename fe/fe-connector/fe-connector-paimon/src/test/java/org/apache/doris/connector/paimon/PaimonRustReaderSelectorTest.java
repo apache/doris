@@ -51,6 +51,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class PaimonRustReaderSelectorTest {
     @TempDir
@@ -130,6 +131,36 @@ public class PaimonRustReaderSelectorTest {
         conflicting.put("AWS_TOKEN", "session-token");
         Assertions.assertFalse(selector(enabledSession(), true, table, columns(), conflicting,
                 false, false, false).canRead(split));
+    }
+
+    @Test
+    public void storageBindingIsLazyAndEffectiveCredentialsControlRouting() throws Exception {
+        FileStoreTable table = table("s3://bucket/table", Collections.emptyMap(), DataTypes.INT());
+        DataSplit split = split(file("data.parquet", table.schema().id(), null));
+        PaimonRustReaderSelector disabled = new PaimonRustReaderSelector(session(false, true), true,
+                table, columns(), false, false, false, () -> {
+                    throw new AssertionError("disabled reader must not bind storage");
+                });
+        Assertions.assertEquals(PaimonRustReaderReason.DISABLED, disabled.rejectionReason(split));
+        PaimonRustReaderSelector unknownBackend = new PaimonRustReaderSelector(enabledSession(), false,
+                table, columns(), false, false, false, () -> {
+                    throw new AssertionError("unsupported backend must not bind storage");
+                });
+        Assertions.assertEquals(PaimonRustReaderReason.BACKEND_CAPABILITY,
+                unknownBackend.rejectionReason(split));
+
+        AtomicInteger calls = new AtomicInteger();
+        PaimonRustReaderSelector effective = new PaimonRustReaderSelector(enabledSession(), true,
+                table, columns(), false, false, false, () -> {
+                    calls.incrementAndGet();
+                    Map<String, String> properties = new HashMap<>();
+                    properties.put("AWS_ACCESS_KEY", "vended-access");
+                    properties.put("AWS_SECRET_KEY", "vended-secret");
+                    properties.put("AWS_TOKEN", "vended-token");
+                    return properties;
+                });
+        Assertions.assertEquals(PaimonRustReaderReason.STORAGE_CREDENTIALS, effective.rejectionReason(split));
+        Assertions.assertEquals(1, calls.get());
     }
 
     @Test

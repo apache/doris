@@ -35,6 +35,7 @@ import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
+import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
@@ -45,6 +46,9 @@ import org.apache.doris.nereids.trees.expressions.literal.VarBinaryLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.commands.insert.PluginDrivenInsertCommandContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.resource.Tag;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.BackendHbResponse;
 import org.apache.doris.thrift.TDataSink;
 
 import org.junit.jupiter.api.Assertions;
@@ -94,6 +98,29 @@ public class PluginDrivenTableSinkBindingTest {
                 "INSERT OVERWRITE must propagate ctx.isOverwrite()=true to the connector write handle");
         Assertions.assertEquals(Collections.singletonMap("pt", "20240101"), handle.getStaticPartitionSpec(),
                 "PARTITION(col=val) must propagate the static partition spec to the write handle");
+    }
+
+    @Test
+    public void writeHandleRequiresEveryEligibleBackendCapability() throws Exception {
+        RecordingWritePlanProvider provider = new RecordingWritePlanProvider();
+        PluginDrivenTableSink sink = newPlanProviderSink(provider);
+        sink.bindDataSink(Optional.empty());
+        Backend first = new Backend(1, "127.0.0.1", 9050);
+        Backend second = new Backend(2, "127.0.0.2", 9050);
+        long now = System.currentTimeMillis();
+        BackendHbResponse heartbeat = new BackendHbResponse(1, 9060, 8040, 8060, now, now,
+                "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
+        heartbeat.setPaimonRustWriterSupported(true);
+        first.handleHbResponse(heartbeat, false);
+        try (MockedStatic<FederationBackendPolicy> policy = Mockito.mockStatic(FederationBackendPolicy.class)) {
+            policy.when(FederationBackendPolicy::getQueryAvailableBackends)
+                    .thenReturn(Arrays.asList(first, second));
+            Assertions.assertFalse(provider.capturedHandle.allBackendsSupport("paimon-rust-writer"));
+            second.handleHbResponse(heartbeat, false);
+            Assertions.assertTrue(provider.capturedHandle.allBackendsSupport("paimon-rust-writer"));
+            policy.when(FederationBackendPolicy::getQueryAvailableBackends).thenReturn(Collections.emptyList());
+            Assertions.assertFalse(provider.capturedHandle.allBackendsSupport("paimon-rust-writer"));
+        }
     }
 
     @Test

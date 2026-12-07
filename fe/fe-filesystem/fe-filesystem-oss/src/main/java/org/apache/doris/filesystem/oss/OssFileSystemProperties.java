@@ -86,7 +86,8 @@ public final class OssFileSystemProperties
     private String endpoint = "";
 
     // Access-key aliases must not escape through typed diagnostic rendering.
-    @ConnectorProperty(names = {ACCESS_KEY, "s3.access_key", "s3.access-key-id", "AWS_ACCESS_KEY",
+    @ConnectorProperty(names = {ACCESS_KEY, "s3.access_key", "s3.access-key-id",
+            "s3.access-key", "AWS_ACCESS_KEY",
             "access_key", "ACCESS_KEY", "dlf.access_key", "dlf.catalog.accessKeyId",
             "fs.oss.accessKeyId", "OSS_ACCESS_KEY"},
             required = false,
@@ -94,7 +95,8 @@ public final class OssFileSystemProperties
             description = "The access key of OSS.")
     private String accessKey = "";
 
-    @ConnectorProperty(names = {SECRET_KEY, "s3.secret_key", "s3.secret-access-key",
+    @ConnectorProperty(names = {SECRET_KEY, "s3.secret_key",
+            "s3.secret-access-key", "s3.secret-key",
             "AWS_SECRET_KEY", "secret_key", "SECRET_KEY", "dlf.secret_key",
             "dlf.catalog.secret_key", "dlf.catalog.accessKeySecret", "fs.oss.accessKeySecret", "OSS_SECRET_KEY"},
             required = false,
@@ -103,7 +105,7 @@ public final class OssFileSystemProperties
     private String secretKey = "";
 
     // A DLF region must bind identically for metadata and storage, including the SDK spelling.
-    @ConnectorProperty(names = {REGION, "s3.region", "AWS_REGION", "region", "REGION",
+    @ConnectorProperty(names = {REGION, "fs.oss.region", "s3.region", "AWS_REGION", "region", "REGION",
             "dlf.region", "dlf.catalog.region", "iceberg.rest.signing-region", "OSS_REGION"},
             required = false,
             isRegionField = true,
@@ -115,7 +117,8 @@ public final class OssFileSystemProperties
             description = "Enable public access to Aliyun DLF.")
     private String dlfAccessPublic = "false";
 
-    @ConnectorProperty(names = {SESSION_TOKEN, "s3.session_token", "s3.session-token",
+    @ConnectorProperty(names = {SESSION_TOKEN, "s3.session_token", "s3.session-token", "s3.session.token",
+            "fs.oss.sessionToken",
             "session_token", "dlf.session_token", "dlf.catalog.sessionToken", "dlf.catalog.securityToken",
             "fs.oss.securityToken", "OSS_SESSION_TOKEN", "OSS_TOKEN", "AWS_TOKEN"},
             required = false,
