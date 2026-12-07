@@ -24,17 +24,56 @@ import org.apache.doris.common.DdlException;
 
 import com.google.gson.annotations.SerializedName;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 public class InsertOverwriteTask {
     @SerializedName(value = "cancel")
-    private boolean cancel;
+    private volatile boolean cancel;
     @SerializedName(value = "dbId")
     private long dbId;
     @SerializedName(value = "tId")
     private long tableId;
     @SerializedName(value = "tpns")
     private List<String> tempPartitionNames;
+
+    // Optional: older tasks retain rollback-only recovery. Written before a table-stream
+    // insert commits, so the source offset can never advance without this recovery record.
+    @SerializedName(value = "recoveryTxnId")
+    private long recoveryTxnId;
+    @SerializedName(value = "recoveryPartitionPairs")
+    private Map<Long, Long> recoveryPartitionPairs;
+    @SerializedName(value = "recoveryForceDrop")
+    private boolean recoveryForceDrop;
+    @SerializedName(value = "recoveryCommitted")
+    private volatile boolean recoveryCommitted;
+
+    public void setRecoveryInfo(long txnId, Map<Long, Long> pairs, boolean forceDrop) {
+        recoveryTxnId = txnId;
+        recoveryPartitionPairs = new HashMap<>(pairs);
+        recoveryForceDrop = forceDrop;
+    }
+
+    public long getRecoveryTxnId() {
+        return recoveryTxnId;
+    }
+
+    public Map<Long, Long> getRecoveryPartitionPairs() {
+        return recoveryPartitionPairs;
+    }
+
+    public boolean isRecoveryForceDrop() {
+        return recoveryForceDrop;
+    }
+
+    public boolean isRecoveryCommitted() {
+        return recoveryCommitted;
+    }
+
+    public void setRecoveryCommitted() {
+        recoveryCommitted = true;
+    }
 
     public InsertOverwriteTask() {
     }

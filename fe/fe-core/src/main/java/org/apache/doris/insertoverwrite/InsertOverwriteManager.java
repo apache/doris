@@ -21,6 +21,7 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -29,7 +30,10 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.insertoverwrite.InsertOverwriteLog.InsertOverwriteOpType;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.transaction.TransactionState;
+import org.apache.doris.transaction.TransactionStatus;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
@@ -51,7 +55,8 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
-public class InsertOverwriteManager extends MasterDaemon implements Writable, AbstractInsertOverwriteManager {
+public class InsertOverwriteManager extends MasterDaemon implements Writable, AbstractInsertOverwriteManager,
+        GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(InsertOverwriteManager.class);
 
     @SerializedName(value = "tasks")
@@ -79,6 +84,13 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
 
     // Runtime only: takeover terminates every group.
     private final ConcurrentMap<Long, PartitionCreationState> partitionCreations = Maps.newConcurrentMap();
+
+    // A failed group may retire while its temporary tablets are still being created.
+    // Keep those tasks until the creator can clean its late result (or takeover replays them).
+    private final Set<Long> creatingTasks = Sets.newConcurrentHashSet();
+
+    // Rebuilt from task ADD records and checkpoints. Transaction IDs are cluster-wide unique.
+    private final ConcurrentMap<Long, Map<Long, InsertOverwriteTask>> recoveryTasks = Maps.newConcurrentMap();
 
     // TableId running insert overwrite
     // dbId ==> Set<tableId>
@@ -110,6 +122,57 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
     @Override
     public long registerTask(TableIf targetTable, List<String> tempPartitionNames) throws Exception {
         return registerTask(targetTable.getDatabase().getId(), targetTable.getId(), tempPartitionNames);
+    }
+
+    public void startPartitionCreation(long taskId) {
+        Preconditions.checkState(tasks.containsKey(taskId));
+        creatingTasks.add(taskId);
+    }
+
+    // The caller holds the group's task lock, as taskGroupFail does.
+    public void finishPartitionCreation(long taskId) {
+        InsertOverwriteTask task = tasks.get(taskId);
+        creatingTasks.remove(taskId);
+        if (task.isCancel()) {
+            taskFail(taskId);
+        }
+    }
+
+    /** Persist the complete replacement decision before consuming the source stream. */
+    public void prepareTaskGroupRecovery(long groupId, long txnId, OlapTable table, boolean forceDrop) {
+        ReentrantLock lock = getLock(groupId);
+        Preconditions.checkState(lock != null, "overwrite group has already retired: %s", groupId);
+        lock.lock();
+        try {
+            Preconditions.checkState(getLock(groupId) != null, "overwrite group has already retired: %s", groupId);
+            Map<Long, Long> originals = new HashMap<>();
+            partitionPairs.get(groupId).forEach((oldId, newId) -> originals.put(newId, oldId));
+            table.readLock();
+            try {
+                for (long taskId : taskGroups.get(groupId)) {
+                    InsertOverwriteTask task = tasks.get(taskId);
+                    Map<Long, Long> pairs = new HashMap<>();
+                    for (String name : task.getTempPartitionNames()) {
+                        Partition replacement = table.getPartition(name, true);
+                        Preconditions.checkState(replacement != null, "missing replacement partition: %s", name);
+                        Long original = originals.get(replacement.getId());
+                        Preconditions.checkNotNull(original, "missing replacement decision: %s", replacement.getId());
+                        pairs.put(original, replacement.getId());
+                    }
+                    task.setRecoveryInfo(txnId, pairs, forceDrop);
+                    indexRecoveryTask(taskId, task);
+                }
+            } finally {
+                table.readUnlock();
+            }
+            // Reuse ADD's existing upsert replay. Never await journals while holding the table lock.
+            for (long taskId : taskGroups.get(groupId)) {
+                Env.getCurrentEnv().getEditLog().logInsertOverwrite(
+                        new InsertOverwriteLog(taskId, tasks.get(taskId), InsertOverwriteOpType.ADD));
+            }
+        } finally {
+            lock.unlock();
+        }
     }
 
     /**
@@ -279,16 +342,99 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
      */
     @Override
     public void taskFail(long taskId) {
-        LOG.info("insert overwrite task [" + taskId + "] failed");
-        boolean rollback = rollback(taskId);
-        if (!rollback) {
-            LOG.warn("roll back task [" + taskId + "] failed");
+        InsertOverwriteTask task = tasks.get(taskId);
+        // Recovering one task completes every replacement in its transaction group.
+        if (task == null) {
+            return;
         }
-        if (rollback) {
-            removeTask(taskId);
-        } else {
-            cancelTask(taskId);
+        synchronized (task) {
+            if (tasks.get(taskId) != task) {
+                // Another cleanup completed this task while this caller waited.
+                return;
+            }
+            LOG.info("insert overwrite task [" + taskId + "] failed");
+            if (creatingTasks.contains(taskId)) {
+                cancelTask(taskId);
+                return;
+            }
+            if (task.getRecoveryPartitionPairs() != null && recoverCommittedTasks(task)) {
+                return;
+            }
+            boolean rollback = rollback(task);
+            if (!rollback) {
+                LOG.warn("roll back task [" + taskId + "] failed");
+            }
+            if (rollback) {
+                removeTask(taskId);
+            } else {
+                cancelTask(taskId);
+            }
         }
+    }
+
+    /** Returns true when committed data is recovered or retained for a later retry. */
+    private boolean recoverCommittedTasks(InsertOverwriteTask first) {
+        if (!first.isRecoveryCommitted()) {
+            // A live commit can fail after journaling COMMIT but before its catalog update.
+            TransactionState txn = Env.getCurrentGlobalTransactionMgr()
+                    .getTransactionState(first.getDbId(), first.getRecoveryTxnId());
+            if (txn == null || (txn.getTransactionStatus() != TransactionStatus.COMMITTED
+                    && txn.getTransactionStatus() != TransactionStatus.VISIBLE)) {
+                return false;
+            }
+            markCommittedTasks(first.getRecoveryTxnId());
+        }
+        Map<Long, InsertOverwriteTask> indexed = recoveryTasks.get(first.getRecoveryTxnId());
+        if (indexed == null) {
+            // A concurrent cleanup has completed the transaction's replacement tasks.
+            return true;
+        }
+        Map<Long, InsertOverwriteTask> group = new HashMap<>(indexed);
+        OlapTable table;
+        try {
+            table = first.getTable();
+        } catch (DdlException e) {
+            // An explicit DROP removed the target, as on the ordinary rollback path.
+            group.keySet().forEach(this::removeTask);
+            return true;
+        }
+        try {
+            table.writeLock();
+            try {
+                List<String> oldNames = new ArrayList<>();
+                List<String> newNames = new ArrayList<>();
+                for (InsertOverwriteTask task : group.values()) {
+                    Preconditions.checkState(task.isRecoveryForceDrop() == first.isRecoveryForceDrop());
+                    for (Entry<Long, Long> pair : task.getRecoveryPartitionPairs().entrySet()) {
+                        Partition replacement = table.getPartition(pair.getValue());
+                        Preconditions.checkState(replacement != null,
+                                "committed overwrite replacement is missing: %s", pair.getValue());
+                        if (table.getTempPartitions().getPartition(pair.getValue()) == null) {
+                            // The swap was journaled before the task DROP. Its ID survives renaming.
+                            continue;
+                        }
+                        Partition original = table.getPartition(pair.getKey());
+                        if (original != null) {
+                            oldNames.add(original.getName());
+                        }
+                        // A concurrent DROP can remove the original ID. Do not replace a new
+                        // partition with the same name: the range conflict check must decide.
+                        newNames.add(replacement.getName());
+                    }
+                }
+                // COMMITTED is sufficient, as on the normal publish-timeout path. The publish
+                // daemon continues by partition ID after the temporary partition becomes formal.
+                InsertOverwriteUtil.replacePartition(table, oldNames, newNames, first.isRecoveryForceDrop());
+            } finally {
+                table.writeUnlock();
+            }
+            group.keySet().forEach(this::removeTask);
+        } catch (Exception e) {
+            LOG.warn("retain committed overwrite tasks for txn {} on table {} for recovery",
+                    first.getRecoveryTxnId(), first.getTableId(), e);
+            group.keySet().forEach(this::cancelTask);
+        }
+        return true;
     }
 
     /**
@@ -321,9 +467,10 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
 
     // cancel it. should try to remove them after.
     private void cancelTask(long taskId) {
-        if (tasks.containsKey(taskId)) {
-            LOG.info("cancel insert overwrite task: {}", tasks.get(taskId));
-            tasks.get(taskId).setCancel(true);
+        InsertOverwriteTask task = tasks.get(taskId);
+        if (task != null) {
+            LOG.info("cancel insert overwrite task: {}", task);
+            task.setCancel(true);
             Env.getCurrentEnv().getEditLog()
                     .logInsertOverwrite(new InsertOverwriteLog(taskId, null, InsertOverwriteOpType.CANCEL));
         }
@@ -331,9 +478,10 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
 
     // task and partitions has been removed. it's safe to remove task.
     private void removeTask(long taskId) {
-        if (tasks.containsKey(taskId)) {
-            LOG.info("remove insert overwrite task: {}", tasks.get(taskId));
-            tasks.remove(taskId);
+        InsertOverwriteTask task = tasks.remove(taskId);
+        if (task != null) {
+            unindexRecoveryTask(taskId, task);
+            LOG.info("remove insert overwrite task: {}", task);
             Env.getCurrentEnv().getEditLog()
                     .logInsertOverwrite(new InsertOverwriteLog(taskId, null, InsertOverwriteOpType.DROP));
         }
@@ -345,8 +493,7 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
      * @param taskId
      * @return if success
      */
-    private boolean rollback(long taskId) {
-        InsertOverwriteTask task = tasks.get(taskId);
+    private boolean rollback(InsertOverwriteTask task) {
         OlapTable olapTable;
         try {
             olapTable = task.getTable();
@@ -427,9 +574,13 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         switch (insertOverwriteLog.getOpType()) {
             case ADD:
                 tasks.put(insertOverwriteLog.getTaskId(), insertOverwriteLog.getTask());
+                indexRecoveryTask(insertOverwriteLog.getTaskId(), insertOverwriteLog.getTask());
                 break;
             case DROP:
-                tasks.remove(insertOverwriteLog.getTaskId());
+                InsertOverwriteTask removed = tasks.remove(insertOverwriteLog.getTaskId());
+                if (removed != null) {
+                    unindexRecoveryTask(insertOverwriteLog.getTaskId(), removed);
+                }
                 break;
             case CANCEL:
                 InsertOverwriteTask task = tasks.get(insertOverwriteLog.getTaskId());
@@ -442,6 +593,36 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         }
     }
 
+    private void indexRecoveryTask(long taskId, InsertOverwriteTask task) {
+        if (task.getRecoveryPartitionPairs() != null) {
+            recoveryTasks.computeIfAbsent(task.getRecoveryTxnId(), id -> Maps.newConcurrentMap()).put(taskId, task);
+        }
+    }
+
+    private void unindexRecoveryTask(long taskId, InsertOverwriteTask task) {
+        if (task.getRecoveryPartitionPairs() != null) {
+            recoveryTasks.computeIfPresent(task.getRecoveryTxnId(), (id, group) -> {
+                group.remove(taskId);
+                return group.isEmpty() ? null : group;
+            });
+        }
+    }
+
+    // Called when applying the durable COMMIT record, both on the master and on replay.
+    // The checkpoint retains this decision even after transaction history has been removed.
+    // Do not take a task lock here: commit already holds catalog/transaction locks.
+    public void markCommittedTasks(long txnId) {
+        Map<Long, InsertOverwriteTask> group = recoveryTasks.get(txnId);
+        if (group != null) {
+            group.values().forEach(InsertOverwriteTask::setRecoveryCommitted);
+        }
+    }
+
+    @Override
+    public void gsonPostProcess() throws IOException {
+        tasks.forEach(this::indexRecoveryTask);
+    }
+
     /**
      * Regularly drop partitions that have failed dropped
      */
@@ -451,11 +632,8 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         LOG.info("start clean insert overwrite temp partitions");
         HashMap<Long, InsertOverwriteTask> copyTasks = Maps.newHashMap(tasks);
         for (Entry<Long, InsertOverwriteTask> entry : copyTasks.entrySet()) {
-            if (entry.getValue().isCancel()) {
-                boolean rollback = rollback(entry.getKey());
-                if (rollback) {
-                    removeTask(entry.getKey());
-                }
+            if (entry.getValue().isCancel() && !creatingTasks.contains(entry.getKey())) {
+                taskFail(entry.getKey());
             }
         }
     }

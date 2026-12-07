@@ -38,7 +38,12 @@ Status OlapTabletFinder::find_tablets(RuntimeState* state, Block* block, int row
                                       std::vector<VOlapTablePartition*>& partitions,
                                       std::vector<uint32_t>& tablet_index, std::vector<bool>& skip,
                                       std::vector<uint32_t>* miss_rows) {
+    // A valid partition key can accompany a rejected NOT NULL value in another column.
+    // Such a row must not enter the missing-row buffer or be counted as another rejection.
     for (int index = 0; index < rows; index++) {
+        if (skip[index]) {
+            continue;
+        }
         _vpartition->find_partition(block, index, partitions[index]);
     }
 
@@ -46,6 +51,9 @@ Status OlapTabletFinder::find_tablets(RuntimeState* state, Block* block, int row
     qualified_rows.reserve(rows);
 
     for (int row_index = 0; row_index < rows; row_index++) {
+        if (skip[row_index]) {
+            continue;
+        }
         if (partitions[row_index] == nullptr) [[unlikely]] {
             if (miss_rows != nullptr) {          // auto partition table
                 miss_rows->push_back(row_index); // already reserve memory outside

@@ -2123,8 +2123,11 @@ public class Config extends ConfigBase {
     // file-local one and fetch the wrong rows. The lance connector keeps its own copy of this number.
     public static final int LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION = 20;
 
+    // All senders must agree whether a returned formal partition needs an overwrite replacement.
+    public static final int AUTO_PARTITION_OVERWRITE_ROUTING_MIN_BE_EXEC_VERSION = 21;
+
     @ConfField(mutable = false)
-    public static int max_be_exec_version = LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = AUTO_PARTITION_OVERWRITE_ROUTING_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.

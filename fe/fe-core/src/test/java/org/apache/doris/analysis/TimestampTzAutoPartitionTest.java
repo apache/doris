@@ -26,6 +26,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionKey;
+import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -102,6 +103,13 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
             rows.add(List.of(new TNullableStringLiteral().setValue(value)));
         }
         request.setPartitionValues(rows);
+        if (table.getPartitionInfo().getType() == PartitionType.RANGE) {
+            request.setOriginalPartitionValues(rows);
+        }
+        return request(request);
+    }
+
+    private TCreatePartitionResult request(TCreatePartitionRequest request) throws Exception {
         TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(request);
         Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
         return result;
@@ -652,7 +660,8 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
                 + "VALUES [('2024-01-04 08:00:00.123456+00:00'), "
                 + "('2024-01-04 16:00:00.123456+00:00')))");
         long originalId = table.getPartition("middle").getId();
-        TCreatePartitionResult result = request(table, "2024-01-04 00:00:00+00:00");
+        TCreatePartitionResult result = request(rangeRequest(table, "2024-01-04 00:00:00+00:00",
+                "2024-01-04 00:00:00+00:00", "2024-01-04 12:00:00+00:00", "2024-01-04 20:00:00+00:00"));
         Assertions.assertEquals(3, table.getPartitionNum());
         Assertions.assertEquals(3, result.getPartitionsSize());
         Assertions.assertEquals(originalId, table.getPartition("middle").getId());
@@ -665,7 +674,8 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
                 ranges.get(2).upperEndpoint().getKeys().get(0).getStringValue());
         Assertions.assertTrue(table.getPartitions().stream()
                 .allMatch(partition -> partition.getName().length() <= 50));
-        TCreatePartitionResult repeat = request(table, "2024-01-04 08:00:00+08:00");
+        TCreatePartitionResult repeat = request(rangeRequest(table, "2024-01-04 08:00:00+08:00",
+                "2024-01-04 00:00:00+00:00", "2024-01-04 12:00:00+00:00", "2024-01-04 20:00:00+00:00"));
         Assertions.assertEquals(3, table.getPartitionNum());
         Assertions.assertEquals(3, repeat.getPartitionsSize());
     }
@@ -678,7 +688,8 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         alterTableSync("ALTER TABLE tz_auto.range_temp_name ADD TEMPORARY PARTITION " + gapName
                 + " VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-04 08:00:00+00:00'))");
         long temporaryId = table.getPartition(gapName, true).getId();
-        TCreatePartitionResult result = request(table, "2024-01-04 00:00:00+00:00");
+        TCreatePartitionResult result = request(rangeRequest(table, "2024-01-04 00:00:00+00:00",
+                "2024-01-04 00:00:00+00:00", "2024-01-04 12:00:00+00:00", "2024-01-04 20:00:00+00:00"));
         Assertions.assertEquals(3, table.getPartitionNum());
         Assertions.assertEquals(3, result.getPartitionsSize());
         Assertions.assertTrue(result.getPartitions().stream().noneMatch(p -> p.getId() == temporaryId));
@@ -828,7 +839,7 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         }
         PartitionExprUtil.planAutomaticPartitions(table, values, info);
         Mockito.verify(info, Mockito.times(1)).getIdToItem(false);
-        // Old and upgraded writers can supply different bucket starts in consecutive requests.
+        // Requests can contain distinct original instants within the same UTC bucket.
         request(table, "2024-01-01 00:00:00+00:00", "2024-01-01 08:00:00+00:00");
         List<Range<PartitionKey>> ranges = ranges(table);
         Assertions.assertEquals(2, ranges.size());
@@ -843,13 +854,11 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         int originalLimit = Config.max_auto_partition_num;
         try (MockedStatic<AutoBucketCalculator> calculator = Mockito.mockStatic(AutoBucketCalculator.class)) {
             Config.max_auto_partition_num = 2;
-            TCreatePartitionRequest request = new TCreatePartitionRequest();
-            request.setDbId(Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto").getId());
-            request.setTableId(table.getId());
-            request.setPartitionValues(List.of(List.of(new TNullableStringLiteral()
-                    .setValue("2024-01-04 00:00:00+00:00"))));
+            TCreatePartitionRequest request = rangeRequest(table, "2024-01-04 00:00:00+00:00",
+                    "2024-01-04 00:00:00+00:00", "2024-01-04 20:00:00+00:00");
             TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(request);
             Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("max_auto_partition_num"));
             Assertions.assertEquals(1, table.getPartitionNum());
             calculator.verifyNoInteractions();
         } finally {

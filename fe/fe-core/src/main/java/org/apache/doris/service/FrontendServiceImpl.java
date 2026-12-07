@@ -4866,6 +4866,15 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         PartitionExprUtil.AutoPartitionPlan partitionPlan;
         try {
+            if (!request.isSetOriginalPartitionValues() && partitionInfo.getType() == PartitionType.RANGE
+                    && partitionInfo.getPartitionColumns().get(0).getType().isTimeStampTz()
+                    && "date_trunc".equals(PartitionExprUtil.getFunctionIntervalInfo(
+                            partitionInfo.getPartitionExprs(), partitionInfo.getType()).fnName)) {
+                // A legacy remote writer routes by its session-local floor. A gap that contains
+                // that floor can exclude the original instant, so it cannot consume split ranges.
+                throw new AnalysisException("TIMESTAMPTZ date_trunc automatic partition creation requires "
+                        + "original partition values from an upgraded backend");
+            }
             partitionPlan = PartitionExprUtil.planAutomaticPartitions(olapTable, partitionValues, partitionInfo,
                     request.getOriginalPartitionValues());
         } catch (AnalysisException ex) {
@@ -5231,7 +5240,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         InsertOverwriteManager overwriteManager = Env.getCurrentEnv().getInsertOverwriteManager();
         ReentrantLock taskLock = overwriteManager.getLock(taskGroupId);
-        if (taskLock == null) {
+        ReentrantLock creationLock = overwriteManager.getCreationLock(taskGroupId);
+        if (taskLock == null || creationLock == null) {
             errorStatus.setErrorMsgs(Lists
                     .newArrayList(new String("cannot find task group " + taskGroupId + ", maybe already failed.")));
             result.setStatus(errorStatus);
@@ -5244,6 +5254,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         ArrayList<Long> newPartitionIds = new ArrayList<>(); // requested temp partition ids. for [7 8]
         boolean needReplace = false;
         List<PartitionResultSnapshot> partitionSnapshots = new ArrayList<>();
+        // Serialize creators independently of task retirement. Cancellation never waits
+        // for this lock or for the Catalog's tablet-creation acknowledgement.
+        creationLock.lock();
         try {
             taskLock.lock();
             // double check lock. maybe taskLock is not null, but has been removed from the Map. means the task failed.
@@ -5278,11 +5291,25 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
                 // names for [7 8]
                 List<String> newTempNames = InsertOverwriteUtil
-                        .generateTempPartitionNames(pendingPartitionNames);
+                        .generateTempPartitionNames(taskGroupId, pendingPartitionIds);
                 // a task means one time insert overwrite
                 long taskId = overwriteManager.registerTask(dbId, tableId, newTempNames);
                 overwriteManager.registerTaskInGroup(taskGroupId, taskId);
-                InsertOverwriteUtil.addTempPartitions(olapTable, pendingPartitionNames, newTempNames);
+                overwriteManager.startPartitionCreation(taskId);
+                taskLock.unlock();
+                try {
+                    InsertOverwriteUtil.addTempPartitions(olapTable, pendingPartitionNames, newTempNames);
+                } finally {
+                    taskLock.lock();
+                    overwriteManager.finishPartitionCreation(taskId);
+                }
+                // A timeout can retire the group while the Catalog is blocked. The creator
+                // cleans late temporary partitions before returning the retired-group error.
+                if (overwriteManager.getLock(taskGroupId) == null) {
+                    result.setStatus(new TStatus(TStatusCode.RUNTIME_ERROR).setErrorMsgs(Lists.newArrayList(
+                            "cannot find task group " + taskGroupId + ", maybe already failed.")));
+                    return result;
+                }
                 // now temp partitions are bumped up and use new names. we get their ids and record them.
                 for (String newPartName : newTempNames) {
                     newPartitionIds.add(olapTable.getPartition(newPartName).getId()); // put [7 8]
@@ -5319,6 +5346,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return result;
         } finally {
             taskLock.unlock();
+            creationLock.unlock();
         }
 
         if (LOG.isDebugEnabled()) {

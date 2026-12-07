@@ -28,6 +28,7 @@
 #include <memory>
 #include <vector>
 
+#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
@@ -94,6 +95,8 @@ std::unique_ptr<VRowDistributionHarness> _build_vrow_distribution_harness(
         TTupleId tablet_sink_tuple_id, int64_t txn_id,
         CreatePartitionCallback create_partition_callback = &_noop_create_partition_callback,
         void* caller = nullptr) {
+    // RuntimeState's test constructor assigns the version without setting the Thrift isset bit.
+    ctx.state._query_options.__set_be_exec_version(ctx.state._query_options.be_exec_version);
     auto h = std::make_unique<VRowDistributionHarness>();
 
     h->schema = std::make_shared<OlapTableSchemaParam>();
@@ -849,10 +852,22 @@ TEST(VRowDistributionTest, AutoPartitionMissingValuesBatchingDedupAndCreateParti
     doris::DebugPoints::instance()->clear();
 }
 
-TEST(VRowDistributionTest, LegacyCreateResponseKeepsOverwriteRowsInFormalPartition) {
-    for (bool classified : {false, true}) {
+TEST(VRowDistributionTest, OverwriteSendersUseTheSourcePlanVersion) {
+    struct Case {
+        int version;
+        bool classified;
+        bool must_replace;
+        int64_t expected_target;
+    };
+    for (const auto& test_case :
+         std::vector<Case> {{SUPPORT_AUTO_PARTITION_OVERWRITE_ROUTING_VERSION - 1, false, false, 3},
+                            {SUPPORT_AUTO_PARTITION_OVERWRITE_ROUTING_VERSION - 1, true, true, 3},
+                            {SUPPORT_AUTO_PARTITION_OVERWRITE_ROUTING_VERSION, false, false, 3},
+                            {SUPPORT_AUTO_PARTITION_OVERWRITE_ROUTING_VERSION, true, false, 3},
+                            {SUPPORT_AUTO_PARTITION_OVERWRITE_ROUTING_VERSION, true, true, 13}}) {
         OperatorContext ctx;
         ctx.state._query_options.__set_enable_auto_create_when_overwrite(true);
+        ctx.state._query_options.__set_be_exec_version(test_case.version);
         TOlapTableSchemaParam schema;
         TTupleId tuple_id = 0;
         int64_t index_id = 0;
@@ -879,10 +894,11 @@ TEST(VRowDistributionTest, LegacyCreateResponseKeepsOverwriteRowsInFormalPartiti
                     EXPECT_EQ(request->overwrite_group_id, 123);
                     result->status.__set_status_code(TStatusCode::OK);
                     result->__set_partitions({formal});
-                    if (classified) {
+                    if (test_case.classified) {
                         result->__set_partition_ids_to_replace(
-                                {}); // New FE: created by this group.
-                    }                // Absent field: preserve the old FE's direct-write decision.
+                                test_case.must_replace ? std::vector<int64_t> {formal.id}
+                                                       : std::vector<int64_t> {});
+                    }
                 };
         std::function<void(TReplacePartitionRequest*, TReplacePartitionResult*)> replace =
                 [&](TReplacePartitionRequest*, TReplacePartitionResult* result) {
@@ -894,7 +910,7 @@ TEST(VRowDistributionTest, LegacyCreateResponseKeepsOverwriteRowsInFormalPartiti
                 "VRowDistribution.automatic_create_partition.inject_result", create);
         DebugPoints::instance()->add_with_callback(
                 "VRowDistribution.replace_overwriting_partition.inject_result", replace);
-        // Both senders must retain the formal target used by an old BE in the same statement.
+        // Both senders use one source-plan version, even when the destination FE is newer.
         for (int sender = 0; sender < 2; ++sender) {
             auto h = _build_vrow_distribution_harness(
                     ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1);
@@ -916,10 +932,10 @@ TEST(VRowDistributionTest, LegacyCreateResponseKeepsOverwriteRowsInFormalPartiti
                                     .ok());
                 ASSERT_EQ(rows.size(), 1);
                 ASSERT_EQ(rows[0].partition_ids.size(), 1);
-                EXPECT_EQ(rows[0].partition_ids[0], formal.id);
+                EXPECT_EQ(rows[0].partition_ids[0], test_case.expected_target);
             }
         }
-        EXPECT_EQ(replacements, 0);
+        EXPECT_EQ(replacements, test_case.expected_target == temporary.id ? 2 : 0);
     }
 }
 
@@ -1031,6 +1047,7 @@ TEST(VRowDistributionTest, ReusedPartitionsStillRequireOverwriteReplacement) {
     VOlapTablePartition* partition = nullptr;
     EXPECT_TRUE(h->vpartition->find_partition(&block, 0, partition));
     h->row_distribution._partitions = {partition};
+    h->block_convertor->_filter_map.assign(1, 0);
     int replacements = 0;
     std::function<void(TReplacePartitionRequest*, TReplacePartitionResult*)> replace =
             [&](TReplacePartitionRequest* request, TReplacePartitionResult* result) {
@@ -1053,6 +1070,139 @@ TEST(VRowDistributionTest, ReusedPartitionsStillRequireOverwriteReplacement) {
     EXPECT_FALSE(h->row_distribution._overwrite_target_partition_ids.contains(original.id));
     DebugPoints::instance()->clear();
     test::set_config(config::enable_debug_points, false);
+}
+
+// The partition key is valid; only the non-partition NOT NULL value rejects row zero.
+static std::unique_ptr<VRowDistributionHarness> build_rejected_row_harness(OperatorContext& ctx,
+                                                                           bool overwrite,
+                                                                           bool missing) {
+    TDescriptorTableBuilder builder;
+    TTupleDescriptorBuilder tuple;
+    for (int i = 1; i <= 2; ++i) {
+        tuple.add_slot(TSlotDescriptorBuilder()
+                               .type(TYPE_INT)
+                               .nullable(false)
+                               .column_name("c" + std::to_string(i))
+                               .column_pos(i)
+                               .build());
+    }
+    tuple.build(&builder);
+    auto descriptors = builder.desc_tbl();
+    DescriptorTbl* desc_tbl = nullptr;
+    EXPECT_TRUE(DescriptorTbl::create(ctx.state.obj_pool(), descriptors, &desc_tbl).ok());
+    ctx.state.set_desc_tbl(desc_tbl);
+    TOlapTableSchemaParam schema;
+    schema.db_id = 1;
+    schema.table_id = 2;
+    schema.version = 0;
+    schema.slot_descs = descriptors.slotDescriptors;
+    schema.tuple_desc = descriptors.tupleDescriptors[0];
+    TOlapTableIndexSchema index;
+    index.id = 10;
+    index.columns = {"c1", "c2"};
+    index.schema_hash = 123;
+    schema.indexes = {index};
+    auto partition = sink_test_utils::build_auto_partition_param(index.id, schema.tuple_desc.id,
+                                                                 schema.slot_descs[0].id);
+    partition.__set_enable_auto_detect_overwrite(overwrite);
+    partition.__set_overwrite_group_id(123);
+    if (missing) {
+        partition.partitions.clear();
+    }
+    ctx.state._query_options.__set_enable_auto_create_when_overwrite(true);
+    return _build_vrow_distribution_harness(ctx, schema, partition,
+                                            sink_test_utils::build_location_param(),
+                                            schema.tuple_desc.id, 1);
+}
+
+static Block rejected_non_partition_value_block() {
+    auto input = ColumnHelper::create_block<DataTypeInt32>({1, 25}, {0, 20});
+    auto nulls = ColumnUInt8::create();
+    nulls->get_data().assign({1, 0});
+    auto& value = input.get_by_position(1);
+    value.column = ColumnNullable::create(value.column, std::move(nulls));
+    value.type = make_nullable(value.type);
+    return input;
+}
+
+TEST(VRowDistributionTest, RejectedRowsNeverRequestMissingPartitions) {
+    for (bool overwrite : {false, true}) {
+        OperatorContext ctx;
+        auto h = build_rejected_row_harness(ctx, overwrite, true);
+        auto input = rejected_non_partition_value_block();
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        ASSERT_TRUE(
+                h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+        EXPECT_EQ(h->block_convertor->num_filtered_rows(), 1);
+        EXPECT_EQ(h->row_distribution._batching_rows, 1);
+        ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
+        EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value, "25");
+        auto buffered = h->row_distribution._batching_block->to_block();
+        EXPECT_EQ(buffered.get_by_position(0).column->get_int(0), 25);
+        EXPECT_EQ(count, 1);
+    }
+}
+
+TEST(VRowDistributionTest, RejectedRowsNeverReplacePartitionsOnFirstPassOrReplay) {
+    test::set_config(config::enable_debug_points, true);
+    Defer cleanup([] {
+        DebugPoints::instance()->clear();
+        test::set_config(config::enable_debug_points, false);
+    });
+    for (bool replay : {false, true}) {
+        OperatorContext ctx;
+        auto h = build_rejected_row_harness(ctx, true, false);
+        h->row_distribution._deal_batched = replay;
+        std::vector<int64_t> requested;
+        auto formal = sink_test_utils::build_partition_param(10).partitions;
+        std::function<void(TReplacePartitionRequest*, TReplacePartitionResult*)> replace =
+                [&](TReplacePartitionRequest* request, TReplacePartitionResult* result) {
+                    requested = request->partition_ids;
+                    result->status.__set_status_code(TStatusCode::OK);
+                    for (auto id : requested) {
+                        auto temp = formal[id - 1];
+                        temp.id += 10;
+                        result->partitions.push_back(temp);
+                    }
+                };
+        DebugPoints::instance()->add_with_callback(
+                "VRowDistribution.replace_overwriting_partition.inject_result", replace);
+        auto input = rejected_non_partition_value_block();
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        ASSERT_TRUE(
+                h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+        EXPECT_EQ(requested, (std::vector<int64_t> {2}));
+        ASSERT_EQ(rows.size(), 1);
+        ASSERT_EQ(rows[0].row_ids.size(), 1);
+        EXPECT_EQ(rows[0].row_ids[0], 1);
+        EXPECT_EQ(rows[0].partition_ids[0], 12);
+        DebugPoints::instance()->clear();
+    }
+}
+
+TEST(VRowDistributionTest, AllRejectedRowsDoNotRequireAnOverwritePartition) {
+    for (bool replay : {false, true}) {
+        OperatorContext ctx;
+        auto h = build_rejected_row_harness(ctx, true, true);
+        h->row_distribution._deal_batched = replay;
+        auto input = rejected_non_partition_value_block();
+        input.set_num_rows(1);
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        ASSERT_TRUE(
+                h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
+        EXPECT_EQ(h->row_distribution._batching_rows, 0);
+        EXPECT_EQ(h->tablet_finder->num_filtered_rows(), 0);
+        EXPECT_EQ(h->block_convertor->num_filtered_rows(), 1);
+        EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
+        ASSERT_EQ(rows.size(), 1);
+        EXPECT_TRUE(rows[0].row_ids.empty());
+    }
 }
 
 TEST(VRowDistributionTest, LearnedFormalPartitionsAreReplacedOnReplayAndLaterBatches) {

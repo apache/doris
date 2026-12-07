@@ -49,6 +49,7 @@ public:
     OlapTabletFinder(VOlapTablePartitionParam* vpartition, FindTabletMode mode)
             : _vpartition(vpartition), _find_tablet_mode(mode), _filter_bitmap(1024) {};
 
+    // skip is an input/output mask: already rejected rows must not be routed or counted again.
     Status find_tablets(RuntimeState* state, Block* block, int rows,
                         std::vector<VOlapTablePartition*>& partitions,
                         std::vector<uint32_t>& tablet_index, std::vector<bool>& skip,

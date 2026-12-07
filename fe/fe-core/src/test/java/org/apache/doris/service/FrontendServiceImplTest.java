@@ -759,6 +759,34 @@ public class FrontendServiceImplTest extends TestWithFeService {
         }
     }
 
+    @Test
+    public void testTimestampTzCreateRejectsLegacyFloorBeforeCreatingGap() throws Exception {
+        createTable("CREATE TABLE test.partition_timestamptz_legacy_writer (id INT, ts TIMESTAMPTZ NOT NULL) "
+                + "DUPLICATE KEY(id) AUTO PARTITION BY RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION p_existing VALUES [('2024-01-04 00:00:00+00:00'), "
+                + "('2024-01-05 00:00:00+00:00'))) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_timestamptz_legacy_writer");
+        long existingId = table.getPartition("p_existing").getId();
+        // Shanghai's day floor for 2024-01-04 01:00 UTC precedes the existing UTC partition.
+        TCreatePartitionRequest request = createPartitionRequest(db, table, "2024-01-03 16:00:00+00:00");
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+        TCreatePartitionResult legacy = impl.createPartition(request);
+        Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, legacy.getStatus().getStatusCode());
+        Assertions.assertTrue(legacy.getStatus().getErrorMsgs().get(0).contains("original partition values"));
+        Assertions.assertEquals(1, table.getPartitionNum());
+        Assertions.assertEquals(existingId, table.getPartition("p_existing").getId());
+
+        request.setOriginalPartitionValues(
+                createPartitionRequest(db, table, "2024-01-04 01:00:00+00:00").getPartitionValues());
+        TCreatePartitionResult upgraded = impl.createPartition(request);
+        Assertions.assertEquals(TStatusCode.OK, upgraded.getStatus().getStatusCode());
+        Assertions.assertEquals(1, upgraded.getPartitionsSize());
+        Assertions.assertEquals(existingId, upgraded.getPartitions().get(0).getId());
+        Assertions.assertEquals(1, table.getPartitionNum());
+    }
+
     private static TCreatePartitionRequest createPartitionRequest(Database db, OlapTable table, String... values) {
         List<List<TNullableStringLiteral>> partitionValues = new ArrayList<>();
         for (String value : values) {

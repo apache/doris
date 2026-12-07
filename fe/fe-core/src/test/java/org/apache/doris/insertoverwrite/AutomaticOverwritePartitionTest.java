@@ -220,6 +220,52 @@ class AutomaticOverwritePartitionTest extends TestWithFeService {
     }
 
     @Test
+    void failureRetiresGroupWhileReplacementCreationIsBlocked() throws Exception {
+        OlapTable table = create("cancel_during_replacement");
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long group = manager.registerTaskGroup(table.getId());
+        long existing = table.getPartition("p20240101000000").getId();
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch finishCreation = new CountDownLatch(1);
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            creating.countDown();
+            Assertions.assertTrue(finishCreation.await(30, TimeUnit.SECONDS));
+            return invocation.callRealMethod();
+        }).when(env).addPartitionLike(Mockito.any(), Mockito.eq(table.getName()), Mockito.any());
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            Future<TReplacePartitionResult> creation = workers.submit(() -> {
+                try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+                    mocked.when(Env::getCurrentEnv).thenReturn(env);
+                    return new FrontendServiceImpl(ExecuteEnv.getInstance()).replacePartition(
+                            new TReplacePartitionRequest().setDbId(table.getDatabase().getId())
+                                    .setTableId(table.getId()).setOverwriteGroupId(group)
+                                    .setPartitionIds(List.of(existing)));
+                }
+            });
+            Assertions.assertTrue(creating.await(30, TimeUnit.SECONDS));
+            Future<?> failure = workers.submit(() -> manager.taskGroupFail(group));
+            Assertions.assertDoesNotThrow(() -> failure.get(5, TimeUnit.SECONDS));
+            Assertions.assertNull(manager.getLock(group));
+            Assertions.assertFalse(creation.isDone());
+            finishCreation.countDown();
+            TReplacePartitionResult result = creation.get(30, TimeUnit.SECONDS);
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode(), result.toString());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("cannot find task group"));
+            Assertions.assertTrue(table.getTempPartitions().isEmpty());
+            Assertions.assertEquals(existing, table.getPartition("p20240101000000").getId());
+        } finally {
+            finishCreation.countDown();
+            workers.shutdown();
+            Assertions.assertTrue(workers.awaitTermination(30, TimeUnit.SECONDS));
+            if (manager.getLock(group) != null) {
+                manager.taskGroupFail(group);
+            }
+        }
+    }
+
+    @Test
     void takeoverDiscardsCheckpointedGroupsWithoutRuntimeOwnership() {
         InsertOverwriteManager manager = new InsertOverwriteManager();
         long group = manager.registerTaskGroup(1);

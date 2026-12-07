@@ -26,7 +26,9 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <tuple>
 
+#include "agent/be_exec_version_manager.h"
 #include "common/cast_set.h"
 #include "common/logging.h"
 #include "common/status.h"
@@ -65,6 +67,13 @@ Status VRowDistribution::_save_missing_values(
     const auto utc = cctz::utc_time_zone();
     auto original_format = DataTypeSerDe::get_default_format_options();
     original_format.timezone = &utc;
+    const ColumnWithTypeAndName* original = nullptr;
+    ColumnPtr original_column;
+    bool original_is_const = false;
+    if (_is_timestamptz_auto_range) {
+        original = &block->get_by_position(_vpartition->get_partition_keys()[0]);
+        std::tie(original_column, original_is_const) = unpack_if_const(original->column);
+    }
     for (int row = 0; row < col_strs[0].size(); ++row) {
         cur_row_values.clear();
         for (int col = 0; col < col_size; ++col) {
@@ -87,11 +96,10 @@ Status VRowDistribution::_save_missing_values(
             // Different rows in one bucket can need different gaps. Keep each original key
             // together with its legacy floor so an old Master can still process the request.
             original_values = cur_row_values;
-            const auto& original = block->get_by_position(_vpartition->get_partition_keys()[0]);
-            const auto& [column, is_const] = unpack_if_const(original.column);
             if (!original_values[0].is_null) {
-                original_values[0].__set_value(original.type->to_string(
-                        *column, index_check_const(filter[row], is_const), original_format));
+                original_values[0].__set_value(original->type->to_string(
+                        *original_column, index_check_const(filter[row], original_is_const),
+                        original_format));
             }
             dedup_values = &original_values;
         }
@@ -186,12 +194,16 @@ Status VRowDistribution::automatic_create_partition() {
     VLOG_NOTICE << "automatic partition rpc end response " << result;
     if (result.status.status_code == TStatusCode::OK) {
         if (_vpartition->is_auto_detect_overwrite()) {
+            const bool legacy_plan =
+                    _state->be_exec_version() < SUPPORT_AUTO_PARTITION_OVERWRITE_ROUTING_VERSION;
             const std::set<int64_t> to_replace(result.partition_ids_to_replace.begin(),
                                                result.partition_ids_to_replace.end());
             for (const auto& part : result.partitions) {
-                // Old Masters return no classification: keep the formal target an old BE
-                // uses in the same statement. New Masters exempt only group-owned partitions.
-                if (!result.__isset.partition_ids_to_replace || !to_replace.contains(part.id)) {
+                // An old source FE can schedule mixed BEs against a new remote Master. Its
+                // plan version makes all senders retain the formal target used by old BEs.
+                // With a new plan, only an old Master or a group-owned partition skips replacement.
+                if (legacy_plan || !result.__isset.partition_ids_to_replace ||
+                    !to_replace.contains(part.id)) {
                     _overwrite_target_partition_ids.insert(part.id);
                 }
             }
@@ -240,7 +252,12 @@ Status VRowDistribution::_replace_overwriting_partition() {
 
     // only request for partitions not recorded for replacement
     std::set<int64_t> id_deduper;
-    for (const auto* part : _partitions) {
+    for (size_t row = 0; row < _partitions.size(); ++row) {
+        // A rejected row must not replace an existing partition, even on buffered replay.
+        if (_block_convertor->filter_map()[row]) {
+            continue;
+        }
+        const auto* part = _partitions[row];
         if (part != nullptr) {
             if (_overwrite_target_partition_ids.contains(part->id)) {
                 // A temporary replacement or a formal partition created by this group.
@@ -700,7 +717,9 @@ Status VRowDistribution::generate_rows_distribution(
 void VRowDistribution::_reset_find_tablets(int64_t rows) {
     _tablet_finder->filter_bitmap().Reset(rows);
     _partitions.assign(rows, nullptr);
-    _skip.assign(rows, false);
+    // Rejected rows must not select partitions, request creation, or affect finder counters.
+    const auto* rejected = _block_convertor->filter_map();
+    _skip.assign(rejected, rejected + rows);
     _tablet_indexes.assign(rows, 0);
 }
 
