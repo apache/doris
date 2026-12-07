@@ -346,6 +346,7 @@ TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
         auto res = RowsetFactory::create_rowset_writer(*s_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
         // for segment "i", row "rid"
         // k1 := rid*10 + i
@@ -380,7 +381,7 @@ TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         size_t total_cardinality1 = 0;
@@ -448,6 +449,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
         auto res = RowsetFactory::create_rowset_writer(*s_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -595,7 +597,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
             segid++;
         }
         // these 8 segments should be compacted to 1 segment finally
@@ -632,7 +634,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
             segid++;
             total_written_rows += rows_per_segment;
         }
@@ -678,6 +680,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_OoOoO) {
         auto res = RowsetFactory::create_rowset_writer(*s_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -822,7 +825,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_OoOoO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
             segid++;
             total_written_rows += rows_per_segment;
         }
@@ -867,6 +870,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
         auto res = RowsetFactory::create_rowset_writer(*s_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
         // for segment "i", row "rid"
         // k1 := rid*10 + i
@@ -895,7 +899,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         EXPECT_EQ(num_segments / 2 + num_segments % 2, delete_bitmap->delete_bitmap.size());

@@ -347,7 +347,7 @@ protected:
         return tablet_schema;
     }
 
-    // `wait_for_segcompaction` sleeps between flushes so the async worker gets to start:
+    // `wait_for_segcompaction` lets the async worker finish before the next flush:
     // BetaRowsetWriter::_close_file_writers cancels a task that has not started yet, which would
     // leave a rowset uncompacted for timing reasons rather than for the reason under test.
     void write_variant_rowset(int64_t id, const TabletSchemaSPtr& tablet_schema,
@@ -357,6 +357,7 @@ protected:
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         ASSERT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
 
         const bool with_variant =
                 tablet_schema->column(1).type() == FieldType::OLAP_FIELD_TYPE_VARIANT;
@@ -384,7 +385,7 @@ protected:
             ASSERT_TRUE(add_block_with_columns(rowset_writer.get(), &block, &columns).ok());
             ASSERT_TRUE(rowset_writer->flush().ok());
             if (wait_for_segcompaction) {
-                sleep(1);
+                ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
             }
         }
         ASSERT_EQ(Status::OK(), rowset_writer->build(*rowset));
@@ -518,6 +519,7 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -539,7 +541,7 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
@@ -644,6 +646,7 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -739,7 +742,7 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
         num_segments = 1;
         rows_per_segment = 6400;
@@ -758,7 +761,7 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
@@ -800,6 +803,7 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -895,7 +899,7 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
@@ -932,6 +936,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         uint32_t k1 = 0;
@@ -963,7 +968,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         // segment#1
         k1 = k2 = 2;
         k3 = 1;
@@ -987,7 +992,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#2
         k1 = k2 = 3;
@@ -1012,7 +1017,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#3
         k1 = k2 = 4;
@@ -1037,7 +1042,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#4
         k1 = k2 = 25;
@@ -1050,7 +1055,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#5
         k1 = k2 = 26;
@@ -1063,7 +1068,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
         std::vector<std::string> ls;
@@ -1204,6 +1209,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         uint32_t k1 = 0;
@@ -1236,7 +1242,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         // segment#1
         k1 = k2 = 2;
         k3 = 1;
@@ -1260,7 +1266,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#2
         k1 = k2 = 3;
@@ -1285,7 +1291,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#3
         k1 = k2 = 4;
@@ -1310,7 +1316,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#4
         k1 = k2 = 25;
@@ -1323,7 +1329,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#5
         k1 = k2 = 26;
@@ -1336,7 +1342,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
         std::vector<std::string> ls;
