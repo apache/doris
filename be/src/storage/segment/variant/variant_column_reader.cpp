@@ -34,6 +34,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_jsonb.h"
@@ -45,6 +46,7 @@
 #include "storage/segment/column_meta_accessor.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
+#include "storage/segment/encoding_info.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/variant/binary_column_extract_iterator.h"
 #include "storage/segment/variant/binary_column_reader.h"
@@ -257,10 +259,14 @@ Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& p
     // Descendants hash independently, so check every bucket and read only key columns.
     const auto& name = path.get_path();
     const auto prefix = name + ".";
-    const auto may_contain_path = [&](const StringRef& ref) {
-        const auto key = ref.to_string_view();
+    const auto may_contain_path = [&](std::string_view key) {
         return key.empty() || key == name || key.starts_with(prefix);
     };
+    // The inline footer filter can also skip an ordinary key such as label_left__D0_ng__right.
+    // Sparse keys cannot establish absence for a materialized path omitted by that filter.
+    if (std::ranges::any_of(_paths_skipped_by_inline_filter, may_contain_path)) {
+        return true;
+    }
     auto key_options = options;
     key_options.is_predicate_column = false;
     MutableColumnPtr batch = ColumnString::create();
@@ -276,25 +282,41 @@ Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& p
         }
         FileColumnIterator iterator(keys);
         RETURN_IF_ERROR_RESULT(iterator.init(key_options));
-        const auto dictionary = DORIS_TRY(iterator.read_dictionary_prefix());
-        if (std::ranges::any_of(dictionary.words, may_contain_path)) {
+        // A full dictionary covers the whole key column. In a mixed column find
+        // the first PLAIN page, so repeated keys in the DICT prefix are checked once.
+        ordinal_t first_plain = 0;
+        if (keys->encoding_info()->encoding() == DICT_ENCODING) {
+            ordinal_t upper = num_keys;
+            for (ordinal_t probe = num_keys - 1; first_plain < upper;
+                 probe = first_plain + (upper - first_plain) / 2) {
+                RETURN_IF_ERROR_RESULT(iterator.seek_to_ordinal(probe));
+                const auto& page = *iterator.get_current_page();
+                if (page.is_dict_encoding) {
+                    first_plain = page.first_ordinal + page.num_rows;
+                } else {
+                    upper = page.first_ordinal;
+                }
+            }
+        }
+        if (first_plain != 0 && std::ranges::any_of(iterator.loaded_dictionary(), may_contain_path,
+                                                    &StringRef::to_string_view)) {
             return true;
         }
-        auto remaining = num_keys - dictionary.end;
-        if (remaining == 0) {
+        if (first_plain == num_keys) {
             continue;
         }
-        RETURN_IF_ERROR_RESULT(iterator.seek_to_ordinal(dictionary.end));
-        while (remaining > 0) {
+        RETURN_IF_ERROR_RESULT(iterator.seek_to_ordinal(first_plain));
+        for (auto remaining = num_keys - first_plain; remaining > 0;) {
             size_t count = std::min<uint64_t>(remaining, 1024);
-            batch->clear();
             bool has_null = false;
+            batch->clear();
             RETURN_IF_ERROR_RESULT(iterator.next_batch(&count, batch, &has_null));
             if (count == 0) {
                 return ResultError(Status::Corruption("Unexpected end of VARIANT sparse keys"));
             }
+            const auto& key_strings = assert_cast<const ColumnString&>(*batch);
             for (size_t i = 0; i < count; ++i) {
-                if (may_contain_path(batch->get_data_at(i))) {
+                if (may_contain_path(key_strings.get_data_at(i).to_string_view())) {
                     return true;
                 }
             }
@@ -1439,6 +1461,9 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         // They need special handling via NestedGroupWholeIterator, not regular subcolumns.
         const auto& leaf_path = relative_path.get_path();
         if (contains_nested_group_marker(leaf_path)) {
+            if (!_statistics->has_nested_group) {
+                _paths_skipped_by_inline_filter.push_back(leaf_path);
+            }
             VLOG_DEBUG << "Skipping NestedGroup subcolumn: " << leaf_path;
             continue;
         }

@@ -15,6 +15,11 @@
 // limitations under the License.
 
 suite("test_variant_search_vertical_compaction", "p0,nonConcurrent") {
+    // The rowset counts and SEARCH must observe the same live compaction output.
+    if (isCloudMode() && sql("SHOW BACKENDS").size() > 1) {
+        logger.info("Skipping vertical compaction fixture on multi-BE Cloud")
+        return
+    }
     if (getFeConfig("enable_debug_points").toBoolean()) {
         sql "SET debug_variant_enable_doc_mode = false"
     }
@@ -52,10 +57,13 @@ suite("test_variant_search_vertical_compaction", "p0,nonConcurrent") {
     def indexed = """SELECT id FROM test_variant_search_vertical_compaction
         WHERE SEARCH('v.label_other:hit') ORDER BY id"""
 
-    qt_input_rowsets rowsets
-    qt_before_missing missing
-    qt_before_negated negated
-    qt_before_indexed indexed
+    def checkResults = { long expectedRowsets ->
+        assertEquals([expectedRowsets, 4L], sql(rowsets)[0].collect { it.toLong() })
+        assertEquals([[0L]], sql(missing))
+        assertEquals([[1], [2], [3], [4]], sql(negated))
+        assertEquals([[1], [3]], sql(indexed))
+    }
+    checkResults(2L)
 
     setBeConfigTemporary([enable_vertical_compaction: true,
                           enable_vertical_compact_variant_subcolumns: true,
@@ -64,8 +72,5 @@ suite("test_variant_search_vertical_compaction", "p0,nonConcurrent") {
         trigger_and_wait_compaction("test_variant_search_vertical_compaction", "full")
     }
 
-    qt_output_rowsets rowsets
-    qt_after_missing missing
-    qt_after_negated negated
-    qt_after_indexed indexed
+    checkResults(1L)
 }

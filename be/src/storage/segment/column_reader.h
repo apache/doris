@@ -611,13 +611,13 @@ public:
 
     bool is_all_dict_encoding() const override { return _is_all_dict_encoding; }
 
-    struct DictionaryPrefix {
-        std::span<const StringRef> words;
-        ordinal_t end = 0;
-    };
-
-    // The words borrow this iterator's dictionary page. The end ordinal is exclusive.
-    Result<DictionaryPrefix> read_dictionary_prefix();
+    // DICT pages share these words. Empty until this iterator loads a dictionary.
+    std::span<const StringRef> loaded_dictionary() const {
+        if (!_dict_decoder) {
+            return {};
+        }
+        return {_dict_word_info.get(), _dict_decoder->count()};
+    }
 
     Status init_prefetcher(const SegmentPrefetchParams& params) override;
     void collect_prefetchers(

@@ -100,8 +100,8 @@ public:
                        uint32_t segment_id, RowsetId rowset_id, TabletSchemaSPtr tablet_schema,
                        const io::FileReaderOptions& reader_options,
                        std::shared_ptr<Segment>* output, InvertedIndexFileInfo idx_file_info = {},
-                       OlapReaderStatistics* stats = nullptr, const io::IOContext* io_ctx = nullptr,
-                       bool has_rowset_schema = false);
+                       OlapReaderStatistics* stats = nullptr,
+                       const io::IOContext* io_ctx = nullptr);
 
     static io::UInt128Wrapper file_cache_key(std::string_view rowset_id, uint32_t seg_id);
     io::UInt128Wrapper file_cache_key() const {
@@ -259,7 +259,8 @@ public:
 
     const TabletSchemaSPtr& tablet_schema() const { return _tablet_schema; }
 
-    // True when the segment schema came from the writing rowset.
+    // Called by the writing rowset before publishing the newly opened segment.
+    void mark_schema_from_rowset() { _has_rowset_schema = true; }
     bool has_rowset_schema() const { return _has_rowset_schema; }
 
     Status traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor);

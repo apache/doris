@@ -29,7 +29,7 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         INDEX idx(mixedRoot) USING INVERTED PROPERTIES(
             "field_pattern"="label_*", "parser"="english", "norms"="true")
     ) UNIQUE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
-    PROPERTIES("replication_num"="1", "inverted_index_storage_format"="V3",
+    PROPERTIES("replication_num"="1", "storage_format"="V2", "inverted_index_storage_format"="V3",
                "disable_auto_compaction"="true")"""
     sql """INSERT INTO ${tbl} VALUES
         (1, parse_to_variant('{"label_Key":"hit","label_key":"other"}')),
@@ -83,6 +83,20 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
     assertEquals([[4], [5], [6]], sql("""SELECT id FROM ${tbl}
         WHERE SEARCH('NOT MIXEDROOT.label_key:hit') ORDER BY id"""))
 
+    // The inline footer can omit a materialized key containing the nested-group marker.
+    sql "TRUNCATE TABLE ${tbl}"
+    sql """INSERT INTO ${tbl} VALUES
+        (1, parse_to_variant('{"hot":1,"aaa_noise":1,"label_left__D0_ng__right":"hit","label_Key":{"leaf__D0_ng__suffix":"hit"}}')),
+        (2, parse_to_variant('{"hot":1}'))"""
+    ["mixedRoot.label_left__D0_ng__right", "mixedRoot.label_Key"].each { field ->
+        [field + ":hit", "NOT " + field + ":hit"].each { dsl ->
+            test {
+                sql """SELECT id FROM ${tbl} WHERE SEARCH('${dsl}', '{"mode":"lucene"}')"""
+                exception "SEARCH index unavailable for Variant field '" + field + "'"
+            }
+        }
+    }
+
     // Unrelated sparse keys may exceed the stats and dictionary limits. The rowset's
     // template still proves that the missing top-level field has no match in that rowset.
     sql "TRUNCATE TABLE ${tbl}"
@@ -107,11 +121,12 @@ suite("test_variant_search_sparse_stats_and_score", "p0") {
         }
     }
 
-    // An inherited parent index also needs the physical suffix when collecting BM25 statistics.
+    // Pin both keys for the inherited parent index even when dynamic paths remain sparse.
     def plain = "${tbl}_plain"
     sql "DROP TABLE IF EXISTS ${plain}"
     sql """CREATE TABLE ${plain} (
-        id INT NOT NULL, mixedRoot VARIANT<PROPERTIES("variant_max_subcolumns_count"="2")>,
+        id INT NOT NULL, mixedRoot VARIANT<'string_*':TEXT,
+            PROPERTIES("variant_max_subcolumns_count"="2", "variant_enable_typed_paths_to_sparse"="false")>,
         `mixedroot.string_Key` INT,
         INDEX idx(mixedRoot) USING INVERTED PROPERTIES("parser"="english", "norms"="true")
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1

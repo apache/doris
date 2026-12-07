@@ -55,16 +55,15 @@ InvertedIndexQueryType search_query_type(std::string_view clause_type) {
 Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
         const TabletSchemaSPtr& tablet_schema, const std::string& field_name,
         const TSearchFieldBinding* field_binding) {
-    const int32_t column_index = tablet_schema->field_index(field_name);
     const bool variant_binding = field_binding && field_binding->__isset.is_variant_subcolumn &&
                                  field_binding->is_variant_subcolumn;
-    if (column_index >= 0 && !variant_binding) {
+    const int32_t column_index = variant_binding ? -1 : tablet_schema->field_index(field_name);
+    if (column_index >= 0) {
         return resolve_text_scoring_index_candidates(tablet_schema,
                                                      tablet_schema->column(column_index));
     }
 
-    if (field_binding == nullptr || !field_binding->__isset.is_variant_subcolumn ||
-        !field_binding->is_variant_subcolumn || !field_binding->__isset.parent_field_name ||
+    if (!variant_binding || !field_binding->__isset.parent_field_name ||
         field_binding->parent_field_name.empty() || !field_binding->__isset.subcolumn_path ||
         field_binding->subcolumn_path.empty()) {
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(

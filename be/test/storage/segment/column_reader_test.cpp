@@ -993,7 +993,57 @@ private:
     bool _old_disable_storage_page_cache = false;
 };
 
-TEST_F(ColumnReaderTest, ReadDictionaryPrefixBeforePlainPages) {
+TEST(VariantSparseStatsTest, RequiresRowsetSchemaAndLiteralPrefix) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    auto* column = schema_pb.add_column();
+    column->set_unique_id(0);
+    column->set_name("v");
+    column->set_type("VARIANT");
+    column->set_is_nullable(true);
+    column->set_variant_enable_doc_mode(false);
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(schema_pb);
+    auto& root = schema->mutable_column_by_uid(0);
+
+    auto add_template = [&](const char* pattern, PatternTypePB type) {
+        ColumnPB field_pb;
+        field_pb.set_unique_id(-1);
+        field_pb.set_name(pattern);
+        field_pb.set_type("STRING");
+        field_pb.set_is_nullable(true);
+        field_pb.set_pattern_type(type);
+        TabletColumn field;
+        field.init_from_pb(field_pb);
+        root.add_sub_column(field);
+    };
+    add_template("string_*", PatternTypePB::MATCH_NAME_GLOB);
+    add_template("exact_key", PatternTypePB::MATCH_NAME);
+    add_template("number_?*", PatternTypePB::MATCH_NAME_GLOB);
+
+    VariantColumnReader reader;
+    reader._tablet_schema = schema;
+    reader._root_unique_id = root.unique_id();
+    reader._statistics = std::make_unique<VariantStatistics>();
+    reader._variant_sparse_column_statistics_size = 1;
+    const PathInData field("string_subject");
+    auto complete = reader.sparse_stats_may_hide_path(field, {}, /*use_rowset_template=*/false);
+    ASSERT_TRUE(complete.has_value()) << complete.error();
+    EXPECT_FALSE(*complete);
+    reader._statistics->sparse_column_non_null_size.emplace("noise", 1);
+    auto untrusted = reader.sparse_stats_may_hide_path(field, {}, /*use_rowset_template=*/false);
+    ASSERT_TRUE(untrusted.has_value()) << untrusted.error();
+    EXPECT_TRUE(*untrusted);
+    EXPECT_TRUE(reader._has_literal_text_template(field));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("String_subject")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("exact_key")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("number_1")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("string_nested.leaf")));
+    root.set_variant_enable_typed_paths_to_sparse(true);
+    EXPECT_FALSE(reader._has_literal_text_template(field));
+}
+
+TEST_F(ColumnReaderTest, LoadedDictionary) {
     constexpr ordinal_t num_rows = 128;
     for (bool complete : {true, false}) {
         SCOPED_TRACE(complete);
@@ -1008,20 +1058,13 @@ TEST_F(ColumnReaderTest, ReadDictionaryPrefixBeforePlainPages) {
                                    .stats = &stats,
                                    .io_ctx = {.reader_type = ReaderType::READER_QUERY}})
                             .ok());
-        auto prefix = iterator.read_dictionary_prefix();
-        ASSERT_TRUE(prefix.has_value()) << prefix.error();
-        ASSERT_FALSE(prefix->words.empty());
-        if (complete) {
-            EXPECT_EQ(num_rows, prefix->end);
-            EXPECT_EQ(7, prefix->words.size());
-        } else {
-            ASSERT_GT(prefix->end, 0);
-            ASSERT_LT(prefix->end, num_rows);
-            ASSERT_TRUE(iterator.seek_to_ordinal(prefix->end - 1).ok());
-            EXPECT_TRUE(iterator.get_current_page()->is_dict_encoding);
-            ASSERT_TRUE(iterator.seek_to_ordinal(prefix->end).ok());
-            EXPECT_FALSE(iterator.get_current_page()->is_dict_encoding);
-        }
+        EXPECT_TRUE(iterator.loaded_dictionary().empty());
+        ASSERT_TRUE(iterator.seek_to_ordinal(num_rows - 1).ok());
+        EXPECT_EQ(complete ? 7 : 0, iterator.loaded_dictionary().size());
+        ASSERT_TRUE(iterator.seek_to_ordinal(0).ok());
+        ASSERT_FALSE(iterator.loaded_dictionary().empty());
+        ASSERT_TRUE(iterator.seek_to_ordinal(num_rows - 1).ok());
+        EXPECT_FALSE(iterator.loaded_dictionary().empty());
     }
 }
 
