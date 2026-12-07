@@ -69,6 +69,4 @@ suite("test_variant_filter_only_read_fault_injection", "nonConcurrent") {
     } finally {
         GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
     }
-
-    sql "DROP TABLE IF EXISTS ${table}"
 }

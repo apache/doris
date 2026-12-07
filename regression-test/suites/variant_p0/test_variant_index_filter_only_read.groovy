@@ -95,6 +95,4 @@ suite("test_variant_index_filter_only_read") {
         search_length: "search('v.title:engineer') AND length(cast(v['title'] as string)) > 14",
     ]
     searches.each { tag, filter -> check(tag, filter, "index_on") }
-
-    sql "DROP TABLE IF EXISTS ${table}"
 }
