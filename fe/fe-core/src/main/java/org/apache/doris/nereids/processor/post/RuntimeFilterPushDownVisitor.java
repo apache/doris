@@ -401,6 +401,11 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
         if (join.equals(ctx.builderNode) || !isNullGeneratingChild(join, isLeftChild)) {
             return true;
         }
+        // Set membership compares NULLs as equal. Removing a matching build row can
+        // synthesize a NULL that survives INTERSECT (or changes EXCEPT's result).
+        if (ctx.builderNode instanceof PhysicalSetOperation) {
+            return false;
+        }
         // A runtime filter is still safe on the null-generating side if generated NULL rows
         // cannot become non-NULL before the parent join condition is evaluated. For example,
         // `b.pk = c.pk` rejects generated NULLs, while `coalesce(b.pk, 0) = c.pk` may match them.

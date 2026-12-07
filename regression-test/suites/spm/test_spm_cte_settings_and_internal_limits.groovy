@@ -57,6 +57,30 @@ suite("test_spm_cte_settings_and_internal_limits", "spm") {
                 sql "DROP BASELINE PLAN ${id}"
             }
         }
+        // SubExprAnalyzer has independent settings for each scalar expression.
+        // Until these boundaries can be mapped, even an exact raw baseline must miss.
+        String scalarQuery = "SELECT (SELECT /*+ SET_VAR(enable_decimal256=true) */ SUM(d)" +
+                " FROM spm_cte_settings_t INDEX spm_cte_settings_t) AS a," +
+                " (SELECT /*+ SET_VAR(enable_decimal256=false) */ SUM(d)" +
+                " FROM spm_cte_settings_t INDEX spm_cte_settings_t) AS b"
+        long scalarId = sql('CREATE SESSION BASELINE PLAN "' + scalarQuery + '"')[0][0] as Long
+        try {
+            sql "SET enable_spm_rewrite=false"
+            def (nativeRows,nativeMeta) = JdbcUtils.executeToList(context.getConnection(),scalarQuery)
+            assertEquals(76, nativeMeta.getPrecision(1))
+            assertEquals(38, nativeMeta.getPrecision(2))
+            sql "SET enable_spm_rewrite=true"
+            assertFalse(sql("EXPLAIN ${scalarQuery}").toString().contains("SPM baseline hit: id=${scalarId},"))
+            def (replayed,replayMeta) = JdbcUtils.executeToList(context.getConnection(),scalarQuery)
+            assertEquals(nativeRows,replayed)
+            assertEquals(nativeMeta.getPrecision(1), replayMeta.getPrecision(1))
+            assertEquals(nativeMeta.getPrecision(2), replayMeta.getPrecision(2))
+            assertEquals(nativeMeta.getScale(1), replayMeta.getScale(1))
+            assertEquals(nativeMeta.getScale(2), replayMeta.getScale(2))
+            quickTest("scalar_independent_settings",scalarQuery,true)
+        } finally {
+            sql "DROP BASELINE PLAN ${scalarId}"
+        }
     } finally {
         sql "SET enable_decimal256=${oldDecimal}"
     }

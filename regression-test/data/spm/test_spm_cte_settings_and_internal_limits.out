@@ -5,6 +5,9 @@
 -- !two_producers --
 3.1234567890	3.1234567890
 
+-- !scalar_independent_settings --
+3.1234567890	3.1234567890
+
 -- !dropped_under_global_limits --
 0
 

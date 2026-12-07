@@ -132,13 +132,14 @@ public class ShowBaselinePlansCommand extends ShowCommand {
         // its '%' compiles to a regex '.' that does not span the NEWLINES the stored SQL
         // is printed with. Escape every regex metacharacter and apply the MySQL
         // wildcards explicitly: '%' -> any characters (DOTALL), '_' -> one character,
-        // '\' escapes the NEXT wildcard character ('\_' / '\%' are LITERALS, exactly
+        // '\' escapes another backslash or the NEXT wildcard character ('\_' / '\%' are LITERALS, exactly
         // like the regular LIKE matcher), whole-value, case-insensitive.
         StringBuilder regex = new StringBuilder();
         for (int i = 0; i < pattern.length(); i++) {
             char c = pattern.charAt(i);
             if (c == '\\' && i + 1 < pattern.length()
-                    && (pattern.charAt(i + 1) == '%' || pattern.charAt(i + 1) == '_')) {
+                    && (pattern.charAt(i + 1) == '%' || pattern.charAt(i + 1) == '_'
+                        || pattern.charAt(i + 1) == '\\')) {
                 // the SQL literal parser preserves the backslash; consuming it together
                 // with the wildcard keeps a search for '%my\_table%' matching the stored
                 // my_table (the old loop emitted the backslash literally and turned the

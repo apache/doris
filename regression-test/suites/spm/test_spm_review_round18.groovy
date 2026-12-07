@@ -135,6 +135,27 @@ suite("test_spm_review_round18", "spm") {
     assertTrue(escapedMiss.isEmpty(),
             "an escaped '_' must not act as a wildcard: " + escapedMiss)
 
+    // The CREATE string decodes four backslashes to two in the stored SQL.
+    // The SHOW string decodes eight to four, which LIKE consumes as two
+    // literal backslashes before the trailing wildcard. Five decoded slashes
+    // instead escape the following percent and require a literal percent.
+    String slash = "\\"
+    long pathId = sql("CREATE SESSION BASELINE PLAN \"SELECT 'spm_r18_dir"
+            + slash.repeat(4) + "tail' AS path1\"")[0][0] as Long
+    long percentPathId = sql("CREATE SESSION BASELINE PLAN \"SELECT 'spm_r18_dir"
+            + slash.repeat(4) + "%tail' AS path2\"")[0][0] as Long
+    try {
+        def even = sql("SHOW BASELINE PLANS LIKE '%spm_r18_dir" + slash.repeat(8) + "%'")
+        assertTrue(even.any { it[0].toString() == pathId.toString() })
+        assertTrue(even.any { it[0].toString() == percentPathId.toString() })
+        def odd = sql("SHOW BASELINE PLANS LIKE '%spm_r18_dir" + slash.repeat(10) + "%%'")
+        assertFalse(odd.any { it[0].toString() == pathId.toString() })
+        assertTrue(odd.any { it[0].toString() == percentPathId.toString() })
+    } finally {
+        sql "DROP BASELINE PLAN ${pathId}"
+        sql "DROP BASELINE PLAN ${percentPathId}"
+    }
+
     // ==================== one periodic reload: both rows must survive it ====================
     // the refresh daemon re-parses every persisted row (spm_baseline_refresh_interval_seconds
     // defaults to 60s) and the snapshot is AUTHORITATIVE: a row the reload cannot rebuild

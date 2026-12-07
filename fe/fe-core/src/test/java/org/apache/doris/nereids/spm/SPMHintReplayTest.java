@@ -147,6 +147,26 @@ class SPMHintReplayTest {
     }
 
     @Test
+    void callerHintsInsideExpressionSubqueriesCannotBeFlattened() {
+        NereidsParser parser = new NereidsParser();
+        for (String sql : List.of(
+                "SELECT (SELECT /*+ SET_VAR(enable_decimal256=true) */ SUM(d) FROM t INDEX t),"
+                        + " (SELECT /*+ SET_VAR(enable_decimal256=false) */ SUM(d) FROM t INDEX t)",
+                "SELECT k FROM t WHERE k IN (SELECT /*+ SET_VAR(enable_decimal256=true) */ k FROM t)",
+                "WITH s AS (SELECT (SELECT /*+ SET_VAR(enable_decimal256=true) */ SUM(d) FROM t) AS a)"
+                        + " SELECT a FROM s")) {
+            LogicalPlan caller = parser.parseSingle(sql);
+            LogicalPlan stripped = SPMPlanTreeSupport.stripSetVarHints(caller);
+            Assertions.assertNull(SPMPlanTreeSupport.attachCallerSetVarHints(stripped, caller), sql);
+        }
+
+        LogicalPlan outerHint = parser.parseSingle(
+                "SELECT /*+ SET_VAR(enable_decimal256=true) */ (SELECT SUM(d) FROM t)");
+        Assertions.assertNotNull(SPMPlanTreeSupport.attachCallerSetVarHints(
+                SPMPlanTreeSupport.stripSetVarHints(outerHint), outerHint));
+    }
+
+    @Test
     void callerSetVarIsAttachedWhenTheCapturedPlanHasNone() {
         LogicalPlan caller = new NereidsParser().parseSingle(
                 "SELECT /*+ SET_VAR(time_zone='+08:00') */ from_unixtime(k) AS c FROM t");

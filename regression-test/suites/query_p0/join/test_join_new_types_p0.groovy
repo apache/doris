@@ -233,5 +233,25 @@ suite("test_join_new_types_p0", "p0") {
         SELECT l.a,m FROM t_mark_where_l l CROSS MARK JOIN t_mark_not_null r MARK_SLOT m
             INNER JOIN [BROADCAST] t_mark_asserted s ON r.c <=> s.x
     """
+    // INTERSECT uses NULL-equal membership, unlike an ordinary equality join.
+    // Filtering the only right row of CROSS MARK would manufacture (NULL,false).
+    sql "DROP TABLE IF EXISTS t_mark_set_source"
+    sql "DROP TABLE IF EXISTS t_mark_set_build"
+    sql """CREATE TABLE t_mark_set_source(c INT NULL, m BOOLEAN) DUPLICATE KEY(c)
+        DISTRIBUTED BY HASH(c) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql """CREATE TABLE t_mark_set_build(c INT) DUPLICATE KEY(c)
+        DISTRIBUTED BY HASH(c) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql "INSERT INTO t_mark_set_source VALUES (NULL,false),(2,false),(3,false)"
+    sql "INSERT INTO t_mark_set_build VALUES (-1)"
+    sql "SET disable_nereids_rules='REORDER_INTERSECT'"
+    sql "SET runtime_filter_type='IN'"
+    String setQuery = """SELECT c,m FROM t_mark_set_source
+        INTERSECT SELECT r.c,m FROM t_mark_where_l l
+        CROSS MARK JOIN t_mark_set_build r MARK_SLOT m"""
+    sql "SET runtime_filter_mode=OFF"
+    order_qt_cross_mark_set_rf_off setQuery
+    sql "SET runtime_filter_mode=GLOBAL"
+    order_qt_cross_mark_set_rf_on setQuery
+    sql "SET disable_nereids_rules=''"
     sql "SET disable_join_reorder=false"
 }

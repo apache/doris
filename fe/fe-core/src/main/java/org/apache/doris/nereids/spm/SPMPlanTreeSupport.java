@@ -4916,7 +4916,28 @@ public final class SPMPlanTreeSupport {
         if (all.isEmpty()) {
             return replay;
         }
+        // SubExprAnalyzer binds expression-owned queries separately. Their hints must
+        // not be moved to the enclosing analysis region, even for a raw exact baseline.
+        // Unlike CTE aliases, expression positions can change during rendering and
+        // alignment; until their analysis regions can be mapped, decline replay.
+        if (hasSubquerySetVarHints(caller)) {
+            return null;
+        }
         return (LogicalPlan) attachAnalysisRegionHints(replay, caller);
+    }
+
+    private static boolean hasSubquerySetVarHints(Plan caller) {
+        Set<Plan> inspected = Collections.newSetFromMap(new IdentityHashMap<>());
+        return !walkPlansWhile(caller, node -> {
+            for (Plan subquery : expressionSubqueryPlans(node)) {
+                if (!walkPlansWhile(subquery, sub -> !(sub instanceof LogicalSelectHint)
+                        || ((LogicalSelectHint<?>) sub).getHints().stream()
+                                .noneMatch(SelectHintSetVar.class::isInstance), inspected)) {
+                    return false;
+                }
+            }
+            return true;
+        }, Collections.newSetFromMap(new IdentityHashMap<>()));
     }
 
     private static Plan attachAnalysisRegionHints(Plan replay, Plan caller) {

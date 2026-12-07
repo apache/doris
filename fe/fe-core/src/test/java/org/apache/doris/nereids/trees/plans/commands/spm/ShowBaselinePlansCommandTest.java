@@ -165,6 +165,23 @@ public class ShowBaselinePlansCommandTest {
                 "\\% must not act as a wildcard");
     }
 
+    @Test
+    public void testBackslashPairsBeforeWildcards() throws Exception {
+        for (String wildcard : List.of("%", "_")) {
+            String patternPrefix = "%dir";
+            String path = "SELECT dir" + "\\";
+            java.util.regex.Pattern even = ShowBaselinePlansCommand.buildLikeMatcher(
+                    patternPrefix + "\\".repeat(2) + wildcard);
+            Assertions.assertTrue(even.matcher(path + "x").matches());
+            Assertions.assertFalse(even.matcher("SELECT dirx").matches());
+
+            java.util.regex.Pattern odd = ShowBaselinePlansCommand.buildLikeMatcher(
+                    patternPrefix + "\\".repeat(3) + wildcard);
+            Assertions.assertTrue(odd.matcher(path + wildcard).matches());
+            Assertions.assertFalse(odd.matcher(path + "x").matches());
+        }
+    }
+
     /**
      * The internal TIMESTAMPTZ(6) columns hold the instant at MICROSECOND precision
      * (InternalSchema#SPM_TIMESTAMP_SCALE) in UTC (BaselineManager.toTs / storedMicros), so
