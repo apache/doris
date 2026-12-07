@@ -39,13 +39,13 @@
 #include "common/logging.h"
 #include "common/signal_handler.h"
 #include "common/status.h"
-#include "cpp/sync_point.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "cpp/sync_point.h"
 #include "exec/common/util.hpp"
 #include "exec/common/variant_util.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -1655,7 +1655,8 @@ Status SchemaChangeJob::_calc_delete_bitmap_for_mow_table(int64_t alter_version)
         std::lock_guard rwlock(_new_tablet->get_rowset_update_lock());
         std::shared_lock rlock(_new_tablet->get_header_lock());
         RETURN_IF_ERROR(Tablet::update_delete_bitmap_without_lock(_new_tablet, rowset_ptr));
-        TEST_SYNC_POINT_RETURN_WITH_VALUE("SchemaChangeJob:after_catchup_rowset", Status::OK(), this);
+        TEST_SYNC_POINT_RETURN_WITH_VALUE("SchemaChangeJob:after_catchup_rowset", Status::OK(),
+                                          this);
     }
 
     // step 3
