@@ -17,16 +17,23 @@
 
 package org.apache.doris.nereids.exceptions;
 
-/** Valid Spark SQL construct that the dialect converter does not support. */
-public class SparkDialectUnsupportedException extends SparkDialectConversionException {
-    private final String featureName;
+import org.apache.doris.nereids.parser.Dialect;
 
-    public SparkDialectUnsupportedException(String featureName, int line, int column) {
-        super("Unsupported Spark SQL feature: " + featureName, line, column);
-        this.featureName = featureName;
+/** Internal defect raised by an embedded SQL dialect converter. */
+public class DialectConverterErrorException extends DialectConversionException {
+    public DialectConverterErrorException(Dialect dialect, String message) {
+        super(dialect, message);
     }
 
-    public String getFeatureName() {
-        return featureName;
+    public DialectConverterErrorException(Dialect dialect, String message, Throwable cause) {
+        super(dialect, message, cause);
+    }
+
+    public DialectConverterErrorException(Dialect dialect, String message, int line, int column) {
+        super(dialect, message, line, column);
+    }
+
+    public DialectConverterErrorException(Dialect dialect, String message, Throwable cause, int line, int column) {
+        super(dialect, message, cause, line, column);
     }
 }

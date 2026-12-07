@@ -17,21 +17,11 @@
 
 package org.apache.doris.nereids.exceptions;
 
-/** Internal defect raised by the Spark dialect converter. */
-public class SparkDialectConverterErrorException extends SparkDialectConversionException {
-    public SparkDialectConverterErrorException(String message) {
-        super(message);
-    }
+import org.apache.doris.nereids.parser.Dialect;
 
-    public SparkDialectConverterErrorException(String message, Throwable cause) {
-        super(message, cause);
-    }
-
-    public SparkDialectConverterErrorException(String message, int line, int column) {
-        super(message, line, column);
-    }
-
-    public SparkDialectConverterErrorException(String message, Throwable cause, int line, int column) {
-        super(message, cause, line, column);
+/** Syntax error reported by a SQL dialect parser. */
+public class DialectInvalidSyntaxException extends DialectConversionException {
+    public DialectInvalidSyntaxException(Dialect dialect, String message, int line, int column) {
+        super(dialect, message, line, column);
     }
 }

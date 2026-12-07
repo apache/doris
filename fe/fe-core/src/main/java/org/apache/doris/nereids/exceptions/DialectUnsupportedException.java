@@ -17,9 +17,23 @@
 
 package org.apache.doris.nereids.exceptions;
 
-/** Spark SQL syntax error reported by the dialect parser. */
-public class SparkDialectInvalidSyntaxException extends SparkDialectConversionException {
-    public SparkDialectInvalidSyntaxException(String message, int line, int column) {
-        super(message, line, column);
+import org.apache.doris.nereids.parser.Dialect;
+
+import java.util.Objects;
+
+/** Valid dialect SQL construct that the embedded dialect converter does not support. */
+public class DialectUnsupportedException extends DialectConversionException {
+    private final String featureName;
+
+    public DialectUnsupportedException(Dialect dialect, String featureName, int line, int column) {
+        super(dialect,
+                "Unsupported " + Objects.requireNonNull(dialect, "dialect").getDialectName()
+                        + " SQL feature: " + featureName,
+                line, column);
+        this.featureName = featureName;
+    }
+
+    public String getFeatureName() {
+        return featureName;
     }
 }

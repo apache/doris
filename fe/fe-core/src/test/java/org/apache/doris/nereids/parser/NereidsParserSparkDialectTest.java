@@ -19,20 +19,28 @@ package org.apache.doris.nereids.parser;
 
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.metric.AutoMappedMetric;
 import org.apache.doris.metric.LongCounterMetric;
 import org.apache.doris.metric.Metric.MetricUnit;
+import org.apache.doris.metric.MetricLabel;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mysql.authenticate.TestLogAppender;
-import org.apache.doris.nereids.exceptions.SparkDialectConverterErrorException;
-import org.apache.doris.nereids.exceptions.SparkDialectInvalidSyntaxException;
-import org.apache.doris.nereids.exceptions.SparkDialectUnsupportedException;
-import org.apache.doris.nereids.parser.spark.SparkSqlDialectConverter;
+import org.apache.doris.nereids.exceptions.DialectConverterErrorException;
+import org.apache.doris.nereids.exceptions.DialectInvalidSyntaxException;
+import org.apache.doris.nereids.exceptions.DialectUnsupportedException;
 import org.apache.doris.plugin.DialectConverterPlugin;
+import org.apache.doris.plugin.Plugin;
+import org.apache.doris.plugin.PluginInfo;
+import org.apache.doris.plugin.PluginInfo.PluginType;
 import org.apache.doris.plugin.PluginMgr;
+import org.apache.doris.plugin.dialect.EmbeddedDialectConverterPlugin;
+import org.apache.doris.plugin.dialect.HttpDialectConverterPlugin;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.sqlparser.spark.SparkSqlParser;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -44,48 +52,53 @@ import org.mockito.Mockito;
 import java.util.List;
 import java.util.Optional;
 
-/** Tests the Spark query/native routing boundary independently of query plan conversion. */
+/** Tests dialect plugin routing and the embedded Spark converter through NereidsParser. */
 public class NereidsParserSparkDialectTest {
     private static final String SQL = "SELECT 1 /* sensitive-spark-sql */";
     private static final String INVALID_SPARK_SQL = "SELECT (1";
+    private static final String SPARK_LABEL = Dialect.SPARK.getDialectName();
 
     private boolean originalMetricRepoInitialized;
     private String originalSqlConverterServiceUrl;
-    private LongCounterMetric originalConvertSuccess;
-    private LongCounterMetric originalInvalidSyntax;
-    private LongCounterMetric originalUnsupported;
-    private LongCounterMetric originalConverterError;
-    private LongCounterMetric originalNativeRoute;
+    private AutoMappedMetric<LongCounterMetric> originalConvertSuccess;
+    private AutoMappedMetric<LongCounterMetric> originalInvalidSyntax;
+    private AutoMappedMetric<LongCounterMetric> originalUnsupported;
+    private AutoMappedMetric<LongCounterMetric> originalConverterError;
+    private AutoMappedMetric<LongCounterMetric> originalNativeRoute;
     private List<StatementBase> nativeStatements;
+    private HttpDialectConverterPlugin httpPlugin;
+    private EmbeddedDialectConverterPlugin embeddedPlugin;
 
     @BeforeEach
     public void setUp() {
         originalSqlConverterServiceUrl = GlobalVariable.sqlConverterServiceUrl;
         GlobalVariable.sqlConverterServiceUrl = "";
+        httpPlugin = new HttpDialectConverterPlugin();
+        embeddedPlugin = new EmbeddedDialectConverterPlugin();
         nativeStatements = new NereidsParser().parseSQL(SQL);
         originalMetricRepoInitialized = MetricRepo.isInit;
-        originalConvertSuccess = MetricRepo.COUNTER_SPARK_DIALECT_CONVERT_SUCCESS;
-        originalInvalidSyntax = MetricRepo.COUNTER_SPARK_DIALECT_INVALID_SYNTAX;
-        originalUnsupported = MetricRepo.COUNTER_SPARK_DIALECT_UNSUPPORTED;
-        originalConverterError = MetricRepo.COUNTER_SPARK_DIALECT_CONVERTER_ERROR;
-        originalNativeRoute = MetricRepo.COUNTER_SPARK_DIALECT_NATIVE_ROUTE;
-        MetricRepo.COUNTER_SPARK_DIALECT_CONVERT_SUCCESS = newCounter("test_spark_convert_success");
-        MetricRepo.COUNTER_SPARK_DIALECT_INVALID_SYNTAX = newCounter("test_spark_invalid_syntax");
-        MetricRepo.COUNTER_SPARK_DIALECT_UNSUPPORTED = newCounter("test_spark_unsupported");
-        MetricRepo.COUNTER_SPARK_DIALECT_CONVERTER_ERROR = newCounter("test_spark_converter_error");
-        MetricRepo.COUNTER_SPARK_DIALECT_NATIVE_ROUTE = newCounter("test_spark_native_route");
+        originalConvertSuccess = MetricRepo.COUNTER_DIALECT_CONVERT_SUCCESS;
+        originalInvalidSyntax = MetricRepo.COUNTER_DIALECT_INVALID_SYNTAX;
+        originalUnsupported = MetricRepo.COUNTER_DIALECT_UNSUPPORTED;
+        originalConverterError = MetricRepo.COUNTER_DIALECT_CONVERTER_ERROR;
+        originalNativeRoute = MetricRepo.COUNTER_DIALECT_NATIVE_ROUTE;
+        MetricRepo.COUNTER_DIALECT_CONVERT_SUCCESS = newLabeledCounter("test_dialect_convert_success");
+        MetricRepo.COUNTER_DIALECT_INVALID_SYNTAX = newLabeledCounter("test_dialect_invalid_syntax");
+        MetricRepo.COUNTER_DIALECT_UNSUPPORTED = newLabeledCounter("test_dialect_unsupported");
+        MetricRepo.COUNTER_DIALECT_CONVERTER_ERROR = newLabeledCounter("test_dialect_converter_error");
+        MetricRepo.COUNTER_DIALECT_NATIVE_ROUTE = newLabeledCounter("test_dialect_native_route");
         MetricRepo.isInit = true;
     }
 
     @AfterEach
     public void tearDown() {
         GlobalVariable.sqlConverterServiceUrl = originalSqlConverterServiceUrl;
-        NereidsParser.setEmbeddedSparkConverterForTest(new SparkSqlDialectConverter());
-        MetricRepo.COUNTER_SPARK_DIALECT_CONVERT_SUCCESS = originalConvertSuccess;
-        MetricRepo.COUNTER_SPARK_DIALECT_INVALID_SYNTAX = originalInvalidSyntax;
-        MetricRepo.COUNTER_SPARK_DIALECT_UNSUPPORTED = originalUnsupported;
-        MetricRepo.COUNTER_SPARK_DIALECT_CONVERTER_ERROR = originalConverterError;
-        MetricRepo.COUNTER_SPARK_DIALECT_NATIVE_ROUTE = originalNativeRoute;
+        SqlDialectConverterRegistry.resetForTest();
+        MetricRepo.COUNTER_DIALECT_CONVERT_SUCCESS = originalConvertSuccess;
+        MetricRepo.COUNTER_DIALECT_INVALID_SYNTAX = originalInvalidSyntax;
+        MetricRepo.COUNTER_DIALECT_UNSUPPORTED = originalUnsupported;
+        MetricRepo.COUNTER_DIALECT_CONVERTER_ERROR = originalConverterError;
+        MetricRepo.COUNTER_DIALECT_NATIVE_ROUTE = originalNativeRoute;
         MetricRepo.isInit = originalMetricRepoInitialized;
     }
 
@@ -93,14 +106,15 @@ public class NereidsParserSparkDialectTest {
     public void sparkInvalidSyntaxFailsClosedByDefault() {
         NereidsParser parser = parserWithNativeFallback(INVALID_SPARK_SQL);
 
-        SparkDialectInvalidSyntaxException actual = Assertions.assertThrowsExactly(
-                SparkDialectInvalidSyntaxException.class,
+        DialectInvalidSyntaxException actual = Assertions.assertThrowsExactly(
+                DialectInvalidSyntaxException.class,
                 () -> parseSpark(parser, INVALID_SPARK_SQL, false));
 
+        Assertions.assertEquals(Dialect.SPARK, actual.getDialect());
         Assertions.assertFalse(actual.getMessage().isEmpty());
         Assertions.assertEquals(Optional.of(1), actual.getLine());
         Assertions.assertEquals(Optional.of(9), actual.getColumn());
-        Assertions.assertEquals(1L, MetricRepo.COUNTER_SPARK_DIALECT_INVALID_SYNTAX.getValue().longValue());
+        Assertions.assertEquals(1L, counterValue(MetricRepo.COUNTER_DIALECT_INVALID_SYNTAX, SPARK_LABEL));
         Mockito.verify(parser, Mockito.never()).parseSQL(INVALID_SPARK_SQL);
     }
 
@@ -108,25 +122,128 @@ public class NereidsParserSparkDialectTest {
     public void sparkInvalidSyntaxFailsClosedEvenWhenNativeRetryIsEnabled() {
         NereidsParser parser = parserWithNativeFallback(INVALID_SPARK_SQL);
 
-        SparkDialectInvalidSyntaxException actual = Assertions.assertThrowsExactly(
-                SparkDialectInvalidSyntaxException.class,
+        DialectInvalidSyntaxException actual = Assertions.assertThrowsExactly(
+                DialectInvalidSyntaxException.class,
                 () -> parseSpark(parser, INVALID_SPARK_SQL, true));
 
+        Assertions.assertEquals(Dialect.SPARK, actual.getDialect());
         Assertions.assertEquals(Optional.of(1), actual.getLine());
         Assertions.assertEquals(Optional.of(9), actual.getColumn());
-        Assertions.assertEquals(1L, MetricRepo.COUNTER_SPARK_DIALECT_INVALID_SYNTAX.getValue().longValue());
+        Assertions.assertEquals(1L, counterValue(MetricRepo.COUNTER_DIALECT_INVALID_SYNTAX, SPARK_LABEL));
         Mockito.verify(parser, Mockito.never()).parseSQL(INVALID_SPARK_SQL);
     }
 
     @Test
     public void sparkUnsupportedFeatureFailsClosedEvenWhenNativeRetryIsEnabled() {
         NereidsParser parser = parserWithNativeFallback(SQL);
-        Assertions.assertThrowsExactly(SparkDialectUnsupportedException.class,
+        DialectUnsupportedException first = Assertions.assertThrowsExactly(DialectUnsupportedException.class,
                 () -> parseSpark(parser, SQL, false));
-        Assertions.assertThrowsExactly(SparkDialectUnsupportedException.class,
+        DialectUnsupportedException second = Assertions.assertThrowsExactly(DialectUnsupportedException.class,
                 () -> parseSpark(parser, SQL, true));
 
-        Assertions.assertEquals(2L, MetricRepo.COUNTER_SPARK_DIALECT_UNSUPPORTED.getValue().longValue());
+        Assertions.assertEquals(Dialect.SPARK, first.getDialect());
+        Assertions.assertEquals(Dialect.SPARK, second.getDialect());
+        Assertions.assertEquals(2L, counterValue(MetricRepo.COUNTER_DIALECT_UNSUPPORTED, SPARK_LABEL));
+        Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
+    }
+
+    @Test
+    public void successfulConversionReturnsStatementsAndRecordsLabeledMetric() {
+        List<StatementBase> converted = ImmutableList.of(Mockito.mock(StatementBase.class));
+        SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+        Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+        Mockito.when(converter.convert(Mockito.eq(SQL), Mockito.any(SessionVariable.class)))
+                .thenReturn(Optional.of(converted));
+        SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
+
+        NereidsParser parser = parserWithNativeFallback(SQL);
+        List<StatementBase> actual = parseSpark(parser, SQL, false);
+
+        Assertions.assertSame(converted, actual);
+        LongCounterMetric metric = MetricRepo.COUNTER_DIALECT_CONVERT_SUCCESS.getOrAdd(SPARK_LABEL);
+        Assertions.assertEquals(1L, metric.getValue().longValue());
+        Assertions.assertTrue(metric.getLabels().contains(new MetricLabel("dialect", SPARK_LABEL)));
+        Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
+    }
+
+    @Test
+    public void nullResultFromConverterIsConverterErrorCountedOnce() {
+        SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+        Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+        Mockito.when(converter.convert(Mockito.eq(SQL), Mockito.any(SessionVariable.class)))
+                .thenReturn(null);
+        SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
+
+        NereidsParser parser = parserWithNativeFallback(SQL);
+        DialectConverterErrorException actual = Assertions.assertThrowsExactly(
+                DialectConverterErrorException.class, () -> parseSpark(parser, SQL, true));
+
+        Assertions.assertEquals(Dialect.SPARK, actual.getDialect());
+        Assertions.assertEquals(1L, counterValue(MetricRepo.COUNTER_DIALECT_CONVERTER_ERROR, SPARK_LABEL));
+        Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
+    }
+
+    @Test
+    public void jvmErrorIsNotSwallowedByEmbeddedConverter() {
+        AssertionError fatal = new AssertionError("fatal jvm error");
+        SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+        Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+        Mockito.when(converter.convert(Mockito.anyString(), Mockito.any(SessionVariable.class)))
+                .thenThrow(fatal);
+        SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
+
+        NereidsParser parser = parserWithNativeFallback(SQL);
+        AssertionError actual = Assertions.assertThrowsExactly(
+                AssertionError.class, () -> parseSpark(parser, SQL, false));
+
+        Assertions.assertSame(fatal, actual);
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_CONVERTER_ERROR, SPARK_LABEL));
+        Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
+    }
+
+    @Test
+    public void sparkConverterInternalExceptionLogsWarnWithoutSql() {
+        IllegalStateException cause = new IllegalStateException("internal parser bug");
+        NereidsParser parser = parserWithNativeFallback(SQL);
+        try (TestLogAppender appender = TestLogAppender.attach(EmbeddedDialectConverterPlugin.class, Level.WARN);
+                MockedStatic<SparkSqlParser> parserMock = Mockito.mockStatic(SparkSqlParser.class)) {
+            parserMock.when(() -> SparkSqlParser.parse(SQL)).thenThrow(cause);
+
+            DialectConverterErrorException actual = Assertions.assertThrowsExactly(
+                    DialectConverterErrorException.class, () -> parseSpark(parser, SQL, true));
+
+            Assertions.assertEquals(Dialect.SPARK, actual.getDialect());
+            Assertions.assertSame(cause, actual.getCause());
+            Assertions.assertTrue(appender.contains(Level.WARN, "unexpected error"));
+            Assertions.assertTrue(appender.contains(Level.WARN, IllegalStateException.class.getName()));
+            Assertions.assertFalse(appender.contains(Level.WARN, SQL));
+        }
+        Assertions.assertEquals(1L, counterValue(MetricRepo.COUNTER_DIALECT_CONVERTER_ERROR, SPARK_LABEL));
+        Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
+    }
+
+    @Test
+    public void dialectUnsupportedExceptionRejectsNullDialect() {
+        NullPointerException error = Assertions.assertThrowsExactly(
+                NullPointerException.class,
+                () -> new DialectUnsupportedException(null, "feature", 1, 0));
+        Assertions.assertEquals("dialect", error.getMessage());
+    }
+
+    @Test
+    public void emptyResultFromConverterIsConverterErrorAndNeverFallsBack() {
+        SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+        Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+        Mockito.when(converter.convert(Mockito.eq(SQL), Mockito.any(SessionVariable.class)))
+                .thenReturn(Optional.of(ImmutableList.of()));
+        SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
+
+        NereidsParser parser = parserWithNativeFallback(SQL);
+        DialectConverterErrorException actual = Assertions.assertThrowsExactly(
+                DialectConverterErrorException.class, () -> parseSpark(parser, SQL, true));
+
+        Assertions.assertEquals(Dialect.SPARK, actual.getDialect());
+        Assertions.assertEquals(1L, counterValue(MetricRepo.COUNTER_DIALECT_CONVERTER_ERROR, SPARK_LABEL));
         Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
     }
 
@@ -134,21 +251,23 @@ public class NereidsParserSparkDialectTest {
     public void unexpectedSparkFailureIsAConverterErrorAndNeverFallsBack() {
         RuntimeException cause = new RuntimeException("unexpected parser failure");
         NereidsParser parser = parserWithNativeFallback(SQL);
-        try (TestLogAppender appender = TestLogAppender.attach(NereidsParser.class, Level.WARN)) {
-            SparkSqlDialectConverter converter = Mockito.mock(SparkSqlDialectConverter.class);
-            Mockito.when(converter.parseSqlWithDialect(Mockito.anyString(), Mockito.any(SessionVariable.class)))
+        try (TestLogAppender appender = TestLogAppender.attach(EmbeddedDialectConverterPlugin.class, Level.WARN)) {
+            SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+            Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+            Mockito.when(converter.convert(Mockito.anyString(), Mockito.any(SessionVariable.class)))
                     .thenThrow(cause);
-            NereidsParser.setEmbeddedSparkConverterForTest(converter);
+            SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
 
-            SparkDialectConverterErrorException actual = Assertions.assertThrowsExactly(
-                    SparkDialectConverterErrorException.class, () -> parseSpark(parser, SQL, true));
+            DialectConverterErrorException actual = Assertions.assertThrowsExactly(
+                    DialectConverterErrorException.class, () -> parseSpark(parser, SQL, true));
 
+            Assertions.assertEquals(Dialect.SPARK, actual.getDialect());
             Assertions.assertSame(cause, actual.getCause());
             Assertions.assertTrue(appender.contains(Level.WARN, "unexpected error"));
             Assertions.assertTrue(appender.contains(Level.WARN, RuntimeException.class.getName()));
             Assertions.assertFalse(appender.contains(Level.WARN, SQL));
         }
-        Assertions.assertEquals(1L, MetricRepo.COUNTER_SPARK_DIALECT_CONVERTER_ERROR.getValue().longValue());
+        Assertions.assertEquals(1L, counterValue(MetricRepo.COUNTER_DIALECT_CONVERTER_ERROR, SPARK_LABEL));
         Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
     }
 
@@ -261,13 +380,13 @@ public class NereidsParserSparkDialectTest {
         for (String sql : queries) {
             NereidsParser parser = parserWithNativeFallback(sql);
 
-            Assertions.assertThrowsExactly(SparkDialectUnsupportedException.class,
+            Assertions.assertThrowsExactly(DialectUnsupportedException.class,
                     () -> parseSpark(parser, sql, false), "should reach the Spark converter: " + sql);
 
             Mockito.verify(parser, Mockito.never()).parseSQL(sql);
         }
         Assertions.assertEquals(queries.length,
-                MetricRepo.COUNTER_SPARK_DIALECT_UNSUPPORTED.getValue().longValue());
+                counterValue(MetricRepo.COUNTER_DIALECT_UNSUPPORTED, SPARK_LABEL));
     }
 
     @Test
@@ -285,13 +404,82 @@ public class NereidsParserSparkDialectTest {
         for (String sql : invalidQueries) {
             NereidsParser parser = parserWithNativeFallback(sql);
 
-            Assertions.assertThrowsExactly(SparkDialectInvalidSyntaxException.class,
+            Assertions.assertThrowsExactly(DialectInvalidSyntaxException.class,
                     () -> parseSpark(parser, sql, false), "should fail in the Spark converter: " + sql);
 
             Mockito.verify(parser, Mockito.never()).parseSQL(sql);
         }
         Assertions.assertEquals(invalidQueries.length,
-                MetricRepo.COUNTER_SPARK_DIALECT_INVALID_SYNTAX.getValue().longValue());
+                counterValue(MetricRepo.COUNTER_DIALECT_INVALID_SYNTAX, SPARK_LABEL));
+    }
+
+    @Test
+    public void sqlRewritePluginDeclaringHandlesViaSqlRewriteSkipsEmbeddedOnReparse() {
+        DialectConverterPlugin rewritePlugin = new SqlRewriteSparkPlugin();
+        SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+        Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+        SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
+
+        NereidsParser parser = parserWithNativeFallback(SQL);
+        List<StatementBase> statements = parseWithPlugins(parser, Dialect.SPARK,
+                ImmutableList.of(rewritePlugin, httpPlugin, embeddedPlugin));
+
+        Assertions.assertSame(nativeStatements, statements);
+        Mockito.verifyNoInteractions(converter);
+        Mockito.verify(parser).parseSQL(SQL);
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_UNSUPPORTED, SPARK_LABEL));
+    }
+
+    @Test
+    public void blankOrCommaOnlyHttpServiceUrlIsTreatedAsUnconfigured() {
+        SessionVariable session = new SessionVariable();
+        session.setSqlDialect(SPARK_LABEL);
+        for (String blankUrl : new String[] {"", "   ", ",", " , , "}) {
+            GlobalVariable.sqlConverterServiceUrl = blankUrl;
+            Assertions.assertFalse(httpPlugin.handlesViaSqlRewrite(session), "url='" + blankUrl + "'");
+            Assertions.assertNull(httpPlugin.convertSql(SQL, session), "url='" + blankUrl + "'");
+
+            NereidsParser parser = parserWithNativeFallback(SQL);
+            Assertions.assertThrowsExactly(DialectUnsupportedException.class,
+                    () -> parseSpark(parser, SQL, false), "url='" + blankUrl + "'");
+            Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
+        }
+    }
+
+    @Test
+    public void installedSparkPluginTakesPrecedenceWhenHttpUrlIsEmpty() {
+        List<StatementBase> converted = ImmutableList.of(Mockito.mock(StatementBase.class));
+        DialectConverterPlugin customPlugin = resultPlugin(converted);
+        SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+        Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+        SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
+
+        NereidsParser parser = parserWithNativeFallback(SQL);
+        List<StatementBase> statements = parseWithPlugins(parser, Dialect.SPARK,
+                ImmutableList.of(customPlugin, httpPlugin, embeddedPlugin));
+
+        Assertions.assertSame(converted, statements);
+        Mockito.verify(customPlugin).parseSqlWithDialect(Mockito.eq(SQL), Mockito.any(SessionVariable.class));
+        Mockito.verifyNoInteractions(converter);
+        Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_UNSUPPORTED, SPARK_LABEL));
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_NATIVE_ROUTE, SPARK_LABEL));
+    }
+
+    @Test
+    public void pluginMgrOrdersCustomPluginBeforeHttpBeforeEmbedded() {
+        PluginMgr pluginMgr = new PluginMgr();
+        CustomSparkPlugin customPlugin = new CustomSparkPlugin();
+        pluginMgr.registerBuiltinPlugin(embeddedPlugin.getPluginInfo(), embeddedPlugin);
+        pluginMgr.registerBuiltinPlugin(httpPlugin.getPluginInfo(), httpPlugin);
+        pluginMgr.registerBuiltinPlugin(
+                new PluginInfo("zCustomSparkPlugin", PluginType.DIALECT, "test"), customPlugin);
+
+        List<DialectConverterPlugin> ordered = pluginMgr.getActiveDialectPluginList(Dialect.SPARK);
+        Assertions.assertEquals(3, ordered.size());
+        Assertions.assertSame(customPlugin, ordered.get(0));
+        Assertions.assertSame(httpPlugin, ordered.get(1));
+        Assertions.assertSame(embeddedPlugin, ordered.get(2));
     }
 
     @Test
@@ -301,16 +489,18 @@ public class NereidsParserSparkDialectTest {
         DialectConverterPlugin plugin = resultPlugin(converted);
         NereidsParser parser = parserWithNativeFallback(SQL);
 
-        SparkSqlDialectConverter converter = Mockito.mock(SparkSqlDialectConverter.class);
-        NereidsParser.setEmbeddedSparkConverterForTest(converter);
-        List<StatementBase> statements = parseWithPlugins(parser, Dialect.SPARK, ImmutableList.of(plugin));
+        SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+        Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+        SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
+        List<StatementBase> statements = parseWithPlugins(parser, Dialect.SPARK,
+                ImmutableList.of(plugin, httpPlugin, embeddedPlugin));
 
         Assertions.assertSame(converted, statements);
         Mockito.verifyNoInteractions(converter);
         Mockito.verify(plugin).parseSqlWithDialect(Mockito.eq(SQL), Mockito.any(SessionVariable.class));
         Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
-        Assertions.assertEquals(0L, MetricRepo.COUNTER_SPARK_DIALECT_UNSUPPORTED.getValue().longValue());
-        Assertions.assertEquals(0L, MetricRepo.COUNTER_SPARK_DIALECT_NATIVE_ROUTE.getValue().longValue());
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_UNSUPPORTED, SPARK_LABEL));
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_NATIVE_ROUTE, SPARK_LABEL));
     }
 
     @Test
@@ -318,16 +508,20 @@ public class NereidsParserSparkDialectTest {
         GlobalVariable.sqlConverterServiceUrl = "http://127.0.0.1:5001";
         DialectConverterPlugin throwingPlugin = throwingPlugin(new RuntimeException("http failure"));
         DialectConverterPlugin nullPlugin = resultPlugin(null);
+        SqlDialectConverter converter = Mockito.mock(SqlDialectConverter.class);
+        Mockito.when(converter.getDialect()).thenReturn(Dialect.SPARK);
+        SqlDialectConverterRegistry.registerForTest(Dialect.SPARK, converter);
         NereidsParser parser = parserWithNativeFallback(SQL);
 
         List<StatementBase> statements = parseWithPlugins(parser, Dialect.SPARK,
-                ImmutableList.of(throwingPlugin, nullPlugin));
+                ImmutableList.of(throwingPlugin, nullPlugin, httpPlugin, embeddedPlugin));
 
         Assertions.assertSame(nativeStatements, statements);
         Mockito.verify(throwingPlugin).parseSqlWithDialect(Mockito.eq(SQL), Mockito.any(SessionVariable.class));
         Mockito.verify(nullPlugin).parseSqlWithDialect(Mockito.eq(SQL), Mockito.any(SessionVariable.class));
+        Mockito.verifyNoInteractions(converter);
         Mockito.verify(parser).parseSQL(SQL);
-        Assertions.assertEquals(0L, MetricRepo.COUNTER_SPARK_DIALECT_UNSUPPORTED.getValue().longValue());
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_UNSUPPORTED, SPARK_LABEL));
     }
 
     @Test
@@ -343,7 +537,7 @@ public class NereidsParserSparkDialectTest {
         Mockito.verify(throwingPlugin).parseSqlWithDialect(Mockito.eq(SQL), Mockito.any(SessionVariable.class));
         Mockito.verify(nullPlugin).parseSqlWithDialect(Mockito.eq(SQL), Mockito.any(SessionVariable.class));
         Mockito.verify(parser).parseSQL(SQL);
-        Assertions.assertEquals(0L, MetricRepo.COUNTER_SPARK_DIALECT_NATIVE_ROUTE.getValue().longValue());
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_NATIVE_ROUTE, SPARK_LABEL));
     }
 
     private void assertNativeStatements(String[] statements) {
@@ -359,8 +553,8 @@ public class NereidsParserSparkDialectTest {
             Mockito.verify(parser).parseSQL(sql);
         }
         Assertions.assertEquals(statements.length,
-                MetricRepo.COUNTER_SPARK_DIALECT_NATIVE_ROUTE.getValue().longValue());
-        Assertions.assertEquals(0L, MetricRepo.COUNTER_SPARK_DIALECT_CONVERT_SUCCESS.getValue().longValue());
+                counterValue(MetricRepo.COUNTER_DIALECT_NATIVE_ROUTE, SPARK_LABEL));
+        Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_CONVERT_SUCCESS, SPARK_LABEL));
     }
 
     private NereidsParser parserWithNativeFallback(String sql) {
@@ -383,17 +577,21 @@ public class NereidsParserSparkDialectTest {
         return plugin;
     }
 
-    private static List<StatementBase> parseSpark(NereidsParser parser, String sql, boolean retryOriginSql) {
-        SessionVariable sessionVariable = new SessionVariable();
-        sessionVariable.setSqlDialect(Dialect.SPARK.getDialectName());
-        sessionVariable.retryOriginSqlOnConvertFail = retryOriginSql;
-        return parser.parseSQL(sql, sessionVariable);
+    private List<StatementBase> parseSpark(NereidsParser parser, String sql, boolean retryOriginSql) {
+        return parseWithPlugins(parser, Dialect.SPARK, sql, retryOriginSql,
+                ImmutableList.of(httpPlugin, embeddedPlugin));
     }
 
     private static List<StatementBase> parseWithPlugins(NereidsParser parser, Dialect dialect,
             List<DialectConverterPlugin> plugins) {
+        return parseWithPlugins(parser, dialect, SQL, false, plugins);
+    }
+
+    private static List<StatementBase> parseWithPlugins(NereidsParser parser, Dialect dialect, String sql,
+            boolean retryOriginSql, List<DialectConverterPlugin> plugins) {
         SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.setSqlDialect(dialect.getDialectName());
+        sessionVariable.retryOriginSqlOnConvertFail = retryOriginSql;
 
         Env env = Mockito.mock(Env.class);
         PluginMgr pluginMgr = Mockito.mock(PluginMgr.class);
@@ -402,11 +600,49 @@ public class NereidsParserSparkDialectTest {
 
         try (MockedStatic<Env> envMock = Mockito.mockStatic(Env.class)) {
             envMock.when(Env::getCurrentEnv).thenReturn(env);
-            return parser.parseSQL(SQL, sessionVariable);
+            return parser.parseSQL(sql, sessionVariable);
         }
     }
 
-    private static LongCounterMetric newCounter(String name) {
-        return new LongCounterMetric(name, MetricUnit.REQUESTS, "test counter");
+    private static AutoMappedMetric<LongCounterMetric> newLabeledCounter(String name) {
+        return new AutoMappedMetric<>(dialect -> {
+            LongCounterMetric counter = new LongCounterMetric(name, MetricUnit.REQUESTS, "test counter");
+            counter.addLabel(new MetricLabel("dialect", dialect));
+            return counter;
+        });
+    }
+
+    private static long counterValue(AutoMappedMetric<LongCounterMetric> metric, String dialect) {
+        LongCounterMetric counter = metric.getMetrics().get(dialect);
+        return counter == null ? 0L : counter.getValue();
+    }
+
+    private static final class CustomSparkPlugin extends Plugin implements DialectConverterPlugin {
+        @Override
+        public ImmutableSet<Dialect> acceptDialects() {
+            return ImmutableSet.of(Dialect.SPARK);
+        }
+
+        @Override
+        public List<StatementBase> parseSqlWithDialect(String sql, SessionVariable sessionVariable) {
+            return null;
+        }
+    }
+
+    private static final class SqlRewriteSparkPlugin extends Plugin implements DialectConverterPlugin {
+        @Override
+        public ImmutableSet<Dialect> acceptDialects() {
+            return ImmutableSet.of(Dialect.SPARK);
+        }
+
+        @Override
+        public boolean handlesViaSqlRewrite(SessionVariable sessionVariable) {
+            return true;
+        }
+
+        @Override
+        public List<StatementBase> parseSqlWithDialect(String sql, SessionVariable sessionVariable) {
+            return null;
+        }
     }
 }

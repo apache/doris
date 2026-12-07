@@ -17,35 +17,47 @@
 
 package org.apache.doris.nereids.exceptions;
 
+import org.apache.doris.nereids.parser.Dialect;
+
+import java.util.Objects;
 import java.util.Optional;
 
-/** Base exception for typed Spark dialect conversion failures. */
-public abstract class SparkDialectConversionException extends RuntimeException {
+/** Base exception for typed fail-closed SQL dialect conversion failures. */
+public abstract class DialectConversionException extends RuntimeException {
+    private final Dialect dialect;
     private final Optional<Integer> line;
     private final Optional<Integer> column;
 
-    protected SparkDialectConversionException(String message) {
+    protected DialectConversionException(Dialect dialect, String message) {
         super(message);
+        this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.line = Optional.empty();
         this.column = Optional.empty();
     }
 
-    protected SparkDialectConversionException(String message, Throwable cause) {
+    protected DialectConversionException(Dialect dialect, String message, Throwable cause) {
         super(message, cause);
+        this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.line = Optional.empty();
         this.column = Optional.empty();
     }
 
-    protected SparkDialectConversionException(String message, int line, int column) {
+    protected DialectConversionException(Dialect dialect, String message, int line, int column) {
         super(message);
+        this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.line = Optional.of(line);
         this.column = Optional.of(column);
     }
 
-    protected SparkDialectConversionException(String message, Throwable cause, int line, int column) {
+    protected DialectConversionException(Dialect dialect, String message, Throwable cause, int line, int column) {
         super(message, cause);
+        this.dialect = Objects.requireNonNull(dialect, "dialect");
         this.line = Optional.of(line);
         this.column = Optional.of(column);
+    }
+
+    public Dialect getDialect() {
+        return dialect;
     }
 
     public Optional<Integer> getLine() {

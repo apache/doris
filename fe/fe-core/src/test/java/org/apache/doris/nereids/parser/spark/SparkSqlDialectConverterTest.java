@@ -17,8 +17,9 @@
 
 package org.apache.doris.nereids.parser.spark;
 
-import org.apache.doris.nereids.exceptions.SparkDialectInvalidSyntaxException;
-import org.apache.doris.nereids.exceptions.SparkDialectUnsupportedException;
+import org.apache.doris.nereids.exceptions.DialectInvalidSyntaxException;
+import org.apache.doris.nereids.exceptions.DialectUnsupportedException;
+import org.apache.doris.nereids.parser.Dialect;
 import org.apache.doris.qe.SessionVariable;
 
 import org.junit.jupiter.api.Assertions;
@@ -26,37 +27,46 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 
-/** Tests the conversion boundary before query plan builders are introduced. */
+/** Tests the Spark dialect conversion boundary before query plan builders are introduced. */
 public class SparkSqlDialectConverterTest {
     private final SparkSqlDialectConverter converter = new SparkSqlDialectConverter();
     private final SessionVariable sessionVariable = new SessionVariable();
 
     @Test
-    public void testBridgesParserSyntaxErrorAtConversionBoundary() {
-        SparkDialectInvalidSyntaxException error = Assertions.assertThrowsExactly(
-                SparkDialectInvalidSyntaxException.class,
-                () -> converter.parseSqlWithDialect("SELECT FROM", sessionVariable));
+    public void testNativeStatementDelegatesToNativeParser() {
+        Assertions.assertEquals(Optional.empty(), converter.convert("SHOW TABLES", sessionVariable));
+        Assertions.assertEquals(Optional.empty(), converter.convert("INSERT INTO t VALUES (1)", sessionVariable));
+    }
 
+    @Test
+    public void testBridgesParserSyntaxErrorAtConversionBoundary() {
+        DialectInvalidSyntaxException error = Assertions.assertThrowsExactly(
+                DialectInvalidSyntaxException.class,
+                () -> converter.convert("SELECT FROM", sessionVariable));
+
+        Assertions.assertEquals(Dialect.SPARK, error.getDialect());
         Assertions.assertEquals(Optional.of(1), error.getLine());
         Assertions.assertEquals(Optional.of(7), error.getColumn());
     }
 
     @Test
     public void testBridgesUnclosedCommentLocation() {
-        SparkDialectInvalidSyntaxException error = Assertions.assertThrowsExactly(
-                SparkDialectInvalidSyntaxException.class,
-                () -> converter.parseSqlWithDialect("SELECT 1\nFROM t\n/* unclosed", sessionVariable));
+        DialectInvalidSyntaxException error = Assertions.assertThrowsExactly(
+                DialectInvalidSyntaxException.class,
+                () -> converter.convert("SELECT 1\nFROM t\n/* unclosed", sessionVariable));
 
+        Assertions.assertEquals(Dialect.SPARK, error.getDialect());
         Assertions.assertEquals(Optional.of(3), error.getLine());
         Assertions.assertEquals(Optional.of(0), error.getColumn());
     }
 
     @Test
     public void testValidQueryIsExplicitlyUnsupportedUntilBuildersAreAdded() {
-        SparkDialectUnsupportedException error = Assertions.assertThrowsExactly(
-                SparkDialectUnsupportedException.class,
-                () -> converter.parseSqlWithDialect("SELECT 1", sessionVariable));
+        DialectUnsupportedException error = Assertions.assertThrowsExactly(
+                DialectUnsupportedException.class,
+                () -> converter.convert("SELECT 1", sessionVariable));
 
+        Assertions.assertEquals(Dialect.SPARK, error.getDialect());
         Assertions.assertEquals("query plan conversion is not available in the routing infrastructure",
                 error.getFeatureName());
         Assertions.assertEquals(Optional.of(1), error.getLine());

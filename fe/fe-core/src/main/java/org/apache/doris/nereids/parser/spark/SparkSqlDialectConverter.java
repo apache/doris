@@ -18,43 +18,49 @@
 package org.apache.doris.nereids.parser.spark;
 
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.nereids.exceptions.SparkDialectConverterErrorException;
-import org.apache.doris.nereids.exceptions.SparkDialectInvalidSyntaxException;
-import org.apache.doris.nereids.exceptions.SparkDialectUnsupportedException;
+import org.apache.doris.nereids.exceptions.DialectInvalidSyntaxException;
+import org.apache.doris.nereids.exceptions.DialectUnsupportedException;
+import org.apache.doris.nereids.parser.Dialect;
+import org.apache.doris.nereids.parser.SqlDialectConverter;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.sqlparser.spark.SparkDispatchClassifier;
 import org.apache.doris.sqlparser.spark.SparkParser;
 import org.apache.doris.sqlparser.spark.SparkSqlParser;
 import org.apache.doris.sqlparser.spark.SparkSyntaxException;
 
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Supplier;
-import javax.annotation.Nullable;
 
-/** Converts Spark SQL to Doris statements without native-parser fallback. */
-public class SparkSqlDialectConverter {
+/** Converts Spark SQL queries to Doris statements without native-parser fallback. */
+public class SparkSqlDialectConverter implements SqlDialectConverter {
 
-    /** Parses Spark SQL into Doris statement representations. */
-    public @Nullable List<StatementBase> parseSqlWithDialect(String sql, SessionVariable sessionVariable) {
-        return convert(() -> {
+    @Override
+    public Dialect getDialect() {
+        return Dialect.SPARK;
+    }
+
+    @Override
+    public Optional<List<StatementBase>> convert(String sql, SessionVariable sessionVariable) {
+        if (SparkDispatchClassifier.classify(sql) == SparkDispatchClassifier.SparkDispatch.NATIVE) {
+            return Optional.empty();
+        }
+        return Optional.of(convertQuery(() -> {
             SparkParser.SingleStatementContext statement = SparkSqlParser.parse(sql);
             throw new UnsupportedSparkFeatureException(
                     "query plan conversion is not available in the routing infrastructure", statement.statement());
-        });
+        }));
     }
 
-    private <Result> Result convert(Supplier<Result> builder) {
+    private <Result> Result convertQuery(Supplier<Result> builder) {
         try {
             return builder.get();
         } catch (SparkSyntaxException exception) {
-            throw new SparkDialectInvalidSyntaxException(
-                    exception.getMessage(), exception.getLine(), exception.getColumn());
+            throw new DialectInvalidSyntaxException(
+                    Dialect.SPARK, exception.getMessage(), exception.getLine(), exception.getColumn());
         } catch (UnsupportedSparkFeatureException exception) {
-            throw new SparkDialectUnsupportedException(
-                    exception.getFeatureName(), exception.getLine(), exception.getColumn());
-        } catch (Throwable throwable) {
-            String message = throwable.getMessage() == null
-                    ? throwable.getClass().getSimpleName() : throwable.getMessage();
-            throw new SparkDialectConverterErrorException(message, throwable);
+            throw new DialectUnsupportedException(
+                    Dialect.SPARK, exception.getFeatureName(), exception.getLine(), exception.getColumn());
         }
     }
 }
