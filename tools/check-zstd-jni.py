@@ -24,7 +24,7 @@ import re
 import zipfile
 
 
-def check(paths, version):
+def check(paths, version, allow_empty=False):
     errors = []
     providers = 0
     for root in paths:
@@ -42,7 +42,7 @@ def check(paths, version):
                 for name in natives:
                     if not re.search(r"/libzstd-jni-" + re.escape(version) + r"\.(so|dylib|dll)$", name):
                         errors.append(f"{jar}!/{name}: unexpected native version")
-    if providers == 0:
+    if providers == 0 and not allow_empty:
         errors.append("No zstd-jni provider found")
     for error in errors:
         print(error)
@@ -53,6 +53,8 @@ def check(paths, version):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--allow-empty", action="store_true",
+                        help="Allow packages whose selected modules do not need zstd-jni")
     parser.add_argument("directories", nargs="+", type=Path)
     args = parser.parse_args()
-    raise SystemExit(check(args.directories, args.version))
+    raise SystemExit(check(args.directories, args.version, args.allow_empty))

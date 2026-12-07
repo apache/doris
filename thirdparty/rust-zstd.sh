@@ -16,11 +16,13 @@
 # specific language governing permissions and limitations
 # under the License.
 
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/build-support/python3.sh"
+
 # zstd-sys must use the same static library and legacy default as the CMake build.
 # Run both the version check and Cargo in one environment: pkg-config's Rust crate
 # otherwise prefers HOST_/TARGET_ and target-specific variables over generic ones.
 with_rust_zstd() {
-    python3 - "$@" <<'PYTHON'
+    doris_python3 - "$@" <<'PYTHON'
 import os
 from pathlib import Path
 import subprocess

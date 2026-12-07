@@ -125,6 +125,9 @@ RUN wget -q https://sh.rustup.rs -O /tmp/rustup-init.sh \
 
 # clone lastest source code, download and build third party
 COPY doris ${DEFAULT_DIR}/doris
+# Use the same pinned tools as a cold Lance JNI build on an existing CI image.
+RUN bash -ec '. "${DEFAULT_DIR}/doris/docker/thirdparties/lance-jni-helpers.sh"; \
+    lance_jni_prepare_tools "${DEFAULT_DIR}/doris/thirdparty/installed/lance-build-tools" x86_64'
 # Cargo build scripts run on CentOS 7. The LDB linker introduces a
 # GLIBC_2.18 dependency; use system GCC for Rust linking and retain LDB for C/C++.
 RUN cd ${DEFAULT_DIR}/doris \

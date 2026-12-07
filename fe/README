@@ -37,8 +37,26 @@ libraries are replaced by the library for the distribution's target platform.
 
 Rebuild zstd, lance_c, and paimon_rust together with thirdparty/build-thirdparty.sh
 when refreshing prebuilt dependencies; old Rust archives contain their own zstd.
-Prebuilt third-party directories must include zstd 1.6.0 and libzstd.pc. A C/C++ toolchain,
+Prebuilt third-party directories must include zstd 1.6.0, libzstd.pc, and the
+<archive>.zstd-1.6.0.sha256 for libzstd.a, liblance_c.a and libpaimon_c.a, produced
+by the dependency build. The build rejects missing or mismatched provenance.
+A C/C++ toolchain,
 Cargo/Rust compatible with the pinned Lance SDK (currently Rust 1.91 or newer),
 pkg-config, and the installed protoc are required. Linux packaging also requires
-cargo-zigbuild 0.23.4 and Zig 0.15.2 on PATH; it targets and checks glibc 2.17.
+cargo-zigbuild 0.23.4 and Zig 0.15.2; it targets and checks glibc 2.17.
+The compilation image preinstalls them. On a cache miss, older images download
+verified tools into installed/lance-build-tools; ARM builds compile cargo-zigbuild
+from its pinned version to avoid the upstream binary's glibc 2.34 requirement.
+Use a populated tool cache for builds without network access. A completed JNI
+cache does not require Zig or cargo-zigbuild. Rust still identifies that cache.
 The verified source and compiled JNI cache are under thirdparty/installed/lance-jni.
+
+The Fluss connector and BE scanner also embed RocksDB JNI. Packaging rebuilds
+frocksdbjni 6.20.3-ververica-2.0 from pinned source with Doris's static compression
+libraries, including zstd 1.6.0. Its Java API is unchanged. The result replaces all
+embedded RocksDB natives with the current platform's library. The build uses the
+installed C++ toolchain and JDK; Linux builds must meet the glibc 2.17 floor.
+Sources and verified binaries are cached under thirdparty/installed/rocksdb-jni.
+
+Build helpers require Python 3.6 or newer. They also accept AlmaLinux 8's
+/usr/libexec/platform-python. Set DORIS_BUILD_PYTHON3 for a nonstandard interpreter.

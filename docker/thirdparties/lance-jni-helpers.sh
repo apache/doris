@@ -16,6 +16,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/build-support/python3.sh"
+
 # lance-core embeds a Rust JNI library with its own zstd. Rebuild the pinned SDK
 # with the patched Cargo.lock and Doris's static zstd; replacing zstd-jni alone
 # cannot update this native copy. Keep the SDK version in sync with fe/pom.xml.
@@ -79,22 +81,70 @@ lance_native_download() (
     exit 1
 )
 
+# Shared by the compilation image and cache misses in existing CI images.
+# Install into Doris's private cache; do not change system packages or PATH outside this build.
+lance_jni_prepare_tools() {
+    local cache_dir="$1" arch="$2" zig_hash archive work_dir
+    case "${arch}" in
+        x86_64) zig_hash="02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239" ;;
+        aarch64) zig_hash="958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f" ;;
+        *) echo "Unsupported Lance JNI tools architecture: ${arch}" >&2; return 1 ;;
+    esac
+    mkdir -p "${cache_dir}"
+    export PATH="${cache_dir}/zig-0.15.2:${cache_dir}/cargo/bin:${PATH}"
+    if [[ "$(zig version 2>/dev/null)" != "0.15.2" ]]; then
+        archive=$(lance_native_download "${cache_dir}" "zig-${arch}-linux-0.15.2.tar.xz" \
+            "https://ziglang.org/download/0.15.2/zig-${arch}-linux-0.15.2.tar.xz" "${zig_hash}") || return 1
+        work_dir=$(mktemp -d "${cache_dir}/.zig.XXXXXX")
+        if ! tar xJf "${archive}" --strip-components=1 -C "${work_dir}"; then
+            rm -rf "${work_dir}"
+            return 1
+        fi
+        rm -rf "${cache_dir}/zig-0.15.2"
+        mv "${work_dir}" "${cache_dir}/zig-0.15.2"
+    fi
+    if [[ "$(cargo-zigbuild --version 2>/dev/null)" != "cargo-zigbuild 0.23.4" ]]; then
+        if [[ "${arch}" == x86_64 ]]; then
+            # The musl binary also runs on the CentOS 7 compilation image.
+            archive=$(lance_native_download "${cache_dir}" "cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
+                "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.23.4/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz" \
+                "9e3cf73485edbd45905c8aadbc0fdf869c7ddc3848f0c898229f2680db52e44b") || return 1
+            work_dir=$(mktemp -d "${cache_dir}/.cargo-zigbuild.XXXXXX")
+            if ! tar xJf "${archive}" --strip-components=1 -C "${work_dir}"; then
+                rm -rf "${work_dir}"
+                return 1
+            fi
+            mkdir -p "${cache_dir}/cargo/bin"
+            mv "${work_dir}/cargo-zigbuild" "${cache_dir}/cargo/bin/"
+            rm -rf "${work_dir}"
+        else
+            # Upstream's ARM GNU binary requires glibc 2.34, above AlmaLinux 8.
+            cargo install --locked --version 0.23.4 cargo-zigbuild --root "${cache_dir}/cargo" >&2 || return 1
+        fi
+    fi
+    [[ "$(zig version)" == "0.15.2" && "$(cargo-zigbuild --version)" == "cargo-zigbuild 0.23.4" ]]
+}
+
 # Serialize builds and publication in a shared prebuilt directory. Cargo's own lock
 # does not cover source extraction or the copy of the completed shared library.
 lance_jni_build() (
     local cache_dir="$1/installed/lance-jni"
     mkdir -p "${cache_dir}"
-    python3 - "${cache_dir}/build.lock" "${BASH_SOURCE[0]}" "$@" <<'PYTHON'
+    native_build_with_lock "${cache_dir}/build.lock" "${BASH_SOURCE[0]}" lance_jni_build_locked "$@"
+)
+
+native_build_with_lock() {
+    doris_python3 - "$@" <<'PYTHON'
 import fcntl
 import subprocess
 import sys
 with open(sys.argv[1], "w") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
-    result = subprocess.run(["bash", "-c", '. "$1"; lance_jni_build_locked "$2" "$3" "$4"',
+    result = subprocess.run(["bash", "-c", '. "$1"; shift; "$@"',
                              "bash", *sys.argv[2:]], pass_fds=(lock.fileno(),))
     sys.exit(result.returncode)
 PYTHON
-)
+}
 
 # Print the library path on stdout; Cargo diagnostics go to stderr.
 lance_jni_build_locked() (
@@ -113,11 +163,6 @@ lance_jni_build_locked() (
             target_option="${target}.2.17"
             library="liblance_jni.so"
             cargo_command=(cargo zigbuild)
-            if [[ "$(cargo-zigbuild --version)" != "cargo-zigbuild 0.23.4" ||
-                  "$(zig version)" != "0.15.2" ]]; then
-                echo "Lance JNI requires cargo-zigbuild 0.23.4 and Zig 0.15.2." >&2
-                exit 1
-            fi
             ;;
         Darwin/arm64|Darwin/aarch64)
             target="aarch64-apple-darwin"; target_option="${target}"; library="liblance_jni.dylib" ;;
@@ -136,6 +181,9 @@ lance_jni_build_locked() (
     build_dir="${cache_dir}/build-${fingerprint}"
     source_dir="${build_dir}/source"
     if [[ ! -f "${build_dir}/complete" ]]; then
+        if [[ "${target_system}" == Linux ]]; then
+            lance_jni_prepare_tools "${thirdparty_dir}/installed/lance-build-tools" "${target_arch}"
+        fi
         archive=$(lance_native_download "${cache_dir}" "${LANCE_JNI_SOURCE}" \
             "${LANCE_JNI_SOURCE_URL}" "${LANCE_JNI_SOURCE_SHA256}")
         rm -rf "${source_dir}"
@@ -181,7 +229,7 @@ lance_jni_replace() (
         *) echo "Unsupported Lance JNI target: ${target_system}/${target_arch}" >&2; exit 1 ;;
     esac
     local target_jar="${plugin_lib_dir}/lance-core-${LANCE_JNI_VERSION}.jar"
-    local library work_dir source_hash packaged_hash
+    local library
     local -a lance_jars
     shopt -s nullglob
     lance_jars=("${plugin_lib_dir}/"lance-core-*.jar)
@@ -190,27 +238,35 @@ lance_jni_replace() (
         exit 1
     fi
     library=$(lance_jni_build "${thirdparty_dir}" "${target_system}" "${target_arch}")
-    work_dir=$(mktemp -d "${plugin_lib_dir}/.lance-jni.XXXXXX")
+    native_jar_replace "${target_jar}" "${library}" "${entry}" 'nativelib/*/liblance_jni.*' || exit 1
+
+    lance_arrow_cdata_jni_replace "${plugin_lib_dir}" "${thirdparty_dir}" "${target_system}" "${target_arch}"
+)
+
+# Publish only after verifying the replacement; failed ZIP operations preserve the deployed jar.
+native_jar_replace() (
+    set -eo pipefail
+    local target_jar="$1" library="$2" entry="$3" pattern="$4"
+    local work_dir source_hash packaged_hash
+    work_dir=$(mktemp -d "$(dirname "${target_jar}")/.native-jni.XXXXXX") || exit 1
     trap 'rm -rf -- "${work_dir}"' EXIT
     mkdir -p "${work_dir}/$(dirname "${entry}")"
-    cp "${library}" "${work_dir}/${entry}"
+    cp "${library}" "${work_dir}/${entry}" || exit 1
     source_hash=$(sha256sum "${library}" | awk '{print $1}')
     # Only replace the deployed jar after the repacked entry is verified.
-    cp -p "${target_jar}" "${work_dir}/lance-core.jar"
+    cp -p "${target_jar}" "${work_dir}/repacked.jar" || exit 1
     (
         cd "${work_dir}"
-        zip -qd lance-core.jar 'nativelib/*/liblance_jni.*'
-        zip -q lance-core.jar "${entry}"
-    )
-    packaged_hash=$(unzip -p "${work_dir}/lance-core.jar" "${entry}" | sha256sum | awk '{print $1}')
+        zip -qd repacked.jar "${pattern}" || exit 1
+        zip -q repacked.jar "${entry}" || exit 1
+    ) || exit 1
+    packaged_hash=$(unzip -p "${work_dir}/repacked.jar" "${entry}" | sha256sum | awk '{print $1}')
     if [[ "${source_hash}" != "${packaged_hash}" ]]; then
         echo "ERROR: JNI checksum mismatch in ${target_jar}" >&2
         exit 1
     fi
-    mv -f "${work_dir}/lance-core.jar" "${target_jar}"
+    mv -f "${work_dir}/repacked.jar" "${target_jar}" || exit 1
     echo "Replaced ${target_jar}!/${entry} (SHA256: ${packaged_hash})"
-
-    lance_arrow_cdata_jni_replace "${plugin_lib_dir}" "${thirdparty_dir}" "${target_system}" "${target_arch}"
 )
 
 # Kept separate so packaging checks can compile and exercise the same JNI sources on the build host.

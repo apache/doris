@@ -75,4 +75,6 @@ jobs:
           changed cdc_client_changes fs_brokers/cdc_client/
           changed thirdparty_changes thirdparty/ env.sh
           changed focused_test_changes regression-test/pipeline/external/conf/fe.conf \
-            thirdparty/test/adbc-jni-config-test.sh .github/workflows/build-thirdparty.yml
+            thirdparty/test/adbc-jni-config-test.sh .github/workflows/build-thirdparty.yml \
+            build.sh build-support/python3.sh build-support/tests/ \
+            tools/check-zstd-jni.py docker/thirdparties/

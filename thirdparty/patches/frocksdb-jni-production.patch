@@ -1,0 +1,53 @@
+--- a/java/Makefile
++++ b/java/Makefile
+@@ -263,7 +263,7 @@
+ 	$(AM_V_GEN)mkdir -p $(JAVADOC)
+ 	$(AM_V_at)javadoc -d $(JAVADOC) -sourcepath $(MAIN_SRC) -subpackages org
+ 
+-javalib: java java_test javadocs
++javalib: java
+ 
+ java:
+ 	$(AM_V_GEN)mkdir -p $(MAIN_CLASSES)
+--- a/src.mk
++++ b/src.mk
+@@ -592,7 +592,6 @@
+   java/rocksjni/memtablejni.cc                                \
+   java/rocksjni/memory_util.cc                                \
+   java/rocksjni/merge_operator.cc                             \
+-  java/rocksjni/native_comparator_wrapper_test.cc             \
+   java/rocksjni/optimistic_transaction_db.cc                  \
+   java/rocksjni/optimistic_transaction_options.cc             \
+   java/rocksjni/options.cc                                    \
+@@ -605,7 +604,6 @@
+   java/rocksjni/restorejni.cc                                 \
+   java/rocksjni/rocks_callback_object.cc                      \
+   java/rocksjni/rocksjni.cc                                   \
+-  java/rocksjni/rocksdb_exception_test.cc                     \
+   java/rocksjni/slice.cc                                      \
+   java/rocksjni/snapshot.cc                                   \
+   java/rocksjni/sst_file_manager.cc                           \
+@@ -629,11 +627,9 @@
+   java/rocksjni/transaction_notifier.cc                       \
+   java/rocksjni/transaction_notifier_jnicallback.cc           \
+   java/rocksjni/ttl.cc                                        \
+-  java/rocksjni/testable_event_listener.cc                    \
+   java/rocksjni/wal_filter.cc                                 \
+   java/rocksjni/wal_filter_jnicallback.cc                     \
+   java/rocksjni/write_batch.cc                                \
+   java/rocksjni/writebatchhandlerjnicallback.cc               \
+-  java/rocksjni/write_batch_test.cc                           \
+   java/rocksjni/write_batch_with_index.cc                     \
+   java/rocksjni/write_buffer_manager.cc
+--- a/Makefile
++++ b/Makefile
+@@ -18,7 +18,8 @@
+ 
+ CLEAN_FILES = # deliberately empty, so we can append below.
+ CFLAGS += ${EXTRA_CFLAGS}
+-CXXFLAGS += ${EXTRA_CXXFLAGS}
++# Supply standard headers that this SDK used to get through libstdc++ includes.
++CXXFLAGS += -include cstdint -include system_error ${EXTRA_CXXFLAGS}
+ LDFLAGS += $(EXTRA_LDFLAGS)
+ MACHINE ?= $(shell uname -m)
+ ARFLAGS = ${EXTRA_ARFLAGS} rs

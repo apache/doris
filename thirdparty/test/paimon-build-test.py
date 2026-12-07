@@ -18,9 +18,11 @@
 
 """Run with python3 thirdparty/test/paimon-build-test.py; no Rust downloads required."""
 
+import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -54,7 +56,7 @@ class PaimonBuildTest(unittest.TestCase):
                               cwd=self.work, text=True, capture_output=True)
 
     def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False,
-                      build_be=1, compile_bench=0, expect_reuse=False):
+                      build_be=1, compile_bench=0, expect_reuse=False, stale=None):
         # Subtests share the fixture directory; a prior rebuild must not mask a later skipped gate.
         (self.work / "build.log").unlink(missing_ok=True)
         if missing is not None:
@@ -67,14 +69,21 @@ class PaimonBuildTest(unittest.TestCase):
             sentinel = "libbrotlienc.a"
         files = ["lib/" + sentinel, "lib64/liblance_c.a", "lib64/libpaimon_c.a",
                  "lib/libavrocpp_s.a", "include/avro/Generic.hh",
-                 "include/paimon_rust/paimon.h"]
+                 "include/paimon_rust/paimon.h", "lib64/libzstd.a"]
         for name in files:
             if name != missing:
                 self.write("installed/" + name, "" if name == empty else "complete")
+        for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+            if archive != stale and (self.work / "installed/lib64" / archive).exists():
+                entries = []
+                for name in (archive, "libzstd.a"):
+                    contents = (self.work / "installed/lib64" / name).read_bytes()
+                    entries.append(hashlib.sha256(contents).hexdigest() + "  " + name)
+                self.write("installed/lib64/" + archive + ".zstd-1.6.0.sha256", "\n".join(entries) + "\n")
         # Execute the real installation gate, replacing only the expensive build.
         if not installed_only:
             self.executable("build-thirdparty.sh", 'printf "%s\\n" "$*" > "$BUILD_LOG"\n')
-        self.env.update(DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
+        self.env.update(DORIS_HOME=str(ROOT), DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
                         CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"),
                         BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench))
         result = self.run_bash(gate)
@@ -93,6 +102,14 @@ class PaimonBuildTest(unittest.TestCase):
             self.assertFalse((self.work / "installed/lib64/liblance_c.a").exists())
         else:
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
+
+    def test_each_stale_native_archive_rebuilds(self):
+        for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+            with self.subTest(archive=archive):
+                self.check_install("Linux", None, expect_rebuild=True, stale=archive)
+
+    def test_stale_installed_only_image_preserves_dependencies(self):
+        self.check_install("Linux", None, expect_rebuild=True, installed_only=True, stale="liblance_c.a")
 
     def test_old_linux_install_rebuilds(self):
         self.check_install("Linux", "lib64/libpaimon_c.a")
@@ -279,6 +296,9 @@ while [[ "$1" != --output ]]; do shift; done
 printf '/* Generated test header */\n' > "$2"
 ''')
         self.write("src/paimon/Cargo.toml")
+        self.write("installed/lib64/libzstd.a", "zstd fixture")
+        self.write("installed/lib64/pkgconfig/libzstd.pc",
+                   "prefix=/old\nName: zstd\nDescription: fixture\nVersion: 1.6.0\nLibs: -lzstd\n")
         self.env.update(PATH=str(self.work / "bin") + os.pathsep + os.environ["PATH"],
                         TP_SOURCE_DIR=str(self.work / "src"), PAIMON_RUST_SOURCE="paimon",
                         TP_INSTALL_DIR=str(self.work / "installed"), BUILD_DIR="build",
@@ -293,7 +313,9 @@ printf '/* Generated test header */\n' > "$2"
             self.env["CARGO"] = str(cargo)
         if inherited_offline:
             self.env["CARGO_NET_OFFLINE"] = inherited_offline
-        result = self.run_bash("check_if_source_exist() { :; }\n" + self.archive_installer()
+        result = self.run_bash('. ' + shlex.quote(str(ROOT / "thirdparty/rust-zstd.sh"))
+                               + '\n. ' + shlex.quote(str(ROOT / "thirdparty/zstd-provenance.sh"))
+                               + "\ncheck_if_source_exist() { :; }\n" + self.archive_installer()
                                + "\n" + function + "\nbuild_paimon_rust")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         expected = "true" if offline.upper() == "ON" else inherited_offline or "unset"

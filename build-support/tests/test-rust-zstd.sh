@@ -39,7 +39,7 @@ assert os.environ["ZSTD_SYS_USE_PKG_CONFIG"] == "1"
 for key in os.environ:
     if key.startswith(("PKG_CONFIG", "HOST_PKG_CONFIG", "TARGET_PKG_CONFIG")):
         assert key in ("PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"), key
-assert subprocess.check_output(["pkg-config", "--variable=libdir", "libzstd"], text=True).strip() == sys.argv[1] + "/installed/lib64"
+assert subprocess.check_output(["pkg-config", "--variable=libdir", "libzstd"], universal_newlines=True).strip() == sys.argv[1] + "/installed/lib64"
 PYTHON
 env HOST_PKG_CONFIG_PATH=/wrong TARGET_PKG_CONFIG_LIBDIR=/wrong \
     PKG_CONFIG_PATH_x86_64-unknown-linux-gnu=/wrong \

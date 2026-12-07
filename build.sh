@@ -480,6 +480,7 @@ if [[ "${CLEAN}" -eq 1 && "${BUILD_BE}" -eq 0 && "${BUILD_FE}" -eq 0 && ${BUILD_
 fi
 
 # build thirdparty libraries if necessary. check last thirdparty lib installation
+. "${DORIS_HOME}/thirdparty/zstd-provenance.sh"
 if [[ "${TARGET_SYSTEM}" == 'Darwin' ]]; then
     LAST_THIRDPARTY_LIB='libbrotlienc.a'
 else
@@ -499,7 +500,8 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
       ! -f "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
       ! -s "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
       ! -s "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
-      -e "${DORIS_THIRDPARTY}/installed/lib64/.paimon-installing" ]]; then
+      -e "${DORIS_THIRDPARTY}/installed/lib64/.paimon-installing" ]] ||
+      ! check_zstd_provenance "${DORIS_THIRDPARTY}/installed"; then
     # Compilation images may contain only installed artifacts; never erase them without a rebuild source.
     if [[ ! -f "${DORIS_THIRDPARTY}/build-thirdparty.sh" ]]; then
         echo "Third-party dependencies require a rebuild, but build-thirdparty.sh is missing." >&2
@@ -1243,6 +1245,7 @@ mkdir -p "${DORIS_OUTPUT}"
 if [[ "${BUILD_FE}" -eq 1 ]]; then
     install -d "${DORIS_OUTPUT}/fe/bin" "${DORIS_OUTPUT}/fe/conf" \
         "${DORIS_OUTPUT}/fe/webroot" "${DORIS_OUTPUT}/fe/lib"
+    zstd_jni_dirs=("${DORIS_OUTPUT}/fe/lib")
 
     cp -r -p "${DORIS_HOME}/bin"/*_fe.sh "${DORIS_OUTPUT}/fe/bin"/
     cp -r -p "${DORIS_HOME}/conf/fe.conf" "${DORIS_OUTPUT}/fe/conf"/
@@ -1322,6 +1325,7 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     FS_PLUGIN_DIR="${DORIS_OUTPUT}/fe/plugins/filesystem"
     for fs_module in s3 gcs minio ozone azure oss cos obs hdfs oss-hdfs jfs local broker http; do
         fs_plugin_target="${FS_PLUGIN_DIR}/${fs_module}"
+        zstd_jni_dirs+=("${fs_plugin_target}")
         fs_module_dir="${DORIS_HOME}/fe/fe-filesystem/fe-filesystem-${fs_module}"
         if [ ! -d "${fs_module_dir}" ]; then
             continue
@@ -1354,6 +1358,7 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     CONN_PLUGIN_DIR="${DORIS_OUTPUT}/fe/plugins/connector"
     for conn_module in es jdbc maxcompute trino hms hive paimon hudi iceberg adbc fluss mongodb lance; do
         conn_plugin_target="${CONN_PLUGIN_DIR}/${conn_module}"
+        zstd_jni_dirs+=("${conn_plugin_target}")
         conn_module_dir="${DORIS_HOME}/fe/fe-connector/fe-connector-${conn_module}"
         if [ ! -d "${conn_module_dir}" ]; then
             continue
@@ -1392,6 +1397,7 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     mkdir -p "${AUTHZ_PLUGIN_DIR}"
     for authz_module in ranger-doris ranger-hive; do
         authz_plugin_target="${AUTHZ_PLUGIN_DIR}/${authz_module}"
+        zstd_jni_dirs+=("${authz_plugin_target}")
         authz_module_dir="${DORIS_HOME}/fe/fe-authorization/fe-authorization-plugins/fe-authorization-plugin-${authz_module}"
         if [ ! -d "${authz_module_dir}" ]; then
             continue
@@ -1422,8 +1428,17 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     fi
     unset ICEBERG_CONN_LIB
 
-    python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 \
-        "${DORIS_OUTPUT}/fe/lib" "${DORIS_OUTPUT}/fe/plugins"
+    . "${DORIS_HOME}/build-support/python3.sh"
+    # Include retained managed plugins, but not operator-owned plugin drop points.
+    existing_zstd_jni_dirs=()
+    for zstd_jni_dir in "${zstd_jni_dirs[@]}"; do
+        if [[ -d "${zstd_jni_dir}" ]]; then
+            existing_zstd_jni_dirs+=("${zstd_jni_dir}")
+        fi
+    done
+    doris_python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 \
+        "${existing_zstd_jni_dirs[@]}"
+    unset zstd_jni_dirs existing_zstd_jni_dirs zstd_jni_dir
 
     # Replace Lance JNI with the rebuilt library for this platform. Linux builds retain the
     # glibc 2.17 floor; Arrow C Data JNI also uses static C++ runtimes on Linux x86_64.
@@ -1435,6 +1450,13 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
         lance_jni_replace "${LANCE_CONN_LIB}" "${DORIS_THIRDPARTY}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
     fi
     unset LANCE_CONN_LIB
+
+    FLUSS_CONN_LIB="${DORIS_OUTPUT}/fe/plugins/connector/fluss/lib"
+    if [[ -d "${FLUSS_CONN_LIB}" ]]; then
+        . "${DORIS_HOME}/docker/thirdparties/rocksdb-jni-helpers.sh"
+        rocksdb_jni_replace "${FLUSS_CONN_LIB}" "${DORIS_THIRDPARTY}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
+    fi
+    unset FLUSS_CONN_LIB
 
     if [ "${TARGET_SYSTEM}" = "Darwin" ] || [ "${TARGET_SYSTEM}" = "Linux" ]; then
       mkdir -p "${DORIS_OUTPUT}/fe/arthas"
@@ -1715,10 +1737,26 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
     # library to a UUID-suffixed file and loads that copy for the asking classloader. Each plugin,
     # and libhdfs on the system classpath beside them, gets a binding of its own.
 
-    if [[ "${BUILD_BE_JAVA_EXTENSIONS}" -eq 1 ]]; then
-        python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 \
-            "${DORIS_OUTPUT}/be/lib" "${DORIS_OUTPUT}/be/plugins"
+    . "${DORIS_HOME}/build-support/python3.sh"
+    # A native-only rebuild retains managed Java artifacts. Audit them too.
+    # An explicit module exclusion can leave a valid package with no zstd consumers.
+    zstd_jni_dirs=("${DORIS_OUTPUT}/be/lib")
+    for zstd_jni_dir in "${DORIS_OUTPUT}/be/plugins/jni" \
+        "${DORIS_OUTPUT}/be/plugins/jni_fs/jindofs" "${DORIS_OUTPUT}/be/plugins/jni_fs/juicefs"; do
+        if [[ -d "${zstd_jni_dir}" ]]; then
+            zstd_jni_dirs+=("${zstd_jni_dir}")
+        fi
+    done
+    doris_python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 --allow-empty \
+        "${zstd_jni_dirs[@]}"
+    unset zstd_jni_dirs zstd_jni_dir
+
+    FLUSS_BE_PLUGIN="${DORIS_OUTPUT}/be/plugins/jni/fluss"
+    if [[ -d "${FLUSS_BE_PLUGIN}" ]]; then
+        . "${DORIS_HOME}/docker/thirdparties/rocksdb-jni-helpers.sh"
+        rocksdb_jni_replace "${FLUSS_BE_PLUGIN}" "${DORIS_THIRDPARTY}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
     fi
+    unset FLUSS_BE_PLUGIN
 
     # The layout the isolation rests on, checked on the tree that was just deployed: the SPI jars
     # carry nothing but the SPI, no plugin ships a copy of them, no plugin directory holds the same
