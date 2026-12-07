@@ -129,12 +129,13 @@ Status ResultFileSinkLocalState::close(RuntimeState* state, Status exec_status) 
         }
     }
     // close sender, this is normal path end
+    Status sender_st = Status::OK();
     if (_sender) {
         int64_t written_rows = _writer == nullptr ? 0 : _writer->get_written_rows();
         state->get_query_ctx()->resource_ctx()->io_context()->update_returned_rows(written_rows);
         bool is_fully_closed = false;
-        RETURN_IF_ERROR(_sender->close(state->fragment_instance_id(), final_status, written_rows,
-                                       is_fully_closed));
+        sender_st = _sender->close(state->fragment_instance_id(), final_status, written_rows,
+                                   is_fully_closed);
         // Schedule deferred cleanup only when the last instance closes the shared
         // buffer.  In parallel outfile mode the buffer is keyed by query_id; in
         // non-parallel mode it is keyed by fragment_instance_id.  Either way,
@@ -147,7 +148,10 @@ Status ResultFileSinkLocalState::close(RuntimeState* state, Status exec_status) 
         }
     }
 
-    return Base::close(state, exec_status);
+    // Always wake the async writer before propagating a sender error.
+    Status base_st = Base::close(state, exec_status);
+    RETURN_IF_ERROR(sender_st);
+    return base_st;
 }
 
 Status ResultFileSinkOperatorX::sink_impl(RuntimeState* state, Block* in_block, bool eos) {
