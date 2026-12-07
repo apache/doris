@@ -16,6 +16,7 @@
 // under the License.
 
 import java.util.concurrent.TimeUnit
+import org.apache.doris.regression.util.NodeType
 import org.awaitility.Awaitility
 
 suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
@@ -111,60 +112,50 @@ suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
             .sort { a, b -> (a.ReplicaId as long) <=> (b.ReplicaId as long) }
     assertEquals(replicaNum, replicas.size())
     def targetReplica = replicas.last()
-    String tabletId = targetReplica.TabletId
     String targetBeId = targetReplica.BackendId
+    def targetBe = aliveBackends.find { it.BackendId.toString() == targetBeId }
+    assertNotNull(targetBe)
     int targetReplicaIdx = replicas.size() - 1
     String targetReplicaId = targetReplica.ReplicaId
     long baseVersion = targetReplica.Version as long
     long expectedVersion = baseVersion + 2
 
-    // A BAD replica on a table whose replicas cover every alive BE is FORCE_REDUNDANT, so the scheduler
-    // could drop and recreate it with a full clone. Keep the scheduler off while the version gap is built,
-    // so that repair can only be an incremental clone onto the existing replica.
+    // Keep the tablet scheduler off while failing prepare_txn on the target BE so the two loads commit
+    // on the remaining replicas (min_load_replica_num = 1) and leave a clean version gap on the target
+    // replica without racing with ReportHandler or dropping and recreating the replica.
     setFeConfigTemporary([disable_tablet_scheduler: true]) {
-        // Mark the target replica bad so subsequent loads skip it on disk.
-        sql """
-            ADMIN SET REPLICA STATUS PROPERTIES(
-                "tablet_id" = "${tabletId}",
-                "backend_id" = "${targetBeId}",
-                "status" = "bad"
-            )
-        """
+        String txnFailDebugPoint = "TxnManager.prepare_txn.random_failed"
+        GetDebugPoint().enableDebugPoint(
+                targetBe.Host, targetBe.HttpPort as int, NodeType.BE, txnFailDebugPoint, [percent: "1.0"])
+        try {
+            sql """
+                INSERT INTO test_multi_inverted_index_clone
+                SELECT number % 10, 40 + number, concat('営業職を募集 Sales engineer ', 40 + number), '2026-01-01 00:02:00'
+                FROM numbers("number" = "20")
+            """
+            sql """
+                INSERT INTO test_multi_inverted_index_clone
+                SELECT number % 10, 60 + number, concat('開発職を募集 Backend developer ', 60 + number), '2026-01-01 00:03:00'
+                FROM numbers("number" = "20")
+            """
+        } finally {
+            GetDebugPoint().disableDebugPoint(
+                    targetBe.Host, targetBe.HttpPort as int, NodeType.BE, txnFailDebugPoint)
+        }
 
-        sql """
-            INSERT INTO test_multi_inverted_index_clone
-            SELECT number % 10, 40 + number, concat('営業職を募集 Sales engineer ', 40 + number), '2026-01-01 00:02:00'
-            FROM numbers("number" = "20")
-        """
-        sql """
-            INSERT INTO test_multi_inverted_index_clone
-            SELECT number % 10, 60 + number, concat('開発職を募集 Backend developer ', 60 + number), '2026-01-01 00:03:00'
-            FROM numbers("number" = "20")
-        """
-
-        // The target replica must be the original one and must miss the two new versions on disk.
+        // Wait until publish marks the target replica with the missing versions and verify on disk
+        // that the original replica did not receive the two gap versions.
+        Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until {
+            def curReplica = sql_return_maparray("SHOW TABLETS FROM test_multi_inverted_index_clone")
+                    .find { it.BackendId.toString() == targetBeId }
+            curReplica != null && (curReplica.Version as long) == baseVersion
+                    && (curReplica.LstFailedVersion as long) == expectedVersion
+        }
         def gapReplica = sql_return_maparray("SHOW TABLETS FROM test_multi_inverted_index_clone")
                 .find { it.BackendId.toString() == targetBeId }
         assertNotNull(gapReplica)
         assertEquals(targetReplicaId, gapReplica.ReplicaId.toString())
         assertEquals(baseVersion, getRowsetVersions(gapReplica.MetaUrl).collect { it[1] }.max())
-
-        // Restore status to ok with last_failed_version set so TabletScheduler repairs it via incremental clone.
-        sql """
-            ADMIN SET REPLICA STATUS PROPERTIES(
-                "tablet_id" = "${tabletId}",
-                "backend_id" = "${targetBeId}",
-                "status" = "ok"
-            )
-        """
-        sql """
-            ADMIN SET REPLICA VERSION PROPERTIES(
-                "tablet_id" = "${tabletId}",
-                "backend_id" = "${targetBeId}",
-                "version" = "${baseVersion}",
-                "last_failed_version" = "${expectedVersion}"
-            )
-        """
     }
     sql """ ADMIN REPAIR TABLE test_multi_inverted_index_clone """
 

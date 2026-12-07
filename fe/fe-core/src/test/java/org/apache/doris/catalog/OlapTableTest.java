@@ -994,6 +994,31 @@ public class OlapTableTest {
         remote = createStorageSchemaRestoreTable();
         remote.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V3);
         Assertions.assertFalse(local.hasSameStorageSchema(remote));
+
+        // Index-free tables do not write inverted or ANN index files, so differing formats remain compatible.
+        OlapTable localNoIdx = createStorageSchemaRestoreTable();
+        localNoIdx.setIndexes(Lists.newArrayList());
+        localNoIdx.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V2);
+        OlapTable remoteNoIdx = createStorageSchemaRestoreTable();
+        remoteNoIdx.setIndexes(Lists.newArrayList());
+        remoteNoIdx.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V3);
+        Assertions.assertTrue(localNoIdx.hasSameStorageSchema(remoteNoIdx));
+
+        // Tables with ANN indexes still require matching inverted index storage format.
+        OlapTable localAnn = createStorageSchemaRestoreTable();
+        localAnn.setIndexes(Lists.newArrayList(new Index(7003L, "idx_ann", Lists.newArrayList("v"), IndexType.ANN,
+                Maps.newHashMap(), "")));
+        localAnn.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V2);
+        OlapTable remoteAnn = createStorageSchemaRestoreTable();
+        remoteAnn.setIndexes(Lists.newArrayList(new Index(7003L, "idx_ann", Lists.newArrayList("v"), IndexType.ANN,
+                Maps.newHashMap(), "")));
+        remoteAnn.setInvertedIndexFileStorageFormat(TInvertedIndexFileStorageFormat.V3);
+        Assertions.assertFalse(localAnn.hasSameStorageSchema(remoteAnn));
+
+        // Materialized indexes with different keys types must be rejected even when columns match.
+        remote = createStorageSchemaRestoreTable();
+        remote.getBaseIndexMeta().setKeysType(KeysType.DUP_KEYS);
+        Assertions.assertFalse(local.hasSameStorageSchema(remote));
     }
 
     private static OlapTable createStorageSchemaRestoreTable() {

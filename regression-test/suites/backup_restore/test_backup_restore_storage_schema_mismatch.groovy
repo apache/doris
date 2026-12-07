@@ -104,6 +104,8 @@ suite("test_backup_restore_storage_schema_mismatch", "backup_restore") {
     syncer.waitAllRestoreFinish(dbName)
     restoreRows = sql_return_maparray "SHOW RESTORE FROM ${dbName}"
     assertEquals("FINISHED", restoreRows.last().State)
+    sql "SET enable_match_without_inverted_index = false"
+    sql "SET enable_fallback_on_missing_inverted_index = false"
     order_qt_idx "SELECT * FROM br_storage_schema_idx WHERE v MATCH_ANY 'hello doris'"
 
     // The restored table keeps the ids of the backup, so restoring into it again is allowed.

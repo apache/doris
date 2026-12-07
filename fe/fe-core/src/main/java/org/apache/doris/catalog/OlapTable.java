@@ -868,15 +868,22 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return Status.OK;
     }
 
+    private boolean hasInvertedOrAnnIndex() {
+        return hasIndexOfType(IndexType.INVERTED) || hasIndexOfType(IndexType.ANN);
+    }
+
     public boolean hasSameStorageSchema(OlapTable other) {
+        boolean checkInvertedIndexFormat = hasInvertedOrAnnIndex() || other.hasInvertedOrAnnIndex();
         if (indexNameToId.size() != other.indexNameToId.size()
                 || getEnableUniqueKeyMergeOnWrite() != other.getEnableUniqueKeyMergeOnWrite()
-                || getInvertedIndexFileStorageFormat() != other.getInvertedIndexFileStorageFormat()) {
+                || (checkInvertedIndexFormat
+                        && getInvertedIndexFileStorageFormat() != other.getInvertedIndexFileStorageFormat())) {
             return false;
         }
         for (Map.Entry<String, Long> entry : indexNameToId.entrySet()) {
             Long otherIdxId = other.indexNameToId.get(entry.getKey());
             if (otherIdxId == null
+                    || getKeysTypeByIndexId(entry.getValue()) != other.getKeysTypeByIndexId(otherIdxId)
                     || !Lists.transform(getSchemaByIndexId(entry.getValue(), true), ColumnToThrift::toThrift).equals(
                     Lists.transform(other.getSchemaByIndexId(otherIdxId, true), ColumnToThrift::toThrift))) {
                 return false;
