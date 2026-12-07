@@ -22,6 +22,7 @@
 #include <gtest/gtest-test-part.h>
 
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -33,15 +34,15 @@ public:
     ScopedEmptyStackTraceFault()
             : _enable_debug_points(config::enable_debug_points),
               _enable_stacktrace(config::enable_stacktrace) {
-        config::enable_debug_points = true;
-        config::enable_stacktrace = true;
+        test::set_config(config::enable_debug_points, true);
+        test::set_config(config::enable_stacktrace, true);
         DebugPoints::instance()->add("StackTrace::tryCapture.empty_trace");
     }
 
     ~ScopedEmptyStackTraceFault() {
         DebugPoints::instance()->remove("StackTrace::tryCapture.empty_trace");
-        config::enable_stacktrace = _enable_stacktrace;
-        config::enable_debug_points = _enable_debug_points;
+        test::set_config(config::enable_stacktrace, _enable_stacktrace);
+        test::set_config(config::enable_debug_points, _enable_debug_points);
     }
 
 private:

@@ -45,6 +45,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -626,11 +627,11 @@ TEST_F(VIcebergMergeSinkTest, TestDeleteCloseFailureRemovesBothInnerSinkFiles) {
                                                       delete_path.string());
 
     bool previous_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("VIcebergDeleteSink.close.inject_failure");
     Status status = sink->close(Status::OK());
     DebugPoints::instance()->clear();
-    config::enable_debug_points = previous_enable_debug_points;
+    test::set_config(config::enable_debug_points, previous_enable_debug_points);
 
     EXPECT_FALSE(status.ok());
     EXPECT_NE(std::string::npos, status.to_string().find("injected Iceberg delete close failure"));

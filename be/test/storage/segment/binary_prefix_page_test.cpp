@@ -19,8 +19,10 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <fstream>
 #include <iostream>
+#include <string_view>
 
 #include "common/logging.h"
 #include "core/data_type/data_type_factory.hpp"
@@ -183,6 +185,26 @@ TEST_F(BinaryPrefixPageTest, TestEncodeAndDecode) {
 
 TEST_F(BinaryPrefixPageTest, TestEncodeAndDecode2) {
     test_encode_and_decode2();
+}
+
+TEST_F(BinaryPrefixPageTest, SharesHighBitPrefixBytes) {
+    const std::array values {Slice("\xE4\x61", 2), Slice("\xE4\x62", 2)};
+    PageBuilder* builder = nullptr;
+    ASSERT_TRUE(BinaryPrefixPageBuilder::create(&builder, PageBuilderOptions {}).ok());
+    std::unique_ptr<PageBuilder> page_builder(builder);
+
+    size_t count = values.size();
+    ASSERT_TRUE(page_builder->add(reinterpret_cast<const uint8_t*>(values.data()), &count).ok());
+    ASSERT_EQ(values.size(), count);
+
+    OwnedSlice page;
+    ASSERT_TRUE(page_builder->finish(&page).ok());
+
+    // The first entry stores both bytes. The second shares the leading 0xE4 byte.
+    constexpr std::string_view entries("\x00\x02\xE4\x61\x01\x01\x62", 7);
+    const Slice data = page.slice();
+    ASSERT_GE(data.size, entries.size());
+    EXPECT_EQ(entries, std::string_view(data.data, entries.size()));
 }
 
 } // namespace segment_v2

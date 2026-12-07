@@ -28,6 +28,7 @@
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 #include "exprs/function/cast/cast_to_datetimev2_impl.hpp"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/test_config.h"
 #include "util/timezone_utils.h"
 
 namespace doris {
@@ -393,10 +394,12 @@ TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_fail
     }
 }
 
-TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero_date) {
-    const bool old_allow_zero_date = config::allow_zero_date;
-
+DORIS_TEST_CONFIG(VDateTimeValueTest,
+                  datelike_try_parse_fixed_canonical_datelike_prefix_zero_date) {
     config::allow_zero_date = true;
+}
+
+TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero_date) {
     {
         DateV2Value<DateV2ValueType> dt;
         EXPECT_EQ(try_parse_fixed_canonical_datelike_prefix("0000-00-00", 10, dt),
@@ -410,14 +413,12 @@ TEST(VDateTimeValueTest, datelike_try_parse_fixed_canonical_datelike_prefix_zero
         EXPECT_EQ(dt.to_string(), "0000-01-01 11:22:33");
     }
 
-    config::allow_zero_date = false;
+    test::set_config(config::allow_zero_date, false);
     {
         DateV2Value<DateV2ValueType> dt;
         EXPECT_EQ(try_parse_fixed_canonical_datelike_prefix("0000-00-00", 10, dt),
                   DatelikeFastParseResult::FAIL);
     }
-
-    config::allow_zero_date = old_allow_zero_date;
 }
 
 TEST(VDateTimeValueTest, date_v2_from_date_format_str_test) {

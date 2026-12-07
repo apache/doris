@@ -136,12 +136,17 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
     }
 
     @FunctionalInterface
-    private interface CatalogRemovalAction<E extends Exception> {
+    private interface CatalogMutationAction<E extends Exception> {
         void run(CatalogIf catalog) throws E;
     }
 
-    private <E extends Exception> void withCatalogForRemoval(Supplier<CatalogIf> lookup,
-            CatalogRemovalAction<E> action) throws E {
+    private <E extends Exception> void withCatalogForMutation(Supplier<CatalogIf> lookup,
+            CatalogMutationAction<E> action) throws E {
+        withCatalogForMutation(lookup, action, () -> { });
+    }
+
+    private <E extends Exception> void withCatalogForMutation(Supplier<CatalogIf> lookup,
+            CatalogMutationAction<E> action, Runnable afterMutation) throws E {
         while (true) {
             CatalogIf snapshot = lookup.get();
             if (snapshot == null) {
@@ -151,25 +156,34 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                         continue;
                     }
                     action.run(null);
+                    afterMutation.run();
                     return;
                 } finally {
                     writeUnlock();
                 }
             }
-            // Initialization can perform remote IO under this monitor. Wait without the manager lock.
-            synchronized (snapshot) {
-                // Other mutations still acquire manager -> catalog. Never wait for the manager while
-                // holding the catalog monitor: release it and join the manager's wait queue instead.
-                if (lock.writeLock().tryLock()) {
-                    try {
+            boolean managerLocked = false;
+            try {
+                // Initialization can perform remote IO under this monitor. Wait without the manager lock.
+                synchronized (snapshot) {
+                    // Other mutations still acquire manager -> catalog. Never wait for the manager while
+                    // holding the catalog monitor: release it and join the manager's wait queue instead.
+                    managerLocked = lock.writeLock().tryLock();
+                    if (managerLocked) {
                         if (lookup.get() != snapshot) {
                             continue;
                         }
                         action.run(snapshot);
-                        return;
-                    } finally {
-                        writeUnlock();
                     }
+                }
+                if (managerLocked) {
+                    // Journal ordering still needs the manager lock, but journal IO must not pin initialization.
+                    afterMutation.run();
+                    return;
+                }
+            } finally {
+                if (managerLocked) {
+                    writeUnlock();
                 }
             }
             writeLock();
@@ -184,6 +198,17 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         @Override
         public void close() {
             cleanupRemovedCatalog(removed);
+        }
+    }
+
+    /** Keeps detached resource cleanup outside both the manager lock and the catalog monitor. */
+    private static final class CatalogPropertyUpdate implements AutoCloseable {
+        private Runnable resourceCleanup = () -> { };
+        private CatalogLog appliedLog;
+
+        @Override
+        public void close() {
+            resourceCleanup.run();
         }
     }
 
@@ -358,7 +383,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void dropCatalog(String catalogName, boolean ifExists) throws UserException {
         try (CatalogRemoval removal = new CatalogRemoval()) {
-            this.<UserException>withCatalogForRemoval(() -> nameToCatalog.get(catalogName), catalog -> {
+            this.<UserException>withCatalogForMutation(() -> nameToCatalog.get(catalogName), catalog -> {
                 if (catalog == null) {
                     if (ifExists) {
                         LOG.warn("Non catalog {} is found.", catalogName);
@@ -382,7 +407,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void alterCatalogName(String catalogName, String newCatalogName) throws UserException {
         try (CatalogRemoval removal = new CatalogRemoval()) {
-            this.<UserException>withCatalogForRemoval(() -> nameToCatalog.get(catalogName), catalog -> {
+            this.<UserException>withCatalogForMutation(() -> nameToCatalog.get(catalogName), catalog -> {
                 if (catalog == null) {
                     throw new DdlException("No catalog found with name: " + catalogName);
                 }
@@ -454,6 +479,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                 readUnlock();
             }
 
+            Map<String, String> preparedUpdates = updates;
             if (catalog instanceof ExternalCatalog) {
                 // Validate and journal the effective mapping policy so older followers replay it verbatim.
                 for (String marker : new String[] {CatalogProperty.ENABLE_MAPPING_VARBINARY,
@@ -462,35 +488,46 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                         updates.put(marker, "true");
                     }
                 }
-            }
-
-            if (catalog instanceof ExternalCatalog) {
                 Map<String, String> effectiveProperties = Maps.newHashMap(oldProperties);
                 effectiveProperties.putAll(updates);
                 ((ExternalCatalog) catalog).checkSubmittedMetaCacheProperties(effectiveProperties, updates);
+                if (catalog instanceof PluginDrivenExternalCatalog) {
+                    // Prepare only the effective submitted URL, starting from the original update on each retry.
+                    preparedUpdates = CatalogFactory.prepareCatalogProperties(
+                            catalog.getType(), effectiveProperties, updates);
+                }
             }
 
             // Filesystem binding may read Hadoop XML files. Validate the detached snapshot before
             // taking the global catalog write lock, then retry if another ALTER changed the snapshot.
             boolean validatedWithoutMutation = catalog instanceof ExternalCatalog
-                    && validateCatalogPropsBeforeUpdate((ExternalCatalog) catalog, oldProperties, updates);
-            Runnable resourceCleanup = () -> { };
-            writeLock();
-            try {
-                if (nameToCatalog.get(catalogName) != catalog
-                        || !oldProperties.equals(catalog.getProperties())) {
-                    continue;
+                    && validateCatalogPropsBeforeUpdate((ExternalCatalog) catalog, oldProperties, preparedUpdates);
+            Map<String, String> validatedUpdates = preparedUpdates;
+            try (CatalogPropertyUpdate update = new CatalogPropertyUpdate()) {
+                // Initialization holds the catalog monitor during remote IO. Wait without the manager lock,
+                // then recheck the same identity and properties before publishing the validated update.
+                this.<DdlException>withCatalogForMutation(() -> {
+                    // A replacement needs fresh validation, not a wait for its unrelated initialization.
+                    return nameToCatalog.get(catalogName) == catalog ? catalog : null;
+                }, current -> {
+                    if (current != catalog || !oldProperties.equals(current.getProperties())) {
+                        return;
+                    }
+                    CatalogLog log = new CatalogLog();
+                    log.setCatalogId(catalog.getId());
+                    log.setNewProps(validatedUpdates);
+                    update.resourceCleanup = applyAlterCatalogProps(
+                            log, oldProperties, false, true, validatedWithoutMutation);
+                    update.appliedLog = log;
+                }, () -> {
+                    if (update.appliedLog != null) {
+                        Env.getCurrentEnv().getEditLog().logCatalogLog(
+                                OperationType.OP_ALTER_CATALOG_PROPS, update.appliedLog);
+                    }
+                });
+                if (update.appliedLog != null) {
+                    return;
                 }
-                CatalogLog log = new CatalogLog();
-                log.setCatalogId(catalog.getId());
-                log.setNewProps(updates);
-                resourceCleanup = applyAlterCatalogProps(
-                        log, oldProperties, false, true, validatedWithoutMutation);
-                Env.getCurrentEnv().getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);
-                return;
-            } finally {
-                writeUnlock();
-                resourceCleanup.run();
             }
         }
     }
@@ -685,7 +722,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void replayDropCatalog(CatalogLog log) {
         try (CatalogRemoval removal = new CatalogRemoval()) {
-            withCatalogForRemoval(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
+            withCatalogForMutation(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
                 removal.removed = removeCatalog(log.getCatalogId());
             });
         }
@@ -696,7 +733,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void replayAlterCatalogName(CatalogLog log) {
         try (CatalogRemoval removal = new CatalogRemoval()) {
-            withCatalogForRemoval(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
+            withCatalogForMutation(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
                 if (catalog == null) {
                     throw new IllegalStateException("No catalog found with id: " + log.getCatalogId());
                 }
@@ -737,13 +774,21 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void replayAlterCatalogProps(CatalogLog log, Map<String, String> oldProperties, boolean isReplay)
             throws DdlException {
-        Runnable resourceCleanup = () -> { };
-        writeLock();
-        try {
-            resourceCleanup = applyAlterCatalogProps(log, oldProperties, isReplay, true, false);
-        } finally {
-            writeUnlock();
-            resourceCleanup.run();
+        try (CatalogPropertyUpdate update = new CatalogPropertyUpdate()) {
+            if (isReplay) {
+                withCatalogForMutation(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
+                    update.resourceCleanup = applyAlterCatalogProps(log, oldProperties, true, true, false);
+                });
+            } else {
+                // Detached validation may overlap initialization; it must not acquire the catalog monitor.
+                // Live ALTER uses the separately validated path above before waiting for either lock.
+                writeLock();
+                try {
+                    update.resourceCleanup = applyAlterCatalogProps(log, oldProperties, false, true, false);
+                } finally {
+                    writeUnlock();
+                }
+            }
         }
     }
 

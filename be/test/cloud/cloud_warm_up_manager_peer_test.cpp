@@ -30,6 +30,7 @@
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_warm_up_manager.h"
 #include "cloud/config.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -427,9 +428,7 @@ TEST_F(CloudWarmUpManagerPeerTest, cooldown_not_triggered_below_threshold) {
     constexpr int64_t tablet_id = 2000;
     _mgr->record_balanced_tablet(tablet_id, "host_a", 9060, "cg_a");
 
-    const int old_threshold = config::peer_all_miss_cooldown_threshold;
-    config::peer_all_miss_cooldown_threshold = 3;
-    Defer restore {[old_threshold]() { config::peer_all_miss_cooldown_threshold = old_threshold; }};
+    test::set_config(config::peer_all_miss_cooldown_threshold, 3);
 
     // Record 2 all-miss (below threshold of 3) — should NOT enter cooldown.
     _mgr->record_peer_all_miss(tablet_id);
@@ -444,14 +443,8 @@ TEST_F(CloudWarmUpManagerPeerTest, cooldown_triggered_at_threshold) {
     constexpr int64_t tablet_id = 2001;
     _mgr->record_balanced_tablet(tablet_id, "host_a", 9060, "cg_a");
 
-    const int old_threshold = config::peer_all_miss_cooldown_threshold;
-    const int64_t old_duration = config::peer_all_miss_cooldown_duration_s;
-    config::peer_all_miss_cooldown_threshold = 3;
-    config::peer_all_miss_cooldown_duration_s = 600; // 10 minutes
-    Defer restore {[old_threshold, old_duration]() {
-        config::peer_all_miss_cooldown_threshold = old_threshold;
-        config::peer_all_miss_cooldown_duration_s = old_duration;
-    }};
+    test::set_config(config::peer_all_miss_cooldown_threshold, 3);
+    test::set_config(config::peer_all_miss_cooldown_duration_s, 600); // 10 minutes
 
     // Hit threshold exactly.
     _mgr->record_peer_all_miss(tablet_id);
@@ -467,9 +460,7 @@ TEST_F(CloudWarmUpManagerPeerTest, cooldown_reset_by_success) {
     constexpr int64_t tablet_id = 2002;
     _mgr->record_balanced_tablet(tablet_id, "host_a", 9060, "cg_a");
 
-    const int old_threshold = config::peer_all_miss_cooldown_threshold;
-    config::peer_all_miss_cooldown_threshold = 3;
-    Defer restore {[old_threshold]() { config::peer_all_miss_cooldown_threshold = old_threshold; }};
+    test::set_config(config::peer_all_miss_cooldown_threshold, 3);
 
     // Accumulate 2 misses, then a success resets the counter.
     _mgr->record_peer_all_miss(tablet_id);
@@ -489,9 +480,7 @@ TEST_F(CloudWarmUpManagerPeerTest, cooldown_success_clears_active_cooldown) {
     constexpr int64_t tablet_id = 2003;
     _mgr->record_balanced_tablet(tablet_id, "host_a", 9060, "cg_a");
 
-    const int old_threshold = config::peer_all_miss_cooldown_threshold;
-    config::peer_all_miss_cooldown_threshold = 2;
-    Defer restore {[old_threshold]() { config::peer_all_miss_cooldown_threshold = old_threshold; }};
+    test::set_config(config::peer_all_miss_cooldown_threshold, 2);
 
     // Enter cooldown.
     _mgr->record_peer_all_miss(tablet_id);
@@ -509,14 +498,8 @@ TEST_F(CloudWarmUpManagerPeerTest, cooldown_expires_after_duration) {
     constexpr int64_t tablet_id = 2004;
     _mgr->record_balanced_tablet(tablet_id, "host_a", 9060, "cg_a");
 
-    const int old_threshold = config::peer_all_miss_cooldown_threshold;
-    const int64_t old_duration = config::peer_all_miss_cooldown_duration_s;
-    config::peer_all_miss_cooldown_threshold = 1;
-    config::peer_all_miss_cooldown_duration_s = 0; // expire immediately
-    Defer restore {[old_threshold, old_duration]() {
-        config::peer_all_miss_cooldown_threshold = old_threshold;
-        config::peer_all_miss_cooldown_duration_s = old_duration;
-    }};
+    test::set_config(config::peer_all_miss_cooldown_threshold, 1);
+    test::set_config(config::peer_all_miss_cooldown_duration_s, 0); // expire immediately
 
     _mgr->record_peer_all_miss(tablet_id);
     // cooldown_duration_s = 0 → cooldown_until_ms = now + 0 → already expired.

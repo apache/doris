@@ -52,6 +52,8 @@ public abstract class MetadataTableValuedFunction extends TableValuedFunctionIf 
                 return JobsTableValuedFunction.getColumnIndexFromColumnName(columnName, params);
             case TASKS:
                 return TasksTableValuedFunction.getColumnIndexFromColumnName(columnName, params);
+            case CONNECTOR_TABLE_FUNCTION:
+                return PluginMetadataTableValuedFunction.getColumnIndexFromColumnName(columnName, params);
             default:
                 throw new AnalysisException("Unknown Metadata TableValuedFunction type");
         }

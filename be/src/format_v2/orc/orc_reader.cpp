@@ -1140,13 +1140,12 @@ OrcReader::OrcReader(std::shared_ptr<io::FileSystemProperties>& system_propertie
                      std::unique_ptr<io::FileDescription>& file_description,
                      std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                      std::optional<format::GlobalRowIdContext> global_rowid_context,
-                     bool enable_mapping_timestamp_tz, bool enable_mapping_varbinary,
+                     bool enable_mapping_timestamp_tz,
                      std::shared_ptr<const FileContext> file_context, int64_t format_split_id,
                      int64_t format_split_id_end)
         : FileReader(system_properties, file_description, io_ctx, profile),
           _global_rowid_context(std::move(global_rowid_context)),
           _enable_mapping_timestamp_tz(enable_mapping_timestamp_tz),
-          _enable_mapping_varbinary(enable_mapping_varbinary),
           _file_context(std::move(file_context)),
           _format_split_id(format_split_id),
           _format_split_id_end(format_split_id_end) {}
@@ -1556,10 +1555,9 @@ DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
             (type.hasAttributeKey("iceberg.binary-type") &&
              type.getAttributeValue("iceberg.binary-type") == "UUID")) {
             data_type = std::make_shared<DataTypeUUID>();
-        } else if (_enable_mapping_varbinary) {
-            data_type = std::make_shared<DataTypeVarbinary>();
         } else {
-            data_type = std::make_shared<DataTypeString>();
+            // Match Parquet's raw-byte contract even for plans with no legacy mapping flag.
+            data_type = std::make_shared<DataTypeVarbinary>();
         }
         break;
     case ::orc::TypeKind::VARCHAR:

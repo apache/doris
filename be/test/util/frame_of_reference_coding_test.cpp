@@ -348,9 +348,8 @@ TEST_F(TestForCoding, accuracy_test) {
                 std::vector<uint8_t> output_1(size), output_2(size);
                 bit_pack<__int128_t>(test_data.data(), n, w, output_1.data());
                 forEncoder.bit_pack(test_data.data(), n, w, output_2.data());
-                for (int i = 0; i < size; i++) {
-                    EXPECT_EQ(output_1[i], output_2[i]);
-                }
+                ASSERT_EQ(output_1, output_2)
+                        << "trial=" << T << ", count=" << n << ", width=" << w;
             }
         }
     }
