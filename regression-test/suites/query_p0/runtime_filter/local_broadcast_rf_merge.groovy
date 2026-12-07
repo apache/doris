@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("local_broadcast_rf_direct_publish") {
+suite("local_broadcast_rf_merge") {
     sql "DROP TABLE IF EXISTS rf_bb_probe"
     sql "DROP TABLE IF EXISTS rf_bb_probe_parallel"
     sql "DROP TABLE IF EXISTS rf_bb_build"

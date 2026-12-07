@@ -135,7 +135,19 @@ public:
         _wrapper = wrapper;
     }
 
-    std::shared_ptr<RuntimeFilterWrapper> detect_local_in_filter(RuntimeState* state);
+    std::shared_ptr<RuntimeFilterWrapper> detect_local_in_filter(RuntimeState* state) {
+        std::unique_lock<std::recursive_mutex> l(_rmtx);
+        // need merge mean this filter not pure local
+        // the data not directly colocated with scan node
+        // so that can not enable local in filter optimization
+        if (_need_do_merge(state)) {
+            return nullptr;
+        }
+        if (_wrapper->is_ready_in_filter()) {
+            return _wrapper;
+        }
+        return nullptr;
+    }
 
 private:
     RuntimeFilterProducer(const QueryContext* query_ctx, const TRuntimeFilterDesc* desc)

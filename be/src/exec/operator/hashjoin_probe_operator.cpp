@@ -20,7 +20,6 @@
 #include <gen_cpp/Opcodes_types.h>
 #include <gen_cpp/PlanNodes_types.h>
 
-#include <atomic>
 #include <string>
 
 #include "common/cast_set.h"
@@ -193,10 +192,6 @@ HashJoinProbeOperatorX::HashJoinProbeOperatorX(ObjectPool* pool, const TPlanNode
 Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_block,
                                     bool* eos) const {
     auto& local_state = get_local_state(state);
-    const auto& direct_return = local_state._shared_state->left_semi_direct_return;
-    const bool left_semi_direct_return =
-            direct_return[direct_return.size() == 1 ? 0 : local_state._task_idx].load(
-                    std::memory_order_acquire);
     if (local_state._shared_state->short_circuit_for_probe) {
         // If we use a short-circuit strategy, should return empty block directly.
         *eos = true;
@@ -257,7 +252,7 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
                     if constexpr (!std::is_same_v<HashTableProbeType, std::monostate>) {
                         using HashTableCtxType = std::decay_t<decltype(arg)>;
                         if constexpr (!std::is_same_v<HashTableCtxType, std::monostate>) {
-                            if (left_semi_direct_return) {
+                            if (local_state._shared_state->left_semi_direct_return) {
                                 process_hashtable_ctx.process_direct_return(
                                         arg, mutable_join_block, &temp_block,
                                         cast_set<uint32_t>(local_state._probe_block.rows()));
@@ -322,8 +317,9 @@ Status HashJoinProbeOperatorX::pull(doris::RuntimeState* state, Block* output_bl
     local_state._estimate_memory_usage += temp_block.allocated_bytes();
     // if left_semi_direct_return is true,
     // here does not increase the output rows count(just same as `_probe_block`'s rows count).
-    RETURN_IF_ERROR(local_state.filter_data_and_build_output(state, output_block, eos, &temp_block,
-                                                             !left_semi_direct_return));
+    RETURN_IF_ERROR(local_state.filter_data_and_build_output(
+            state, output_block, eos, &temp_block,
+            !local_state._shared_state->left_semi_direct_return));
     // Here make _join_block release the columns' ptr
     scoped_mutable_join_block.restore();
     local_state._join_block.set_columns(local_state._join_block.clone_empty_columns());

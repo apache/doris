@@ -17,7 +17,6 @@
 
 #include "exec/operator/hashjoin_build_sink.h"
 
-#include <atomic>
 #include <cstdlib>
 #include <string>
 #include <variant>
@@ -280,12 +279,11 @@ Status HashJoinBuildSinkLocalState::close(RuntimeState* state, Status exec_statu
             if (p.allow_left_semi_direct_return(state)) {
                 auto wrapper = _runtime_filter_producer_helper->detect_local_in_filter(state);
                 if (wrapper) {
+                    _shared_state->left_semi_direct_return = true;
                     wrapper->set_disable_always_true_logic();
-                    // Followers can close while another instance probes. Publish only this
-                    // instance's decision, after preserving its exact IN predicate.
-                    _shared_state->left_semi_direct_return[p._use_shared_hash_table ? _task_idx : 0]
-                            .store(true, std::memory_order_release);
-                    custom_profile()->add_info_string("LeftSemiDirectReturn", "1");
+                    custom_profile()->add_info_string(
+                            "LeftSemiDirectReturn",
+                            std::to_string(_shared_state->left_semi_direct_return));
                 }
             }
             RETURN_IF_ERROR(_runtime_filter_producer_helper->publish(state));

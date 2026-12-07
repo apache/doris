@@ -338,12 +338,11 @@ void BucketedAggSharedState::_close_one_agg_data(BucketedAggDataVariants& agg_da
                agg_data.method_variant);
 }
 
-HashJoinSharedState::HashJoinSharedState() : left_semi_direct_return(1) {
+HashJoinSharedState::HashJoinSharedState() {
     hash_table_variant_vector.push_back(std::make_shared<JoinDataVariants>());
 }
 
-HashJoinSharedState::HashJoinSharedState(int num_instances)
-        : left_semi_direct_return(num_instances) {
+HashJoinSharedState::HashJoinSharedState(int num_instances) {
     source_deps.resize(num_instances, nullptr);
     hash_table_variant_vector.resize(num_instances, nullptr);
     for (int i = 0; i < num_instances; i++) {

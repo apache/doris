@@ -64,8 +64,6 @@ public:
                            _reached_timeout ? "true" : "false", std::to_string(_rf_wait_time_ms));
     }
 
-    void set_need_local_merge(bool need_local_merge) { _need_local_merge = need_local_merge; }
-
     bool is_applied() const { return _rf_state == State::APPLIED; }
 
     // Called by RuntimeFilterConsumerHelper
@@ -157,8 +155,6 @@ private:
 
     std::atomic<State> _rf_state;
 
-    // Registration-time topology, independent of whether complete broadcast publication merges.
-    bool _need_local_merge = false;
     bool _reached_timeout = false;
 
     friend class RuntimeFilterProducer;
