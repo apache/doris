@@ -45,10 +45,8 @@ import org.apache.doris.nereids.types.ArrayType;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 
-import java.io.ByteArrayOutputStream;
 import java.io.UnsupportedEncodingException;
 import java.math.BigInteger;
-import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -173,24 +171,23 @@ public class StringArithmetic {
     }
 
     private static String trimInImpl(String first, String second, boolean left, boolean right) {
-        StringBuilder result = new StringBuilder(first);
-
-        if (left) {
-            int start = 0;
-            while (start < result.length() && second.indexOf(result.charAt(start)) != -1) {
-                start++;
+        int start = 0;
+        int end = first.length();
+        while (left && start < end) {
+            int codePoint = first.codePointAt(start);
+            if (second.indexOf(codePoint) < 0) {
+                break;
             }
-            result.delete(0, start);
+            start += Character.charCount(codePoint);
         }
-        if (right) {
-            int end = result.length();
-            while (end > 0 && second.indexOf(result.charAt(end - 1)) != -1) {
-                end--;
+        while (right && start < end) {
+            int codePoint = first.codePointBefore(end);
+            if (second.indexOf(codePoint) < 0) {
+                break;
             }
-            result.delete(end, result.length());
+            end -= Character.charCount(codePoint);
         }
-
-        return result.toString();
+        return first.substring(start, end);
     }
 
     /**
@@ -856,7 +853,8 @@ public class StringArithmetic {
             return chr;
         }
         String[] parts = first.getValue().split(Pattern.quote(chr.getValue()), -1);
-        if (Math.abs(number.getValue()) >= parts.length) {
+        // Widen before abs. A count of INT_MIN exceeds every valid part count and returns the full string.
+        if (Math.abs((long) number.getValue()) >= parts.length) {
             return first;
         }
         int leftIndex;
@@ -1112,57 +1110,38 @@ public class StringArithmetic {
      */
     @ExecFunction(name = "url_decode")
     public static Expression urlDecode(StringLikeLiteral first) {
-        if (!isValidUtf8AfterUrlDecode(first.getValue())) {
-            // String literals cannot preserve an invalid UTF-8 byte sequence. Let BE evaluate it
-            // instead of folding the replacement characters produced by java.net.URLDecoder.
-            throw new IllegalArgumentException("URL-decoded value is not valid UTF-8");
-        }
-        try {
-            return castStringLikeLiteral(first, URLDecoder.decode(first.getValue(), StandardCharsets.UTF_8.name()));
-        } catch (UnsupportedEncodingException e) {
-            throw new RuntimeException(e);
-        }
-    }
-
-    private static boolean isValidUtf8AfterUrlDecode(String value) {
-        ByteArrayOutputStream decodedBytes = new ByteArrayOutputStream(value.length());
-        int index = 0;
-        while (index < value.length()) {
-            char current = value.charAt(index);
+        byte[] bytes = first.getValue().getBytes(StandardCharsets.UTF_8);
+        int decodedLength = 0;
+        for (int index = 0; index < bytes.length; index++) {
+            byte current = bytes[index];
             if (current == '%') {
-                if (index + 2 >= value.length()) {
-                    // Preserve URLDecoder's existing malformed-escape handling.
-                    return true;
+                if (bytes.length - index < 3) {
+                    throw new IllegalArgumentException("Incomplete URL escape");
                 }
-                int high = Character.digit(value.charAt(index + 1), 16);
-                int low = Character.digit(value.charAt(index + 2), 16);
+                // Non-ASCII UTF-8 bytes are negative, which Character.digit rejects.
+                int high = Character.digit(bytes[index + 1], 16);
+                int low = Character.digit(bytes[index + 2], 16);
                 if (high < 0 || low < 0) {
-                    // Preserve URLDecoder's existing malformed-escape handling.
-                    return true;
+                    throw new IllegalArgumentException("Invalid URL escape");
                 }
-                decodedBytes.write((high << 4) + low);
-                index += 3;
+                bytes[decodedLength++] = (byte) ((high << 4) | low);
+                index += 2;
             } else if (current == '+') {
-                decodedBytes.write(' ');
-                index++;
+                bytes[decodedLength++] = ' ';
             } else {
-                int start = index;
-                while (index < value.length() && value.charAt(index) != '%' && value.charAt(index) != '+') {
-                    index++;
-                }
-                byte[] originalBytes = value.substring(start, index).getBytes(StandardCharsets.UTF_8);
-                decodedBytes.write(originalBytes, 0, originalBytes.length);
+                bytes[decodedLength++] = current;
             }
         }
 
         try {
-            StandardCharsets.UTF_8.newDecoder()
+            String decoded = StandardCharsets.UTF_8.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(decodedBytes.toByteArray()));
-            return true;
+                    .decode(ByteBuffer.wrap(bytes, 0, decodedLength)).toString();
+            return castStringLikeLiteral(first, decoded);
         } catch (CharacterCodingException e) {
-            return false;
+            // BE can return raw bytes that a FE string literal cannot preserve.
+            throw new IllegalArgumentException("URL-decoded value is not valid UTF-8", e);
         }
     }
 

@@ -22,9 +22,9 @@
 #include "core/column/column_string.h"
 #include "core/column/column_variant.h"
 #include "core/string_ref.h"
+#include "core/value/variant/variant_assembler.h"
 #include "exec/common/variant_util.h"
 #include "storage/segment/segment.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 
 namespace doris::segment_v2 {
 

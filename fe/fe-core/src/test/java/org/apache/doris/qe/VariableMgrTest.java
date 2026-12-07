@@ -30,30 +30,43 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.commands.CreateDatabaseCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
+import org.apache.doris.nereids.trees.plans.commands.UnsetVariableCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.SetVarOp;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.GlobalVarPersistInfo;
 import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.utframe.UtFrameUtils;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import org.apache.commons.io.FileUtils;
+import org.json.simple.JSONObject;
+import org.json.simple.JSONValue;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.function.Executable;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public class VariableMgrTest {
@@ -110,6 +123,486 @@ public class VariableMgrTest {
             Deencapsulation.setField(Env.class, "checkpointThreadId", ckptThreadId);
         }
         Assert.assertEquals(7890, VariableMgr.newSessionVariable().getMaxExecMemByte());
+    }
+
+    // query_audit_always_on: SET rejects every value that weakens query auditing, globally or for the session,
+    // and leaves the variable as it was.
+    @Test
+    public void testAlwaysOnRejectsWeakerAuditVariables() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            for (String sql : new String[] {
+                    "set global enable_audit_plugin = false",
+                    "set enable_prepared_stmt_audit_log = false",
+                    "set global enable_prepared_stmt_audit_log = false",
+                    // Its default is false.
+                    "set enable_prepared_stmt_audit_log = default",
+                    "set global audit_plugin_max_sql_length = 100",
+                    "set global audit_plugin_max_sql_length = -1",
+                    "set global audit_plugin_max_insert_stmt_length = 100",
+                    "set global audit_plugin_load_timeout = 10",
+                    "set global audit_plugin_load_timeout = 1200",
+                    "set global audit_plugin_max_batch_bytes = 1",
+                    "set global audit_plugin_max_batch_interval_sec = 3600"}) {
+                DdlException e = Assertions.assertThrows(DdlException.class, () -> runSet(sql), sql);
+                Assertions.assertTrue(e.getDetailMessage().contains("because query_audit_always_on is enabled"),
+                        sql + ": " + e.getMessage());
+            }
+            Assertions.assertTrue(GlobalVariable.enableAuditLoader);
+            Assertions.assertFalse(VariableMgr.getDefaultSessionVariable().isEnablePreparedStmtAuditLog());
+            Assertions.assertEquals(2097152, GlobalVariable.auditPluginMaxSqlLength);
+            Assertions.assertEquals(Integer.MAX_VALUE, GlobalVariable.auditPluginMaxInsertStmtLength);
+            Assertions.assertEquals(600, GlobalVariable.auditPluginLoadTimeoutS);
+            Assertions.assertEquals(52428800L, GlobalVariable.auditPluginMaxBatchBytes);
+            Assertions.assertEquals(60L, GlobalVariable.auditPluginMaxBatchInternalSec);
+        });
+    }
+
+    // UNSET and the SET_VAR hint go through VariableMgr.setVar too.
+    @Test
+    public void testAlwaysOnRejectsUnsetAndSetVarHint() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            UnsetVariableCommand unset = (UnsetVariableCommand) UtFrameUtils.parseStmt(
+                    "unset variable enable_prepared_stmt_audit_log", ctx);
+            ctx.getState().reset();
+            unset.run(ctx, null);
+            Assertions.assertEquals(QueryState.MysqlStateType.ERR, ctx.getState().getStateType());
+            Assertions.assertTrue(ctx.getState().getErrorMessage().contains("query_audit_always_on"),
+                    ctx.getState().getErrorMessage());
+            ctx.getState().reset();
+
+            // A connection of its own: the hint marks the session for a per-statement revert.
+            ConnectContext hintContext = new ConnectContext();
+            SelectHintSetVar hint = new SelectHintSetVar("set_var",
+                    ImmutableMap.of(SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG, Optional.of("false")));
+            org.apache.doris.nereids.exceptions.AnalysisException e = Assertions.assertThrows(
+                    org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> hint.setVarOnceInSql(new StatementContext(hintContext, new OriginStatement("select 1", 0))));
+            Assertions.assertTrue(e.getCause().getMessage().contains("query_audit_always_on"), e.getMessage());
+        });
+    }
+
+    // A follower syncs a forwarded SET GLOBAL into its own copy through setVarForNonMasterFE, also after the master
+    // rejected it, so the follower must reject the value as well.
+    @Test
+    public void testAlwaysOnFollowerKeepsValuesTheMasterRejects() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            for (String[] change : new String[][] {
+                    {GlobalVariable.ENABLE_AUDIT_PLUGIN, "false"},
+                    {GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH, "100"},
+                    {GlobalVariable.AUDIT_PLUGIN_MAX_BATCH_BYTES, "1"},
+                    {SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG, "false"}}) {
+                DdlException e = Assertions.assertThrows(DdlException.class, () -> VariableMgr.setVarForNonMasterFE(
+                        ctx.getSessionVariable(),
+                        new SetVar(SetType.SESSION, change[0], new StringLiteral(change[1]))), change[0]);
+                Assertions.assertTrue(e.getDetailMessage().contains("query_audit_always_on"), e.getMessage());
+            }
+            Assertions.assertTrue(GlobalVariable.enableAuditLoader);
+            Assertions.assertEquals(2097152, GlobalVariable.auditPluginMaxSqlLength);
+            Assertions.assertEquals(52428800L, GlobalVariable.auditPluginMaxBatchBytes);
+        });
+    }
+
+    @Test
+    public void testAlwaysOnAllowsStrongerAuditVariables() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            runSet("set global enable_audit_plugin = true");
+            runSet("set enable_prepared_stmt_audit_log = true");
+            Assertions.assertTrue(ctx.getSessionVariable().isEnablePreparedStmtAuditLog());
+            runSet("set global enable_prepared_stmt_audit_log = true");
+            Assertions.assertTrue(VariableMgr.getDefaultSessionVariable().isEnablePreparedStmtAuditLog());
+            runSet("set global audit_plugin_max_sql_length = 4194304");
+            Assertions.assertEquals(4194304, GlobalVariable.auditPluginMaxSqlLength);
+            runSet("set global audit_plugin_load_timeout = default");
+            Assertions.assertEquals(600, GlobalVariable.auditPluginLoadTimeoutS);
+            runSet("set global audit_plugin_max_batch_bytes = 52428800");
+            runSet("set global audit_plugin_max_batch_interval_sec = default");
+            runSet("set global audit_plugin_max_insert_stmt_length = 2147483647");
+        });
+    }
+
+    // UNSET ALL resets the other variables and keeps the ones whose default query_audit_always_on rejects.
+    @Test
+    public void testAlwaysOnUnsetAllKeepsRejectedDefaults() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            SessionVariable sessionVariable = VariableMgr.newSessionVariable();
+            sessionVariable.enablePreparedStmtAuditLog = true;
+            int defaultQueryTimeout = sessionVariable.getQueryTimeoutS();
+            sessionVariable.setQueryTimeoutS(defaultQueryTimeout + 1);
+            VariableMgr.setAllVarsToDefaultValue(sessionVariable, SetType.SESSION);
+            Assertions.assertTrue(sessionVariable.isEnablePreparedStmtAuditLog());
+            Assertions.assertEquals(defaultQueryTimeout, sessionVariable.getQueryTimeoutS());
+        });
+    }
+
+    @Test
+    public void testAuditVariablesFollowSetWhenAlwaysOnIsOff() throws Throwable {
+        withAuditVariablesRestored(false, () -> {
+            runSet("set global enable_audit_plugin = false");
+            Assertions.assertFalse(GlobalVariable.enableAuditLoader);
+            runSet("set enable_prepared_stmt_audit_log = default");
+            Assertions.assertFalse(ctx.getSessionVariable().isEnablePreparedStmtAuditLog());
+            runSet("set global audit_plugin_max_sql_length = 100");
+            Assertions.assertEquals(100, GlobalVariable.auditPluginMaxSqlLength);
+            runSet("set global audit_plugin_load_timeout = 1200");
+            Assertions.assertEquals(1200, GlobalVariable.auditPluginLoadTimeoutS);
+            runSet("set global audit_plugin_max_batch_bytes = 1");
+            Assertions.assertEquals(1L, GlobalVariable.auditPluginMaxBatchBytes);
+            SessionVariable sessionVariable = VariableMgr.newSessionVariable();
+            sessionVariable.enablePreparedStmtAuditLog = true;
+            VariableMgr.setAllVarsToDefaultValue(sessionVariable, SetType.SESSION);
+            Assertions.assertFalse(sessionVariable.isEnablePreparedStmtAuditLog());
+        });
+    }
+
+    // A master taking over rewrites the persisted global values query_audit_always_on does not allow, and logs each
+    // rewrite for the followers to replay; allowed values stay, and nothing changes with the policy off.
+    @Test
+    public void testAlwaysOnRewritesPersistedGlobalValues() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            GlobalVariable.enableAuditLoader = false;
+            VariableMgr.getDefaultSessionVariable().enablePreparedStmtAuditLog = false;
+            GlobalVariable.auditPluginMaxSqlLength = 100;
+            GlobalVariable.auditPluginMaxBatchBytes = 1;
+            GlobalVariable.auditPluginLoadTimeoutS = 1200;
+
+            List<String> auditNames = ImmutableList.of(GlobalVariable.ENABLE_AUDIT_PLUGIN,
+                    SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG, GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH,
+                    GlobalVariable.AUDIT_PLUGIN_MAX_BATCH_BYTES, GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT);
+            ByteArrayOutputStream legacyBytes = new ByteArrayOutputStream();
+            new GlobalVarPersistInfo(VariableMgr.getDefaultSessionVariable(), auditNames)
+                    .write(new DataOutputStream(legacyBytes));
+
+            Env env = Env.getCurrentEnv();
+            EditLog editLog = env.getEditLog();
+            EditLog spiedEditLog = Mockito.spy(editLog);
+            Deencapsulation.setField(env, "editLog", spiedEditLog);
+            try {
+                VariableMgr.applyQueryAuditPolicyToGlobalValues();
+            } finally {
+                Deencapsulation.setField(env, "editLog", editLog);
+            }
+
+            Assertions.assertTrue(GlobalVariable.enableAuditLoader);
+            Assertions.assertTrue(VariableMgr.newSessionVariable().isEnablePreparedStmtAuditLog());
+            Assertions.assertEquals(2097152, GlobalVariable.auditPluginMaxSqlLength);
+            Assertions.assertEquals(52428800L, GlobalVariable.auditPluginMaxBatchBytes);
+            Assertions.assertEquals(600, GlobalVariable.auditPluginLoadTimeoutS);
+
+            ArgumentCaptor<GlobalVarPersistInfo> logged = ArgumentCaptor.forClass(GlobalVarPersistInfo.class);
+            Mockito.verify(spiedEditLog, Mockito.times(5)).logGlobalVariableV2(logged.capture());
+            List<GlobalVarPersistInfo> normalized = Lists.newArrayList();
+            for (GlobalVarPersistInfo info : logged.getAllValues()) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                info.write(new DataOutputStream(bytes));
+                normalized.add(GlobalVarPersistInfo.read(
+                        new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))));
+            }
+
+            VariableMgr.replayGlobalVariableV2(GlobalVarPersistInfo.read(
+                    new DataInputStream(new ByteArrayInputStream(legacyBytes.toByteArray()))), false);
+            Assertions.assertFalse(GlobalVariable.enableAuditLoader);
+            Assertions.assertFalse(VariableMgr.newSessionVariable().enablePreparedStmtAuditLog);
+            Assertions.assertEquals(100, GlobalVariable.auditPluginMaxSqlLength);
+            Assertions.assertEquals(1200, GlobalVariable.auditPluginLoadTimeoutS);
+            Assertions.assertEquals(600, QueryAuditPolicy.loadTimeoutS(GlobalVariable.auditPluginLoadTimeoutS));
+            Assertions.assertTrue(QueryAuditPolicy.isAuditLoaderEnabled(GlobalVariable.enableAuditLoader));
+
+            JSONObject replayed = new JSONObject();
+            for (GlobalVarPersistInfo info : normalized) {
+                VariableMgr.replayGlobalVariableV2(info, false);
+                replayed.putAll((JSONObject) JSONValue.parse(info.getPersistJsonString()));
+            }
+            Assertions.assertEquals(ImmutableMap.of(GlobalVariable.ENABLE_AUDIT_PLUGIN, true,
+                    SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG, true,
+                    GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH, 2097152L,
+                    GlobalVariable.AUDIT_PLUGIN_MAX_BATCH_BYTES, 52428800L,
+                    GlobalVariable.AUDIT_PLUGIN_LOAD_TIMEOUT, 600L), replayed);
+            Assertions.assertTrue(GlobalVariable.enableAuditLoader);
+            Assertions.assertEquals(600, GlobalVariable.auditPluginLoadTimeoutS);
+            Assertions.assertEquals(2097152, GlobalVariable.auditPluginMaxSqlLength);
+            SessionVariable receiving = new SessionVariable();
+            Assertions.assertTrue(VariableMgr.applyReplayedAuditGlobal(receiving,
+                    SessionVariable.ENABLE_PREPARED_STMT_AUDIT_LOG));
+            Assertions.assertTrue(receiving.enablePreparedStmtAuditLog);
+        });
+        withAuditVariablesRestored(false, () -> {
+            GlobalVariable.enableAuditLoader = false;
+            VariableMgr.applyQueryAuditPolicyToGlobalValues();
+            Assertions.assertFalse(GlobalVariable.enableAuditLoader);
+            Assertions.assertFalse(VariableMgr.applyReplayedAuditGlobal(new SessionVariable(),
+                    GlobalVariable.AUDIT_PLUGIN_MAX_SQL_LENGTH));
+        });
+    }
+
+    @Test
+    public void testForwardedAuditGlobalUsesReplayedValue() throws Throwable {
+        withAuditVariablesRestored(false, () -> {
+            String sql = "SET GLOBAL audit_plugin_max_sql_length = 65536";
+            SetOptionsCommand statement = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+            statement.run(ctx, null);
+            Assertions.assertEquals(65536, GlobalVariable.auditPluginMaxSqlLength);
+
+            // The receiving FE's journal has already applied the master's successful change.
+            Config.query_audit_always_on = true;
+            SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+            forwarded.afterForwardToMaster(ctx);
+            Assertions.assertEquals(65536, GlobalVariable.auditPluginMaxSqlLength);
+            Assertions.assertEquals(2097152, QueryAuditPolicy.maxSqlLength(GlobalVariable.auditPluginMaxSqlLength));
+        });
+    }
+
+    @Test
+    public void testForwardedPreparedAuditGlobalUsesReplayedValue() throws Throwable {
+        withAuditVariablesRestored(false, () -> {
+            int originalTimeout = ctx.getSessionVariable().getQueryTimeoutS();
+            try {
+                for (String sql : new String[] {"SET GLOBAL enable_prepared_stmt_audit_log = false",
+                        "SET GLOBAL enable_prepared_stmt_audit_log = false, query_timeout = 42"}) {
+                    Config.query_audit_always_on = false;
+                    runSet(sql);
+                    Config.query_audit_always_on = true;
+                    ctx.getSessionVariable().enablePreparedStmtAuditLog = true;
+                    ((SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx)).afterForwardToMaster(ctx);
+                    Assertions.assertFalse(ctx.getSessionVariable().enablePreparedStmtAuditLog);
+                }
+            } finally {
+                runSet("SET query_timeout = " + originalTimeout);
+            }
+        });
+    }
+
+    @Test
+    public void testForwardedCompoundSetRestoresReplayedPreparedAuditGlobal() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            boolean originalProfile = VariableMgr.getDefaultSessionVariable().enableProfile();
+            try {
+                runSet("SET GLOBAL enable_profile = false");
+                String sql = "SET GLOBAL enable_prepared_stmt_audit_log = IF(@@GLOBAL.enable_profile, false, true),"
+                        + " GLOBAL enable_profile = true";
+                runSet(sql);
+                Assertions.assertTrue(ctx.getSessionVariable().enablePreparedStmtAuditLog);
+
+                ctx.getSessionVariable().enablePreparedStmtAuditLog = false;
+                SetOptionsCommand follower = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+                follower.afterForwardToMaster(ctx);
+                Assertions.assertTrue(ctx.getSessionVariable().enablePreparedStmtAuditLog);
+            } finally {
+                runSet("SET GLOBAL enable_profile = " + originalProfile);
+            }
+        });
+    }
+
+    @Test
+    public void testForwardedCompoundSetKeepsAssignmentOrder() throws Throwable {
+        withAuditVariablesRestored(false, () -> {
+            String sql = "SET GLOBAL audit_plugin_max_sql_length = 4096, GLOBAL audit_plugin_max_sql_length = 8192";
+            SetOptionsCommand statement = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+            statement.run(ctx, null);
+            Assertions.assertEquals(8192, GlobalVariable.auditPluginMaxSqlLength);
+
+            SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+            List<SetVarOp> globalOps = forwarded.getSetVarOps();
+            SetVarOp sessionOp = Mockito.mock(SetVarOp.class);
+            Mockito.doAnswer(invocation -> {
+                Assertions.assertEquals(4096, GlobalVariable.auditPluginMaxSqlLength);
+                return null;
+            }).when(sessionOp).afterForwardToMaster(ctx);
+            new SetOptionsCommand(ImmutableList.of(globalOps.get(0), sessionOp, globalOps.get(1)))
+                    .afterForwardToMaster(ctx);
+            Mockito.verify(sessionOp).afterForwardToMaster(ctx);
+            Assertions.assertEquals(8192, GlobalVariable.auditPluginMaxSqlLength);
+        });
+    }
+
+    @Test
+    public void testForwardedCompoundSetKeepsJournaledAuditGlobal() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            String sql = "SET GLOBAL audit_plugin_max_sql_length = "
+                    + "IF(@@global.audit_plugin_max_sql_length = 2097152, 4194304, 6291456), "
+                    + "enable_profile = IF(@@global.audit_plugin_max_sql_length = 6291456, true, false)";
+            boolean originalProfile = ctx.getSessionVariable().enableProfile();
+            try {
+                GlobalVariable.auditPluginMaxSqlLength = 2097152;
+                SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+                runSet(sql);
+                Assertions.assertEquals(4194304, GlobalVariable.auditPluginMaxSqlLength);
+
+                // Preserve the release callback's post-replay expression evaluation while protecting the journal.
+                Assertions.assertFalse(ctx.getSessionVariable().enableProfile());
+                ctx.getSessionVariable().enableProfile = false;
+                forwarded.afterForwardToMaster(ctx);
+                Assertions.assertEquals(4194304, GlobalVariable.auditPluginMaxSqlLength);
+                Assertions.assertTrue(ctx.getSessionVariable().enableProfile());
+            } finally {
+                ctx.getSessionVariable().enableProfile = originalProfile;
+            }
+        });
+    }
+
+    @Test
+    public void testForwardedCompoundSetReadsEarlierAuditAssignments() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            int originalTimeout = ctx.getSessionVariable().getQueryTimeoutS();
+            try {
+                String sql = "SET GLOBAL audit_plugin_max_sql_length = 4194304, "
+                        + "query_timeout = IF(@@global.audit_plugin_max_sql_length = 4194304, 42, 43), "
+                        + "GLOBAL audit_plugin_max_sql_length = 8388608";
+                runSet(sql);
+                Assertions.assertEquals(42, ctx.getSessionVariable().getQueryTimeoutS());
+                Assertions.assertEquals(8388608, GlobalVariable.auditPluginMaxSqlLength);
+
+                runSet("SET query_timeout = 90");
+                SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+                forwarded.afterForwardToMaster(ctx);
+                Assertions.assertEquals(42, ctx.getSessionVariable().getQueryTimeoutS());
+                Assertions.assertEquals(8388608, GlobalVariable.auditPluginMaxSqlLength);
+            } finally {
+                runSet("SET query_timeout = " + originalTimeout);
+            }
+        });
+    }
+
+    @Test
+    public void testForwardedCompoundSetReadsReplayedUnassignedAuditGlobal() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            int originalTimeout = ctx.getSessionVariable().getQueryTimeoutS();
+            boolean originalProfile = VariableMgr.getDefaultSessionVariable().enableProfile();
+            try {
+                String sql = "SET query_timeout = IF(@@global.audit_plugin_max_sql_length = 4194304, 42, 43), "
+                        + "GLOBAL enable_profile = true";
+                GlobalVariable.auditPluginMaxSqlLength = 2097152;
+                SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+
+                GlobalVariable.auditPluginMaxSqlLength = 4194304;
+                runSet(sql);
+                Assertions.assertEquals(42, ctx.getSessionVariable().getQueryTimeoutS());
+                runSet("SET query_timeout = 90");
+                forwarded.afterForwardToMaster(ctx);
+                Assertions.assertEquals(42, ctx.getSessionVariable().getQueryTimeoutS());
+            } finally {
+                runSet("SET GLOBAL enable_profile = " + originalProfile);
+                runSet("SET query_timeout = " + originalTimeout);
+            }
+        });
+    }
+
+    @Test
+    public void testForwardedCompoundSetUsesReplayedGlobalsBeforeItsAssignments() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            int originalTimeout = ctx.getSessionVariable().getQueryTimeoutS();
+            boolean originalProfile = VariableMgr.getDefaultSessionVariable().enableProfile();
+            try {
+                String sql = "SET query_timeout = IF(@@GLOBAL.audit_plugin_max_sql_length = 2097152"
+                        + " AND @@GLOBAL.enable_profile, 43, 42), "
+                        + "GLOBAL audit_plugin_max_sql_length = 4194304, GLOBAL enable_profile = true";
+                GlobalVariable.auditPluginMaxSqlLength = 2097152;
+                runSet("SET GLOBAL enable_profile = false");
+                SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+                runSet(sql);
+                Assertions.assertEquals(42, ctx.getSessionVariable().getQueryTimeoutS());
+
+                runSet("SET query_timeout = 90");
+                forwarded.afterForwardToMaster(ctx);
+                Assertions.assertEquals(42, ctx.getSessionVariable().getQueryTimeoutS());
+                Assertions.assertEquals(4194304, GlobalVariable.auditPluginMaxSqlLength);
+            } finally {
+                runSet("SET GLOBAL enable_profile = " + originalProfile);
+                runSet("SET query_timeout = " + originalTimeout);
+            }
+        });
+    }
+
+    @Test
+    public void testForwardedCompoundSetRejectsInvalidReevaluatedAuditValue() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            int originalTimeout = ctx.getSessionVariable().getQueryTimeoutS();
+            try {
+                String sql = "SET GLOBAL enable_audit_plugin = "
+                        + "IF(@@GLOBAL.audit_plugin_max_sql_length = 2097152, 'ON', 'invalid'), "
+                        + "GLOBAL audit_plugin_max_sql_length = 4194304, query_timeout = 42";
+                GlobalVariable.auditPluginMaxSqlLength = 2097152;
+                runSet(sql);
+                Assertions.assertEquals(42, ctx.getSessionVariable().getQueryTimeoutS());
+
+                runSet("SET query_timeout = 90");
+                SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+                DdlException error = Assertions.assertThrows(DdlException.class,
+                        () -> forwarded.afterForwardToMaster(ctx));
+                Assertions.assertTrue(error.getMessage().contains("invalid"), error.getMessage());
+                Assertions.assertEquals(90, ctx.getSessionVariable().getQueryTimeoutS());
+            } finally {
+                runSet("SET query_timeout = " + originalTimeout);
+            }
+        });
+    }
+
+    @Test
+    public void testForwardedCompoundSetKeepsAcceptedAuditSessionValue() throws Throwable {
+        withAuditVariablesRestored(true, () -> {
+            boolean originalProfile = VariableMgr.getDefaultSessionVariable().enableProfile();
+            String originalJoinMethod = ctx.getSessionVariable().getPreferJoinMethod();
+            try {
+                runSet("SET GLOBAL enable_profile = true");
+                String sql = "SET enable_prepared_stmt_audit_log = @@GLOBAL.enable_profile,"
+                        + " prefer_join_method = IF(@@enable_prepared_stmt_audit_log = @@GLOBAL.enable_profile,"
+                        + " 'shuffle', 'invalid fixture method'), GLOBAL enable_profile = false";
+                runSet(sql);
+                Assertions.assertFalse(VariableMgr.getDefaultSessionVariable().enableProfile());
+                Assertions.assertTrue(ctx.getSessionVariable().enablePreparedStmtAuditLog);
+                Assertions.assertEquals("shuffle", ctx.getSessionVariable().getPreferJoinMethod());
+
+                ctx.getSessionVariable().enablePreparedStmtAuditLog = false;
+                ctx.getSessionVariable().setPreferJoinMethod("broadcast");
+                SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx);
+                forwarded.afterForwardToMaster(ctx);
+                Assertions.assertTrue(ctx.getSessionVariable().enablePreparedStmtAuditLog);
+                Assertions.assertEquals("shuffle", ctx.getSessionVariable().getPreferJoinMethod());
+            } finally {
+                runSet("SET GLOBAL enable_profile = " + originalProfile);
+                ctx.getSessionVariable().setPreferJoinMethod(originalJoinMethod);
+            }
+        });
+    }
+
+    // A renamed variable would silently lose its protection: every name the policy protects must resolve.
+    @Test
+    public void testQueryAuditPolicyNamesAreVariables() {
+        for (String name : QueryAuditPolicy.protectedVariableNames()) {
+            VariableMgr.VarContext ctx = VariableMgr.getVarContext(name);
+            Assertions.assertNotNull(ctx, name);
+            Assertions.assertEquals(name, ctx.getField().getAnnotation(VariableMgr.VarAttr.class).name());
+        }
+    }
+
+    private void runSet(String sql) throws Exception {
+        ((SetOptionsCommand) UtFrameUtils.parseStmt(sql, ctx)).run(ctx, null);
+    }
+
+    // Runs body with query_audit_always_on set as given, then restores it and every audit variable body may change.
+    private void withAuditVariablesRestored(boolean alwaysOn, Executable body) throws Throwable {
+        boolean originalAlwaysOn = Config.query_audit_always_on;
+        boolean enableAuditLoader = GlobalVariable.enableAuditLoader;
+        int maxSqlLength = GlobalVariable.auditPluginMaxSqlLength;
+        int maxInsertStmtLength = GlobalVariable.auditPluginMaxInsertStmtLength;
+        int loadTimeoutS = GlobalVariable.auditPluginLoadTimeoutS;
+        long maxBatchBytes = GlobalVariable.auditPluginMaxBatchBytes;
+        long maxBatchIntervalSec = GlobalVariable.auditPluginMaxBatchInternalSec;
+        boolean globalPreparedAudit = VariableMgr.getDefaultSessionVariable().enablePreparedStmtAuditLog;
+        boolean sessionPreparedAudit = ctx.getSessionVariable().enablePreparedStmtAuditLog;
+        try {
+            Config.query_audit_always_on = alwaysOn;
+            body.execute();
+        } finally {
+            Config.query_audit_always_on = originalAlwaysOn;
+            GlobalVariable.enableAuditLoader = enableAuditLoader;
+            GlobalVariable.auditPluginMaxSqlLength = maxSqlLength;
+            GlobalVariable.auditPluginMaxInsertStmtLength = maxInsertStmtLength;
+            GlobalVariable.auditPluginLoadTimeoutS = loadTimeoutS;
+            GlobalVariable.auditPluginMaxBatchBytes = maxBatchBytes;
+            GlobalVariable.auditPluginMaxBatchInternalSec = maxBatchIntervalSec;
+            VariableMgr.getDefaultSessionVariable().enablePreparedStmtAuditLog = globalPreparedAudit;
+            ctx.getSessionVariable().enablePreparedStmtAuditLog = sessionPreparedAudit;
+        }
     }
 
     @Test

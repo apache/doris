@@ -269,7 +269,8 @@ TEST_P(VariantValuesSegmentTestWithFormat, ValuesIndexExistsOnlyInSniiSegments) 
                                 .ok());
             EXPECT_TRUE(exists);
         } else {
-            EXPECT_TRUE(init_status.is<ErrorCode::INVERTED_INDEX_BYPASS>()) << init_status;
+            // The container is empty, which counts as missing index data.
+            EXPECT_TRUE(init_status.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>()) << init_status;
             int64_t size = -1;
             ASSERT_TRUE(fs->file_size(file->get_index_file_path(meta), &size).ok());
             EXPECT_EQ(size, 0);

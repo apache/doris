@@ -352,7 +352,7 @@ TEST_F(SegmentIteratorConjunctShortCircuitTest,
     runtime->_query_array = ColumnFloat32::create();
     _iter->_ann_topn_runtime = std::move(runtime);
     _iter->_row_bitmap.addRange(0, 100);
-    _iter->_need_read_data_indices.resize(1, false);
+    _iter->_need_read_data_indices[0] = false;
 
     ASSERT_TRUE(_iter->_apply_ann_topn_predicate().ok());
     EXPECT_TRUE(_iter->_need_read_data_indices[0]);

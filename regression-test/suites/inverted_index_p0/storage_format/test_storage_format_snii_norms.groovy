@@ -17,7 +17,7 @@
 
 // SNII follows the same norms policy as the CLucene formats: an analyzed index writes BM25 norms
 // unless "norms" = "false", and inverted_index_skip_norms_for_variant drops them for every index on
-// a variant path whatever the property says. BM25 scoring needs norms, so score() on an index
+// a variant path only when "norms" is not specified. BM25 scoring needs norms, so score() on an index
 // without them fails, while MATCH filtering keeps working. Norms are not visible from outside a
 // SNII file, so this suite reads them off the queries: with norms, rows 1 and 2 match "alpha" once
 // each and the three-token row 1 scores lower than the one-token row 2; without norms, score()
@@ -117,8 +117,8 @@ suite("test_storage_format_snii_norms", "p0,nonConcurrent") {
         exception "written without"
     }
 
-    // with the config on, every index on a variant path leaves norms out, even one that asks for
-    // them, while an ordinary column index keeps them
+    // With the config on, variant paths omit norms by default. Explicit norms=true keeps them,
+    // as does an ordinary column index without the property.
     setBeConfigTemporary([inverted_index_skip_norms_for_variant: true]) {
         sql "DROP TABLE IF EXISTS test_storage_format_snii_norms_config"
         sql """
@@ -176,13 +176,10 @@ suite("test_storage_format_snii_norms", "p0,nonConcurrent") {
         """
         exception "written without"
     }
-    test {
-        sql """
-            select id, score() from test_storage_format_snii_norms_config
-            where cast(vf["c_note"] as string) match_any "alpha" order by score() desc limit 10
-        """
-        exception "written without"
-    }
+    order_qt_snii_config_explicit_norms_score """
+        select id, round(score(), 4) from test_storage_format_snii_norms_config
+        where cast(vf["c_note"] as string) match_any "alpha" order by score() desc limit 10
+    """
 
     // segments with and without norms side by side, as while the config is being turned on:
     // MATCH still filters, and score() is refused rather than ranking the two kinds differently
