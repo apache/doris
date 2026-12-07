@@ -198,7 +198,8 @@ TEST(HudiReaderTest, CustomParquetFactoryReusesScannerCounters) {
                              .io_ctx = nullptr,
                              .runtime_state = &state,
                              .scanner_profile = &profile,
-                             .parquet_profile_cache = &cache})
+                             .file_reader_services = std::make_shared<FileReaderServices>(
+                                     FileReaderServices {.parquet_profile_cache = &cache})})
                         .ok());
     reader._current_task = std::make_unique<ScanTask>();
     for (int i = 0; i < 2; ++i) {

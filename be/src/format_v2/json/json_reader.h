@@ -98,7 +98,7 @@ public:
 
     // Initializes scan attributes and builds the synthetic schema from FE slots.
     Status init(RuntimeState* state) override;
-    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
+    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) override;
     Status get_schema(std::vector<ColumnDefinition>* file_schema) const override;
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;

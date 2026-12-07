@@ -57,8 +57,8 @@ constexpr size_t ICEBERG_DELETION_VECTOR_MIN_BYTES = 12;
 // The unprojected deleted row still belongs to Iceberg's writer schema. Civil nanos must
 // survive schema admission even when the visitor reads only file_path and pos.
 class IcebergPositionDeleteTableReader final : public format::TableReader {
-protected:
-    bool use_iceberg_avro_semantics() const override { return true; }
+public:
+    IcebergPositionDeleteTableReader() : TableReader(format::FileReadSemantics::iceberg()) {}
 };
 
 Status get_position_delete_file_format(const TIcebergDeleteFileDesc& delete_file,
@@ -287,6 +287,10 @@ Status read_iceberg_position_delete_file(const TIcebergDeleteFileDesc& delete_fi
     format::SplitReadOptions split;
     split.current_range = std::move(delete_range);
     split.current_split_format = physical_format;
+    // A rewrite reads the old delete resource, whose key is independent of the data files.
+    split.file_encryption = delete_file.__isset.encryption_info
+                                    ? std::optional(delete_file.encryption_info)
+                                    : std::nullopt;
     RETURN_IF_ERROR(reader.prepare_split(split));
     bool eof = false;
     while (!eof) {
@@ -305,6 +309,11 @@ Status read_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file,
     if (options.state == nullptr || options.profile == nullptr || options.scan_params == nullptr ||
         options.io_ctx == nullptr || rows_to_delete == nullptr) {
         return Status::InvalidArgument("invalid deletion vector reader options");
+    }
+    // Puffin deletion-vector encryption is unsupported on query and rewrite paths alike;
+    // opening an encrypted blob as plaintext can bypass its independent key contract.
+    if (delete_file.__isset.encryption_info) {
+        return Status::NotSupported("File encryption [UNSUPPORTED_FILE_FORMAT]");
     }
     size_t bytes_read = 0;
     RETURN_IF_ERROR(validate_iceberg_deletion_vector_descriptor(delete_file, bytes_read));

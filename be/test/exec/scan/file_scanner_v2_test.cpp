@@ -196,7 +196,7 @@ protected:
     }
 
     Status configure_load(TFileScanRangeParams* params,
-                          std::unique_ptr<format::TableReader>* reader,
+                          std::unique_ptr<format::ITableReader>* reader,
                           const DataTypes& destination_types = {}) {
         TDescriptorTable descriptors;
         for (int tuple_id = 0; tuple_id < 2; ++tuple_id) {
@@ -395,7 +395,7 @@ protected:
         params.__set_enable_mapping_timestamp_tz(true);
         params.__set_enable_mapping_varbinary(options.varbinary);
         params.__set_strict_mode(options.strict);
-        std::unique_ptr<format::TableReader> table;
+        std::unique_ptr<format::ITableReader> table;
         RETURN_IF_ERROR(configure_load(&params, &table, destination_types));
         if (!options.json_parser.empty()) {
             params.expr_of_dest_slot.at(2).nodes[0] =
@@ -481,7 +481,7 @@ protected:
         params.__set_file_type(TFileType::FILE_LOCAL);
         params.__set_format_type(TFileFormatType::FORMAT_AVRO);
         params.__set_enable_mapping_timestamp_tz(true);
-        std::unique_ptr<format::TableReader> table = std::make_unique<format::TableReader>();
+        std::unique_ptr<format::ITableReader> table = std::make_unique<format::TableReader>();
         if (load_source) {
             RETURN_IF_ERROR(configure_load(&params, &table));
         }
@@ -600,6 +600,52 @@ TEST_F(AvroLoadSourceTest, VariantDestinationPreservesApostrophesThroughTheRealL
     } writer;
     to_json(variant.get_value_ref(0), writer, VariantJsonFormatOptions {});
     EXPECT_EQ(writer.value, R"(["O'Reilly"])");
+}
+
+TEST_F(AvroLoadSourceTest, NestedBinaryIsLosslessJsonThroughVariantLoad) {
+    for (const bool fixed : {false, true}) {
+        for (const bool strict : {false, true}) {
+            const auto path = (temp.path() / "binary_json.avro").string();
+            const auto shape = ::avro::compileJsonSchemaFromString(
+                    std::string(R"({"type":"record","name":"r","fields":[{"name":"instant",
+                      "type":{"type":"array","items":)") +
+                    (fixed ? R"({"type":"fixed","name":"token","size":2})" : R"("bytes")") +
+                    R"(}},{"name":"payload","type":"string"}]})");
+            {
+                ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), shape);
+                ::avro::GenericDatum datum(shape);
+                auto& items = datum.value<::avro::GenericRecord>()
+                                      .fieldAt(0)
+                                      .value<::avro::GenericArray>()
+                                      .value();
+                ::avro::GenericDatum value(shape.root()->leafAt(0)->leafAt(0));
+                if (fixed) {
+                    value.value<::avro::GenericFixed>().value() = {0xab, 0x00};
+                } else {
+                    value.value<std::vector<uint8_t>>() = {0xab, 0x00};
+                }
+                items.push_back(std::move(value));
+                writer.write(datum);
+                writer.close();
+            }
+            Block output;
+            const auto variant = make_nullable(std::make_shared<DataTypeVariant>());
+            const auto status = read_load_destinations(
+                    path, {variant, make_nullable(std::make_shared<DataTypeString>())},
+                    {.varbinary = true, .strict = strict}, &output);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(output.rows(), 1);
+            const auto& result = output.get_by_position(0).column;
+            ASSERT_FALSE(result->is_null_at(0)) << "fixed=" << fixed << " strict=" << strict;
+            const auto& parsed = assert_cast<const ColumnVariantV2&>(*remove_nullable(result));
+            struct StringWriter {
+                void write(const char* data, size_t size) { value.append(data, size); }
+                std::string value;
+            } actual;
+            to_json(parsed.get_value_ref(0), actual, VariantJsonFormatOptions {});
+            EXPECT_EQ(actual.value, R"(["0xAB00"])");
+        }
+    }
 }
 
 TEST_F(AvroLoadSourceTest, JsonTypedAndRawAliasesPreserveBothBatchesInEitherOrder) {
@@ -889,7 +935,7 @@ TEST(FileScannerV2Test, ReaderDispatchIgnoresDeprecatedOptionAndRejectsUnknownTa
         params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
         FileScannerV2 scanner(&state, &profile, nullptr);
         scanner._params = &params;
-        std::unique_ptr<format::TableReader> reader;
+        std::unique_ptr<format::ITableReader> reader;
         ASSERT_TRUE(
                 scanner._create_table_reader_for_format(
                                range_with_format("tvf", TFileFormatType::FORMAT_PARQUET), &reader)
@@ -1380,16 +1426,16 @@ TEST(FileScannerV2Test, EveryFlussRangeGetsTheOneHybridReader) {
     auto lake_range = range_with_format("fluss", TFileFormatType::FORMAT_PARQUET);
     lake_range.table_format_params.__set_fluss_params({{"fluss.range_type", "LAKE"}});
 
-    std::unique_ptr<format::TableReader> from_log_range;
-    std::unique_ptr<format::TableReader> from_lake_range;
+    std::unique_ptr<format::ITableReader> from_log_range;
+    std::unique_ptr<format::ITableReader> from_lake_range;
     ASSERT_TRUE(scanner._create_table_reader_for_format(log_range, &from_log_range).ok());
     ASSERT_TRUE(scanner._create_table_reader_for_format(lake_range, &from_lake_range).ok());
-    const format::TableReader& log_reader = *from_log_range;
-    const format::TableReader& lake_reader = *from_lake_range;
+    const format::ITableReader& log_reader = *from_log_range;
+    const format::ITableReader& lake_reader = *from_lake_range;
     EXPECT_TRUE(typeid(log_reader) == typeid(format::fluss::FlussHybridReader));
     EXPECT_TRUE(typeid(lake_reader) == typeid(format::fluss::FlussHybridReader));
 
-    std::unique_ptr<format::TableReader> from_retired_format;
+    std::unique_ptr<format::ITableReader> from_retired_format;
     const auto retired = scanner._create_table_reader_for_format(
             range_with_format("fluss_union", TFileFormatType::FORMAT_PARQUET),
             &from_retired_format);

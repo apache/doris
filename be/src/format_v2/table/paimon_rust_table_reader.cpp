@@ -336,7 +336,7 @@ PaimonRustTableReader::PaimonRustTableReader() = default;
 PaimonRustTableReader::~PaimonRustTableReader() = default;
 
 Status PaimonRustTableReader::init(format::TableReadOptions&& options) {
-    RETURN_IF_ERROR(format::TableReader::init(std::move(options)));
+    RETURN_IF_ERROR(format::TableReaderRuntime::init(std::move(options)));
     {
         // Base and derived scopes must not overlap on the same counter: RuntimeProfile timers
         // add deltas, so nested use would double-count instead of extending lifecycle coverage.
@@ -388,7 +388,7 @@ Status PaimonRustTableReader::prepare_split(const format::SplitReadOptions& opti
     _close_split_reader();
     _split_eof = false;
     _current_range = options.current_range;
-    RETURN_IF_ERROR(format::TableReader::prepare_split(options));
+    RETURN_IF_ERROR(format::TableReaderRuntime::prepare_split(options));
     if (current_split_pruned()) {
         return Status::OK();
     }
@@ -502,7 +502,7 @@ Status PaimonRustTableReader::abort_split() {
         _close_split_reader();
         _split_eof = false;
     }
-    return format::TableReader::abort_split();
+    return format::TableReaderRuntime::abort_split();
 }
 
 #ifdef BE_TEST
@@ -519,7 +519,7 @@ Status PaimonRustTableReader::close() {
         _close_split_reader();
         _close_table();
     }
-    return format::TableReader::close();
+    return format::TableReaderRuntime::close();
 }
 
 Status PaimonRustTableReader::_validate_rust_split(const TFileRangeDesc& range) const {

@@ -294,15 +294,21 @@ void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compa
     if (iceberg_compatible && physical_type == "long") {
         const auto adjusted = schema.FindMember("adjust-to-utc");
         auto logical = schema.FindMember("logicalType");
-        // Iceberg 1.12 writes civil timestamps as timestamp-* plus Boolean false. Avro C++
-        // drops that custom property; preserve it before compilation or epoch 0 becomes 08:00
-        // in a +08 session, and civil nanos is rejected as an unsupported instant.
-        if (adjusted != schema.MemberEnd() && adjusted->value.IsBool() &&
-            !adjusted->value.GetBool() && logical != schema.MemberEnd() &&
-            logical->value.IsString()) {
+        // Iceberg defaults a missing property to civil time. Its Java reader also accepts
+        // string booleans and treats other values as false; losing this before Avro compilation
+        // would turn epoch 0 into 08:00 in a +08 session and reject civil nanoseconds.
+        const bool is_instant =
+                adjusted != schema.MemberEnd() &&
+                ((adjusted->value.IsBool() && adjusted->value.GetBool()) ||
+                 (adjusted->value.IsString() &&
+                  folded_name(std::string(adjusted->value.GetString(),
+                                          adjusted->value.GetStringLength())) == "true"));
+        if (!is_instant && logical != schema.MemberEnd() && logical->value.IsString()) {
             const std::string_view name(logical->value.GetString(),
                                         logical->value.GetStringLength());
-            if (name == "timestamp-micros") {
+            if (name == "timestamp-millis") {
+                logical->value.SetString(rapidjson::StringRef("local-timestamp-millis"));
+            } else if (name == "timestamp-micros") {
                 logical->value.SetString(rapidjson::StringRef("local-timestamp-micros"));
             } else if (name == "timestamp-nanos") {
                 logical->value.SetString(rapidjson::StringRef("local-timestamp-nanos"));

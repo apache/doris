@@ -214,7 +214,7 @@ FileScannerV2::FileReaderProfileDeltas FileScannerV2::_collect_file_reader_profi
 
 #ifdef BE_TEST
 FileScannerV2::FileScannerV2(RuntimeState* state, RuntimeProfile* profile,
-                             std::unique_ptr<format::TableReader> table_reader)
+                             std::unique_ptr<format::ITableReader> table_reader)
         : Scanner(state, profile), _table_reader(std::move(table_reader)) {}
 
 Status FileScannerV2::TEST_to_file_format(TFileFormatType::type format_type,
@@ -271,7 +271,9 @@ FileScannerV2::FileScannerV2(RuntimeState* state, FileScanLocalState* local_stat
         : Scanner(state, local_state, limit, profile),
           _split_source(std::move(split_source)),
           _kv_cache(kv_cache),
-          _parquet_profile_cache(local_state->_parquet_profile_cache.get()),
+          _file_reader_services(
+                  std::make_shared<format::FileReaderServices>(format::FileReaderServices {
+                          .parquet_profile_cache = local_state->_parquet_profile_cache.get()})),
           _constructed_scanners(local_state->_max_scanners) {
     (void)colname_to_slot_id;
     if (state->get_query_ctx() != nullptr &&
@@ -655,7 +657,7 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
             .io_ctx = _io_ctx,
             .runtime_state = _state,
             .scanner_profile = _local_state != nullptr ? _local_state->scanner_profile() : _profile,
-            .parquet_profile_cache = _parquet_profile_cache,
+            .file_reader_services = _file_reader_services,
             .file_slot_descs = &_file_slot_descs,
             .push_down_agg_type = _local_state != nullptr && !native_encryption
                                           ? _local_state->get_push_down_agg_type()
@@ -762,7 +764,7 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
 }
 
 Status FileScannerV2::_create_table_reader_for_format(
-        const TFileRangeDesc& range, std::unique_ptr<format::TableReader>* reader) const {
+        const TFileRangeDesc& range, std::unique_ptr<format::ITableReader>* reader) const {
     DORIS_CHECK(reader != nullptr);
     const auto file_format = get_range_format_type(*_params, range);
     if (file_format == TFileFormatType::FORMAT_WAL) {
@@ -999,7 +1001,7 @@ Status FileScannerV2::_init_expr_ctxes() {
     return Status::OK();
 }
 
-Status FileScannerV2::_build_projected_columns(const format::TableReader& table_reader) {
+Status FileScannerV2::_build_projected_columns(const format::ITableReader& table_reader) {
     _projected_columns.clear();
     _projected_columns.reserve(_params->required_slots.size());
     _need_global_rowid_column = false;

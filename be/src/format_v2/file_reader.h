@@ -32,6 +32,7 @@
 #include "core/field.h"
 #include "exprs/vexpr_fwd.h"
 #include "format_v2/column_data.h"
+#include "format_v2/file_format.h"
 #include "format_v2/file_scan_context.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "io/file_factory.h"
@@ -52,21 +53,6 @@ namespace doris::format {
 class TableColumnMapper;
 struct TableColumnMapperOptions;
 
-enum class FileFormat {
-    PARQUET,
-    ORC,
-    CSV,
-    JSON,
-    TEXT,
-    JNI,
-    ARROW,
-    WAL,
-    ES_HTTP,
-    MONGODB,
-    LANCE,
-    AVRO,
-};
-
 // Format-local description of one independently readable part of a file. Scanner scheduling
 // policy is attached only after this descriptor crosses the TableReader boundary.
 struct PhysicalFileSplit {
@@ -77,7 +63,13 @@ struct PhysicalFileSplit {
     int64_t format_split_id_end = -1;
 };
 
+struct FileColumnReadBinding {
+    std::vector<LocalColumnId> path;
+    FileValueRepresentation representation = FileValueRepresentation::ANNOTATED;
+};
+
 struct FileScanRequest {
+    std::vector<FileColumnReadBinding> output_bindings;
     virtual ~FileScanRequest() = default;
 
     std::string debug_string() const;
@@ -452,11 +444,9 @@ public:
     // This method can only be called after init() successfully, but does not require open() to be
     // called.
     virtual Status get_schema(std::vector<ColumnDefinition>* file_schema) const = 0;
-
-    // Synchronize a table-selected raw byte type for a spatially annotated leaf before open().
-    virtual Status apply_spatial_binary_types(ColumnDefinition*) {
-        return Status::NotSupported("File reader does not support spatial annotations as binary");
-    }
+    // Schema discovery shares construction and semantics with scans. Text readers override this
+    // because inference precedes FE physical-slot planning.
+    virtual Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
 
     // Create the mapper that matches this reader's scan-request capabilities. TableReader still
     // owns table-format semantics such as BY_NAME/BY_FIELD_ID/BY_INDEX, partition values and

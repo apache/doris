@@ -51,6 +51,7 @@ Status prepare_iceberg_initial_default_exprs(format::ColumnDefinition* column);
 // from a concrete file-format reader.
 class IcebergTableReader : public format::TableReader {
 public:
+    IcebergTableReader() : TableReader(FileReadSemantics::iceberg()) {}
     ~IcebergTableReader() override = default;
     static Status validate_variant_file_mappings(
             FileFormat format, const std::vector<format::ColumnMapping>& mappings);
@@ -67,20 +68,16 @@ public:
                                      format::ProjectedColumnBuildContext* context,
                                      format::ColumnDefinition* column) const override;
     std::string debug_string() const override;
-    format::TableColumnMappingMode mapping_mode() const override {
+    format::TableColumnMappingMode mapping_mode() const {
         return _mapping_mode(_data_reader.file_schema);
     }
 
 protected:
-    // Iceberg UUID uses the same 16-byte STRING/VARBINARY carrier in data, defaults and deletes.
-    bool preserve_binary_uuid() const override { return true; }
-    bool parquet_spatial_annotations_as_bytes() const override { return false; }
-    bool use_iceberg_avro_semantics() const override { return true; }
-
-    const TFileEncryptionInfo* file_encryption_info() const override {
-        return _iceberg_params.has_value() && _iceberg_params->__isset.encryption_info
-                       ? &_iceberg_params->encryption_info
-                       : nullptr;
+    Status plan_file_mapping(format::TableFileMappingPlan* plan) override {
+        RETURN_IF_ERROR(annotate_file_schema(&plan->schema));
+        plan->options.mode = _mapping_mode(plan->schema);
+        configure_mapper_options(&plan->options);
+        return Status::OK();
     }
 
     Status validate_file_mapping(const format::TableColumnMapper& mapper) const override;
@@ -94,7 +91,7 @@ protected:
     // instead of silently materializing NULL. Only top-level fields are stamped: Iceberg assigns
     // no ids to nested fields, so struct children of an id-less file stay unreadable without a
     // name mapping (or a rewrite that persists field ids).
-    Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) override;
+    Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
 
     // Iceberg's positional fallback matches an ID-less Parquet file by physical ordinals, so the
     // same table column can bind a different file column when the table's
@@ -109,7 +106,7 @@ protected:
         return format::TableReader::_condition_cache_localized_digest(file_request);
     }
 
-    void configure_mapper_options(format::TableColumnMapperOptions* options) const override {
+    void configure_mapper_options(format::TableColumnMapperOptions* options) const {
         options->enable_row_lineage_virtual_columns = true;
         options->enable_iceberg_metadata_virtual_columns = true;
         options->reject_missing_required_field = supports_iceberg_scan_semantics_v2(_scan_params);

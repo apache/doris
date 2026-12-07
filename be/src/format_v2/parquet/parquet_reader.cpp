@@ -930,12 +930,6 @@ Status ParquetReader::get_schema(std::vector<format::ColumnDefinition>* file_sch
     return Status::OK();
 }
 
-Status ParquetReader::apply_spatial_binary_types(format::ColumnDefinition* file_column) {
-    auto* schema = _state->file_schema.at(file_column->local_id).get();
-    parquet::apply_spatial_binary_types(file_column, schema);
-    return Status::OK();
-}
-
 std::unique_ptr<format::TableColumnMapper> ParquetReader::create_column_mapper(
         format::TableColumnMapperOptions options) const {
     return std::make_unique<format::ParquetColumnMapper>(std::move(options));
@@ -992,6 +986,7 @@ Status ParquetReader::open(std::shared_ptr<format::FileScanRequest> request) {
         }
     }
 
+    RETURN_IF_ERROR(apply_output_bindings(request_snapshot->output_bindings, &_state->file_schema));
     apply_request_timestamp_semantics(&_state->file_schema, *request_snapshot);
 
     const auto num_fields = static_cast<int32_t>(_state->file_schema.size());

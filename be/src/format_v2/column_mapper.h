@@ -219,6 +219,12 @@ public:
             : _options(std::move(options)) {}
     virtual ~TableColumnMapper() = default;
 
+    // Resolve table requirements through the mapper's authoritative name/ID/position matcher.
+    static Status bind_binary_outputs(const std::vector<ColumnDefinition>& table_columns,
+                                      std::vector<ColumnDefinition>* file_columns,
+                                      const TableColumnMapperOptions& options);
+    static void collect_output_bindings(const std::vector<ColumnDefinition>& file_columns,
+                                        FileScanRequest* request);
     // Build column mappings from table schema to file schema.
     // The resulting ColumnMapping describes how each table column is produced from a file column,
     // a constant, or an expression. Later projection, filter localization, and table-block

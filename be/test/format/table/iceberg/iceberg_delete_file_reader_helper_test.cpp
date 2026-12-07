@@ -1341,4 +1341,37 @@ TEST(IcebergDeleteFileReaderHelperTest, IcebergAvroUnprojectedCivilNanosRowPrese
     EXPECT_EQ(visitor.total_rows, 2);
     EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {0, 2}));
 }
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedRewriteRejectsUnsupportedFormatBeforeIo) {
+    for (const auto format : {TFileFormatType::FORMAT_AVRO, TFileFormatType::FORMAT_ORC}) {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_rewrite");
+        IcebergDeleteFileIOContext context(&state);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        TIcebergDeleteFileDesc file;
+        file.__set_path("missing-encrypted-delete");
+        file.__set_file_format(format);
+        file.__set_encryption_info(TFileEncryptionInfo {});
+        auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+        CollectPositionDeleteVisitor visitor;
+        const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("UNSUPPORTED_FILE_FORMAT"), std::string::npos) << status;
+        EXPECT_EQ(visitor.total_rows, 0);
+    }
+}
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedDeletionVectorRewriteRejectsBeforeIo) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_vector_rewrite");
+    IcebergDeleteFileIOContext context(&state);
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    auto file = make_iceberg_deletion_vector("missing-encrypted-vector", 4, 16);
+    file.__set_encryption_info(TFileEncryptionInfo {});
+    auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+    DeletionVector rows;
+    const auto status = read_iceberg_deletion_vector(file, options, &rows);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("UNSUPPORTED_FILE_FORMAT"), std::string::npos) << status;
+}
 } // namespace doris

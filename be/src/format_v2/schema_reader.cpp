@@ -17,12 +17,7 @@
 
 #include "format_v2/schema_reader.h"
 
-#include "format_v2/avro/avro_reader.h"
-#include "format_v2/delimited_text/csv_reader.h"
-#include "format_v2/delimited_text/text_reader.h"
-#include "format_v2/json/json_reader.h"
-#include "format_v2/orc/orc_reader.h"
-#include "format_v2/parquet/parquet_reader.h"
+#include "format_v2/file_reader_factory.h"
 #include "io/file_factory.h"
 #include "runtime/runtime_state.h"
 
@@ -65,8 +60,6 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
     // Schema RPCs precede TableReader scans. Resolve their own physical URI too, so a default
     // ViewFS path or a file:// resource cannot inherit an unrelated backend/namespace.
     FileFactory::resolve_file_location(file->path, properties->system_type, file->fs_name);
-    const bool timestamp_tz =
-            params.__isset.enable_mapping_timestamp_tz && params.enable_mapping_timestamp_tz;
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     // Text and JSON need scan attributes but no planned columns: their schema is discovered
     // before FE can construct slots. Range filesystem metadata also applies to pipe detection.
@@ -77,17 +70,13 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
             range.__isset.compress_type ? range.compress_type : TFileCompressType::UNKNOWN;
     const auto load_id =
             range.__isset.load_id ? std::optional<TUniqueId>(range.load_id) : std::nullopt;
-    if (params.format_type == TFileFormatType::FORMAT_JSON) {
-        json::JsonReader json_reader(properties, file, io_ctx, profile, &scan_params, range, slots,
-                                     compression, load_id);
-        RETURN_IF_ERROR(json_reader.infer_schema(&state, schema));
-        return json_reader.close();
-    }
-    std::unique_ptr<DelimitedTextReader> text_reader;
+    FileFormat format;
     switch (params.format_type) {
+    case TFileFormatType::FORMAT_JSON:
+        format = FileFormat::JSON;
+        break;
     case TFileFormatType::FORMAT_TEXT:
-        text_reader = std::make_unique<text::TextReader>(properties, file, io_ctx, profile,
-                                                         &scan_params, slots, compression, load_id);
+        format = FileFormat::TEXT;
         break;
     case TFileFormatType::FORMAT_CSV_PLAIN:
     case TFileFormatType::FORMAT_CSV_GZ:
@@ -97,35 +86,38 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
     case TFileFormatType::FORMAT_CSV_SNAPPYBLOCK:
     case TFileFormatType::FORMAT_CSV_LZOP:
     case TFileFormatType::FORMAT_CSV_DEFLATE:
-        text_reader = std::make_unique<csv::CsvReader>(properties, file, io_ctx, profile,
-                                                       &scan_params, slots, compression, load_id);
+        format = FileFormat::CSV;
+        break;
+    case TFileFormatType::FORMAT_PARQUET:
+        format = FileFormat::PARQUET;
+        break;
+    case TFileFormatType::FORMAT_ORC:
+        format = FileFormat::ORC;
+        break;
+    case TFileFormatType::FORMAT_AVRO:
+        format = FileFormat::AVRO;
         break;
     default:
-        break;
-    }
-    if (text_reader != nullptr) {
-        RETURN_IF_ERROR(text_reader->infer_schema(&state, schema));
-        return text_reader->close();
-    }
-    std::unique_ptr<FileReader> reader;
-    // TVF targets must retain file precision before column mapping; a microsecond schema
-    // irreversibly rounds nanos even when the subsequent row scan uses the V2 reader.
-    if (params.format_type == TFileFormatType::FORMAT_PARQUET) {
-        reader = std::make_unique<parquet::ParquetReader>(properties, file, io_ctx, profile,
-                                                          std::nullopt, timestamp_tz);
-    } else if (params.format_type == TFileFormatType::FORMAT_ORC) {
-        reader = std::make_unique<orc::OrcReader>(properties, file, io_ctx, profile, std::nullopt,
-                                                  timestamp_tz);
-    } else if (params.format_type == TFileFormatType::FORMAT_AVRO) {
-        reader = std::make_unique<avro::AvroReader>(properties, file, io_ctx, profile, timestamp_tz,
-                                                    true);
-    } else {
         return Status::NotSupported("Unsupported format {} for V2 schema inference",
                                     params.format_type);
     }
-    RETURN_IF_ERROR(reader->init(&state));
-    RETURN_IF_ERROR(reader->get_schema(schema));
-    return reader->close();
+    std::unique_ptr<FileReader> reader;
+    RETURN_IF_ERROR(FileReaderFactory::create(
+            format, {.properties = properties, .file = *file}, {},
+            {.io_ctx = io_ctx, .profile = profile},
+            {.mapping_timestamp_tz = params.__isset.enable_mapping_timestamp_tz &&
+                                     params.enable_mapping_timestamp_tz},
+            {.params = &scan_params,
+             .slots = &slots,
+             .range = &range,
+             .compression = compression,
+             .load_id = load_id},
+            &reader));
+    // Inference can fail after opening a stream or starting prefetch; always close it and retain
+    // the original inference error if cleanup fails as well.
+    const auto status = reader->infer_schema(&state, schema);
+    const auto closed = reader->close();
+    return status.ok() ? closed : status;
 }
 
 } // namespace doris::format

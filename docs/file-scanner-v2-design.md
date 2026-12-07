@@ -43,10 +43,12 @@ lower layers may evolve independently for each format.
 flowchart TB
     Q[Query Plan and Scan Operator] --> S[Scanner Scheduler and Split Source]
     S --> F[FileScannerV2 Query Integration]
-    F --> T[TableReader Table-Semantics Orchestration]
-    T --> N[Native FileReader]
-    T --> J[JNI Reader]
-    N --> P[Parquet / ORC / CSV / Text / JSON]
+    F --> I[ITableReader Protocol]
+    I --> T[Native TableReader]
+    I --> J[JNI / Arrow / Hybrid Readers]
+    T --> B[FileReaderFactory]
+    B --> N[Native FileReader]
+    N --> P[Parquet / ORC / Avro / CSV / Text / JSON]
     J --> C[Paimon / Hudi / JDBC / Trino / MaxCompute]
     F -. "Profile and Resource Accounting" .-> O[Query Observability]
     N -. "FileCache and I/O Statistics" .-> O
@@ -62,6 +64,35 @@ flowchart TB
 > **Primary benefit:** Add a new format by extending a reader, add new table semantics by extending
 > TableReader, and add query-level governance in Scanner/Operator. Each change remains in the layer
 > that owns it.
+
+### Reader contracts and ownership
+
+`ITableReader` is the Scanner-facing execution protocol. Projection annotation is valid before
+initialization. `TableReaderRuntime` shares query options, predicate snapshots, partition pruning,
+metadata-count eligibility, batch sizing and row accounting. JNI, Lance, Rust and Hybrid readers
+inherit that runtime without native file readers, mappers, delete state or condition-cache bitmaps.
+The native `TableReader` owns those resources in its file session.
+
+`FileReaderFactory` constructs physical decoders for data files, delete files and schema inference.
+Its inputs keep schema interpretation (standard, Hive or Iceberg), UUID/spatial representations,
+per-file transport/encryption metadata and runtime services separate. Encryption belongs to each
+resource; a delete must not inherit the data file's key or filesystem namespace. The prepared file
+description remains the canonical physical resource, while the original range retains table identity.
+
+A native file opens in fixed phases: discover its schema, declare a `TableFileMappingPlan`, let
+`TableColumnMapper` construct the authoritative mapping/request, add table dependencies and reconcile
+the mapping, then open the decoder and prepare the output materializer. Load consumers provide a
+materializer without replacing opening or cleanup. EOF, abort and cooperative stop all use the same
+physical close protocol; incomplete scans never publish condition-cache entries.
+
+Raw binary output for an annotated spatial field is an explicit file-local binding in
+`FileScanRequest`. The mapper resolves its table field once. The Parquet adapter validates that
+binding before decoder creation, preserving physical IDs and neighboring timestamp types. There is
+no reverse callback from table semantics into a concrete reader's mutable schema.
+
+Physical split support comes from factory capabilities and can be checked without opening a file.
+COUNT, MIN/MAX and condition-cache eligibility remain runtime decisions: deletes, casts, residual
+expressions, predicate identity and incomplete runtime filters can disable them on a capable format.
 
 ## 3. Core Scan Pipeline
 
@@ -346,11 +377,14 @@ original destination tuple, so Scanner continues to apply destination conjuncts 
 ordinary output projections.
 
 The base reader receives no destination predicates, aggregate pushdown or condition-cache
-snapshot. `LoadTableReader::finalize_chunk()` invokes base finalization to materialize and validate
+snapshot. `LoadTableReader::materialize_output()` invokes base finalization to materialize and validate
 the source schema, including path columns, then applies per-record defaults or flexible-update
 missing-column marks, source pre-filters, destination expressions and strict/nullability checks.
+Avro keeps typed, lexical, and JSON source views for consumers sharing the same source slot.
+The JSON view encodes BYTES and FIXED values as hexadecimal strings, including `"0x"` for an empty
+value, so nested binary data remains valid JSON without assuming UTF-8.
 The base read loop owns file opening, batch progression and EOF, without any load-specific state
-or branches. Source schema checks run before the finalization hook changes columns or row counts.
+or branches. Source schema checks run before the output materializer changes columns or row counts.
 `LoadTableReader::customize_file_scan_request()` enables malformed-record rejection before the
 physical reader opens. Rejected and unselected rows are counted separately through scanner-local
 IOContext counters. Physical text decoders report malformed records through the same rejected-row

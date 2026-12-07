@@ -38,6 +38,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/primitive_type.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/short_circuit_evaluation_expr.h"
@@ -1749,6 +1750,33 @@ static void align_struct_child_types_with_parent(const DataTypePtr& parent_type,
     }
 }
 
+// Both representation binding and final mapping must assign each synthesized child once.
+// For file [shape, age] and table [age, renamed_shape], the second child owns the unused shape.
+static const ColumnDefinition* resolve_file_child_for_mapping(
+        const ColumnDefinition& table_child, const ColumnDefinition& file_parent,
+        const TableColumnMapperOptions& options, size_t index, bool synthesized,
+        std::vector<int32_t>* used) {
+    const auto* child =
+            find_file_child_for_mapping(table_child, file_parent, options.mode, index, synthesized);
+    if (child == nullptr && !synthesized && options.mode == TableColumnMappingMode::BY_FIELD_ID &&
+        options.allow_idless_complex_wrapper_projection) {
+        child = find_column_by_field_id(table_child, file_parent.children, true);
+    }
+    if (synthesized && child != nullptr) {
+        if (std::ranges::find(*used, child->file_local_id()) != used->end()) {
+            const auto available =
+                    std::ranges::find_if(file_parent.children, [&](const auto& candidate) {
+                        return std::ranges::find(*used, candidate.file_local_id()) == used->end();
+                    });
+            child = available == file_parent.children.end() ? nullptr : &*available;
+        }
+        if (child != nullptr) {
+            used->push_back(child->file_local_id());
+        }
+    }
+    return child;
+}
+
 static bool has_table_child_named(const std::vector<ColumnDefinition>& children,
                                   std::string_view name) {
     return std::ranges::any_of(children, [&](const ColumnDefinition& child) {
@@ -2544,6 +2572,73 @@ Status TableColumnMapper::_build_hidden_filter_mappings(
     return Status::OK();
 }
 
+Status TableColumnMapper::bind_binary_outputs(const std::vector<ColumnDefinition>& table_columns,
+                                              std::vector<ColumnDefinition>* file_columns,
+                                              const TableColumnMapperOptions& options) {
+    TableColumnMapper matcher(options);
+    const auto bind = [&](auto&& self, const ColumnDefinition& table, ColumnDefinition* file,
+                          bool* changed) -> Status {
+        const auto primitive = remove_nullable(file->type)->get_primitive_type();
+        if (remove_nullable(table.type)->get_primitive_type() == TYPE_VARBINARY &&
+            (primitive == TYPE_GEOMETRY || primitive == TYPE_GEOGRAPHY)) {
+            // A declared BINARY field may contain WKB that a typed spatial decoder rejects.
+            // Bind raw bytes before both predicate localization and physical reader opening.
+            file->type = file->type->is_nullable() ? make_nullable(remove_nullable(table.type))
+                                                   : remove_nullable(table.type);
+            file->read_representation = FileValueRepresentation::BINARY;
+            *changed = true;
+            return Status::OK();
+        }
+        auto [children, synthesized] = prepare_table_children_for_mapping(table, file->type);
+        std::vector<int32_t> used;
+        for (size_t i = 0; i < children.size(); ++i) {
+            const auto* child = resolve_file_child_for_mapping(children[i], *file, options, i,
+                                                               synthesized, &used);
+            if (child != nullptr) {
+                bool child_changed = false;
+                RETURN_IF_ERROR(self(self, children[i],
+                                     &file->children[child - file->children.data()],
+                                     &child_changed));
+                *changed |= child_changed;
+            }
+        }
+        if (*changed && !file->children.empty()) {
+            RETURN_IF_ERROR(
+                    rebuild_semantic_column_type(file->type, file->children, &file->type, false));
+        }
+        return Status::OK();
+    };
+    for (const auto& table : table_columns) {
+        const auto* field = matcher._find_file_field(table, *file_columns);
+        if (field != nullptr) {
+            bool changed = false;
+            RETURN_IF_ERROR(
+                    bind(bind, table, &(*file_columns)[field - file_columns->data()], &changed));
+        }
+    }
+    return Status::OK();
+}
+
+void TableColumnMapper::collect_output_bindings(const std::vector<ColumnDefinition>& file_columns,
+                                                FileScanRequest* request) {
+    request->output_bindings.clear();
+    std::vector<LocalColumnId> path;
+    const auto collect = [&](auto&& self, const ColumnDefinition& field) -> void {
+        path.emplace_back(field.file_local_id());
+        if (field.read_representation != FileValueRepresentation::ANNOTATED) {
+            request->output_bindings.push_back(
+                    {.path = path, .representation = field.read_representation});
+        }
+        for (const auto& child : field.children) {
+            self(self, child);
+        }
+        path.pop_back();
+    };
+    for (const auto& field : file_columns) {
+        collect(collect, field);
+    }
+}
+
 Status TableColumnMapper::create_mapping(const std::vector<ColumnDefinition>& projected_columns,
                                          const std::map<std::string, Field>& partition_values,
                                          const std::vector<ColumnDefinition>& file_schema) {
@@ -3071,34 +3166,9 @@ Status TableColumnMapper::_create_direct_mapping(const ColumnDefinition& table_c
         for (size_t table_child_idx = 0; table_child_idx < table_children.size();
              ++table_child_idx) {
             const auto& table_child = table_children[table_child_idx];
-            const auto* file_child =
-                    find_file_child_for_mapping(table_child, file_field, _options.mode,
-                                                table_child_idx, synthesized_table_children);
-            if (file_child == nullptr && !synthesized_table_children &&
-                _options.mode == TableColumnMappingMode::BY_FIELD_ID &&
-                _options.allow_idless_complex_wrapper_projection) {
-                // Parquet can retain an ID-less wrapper at any depth when a selected descendant
-                // has an ID; apply the same opt-in fallback used for root lookup recursively.
-                file_child = _find_file_field(table_child, file_field.children);
-            }
-            if (synthesized_table_children && file_child != nullptr) {
-                const auto file_child_id = file_child->file_local_id();
-                if (std::ranges::find(synthesized_used_file_child_ids, file_child_id) !=
-                    synthesized_used_file_child_ids.end()) {
-                    file_child = nullptr;
-                    for (const auto& candidate : file_field.children) {
-                        const auto candidate_id = candidate.file_local_id();
-                        if (std::ranges::find(synthesized_used_file_child_ids, candidate_id) ==
-                            synthesized_used_file_child_ids.end()) {
-                            file_child = &candidate;
-                            break;
-                        }
-                    }
-                }
-                if (file_child != nullptr) {
-                    synthesized_used_file_child_ids.push_back(file_child->file_local_id());
-                }
-            }
+            const auto* file_child = resolve_file_child_for_mapping(
+                    table_child, file_field, _options, table_child_idx, synthesized_table_children,
+                    &synthesized_used_file_child_ids);
             if (table_child.type->is_null_literal()) {
                 // An unknown child is always synthesized. Keep the physical parent for its null
                 // map and ARRAY/MAP offsets, but never decode this child's value into the result.

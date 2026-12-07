@@ -36,6 +36,7 @@
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_varbinary.h"
@@ -480,7 +481,8 @@ void check_normalized_delete_resource(TFileFormatType::type format, const std::s
     reader._current_range.__set_start_offset(37);
     reader._current_range.__set_size(64);
     ASSERT_TRUE(reader._init_split().ok());
-    const auto& file = *reader._position_reader->_current_task->data_file;
+    const auto& file = *static_cast<format::TableReader*>(reader._position_reader.get())
+                                ->_current_task->data_file;
     EXPECT_EQ(file.path, path.starts_with("viewfs:") ? "viewfs:///warehouse/delete.avro" : path);
     EXPECT_EQ(file.fs_name, path.starts_with("viewfs:") ? "viewfs:///" : "hdfs://namenode");
     EXPECT_EQ(file.range_start_offset, 37);
@@ -500,6 +502,46 @@ TEST(IcebergPositionDeleteSysTableV2ReaderTest, NormalizesTheNestedDeleteResourc
     }
 }
 
+TEST(IcebergPositionDeleteSysTableV2ReaderTest, SystemDeletePlanUsesBinarySpatialBindings) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("delete_output_binding");
+    TFileScanRangeParams params;
+    std::vector<SlotDescriptor*> slots;
+    TIcebergDeleteFileDesc descriptor;
+    descriptor.__set_content(1);
+    descriptor.__set_file_format(TFileFormatType::FORMAT_PARQUET);
+    descriptor.__set_path("not-opened-during-plan.parquet");
+    IcebergPositionDeleteSysTableV2Reader reader;
+    reader._runtime_state = &state;
+    reader._scanner_profile = &profile;
+    reader._scan_params = &params;
+    reader._file_slot_descs = &slots;
+    reader._current_range = range_with_delete_file(descriptor);
+    ASSERT_TRUE(reader._init_split().ok());
+    ColumnDefinition leaf;
+    leaf.local_id = 0;
+    leaf.identifier = Field::create_field<TYPE_INT>(11);
+    leaf.name = "shape";
+    leaf.type = make_nullable(std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY));
+    ColumnDefinition row;
+    row.local_id = 0;
+    row.identifier = Field::create_field<TYPE_INT>(10);
+    row.name = "row";
+    row.children = {leaf};
+    row.type = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {leaf.type}, Strings {leaf.name}));
+    auto target = row;
+    target.children[0].type = make_nullable(std::make_shared<DataTypeVarbinary>());
+    target.type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {target.children[0].type}, Strings {leaf.name}));
+    auto* native = static_cast<TableReader*>(reader._position_reader.get());
+    native->_projected_columns = {target};
+    TableFileMappingPlan plan {.schema = {row}, .options = {}};
+    ASSERT_TRUE(native->plan_file_mapping(&plan).ok());
+    EXPECT_EQ(plan.schema[0].children[0].read_representation, FileValueRepresentation::BINARY);
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(IcebergPositionDeleteSysTableV2ProfileTest, ReusesChildCountersAcrossSplitsAndScanners) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("position_delete_system_table_profile");
@@ -515,13 +557,15 @@ TEST(IcebergPositionDeleteSysTableV2ProfileTest, ReusesChildCountersAcrossSplits
         IcebergPositionDeleteSysTableV2Reader reader;
         reader._runtime_state = &state;
         reader._scanner_profile = &profile;
-        reader._parquet_profile_cache = &outer_cache;
+        reader._file_reader_services = std::make_shared<FileReaderServices>(
+                FileReaderServices {.parquet_profile_cache = &outer_cache});
         reader._scan_params = &params;
         reader._file_slot_descs = &file_slot_descs;
         for (int split = 0; split < 2; ++split) {
             reader._current_range = range_with_delete_file(delete_file);
             ASSERT_TRUE(reader._init_split().ok());
-            auto* cache = reader._position_reader->_parquet_profile_cache;
+            auto* cache = static_cast<format::TableReader*>(reader._position_reader.get())
+                                  ->_file_reader_services->parquet_profile_cache;
             ASSERT_NE(cache, nullptr);
             ASSERT_NE(cache, &outer_cache);
             if (shared_child == nullptr) {
@@ -529,7 +573,9 @@ TEST(IcebergPositionDeleteSysTableV2ProfileTest, ReusesChildCountersAcrossSplits
             }
             EXPECT_EQ(cache, shared_child);
             std::unique_ptr<format::FileReader> file;
-            ASSERT_TRUE(reader._position_reader->create_file_reader(&file).ok());
+            ASSERT_TRUE(static_cast<format::TableReader*>(reader._position_reader.get())
+                                ->create_file_reader(&file)
+                                .ok());
             auto* parquet_reader = dynamic_cast<parquet::ParquetReader*>(file.get());
             ASSERT_NE(parquet_reader, nullptr);
             EXPECT_EQ(parquet_reader->_profile_cache, shared_child);

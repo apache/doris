@@ -95,6 +95,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "storage/segment/condition_cache.h"
+#include "testutil/avro_writer_schema.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
@@ -7053,7 +7054,7 @@ std::string opaque_triangle_wkb() {
             77};
 }
 
-TEST(IcebergV2ReaderTest, SpatialBinarySchemaSyncPreservesTimestampSibling) {
+TEST(IcebergV2ReaderTest, FileLocalBinaryBindingPreservesTimestampSibling) {
     format::ColumnDefinition root;
     root.local_id = 0;
     root.name = "payload";
@@ -7072,7 +7073,8 @@ TEST(IcebergV2ReaderTest, SpatialBinarySchemaSyncPreservesTimestampSibling) {
     ts.type = make_nullable(timestamp);
     root.children = {key, ts};
 
-    format::parquet::ParquetColumnSchema schema;
+    auto owner = std::make_unique<format::parquet::ParquetColumnSchema>();
+    auto& schema = *owner;
     schema.local_id = 0;
     schema.name = "payload";
     schema.kind = format::parquet::ParquetColumnSchemaKind::STRUCT;
@@ -7085,15 +7087,20 @@ TEST(IcebergV2ReaderTest, SpatialBinarySchemaSyncPreservesTimestampSibling) {
     old_timestamp->local_id = 1;
     old_timestamp->name = "ts";
     old_timestamp->kind = format::parquet::ParquetColumnSchemaKind::PRIMITIVE;
-    old_timestamp->type =
-            DataTypeFactory::instance().create_data_type(TYPE_DATETIMEV2, false, 0, 6);
+    old_timestamp->type = timestamp;
     schema.type = make_nullable(std::make_shared<DataTypeStruct>(
             DataTypes {make_nullable(spatial->type), make_nullable(old_timestamp->type)},
             Strings {"k", "ts"}));
     schema.children.push_back(std::move(spatial));
     schema.children.push_back(std::move(old_timestamp));
 
-    ASSERT_TRUE(format::parquet::apply_spatial_binary_types(&root, &schema));
+    std::vector<std::unique_ptr<format::parquet::ParquetColumnSchema>> fields;
+    fields.push_back(std::move(owner));
+    root.children[0].read_representation = format::FileValueRepresentation::BINARY;
+    format::FileScanRequest request;
+    format::TableColumnMapper::collect_output_bindings({root}, &request);
+    ASSERT_EQ(request.output_bindings.size(), 1);
+    ASSERT_TRUE(format::parquet::apply_output_bindings(request.output_bindings, &fields).ok());
     EXPECT_TRUE(schema.children[0]->type->equals(*binary));
     EXPECT_TRUE(schema.children[1]->type->equals(*timestamp));
     const auto& synced = assert_cast<const DataTypeStruct&>(*remove_nullable(schema.type));
@@ -9836,7 +9843,8 @@ TEST(IcebergTableReaderTest, DeleteParquetFactoryReusesScannerCounters) {
     doris::format::parquet::ParquetProfileCache cache(&profile);
     doris::format::iceberg::IcebergTableReader reader;
     reader._scanner_profile = &profile;
-    reader._parquet_profile_cache = &cache;
+    reader._file_reader_services = std::make_shared<FileReaderServices>(
+            FileReaderServices {.parquet_profile_cache = &cache});
     TFileScanRangeParams params;
     TQueryOptions options;
     TQueryGlobals globals;
@@ -10546,12 +10554,13 @@ TEST(IcebergV2ReaderTest, IcebergProducedCivilAvroKeysMatchParquetEqualityDelete
 namespace {
 
 void write_nested_avro_delete_input(const std::string& path, bool tombstones) {
-    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+    const std::string writer_schema = R"({"type":"record","name":"r",
       "fields":[{"name":"id","type":"int","field-id":10},
       {"name":"payload","field-id":1,"type":["null",{"type":"record","name":"p","fields":[
-        {"name":"unused","field-id":2,"type":{"type":"long","logicalType":"timestamp-nanos"}},
+        {"name":"unused","field-id":2,"type":{"type":"long","logicalType":"timestamp-nanos","adjust-to-utc":true}},
         {"name":"k","field-id":3,"type":["null","int"]},
-        {"name":"other","field-id":4,"type":"int"}]}]}]})");
+        {"name":"other","field-id":4,"type":"int"}]}]}]})";
+    const auto schema = ::avro::compileJsonSchemaFromString(writer_schema);
     ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
     const std::vector<int> ids =
             tombstones ? std::vector<int> {3, 2} : std::vector<int> {1, 2, 3, 4, 5};
@@ -10576,6 +10585,7 @@ void write_nested_avro_delete_input(const std::string& path, bool tombstones) {
         writer.write(datum);
     }
     writer.close();
+    test::replace_avro_writer_schema(path, writer_schema);
 }
 
 TFileScanRangeParams nested_avro_scan_params() {
@@ -10869,14 +10879,15 @@ struct MissingKeyAvroCase {
 };
 
 void write_missing_key_matrix_data(const std::string& path) {
-    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+    const std::string writer_schema = R"({"type":"record","name":"r",
       "fields":[{"name":"id","field-id":10,"type":"int"},
         {"name":"payload","field-id":1,"type":["null",{"type":"record","name":"p","fields":[
-          {"name":"unused","field-id":2,"type":{"type":"long","logicalType":"timestamp-nanos"}},
+          {"name":"unused","field-id":2,"type":{"type":"long","logicalType":"timestamp-nanos","adjust-to-utc":true}},
           {"name":"inner","field-id":4,"type":["null",{"type":"record","name":"n","fields":[
-            {"name":"unused","field-id":5,"type":{"type":"long","logicalType":"timestamp-nanos"}},
+            {"name":"unused","field-id":5,"type":{"type":"long","logicalType":"timestamp-nanos","adjust-to-utc":true}},
             {"name":"existing","field-id":6,"type":"int"}]}]},
-          {"name":"visible","field-id":7,"type":"int"}]}]}]})");
+          {"name":"visible","field-id":7,"type":"int"}]}]}]})";
+    const auto schema = ::avro::compileJsonSchemaFromString(writer_schema);
     ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
     for (int id = 1; id <= 5; ++id) {
         ::avro::GenericDatum datum(schema);
@@ -10895,6 +10906,7 @@ void write_missing_key_matrix_data(const std::string& path) {
         writer.write(datum);
     }
     writer.close();
+    test::replace_avro_writer_schema(path, writer_schema);
 }
 
 void write_missing_key_matrix_delete(const std::string& path, const std::vector<int>& keys,

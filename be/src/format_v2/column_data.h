@@ -226,7 +226,10 @@ struct GlobalRowIdContext {
 //
 // ColumnDefinition intentionally carries schema identity only. FE column unique ids are translated
 // to GlobalIndex at the FileScannerV2 boundary and must not appear in table/file reader APIs.
+enum class FileValueRepresentation { ANNOTATED, BINARY };
+
 struct ColumnDefinition {
+    FileValueRepresentation read_representation = FileValueRepresentation::ANNOTATED;
     // Typed identifier value used to match a column against another schema.
     //
     // - TYPE_NULL: no explicit identifier. BY_NAME falls back to ColumnDefinition::name.

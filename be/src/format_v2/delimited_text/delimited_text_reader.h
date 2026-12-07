@@ -49,7 +49,7 @@ public:
 
     Status init(RuntimeState* state) override;
     // Discover the first record without FE slots or skipping a configured header.
-    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
+    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) override;
     Status get_schema(std::vector<ColumnDefinition>* file_schema) const override;
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;

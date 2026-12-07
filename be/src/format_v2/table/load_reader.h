@@ -41,12 +41,17 @@ public:
     int64_t condition_cache_hit_count() const override { return 0; }
 
 protected:
-    Status open_reader() override;
-    Status finalize_chunk(Block* block, size_t rows) override;
+    Status plan_file_mapping(format::TableFileMappingPlan* plan) override {
+        plan->options.mode = mapping_mode();
+        return Status::OK();
+    }
+
+    Status prepare_output_materializer() override;
+    Status materialize_output(Block* block, size_t rows) override;
     Status validate_file_mapping(const TableColumnMapper& mapper) const override;
     Status customize_file_scan_request(FileScanRequest* request) override;
     Status create_file_reader(std::unique_ptr<FileReader>* reader) override;
-    TableColumnMappingMode mapping_mode() const override;
+    TableColumnMappingMode mapping_mode() const;
 
 private:
     struct AvroLoadState;

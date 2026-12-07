@@ -36,8 +36,9 @@ class SlotDescriptor;
 
 namespace doris::format::iceberg {
 
-class IcebergPositionDeleteSysTableV2Reader final : public format::TableReader {
+class IcebergPositionDeleteSysTableV2Reader final : public format::TableReaderRuntime {
 public:
+    IcebergPositionDeleteSysTableV2Reader();
     ~IcebergPositionDeleteSysTableV2Reader() override;
 
     Status prepare_split(const format::SplitReadOptions& options) override;
@@ -76,7 +77,7 @@ private:
     const TIcebergFileDesc* _iceberg_file_desc = nullptr;
     const TIcebergDeleteFileDesc* _delete_file_desc = nullptr;
     DeleteFileKind _delete_file_kind = DeleteFileKind::POSITION_DELETE;
-    std::unique_ptr<format::TableReader> _position_reader;
+    std::unique_ptr<format::ITableReader> _position_reader;
     RuntimeProfile* _position_reader_profile = nullptr;
     std::unique_ptr<parquet::ParquetProfileCache> _standalone_position_profile_cache;
     parquet::ParquetProfileCache* _position_profile_cache = nullptr;

@@ -21,6 +21,10 @@
 #include "format_v2/file_reader.h"
 
 namespace doris::format {
+// Rebuild only the semantic wrapper after file-local leaf representation binding.
+Status rebuild_semantic_column_type(const DataTypePtr& original_type,
+                                    const std::vector<ColumnDefinition>& children,
+                                    DataTypePtr* type, bool preserve_map_key = true);
 
 // Build a projected file-local semantic schema node from a full schema node and a nested
 // LocalColumnIndex projection.

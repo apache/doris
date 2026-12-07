@@ -1,0 +1,69 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+import groovy.json.JsonSlurper
+
+suite("test_stream_load_avro_read", "p0") {
+    sql "SET enable_file_scanner_v2 = true"
+    // Apache Avro generates and independently reads this OCF; no external catalog is needed.
+    File fixture = new File(context.config.dataPath, "load_p0/stream_load/avro/nested_views.avro")
+    for (boolean strict : [false, true]) {
+        for (boolean chunked : [false, true]) {
+            for (boolean jsonFirst : [false, true]) {
+                sql "DROP TABLE IF EXISTS avro_load_views"
+                // Keep source names distinct: a reference to a typed destination is an explicit
+                // complex-to-VARIANT cast, whereas these aliases must test source JSON parsing.
+                String typed = """typed_items ARRAY<STRING>, typed_bytes ARRAY<STRING>,
+                    typed_fixed ARRAY<STRING>, typed_record STRUCT<raw:STRING,label:STRING>,
+                    typed_map MAP<STRING,STRING>"""
+                String views = """items_variant VARIANT, bytes_variant VARIANT,
+                    fixed_variant VARIANT, record_variant VARIANT, map_variant VARIANT, items_text STRING"""
+                sql """CREATE TABLE avro_load_views (id BIGINT, ${jsonFirst ? views + ',' + typed : typed + ',' + views})
+                    DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                    PROPERTIES ('replication_num'='1')"""
+                streamLoad {
+                    table 'avro_load_views'
+                    set 'format', 'avro'
+                    set 'strict_mode', strict.toString()
+                    set 'columns', 'id,items,array_bytes,fixed_tokens,nested_record,map_tokens,' +
+                        'items_variant=items,bytes_variant=array_bytes,fixed_variant=fixed_tokens,' +
+                        'record_variant=nested_record,map_variant=map_tokens,items_text=items,' +
+                        'typed_items=items,typed_bytes=array_bytes,typed_fixed=fixed_tokens,' +
+                        'typed_record=nested_record,typed_map=map_tokens'
+                    if (chunked) {
+                        inputStream new ByteArrayInputStream(fixture.bytes)
+                    } else {
+                        file fixture.absolutePath
+                    }
+                    check { result, exception, startTime, endTime ->
+                        if (exception != null) { throw exception }
+                        def response = new JsonSlurper().parseText(result)
+                        assertEquals('Success', response.Status)
+                        assertEquals(2, response.NumberLoadedRows)
+                        assertEquals(0, response.NumberFilteredRows)
+                    }
+                }
+                "order_qt_views_${strict}_${chunked}_${jsonFirst}" """SELECT id, size(typed_items), typed_items[1], hex(typed_items[2]),
+                    hex(typed_bytes[1]), hex(typed_bytes[2]), hex(typed_fixed[1]),
+                    hex(typed_record.raw), typed_record.label, hex(typed_map['key']),
+                    CAST(items_variant AS STRING), CAST(bytes_variant AS STRING),
+                    CAST(fixed_variant AS STRING), CAST(record_variant AS STRING), CAST(map_variant AS STRING),
+                    hex(items_text) FROM avro_load_views ORDER BY id"""
+            }
+        }
+    }
+}

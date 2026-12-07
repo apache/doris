@@ -31,7 +31,7 @@
 #include "core/block/block.h"
 #include "core/data_type/define_primitive_type.h"
 #include "exprs/vexpr_fwd.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/table_reader_runtime.h"
 #include "gen_cpp/PlanNodes_types.h"
 
 namespace doris {
@@ -72,7 +72,7 @@ namespace doris::format::fluss {
  * decoded, which is bounded by the size of the tail, and would cost a second place that resolves key
  * columns against a file schema plus a separate implementation for the JNI child.
  */
-class FlussUnionLakeReader final : public format::TableReader {
+class FlussUnionLakeReader final : public format::TableReaderRuntime {
 public:
     // ExecEnv owns this cache so it unregisters before CacheManager and tracked memory teardown.
     static LRUCachePolicy* create_tail_cache();
@@ -190,7 +190,7 @@ private:
     Block _empty_key_block() const;
     void _init_union_profile();
 
-    std::unique_ptr<format::TableReader> _lake_reader;
+    std::unique_ptr<format::ITableReader> _lake_reader;
 
     /** Positions of the key columns in the projected block, in the order FE listed them. */
     std::vector<size_t> _key_column_indexes;

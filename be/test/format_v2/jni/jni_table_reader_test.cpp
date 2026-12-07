@@ -332,6 +332,42 @@ TEST(JniTableReaderTest, CancellationStopsBeforeFetchingAnotherJavaBatch) {
     EXPECT_EQ(reader.close_calls, 1);
 }
 
+TEST(JniTableReaderTest, MetadataCountEofRemainsTerminalUntilNextSplit) {
+    FakeJniTableReader reader;
+    ColumnDefinition column;
+    column.name = "id";
+    column.type = make_nullable(std::make_shared<DataTypeInt32>());
+    ASSERT_TRUE(reader.init({.projected_columns = {column},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = nullptr,
+                             .io_ctx = nullptr,
+                             .runtime_state = nullptr,
+                             .scanner_profile = nullptr,
+                             .push_down_agg_type = TPushAggOp::type::COUNT,
+                             .push_down_count_columns = std::vector<GlobalIndex> {}})
+                        .ok());
+    SplitReadOptions split;
+    TTableFormatFileDesc descriptor;
+    descriptor.__set_table_level_row_count(3);
+    split.current_range.__set_table_format_params(descriptor);
+    split.current_split_format = FileFormat::JNI;
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    Block block;
+    block.insert({column.type->create_column(), column.type, column.name});
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    EXPECT_FALSE(eof);
+    EXPECT_EQ(block.rows(), 3);
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    EXPECT_TRUE(eof);
+    eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_EQ(reader.get_next_calls, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(JniTableReaderTest, EndOfSplitRemainsIdempotentAfterScannerClose) {
     FakeJniTableReader reader;
     ASSERT_TRUE(init_reader(&reader, nullptr).ok());

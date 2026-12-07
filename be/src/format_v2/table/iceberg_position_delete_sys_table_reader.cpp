@@ -139,23 +139,34 @@ void set_iceberg_delete_field_id(ColumnDefinition* column) {
 class PositionDeleteFileTableReader final : public format::TableReader {
 public:
     explicit PositionDeleteFileTableReader(const TFileEncryptionInfo* encryption)
-            : _encryption(encryption) {}
-
-protected:
-    bool use_iceberg_avro_semantics() const override { return true; }
-    const TFileEncryptionInfo* file_encryption_info() const override { return _encryption; }
-
-    format::TableColumnMappingMode mapping_mode() const override {
-        const bool has_field_ids = supports_iceberg_scan_semantics_v1(_scan_params)
-                                           ? schema_has_any_field_id(_data_reader.file_schema)
-                                           : schema_has_all_field_ids(_data_reader.file_schema);
-        if (!_data_reader.file_schema.empty() && has_field_ids) {
-            return format::TableColumnMappingMode::BY_FIELD_ID;
+            : TableReader(format::FileReadSemantics::iceberg()) {
+        if (encryption != nullptr) {
+            _resource_encryption = *encryption;
         }
-        return format::TableColumnMappingMode::BY_NAME;
+    }
+    Status prepare_split(const format::SplitReadOptions& options) override {
+        auto resource_options = options;
+        resource_options.file_encryption = _resource_encryption;
+        RETURN_IF_ERROR(TableReader::prepare_split(resource_options));
+        return Status::OK();
     }
 
-    void configure_mapper_options(format::TableColumnMapperOptions* options) const override {
+protected:
+    Status plan_file_mapping(format::TableFileMappingPlan* plan) override {
+        const bool ids = supports_iceberg_scan_semantics_v1(_scan_params)
+                                 ? schema_has_any_field_id(plan->schema)
+                                 : schema_has_all_field_ids(plan->schema);
+        plan->options.mode = !plan->schema.empty() && ids
+                                     ? format::TableColumnMappingMode::BY_FIELD_ID
+                                     : format::TableColumnMappingMode::BY_NAME;
+        configure_mapper_options(&plan->options);
+        // Deleted-row projections use the same raw BINARY contract as data scans, including
+        // WKB shapes that typed spatial decoding cannot represent.
+        return format::TableColumnMapper::bind_binary_outputs(_projected_columns, &plan->schema,
+                                                              plan->options);
+    }
+
+    void configure_mapper_options(format::TableColumnMapperOptions* options) const {
         options->enable_row_lineage_virtual_columns = true;
         // Position-delete row projection must reject a physically absent required field exactly like data scans.
         options->reject_missing_required_field = supports_iceberg_scan_semantics_v2(_scan_params);
@@ -167,17 +178,19 @@ protected:
     }
 
 private:
-    const TFileEncryptionInfo* _encryption;
+    std::optional<TFileEncryptionInfo> _resource_encryption;
 };
 
 } // namespace
+
+IcebergPositionDeleteSysTableV2Reader::IcebergPositionDeleteSysTableV2Reader() = default;
 
 IcebergPositionDeleteSysTableV2Reader::~IcebergPositionDeleteSysTableV2Reader() = default;
 
 Status IcebergPositionDeleteSysTableV2Reader::prepare_split(
         const format::SplitReadOptions& options) {
     RETURN_IF_ERROR(close());
-    RETURN_IF_ERROR(format::TableReader::prepare_split(options));
+    RETURN_IF_ERROR(format::TableReaderRuntime::prepare_split(options));
     // The inner delete-file reader has distinct counters, so the outer preparation can safely
     // contain its cache miss/open work without re-entering the same RuntimeProfile timer.
     SCOPED_TIMER(_profile.total_timer);
@@ -238,12 +251,14 @@ Status IcebergPositionDeleteSysTableV2Reader::get_block(Block* block, bool* eos)
 }
 
 Status IcebergPositionDeleteSysTableV2Reader::close() {
+    auto base_status = format::TableReaderRuntime::close();
+    SCOPED_TIMER(_profile.total_timer);
+    SCOPED_TIMER(_profile.close_timer);
     Status close_status = Status::OK();
     if (_position_reader != nullptr) {
         close_status = _position_reader->close();
         _position_reader.reset();
     }
-    auto base_status = format::TableReader::close();
     if (!base_status.ok() && close_status.ok()) {
         close_status = std::move(base_status);
     }
@@ -259,8 +274,9 @@ Status IcebergPositionDeleteSysTableV2Reader::close() {
 
 std::string IcebergPositionDeleteSysTableV2Reader::debug_string() const {
     std::ostringstream out;
-    out << "IcebergPositionDeleteSysTableV2Reader{base=" << format::TableReader::debug_string()
-        << ", has_split=" << _has_split << ", delete_file_kind="
+    out << "IcebergPositionDeleteSysTableV2Reader{base="
+        << format::TableReaderRuntime::debug_string() << ", has_split=" << _has_split
+        << ", delete_file_kind="
         << (_delete_file_kind == DeleteFileKind::DELETION_VECTOR ? "DELETION_VECTOR"
                                                                  : "POSITION_DELETE")
         << ", read_column_count=" << _read_columns.size()
@@ -345,9 +361,10 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
         // readers share the scanner profile and initialize concurrently, so lookup and creation
         // must also be atomic to preserve the unique child-name invariant.
         _position_reader_profile = _scanner_profile->get_or_create_child(kPositionReaderProfile);
-        if (_parquet_profile_cache != nullptr) {
-            _position_profile_cache =
-                    _parquet_profile_cache->get_child_cache(_position_reader_profile);
+        if (_file_reader_services != nullptr &&
+            _file_reader_services->parquet_profile_cache != nullptr) {
+            _position_profile_cache = _file_reader_services->parquet_profile_cache->get_child_cache(
+                    _position_reader_profile);
         } else {
             // Standalone callers have no scan-owned cache. Keep one across this reader's splits.
             _standalone_position_profile_cache =
@@ -367,7 +384,8 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
             .io_ctx = _io_ctx,
             .runtime_state = _runtime_state,
             .scanner_profile = _position_reader_profile,
-            .parquet_profile_cache = _position_profile_cache,
+            .file_reader_services = std::make_shared<FileReaderServices>(
+                    FileReaderServices {.parquet_profile_cache = _position_profile_cache}),
             .file_slot_descs = nullptr,
             .push_down_agg_type = TPushAggOp::type::NONE,
             .condition_cache_digest = 0,

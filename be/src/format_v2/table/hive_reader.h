@@ -25,10 +25,11 @@ namespace doris::format::hive {
 class HiveReader final : public format::TableReader {
 public:
     ENABLE_FACTORY_CREATOR(HiveReader);
+    HiveReader() : TableReader(FileReadSemantics::hive()) {}
     ~HiveReader() final = default;
 
     Status prepare_split(const format::SplitReadOptions& options) override;
-    format::TableColumnMappingMode mapping_mode() const override;
+    format::TableColumnMappingMode mapping_mode() const;
     Status annotate_projected_column(const TFileScanSlotInfo& slot_info,
                                      format::ProjectedColumnBuildContext* context,
                                      format::ColumnDefinition* column) const override;
@@ -41,8 +42,13 @@ public:
 #endif
 
 protected:
-    bool use_hive_avro_semantics() const override { return true; }
-    Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) override;
+    Status plan_file_mapping(format::TableFileMappingPlan* plan) override {
+        RETURN_IF_ERROR(annotate_file_schema(&plan->schema));
+        plan->options.mode = mapping_mode();
+        return Status::OK();
+    }
+
+    Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
 
 private:
     Status validate_avro_reader_schema() const;

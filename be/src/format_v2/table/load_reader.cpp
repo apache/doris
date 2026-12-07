@@ -179,6 +179,12 @@ struct LoadTextNode {
             } else {
                 out.write(value.data, value.size);
             }
+        } else if (json && primitive == TYPE_VARBINARY) {
+            // JSON has no binary literal: bare 0xAB becomes NULL in try_parse_to_variant.
+            // A quoted hexadecimal string preserves arbitrary bytes without assuming UTF-8.
+            out.write('"');
+            leaf->to_string(*column, row, out, options);
+            out.write('"');
         } else if (primitive == TYPE_ARRAY) {
             const auto& array = assert_cast<const ColumnArray&>(*column);
             out.write('[');
@@ -682,9 +688,8 @@ Status LoadTableReader::validate_file_mapping(const TableColumnMapper& mapper) c
     return Status::OK();
 }
 
-Status LoadTableReader::open_reader() {
+Status LoadTableReader::prepare_output_materializer() {
     _avro_load.reset();
-    RETURN_IF_ERROR(TableReader::open_reader());
     if (_format != FileFormat::AVRO) {
         return Status::OK();
     }
@@ -784,7 +789,7 @@ Status LoadTableReader::_materialize_avro_source(size_t rows) {
     return Status::OK();
 }
 
-Status LoadTableReader::finalize_chunk(Block* block, size_t physical_rows) {
+Status LoadTableReader::materialize_output(Block* block, size_t physical_rows) {
     _source = Block(_source_tuple->slots(), 0);
     if (_avro_load) {
         RETURN_IF_ERROR(_materialize_avro_source(physical_rows));

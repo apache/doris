@@ -191,10 +191,11 @@ bool annotate_spatial_binary_leaf(const DataTypePtr& table_type, format::ColumnD
     }
     const auto binary = remove_nullable(table_type);
     file->type = file->type->is_nullable() ? make_nullable(binary) : binary;
+    file->read_representation = format::FileValueRepresentation::BINARY;
     return true;
 }
 
-Status apply_spatial_binary_key_type(format::FileReader& reader, const DataTypePtr& table_type,
+Status apply_spatial_binary_key_type(const DataTypePtr& table_type,
                                      std::vector<format::ColumnDefinition>& file_schema,
                                      const std::vector<const format::ColumnDefinition*>& path) {
     auto* root = &file_schema[path.front() - file_schema.data()];
@@ -204,7 +205,11 @@ Status apply_spatial_binary_key_type(format::FileReader& reader, const DataTypeP
     }
     // A nested equality key also changes the file reader's enclosing STRUCT type.
     if (annotate_spatial_binary_leaf(table_type, leaf)) {
-        RETURN_IF_ERROR(reader.apply_spatial_binary_types(root));
+        for (size_t i = path.size(); i > 1; --i) {
+            auto* parent = const_cast<format::ColumnDefinition*>(path[i - 2]);
+            RETURN_IF_ERROR(format::rebuild_semantic_column_type(parent->type, parent->children,
+                                                                 &parent->type));
+        }
     }
     return Status::OK();
 }
@@ -324,22 +329,11 @@ Status IcebergTableReader::annotate_file_schema(
     // Ordinary files have no annotation to override. Avoid another field-matching pass for them.
     if (std::ranges::any_of(*file_schema, has_spatial_file_leaf)) {
         const bool allow_idless_wrappers = supports_iceberg_scan_semantics_v1(_scan_params);
-        for (const auto& table_column : _projected_columns) {
-            const auto* matched = find_matched_file_column(table_column, *file_schema, mode,
-                                                           allow_idless_wrappers);
-            if (matched == nullptr) {
-                continue;
-            }
-            auto* file_column = &(*file_schema)[matched - file_schema->data()];
-            const auto preserve_binary = [](const format::ColumnDefinition& target,
-                                            format::ColumnDefinition* file) {
-                return annotate_spatial_binary_leaf(target.type, file);
-            };
-            if (annotate_matched_file_leaves(table_column, file_column, mode, allow_idless_wrappers,
-                                             preserve_binary)) {
-                RETURN_IF_ERROR(_data_reader.reader->apply_spatial_binary_types(file_column));
-            }
-        }
+        format::TableColumnMapperOptions options;
+        options.mode = mode;
+        options.allow_idless_complex_wrapper_projection = allow_idless_wrappers;
+        RETURN_IF_ERROR(format::TableColumnMapper::bind_binary_outputs(_projected_columns,
+                                                                       file_schema, options));
         RETURN_IF_ERROR(_apply_equality_delete_data_binary_types(file_schema));
     }
     return _apply_table_timestamp_semantics(file_schema, mode);
@@ -1694,7 +1688,10 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
             }
         }
     }
-    bool encrypted = file_encryption_info() != nullptr;
+    const auto encryption = _iceberg_params.has_value() && _iceberg_params->__isset.encryption_info
+                                    ? std::optional(_iceberg_params->encryption_info)
+                                    : std::nullopt;
+    bool encrypted = encryption.has_value();
     if (_iceberg_params.has_value() && _iceberg_params->__isset.delete_files) {
         for (const auto& delete_file : _iceberg_params->delete_files) {
             if (!delete_file.__isset.encryption_info) {
@@ -1712,7 +1709,9 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
         // Metadata COUNT must not bypass a delete file's independent key or authentication.
         return Status::NotSupported("File encryption [AGGREGATE_UNAVAILABLE]");
     }
-    RETURN_IF_ERROR(TableReader::prepare_split(options));
+    auto resource_options = options;
+    resource_options.file_encryption = encryption;
+    RETURN_IF_ERROR(TableReader::prepare_split(resource_options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     if (current_split_pruned()) {
@@ -2088,8 +2087,7 @@ Status IcebergTableReader::_apply_equality_delete_data_binary_types(
             const auto field =
                     _find_table_column_by_field_id(filter.field_ids[i], path.back()->type, true);
             if (field.has_value()) {
-                RETURN_IF_ERROR(apply_spatial_binary_key_type(*_data_reader.reader, field->type,
-                                                              *file_schema, path));
+                RETURN_IF_ERROR(apply_spatial_binary_key_type(field->type, *file_schema, path));
             }
         }
     }
@@ -2524,25 +2522,27 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
     system_properties->system_type = delete_range.file_type;
     auto file_description = _delete_file_description(delete_range);
     std::shared_ptr<io::IOContext> io_ctx(&delete_io_ctx->io_ctx, [](io::IOContext*) {});
-    const bool enable_mapping_timestamp_tz = scan_params.__isset.enable_mapping_timestamp_tz &&
-                                             scan_params.enable_mapping_timestamp_tz;
-    if (delete_file.file_format == TFileFormatType::FORMAT_PARQUET) {
-        // Delete files must retain the same logical UUID and spatial types as data files.
-        *reader = std::make_unique<format::parquet::ParquetReader>(
-                system_properties, file_description, io_ctx, _scanner_profile, std::nullopt,
-                enable_mapping_timestamp_tz, "", preserve_binary_uuid(), _parquet_profile_cache,
-                delete_file.__isset.encryption_info ? std::optional(delete_file.encryption_info)
-                                                    : std::nullopt,
-                nullptr, -1, -1, parquet_spatial_annotations_as_bytes());
-    } else if (delete_file.file_format == TFileFormatType::FORMAT_AVRO) {
-        *reader = std::make_unique<format::avro::AvroReader>(
-                system_properties, file_description, io_ctx, _scanner_profile,
-                enable_mapping_timestamp_tz, true, std::nullopt, false, true);
-    } else {
-        *reader = std::make_unique<format::orc::OrcReader>(system_properties, file_description,
-                                                           io_ctx, _scanner_profile, std::nullopt,
-                                                           enable_mapping_timestamp_tz);
-    }
+    // Each delete resource carries its own key, backend and namespace; data-file metadata
+    // must not leak into a position/equality delete on another storage backend.
+    RETURN_IF_ERROR(format::FileReaderFactory::create(
+            delete_file.file_format == TFileFormatType::FORMAT_PARQUET ? format::FileFormat::PARQUET
+            : delete_file.file_format == TFileFormatType::FORMAT_AVRO  ? format::FileFormat::AVRO
+                                                                       : format::FileFormat::ORC,
+            {.properties = system_properties,
+             .file = *file_description,
+             .encryption = delete_file.__isset.encryption_info
+                                   ? std::optional(delete_file.encryption_info)
+                                   : std::nullopt},
+            _file_semantics,
+            {.io_ctx = io_ctx,
+             .profile = _scanner_profile,
+             .parquet_profile_cache = _file_reader_services == nullptr
+                                              ? nullptr
+                                              : _file_reader_services->parquet_profile_cache},
+            {.mapping_timestamp_tz = scan_params.__isset.enable_mapping_timestamp_tz &&
+                                     scan_params.enable_mapping_timestamp_tz,
+             .int96_timezone = ""},
+            {}, reader));
     RETURN_IF_ERROR((*reader)->init(_runtime_state));
     return Status::OK();
 }
@@ -2713,7 +2713,7 @@ Status IcebergTableReader::_resolve_equality_delete_fields(
             // Tombstones are decoded before comparison casts. An annotated BINARY key must
             // materialize as bytes here, even when the scan never projects that table field.
             if (delete_file.file_format == TFileFormatType::FORMAT_PARQUET) {
-                RETURN_IF_ERROR(apply_spatial_binary_key_type(reader, key_type, schema, path));
+                RETURN_IF_ERROR(apply_spatial_binary_key_type(key_type, schema, path));
                 delete_file_type = path.size() > 1 ? make_nullable(field->type) : field->type;
             }
         }
@@ -2839,6 +2839,7 @@ Status IcebergTableReader::_load_equality_delete_file(const TIcebergDeleteFileDe
     // Bind nested delete keys to the same file-local root positions used by the read projection.
     RETURN_IF_ERROR(_prepare_equality_delete_read(delete_paths, *result, request.get(),
                                                   &file_block_template, &key_exprs, row_desc));
+    format::TableColumnMapper::collect_output_bindings(schema, request.get());
     RETURN_IF_ERROR(reader->open(request));
 
     return _read_equality_delete_keys(*reader, delete_paths, file_block_template, key_exprs,

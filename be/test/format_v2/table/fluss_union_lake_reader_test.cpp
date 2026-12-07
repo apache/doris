@@ -478,7 +478,8 @@ TEST(FlussUnionLakeReaderTest, WithholdsAggregatePushdownFromTheLakeHalf) {
                             })
                         .ok());
     ASSERT_TRUE(reader._lake_reader != nullptr);
-    EXPECT_EQ(reader._lake_reader->_push_down_agg_type, TPushAggOp::type::NONE);
+    EXPECT_EQ(static_cast<TableReaderRuntime*>(reader._lake_reader.get())->_push_down_agg_type,
+              TPushAggOp::type::NONE);
     EXPECT_EQ(reader._push_down_agg_type, TPushAggOp::type::COUNT);
 }
 

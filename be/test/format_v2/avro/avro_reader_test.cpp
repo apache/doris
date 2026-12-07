@@ -66,13 +66,8 @@ constexpr const char* ID_SCHEMA =
 
 class AvroProjectionTableReader final : public TableReader {
 public:
-    explicit AvroProjectionTableReader(bool iceberg) : _iceberg(iceberg) {}
-
-protected:
-    bool use_iceberg_avro_semantics() const override { return _iceberg; }
-
-private:
-    bool _iceberg;
+    explicit AvroProjectionTableReader(bool iceberg)
+            : TableReader(iceberg ? FileReadSemantics::iceberg() : FileReadSemantics {}) {}
 };
 
 class AvroReaderTest : public testing::Test {
@@ -1777,13 +1772,8 @@ TEST_F(AvroReaderTest, MapperTimestampProjectionPreservesLoadColumnType) {
 }
 
 TEST_F(AvroReaderTest, RejectsInstantNanosecondsWithoutLosingTimezoneOrPrecision) {
-    const auto avro_schema = ::avro::compileJsonSchemaFromString(
-            R"({"type":"record","name":"r","fields":[{"name":"instant",
-                "type":{"type":"long","logicalType":"timestamp-nanos"}}]})");
-    {
-        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), avro_schema);
-        writer.close();
-    }
+    write_header_json(R"({"type":"record","name":"r","fields":[{"name":"instant",
+                "type":{"type":"long","logicalType":"timestamp-nanos","adjust-to-utc":true}}]})");
     for (const bool timestamp_tz : {false, true}) {
         auto input = reader(0, -1, timestamp_tz);
         const auto status = initialize(input.get());
@@ -3587,32 +3577,50 @@ TEST_F(AvroReaderTest, IcebergCivilTimestampsReachNamedRecordsArraysAndMaps) {
     EXPECT_EQ(remove_nullable(schema[3].children[1].type)->get_primitive_type(), TYPE_DATETIMEV2);
 }
 
-TEST_F(AvroReaderTest, IcebergTimestampExtensionRequiresExplicitBooleanFalse) {
+TEST_F(AvroReaderTest, IcebergTimestampExtensionDefaultsToCivil) {
+    state.set_timezone("Asia/Shanghai");
     for (const std::string property :
-         {"", ",\"adjust-to-utc\":true", ",\"adjust-to-utc\":\"false\"", ",\"adjust-to-utc\":null",
+         {"", ",\"adjust-to-utc\":true", ",\"adjust-to-utc\":\"true\"",
+          ",\"adjust-to-utc\":\"TrUe\"", ",\"adjust-to-utc\":\"false\"", ",\"adjust-to-utc\":null",
           ",\"adjust-to-utc\":0", ",\"adjust-to-utc\":false"}) {
-        for (const bool nanos : {false, true}) {
-            write_header_json(
-                    "{\"type\":\"record\",\"name\":\"r\",\"fields\":[{\"name\":\"clock\","
-                    "\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-" +
-                    std::string(nanos ? "nanos" : "micros") + "\"" + property + "}}]}");
-            auto input = reader(0, -1, true, false, std::nullopt, false, true);
-            const auto status = initialize(input.get());
-            const bool civil = property == ",\"adjust-to-utc\":false";
-            ASSERT_TRUE(status.ok()) << status << property;
-            if (nanos && !civil) {
-                EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), INVALID_TYPE);
+        for (const std::string unit : {"millis", "micros", "nanos"}) {
+            for (const bool mapping : {false, true}) {
+                write_header_json(
+                        "{\"type\":\"record\",\"name\":\"r\",\"fields\":[{\"name\":\"clock\","
+                        "\"type\":{\"type\":\"long\",\"logicalType\":\"timestamp-" +
+                                unit + "\"" + property + "}}]}",
+                        std::vector<uint8_t> {0});
+                auto input = reader(0, -1, mapping, false, std::nullopt, false, true);
+                const auto status = initialize(input.get());
+                // Iceberg's AvroSchemaUtil.isTimestamptz defaults missing/non-boolean values
+                // to false and accepts Java Boolean.parseBoolean string compatibility.
+                const bool instant = property == ",\"adjust-to-utc\":true" ||
+                                     property == ",\"adjust-to-utc\":\"true\"" ||
+                                     property == ",\"adjust-to-utc\":\"TrUe\"";
+                ASSERT_TRUE(status.ok()) << status << property << unit;
                 auto request = std::make_shared<FileScanRequest>();
                 auto block = block_for({0}, request.get());
-                const auto opened = input->open(request);
-                EXPECT_FALSE(opened.ok()) << property;
-                EXPECT_NE(opened.to_string().find("timestamp-nanos"), std::string::npos) << opened;
-            } else {
-                EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(),
-                          nanos   ? TYPE_TIMESTAMP_NS
-                          : civil ? TYPE_DATETIMEV2
-                                  : TYPE_TIMESTAMPTZ);
-                EXPECT_EQ(schema[0].timestamp_is_adjusted_to_utc, std::optional<bool>(!civil));
+                if (unit == "nanos" && instant) {
+                    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(), INVALID_TYPE);
+                    const auto opened = input->open(request);
+                    EXPECT_FALSE(opened.ok());
+                    EXPECT_NE(opened.to_string().find("timestamp-nanos"), std::string::npos);
+                } else {
+                    EXPECT_EQ(remove_nullable(schema[0].type)->get_primitive_type(),
+                              unit == "nanos"      ? TYPE_TIMESTAMP_NS
+                              : instant && mapping ? TYPE_TIMESTAMPTZ
+                                                   : TYPE_DATETIMEV2);
+                    EXPECT_EQ(schema[0].timestamp_is_adjusted_to_utc, std::optional<bool>(instant));
+                    ASSERT_TRUE(input->open(request).ok());
+                    const auto rows = read_all(input.get(), block);
+                    ASSERT_EQ(rows.size(), 1);
+                    const std::string hour = instant && !mapping ? "08" : "00";
+                    const auto scale = unit == "millis" ? 3 : unit == "micros" ? 6 : 9;
+                    EXPECT_EQ(rows[0][0], "1970-01-01 " + hour + ":00:00." +
+                                                  std::string(scale, '0') +
+                                                  (instant && mapping ? "+00:00" : ""));
+                }
+                ASSERT_TRUE(input->close().ok());
             }
         }
     }

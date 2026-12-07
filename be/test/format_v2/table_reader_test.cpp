@@ -26,6 +26,7 @@
 #include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -1511,6 +1512,9 @@ struct FakeFileReaderState {
     size_t condition_cache_num_granules = 0;
     bool eof_with_first_batch = true;
     bool inject_delete_conjunct = false;
+    std::shared_ptr<std::atomic_bool> stop_token;
+    bool stop_during_init = false;
+    bool stop_during_open = false;
     bool stop_during_aggregate = false;
     bool stop_during_read = false;
     bool not_found_during_init = false;
@@ -1545,6 +1549,15 @@ public:
             std::this_thread::sleep_for(_state->lifecycle_delay);
         }
         ++_state->init_count;
+        if (_state->stop_during_init) {
+            if (_state->stop_token) {
+                _state->stop_token->store(true);
+            } else {
+                _state->io_ctx->should_stop = true;
+            }
+            return Status::EndOfFile("cooperative stop during init");
+        }
+
         if (_state->not_found_during_init) {
             return Status::NotFound("fake table reader input is missing");
         }
@@ -1572,6 +1585,15 @@ public:
             return Status::NotSupported("fake unsupported projection requires a placeholder");
         }
         ++_state->open_count;
+        if (_state->stop_during_open) {
+            if (_state->stop_token) {
+                _state->stop_token->store(true);
+            } else {
+                _state->io_ctx->should_stop = true;
+            }
+            return Status::EndOfFile("cooperative stop during open");
+        }
+
         _returned_batch = false;
         return Status::OK();
     }
@@ -2656,6 +2678,114 @@ TEST(TableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
     EXPECT_EQ(children[1].format_split_id_end, 4);
 }
 
+TEST(TableReaderTest, CooperativeStopDuringOpenClosesPartialReaderThroughInterface) {
+    for (const bool stop_init : {false, true}) {
+        const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
+        auto column = make_table_column(0, "id", std::make_shared<DataTypeInt32>());
+        std::vector<ColumnDefinition> projected {column};
+        set_name_identifiers(&projected);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        auto io = std::make_shared<io::IOContext>();
+        auto fake = std::make_shared<FakeFileReaderState>();
+        fake->io_ctx = io;
+        fake->stop_during_init = stop_init;
+        fake->stop_during_open = !stop_init;
+        std::unique_ptr<ITableReader> reader =
+                std::make_unique<FakeTableReader>(std::vector<ColumnDefinition> {file}, fake);
+        ASSERT_TRUE(reader->init({.projected_columns = projected,
+                                  .conjuncts = {},
+                                  .format = FileFormat::PARQUET,
+                                  .scan_params = nullptr,
+                                  .io_ctx = io,
+                                  .runtime_state = &state,
+                                  .scanner_profile = nullptr})
+                            .ok());
+        SplitReadOptions split;
+        split.current_range.__set_path("partial-reader");
+        ASSERT_TRUE(reader->prepare_split(split).ok());
+        auto block = build_table_block(projected);
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &eof).ok());
+        EXPECT_TRUE(eof);
+        EXPECT_EQ(fake->close_count, 1);
+        ASSERT_TRUE(reader->close().ok());
+        EXPECT_EQ(fake->close_count, 1);
+    }
+}
+
+TEST(TableReaderTest, CooperativeAtomicStopClosesPartialReaderThroughInterface) {
+    for (const bool stop_init : {false, true}) {
+        const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
+        auto column = make_table_column(0, "id", std::make_shared<DataTypeInt32>());
+        std::vector<ColumnDefinition> projected {column};
+        set_name_identifiers(&projected);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        auto io = std::make_shared<io::IOContext>();
+        auto fake = std::make_shared<FakeFileReaderState>();
+        fake->io_ctx = io;
+        fake->stop_token = std::make_shared<std::atomic_bool>(false);
+        io->scan_stop_token = fake->stop_token;
+        fake->stop_during_init = stop_init;
+        fake->stop_during_open = !stop_init;
+        std::unique_ptr<ITableReader> reader =
+                std::make_unique<FakeTableReader>(std::vector<ColumnDefinition> {file}, fake);
+        ASSERT_TRUE(reader->init({.projected_columns = projected,
+                                  .conjuncts = {},
+                                  .format = FileFormat::PARQUET,
+                                  .scan_params = nullptr,
+                                  .io_ctx = io,
+                                  .runtime_state = &state,
+                                  .scanner_profile = nullptr})
+                            .ok());
+        SplitReadOptions split;
+        split.current_range.__set_path("partial-reader");
+        ASSERT_TRUE(reader->prepare_split(split).ok());
+        auto block = build_table_block(projected);
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &eof).ok());
+        EXPECT_TRUE(eof);
+        EXPECT_EQ(fake->close_count, 1);
+        ASSERT_TRUE(reader->close().ok());
+        EXPECT_EQ(fake->close_count, 1);
+    }
+}
+
+TEST(TableReaderTest, PrepareSplitProfilesPreviousReaderTeardown) {
+    const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
+    std::vector<ColumnDefinition> projected {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+    set_name_identifiers(&projected);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("split_teardown");
+    auto fake = std::make_shared<FakeFileReaderState>();
+    fake->eof_with_first_batch = false;
+    fake->lifecycle_delay = std::chrono::milliseconds(2);
+    FakeTableReader reader({file}, fake);
+    ASSERT_TRUE(reader.init({.projected_columns = projected,
+                             .conjuncts = {},
+                             .format = FileFormat::PARQUET,
+                             .scan_params = nullptr,
+                             .io_ctx = nullptr,
+                             .runtime_state = &state,
+                             .scanner_profile = &profile})
+                        .ok());
+    SplitReadOptions split;
+    split.current_range.__set_path("first-reader");
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    auto block = build_table_block(projected);
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    ASSERT_FALSE(eof);
+    const auto preparation = profile.get_counter("PrepareSplitTime")->value();
+    const auto physical_close = profile.get_counter("FileReaderCloseTime")->value();
+    split.current_range.__set_path("second-reader");
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    EXPECT_EQ(fake->close_count, 1);
+    EXPECT_GE(profile.get_counter("PrepareSplitTime")->value() - preparation,
+              profile.get_counter("FileReaderCloseTime")->value() - physical_close);
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(TableReaderTest, PhysicalSplitPlanningProfilesAndClosesFailedReaders) {
     for (const bool fail_during_init : {true, false}) {
         SCOPED_TRACE(fail_during_init ? "init" : "build");
@@ -3630,7 +3760,9 @@ TEST(TableReaderTest, PushDownCountStopConvertsAggregateEndOfFileToEos) {
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
     EXPECT_TRUE(eos);
     EXPECT_EQ(block.rows(), 0);
-    EXPECT_EQ(fake_state->close_count, 0);
+    EXPECT_EQ(fake_state->close_count, 1);
+    ASSERT_TRUE(reader.close().ok());
+    EXPECT_EQ(fake_state->close_count, 1);
 }
 
 TEST(TableReaderTest, NormalizesPhysicalDataLocationAndPreservesLogicalIdentity) {
@@ -3663,8 +3795,8 @@ TEST(TableReaderTest, NormalizesPhysicalDataLocationAndPreservesLogicalIdentity)
     EXPECT_EQ(physical.range_size, 64);
     EXPECT_EQ(physical.file_size, 512);
     // Iceberg delete matching and the _file virtual column use the unmodified metadata identity.
-    ASSERT_TRUE(reader._current_file_description.has_value());
-    EXPECT_EQ(reader._current_file_description->path, "viewfs:///warehouse/data.avro");
+    ASSERT_TRUE(reader._current_task->data_file != nullptr);
+    EXPECT_EQ(reader._current_task->data_file->path, "viewfs:///warehouse/data.avro");
     EXPECT_EQ(reader._current_file_range_desc.path, "viewfs:/warehouse/data.avro");
     EXPECT_EQ(split.current_range.path, "viewfs:/warehouse/data.avro");
     EXPECT_TRUE(reader.close().ok());
