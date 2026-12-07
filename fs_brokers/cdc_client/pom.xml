@@ -61,6 +61,8 @@ under the License.
         </mailingList>
     </mailingLists>
     <properties>
+        <!-- Preserve Maven classpath order so Flink CDC patches precede original Debezium classes. -->
+        <project.build.outputTimestamp/>
         <spring.version>4.1.1</spring.version>
         <jetty.version>12.1.14</jetty.version>
         <jackson.version>2.21.5</jackson.version>

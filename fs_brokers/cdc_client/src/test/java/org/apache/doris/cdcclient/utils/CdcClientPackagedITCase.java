@@ -20,6 +20,9 @@ package org.apache.doris.cdcclient.utils;
 import org.apache.doris.cdcclient.CdcClientApplication;
 import org.apache.doris.cdcclient.common.Env;
 
+import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
+import org.apache.flink.cdc.connectors.postgres.source.offset.PostgresOffset;
+
 import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LoggerContext;
@@ -61,6 +64,16 @@ class CdcClientPackagedITCase {
         runProbe(copyJar(), "logging");
     }
 
+    @Test
+    void testPackagedMySqlConnectorConfig() throws Exception {
+        runProbe(copyJar(), "mysql");
+    }
+
+    @Test
+    void testPackagedPostgresOffset() throws Exception {
+        runProbe(copyJar(), "postgres");
+    }
+
     private Path copyJar() throws Exception {
         Path directory = Files.createDirectory(tempDir.resolve("packaged cdc 中文"));
         return Files.copy(Path.of("target/cdc-client.jar"), directory.resolve("cdc-client.jar"));
@@ -94,7 +107,16 @@ class CdcClientPackagedITCase {
     /** Runs production classes through the packaged Boot loader, outside the Maven classpath. */
     public static class Probe {
         public static void main(String[] args) throws Exception {
-            if ("logging".equals(args[0])) {
+            if ("mysql".equals(args[0])) {
+                var config = new MySqlSourceConfigFactory()
+                        .hostname("127.0.0.1").username("test").password("test")
+                        .databaseList("test").tableList("test.orders").createConfig(0);
+                require(config.getDbzConfiguration().getString("database.hostname").equals("127.0.0.1"),
+                        "MySQL connector config lost its hostname");
+            } else if ("postgres".equals(args[0])) {
+                require(PostgresOffset.INITIAL_OFFSET.compareTo(PostgresOffset.NO_STOPPING_OFFSET) < 0,
+                        "PostgreSQL offset bounds are invalid");
+            } else if ("logging".equals(args[0])) {
                 checkLogging(Path.of(args[2], "logs"));
             } else {
                 checkSmallFile(args[0], Path.of(args[1]), Path.of(args[2], "ca.pem"));
