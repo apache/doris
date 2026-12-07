@@ -396,7 +396,13 @@ Status FSFileCacheStorage::get_or_open_file_reader(const FileCacheKey& key,
         return st;
     }
     if (!st.ok()) {
-        const std::string v2_dir = get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
+        uint64_t expiration_time;
+        {
+            // Startup recovery can still be filling in a restored block's deadline.
+            SCOPED_CACHE_LOCK(_mgr->_mutex, _mgr);
+            expiration_time = key.meta.expiration_time;
+        }
+        const std::string v2_dir = get_path_in_local_cache_v2(key.hash, expiration_time);
         auto candidates = get_path_in_local_cache_all_candidates(v2_dir, key.offset);
         for (auto& candidate : candidates) {
             st = fs->open_file(candidate, file_reader);

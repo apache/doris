@@ -23,9 +23,12 @@
 
 #include <gtest/gtest.h>
 
+#include <latch>
+
 #include "io/cache/block_file_cache_test_common.h"
 #include "io/cache/cache_block_meta_store.h"
 #include "io/cache/tablet_cache_policy_registry.h"
+#include "runtime/thread_context.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
@@ -420,6 +423,45 @@ TEST_F(BlockFileCacheTest, ttl_policy_restored_ttl_queue_follows_policy) {
     auto t2 = block_of(cache, "t2", 0);
     EXPECT_EQ(t2->cache_type(), FileCacheType::NORMAL);
     EXPECT_EQ(t2->tablet_id(), 2);
+}
+
+TEST_F(BlockFileCacheTest, v2_read_during_deadline_restore) {
+    TtlPolicyTestGuard guard;
+    const fs::path cache_path = caches_dir / "v2_read_during_deadline_restore";
+    fs::remove_all(cache_path);
+    fs::create_directories(cache_path);
+    BlockFileCache cache(cache_path.string(), ttl_policy_test_settings());
+    open_cache(cache);
+
+    const auto hash = BlockFileCache::hash("v2_read_during_deadline_restore");
+    const auto deadline = UnixSeconds() + 3600;
+    auto* storage = static_cast<FSFileCacheStorage*>(cache._storage.get());
+    const auto dir = storage->get_path_in_local_cache_v2(hash, deadline);
+    fs::create_directories(dir);
+    std::ofstream(FSFileCacheStorage::get_path_in_local_cache_v2(dir, 0, FileCacheType::TTL))
+            << 'x';
+
+    ReadStatistics stats;
+    char byte = 0;
+    std::thread reader;
+    std::latch reading(1);
+    {
+        std::lock_guard cache_lock(cache._mutex);
+        auto* cell = cache.add_cell(hash, context_of(0, FileCacheType::NORMAL, 0, &stats), 0, 1,
+                                    FileBlock::State::DOWNLOADED, cache_lock);
+        ASSERT_NE(cell, nullptr);
+        // Only the v2 file under the restored deadline exists. Start the read while recovery
+        // owns the cache lock so the fallback must observe the completed deadline.
+        reader = std::thread([&, block = cell->file_block] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            reading.count_down();
+            EXPECT_TRUE(block->read(Slice(&byte, 1), 0).ok());
+        });
+        reading.wait();
+        cache.complete_loaded_cell(*cell, 1, FileCacheType::NORMAL, deadline, cache_lock);
+    }
+    reader.join();
+    EXPECT_EQ(byte, 'x');
 }
 
 // A cache path keeps count of the tablets it holds blocks of: only their policies are fetched.
