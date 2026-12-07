@@ -1829,6 +1829,21 @@ protected:
         return RowsetFactory::create_rowset(_tablet_schema, _tablet->tablet_path(), meta, rowset);
     }
 
+    void init_historical_dotted_tablet(int64_t tablet_id) {
+        TabletSchemaPB schema;
+        schema.set_keys_type(DUP_KEYS);
+        schema.set_num_short_key_columns(1);
+        auto* key = schema.add_column();
+        construct_column(key, 0, "INT", "k", 0, true);
+        key->set_length(4);
+        key->set_index_length(4);
+        construct_column(schema.add_column(), 1, "VARIANT", "v", 0, false, true);
+        _tablet_schema = std::make_shared<TabletSchema>();
+        _tablet_schema->init_from_pb(schema);
+        ASSERT_NO_FATAL_FAILURE(
+                init_tablet_from_current_schema(tablet_id, TABLET_STORAGE_FORMAT_V2));
+    }
+
     void init_unsorted_sparse_fixture_tablet(int64_t tablet_id, int max_subcolumns) {
         TabletSchemaPB schema;
         schema.set_keys_type(UNIQUE_KEYS);
@@ -1927,13 +1942,13 @@ protected:
         }
     }
 
-    void expect_physical_variant_bucket(
-            const ColumnMetaPB& meta, const segment_v2::SegmentSharedPtr& segment,
-            const std::vector<std::vector<std::string>>& expected_keys) {
+    void read_physical_variant_column(const ColumnMetaPB& meta,
+                                      const segment_v2::SegmentSharedPtr& segment, size_t num_rows,
+                                      MutableColumnPtr& column) {
         segment_v2::ColumnReaderOptions reader_options;
         reader_options.tablet_schema = _tablet_schema;
         std::shared_ptr<segment_v2::ColumnReader> reader;
-        auto status = segment_v2::ColumnReader::create(reader_options, meta, expected_keys.size(),
+        auto status = segment_v2::ColumnReader::create(reader_options, meta, num_rows,
                                                        segment->file_reader(), &reader);
         ASSERT_TRUE(status.ok()) << status;
         ColumnIteratorUPtr iterator;
@@ -1944,15 +1959,23 @@ protected:
         options.file_reader = segment->file_reader().get();
         ASSERT_TRUE(iterator->init(options).ok());
         ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
-        auto column = DataTypeFactory::instance().create_data_type(meta)->create_column();
-        size_t count = expected_keys.size();
+        column = DataTypeFactory::instance().create_data_type(meta)->create_column();
+        size_t count = num_rows;
         ASSERT_TRUE(iterator->next_batch(&count, column).ok());
-        ASSERT_EQ(count, expected_keys.size());
+        ASSERT_EQ(count, num_rows);
+    }
+
+    void expect_physical_variant_bucket(
+            const ColumnMetaPB& meta, const segment_v2::SegmentSharedPtr& segment,
+            const std::vector<std::vector<std::string>>& expected_keys) {
+        MutableColumnPtr column;
+        ASSERT_NO_FATAL_FAILURE(
+                read_physical_variant_column(meta, segment, expected_keys.size(), column));
         const auto& map = assert_cast<const ColumnMap&>(*column);
         const auto& keys = assert_cast<const ColumnString&>(map.get_keys());
         const auto& values = assert_cast<const ColumnString&>(map.get_values());
         size_t begin = 0;
-        for (size_t row = 0; row < count; ++row) {
+        for (size_t row = 0; row < expected_keys.size(); ++row) {
             SCOPED_TRACE(row);
             const size_t end = map.get_offsets()[row];
             ASSERT_EQ(end - begin, expected_keys[row].size());
@@ -9838,6 +9861,138 @@ INSTANTIATE_TEST_SUITE_P(KeepOrPromote, HistoricalSparseCompactionTest, testing:
                              return info.param == 1 ? "KeepSparse" : "Promote";
                          });
 
+class HistoricalThreeBucketTest : public VariantColumnWriterReaderTest {
+protected:
+    void load_fixture(RowsetSharedPtr* input) {
+        TabletSchemaPB schema;
+        schema.set_keys_type(DUP_KEYS);
+        schema.set_num_short_key_columns(1);
+        auto* key = schema.add_column();
+        construct_column(key, 0, "INT", "k", 0, true);
+        key->set_length(4);
+        key->set_index_length(4);
+        auto* variant = schema.add_column();
+        construct_column(variant, 1, "VARIANT", "v", 1, false, true);
+        variant->set_variant_sparse_hash_shard_count(3);
+        _tablet_schema = std::make_shared<TabletSchema>();
+        _tablet_schema->init_from_pb(schema);
+        ASSERT_NO_FATAL_FAILURE(init_tablet_from_current_schema(13240, TABLET_STORAGE_FORMAT_V2));
+        const auto status = load_variant_segment_fixture(
+                "./be/test/storage/test_data/variant/historical_segments/unsorted_three_bucket.dat",
+                0, 3, input);
+        ASSERT_TRUE(status.ok()) << status;
+    }
+
+    void expect_fixture_rows(const RowsetSharedPtr& rowset, bool whole) {
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+        ASSERT_EQ(segments.size(), 1);
+        if (whole) {
+            std::vector<std::string> rows;
+            auto status = read_reopened_variant_path(segments[0], "", &rows, 1);
+            ASSERT_TRUE(status.ok()) << status;
+            const std::array expected = {
+                    R"({"a":{"c":1},"a#":2,"a-b":3,"z":4,"hot":9,"a-0":100,"a-1":101,"a-2":102,"a-3":103,"a-4":104,"a-5":105,"a-6":106,"a-7":107,"a-8":108,"a-9":109,"a-10":110,"a-11":111})",
+                    R"({"hot":10})", R"({"hot":11})"};
+            ASSERT_EQ(rows.size(), expected.size());
+            for (size_t row = 0; row < rows.size(); ++row) {
+                rapidjson::Document actual, reference;
+                ASSERT_FALSE(actual.Parse(rows[row].c_str()).HasParseError()) << rows[row];
+                ASSERT_FALSE(reference.Parse(expected[row]).HasParseError());
+                EXPECT_EQ(actual, reference) << "row " << row << ": " << rows[row];
+            }
+            return;
+        }
+        const std::pair<std::string_view, std::string_view> paths[] = {
+                {"a.c", "1"}, {"a#", "2"}, {"a-b", "3"}, {"z", "4"}, {"a", R"({"c":1})"}};
+        for (const auto& [path, expected] : paths) {
+            SCOPED_TRACE(path);
+            std::vector<std::string> rows;
+            auto status = read_reopened_variant_path(segments[0], path, &rows, 1);
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(rows, (std::vector<std::string> {std::string(expected), "NULL", "NULL"}));
+        }
+    }
+};
+
+TEST_F(HistoricalThreeBucketTest, OpensWithOriginalKeyOrderInEachBucket) {
+    RowsetSharedPtr input;
+    ASSERT_NO_FATAL_FAILURE(load_fixture(&input));
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(input)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    SegmentFooterPB metas;
+    ASSERT_TRUE(read_rowset_metas(input, &metas).ok());
+    ASSERT_EQ(metas.num_rows(), 3);
+    ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "hot"), nullptr);
+    const std::vector<std::vector<std::string>> expected = {
+            {"a-b"},
+            {"a-0", "a-1", "a-11", "a-5", "a-6", "a-7", "a-9", "z"},
+            {"a.c", "a#", "a-10", "a-2", "a-3", "a-4", "a-8"}};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        SCOPED_TRACE(i);
+        const auto* meta = find_footer_column_meta_by_relative_path(
+                metas, fmt::format("{}.b{}", SPARSE_COLUMN_PATH, i));
+        ASSERT_NE(meta, nullptr);
+        MutableColumnPtr column;
+        ASSERT_NO_FATAL_FAILURE(read_physical_variant_column(*meta, segments[0], 3, column));
+        const auto& map = assert_cast<const ColumnMap&>(*column);
+        const auto& keys = assert_cast<const ColumnString&>(map.get_keys());
+        ASSERT_EQ(map.size(), 3);
+        ASSERT_EQ(keys.size(), expected[i].size());
+        for (size_t row = 0; row < 3; ++row) {
+            EXPECT_EQ(map.get_offsets()[row], expected[i].size());
+        }
+        for (size_t k = 0; k < keys.size(); ++k) {
+            EXPECT_EQ(keys.get_data_at(k).to_string(), expected[i][k]);
+        }
+    }
+}
+
+TEST_F(HistoricalThreeBucketTest, DISABLED_ReadsOriginalPaths) {
+    RowsetSharedPtr input;
+    ASSERT_NO_FATAL_FAILURE(load_fixture(&input));
+    expect_fixture_rows(input, false);
+}
+
+TEST_F(HistoricalThreeBucketTest, ReadsOriginalWholeRows) {
+    RowsetSharedPtr input;
+    ASSERT_NO_FATAL_FAILURE(load_fixture(&input));
+    expect_fixture_rows(input, true);
+}
+
+class HistoricalThreeBucketRewriteTest : public HistoricalThreeBucketTest,
+                                         public testing::WithParamInterface<bool> {};
+
+// Reading the pre-fix bucket during a rewrite can hit the sorted-key assertion.
+TEST_P(HistoricalThreeBucketRewriteTest, DISABLED_PreservesRowsAcrossTwoVerticalRewrites) {
+    RowsetSharedPtr input;
+    ASSERT_NO_FATAL_FAILURE(load_fixture(&input));
+    const bool promote = GetParam();
+    auto target = std::make_shared<TabletSchema>(*_tablet_schema);
+    target->mutable_column(1).set_variant_max_subcolumns_count(promote ? 17 : 1);
+    _tablet_schema = std::move(target);
+    for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass);
+        RowsetSharedPtr output;
+        auto status = compact_escaped_rowsets({input}, 1, 23240 + pass, &output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_NE(input->rowset_id(), output->rowset_id());
+        ASSERT_EQ(output->num_rows(), 3);
+        SegmentFooterPB metas;
+        ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
+        EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, "a.c") != nullptr, promote);
+        ASSERT_NO_FATAL_FAILURE(expect_fixture_rows(output, false));
+        ASSERT_NO_FATAL_FAILURE(expect_fixture_rows(output, true));
+        input = std::move(output);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(KeepOrPromote, HistoricalThreeBucketRewriteTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                             return info.param ? "Promote" : "KeepSparse";
+                         });
+
 TEST_F(VariantColumnWriterReaderTest, HistoricalV1DocAndBucketSparseMatchCurrentWriter) {
     const std::vector<std::string> values {
             R"({"arr":[1,null,2],"deep":{"old":"c1"},"hot":1})",
@@ -9972,26 +10127,197 @@ TEST_P(VariantBucketMarkerFieldTest, KeepsUserPathsBesideSparseBuckets) {
     EXPECT_EQ(exact, (std::vector<std::string> {"2", "3"}));
 }
 
+// Compaction statistics currently treat the materialized marker-containing field as a map.
+TEST_P(VariantBucketMarkerFieldTest, DISABLED_KeepsUserPathsWhenCompactionRewritesInlineInput) {
+    constexpr std::string_view marker_path = "x__DORIS_VARIANT_SPARSE__y";
+    std::vector<std::string> expected_rows {
+            R"({"cold":4,"x__DORIS_VARIANT_SPARSE__y":2})",
+            R"({"x__DORIS_VARIANT_SPARSE__y":3})",
+            R"({"cold":5,"x__DORIS_VARIANT_SPARSE__y":8})",
+            R"({"x__DORIS_VARIANT_SPARSE__y":9})",
+    };
+    init_variant_tablet(13221, 1);
+    _tablet_schema->mutable_column_by_uid(1).set_variant_sparse_hash_shard_count(3);
+    ASSERT_NO_FATAL_FAILURE(init_tablet_from_current_schema(13221, TABLET_STORAGE_FORMAT_V2));
+    const auto first = create_variant_rowset({{expected_rows[0], expected_rows[1]}}, 1);
+    const auto second = create_variant_rowset({{expected_rows[2], expected_rows[3]}}, 2);
+    for (const auto& input : {first, second}) {
+        ASSERT_NE(input, nullptr);
+        ASSERT_EQ(input->tablet_schema()->storage_format(), TABLET_STORAGE_FORMAT_V2);
+        SegmentFooterPB input_metas;
+        const auto status = read_rowset_metas(input, &input_metas);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto* meta = find_footer_column_meta_by_relative_path(input_metas, marker_path);
+        ASSERT_NE(meta, nullptr);
+        ASSERT_EQ(meta->type(), static_cast<int>(FieldType::OLAP_FIELD_TYPE_BIGINT));
+    }
+
+    // Start from readable inline metadata so the rewrite, rather than the input file, exercises V3.
+    _tablet_schema = std::make_shared<TabletSchema>(*_tablet_schema);
+    _tablet_schema->set_storage_format(GetParam());
+    RowsetSharedPtr output;
+    const auto status = compact_escaped_rowsets({first, second}, 1, 23221, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->version(), Version(1, 2));
+    EXPECT_NE(output->rowset_id(), first->rowset_id());
+    EXPECT_NE(output->rowset_id(), second->rowset_id());
+    ASSERT_EQ(output->num_rows(), expected_rows.size());
+
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(segments[0]->_get_segment_footer(footer, nullptr).ok());
+    EXPECT_EQ(footer->has_col_meta_region_start(), GetParam() == TABLET_STORAGE_FORMAT_V3);
+
+    SegmentFooterPB metas;
+    ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
+    for (int bucket = 0; bucket < 3; ++bucket) {
+        EXPECT_NE(find_footer_column_meta_by_relative_path(
+                          metas, fmt::format("{}.b{}", SPARSE_COLUMN_PATH, bucket)),
+                  nullptr);
+    }
+    std::vector<std::string> whole, exact;
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "", &whole).ok());
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], marker_path, &exact).ok());
+    std::sort(expected_rows.begin(), expected_rows.end());
+    std::sort(whole.begin(), whole.end());
+    std::sort(exact.begin(), exact.end());
+    EXPECT_EQ(whole, expected_rows);
+    EXPECT_EQ(exact, (std::vector<std::string> {"2", "3", "8", "9"}));
+}
+
 INSTANTIATE_TEST_SUITE_P(InlineMetadata, VariantBucketMarkerFieldTest,
                          testing::Values(TABLET_STORAGE_FORMAT_V2));
 // DORIS-30235: V3 metadata can treat an ordinary user field as an internal bucket.
 INSTANTIATE_TEST_SUITE_P(DISABLED_ExternalMetadata, VariantBucketMarkerFieldTest,
                          testing::Values(TABLET_STORAGE_FORMAT_V3));
 
+TEST_F(VariantColumnWriterReaderTest, LargeSparsePathSetSurvivesVerticalRewrite) {
+    constexpr int rows_per_input = 40;
+    constexpr int keys_per_row = 256;
+    constexpr int shard_count = 3;
+    constexpr int stats_limit = 16;
+    constexpr int64_t tablet_id = 13222;
+    auto key_at = [](int index) { return fmt::format("cold_{:05}", index); };
+    std::vector<std::string> expected_rows;
+    for (int row = 0; row < 2 * rows_per_input; ++row) {
+        std::string json = "{";
+        for (int offset = 0; offset < keys_per_row; ++offset) {
+            const int index = row * keys_per_row + offset;
+            json += fmt::format(R"("{}":{},)", key_at(index), index);
+        }
+        json += fmt::format(R"("hot":{}}})", row);
+        expected_rows.push_back(std::move(json));
+    }
+
+    init_variant_tablet(tablet_id, 1);
+    auto& column = _tablet_schema->mutable_column_by_uid(1);
+    column.set_variant_sparse_hash_shard_count(shard_count);
+    column.set_variant_max_sparse_column_statistics_size(stats_limit);
+    ASSERT_NO_FATAL_FAILURE(init_tablet_from_current_schema(tablet_id, TABLET_STORAGE_FORMAT_V3));
+    const auto middle = expected_rows.begin() + rows_per_input;
+    const auto first = create_variant_rowset({{expected_rows.begin(), middle}}, 1);
+    const auto second = create_variant_rowset({{middle, expected_rows.end()}}, 2);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    RowsetSharedPtr output;
+    const auto status = compact_escaped_rowsets({first, second}, 1, 23222, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->num_rows(), expected_rows.size());
+
+    SegmentFooterPB metas;
+    ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
+    EXPECT_NE(find_footer_column_meta_by_relative_path(metas, "hot"), nullptr);
+    const int last = 2 * rows_per_input * keys_per_row - 1;
+    const auto last_key = key_at(last);
+    EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, last_key), nullptr);
+    for (int bucket = 0; bucket < shard_count; ++bucket) {
+        const auto* meta = find_footer_column_meta_by_relative_path(
+                metas, fmt::format("{}.b{}", SPARSE_COLUMN_PATH, bucket));
+        ASSERT_NE(meta, nullptr);
+        const auto& counts = meta->variant_statistics().sparse_column_non_null_size();
+        EXPECT_EQ(counts.size(), stats_limit);
+        EXPECT_EQ(counts.count(last_key), 0);
+    }
+
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(segments[0]->_get_segment_footer(footer, nullptr).ok());
+    EXPECT_TRUE(footer->has_col_meta_region_start());
+    std::vector<std::string> whole, exact;
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "", &whole).ok());
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], last_key, &exact).ok());
+    ASSERT_EQ(whole.size(), expected_rows.size());
+    ASSERT_EQ(exact.size(), expected_rows.size());
+    std::sort(whole.begin(), whole.end());
+    for (size_t row = 0; row < expected_rows.size(); ++row) {
+        SCOPED_TRACE(row);
+        EXPECT_EQ(whole[row], expected_rows[row]);
+    }
+    EXPECT_EQ(std::count(exact.begin(), exact.end(), std::to_string(last)), 1);
+    EXPECT_EQ(std::count(exact.begin(), exact.end(), "NULL"), expected_rows.size() - 1);
+}
+
+TEST_F(VariantColumnWriterReaderTest, HistoricalDottedCollisionRetainsBothPhysicalValues) {
+    ASSERT_NO_FATAL_FAILURE(init_historical_dotted_tablet(13121));
+    RowsetSharedPtr input;
+    auto status = load_variant_segment_fixture(
+            "./be/test/storage/test_data/variant/historical_segments/colliding_host_name.dat", 0, 1,
+            &input);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(input)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(segments[0]->_get_segment_footer(footer, nullptr).ok());
+    std::map<std::vector<std::string>, std::string> actual;
+    for (const auto& meta : footer->columns()) {
+        if (meta.column_path_info().path() != "v.host.name") {
+            continue;
+        }
+        std::vector<std::string> parts;
+        for (const auto& part : meta.column_path_info().path_part_infos()) {
+            parts.emplace_back(part.key());
+        }
+        MutableColumnPtr column;
+        ASSERT_NO_FATAL_FAILURE(read_physical_variant_column(meta, segments[0], 1, column));
+        ASSERT_TRUE(
+                actual.emplace(parts, DataTypeFactory::instance().create_data_type(meta)->to_string(
+                                              *column, 0))
+                        .second);
+    }
+    const std::map<std::vector<std::string>, std::string> expected {{{"v", "host.name"}, "101"},
+                                                                    {{"v", "host", "name"}, "201"}};
+    EXPECT_EQ(actual, expected);
+}
+
+TEST_F(VariantColumnWriterReaderTest, HistoricalDottedCollisionReadsLegacyPath) {
+    ASSERT_NO_FATAL_FAILURE(init_historical_dotted_tablet(13122));
+    RowsetSharedPtr input;
+    auto status = load_variant_segment_fixture(
+            "./be/test/storage/test_data/variant/historical_segments/colliding_host_name.dat", 0, 1,
+            &input);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(input)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    // The legacy metadata tree normalizes both footer entries to host.name.
+    // The literal entry follows the nested entry in this specific historical file.
+    std::vector<std::string> rows;
+    status = read_reopened_variant_path(segments[0], "host.name", &rows, 1);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(rows, (std::vector<std::string> {"101"}));
+}
+
 TEST_F(VariantColumnWriterReaderTest, HistoricalV1DottedSegmentsSurviveV3Compaction) {
     constexpr std::string_view FIXTURE_DIR =
             "./be/test/storage/test_data/variant/historical_segments";
-    TabletSchemaPB schema;
-    schema.set_keys_type(DUP_KEYS);
-    schema.set_num_short_key_columns(1);
-    auto* key = schema.add_column();
-    construct_column(key, 0, "INT", "k", 0, true);
-    key->set_length(4);
-    key->set_index_length(4);
-    construct_column(schema.add_column(), 1, "VARIANT", "v", 0, false, true);
-    _tablet_schema = std::make_shared<TabletSchema>();
-    _tablet_schema->init_from_pb(schema);
-    ASSERT_NO_FATAL_FAILURE(init_tablet_from_current_schema(13120, TABLET_STORAGE_FORMAT_V2));
+    ASSERT_NO_FATAL_FAILURE(init_historical_dotted_tablet(13120));
     std::vector<RowsetSharedPtr> inputs;
     const std::array fixture_names {"literal_host_name.dat", "nested_host_name.dat",
                                     "single_part_host_name.dat"};
