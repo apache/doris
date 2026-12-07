@@ -248,13 +248,9 @@ protected:
             (*properties)[INVERTED_INDEX_PARSER_KEY] = INVERTED_INDEX_PARSER_UNICODE;
         }
     }
-    // use different id to avoid conflict
-    void create_rowset_writer_context(int64_t id, TabletSchemaSPtr tablet_schema,
+    void create_rowset_writer_context(TabletSchemaSPtr tablet_schema,
                                       RowsetWriterContext* rowset_writer_context) {
-        RowsetId rowset_id;
-        rowset_id.init(id);
-        // rowset_writer_context->data_dir = _data_dir.get();
-        rowset_writer_context->rowset_id = rowset_id;
+        rowset_writer_context->rowset_id = l_engine->next_rowset_id();
         rowset_writer_context->tablet_id = 12345;
         rowset_writer_context->tablet_schema_hash = 1111;
         rowset_writer_context->partition_id = 10;
@@ -350,10 +346,10 @@ protected:
     // `wait_for_segcompaction` lets the async worker finish before the next flush:
     // BetaRowsetWriter::_close_file_writers cancels a task that has not started yet, which would
     // leave a rowset uncompacted for timing reasons rather than for the reason under test.
-    void write_variant_rowset(int64_t id, const TabletSchemaSPtr& tablet_schema,
-                              bool wait_for_segcompaction, RowsetSharedPtr* rowset) {
+    void write_variant_rowset(const TabletSchemaSPtr& tablet_schema, bool wait_for_segcompaction,
+                              RowsetSharedPtr* rowset) {
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(id, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         ASSERT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
@@ -470,7 +466,7 @@ TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
     create_tablet_schema(tablet_schema, DUP_KEYS);
 
     RowsetWriterContext writer_context;
-    create_rowset_writer_context(10046, tablet_schema, &writer_context);
+    create_rowset_writer_context(tablet_schema, &writer_context);
     auto writer_result = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
     ASSERT_TRUE(writer_result.has_value()) << writer_result.error();
     auto rowset_writer = std::move(writer_result).value();
@@ -516,7 +512,7 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
     const uint32_t rows_per_segment = 4096;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10047, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
@@ -547,21 +543,22 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("10047_0.dat");
-        ls.push_back("10047_1.dat");
-        ls.push_back("10047_2.dat");
-        ls.push_back("10047_3.dat");
-        ls.push_back("10047_4.dat");
-        ls.push_back("10047_5.dat");
-        ls.push_back("10047_6.dat");
-        ls.push_back("10047_0.idx");
-        ls.push_back("10047_1.idx");
-        ls.push_back("10047_2.idx");
-        ls.push_back("10047_3.idx");
-        ls.push_back("10047_4.idx");
-        ls.push_back("10047_5.idx");
-        ls.push_back("10047_6.idx");
+        ls.push_back(rowset_name + "_0.dat");
+        ls.push_back(rowset_name + "_1.dat");
+        ls.push_back(rowset_name + "_2.dat");
+        ls.push_back(rowset_name + "_3.dat");
+        ls.push_back(rowset_name + "_4.dat");
+        ls.push_back(rowset_name + "_5.dat");
+        ls.push_back(rowset_name + "_6.dat");
+        ls.push_back(rowset_name + "_0.idx");
+        ls.push_back(rowset_name + "_1.idx");
+        ls.push_back(rowset_name + "_2.idx");
+        ls.push_back(rowset_name + "_3.idx");
+        ls.push_back(rowset_name + "_4.idx");
+        ls.push_back(rowset_name + "_5.idx");
+        ls.push_back(rowset_name + "_6.idx");
         EXPECT_TRUE(check_dir(ls));
     }
 
@@ -643,7 +640,7 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
     RowsetSharedPtr rowset;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10048, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
@@ -767,22 +764,23 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
         // ooooOOoOooooooooO
-        ls.push_back("10048_0.dat"); // oooo
-        ls.push_back("10048_1.dat"); // O
-        ls.push_back("10048_2.dat"); // O
-        ls.push_back("10048_3.dat"); // o
-        ls.push_back("10048_4.dat"); // O
-        ls.push_back("10048_5.dat"); // oooooooo
-        ls.push_back("10048_6.dat"); // O
-        ls.push_back("10048_0.idx"); // oooo
-        ls.push_back("10048_1.idx"); // O
-        ls.push_back("10048_2.idx"); // O
-        ls.push_back("10048_3.idx"); // o
-        ls.push_back("10048_4.idx"); // O
-        ls.push_back("10048_5.idx"); // oooooooo
-        ls.push_back("10048_6.idx"); // O
+        ls.push_back(rowset_name + "_0.dat"); // oooo
+        ls.push_back(rowset_name + "_1.dat"); // O
+        ls.push_back(rowset_name + "_2.dat"); // O
+        ls.push_back(rowset_name + "_3.dat"); // o
+        ls.push_back(rowset_name + "_4.dat"); // O
+        ls.push_back(rowset_name + "_5.dat"); // oooooooo
+        ls.push_back(rowset_name + "_6.dat"); // O
+        ls.push_back(rowset_name + "_0.idx"); // oooo
+        ls.push_back(rowset_name + "_1.idx"); // O
+        ls.push_back(rowset_name + "_2.idx"); // O
+        ls.push_back(rowset_name + "_3.idx"); // o
+        ls.push_back(rowset_name + "_4.idx"); // O
+        ls.push_back(rowset_name + "_5.idx"); // oooooooo
+        ls.push_back(rowset_name + "_6.idx"); // O
         EXPECT_TRUE(check_dir(ls));
     }
 }
@@ -800,7 +798,7 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
     RowsetSharedPtr rowset;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10049, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
@@ -905,17 +903,18 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("10049_0.dat"); // O
-        ls.push_back("10049_1.dat"); // o
-        ls.push_back("10049_2.dat"); // O
-        ls.push_back("10049_3.dat"); // o
-        ls.push_back("10049_4.dat"); // O
-        ls.push_back("10049_0.idx"); // O
-        ls.push_back("10049_1.idx"); // o
-        ls.push_back("10049_2.idx"); // O
-        ls.push_back("10049_3.idx"); // o
-        ls.push_back("10049_4.idx"); // O
+        ls.push_back(rowset_name + "_0.dat"); // O
+        ls.push_back(rowset_name + "_1.dat"); // o
+        ls.push_back(rowset_name + "_2.dat"); // O
+        ls.push_back(rowset_name + "_3.dat"); // o
+        ls.push_back(rowset_name + "_4.dat"); // O
+        ls.push_back(rowset_name + "_0.idx"); // O
+        ls.push_back(rowset_name + "_1.idx"); // o
+        ls.push_back(rowset_name + "_2.idx"); // O
+        ls.push_back(rowset_name + "_3.idx"); // o
+        ls.push_back(rowset_name + "_4.idx"); // O
         EXPECT_TRUE(check_dir(ls));
     }
 }
@@ -933,7 +932,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
     RowsetSharedPtr rowset;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10051, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
@@ -1073,15 +1072,16 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("10051_0.dat");
-        ls.push_back("10051_1.dat");
-        ls.push_back("10051_2.dat");
-        ls.push_back("10051_3.dat");
-        ls.push_back("10051_0.idx");
-        ls.push_back("10051_1.idx");
-        ls.push_back("10051_2.idx");
-        ls.push_back("10051_3.idx");
+        ls.push_back(rowset_name + "_0.dat");
+        ls.push_back(rowset_name + "_1.dat");
+        ls.push_back(rowset_name + "_2.dat");
+        ls.push_back(rowset_name + "_3.dat");
+        ls.push_back(rowset_name + "_0.idx");
+        ls.push_back(rowset_name + "_1.idx");
+        ls.push_back(rowset_name + "_2.idx");
+        ls.push_back(rowset_name + "_3.idx");
         EXPECT_TRUE(check_dir(ls));
     }
 
@@ -1176,7 +1176,7 @@ TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
     RowsetSharedPtr rowset;
     {
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10052, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
@@ -1206,7 +1206,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
     RowsetSharedPtr rowset;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10052, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
@@ -1347,15 +1347,16 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("10052_0.dat");
-        ls.push_back("10052_1.dat");
-        ls.push_back("10052_2.dat");
-        ls.push_back("10052_3.dat");
-        ls.push_back("10052_0.idx");
-        ls.push_back("10052_1.idx");
-        ls.push_back("10052_2.idx");
-        ls.push_back("10052_3.idx");
+        ls.push_back(rowset_name + "_0.dat");
+        ls.push_back(rowset_name + "_1.dat");
+        ls.push_back(rowset_name + "_2.dat");
+        ls.push_back(rowset_name + "_3.dat");
+        ls.push_back(rowset_name + "_0.idx");
+        ls.push_back(rowset_name + "_1.idx");
+        ls.push_back(rowset_name + "_2.idx");
+        ls.push_back(rowset_name + "_3.idx");
         EXPECT_TRUE(check_dir(ls));
     }
 
@@ -1434,7 +1435,7 @@ TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
     test::set_config(config::segcompaction_candidate_max_rows, kVariantRowsPerSegment * 2);
     test::set_config(config::segcompaction_batch_size, 5);
     RowsetSharedPtr plain_rowset;
-    ASSERT_NO_FATAL_FAILURE(write_variant_rowset(10060, create_variant_tablet_schema(false),
+    ASSERT_NO_FATAL_FAILURE(write_variant_rowset(create_variant_tablet_schema(false),
                                                  /*wait_for_segcompaction=*/true, &plain_rowset));
     ASSERT_NE(plain_rowset, nullptr);
     EXPECT_LT(plain_rowset->rowset_meta()->num_segments(), kVariantSegments);
@@ -1443,7 +1444,7 @@ TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
     // No task is ever submitted for the variant rowset, so there is nothing to wait for.
     auto variant_schema = create_variant_tablet_schema(true);
     RowsetSharedPtr variant_rowset;
-    ASSERT_NO_FATAL_FAILURE(write_variant_rowset(10061, variant_schema,
+    ASSERT_NO_FATAL_FAILURE(write_variant_rowset(variant_schema,
                                                  /*wait_for_segcompaction=*/false,
                                                  &variant_rowset));
     ASSERT_NE(variant_rowset, nullptr);

@@ -182,11 +182,8 @@ protected:
                                                      const SegmentsOverlapPB& overlap,
                                                      uint32_t max_rows_per_segment, Version version,
                                                      bool enable_changelog) {
-        static int64_t inc_id = 0;
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(++inc_id);
-        context.rowset_id = rowset_id;
+        context.rowset_id = _engine->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.rowset_state = VISIBLE;
         context.tablet_schema = tablet_schema;

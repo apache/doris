@@ -612,14 +612,13 @@ class IndexCompactionUtils {
     }
 
     static RowsetWriterContext rowset_writer_context(
-            const std::unique_ptr<DataDir>& data_dir, const TabletSchemaSPtr& schema,
-            const std::string& tablet_path, int64_t& inc_id, int64_t max_rows_per_segment = 200,
+            StorageEngine& engine, const std::unique_ptr<DataDir>& data_dir,
+            const TabletSchemaSPtr& schema, const std::string& tablet_path, int64_t& inc_id,
+            int64_t max_rows_per_segment = 200,
             const std::optional<StorageResource>& storage_resource = std::nullopt,
             int64_t tablet_id = 0, bool write_file_cache = false) {
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        context.rowset_id = rowset_id;
+        context.rowset_id = engine.next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = data_dir.get();
         context.rowset_state = VISIBLE;
@@ -656,8 +655,8 @@ class IndexCompactionUtils {
         for (int i = 0; i < data.size(); i++) {
             const auto& res = RowsetFactory::create_rowset_writer(
                     *engine_ref,
-                    rowset_writer_context(data_dir, schema, tablet->tablet_path(), inc_id,
-                                          max_rows_per_segment, storage_resource,
+                    rowset_writer_context(*engine_ref, data_dir, schema, tablet->tablet_path(),
+                                          inc_id, max_rows_per_segment, storage_resource,
                                           tablet->tablet_id(), write_file_cache),
                     false);
             EXPECT_TRUE(res.has_value()) << res.error();
