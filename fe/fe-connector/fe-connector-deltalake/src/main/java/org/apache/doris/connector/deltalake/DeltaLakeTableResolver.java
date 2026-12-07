@@ -68,6 +68,11 @@ interface DeltaLakeTableResolver extends Closeable {
         return new DorisConnectorException(operation + " is supported only for Delta Lake filesystem catalogs");
     }
 
+    default DeltaLakeCommitReceipt.Source commitSource(String database, String table,
+            DeltaLakeTableReference reference) {
+        return DeltaKernelCompat.filesystemCommitSource(reference.path);
+    }
+
     default void afterAlter(Engine engine, DeltaLakeTableHandle handle) {
     }
 

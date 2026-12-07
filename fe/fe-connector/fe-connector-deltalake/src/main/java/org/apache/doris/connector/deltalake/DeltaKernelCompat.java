@@ -49,9 +49,11 @@ import io.delta.kernel.exceptions.CommitStateUnknownException;
 import io.delta.kernel.exceptions.ConcurrentWriteException;
 import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.kernel.exceptions.TableAlreadyExistsException;
+import io.delta.kernel.expressions.Column;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.expressions.PredicateEvaluator;
 import io.delta.kernel.hook.PostCommitHook;
+import io.delta.kernel.internal.CreateTableTransactionBuilderImpl;
 import io.delta.kernel.internal.DeltaHistoryManager;
 import io.delta.kernel.internal.InternalScanFileUtils;
 import io.delta.kernel.internal.SnapshotImpl;
@@ -59,18 +61,24 @@ import io.delta.kernel.internal.TableConfig;
 import io.delta.kernel.internal.TransactionImpl;
 import io.delta.kernel.internal.actions.AddFile;
 import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
+import io.delta.kernel.internal.actions.DomainMetadata;
 import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.internal.actions.RemoveFile;
 import io.delta.kernel.internal.actions.SingleAction;
+import io.delta.kernel.internal.checksum.CRCInfo;
+import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter;
 import io.delta.kernel.internal.data.DelegateRow;
 import io.delta.kernel.internal.data.GenericRow;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.hook.CheckpointHook;
 import io.delta.kernel.internal.hook.ChecksumFullHook;
+import io.delta.kernel.internal.lang.Lazy;
+import io.delta.kernel.internal.metrics.SnapshotQueryContext;
 import io.delta.kernel.internal.replay.ActionWrapper;
 import io.delta.kernel.internal.replay.ActionsIterator;
 import io.delta.kernel.internal.replay.CreateCheckpointIterator;
+import io.delta.kernel.internal.replay.LogReplay;
 import io.delta.kernel.internal.replay.LogReplayUtils;
 import io.delta.kernel.internal.replay.LogReplayUtils.UniqueFileActionTuple;
 import io.delta.kernel.internal.rowtracking.MaterializedRowTrackingColumn;
@@ -144,11 +152,6 @@ final class DeltaKernelCompat {
     private static final Pattern CALENDAR_TERM = Pattern.compile(
             "(?<=\\p{javaWhitespace})((?:[+-]\\p{javaWhitespace}*)?)([0-9]+)(\\p{javaWhitespace}+)(year|month)s?\\b");
 
-    private static final StructType ADD_PATH = new StructType()
-            .add("add", new StructType().add("path", StringType.STRING));
-    private static final StructType REMOVE_PROBE = new StructType()
-            .add("remove", new StructType().add("path", StringType.STRING).add("deletionTimestamp", LongType.LONG))
-            .add("commitInfo", new StructType().add("txnId", StringType.STRING));
     private static final StructType OVERWRITE_CHANGES = new StructType()
             .add("add", AddFile.FULL_SCHEMA).add("remove", RemoveFile.FULL_SCHEMA)
             .add("protocol", Protocol.FULL_SCHEMA).add("metaData", Metadata.FULL_SCHEMA);
@@ -168,12 +171,23 @@ final class DeltaKernelCompat {
 
     static CreateResult createTable(Engine engine, String tablePath, CreateTableTransactionBuilder builder,
             DataLayoutSpec layout, Map<String, String> properties, String description, DeltaLakeCatalogType catalog) {
+        return createTable(engine, tablePath, builder, layout, properties, description, catalog,
+                filesystemCommitSource(tablePath));
+    }
+
+    static CreateResult createTable(Engine engine, String tablePath, CreateTableTransactionBuilder builder,
+            DataLayoutSpec layout, Map<String, String> properties, String description, DeltaLakeCatalogType catalog,
+            DeltaLakeCommitReceipt.Source source) {
+        var guard = new DeltaLakeCommitReceipt.Guard(source, true);
+        Committer delegate = ((CreateTableTransactionBuilderImpl) builder).getCommitterOpt()
+                .orElse(DefaultFileSystemManagedTableOnlyCommitter.INSTANCE);
+        builder.withCommitter(guard.wrap(delegate));
         TransactionImpl transaction = (TransactionImpl) builder.withDataLayoutSpec(layout)
                 .withTableProperties(properties).withMaxRetries(0).build(engine);
         Metadata metadata = preparedMetadata(transaction, description);
         validateDdl(tablePath, transaction.getProtocol(), metadata, catalog);
         try {
-            commitDdl(engine, transaction);
+            commitDdl(engine, transaction, guard);
             Metadata committed = preparedMetadata(transaction, null);
             return new CreateResult(committed.getId(), writeFingerprint(committed, transaction.getProtocol()));
         } catch (MaxCommitRetryLimitReachedException e) {
@@ -187,7 +201,14 @@ final class DeltaKernelCompat {
     }
 
     record AlterTarget(Engine engine, String path, String id, SnapshotLoader load,
-            DeltaLakeCatalogType catalog, boolean managed) {
+            DeltaLakeCatalogType catalog, boolean managed, DeltaLakeCommitReceipt.Source source) {
+        AlterTarget(Engine engine, String path, String id, SnapshotLoader load,
+                DeltaLakeCatalogType catalog, boolean managed) {
+            this(engine, path, id, load, catalog, managed, managed ? (e, v) -> {
+                throw new IOException("A managed Delta commit needs a ratified receipt source");
+            } : filesystemCommitSource(path));
+        }
+
         static AlterTarget filesystem(Engine engine, String path, String id) {
             return new AlterTarget(engine, path, id, () -> TableManager.loadSnapshot(path).build(engine),
                     DeltaLakeCatalogType.FILESYSTEM, false);
@@ -243,7 +264,9 @@ final class DeltaKernelCompat {
                 throw new DorisConnectorException("Delta table was replaced during ALTER TABLE: " + tablePath);
             }
             validateAppend(snapshot, target.catalog());
-            TransactionImpl transaction = prepare.apply(snapshot);
+            var guard = new DeltaLakeCommitReceipt.Guard(target.source(), false);
+            Snapshot wrapped = withCommitter(engine, snapshot, guard.wrap(snapshot.getCommitter()));
+            TransactionImpl transaction = prepare.apply(wrapped);
             validateDdl(tablePath, transaction.getProtocol(), preparedMetadata(transaction, null), target.catalog());
             try {
                 TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
@@ -251,17 +274,33 @@ final class DeltaKernelCompat {
                     runCommitHooks(engine, tablePath, result);
                 }
                 return;
-            } catch (CommitStateUnknownException e) {
-                throw new DorisConnectorException("Delta ALTER TABLE commit state is unknown for " + tablePath
-                        + "; verify the table history before retrying", e);
-            } catch (ConcurrentWriteException | MaxCommitRetryLimitReachedException e) {
-                if (e instanceof MaxCommitRetryLimitReachedException
-                        && !versionConflict((MaxCommitRetryLimitReachedException) e)) {
-                    throw e;
+            } catch (Throwable problem) {
+                if (guard.confirmedWinner >= 0) {
+                    try {
+                        recoveredDdl(engine, transaction, guard.confirmedWinner,
+                                !target.managed() || publishAlter(target, guard.confirmedWinner));
+                    } catch (Throwable hook) {
+                        LOG.warn("Failed publication after recovered Delta ALTER version {}",
+                                guard.confirmedWinner, hook);
+                    }
+                    return;
+                }
+                if (guard.unknown != null) {
+                    throw ddlUnknown(tablePath, guard.unknown);
+                }
+                if (problem instanceof Error error) {
+                    throw error;
+                }
+                if (problem instanceof CommitStateUnknownException) {
+                    throw ddlUnknown(tablePath, problem);
+                }
+                if (!guard.other && !(problem instanceof ConcurrentWriteException)
+                        && !(problem instanceof MaxCommitRetryLimitReachedException limit && versionConflict(limit))) {
+                    throw (RuntimeException) problem;
                 }
                 if (retries == MAX_ALTER_RETRIES) {
                     throw new DorisConnectorException("Concurrent Delta ALTER TABLE failed after "
-                            + retries + " retries for " + tablePath, e);
+                            + retries + " retries for " + tablePath, problem);
                 }
                 // The next attempt must re-run the caller's validation and changes on the winning metadata.
             }
@@ -358,9 +397,105 @@ final class DeltaKernelCompat {
         }
     }
 
-    private static void commitDdl(Engine engine, TransactionImpl transaction) {
-        TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
-        runCommitHooks(engine, transaction.getDataPath().toString(), result);
+    private static void commitDdl(Engine engine, TransactionImpl transaction, DeltaLakeCommitReceipt.Guard guard) {
+        try {
+            TransactionCommitResult result = transaction.commit(engine, CloseableIterable.emptyIterable());
+            runCommitHooks(engine, transaction.getDataPath().toString(), result);
+        } catch (Throwable problem) {
+            if (guard.confirmedWinner >= 0) {
+                // UC CREATE has been ratified by the receipt source; publish/checksum remain post-commit work.
+                recoveredDdl(engine, transaction, guard.confirmedWinner, true);
+                return;
+            }
+            if (guard.unknown != null) {
+                throw ddlUnknown(transaction.getDataPath().toString(), guard.unknown);
+            }
+            if (guard.other) {
+                TableAlreadyExistsException exists =
+                        new TableAlreadyExistsException(transaction.getDataPath().toString());
+                exists.initCause(problem);
+                throw exists;
+            }
+            if (problem instanceof Error error) {
+                throw error;
+            }
+            throw (RuntimeException) problem;
+        }
+    }
+
+    private static DorisConnectorException ddlUnknown(String path, Throwable cause) {
+        String message = "Delta DDL commit state is unknown for " + path + "; verify $history before retrying";
+        return new DorisConnectorException(message, new java.sql.SQLException(message, "08007", cause));
+    }
+
+    private static void recoveredDdl(Engine engine, TransactionImpl transaction, long version, boolean published) {
+        try {
+            if (published) {
+                recoveredCommitHooks(engine, transaction.getDataPath().toString(),
+                        preparedMetadata(transaction, null), version);
+            }
+        } catch (Throwable hook) {
+            LOG.warn("Failed post-commit work for recovered Delta DDL version {}", version, hook);
+        }
+    }
+
+    private static Snapshot withCommitter(Engine engine, Snapshot snapshot, Committer committer) {
+        SnapshotImpl source = (SnapshotImpl) snapshot;
+        // Pure in-memory DDL view. Reuse the original lazy state, including ratified UC log segments.
+        return new SnapshotImpl(source.getDataPath(), source.getVersion(), source.getLazyLogSegment(),
+                new LogReplay(engine, source.getDataPath(), source.getLazyLogSegment(),
+                        new Lazy<>(source::getCurrentCrcInfo)), source.getProtocol(), source.getMetadata(), committer,
+                SnapshotQueryContext.forVersionSnapshot(source.getPath(), source.getVersion()), Optional.empty()) {
+            @Override
+            public Optional<CRCInfo> getCurrentCrcInfo() {
+                return source.getCurrentCrcInfo();
+            }
+
+            @Override
+            public Map<String, DomainMetadata> getActiveDomainMetadataMap() {
+                return source.getActiveDomainMetadataMap();
+            }
+
+            @Override
+            public Optional<List<Column>> getPhysicalClusteringColumns() {
+                return source.getPhysicalClusteringColumns();
+            }
+
+            @Override
+            public Optional<List<io.delta.kernel.clustering.ClusteringColumnInfo>> getClusteringColumnInfos() {
+                return source.getClusteringColumnInfos();
+            }
+
+            @Override
+            public long getTimestamp(Engine caller) {
+                return source.getTimestamp(caller);
+            }
+
+            @Override
+            public boolean wasBuiltAsLatest() {
+                return source.wasBuiltAsLatest();
+            }
+
+            @Override
+            public io.delta.kernel.metrics.SnapshotReport getSnapshotReport() {
+                return source.getSnapshotReport();
+            }
+
+            @Override
+            public io.delta.kernel.statistics.SnapshotStatistics getStatistics() {
+                return source.getStatistics();
+            }
+
+            @Override
+            public Optional<String> getDomainMetadata(String domain) {
+                return source.getDomainMetadata(domain);
+            }
+
+            @Override
+            public Optional<Long> getLatestTransactionVersion(Engine caller, String application) {
+                return source.getLatestTransactionVersion(caller, application);
+            }
+        };
     }
 
     private static final ObjectMapper WRITE_METADATA_JSON = new ObjectMapper();
@@ -713,50 +848,33 @@ final class DeltaKernelCompat {
         }
     }
 
-    static boolean commitContains(Engine engine, FileStatus status, long version, String addPath,
-            OverwriteFiles removals, String txnId) throws IOException {
-        boolean deleteOnly = addPath == null;
-        String path = deleteOnly ? removals.probePath() : addPath;
-        boolean matchedRemove = false;
-        String loggedTxnId = null;
-        String log = status.getPath();
-        boolean nonempty = false;
-        try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler().readJsonFiles(
-                singleLogFile(status), deleteOnly ? REMOVE_PROBE : ADD_PATH, Optional.empty())) {
-            while (batches.hasNext()) {
-                ColumnarBatch batch = batches.next();
-                try (CloseableIterator<Row> rows = batch.getRows()) {
-                    while (rows.hasNext()) {
-                        Row row = rows.next();
-                        nonempty = true;
-                        if (deleteOnly && !row.isNullAt(1) && !row.getStruct(1).isNullAt(0)) {
-                            loggedTxnId = row.getStruct(1).getString(0);
-                        }
-                        if (!row.isNullAt(0)) {
-                            Row action = row.getStruct(0);
-                            if (action.isNullAt(0)) {
-                                throw new IOException("Missing file path in Delta version " + version);
-                            }
-                            if (path.equals(action.getString(0))) {
-                                if (!deleteOnly) {
-                                    return true;
-                                }
-                                matchedRemove |= !action.isNullAt(1) && action.getLong(1) == removals.timestamp;
-                            }
-                        }
-                    }
-                }
+    static DeltaLakeCommitReceipt.Probe commitProbe(String addPath, OverwriteFiles removals, Set<String> outputs) {
+        return addPath != null ? new DeltaLakeCommitReceipt.Probe(addPath, null, -1, false,
+                () -> outputs.stream().map(DeltaKernelCompat::appendPath).collect(Collectors.toUnmodifiableSet()))
+                : removals != null && !removals.isEmpty()
+                ? new DeltaLakeCommitReceipt.Probe(null, removals.probePath(), removals.timestamp, false)
+                : DeltaLakeCommitReceipt.Probe.metadata(false);
+    }
+
+    static DeltaLakeCommitReceipt.Source filesystemCommitSource(String path) {
+        return (engine, version) -> {
+            Snapshot latest = TableManager.loadSnapshot(path).build(engine);
+            Snapshot target = latest.getVersion() == version ? latest
+                    : TableManager.loadSnapshot(path).atVersion(version).build(engine);
+            if (!tableId(latest).equals(tableId(target))) {
+                throw new IOException("Delta table incarnation changed during commit receipt lookup");
             }
+            return new DeltaLakeCommitReceipt.Located(publishedCommit(engine, path, version), tableId(target));
+        };
+    }
+
+    static FileStatus exactCommit(CommitRange range, long version) throws IOException {
+        List<FileStatus> files = range.getDeltaFiles();
+        if (files.size() != 1
+                || !new Path(files.get(0).getPath()).getName().startsWith(String.format("%020d", version))) {
+            throw new IOException("Cannot locate the exact ratified Delta commit version " + version);
         }
-        if (!nonempty) {
-            throw new IOException("Empty Delta log at " + log);
-        }
-        // Two writers can remove the same file in the same millisecond. Kernel includes its unique
-        // transaction ID in commitInfo; require it as well before claiming another writer's remove.
-        if (matchedRemove && (txnId == null || loggedTxnId == null)) {
-            throw new IOException("Cannot identify the writer of the matching Delta removal at " + log);
-        }
-        return matchedRemove && txnId.equals(loggedTxnId);
+        return files.get(0);
     }
 
     static void excludeReferencedFiles(Engine engine, Snapshot snapshot, Set<URI> candidates) throws IOException {
@@ -808,8 +926,12 @@ final class DeltaKernelCompat {
     }
 
     static void recoveredCommitHooks(Engine engine, Snapshot base, long version) {
-        Path tablePath = new Path(base.getPath());
-        int interval = TableConfig.CHECKPOINT_INTERVAL.fromMetadata(base.getMetadata());
+        recoveredCommitHooks(engine, base.getPath(), base.getMetadata(), version);
+    }
+
+    private static void recoveredCommitHooks(Engine engine, String path, Metadata metadata, long version) {
+        Path tablePath = new Path(path);
+        int interval = TableConfig.CHECKPOINT_INTERVAL.fromMetadata(metadata);
         if (version > 0 && version % interval == 0) {
             runHook(engine, new CheckpointHook(tablePath, version), version, tablePath);
         }
@@ -831,6 +953,10 @@ final class DeltaKernelCompat {
     }
 
     private DeltaKernelCompat() {
+    }
+
+    static String effectiveTableId(CommitMetadata metadata) {
+        return metadata.getEffectiveMetadata().getId();
     }
 
     static String transactionId(CommitMetadata metadata) {

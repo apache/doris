@@ -425,6 +425,7 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
         var tx = overwrite(withCommitter(base, (engine, rows, meta) -> {
             if (versions.isEmpty()) {
                 Assertions.assertDoesNotThrow(() -> log(meta.getVersion(),
+                        Map.of("commitInfo", Map.of("txnId", "rival-" + meta.getVersion())),
                         loggedPartition(OTHER, 1, concurrentNull ? null : "")));
             }
             versions.add(meta.getVersion());

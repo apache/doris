@@ -81,6 +81,9 @@ class DeltaLakeUnityCatalogWriteTest {
     private final AtomicBoolean managed = new AtomicBoolean();
     private final AtomicInteger stagedConflicts = new AtomicInteger();
     private final AtomicBoolean loseResponse = new AtomicBoolean();
+    private final AtomicBoolean conflictAfterRatify = new AtomicBoolean();
+    private final AtomicInteger finalizeStatus = new AtomicInteger(200);
+    private final AtomicBoolean finalizeBeforeError = new AtomicBoolean();
     private final AtomicInteger catalogVersion = new AtomicInteger();
     private final AtomicInteger backfilled = new AtomicInteger();
     private final List<JsonNode> pending = Collections.synchronizedList(new ArrayList<>());
@@ -95,6 +98,7 @@ class DeltaLakeUnityCatalogWriteTest {
 
     private DeleteCheckpoint beforeDelete = () -> { };
     private DeleteCheckpoint beforeRegistration = () -> { };
+    private DeleteCheckpoint afterRatify = () -> { };
 
     private volatile String tableId = "registration";
     private final List<String> requests = Collections.synchronizedList(new ArrayList<>());
@@ -131,14 +135,18 @@ class DeltaLakeUnityCatalogWriteTest {
                                     "delta.enableInCommitTimestamps", "true", "io.unitycatalog.tableId", MANAGED_ID))));
                 }
                 case DELTA_API + "tables" -> {
-                    registered.set(true);
-                    reply(exchange, 200, "{}");
+                    if (finalizeStatus.get() == 200 || finalizeBeforeError.get()) {
+                        registered.set(true);
+                    }
+                    reply(exchange, finalizeStatus.get(), "{}");
                 }
                 case DELTA_API + "tables/t" -> {
-                    if ("GET".equals(method) && failManagedRead.getAndSet(false)) {
+                    if ("GET".equals(method) && !registered.get()) {
+                        reply(exchange, 404, "{}");
+                    } else if ("GET".equals(method) && failManagedRead.getAndSet(false)) {
                         reply(exchange, 400, "{}");
                     } else if ("GET".equals(method)) {
-                        var metadata = Map.of("table-uuid", MANAGED_ID);
+                        var metadata = Map.of("table-uuid", tableId);
                         reply(exchange, 200, JSON.writeValueAsString(Map.of("metadata", metadata,
                                 "latest-table-version", catalogVersion.get(), "commits", pending)));
                     } else {
@@ -196,7 +204,8 @@ class DeltaLakeUnityCatalogWriteTest {
                 case "add-commit" -> {
                     JsonNode commit = update.get("commit");
                     if (pending.contains(commit)) {
-                        reply(exchange, commit.path("version").asInt() == 1 ? 503 : 200, "{}");
+                        reply(exchange, conflictAfterRatify.get() ? 409
+                                : commit.path("version").asInt() == 1 ? 503 : 200, "{}");
                         return;
                     }
                     if (commit.path("version").asInt() != catalogVersion.get() + 1) {
@@ -210,6 +219,13 @@ class DeltaLakeUnityCatalogWriteTest {
                     }
                     pending.add(commit);
                     catalogVersion.incrementAndGet();
+                    if (conflictAfterRatify.get()) {
+                        DeleteCheckpoint checkpoint = afterRatify;
+                        afterRatify = () -> { };
+                        checkpoint.run();
+                        reply(exchange, 409, "{}");
+                        return;
+                    }
                     if (failAfterRatify.getAndSet(false)) {
                         failManagedRead.set(true);
                     }
@@ -229,7 +245,8 @@ class DeltaLakeUnityCatalogWriteTest {
         String name = String.format("%020d.12345678-1234-1234-1234-123456789abc.json", version);
         Path directory = warehouse.resolve("table/_delta_log/_staged_commits");
         long timestamp = attempted.path("timestamp").asLong();
-        var info = Map.of("commitInfo", Map.of("inCommitTimestamp", timestamp, "timestamp", timestamp));
+        var info = Map.of("commitInfo", Map.of("inCommitTimestamp", timestamp, "timestamp", timestamp,
+                "txnId", "rival-" + version));
         var add = Map.of("add", Map.of("path", "other.parquet", "partitionValues", rivalPartition, "size", Files.exists(warehouse.resolve("table/other.parquet"))
                         ? Files.size(warehouse.resolve("table/other.parquet")) : 1L,
                 "modificationTime", timestamp, "dataChange", true, "stats", "{\"numRecords\":1}"));
@@ -688,6 +705,131 @@ class DeltaLakeUnityCatalogWriteTest {
                 }
             }
             Assertions.fail("Missing metadata in v0");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"append", "self-append", "overwrite", "delete-only"})
+    void ratifiedOwnConflictRecoversWithoutAnotherManagedVersion(String mode) throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            appendManaged(connector, 1, false, false);
+            conflictAfterRatify.set(true);
+            if (!"delete-only".equals(mode)) {
+                appendManaged(connector, 2, "overwrite".equals(mode), false, Map.of(), "self-append".equals(mode),
+                        () -> { });
+            } else {
+                var session = new TestingConnectorSession("a-b") {
+                    private ConnectorTransaction current;
+
+                    @Override
+                    public long allocateTransactionId() {
+                        return 2;
+                    }
+
+                    @Override
+                    public Optional<ConnectorTransaction> getCurrentTransaction() {
+                        return Optional.ofNullable(current);
+                    }
+
+                    void bind(ConnectorTransaction tx) {
+                        current = tx;
+                    }
+                };
+                try (var metadata = connector.getMetadata(session); var tx = metadata.beginTransaction(session)) {
+                    session.bind(tx);
+                    var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+                    var provider = connector.getWritePlanProvider(handle);
+                    provider.planWrite(session, new WriteRequest(handle, provider.getWriteColumns(session, handle,
+                            Optional.empty()).orElseThrow(), provider.getWriteMetadataIdentity(session, handle),
+                            true, Map.of()));
+                    tx.commit();
+                }
+            }
+            Assertions.assertEquals(2, catalogVersion.get(), "the confirmed commit must not be replayed at v3");
+            Assertions.assertFalse(Files.exists(logFile(3)));
+            Assertions.assertFalse(pending.stream().anyMatch(commit -> commit.path("version").asInt() > 2));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"registration", "path", "managed"})
+    void ratifiedConflictWithChangedCatalogIdentityRemainsUnknown(String changed) throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            appendManaged(connector, 1, false, false);
+            conflictAfterRatify.set(true);
+            afterRatify = () -> {
+                switch (changed) {
+                    case "registration" -> tableId = "11111111-1111-1111-1111-111111111111";
+                    case "path" -> location = warehouse.resolve("different").toUri().toString();
+                    case "managed" -> managed.set(false);
+                    default -> throw new AssertionError(changed);
+                }
+            };
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> appendManaged(connector, 2, false, false));
+            Throwable cause = failure;
+            while (!(cause instanceof java.sql.SQLException) && cause.getCause() != null) {
+                cause = cause.getCause();
+            }
+            Assertions.assertInstanceOf(java.sql.SQLException.class, cause);
+            Assertions.assertEquals("08007", ((java.sql.SQLException) cause).getSQLState());
+            Assertions.assertEquals(2, catalogVersion.get());
+            Assertions.assertTrue(Files.exists(warehouse.resolve("table/part-00000-a-b-c-d-2.c000.snappy.parquet")));
+        }
+    }
+
+    @Test
+    void ratifiedAlterConflictDoesNotApplyTheSchemaChangeTwice() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
+                var metadata = connector.getMetadata(null)) {
+            var session = new TestingConnectorSession("alter");
+            var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
+            conflictAfterRatify.set(true);
+            metadata.addColumn(session, table, new ConnectorColumn("added",
+                    org.apache.doris.connector.spi.ConnectorType.of("INT"), "", true, null), null);
+            Assertions.assertEquals(1, catalogVersion.get());
+            var next = new TestingConnectorSession("after-alter");
+            var current = metadata.getTableHandle(next, "db", "t").orElseThrow();
+            Assertions.assertTrue(metadata.getColumnHandles(next, current).containsKey("added"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void managedCreateNeedsRatificationBeforeRecognizingV0(boolean ratified) throws Exception {
+        finalizeStatus.set(503);
+        finalizeBeforeError.set(ratified);
+        try (var uc = resolver()) {
+            if (ratified) {
+                var receipt = uc.createTable(DefaultEngine.create(new Configuration()),
+                        DeltaLakeDdlTest.table("t").build()).orElseThrow();
+                var snapshot = receipt.reference().load(DefaultEngine.create(new Configuration()), uc,
+                        "db", "t", Optional.of(0L));
+                Assertions.assertEquals(DeltaKernelCompat.tableId(snapshot), receipt.id());
+                Assertions.assertEquals(DeltaKernelCompat.writeFingerprint(snapshot), receipt.writeFingerprint());
+            } else {
+                var failure = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> uc.createTable(DefaultEngine.create(new Configuration()),
+                                DeltaLakeDdlTest.table("t").build()));
+                Throwable cause = failure;
+                while (!(cause instanceof java.sql.SQLException) && cause.getCause() != null) {
+                    cause = cause.getCause();
+                }
+                Assertions.assertInstanceOf(java.sql.SQLException.class, cause);
+                Assertions.assertEquals("08007", ((java.sql.SQLException) cause).getSQLState());
+            }
+            Assertions.assertTrue(Files.exists(logFile(0)));
+            Assertions.assertEquals(ratified, registered.get());
+            Assertions.assertEquals(0, catalogVersion.get());
         }
     }
 

@@ -290,7 +290,8 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
                     runtime.resolver.writableTablePath(table);
                     return table.reference().load(storage.engine(), runtime.resolver, table.getDatabase(),
                             table.getTable(), Optional.empty());
-                }, properties.getCatalogType(), table.reference().managed));
+                }, properties.getCatalogType(), table.reference().managed,
+                        runtime.resolver.commitSource(table.getDatabase(), table.getTable(), table.reference())));
                 runtime.resolver.afterAlter(storage.engine(), table);
             });
         } finally {

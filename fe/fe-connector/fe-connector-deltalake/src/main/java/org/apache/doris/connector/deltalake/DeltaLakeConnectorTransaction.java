@@ -299,7 +299,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                         overwrite.mode() == DeltaLakeOverwrite.Mode.WHOLE_TABLE, target);
                 removals.collect(engine, attempt, newFiles);
             }
-            Attempts attempts = new Attempts(base.getCommitter());
+            DeltaLakeCommitReceipt receipt = new DeltaLakeCommitReceipt(table == null
+                    ? DeltaKernelCompat.filesystemCommitSource(base.getPath())
+                    : runtime.resolver.commitSource(table.getDatabase(), table.getTable(), table.reference()),
+                    DeltaKernelCompat.commitProbe(probe, removals, files.keySet()));
+            Attempts attempts = new Attempts(base.getCommitter(), receipt);
             TransactionCommitResult result;
             try {
                 var write = DeltaKernelCompat.prepareWrite(engine, attempt, attempts, files.values(), removals,
@@ -315,7 +319,21 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 }
                 result = write.commit(engine, schema, files.values(), removals,
                         readFence.isSelfRead(base.getVersion()));
-            } catch (Exception failure) {
+            } catch (Throwable problem) {
+                // Receipt evidence wins even when a Kernel reporter replaces the stop signal with another failure.
+                if (attempts.confirmedWinner >= 0) {
+                    recoveredCommit(engine, attempts.confirmedWinner);
+                    return;
+                }
+                if (attempts.unknown != null) {
+                    finish(State.STATE_UNKNOWN);
+                    throw unknownOutcome(new RuntimeException(
+                            "Cannot determine Delta commit ownership", attempts.unknown));
+                }
+                if (problem instanceof Error error) {
+                    throw error;
+                }
+                Exception failure = (Exception) problem;
                 if ((removals != null || catalog != null) && attempts.uncertainVersions.isEmpty()
                         && !hasCause(failure, CommitStateUnknownException.class)
                         && failure instanceof MaxCommitRetryLimitReachedException limit
@@ -384,13 +402,16 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         boolean complete = !versions.isEmpty();
         for (long version : ImmutableList.copyOf(versions).reverse()) {
             try {
-                var file = managed() ? commitRange(version, version).getDeltaFiles().get(0)
-                        : DeltaKernelCompat.publishedCommit(engine, base.getPath(), version);
-                if (DeltaKernelCompat.commitContains(engine, file, version, probe, removals, attempts.txnId)) {
+                var receipt = attempts.receipt.verify(engine, version, attempts.txnId, DeltaKernelCompat.tableId(base));
+                if (receipt.verdict() == DeltaLakeCommitReceipt.Verdict.OWN) {
                     winner = version;
                     break;
                 }
-            } catch (IOException | RuntimeException e) {
+                if (receipt.verdict() == DeltaLakeCommitReceipt.Verdict.UNKNOWN) {
+                    complete = false;
+                    failure.addSuppressed(receipt.failure());
+                }
+            } catch (RuntimeException e) {
                 if (complete) {
                     failure.addSuppressed(e);
                 }
@@ -398,14 +419,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             }
         }
         if (winner >= 0) {
-            finish(State.COMMITTED);
-            try {
-                if (publish(winner)) {
-                    DeltaKernelCompat.recoveredCommitHooks(engine, base, winner);
-                }
-            } catch (RuntimeException e) {
-                LOG.warn("Failed post-commit work for recovered Delta version {}", winner, e);
-            }
+            recoveredCommit(engine, winner);
             return;
         }
         if (complete) {
@@ -421,6 +435,17 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             throw new DorisConnectorException("Other transactions occupied all attempted Delta versions", failure);
         }
         throw unknownOutcome(failure);
+    }
+
+    private void recoveredCommit(Engine engine, long winner) {
+        finish(State.COMMITTED);
+        try {
+            if (publish(winner)) {
+                DeltaKernelCompat.recoveredCommitHooks(engine, base, winner);
+            }
+        } catch (Throwable failure) {
+            LOG.warn("Failed post-commit work for recovered Delta version {}", winner, failure);
+        }
     }
 
     private DorisConnectorException unknownOutcome(Exception failure) {
@@ -513,12 +538,16 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
 
     private static final class Attempts implements Committer {
         private final Committer delegate;
+        private final DeltaLakeCommitReceipt receipt;
         private String txnId;
+        private long confirmedWinner = -1;
+        private Exception unknown;
         private final Set<Long> attemptedVersions = new LinkedHashSet<>();
         private final Set<Long> uncertainVersions = new LinkedHashSet<>();
 
-        Attempts(Committer delegate) {
+        Attempts(Committer delegate, DeltaLakeCommitReceipt receipt) {
             this.delegate = delegate;
+            this.receipt = receipt;
         }
 
         @Override
@@ -529,11 +558,23 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             attemptedVersions.add(version);
             boolean newlyUncertain = uncertainVersions.add(version);
             try {
-                return delegate.commit(engine, actions, metadata);
+                CommitResponse response = delegate.commit(engine, actions, metadata);
+                confirmedWinner = version;
+                return response;
             } catch (CommitFailedException e) {
-                // A retry at the same version can collide with our own earlier, unacknowledged write.
-                if (e.isConflict() && newlyUncertain) {
-                    uncertainVersions.remove(version);
+                if (e.isConflict()) {
+                    var result = receipt.verify(engine, version, txnId, DeltaKernelCompat.effectiveTableId(metadata));
+                    if (result.verdict() == DeltaLakeCommitReceipt.Verdict.OWN) {
+                        confirmedWinner = version;
+                        throw new DeltaLakeCommitReceipt.Stop(result);
+                    }
+                    if (result.verdict() == DeltaLakeCommitReceipt.Verdict.UNKNOWN) {
+                        unknown = result.failure();
+                        throw new DeltaLakeCommitReceipt.Stop(result);
+                    }
+                    if (newlyUncertain) {
+                        uncertainVersions.remove(version);
+                    }
                 }
                 throw e;
             }

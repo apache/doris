@@ -36,6 +36,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -208,6 +209,52 @@ class DeltaLakeFileIOWriteTest {
         }
     }
 
+    @Test
+    void sdkRetryCanReturn412AfterTheFirstConditionalPutReallyStoredTheObject() throws Exception {
+        AtomicReference<byte[]> stored = new AtomicReference<>();
+        List<byte[]> bodies = new CopyOnWriteArrayList<>();
+        List<String> invocationIds = new CopyOnWriteArrayList<>();
+        List<String> attempts = new CopyOnWriteArrayList<>();
+        HttpServer server = s3Server(exchange -> {
+            if ("GET".equals(exchange.getRequestMethod()) && exchange.getRequestURI().getQuery() != null) {
+                sendEmptyListing(exchange);
+            } else if ("PUT".equals(exchange.getRequestMethod())
+                    && ("/warehouse/_delta_log/" + VERSION).equals(exchange.getRequestURI().getPath())) {
+                Assertions.assertEquals("*", exchange.getRequestHeaders().getFirst("If-None-Match"));
+                byte[] body = s3Payload(exchange);
+                bodies.add(body);
+                invocationIds.add(exchange.getRequestHeaders().getFirst("amz-sdk-invocation-id"));
+                attempts.add(exchange.getRequestHeaders().getFirst("amz-sdk-request"));
+                if (stored.compareAndSet(null, body)) {
+                    sendXml(exchange, 503, "<Error><Code>SlowDown</Code></Error>");
+                } else {
+                    sendXml(exchange, 412, "<Error><Code>PreconditionFailed</Code></Error>");
+                }
+            } else {
+                exchange.sendResponseHeaders(404, -1);
+            }
+        });
+        Configuration conf = s3Configuration(server);
+        conf.setInt("fs.s3a.retry.limit", 0);
+        conf.setInt("fs.s3a.retry.throttle.limit", 0);
+        conf.setInt("fs.s3a.attempts.maximum", 1);
+        try (var io = fileIO(conf)) {
+            // Exactly one API call: the two HTTP requests must come from AWS SDK retry, not a caller loop.
+            Assertions.assertThrows(FileAlreadyExistsException.class, () -> io.newOutputFile(
+                    "s3a://warehouse/_delta_log/" + VERSION).writeAtomically(
+                            Utils.singletonCloseableIterator("committed"), false));
+            Assertions.assertEquals(2, bodies.size());
+            Assertions.assertArrayEquals(bodies.get(0), bodies.get(1));
+            Assertions.assertArrayEquals("committed\n".getBytes(StandardCharsets.UTF_8), stored.get());
+            Assertions.assertNotNull(invocationIds.get(0));
+            Assertions.assertEquals(invocationIds.get(0), invocationIds.get(1));
+            Assertions.assertTrue(attempts.get(0).contains("attempt=1"), attempts.toString());
+            Assertions.assertTrue(attempts.get(1).contains("attempt=2"), attempts.toString());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"s3a", "s3"})
     void s3aSendsIfNoneMatchAndTranslatesEvery412(String scheme) throws Exception {
@@ -374,6 +421,30 @@ class DeltaLakeFileIOWriteTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    static byte[] s3Payload(HttpExchange exchange) throws IOException {
+        byte[] wire = exchange.getRequestBody().readAllBytes();
+        String encoding = exchange.getRequestHeaders().getFirst("Content-Encoding");
+        if (encoding == null || !encoding.contains("aws-chunked")) {
+            return wire;
+        }
+        ByteArrayOutputStream decoded = new ByteArrayOutputStream();
+        int offset = 0;
+        while (offset < wire.length) {
+            int end = offset;
+            while (end + 1 < wire.length && !(wire[end] == '\r' && wire[end + 1] == '\n')) {
+                end++;
+            }
+            int length = Integer.parseInt(new String(wire, offset, end - offset, StandardCharsets.US_ASCII)
+                    .split(";", 2)[0], 16);
+            if (length == 0) {
+                break;
+            }
+            decoded.write(wire, end + 2, length);
+            offset = end + 2 + length + 2;
+        }
+        return decoded.toByteArray();
     }
 
     static HttpServer s3Server(HttpHandler handler) throws IOException {

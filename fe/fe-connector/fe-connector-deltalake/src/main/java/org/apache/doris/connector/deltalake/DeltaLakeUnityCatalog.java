@@ -157,7 +157,8 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
             var builder = managedTables.buildCreateTableTransaction(id, path, spec.schema(),
                     DeltaKernelCompat.ENGINE_INFO, new UCTableIdentifier(catalog, db, table));
             var result = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), properties,
-                    request.getComment(), DeltaLakeCatalogType.UC);
+                    request.getComment(), DeltaLakeCatalogType.UC,
+                    commitSource(db, table, new DeltaLakeTableReference(path, id, true)));
             return Optional.of(new Creation(db, table, new DeltaLakeTableReference(path, id, true),
                     result.id(), result.writeFingerprint()));
         }
@@ -524,6 +525,26 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         public void publish(Engine engine, PublishMetadata metadata) throws PublishFailedException {
             delegate.publish(engine, metadata);
         }
+    }
+
+    @Override
+    public DeltaLakeCommitReceipt.Source commitSource(String database, String table,
+            DeltaLakeTableReference reference) {
+        if (!reference.managed) {
+            return DeltaKernelCompat.filesystemCommitSource(reference.path);
+        }
+        return (engine, version) -> {
+            Snapshot latest = reference.load(engine, this, database, table, Optional.empty());
+            writableTablePath(new DeltaLakeTableHandle(database, table, reference, latest));
+            Snapshot exact = latest.getVersion() == version ? latest
+                    : reference.load(engine, this, database, table, Optional.of(version));
+            if (!DeltaKernelCompat.tableId(latest).equals(DeltaKernelCompat.tableId(exact))) {
+                throw new IOException("Unity Catalog Delta table incarnation changed during receipt lookup");
+            }
+            return new DeltaLakeCommitReceipt.Located(DeltaKernelCompat.exactCommit(
+                    managedCommitRange(engine, database, table, reference, version, version), version),
+                    DeltaKernelCompat.tableId(exact));
+        };
     }
 
     @Override

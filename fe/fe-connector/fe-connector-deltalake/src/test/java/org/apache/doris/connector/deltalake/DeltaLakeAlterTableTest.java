@@ -45,7 +45,6 @@ import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.engine.FileReadResult;
 import io.delta.kernel.engine.JsonHandler;
-import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.kernel.internal.data.ScanStateRow;
 import io.delta.kernel.internal.util.Utils;
 import io.delta.kernel.internal.util.VectorUtils;
@@ -364,9 +363,11 @@ class DeltaLakeAlterTableTest {
                                     @Override
                                     public void writeJsonFileAtomically(String path, CloseableIterator<Row> rows,
                                             boolean overwrite) throws IOException {
-                                        writes.incrementAndGet();
                                         super.writeJsonFileAtomically(path, rows, overwrite);
-                                        throw new IOException("Lost storage response after publishing commit");
+                                        if (path.endsWith(".json")) {
+                                            writes.incrementAndGet();
+                                            throw new IOException("Lost storage response after publishing commit");
+                                        }
                                     }
                                 };
                             }
@@ -378,9 +379,7 @@ class DeltaLakeAlterTableTest {
             DeltaLakeTableHandle original = (DeltaLakeTableHandle) metadata
                     .getTableHandle(writer, "db", "table").orElseThrow();
             Assertions.assertEquals(0, original.getVersion());
-            DorisConnectorException lost = Assertions.assertThrows(DorisConnectorException.class,
-                    () -> metadata.addColumn(writer, original, column("published"), null));
-            Assertions.assertInstanceOf(MaxCommitRetryLimitReachedException.class, lost.getCause());
+            Assertions.assertDoesNotThrow(() -> metadata.addColumn(writer, original, column("published"), null));
             Assertions.assertEquals(1, writes.get());
             Assertions.assertEquals(1, latest().getVersion());
 
