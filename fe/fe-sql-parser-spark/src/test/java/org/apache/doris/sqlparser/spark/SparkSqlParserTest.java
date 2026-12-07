@@ -15,10 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.nereids.parser.spark;
-
-import org.apache.doris.nereids.parser.spark.parser.SqlBaseLexer;
-import org.apache.doris.nereids.parser.spark.parser.SqlBaseParser;
+package org.apache.doris.sqlparser.spark;
 
 import org.antlr.v4.runtime.Token;
 import org.junit.jupiter.api.Assertions;
@@ -39,7 +36,7 @@ import java.util.concurrent.TimeUnit;
 /**
  * Parser-foundation tests for the Spark 3.4.3 SQL grammar facade.
  */
-public class SparkParserTest {
+public class SparkSqlParserTest {
     private static final List<String> VALID_SQL = Arrays.asList(
             "SELECT 1",
             "SELECT a, b FROM t WHERE a > 1 ORDER BY b LIMIT 10",
@@ -59,7 +56,7 @@ public class SparkParserTest {
         // Given a representative Spark SQL statement
 
         // When
-        SqlBaseParser.SingleStatementContext statement = SparkParser.parse(sql);
+        SparkParser.SingleStatementContext statement = SparkSqlParser.parse(sql);
 
         // Then
         Assertions.assertNotNull(statement);
@@ -73,7 +70,7 @@ public class SparkParserTest {
         String sql = "sElEcT 1 FROM t";
 
         // When
-        SqlBaseParser.SingleStatementContext statement = SparkParser.parse(sql);
+        SparkParser.SingleStatementContext statement = SparkSqlParser.parse(sql);
 
         // Then
         Assertions.assertEquals(Token.EOF, statement.EOF().getSymbol().getType());
@@ -85,7 +82,7 @@ public class SparkParserTest {
         String sql = "SELECT MyCol FROM T";
 
         // When
-        SqlBaseParser.SingleStatementContext statement = SparkParser.parse(sql);
+        SparkParser.SingleStatementContext statement = SparkSqlParser.parse(sql);
 
         // Then
         Assertions.assertEquals("SELECTMyColFROMT<EOF>", statement.getText());
@@ -98,7 +95,7 @@ public class SparkParserTest {
 
         // When
         SparkSyntaxException error = Assertions.assertThrows(
-                SparkSyntaxException.class, () -> SparkParser.parse(sql));
+                SparkSyntaxException.class, () -> SparkSqlParser.parse(sql));
 
         // Then
         Assertions.assertEquals(1, error.getLine());
@@ -111,20 +108,20 @@ public class SparkParserTest {
         String sql = "SELECT a\nFROM";
 
         // When
-        SqlBaseParser.SingleStatementContext statement = SparkParser.parse(sql);
-        SqlBaseParser.QueryContext query = (SqlBaseParser.QueryContext) statement.statement().getChild(0);
-        SqlBaseParser.QueryTermDefaultContext queryTerm =
-                (SqlBaseParser.QueryTermDefaultContext) query.queryTerm();
-        SqlBaseParser.QueryPrimaryDefaultContext queryPrimary =
-                (SqlBaseParser.QueryPrimaryDefaultContext) queryTerm.queryPrimary();
-        SqlBaseParser.RegularQuerySpecificationContext querySpecification =
-                (SqlBaseParser.RegularQuerySpecificationContext) queryPrimary.querySpecification();
-        SqlBaseParser.NamedExpressionContext expression =
+        SparkParser.SingleStatementContext statement = SparkSqlParser.parse(sql);
+        SparkParser.QueryContext query = (SparkParser.QueryContext) statement.statement().getChild(0);
+        SparkParser.QueryTermDefaultContext queryTerm =
+                (SparkParser.QueryTermDefaultContext) query.queryTerm();
+        SparkParser.QueryPrimaryDefaultContext queryPrimary =
+                (SparkParser.QueryPrimaryDefaultContext) queryTerm.queryPrimary();
+        SparkParser.RegularQuerySpecificationContext querySpecification =
+                (SparkParser.RegularQuerySpecificationContext) queryPrimary.querySpecification();
+        SparkParser.NamedExpressionContext expression =
                 querySpecification.selectClause().namedExpressionSeq().namedExpression(0);
 
         // Then
         Assertions.assertNull(querySpecification.fromClause());
-        Assertions.assertEquals(SqlBaseLexer.FROM, expression.name.getStart().getType());
+        Assertions.assertEquals(SparkLexer.FROM, expression.name.getStart().getType());
     }
 
     @Test
@@ -134,7 +131,7 @@ public class SparkParserTest {
 
         // When
         SparkSyntaxException error = Assertions.assertThrows(
-                SparkSyntaxException.class, () -> SparkParser.parse(sql));
+                SparkSyntaxException.class, () -> SparkSqlParser.parse(sql));
 
         // Then
         Assertions.assertEquals(3, error.getLine());
@@ -152,7 +149,7 @@ public class SparkParserTest {
             results.add(executor.submit(() -> {
                 start.await();
                 for (String sql : VALID_SQL) {
-                    Assertions.assertNotNull(SparkParser.parse(sql));
+                    Assertions.assertNotNull(SparkSqlParser.parse(sql));
                 }
                 return true;
             }));
@@ -177,7 +174,7 @@ public class SparkParserTest {
         String sql = "SELECT 1; SELECT 2";
 
         // When / Then
-        Assertions.assertThrows(SparkSyntaxException.class, () -> SparkParser.parse(sql));
+        Assertions.assertThrows(SparkSyntaxException.class, () -> SparkSqlParser.parse(sql));
     }
 
     @Test
@@ -194,6 +191,6 @@ public class SparkParserTest {
 
         // When / Then
         Assertions.assertTimeout(Duration.ofSeconds(5),
-                () -> Assertions.assertNotNull(SparkParser.parse(sql.toString())));
+                () -> Assertions.assertNotNull(SparkSqlParser.parse(sql.toString())));
     }
 }

@@ -21,8 +21,10 @@ import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.nereids.exceptions.SparkDialectConverterErrorException;
 import org.apache.doris.nereids.exceptions.SparkDialectInvalidSyntaxException;
 import org.apache.doris.nereids.exceptions.SparkDialectUnsupportedException;
-import org.apache.doris.nereids.parser.spark.parser.SqlBaseParser;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.sqlparser.spark.SparkParser;
+import org.apache.doris.sqlparser.spark.SparkSqlParser;
+import org.apache.doris.sqlparser.spark.SparkSyntaxException;
 
 import java.util.List;
 import java.util.function.Supplier;
@@ -34,7 +36,7 @@ public class SparkSqlDialectConverter {
     /** Parses Spark SQL into Doris statement representations. */
     public @Nullable List<StatementBase> parseSqlWithDialect(String sql, SessionVariable sessionVariable) {
         return convert(() -> {
-            SqlBaseParser.SingleStatementContext statement = SparkParser.parse(sql);
+            SparkParser.SingleStatementContext statement = SparkSqlParser.parse(sql);
             throw new UnsupportedSparkFeatureException(
                     "query plan conversion is not available in the routing infrastructure", statement.statement());
         });

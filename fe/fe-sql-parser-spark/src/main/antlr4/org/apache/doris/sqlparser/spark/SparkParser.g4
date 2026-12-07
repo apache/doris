@@ -17,13 +17,14 @@
 /*
  * Vendored from Apache Spark v3.4.3 (1eb558c3a6fbdd59e5a305bc3ab12ce748f6511f):
  * sql/catalyst/src/main/antlr4/org/apache/spark/sql/catalyst/parser/SqlBaseParser.g4
- * All grammar rules match upstream; package and Java generation options are inferred
- * from the file location by the Maven plugin.
+ * All grammar rules match upstream; only the grammar name and tokenVocab are changed to
+ * SparkParser/SparkLexer, and package/Java generation options are inferred from the file
+ * location by the Maven plugin.
  */
 
-parser grammar SqlBaseParser;
+parser grammar SparkParser;
 
-options { tokenVocab = SqlBaseLexer; }
+options { tokenVocab = SparkLexer; }
 
 @members {
   /**

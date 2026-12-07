@@ -15,11 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.nereids.parser.spark;
-
-import org.apache.doris.nereids.parser.CaseInsensitiveStream;
-import org.apache.doris.nereids.parser.spark.parser.SqlBaseLexer;
-import org.apache.doris.nereids.parser.spark.parser.SqlBaseParser;
+package org.apache.doris.sqlparser.spark;
 
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.Token;
@@ -29,8 +25,8 @@ import org.antlr.v4.runtime.tree.Trees;
 /**
  * Thread-safe facade for parsing one Spark SQL statement with the vendored Spark 3.4.3 grammar.
  */
-public final class SparkParser {
-    private SparkParser() {
+public final class SparkSqlParser {
+    private SparkSqlParser() {
     }
 
     /**
@@ -38,17 +34,17 @@ public final class SparkParser {
      *
      * @throws SparkSyntaxException when the lexer or parser encounters invalid syntax
      */
-    public static SqlBaseParser.SingleStatementContext parse(String sql) {
+    public static SparkParser.SingleStatementContext parse(String sql) {
         SparkSyntaxErrorListener errorListener = new SparkSyntaxErrorListener();
         try {
-            SqlBaseLexer lexer = new SqlBaseLexer(
-                    CaseInsensitiveStream.fromString(sql));
+            SparkLexer lexer = new SparkLexer(
+                    SparkUpperCaseCharStream.fromString(sql));
             lexer.has_unclosed_bracketed_comment = false;
             lexer.removeErrorListeners();
             lexer.addErrorListener(errorListener);
 
             CommonTokenStream tokenStream = new CommonTokenStream(lexer);
-            SqlBaseParser parser = new SqlBaseParser(tokenStream);
+            SparkParser parser = new SparkParser(tokenStream);
             parser.SQL_standard_keyword_behavior = false;
             parser.double_quoted_identifiers = false;
             parser.legacy_setops_precedence_enabled = false;
@@ -58,7 +54,7 @@ public final class SparkParser {
 
             // The singleStatement rule requires EOF after optional trailing semicolons, so a
             // second statement cannot be accepted by this facade.
-            SqlBaseParser.SingleStatementContext statement = parser.singleStatement();
+            SparkParser.SingleStatementContext statement = parser.singleStatement();
 
             // The lexer only flags an unterminated bracketed comment when the char stream ends;
             // Spark fails the statement there, so surface it as a syntax error instead of
@@ -74,23 +70,23 @@ public final class SparkParser {
             // In Spark's non-ANSI keyword mode, FROM may be parsed as an identifier. Reject
             // the ambiguous shape where it masks a missing select expression.
             for (ParseTree query : Trees.findAllRuleNodes(
-                    statement, SqlBaseParser.RULE_querySpecification)) {
-                if (!(query instanceof SqlBaseParser.RegularQuerySpecificationContext)) {
+                    statement, SparkParser.RULE_querySpecification)) {
+                if (!(query instanceof SparkParser.RegularQuerySpecificationContext)) {
                     continue;
                 }
-                SqlBaseParser.RegularQuerySpecificationContext querySpecification =
-                        (SqlBaseParser.RegularQuerySpecificationContext) query;
+                SparkParser.RegularQuerySpecificationContext querySpecification =
+                        (SparkParser.RegularQuerySpecificationContext) query;
                 if (querySpecification.fromClause() != null) {
                     continue;
                 }
-                for (SqlBaseParser.NamedExpressionContext expression
+                for (SparkParser.NamedExpressionContext expression
                         : querySpecification.selectClause().namedExpressionSeq().namedExpression()) {
                     Token expressionStart = expression.expression().getStart();
                     // `SELECT from tbl` is Spark-legal: `from` is a non-reserved identifier used as
                     // the projection column with `tbl` as its implicit alias. Only reject the shape
                     // where `from` is the whole select item and no alias follows, because that is a
                     // genuinely missing expression/relation rather than a column named "from".
-                    if (expressionStart.getType() == SqlBaseParser.FROM
+                    if (expressionStart.getType() == SparkParser.FROM
                             && expression.name == null) {
                         throw new SparkSyntaxException(expressionStart.getLine(),
                                 expressionStart.getCharPositionInLine(),

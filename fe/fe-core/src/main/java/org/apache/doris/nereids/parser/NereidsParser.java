@@ -32,7 +32,6 @@ import org.apache.doris.nereids.exceptions.SparkDialectConverterErrorException;
 import org.apache.doris.nereids.exceptions.SparkDialectInvalidSyntaxException;
 import org.apache.doris.nereids.exceptions.SparkDialectUnsupportedException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
-import org.apache.doris.nereids.parser.spark.SparkDispatchClassifier;
 import org.apache.doris.nereids.parser.spark.SparkSqlDialectConverter;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
@@ -47,6 +46,7 @@ import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
+import org.apache.doris.sqlparser.spark.SparkDispatchClassifier;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;

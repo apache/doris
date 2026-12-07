@@ -15,9 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.nereids.parser.spark;
+package org.apache.doris.sqlparser.spark;
 
-import org.apache.doris.nereids.parser.spark.SparkDispatchClassifier.SparkDispatch;
+import org.apache.doris.sqlparser.spark.SparkDispatchClassifier.SparkDispatch;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
