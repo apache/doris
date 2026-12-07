@@ -129,6 +129,19 @@ public class IcebergScanRange implements ConnectorScanRange {
     private final Long positionDeleteContentSizeInBytes;
 
     @Override
+    public long estimatedRetainedSizeInBytes() {
+        // Charge shared carriers conservatively per range: producer staging precedes queue backpressure.
+        long bytes = 512L + (serializedSplit == null ? 0 : 2L * serializedSplit.length());
+        bytes += encryption == null ? 0 : encryption.cacheWeight();
+        for (DeleteFile delete : deleteFiles) {
+            bytes += 256L + 2L * delete.path.length();
+            bytes += delete.fieldIds == null ? 0 : 16L * delete.fieldIds.size();
+            bytes += delete.encryption == null ? 0 : delete.encryption.cacheWeight();
+        }
+        return bytes;
+    }
+
+    @Override
     public boolean supportsBeSplitRefinement() {
         return serializedSplit == null && !positionDeleteSystemTableSplit && deleteFiles.isEmpty();
     }

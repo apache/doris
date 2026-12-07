@@ -181,6 +181,7 @@ Status IcebergPositionDeleteSysTableV2Reader::prepare_split(
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     _current_range = options.current_range;
+    _deletion_vector_cache = options.cache;
     _has_split = true;
     return _init_split();
 }
@@ -394,6 +395,7 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_deletion_vector_reader() {
     options.profile = _scanner_profile;
     options.scan_params = _scan_params;
     options.io_ctx = _io_ctx.get();
+    options.cache = _deletion_vector_cache;
     if (_current_range.__isset.fs_name) {
         options.fs_name = &_current_range.fs_name;
     }

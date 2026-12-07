@@ -260,10 +260,15 @@ class Fixture:
                 log_name = name + "-register-backend-" + str(index + 1) + ".log"
                 with (self.logs / log_name).open("w") as output:
                     while True:
-                        result = subprocess.run(command, env=engine_environment(), timeout=10,
-                                                stdout=output, stderr=subprocess.STDOUT)
-                        if result.returncode == 0:
-                            break
+                        try:
+                            result = subprocess.run(command, env=engine_environment(), timeout=10,
+                                                    stdout=output, stderr=subprocess.STDOUT)
+                            if result.returncode == 0:
+                                break
+                        except subprocess.TimeoutExpired:
+                            # A starting FE can accept TCP before it can execute ALTER SYSTEM.
+                            # Retry a timed-out probe within the same bounded startup deadline.
+                            pass
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Private RPC fixture could not register its backend")
                         time.sleep(0.5)

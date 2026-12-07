@@ -307,7 +307,7 @@ Status read_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file,
             delete_file.__isset.encryption_info ? &delete_file.encryption_info : nullptr;
     // Puffin ranges address decrypted bytes; the shared reader translates them to authenticated AGS1 blocks.
     DeletionVectorReader dv_reader(options.state, options.profile, *options.scan_params, desc,
-                                   options.io_ctx);
+                                   options.io_ctx, options.cache);
     RETURN_IF_ERROR(dv_reader.open());
 
     std::vector<char> buf(bytes_read);

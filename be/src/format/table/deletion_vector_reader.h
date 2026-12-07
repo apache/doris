@@ -39,6 +39,7 @@ struct IOContext;
 
 namespace doris {
 class TFileEncryptionInfo;
+class ShardedKVCache;
 
 Status validate_iceberg_deletion_vector_read_range(int64_t offset, int64_t size,
                                                    size_t& bytes_read);
@@ -70,8 +71,12 @@ class DeletionVectorReader {
 public:
     DeletionVectorReader(RuntimeState* state, RuntimeProfile* profile,
                          const TFileScanRangeParams& params, const TFileRangeDesc& range,
-                         io::IOContext* io_ctx)
-            : _state(state), _profile(profile), _params(params), _parent_io_ctx(io_ctx) {
+                         io::IOContext* io_ctx, ShardedKVCache* cache = nullptr)
+            : _state(state),
+              _profile(profile),
+              _params(params),
+              _parent_io_ctx(io_ctx),
+              _cache(cache) {
         _desc = DeleteFileDesc {
                 .key = "",
                 .path = range.path,
@@ -84,8 +89,12 @@ public:
     }
     DeletionVectorReader(RuntimeState* state, RuntimeProfile* profile,
                          const TFileScanRangeParams& params, const DeleteFileDesc& desc,
-                         io::IOContext* io_ctx)
-            : _state(state), _profile(profile), _params(params), _parent_io_ctx(io_ctx) {
+                         io::IOContext* io_ctx, ShardedKVCache* cache = nullptr)
+            : _state(state),
+              _profile(profile),
+              _params(params),
+              _parent_io_ctx(io_ctx),
+              _cache(cache) {
         _desc = desc;
         _init_io_context();
     }
@@ -127,6 +136,10 @@ private:
     io::FileSystemProperties _system_properties;
     io::FileDescription _file_description;
     io::FileReaderSPtr _file_reader;
+    ShardedKVCache* _cache = nullptr;
+    struct AuthenticatedBlock;
+    struct AuthenticatedBlockCache;
+    std::shared_ptr<AuthenticatedBlockCache> _block_cache;
     struct EncryptionState;
     std::shared_ptr<EncryptionState> _encryption;
     bool _is_opened = false;

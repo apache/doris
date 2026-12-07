@@ -41,6 +41,7 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "exec/common/endian.h"
+#include "format/format_common.h"
 #include "format/table/deletion_vector_reader.h"
 #include "io/fs/file_meta_cache.h"
 #include "roaring/roaring64map.hh"
@@ -51,6 +52,8 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/hash_util.hpp"
 
 #if __has_include(<parquet/encryption/encryption_internal.h>)
@@ -291,6 +294,117 @@ TEST(IcebergDeleteFileReaderHelperTest, SdkAgsKeysAndEmptyStreamsAuthenticate) {
         verify_sdk_ags_reference(reference, false, directory);
         verify_sdk_ags_reference(reference, true, directory);
     }
+}
+
+// Keep failure, recovery and eviction in one cache lifetime; assertion macros inflate complexity.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedVectorsShareOnlyAuthenticatedQueryBlocks) {
+    const test::ScopedTempDirectory directory("encrypted-dv-query-blocks");
+    const std::string path = (directory.path() / "deletes.puffin").string();
+    std::string plaintext(1U << 20, 'x');
+    std::vector<std::pair<size_t, size_t>> vectors;
+    size_t offset = 32;
+    for (uint64_t vector = 0; vector < 1000; ++vector) {
+        auto blob = build_iceberg_deletion_vector_blob({vector, vector + 1000});
+        ASSERT_LE(offset + blob.size(), plaintext.size());
+        memcpy(plaintext.data() + offset, blob.data(), blob.size());
+        vectors.emplace_back(offset, blob.size());
+        offset += blob.size();
+    }
+    TFileEncryptionInfo key;
+    key.__set_version(2);
+    key.__set_key(std::string(16, 'k'));
+    key.__set_aad_prefix("query-block-fixture");
+    write_encrypted_deletion_vector_file(path, plaintext, key);
+    auto descriptor =
+            make_iceberg_deletion_vector(path, vectors.front().first, vectors.front().second);
+    descriptor.__set_file_size(std::filesystem::file_size(path));
+    descriptor.__set_encryption_info(key);
+    RuntimeProfile profile("query_blocks");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto params = make_local_parquet_scan_params();
+    IcebergDeleteFileIOContext io_context(&state);
+    ShardedKVCache cache(1);
+    IcebergDeleteFileReaderOptions options;
+    options.state = &state;
+    options.profile = &profile;
+    options.scan_params = &params;
+    options.io_ctx = &io_context.io_ctx;
+    options.cache = &cache;
+    const bool previous_debug_points = config::enable_debug_points;
+    constexpr const char* index_failure =
+            "DeletionVectorReader.block_cache.index_allocation_failure";
+    Defer restore_debug_points {[&] {
+        DebugPoints::instance()->remove(index_failure);
+        test::set_config(config::enable_debug_points, previous_debug_points);
+    }};
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add(index_failure);
+    DeletionVector allocation_failure;
+    EXPECT_FALSE(read_iceberg_deletion_vector(descriptor, options, &allocation_failure).ok());
+    EXPECT_EQ(allocation_failure.cardinality(), 0);
+    DebugPoints::instance()->remove(index_failure);
+    test::set_config(config::enable_debug_points, previous_debug_points);
+    for (int vector = 0; vector < 1000; ++vector) {
+        descriptor.__set_content_offset(vectors[vector].first);
+        descriptor.__set_content_size_in_bytes(vectors[vector].second);
+        DeletionVector rows;
+        ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &rows).ok());
+        ASSERT_EQ(rows.cardinality(), 2);
+        ASSERT_TRUE(rows.contains(static_cast<uint64_t>(vector)));
+        ASSERT_TRUE(rows.contains(static_cast<uint64_t>(vector + 1000)));
+    }
+    auto* reads = profile.get_counter("EncryptedDeletionVectorBlocksRead");
+    ASSERT_NE(reads, nullptr);
+    EXPECT_EQ(reads->value(), 2);
+    for (bool wrong_key : {false, true}) {
+        auto invalid = descriptor;
+        if (wrong_key) {
+            invalid.encryption_info.__set_key(std::string(16, 'z'));
+        } else {
+            invalid.encryption_info.__set_aad_prefix("different-object");
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            DeletionVector rejected;
+            EXPECT_FALSE(read_iceberg_deletion_vector(invalid, options, &rejected).ok());
+            EXPECT_EQ(rejected.cardinality(), 0);
+        }
+    }
+    EXPECT_EQ(reads->value(), 6);
+    DeletionVector retried;
+    ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &retried).ok());
+    EXPECT_EQ(reads->value(), 6);
+    // More than eight distinct objects evicts the first block instead of retaining one MB per file.
+    for (int file = 0; file < 8; ++file) {
+        std::string other =
+                (directory.path() / ("other-" + std::to_string(file) + ".puffin")).string();
+        std::filesystem::copy_file(path, other);
+        auto distinct = descriptor;
+        distinct.__set_path(other);
+        DeletionVector rows;
+        ASSERT_TRUE(read_iceberg_deletion_vector(distinct, options, &rows).ok());
+    }
+    EXPECT_EQ(reads->value(), 14);
+    auto first_other = descriptor;
+    first_other.__set_path((directory.path() / "other-0.puffin").string());
+    DeletionVector touched;
+    ASSERT_TRUE(read_iceberg_deletion_vector(first_other, options, &touched).ok());
+    EXPECT_EQ(reads->value(), 14);
+    DeletionVector evicted;
+    ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &evicted).ok());
+    EXPECT_EQ(reads->value(), 15);
+    auto least_recent = descriptor;
+    least_recent.__set_path((directory.path() / "other-1.puffin").string());
+    DeletionVector reloaded;
+    ASSERT_TRUE(read_iceberg_deletion_vector(least_recent, options, &reloaded).ok());
+    // An orphan from the injected allocation failure would bypass eviction and avoid this read.
+    EXPECT_EQ(reads->value(), 16);
+    // A fresh query's cache has no right to reuse another query's authenticated plaintext.
+    ShardedKVCache other_query(1);
+    options.cache = &other_query;
+    DeletionVector fresh;
+    ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &fresh).ok());
+    EXPECT_EQ(reads->value(), 17);
 }
 
 TEST(IcebergDeleteFileReaderHelperTest, EncryptedDeletionVectorUsesLogicalCrossBlockRange) {

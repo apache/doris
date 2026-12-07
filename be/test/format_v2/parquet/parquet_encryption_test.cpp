@@ -925,6 +925,8 @@ TEST(ParquetEncryptionTest, EncryptedNestedPageVersionsPreserveNullAndEmptyShape
     }
 }
 
+// Compare both readers for every cipher/footer pair; assertion macros inflate the matrix complexity.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST(ParquetEncryptionTest, PlaintextFooterAndCtrReadThroughNativePages) {
     for (bool plaintext_footer : {false, true}) {
         for (auto cipher :
@@ -968,12 +970,12 @@ TEST(ParquetEncryptionTest,
             for (size_t length : {16, 24, 32}) {
                 SCOPED_TRACE(::testing::Message()
                              << plaintext << " cipher=" << cipher << " key=" << length);
-                const std::string key(length, 'c');
+                const std::string column_key(length, 'c');
                 auto bytes = encrypted_file(false, ::parquet::ParquetDataPageVersion::V1, KEY,
-                                            plaintext, 4, cipher, key);
+                                            plaintext, 4, cipher, column_key);
                 auto info = parameters();
                 info.__set_version(2);
-                info.__set_column_keys({{0, key}, {1 << 16, key}});
+                info.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
                 std::vector<std::vector<Field>> rows;
                 const auto status = native_rows(bytes, info, &rows);
                 ASSERT_TRUE(status.ok()) << status;
@@ -992,7 +994,7 @@ TEST(ParquetEncryptionTest,
                 EXPECT_NE(absent.to_string().find("[MISSING_COLUMN_KEY]"), std::string::npos)
                         << absent;
                 auto extra = info;
-                extra.column_keys[2 << 16] = key;
+                extra.column_keys[2 << 16] = column_key;
                 const auto surplus = native_rows(bytes, extra, &rows);
                 EXPECT_NE(surplus.to_string().find("[INVALID_COLUMN_KEYS]"), std::string::npos)
                         << surplus;

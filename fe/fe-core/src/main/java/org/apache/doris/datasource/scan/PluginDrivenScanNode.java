@@ -154,6 +154,7 @@ import java.util.stream.Collectors;
  */
 public class PluginDrivenScanNode extends FileQueryScanNode {
     private static final int SUPPORT_ICEBERG_VARIANT_EXEC_VERSION = 12;
+    private static final long MAX_STAGED_SPLIT_BYTES = 8L << 20;
 
     private static final Logger LOG = LogManager.getLogger(PluginDrivenScanNode.class);
 
@@ -2507,10 +2508,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 public List<Split> getNextBatch() {
                     return readMetadata(() -> onPluginClassLoader(scanProvider, () -> {
                         List<Split> splits = new ArrayList<>(splitAssignment.getSplitBatchSize());
+                        long retainedBytes = 0;
                         while (splits.size() < splitAssignment.getSplitBatchSize()
+                                && retainedBytes < MAX_STAGED_SPLIT_BYTES
                                 && splitAssignment.needMoreSplit()) {
                             if (source != null && source.hasNext()) {
-                                splits.add(toSplit(source.next(), splitFactory));
+                                ConnectorScanRange range = source.next();
+                                splits.add(toSplit(range, splitFactory));
+                                // Including the crossing split lets even oversized metadata make progress.
+                                retainedBytes = Math.min(MAX_STAGED_SPLIT_BYTES, retainedBytes
+                                        + Math.min(MAX_STAGED_SPLIT_BYTES, range.estimatedRetainedSizeInBytes()));
                                 continue;
                             }
                             closeSource();
@@ -2567,7 +2574,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 return readMetadata(() -> onPluginClassLoader(scanProvider, () -> {
                     blocked = null;
                     List<Split> splits = new ArrayList<>(splitAssignment.getSplitBatchSize());
+                    long retainedBytes = 0;
                     while (splits.size() < splitAssignment.getSplitBatchSize()
+                            && retainedBytes < MAX_STAGED_SPLIT_BYTES
                             && splitAssignment.needMoreSplit()) {
                         CompletableFuture<Void> dependency = source.isBlocked();
                         if (dependency != null) {
@@ -2578,7 +2587,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                             dependency.join();
                         }
                         if (source.hasNext()) {
-                            splits.add(toSplit(source.next(), splitFactory));
+                            ConnectorScanRange range = source.next();
+                            splits.add(toSplit(range, splitFactory));
+                            // Including the crossing split lets even oversized metadata make progress.
+                            retainedBytes = Math.min(MAX_STAGED_SPLIT_BYTES, retainedBytes
+                                    + Math.min(MAX_STAGED_SPLIT_BYTES, range.estimatedRetainedSizeInBytes()));
                             continue;
                         }
                         blocked = source.isBlocked();
@@ -2630,9 +2643,15 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                                 buildSplitSourceDemandCallback(scanProvider, source));
                     }
                     List<Split> splits = new ArrayList<>(splitAssignment.getSplitBatchSize());
+                    long retainedBytes = 0;
                     while (splits.size() < splitAssignment.getSplitBatchSize()
+                            && retainedBytes < MAX_STAGED_SPLIT_BYTES
                             && splitAssignment.needMoreSplit() && source.hasNext()) {
-                        splits.add(toSplit(source.next(), splitFactory));
+                        ConnectorScanRange range = source.next();
+                        splits.add(toSplit(range, splitFactory));
+                        // Including the crossing split lets even oversized metadata make progress.
+                        retainedBytes = Math.min(MAX_STAGED_SPLIT_BYTES, retainedBytes
+                                + Math.min(MAX_STAGED_SPLIT_BYTES, range.estimatedRetainedSizeInBytes()));
                     }
                     generatedSplits.setValue(generatedSplits.getValue() + splits.size());
                     return splits;

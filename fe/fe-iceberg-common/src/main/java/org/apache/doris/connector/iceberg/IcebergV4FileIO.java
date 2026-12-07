@@ -262,11 +262,16 @@ public final class IcebergV4FileIO implements FileIO {
         String path = file.location();
         String relative = hasBase() || isAbsolute(path) ? resolve(tableLocation, path) : null;
         MetadataHeader header = null;
-        RuntimeIOException nonAvroCandidate = null;
+        RuntimeException nonAvroCandidate = null;
         try {
+            if (path.startsWith("/") && relative != null && file.encryptionKeyID() != null) {
+                checkEncryptedManifestHeader(relative);
+            }
             header = relative == null ? null : existingAvroHeader(file, relative);
-        } catch (RuntimeIOException failure) {
-            if (!path.startsWith("/") || !(failure.getCause() instanceof InvalidAvroMagicException)) {
+        } catch (RuntimeException failure) {
+            if (!path.startsWith("/") || !(failure instanceof MetadataFormatMismatch
+                    || (failure instanceof RuntimeIOException
+                    && failure.getCause() instanceof InvalidAvroMagicException))) {
                 throw failure;
             }
             nonAvroCandidate = failure;
@@ -290,6 +295,36 @@ public final class IcebergV4FileIO implements FileIO {
             throw nonAvroCandidate;
         }
         throw new NotFoundException("Cannot find manifest list for snapshot %s: %s", snapshotId, path);
+    }
+
+    private void checkEncryptedManifestHeader(String location) {
+        InputFile raw = delegate.newInputFile(location);
+        if (!raw.exists()) {
+            return;
+        }
+        // Namespace collisions can fail in AGS1 before Avro opens. Inspect only the public header;
+        // valid AGS1 followed by truncation or a bad tag must still fail rather than probe another file.
+        if (raw.getLength() < 8) {
+            throw new MetadataFormatMismatch();
+        }
+        try (org.apache.iceberg.io.SeekableInputStream input = raw.newStream()) {
+            byte[] header = input.readNBytes(8);
+            if (header.length != 8) {
+                throw new IOException("Cannot read encrypted manifest header");
+            }
+            if (header[0] != 'A' || header[1] != 'G' || header[2] != 'S' || header[3] != '1'
+                    || header[4] != 0 || header[5] != 0 || header[6] != 16 || header[7] != 0) {
+                throw new MetadataFormatMismatch();
+            }
+        } catch (IOException failure) {
+            throw new RuntimeIOException(failure, "Cannot read encrypted manifest header");
+        }
+    }
+
+    private static final class MetadataFormatMismatch extends IllegalArgumentException {
+        private MetadataFormatMismatch() {
+            super("Encrypted manifest candidate has an incompatible stream header");
+        }
     }
 
     private String metadataLocation(ManifestFile file) {

@@ -151,6 +151,27 @@ final class EncryptedManifestFixture implements TableOperations, AutoCloseable {
         return queryTable(json -> json.replace(absolute, relative));
     }
 
+    Table rootedLegacyManifestList(byte[] relativeBytes, boolean matchingSnapshot) throws IOException {
+        String original = metadata.currentSnapshot().manifestListLocation();
+        String rooted = "/metadata/legacy-" + UUID.randomUUID() + ".avro";
+        try (InputStream input = raw.newInputFile(original).newStream();
+                OutputStream output = raw.newOutputFile(rooted).create()) {
+            input.transferTo(output);
+        }
+        try (OutputStream output = raw.newOutputFile(metadata.location() + "/" + rooted).create()) {
+            output.write(relativeBytes);
+        }
+        TableMetadata upgraded = metadata.upgradeToFormatVersion(4);
+        return queryTable(ignored -> {
+            String json = TableMetadataParser.toJson(upgraded).replace(original, rooted);
+            if (!matchingSnapshot) {
+                json = json.replace(Long.toString(metadata.currentSnapshot().snapshotId()),
+                        Long.toString(metadata.currentSnapshot().snapshotId() + 1));
+            }
+            return json;
+        });
+    }
+
     Table importedTable(Table table) {
         // These descriptor tests import legacy files without rewriting their bytes. The SDK supplies
         // the V3 metadata and Standard manager; encrypted-manifest authorization is tested separately.

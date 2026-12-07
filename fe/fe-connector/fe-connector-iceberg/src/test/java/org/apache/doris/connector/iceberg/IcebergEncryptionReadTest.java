@@ -143,6 +143,42 @@ public class IcebergEncryptionReadTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"hms", "rest"})
+    public void encryptedRootedLegacyListRejectsOnlyDefinitiveRelativeFormatMismatches(String flavor) throws Exception {
+        for (byte[] shadow : new byte[][] {new byte[] {0}, new byte[8],
+                new byte[] {'A', 'G', 'S', '1', 1, 0, 0, 0}}) {
+            try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+                Table table = fixture.rootedLegacyManifestList(shadow, true);
+                IcebergScanPlanProvider provider = new IcebergScanPlanProvider(properties(flavor),
+                        ops(table), context(Map.of("enable_encryption_read", "true"), true));
+                Assertions.assertEquals(1, provider.planScan(null, request(HANDLE, false)).size());
+                try (ConnectorSplitSource source = provider.streamSplits(null, request(HANDLE, false))) {
+                    Assertions.assertTrue(source.hasNext());
+                    source.next();
+                    Assertions.assertFalse(source.hasNext());
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hms", "rest"})
+    public void rootedLegacyFallbackCannotHideEncryptedBodyOrSnapshotFailures(String flavor) throws Exception {
+        byte[] truncated = new byte[] {'A', 'G', 'S', '1', 0, 0, 16, 0, 0};
+        byte[] unauthenticated = new byte[36];
+        System.arraycopy(truncated, 0, unauthenticated, 0, 8);
+        for (byte[] shadow : new byte[][] {truncated, unauthenticated, new byte[] {0}}) {
+            try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+                Table table = fixture.rootedLegacyManifestList(shadow, shadow.length != 1);
+                IcebergScanPlanProvider provider = new IcebergScanPlanProvider(properties(flavor),
+                        ops(table), context(Map.of("enable_encryption_read", "true"), true));
+                Assertions.assertThrows(RuntimeException.class,
+                        () -> provider.planScan(null, request(HANDLE, false)));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hms", "rest"})
     public void encryptedMetadataRequiresPhysicalCountPlanningAndSanitizedJniSplits(String flavor) {
         try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
             IcebergScanPlanProvider provider = new IcebergScanPlanProvider(properties(flavor),

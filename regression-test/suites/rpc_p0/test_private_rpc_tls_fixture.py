@@ -54,6 +54,27 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "requires local FE and BE packages"):
             package_root(self.root)
 
+    def test_backend_registration_retries_a_mysql_timeout_until_ready(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=[
+                subprocess.TimeoutExpired("mysql", 10), subprocess.CompletedProcess("mysql", 0)]) as run:
+            with patch("private_rpc_tls_fixture.time.sleep"):
+                fixture.register_backends()
+        self.assertEqual(2, run.call_count)
+
+    def test_backend_registration_timeout_still_obeys_the_startup_deadline(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=subprocess.TimeoutExpired("mysql", 10)):
+            with patch("private_rpc_tls_fixture.time.monotonic", side_effect=[0, 121]):
+                with self.assertRaisesRegex(RuntimeError, "could not register its backend"):
+                    fixture.register_backends()
+
     def test_disposable_backends_keep_packaged_sanitizer_suppressions(self):
         package = self.package(self.root / "package")
         configuration = package / "be/conf"

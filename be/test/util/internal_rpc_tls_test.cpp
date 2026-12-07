@@ -819,7 +819,7 @@ TEST_F(InternalRpcTlsTest, FrontendCacheSeparatesIncarnationsAndPreservesLateRet
     Defer restore_dns {[&] { ExecEnv::GetInstance()->_dns_cache = previous_dns; }};
     for (bool tls : {false, true}) {
         SCOPED_TRACE(tls);
-        config::enable_tls = tls;
+        test::set_config(config::enable_tls, tls);
         auto processor =
                 std::make_shared<FrontendServiceProcessor>(std::make_shared<TlsSplitService>());
         ThriftServer server("private-tls-incarnation-test", processor, 0);
@@ -864,8 +864,9 @@ TEST_F(InternalRpcTlsTest, TimedOutSplitReplyCannotBecomeTheNextQueryBatch) {
     ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, nullptr), 0);
     Defer restore_signal {[&] { sigaction(SIGPIPE, &previous_pipe_action, nullptr); }};
     const auto previous_timeout = config::thrift_rpc_timeout_ms;
-    config::thrift_rpc_timeout_ms = 500;
-    Defer restore_timeout {[&] { config::thrift_rpc_timeout_ms = previous_timeout; }};
+    test::set_config(config::thrift_rpc_timeout_ms, 500);
+    Defer restore_timeout {
+            [&] { test::set_config(config::thrift_rpc_timeout_ms, previous_timeout); }};
     auto handler = std::make_shared<DelayedSplitService>();
     auto processor = std::make_shared<FrontendServiceProcessor>(handler);
     ThriftServer server("private-tls-late-split-test", processor, 0);

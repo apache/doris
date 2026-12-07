@@ -323,8 +323,20 @@ establish complete deployment interoperability.
 
 ## Opt-in native SQL integration
 
-Run the separate enabled suite against a cluster configured for the supported
-private transports and with `enable_encryption_read=true` in every FE's plugin:
+The enabled suites create their own isolated Linux FE/BE child with
+`withIcebergEncryptionCluster`. They require compatible local FE and native BE
+packages, including Java plugins, plus JDK 17, Python 3 and OpenSSL on the
+regression host. Build with `bash build.sh --fe --be` first. By default the helper
+looks for `output/fe` and `output/be` in the regression repository; it also accepts
+a root containing `fe` and `be` directly. Override the package location in the
+regression configuration with
+`icebergEncryptionPackageHome = "/path/to/doris-package"`.
+
+The fixture sets private mutual TLS and `enable_encryption_read=true` in the
+child, assigns isolated ports/metadata and stops it after the suite. Leave the
+runner's parent cluster at the default `enable_encryption_read=false`: default-off
+suites execute REST V3 plaintext seed writes, which an enabled parent rejects
+with `REST_ENCRYPTION_FENCE_UNAVAILABLE`. Run the enabled suite with:
 
 ```sh
 bash run-regression-test.sh --run -d external_table_p0/iceberg \
@@ -338,7 +350,7 @@ It covers both HMS and REST against the same physical fixtures, SDK/Spark
 historical results, independent data/delete keys, cache,
 batch and pruning toggles, physical COUNT, joins, native position deletes,
 multi-file/row-group scans and same-endpoint warm-cache KMS revocation/restoration.
-Run the default-off admission suites in a separate deployment phase. The mock KMS
+The default-off admission suites keep using the parent cluster. The mock KMS
 validates protocol/error propagation and does not establish live AWS IAM policy
 acceptance. The read switch remains off by default and grants no encrypted writes.
 
@@ -347,7 +359,7 @@ The separate `test_iceberg_encryption_native_read_guards` suite explicitly enabl
 `PhysicalSqlCache`, while warmed encrypted COUNT/SUM queries must still contact
 KMS after permission revocation and recover after restoration. It also checks
 rejected encrypted INSERT/OVERWRITE and a successful plaintext write. Run it with
-the same native-read fixture and deployment settings:
+the same local package and fixture prerequisites:
 
 ```sh
 bash run-regression-test.sh --run -d external_table_p0/iceberg \

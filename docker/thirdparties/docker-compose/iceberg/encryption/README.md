@@ -33,10 +33,25 @@ It checks ordinary V2 results and rejects encrypted V3 metadata or undeclared
 per-file keys before publishing native descriptors. Plain V2 position-delete
 metadata remains readable independently of encrypted data/equality files.
 
-`test_iceberg_encryption_native_read_integration` additionally requires
-`enableIcebergEncryptionNativeRead=true`, the plugin's deployment-level
-`enable_encryption_read=true`, and authenticated private RPC on capable FE/BE
-nodes. It runs both HMS and REST catalogs over the same physical fixtures and
+The enabled SQL suites launch their own isolated Linux FE/BE child through
+`withIcebergEncryptionCluster`. Build compatible local FE and native BE packages
+first (`bash build.sh --fe --be`), and make JDK 17, Python 3 and OpenSSL available
+on the regression host. The helper accepts either a repository containing
+`output/fe` and `output/be`, or a package root containing `fe` and `be`. It uses
+the regression repository by default; set the regression configuration property
+`icebergEncryptionPackageHome = "/path/to/doris-package"` to use another package.
+Packages must include the current native encryption capability and Java plugins.
+
+Set `enableIcebergTest=true` and `enableIcebergEncryptionNativeRead=true` in the
+regression configuration. The fixture configures mutual TLS and
+`enable_encryption_read=true` in the child, uses isolated ports and metadata,
+and stops the child afterward. Keep the regression runner's parent cluster at
+the default `enable_encryption_read=false`: the default-off suites deliberately
+perform REST V3 plaintext seed writes, which an enabled parent rejects with
+`REST_ENCRYPTION_FENCE_UNAVAILABLE`. No production credentials are required.
+
+`test_iceberg_encryption_native_read_integration` runs both HMS and REST catalogs
+over the same physical fixtures and
 compares SQL against SDK/Spark history and the eight delete-key modes,
 with cache, COUNT pushdown, batch planning and pruning toggles. Encrypted metadata
 tables are authenticated on FE and sent as bounded, detached row batches with
@@ -47,6 +62,13 @@ with `ENCRYPTION_PLAN_TOO_LARGE` before resolving more delete footers. Lazy
 responses target less than 8 MiB of serialized ranges, and backend queues target
 32 MiB of serialized ranges. A larger legal single range is sent alone; a range
 above 100 MiB minus a 64 KiB RPC-envelope reserve fails with `SCAN_RANGE_TOO_LARGE`.
+Producer batches also stop at 8 MiB of estimated connector metadata, including
+the split that crosses the threshold; one oversized split can still progress.
+Protected eager fragments stop serialization at 64 MiB with `FRAGMENT_TOO_LARGE`;
+use batch planning where supported or narrow the scan (native position-deletes
+remain synchronous). Authenticated Puffin blocks use an eight-entry, at most
+8 MiB plaintext LRU owned by the query's scan operator, keyed by storage and
+resolved encryption identity; another query or key must authenticate again.
 These budgets do not cap the total FE heap or upstream SDK manifest allocations.
 
 `GET /metadata/verify` counts all fifteen non-position-delete metadata table

@@ -1944,7 +1944,7 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
             auto deletion_vector = std::make_shared<DeletionVector>();
 
             DeletionVectorReader dv_reader(_runtime_state, _scanner_profile, *_scan_params, desc,
-                                           _io_ctx.get());
+                                           _io_ctx.get(), options.cache);
             create_status = dv_reader.open();
             if (!create_status.ok()) [[unlikely]] {
                 return nullptr;
