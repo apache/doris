@@ -26,6 +26,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.mtmv.BaseColInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
@@ -139,6 +140,10 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
             StmtExecutor internalExecutor = createInternalStmtExecutor(internalCtx, adapter);
             internalCtx.setExecutor(internalExecutor);
             executor.setCancelDelegate(internalExecutor::cancel);
+            Status cancelReason = executor.getPendingCancelReason();
+            if (cancelReason != null) {
+                throw new UserException(cancelReason.getErrorMsg());
+            }
             internalExecutor.executeInternalQueryAndSend(adapter, ctx.getResultSender());
             ctx.getState().setEof();
         } finally {

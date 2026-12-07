@@ -821,6 +821,52 @@ public class RefreshMTMVCommandTest {
         }
     }
 
+    @Test
+    public void testDryRunTimeoutDuringBuildQueryPlanAbortsBeforeExecution() throws Exception {
+        String sql = "REFRESH /*+ SET_VAR(query_timeout=1) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL WITH DRY RUN";
+        RefreshMTMVInfo info = extractRefreshInfo(sql);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+        Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+
+        ConnectContext callerCtx = new ConnectContext();
+        callerCtx.setCommand(MysqlCommand.COM_QUERY);
+        callerCtx.setStartTime();
+        callerCtx.getSessionVariable().setQueryTimeoutS(3600);
+        long startTime = callerCtx.getStartTime();
+        StmtExecutor outerExecutor = new StmtExecutor(callerCtx, sql);
+        callerCtx.setExecutor(outerExecutor);
+        callerCtx.setThreadLocalInfo();
+
+        IvmIncrRefreshManager manager = Mockito.mock(IvmIncrRefreshManager.class);
+        Mockito.when(manager.buildQueryPlan(mtmv)).thenAnswer(invocation -> {
+            // Simulate timeout firing after 2s (> hinted 1s) during buildQueryPlan before delegate installation.
+            callerCtx.checkTimeout(startTime + 2_000L);
+            return new IvmIncrRefreshManager().buildQueryPlan(mtmv);
+        });
+        StmtExecutor internalExecutor = Mockito.mock(StmtExecutor.class);
+        TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(info, manager, mtmv, internalExecutor);
+        try {
+            UserException ex = Assertions.assertThrows(UserException.class,
+                    () -> command.dryRunRefresh(callerCtx, outerExecutor));
+            Assertions.assertTrue(ex.getMessage().contains("timeout"), ex.getMessage());
+            ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+            Mockito.verify(internalExecutor, Mockito.times(1)).cancel(statusCaptor.capture());
+            Assertions.assertEquals(TStatusCode.TIMEOUT, statusCaptor.getValue().getErrorCode());
+            Mockito.verify(internalExecutor, Mockito.never())
+                    .executeInternalQueryAndSend(Mockito.any(), Mockito.any());
+            Assertions.assertNull(callerCtx.getStatementQueryTimeoutOverrideS());
+            Assertions.assertEquals(3600, callerCtx.getQueryTimeoutS());
+            Assertions.assertSame(callerCtx, ConnectContext.get());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
     private static class TestRefreshMTMVCommand extends RefreshMTMVCommand {
         private final IvmIncrRefreshManager manager;
         private final MTMV stubMtmv;
@@ -841,8 +887,13 @@ public class RefreshMTMVCommandTest {
         }
 
         TestRefreshMTMVCommand(RefreshMTMVInfo info, MTMV stubMtmv, StmtExecutor stubInternalExecutor) {
+            this(info, new IvmIncrRefreshManager(), stubMtmv, stubInternalExecutor);
+        }
+
+        TestRefreshMTMVCommand(RefreshMTMVInfo info, IvmIncrRefreshManager manager,
+                MTMV stubMtmv, StmtExecutor stubInternalExecutor) {
             super(info, false, true, Optional.empty());
-            this.manager = new IvmIncrRefreshManager();
+            this.manager = manager;
             this.stubMtmv = stubMtmv;
             this.stubInternalExecutor = stubInternalExecutor;
         }

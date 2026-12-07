@@ -16,6 +16,8 @@
 // under the License.
 
 suite("test_refresh_mtmv_hint") {
+    sql "SET enable_materialized_view_rewrite = false"
+    sql "SET enable_dml_materialized_view_rewrite = false"
     sql "DROP MATERIALIZED VIEW IF EXISTS test_refresh_mtmv_hint_mv_complete"
     sql "DROP MATERIALIZED VIEW IF EXISTS test_refresh_mtmv_hint_mv_ivm"
     sql "DROP MATERIALIZED VIEW IF EXISTS test_refresh_mtmv_hint_mv_tz"
