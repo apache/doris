@@ -2137,12 +2137,16 @@ TEST(VariantBatchBuilderTest, FailedSealLeavesTheBatchTerminal) {
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
                                                     "VariantBatchBuilderFailedSeal");
     auto scoped_tracker = SwitchThreadMemTrackerLimiter(tracker);
-    VariantBatchBuilder builder;
-    {
-        auto row = builder.begin_row();
-        row.add_int(1);
+    const auto append_input = [](VariantBatchBuilder& batch) {
+        auto row = batch.begin_row();
+        auto object = row.start_object();
+        object.add_key(string_ref("retry_key"));
+        row.add_int(42);
+        object.finish();
         row.finish();
-    }
+    };
+    VariantBatchBuilder builder;
+    append_input(builder);
 
     tracker->set_limit(1);
     ++enable_thread_catch_bad_alloc;
@@ -2157,6 +2161,15 @@ TEST(VariantBatchBuilderTest, FailedSealLeavesTheBatchTerminal) {
     // retried or extended with another row.
     EXPECT_THROW(builder.begin_row(), Exception);
     EXPECT_THROW(builder.finish_batch(), Exception);
+
+    // Retry the input in a fresh batch after lifting the allocation limit.
+    VariantBatchBuilder retry;
+    append_input(retry);
+    VariantBatchBuilder block = retry.finish_batch();
+    ASSERT_EQ(block.num_rows(), 1);
+    ASSERT_EQ(block.metadata_ref().dict_size(), 1);
+    EXPECT_EQ(block.metadata_ref().key_at(0), string_ref("retry_key"));
+    EXPECT_EQ(required_field(block.value_at(0), "retry_key").get_int(), 42);
 }
 
 TEST(VariantBatchBuilderTest, BatchLifetimeAllocationsAreMemTrackerVisible) {
