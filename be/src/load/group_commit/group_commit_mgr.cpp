@@ -17,6 +17,7 @@
 
 #include "load/group_commit/group_commit_mgr.h"
 
+#include <bvar/bvar.h>
 #include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
@@ -44,6 +45,10 @@
 namespace doris {
 
 bvar::Adder<uint64_t> group_commit_block_by_memory_counter("group_commit_block_by_memory_counter");
+
+static bvar::Adder<uint64_t> wal_sync_acked_loads("group_commit_wal_sync_acked_loads_total");
+static bvar::Adder<uint64_t> wal_sync_successes("group_commit_wal_sync_success_total");
+static bvar::LatencyRecorder wal_sync_duration_us("group_commit_wal_sync_duration_us");
 
 std::string LoadBlockQueue::_get_load_ids() {
     std::stringstream ss;
@@ -254,15 +259,20 @@ void LoadBlockQueue::_run_wal_sync() {
         const size_t target = _wal_appended_offset;
         lock.unlock();
         Status st;
+        const int64_t start_us = MonotonicMicros();
         ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = _v_wal_writer->sync(), st);
+        wal_sync_duration_us << (MonotonicMicros() - start_us);
         lock.lock();
         if (!st.ok()) {
             _complete_wal_acks(st);
             _cancel_without_lock(st);
             break;
         }
+        wal_sync_successes << 1;
         _wal_synced_offset = target;
+        const size_t pending = _pending_wal_acks.size();
         _complete_wal_acks(st);
+        wal_sync_acked_loads << (pending - _pending_wal_acks.size());
     }
     _wal_sync_in_progress = false;
     _wal_sync_cv.notify_all();

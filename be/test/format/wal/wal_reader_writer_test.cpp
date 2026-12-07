@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+#include <bvar/variable.h>
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest.h>
 
@@ -165,6 +166,15 @@ protected:
 };
 
 TEST_P(WalGroupSyncTest, ConcurrentAsyncAcksShareWalSync) {
+    auto metric = [](const char* name) {
+        return std::stoull(bvar::Variable::describe_exposed(name));
+    };
+    constexpr auto acked = "group_commit_wal_sync_acked_loads_total";
+    constexpr auto successes = "group_commit_wal_sync_success_total";
+    constexpr auto samples = "group_commit_wal_sync_duration_us_count";
+    const auto initial_acks = metric(acked);
+    const auto initial_successes = metric(successes);
+    const auto initial_samples = metric(samples);
     std::string label = "wal_group_sync";
     auto queue = std::make_shared<LoadBlockQueue>(
             UniqueId(), label, 1, 0, 1, std::make_shared<std::atomic_size_t>(0), false, 60000, 1);
@@ -293,6 +303,9 @@ TEST_P(WalGroupSyncTest, ConcurrentAsyncAcksShareWalSync) {
         EXPECT_FALSE(read().ok());
     }
     mgr.stop();
+    EXPECT_EQ(initial_acks + (sync_fails ? 2 : 4), metric(acked));
+    EXPECT_EQ(initial_successes + (sync_fails ? 1 : 2), metric(successes));
+    EXPECT_EQ(initial_samples + 2, metric(samples));
     for (size_t i = 0; i < ids.size(); ++i) {
         EXPECT_TRUE(waiters[i]->finish_dep->ready());
         EXPECT_FALSE(queue->contain_load_id(ids[i]));
