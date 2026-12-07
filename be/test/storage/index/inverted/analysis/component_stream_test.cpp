@@ -459,6 +459,8 @@ TEST(ComponentStreamTest, WordDelimiterFilterReleasesItsParts) {
 }
 
 TEST(ComponentStreamTest, PinyinFilterReleasesItsCandidates) {
+    // The repeated row still grows the candidate list beyond the release assertion.
+    constexpr size_t kPinyinFilterLongRowBytes = 384 * 1024;
     DictPathScope dict_path;
     Components components;
     expect_text_stream_contract(
@@ -466,19 +468,21 @@ TEST(ComponentStreamTest, PinyinFilterReleasesItsCandidates) {
             contract_texts());
     auto stream = components.filter("pinyin", whole_value(components));
     auto& pinyin = as<PinyinFilter>(*stream);
-    expect_released_at_next_row(*stream, repeat_to("刘德华ab", kLongRowBytes), "short", true, [&] {
-        size_t bytes = pinyin.candidate_.capacity() * sizeof(TermItem) +
-                       pinyin.terms_filter_.bucket_count() * sizeof(void*) +
-                       pinyin.first_letters_.capacity() + pinyin.full_pinyin_letters_.capacity() +
-                       pinyin.current_source_.capacity() + pinyin.current_token_text_.capacity();
-        for (const TermItem& item : pinyin.candidate_) {
-            bytes += item.term.capacity();
-        }
-        for (const std::string& key : pinyin.terms_filter_) {
-            bytes += sizeof(std::string) + key.capacity();
-        }
-        return bytes + per_token_filter_bytes(pinyin);
-    });
+    expect_released_at_next_row(
+            *stream, repeat_to("刘德华ab", kPinyinFilterLongRowBytes), "short", true, [&] {
+                size_t bytes =
+                        pinyin.candidate_.capacity() * sizeof(TermItem) +
+                        pinyin.terms_filter_.bucket_count() * sizeof(void*) +
+                        pinyin.first_letters_.capacity() + pinyin.full_pinyin_letters_.capacity() +
+                        pinyin.current_source_.capacity() + pinyin.current_token_text_.capacity();
+                for (const TermItem& item : pinyin.candidate_) {
+                    bytes += item.term.capacity();
+                }
+                for (const std::string& key : pinyin.terms_filter_) {
+                    bytes += sizeof(std::string) + key.capacity();
+                }
+                return bytes + per_token_filter_bytes(pinyin);
+            });
 }
 
 TEST(ComponentStreamTest, EmptyTokenFilterIsItsInput) {
