@@ -30,7 +30,9 @@ import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
 import org.apache.doris.job.extensions.insert.streaming.StreamingJobProperties;
 import org.apache.doris.job.util.StreamingJobUtils;
 import org.apache.doris.nereids.DorisLexer;
+import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
+import org.apache.doris.nereids.parser.LogicalPlanBuilder;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
@@ -43,9 +45,13 @@ import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.tablefunction.CdcStreamTableValuedFunction;
 
 import com.google.common.base.Preconditions;
+import org.antlr.v4.runtime.CommonTokenStream;
+import org.antlr.v4.runtime.Token;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -300,9 +306,9 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
      * and keep the query outside TVF properties unchanged.
      */
     private void checkUnmodifiableProperties(String originExecuteSql, long sqlMode) throws AnalysisException {
-        Pair<String, UnboundTVFRelation> origin = SqlModeHelper.withSqlMode(sqlMode,
+        Pair<List<Pair<Integer, String>>, UnboundTVFRelation> origin = SqlModeHelper.withSqlMode(sqlMode,
                 () -> getQueryAndTvf(originExecuteSql));
-        Pair<String, UnboundTVFRelation> input = SqlModeHelper.withSqlMode(sqlMode,
+        Pair<List<Pair<Integer, String>>, UnboundTVFRelation> input = SqlModeHelper.withSqlMode(sqlMode,
                 () -> getQueryAndTvf(sql));
         Preconditions.checkArgument(origin.first.equals(input.first),
                 "The query outside TVF properties cannot be modified in ALTER JOB");
@@ -345,24 +351,39 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         }
     }
 
-    private Pair<String, UnboundTVFRelation> getQueryAndTvf(String sql) {
-        Map<Pair<Integer, Integer>, String> propertyRanges = new HashMap<>();
-        LogicalPlan plan = new NereidsParser().parseForEncryption(sql, propertyRanges);
+    private Pair<List<Pair<Integer, String>>, UnboundTVFRelation> getQueryAndTvf(String sql) {
+        DorisLexer lexer = (DorisLexer) NereidsParser.scan(sql);
+        lexer.isNoBackslashEscapes = SqlModeHelper.hasNoBackSlashEscapes();
+        CommonTokenStream tokens = new CommonTokenStream(lexer);
+        tokens.fill();
+        Map<UnboundTVFRelation, Pair<Integer, Integer>> propertyRanges = new IdentityHashMap<>();
+        LogicalPlanBuilder builder = new LogicalPlanBuilder(Collections.emptyMap()) {
+            @Override
+            public LogicalPlan visitTableValuedFunction(DorisParser.TableValuedFunctionContext ctx) {
+                LogicalPlan relation = super.visitTableValuedFunction(ctx);
+                UnboundTVFRelation tvf = relation.<UnboundTVFRelation>collectToList(
+                        UnboundTVFRelation.class::isInstance).get(0);
+                propertyRanges.put(tvf, Pair.of(ctx.LEFT_PAREN().getSymbol().getTokenIndex(),
+                        ctx.RIGHT_PAREN().getSymbol().getTokenIndex()));
+                return relation;
+            }
+        };
+        LogicalPlan plan = (LogicalPlan) builder.visit(NereidsParser.toAst(tokens, DorisParser::singleStatement));
         Preconditions.checkArgument(plan instanceof InsertIntoTableCommand,
                 "Streaming jobs only support INSERT statements");
         List<UnboundTVFRelation> relations = ((InsertIntoTableCommand) plan).getAllTVFRelation();
-        Preconditions.checkArgument(relations.size() == 1 && propertyRanges.size() == 1,
-                "Only support one source in insert streaming job");
-        Pair<Integer, Integer> range = propertyRanges.keySet().iterator().next();
-        // parseForEncryption returns inclusive UTF-16 offsets for property replacement.
-        DorisLexer lexer = (DorisLexer) NereidsParser.scan(sql.substring(range.first, range.second + 1));
-        lexer.isNoBackslashEscapes = SqlModeHelper.hasNoBackSlashEscapes();
-        // Hints affect the query even when written inside the TVF property list.
-        String hints = lexer.getAllTokens().stream()
-                .filter(token -> token.getType() == DorisLexer.BRACKETED_COMMENT && token.getText().startsWith("/*+"))
-                .map(token -> token.getText()).collect(Collectors.joining(" "));
-        String query = new StringBuilder(sql).replace(range.first, range.second + 1, hints).toString();
-        return Pair.of(NereidsParser.removeCommentAndTrimBlank(query), relations.get(0));
+        Preconditions.checkArgument(relations.size() == 1, "Only support one source in insert streaming job");
+        Pair<Integer, Integer> range = propertyRanges.get(relations.get(0));
+        // Keep hints everywhere; only the main source's property tokens may change.
+        List<Pair<Integer, String>> query = tokens.getTokens().stream()
+                .filter(token -> token.getType() != Token.EOF)
+                .filter(token -> token.getChannel() == Token.DEFAULT_CHANNEL
+                        || token.getType() == DorisLexer.BRACKETED_COMMENT && token.getText().startsWith("/*+"))
+                .filter(token -> token.getTokenIndex() <= range.first || token.getTokenIndex() >= range.second
+                        || token.getType() == DorisLexer.BRACKETED_COMMENT)
+                .map(token -> Pair.of(token.getType(), token.getText()))
+                .collect(Collectors.toList());
+        return Pair.of(query, relations.get(0));
     }
 
     private boolean isPropertiesModified(Map<String, String> originProps, Map<String, String> modifiedProps) {

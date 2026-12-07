@@ -185,6 +185,30 @@ public class AlterJobCommandTest extends TestWithFeService {
         assertAlter(original, changed, "alter_job_editor", Collections.emptySet(), null);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"numbers('number'='1')", SOURCE})
+    public void testAlterOnlyExcludesMainSourceProperties(String subquerySource) throws Exception {
+        String prefix = "INSERT INTO target SELECT (SELECT count(*) FROM " + subquerySource + ") FROM ";
+        String original = prefix + SOURCE + " s";
+        String rotated = SOURCE.replace("'s3.secret_key'='test'", "'s3.secret_key'='rotated'");
+        assertAlter(original, prefix + rotated + " s", "alter_job_editor", Collections.emptySet(), null);
+
+        String changedSubquery = subquerySource.replace("'number'='1'", "'number'='2'")
+                .replace("'s3.secret_key'='test'", "'s3.secret_key'='rotated'");
+        assertAlter(original, prefix.replace(subquerySource, changedSubquery) + SOURCE + " s",
+                "alter_job_editor", Collections.emptySet(), QUERY_ERROR);
+    }
+
+    @Test
+    public void testAlterPreservesHintsAroundUnicodeProperties() throws Exception {
+        String original = ORIGINAL.replace("S3(", "S3(/* 😀 */ /*+ PREAGGOPEN */ ")
+                .replace("'s3.secret_key'='test'", "'s3.secret_key'='test😀' /*+ SET_VAR(query_timeout=10) */");
+        String rotated = original.replace("'s3.secret_key'='test😀'", "'s3.secret_key'='rotated😀'");
+        assertAlter(original, rotated, "alter_job_editor", Collections.emptySet(), null);
+        assertAlter(original, rotated.replace("query_timeout=10", "query_timeout=20"),
+                "alter_job_editor", Collections.emptySet(), QUERY_ERROR);
+    }
+
     @Test
     public void testAlterAcceptsWhitespaceAndComments() throws Exception {
         String changed = ORIGINAL.replace("INSERT INTO", "INSERT /* ordinary comment */ INTO")
