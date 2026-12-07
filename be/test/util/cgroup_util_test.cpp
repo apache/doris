@@ -87,6 +87,16 @@ TEST_F(CGroupUtilTest, memlimit) {
     }
 }
 
+TEST_F(CGroupUtilTest, cgroup_v2_namespace_root) {
+    std::ifstream file("/proc/self/cgroup");
+    std::string membership;
+    std::getline(file, membership);
+    if (!CGroupUtil::cgroupsv2_enable() || membership != "0::/") {
+        GTEST_SKIP() << "requires a cgroup v2 namespace rooted at the process cgroup";
+    }
+    EXPECT_EQ(".", CGroupUtil::cgroupv2_of_process());
+}
+
 TEST_F(CGroupUtilTest, readcpu) {
     std::string dir_path = GetCurrentRunningDir();
 

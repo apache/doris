@@ -70,7 +70,9 @@ suite("test_s3_rate_limiter_cgroup_cpu_resize", "docker") {
             logger.info("BE container cpu.max: ${cpuMax}")
             def fields = cpuMax.split(/\s+/)
             assertEquals(2, fields.size(), "invalid cpu.max content: ${cpuMax}")
-            assertFalse(fields[0] == "max", "cpu.max is unlimited: ${cpuMax}")
+            if (fields[0] == "max") {
+                return null
+            }
 
             long quota = fields[0].toLong()
             long period = fields[1].toLong()
@@ -110,7 +112,8 @@ suite("test_s3_rate_limiter_cgroup_cpu_resize", "docker") {
         // Ensure the daemon's first 10-second refresh has initialized the manager before
         // changing the cgroup quota, so both updates exercise an in-place limiter rebuild.
         sleep(12000)
-        updateCpuQuotaAndWaitForLimiter(1)
-        updateCpuQuotaAndWaitForLimiter(2)
+        // A refresh only logs a reset when the effective limit changes.
+        def quotas = readCpuQuotaCores() == 1 ? [2, 1] : [1, 2]
+        quotas.each { updateCpuQuotaAndWaitForLimiter(it) }
     }
 }
