@@ -112,7 +112,7 @@ suite("test_overlapping_segments_merge", "nonConcurrent") {
     // only then does the rowset reader merge segments.
     for (def tbl : tables) {
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
-        def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+        def (code, out, err) = curl("GET", tablets[0].MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
         assertEquals(0, code)
         def jsonMeta = parseJson(out.trim())
         def hasMergeLayout = jsonMeta.rs_metas.any { meta ->
@@ -157,7 +157,7 @@ suite("test_overlapping_segments_merge", "nonConcurrent") {
     for (def tbl : tables) {
         trigger_and_wait_compaction(tbl, "full")
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
-        def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+        def (code, out, err) = curl("GET", tablets[0].MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
         assertEquals(0, code)
         def rsMetas = parseJson(out.trim()).rs_metas
         assertEquals(1, rsMetas.size(), "expected the full compaction to leave one rowset in ${tbl}")
