@@ -184,6 +184,46 @@ suite("correlated_in_scalar_aggregate") {
             (SELECT count(*) FROM cisa_i i WHERE i.k < o.k + 4)
         FROM cisa_o o ORDER BY o.k
     """
+    // Each layer uses the preceding scalar's result as its correlation key.
+    def dependentSql = "SELECT k, k AS c FROM cisa_o"
+    for (int layer = 0; layer < 4; layer++) {
+        dependentSql = """SELECT o.k, (SELECT count(*) FROM cisa_i i WHERE i.k < o.c + 1) AS c
+            FROM (${dependentSql}) o"""
+    }
+    order_qt_dependent_scalar_counts """${dependentSql} ORDER BY k"""
+    // The internal shared input is required even when user CTE materialization is disabled.
+    sql "SET enable_cte_materialize = false"
+    order_qt_dependent_scalar_counts_no_user_cte """${dependentSql} ORDER BY k"""
+    sql "SET enable_cte_materialize = true"
+    order_qt_scalar_global_computed_domain """
+        SELECT o.k, (SELECT max(z) FROM (SELECT i.g + 1 AS z FROM cisa_i i
+            WHERE i.k = o.k) p) AS c FROM cisa_o o ORDER BY o.k
+    """
+    order_qt_exists_nested_cte_keys """
+        SELECT o.k FROM (WITH x AS (SELECT k FROM cisa_o) SELECT k FROM x) o
+        WHERE EXISTS (SELECT count(*) FROM cisa_i i WHERE i.k = o.k HAVING count(*) = 0)
+        ORDER BY o.k
+    """
+    explain {
+        sql """WITH x AS (SELECT a.k FROM cisa_o a INNER JOIN [shuffle[skew(a.k(null))]] cisa_i b
+            ON a.k = b.k) SELECT k FROM x"""
+        contains "Used: [shuffle]_1"
+        notContains "UnUsed: [shuffle]_1"
+        notContains "shuffle_skew"
+    }
+    test {
+        sql """SELECT t.k FROM (SELECT group_concat(cast(k AS string)) AS k FROM cisa_o) t
+            WHERE EXISTS (SELECT count(*) FROM cisa_i i WHERE cast(i.k AS string) = t.k
+                AND i.g = -1 HAVING count(*) = 0)"""
+        exception "Unsupported correlated subquery with grouping and/or aggregation"
+    }
+    test {
+        sql """SELECT o.k, o.k IN (SELECT count(*) FROM cisa_i i WHERE i.k = o.k
+                GROUP BY i.g HAVING count(*) + random() > 1.5)
+            FROM (SELECT k FROM cisa_o UNION ALL SELECT k FROM cisa_o) o"""
+        exception "Unsupported correlated subquery with grouping and/or aggregation"
+    }
+
     order_qt_scalar_lt_sum """
         SELECT o.k, (SELECT sum(i.g) FROM cisa_i i WHERE i.k < o.k) AS s FROM cisa_o o ORDER BY o.k
     """

@@ -560,6 +560,14 @@ public class AnalyzeSubQueryTest extends TestWithFeService implements MemoPatter
     }
 
     @Test
+    public void testGlobalScalarComputedProjectionBelowAggregationIsAccepted() {
+        PlanChecker.from(connectContext).analyze(
+                "SELECT T1.id, (SELECT max(z) FROM"
+                        + " (SELECT T2.score + 1 AS z FROM T2 WHERE T2.id = T1.id) p)"
+                        + " FROM T1");
+    }
+
+    @Test
     public void testScalarComputedProjectionBelowDomainAggregationIsRejected() {
         String sql = "SELECT T1.id, (SELECT count(z) FROM"
                 + " (SELECT T2.id, T2.score + 1 z FROM T2 WHERE T2.id = T1.id) p"

@@ -854,6 +854,11 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
             // aggregation are dropped by the rewrite of the aggregating subqueries
             return false;
         }
+        if (isScalar && ScalarSubquery.findTopLevelScalarAgg(plan, correlatedSlots) == path.get(innermostAggregation)) {
+            // A global scalar aggregate needs no cardinality wrapper. The existing
+            // PullUpCorrelatedFilterUnderApplyAggregateProject preserves its computed columns.
+            return false;
+        }
         for (int i = innermostAggregation + 1; i < path.size(); ++i) {
             if (!(path.get(i) instanceof LogicalProject)) {
                 continue;

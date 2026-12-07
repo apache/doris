@@ -136,6 +136,32 @@
 2	2	2	2	3
 7	3	3	3	3
 
+-- !dependent_scalar_counts --
+\N	0
+-1	0
+1	1
+2	2
+7	2
+
+-- !dependent_scalar_counts_no_user_cte --
+\N	0
+-1	0
+1	1
+2	2
+7	2
+
+-- !scalar_global_computed_domain --
+\N	\N
+-1	\N
+1	11
+2	11
+7	\N
+
+-- !exists_nested_cte_keys --
+\N
+-1
+7
+
 -- !scalar_lt_sum --
 \N	\N
 -1	\N

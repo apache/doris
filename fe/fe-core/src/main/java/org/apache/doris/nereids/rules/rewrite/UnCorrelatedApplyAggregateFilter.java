@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.rules.Rule;
@@ -43,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctio
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.GroupConcat;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MaxBy;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
@@ -50,6 +52,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.MinBy;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NotNullableAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NullIgnoringAggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.window.CumeDist;
 import org.apache.doris.nereids.trees.expressions.functions.window.DenseRank;
@@ -71,6 +74,9 @@ import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
@@ -330,7 +336,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
                 logicalApply(any(), subTree(LogicalAggregate.class, LogicalProject.class, LogicalFilter.class))
                         .when(LogicalApply::isCorrelated)
                         .when(apply -> locateAggregate(apply).isPresent())
-                        .then(UnCorrelatedApplyAggregateFilter::pullUpCorrelatedFilter)
+                        .thenApply(ctx -> pullUpCorrelatedFilter(ctx.root, ctx.statementContext))
                         .toRule(RuleType.UN_CORRELATED_APPLY_AGGREGATE_FILTER));
     }
 
@@ -635,7 +641,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      * aggregation is built on the outer side, because the HAVING clause references the outer row
      * and decides on the row which the aggregation returns for an empty correlated domain as well.
      */
-    private static Plan pullUpCorrelatedFilter(LogicalApply<?, ?> apply) {
+    private static Plan pullUpCorrelatedFilter(LogicalApply<?, ?> apply, StatementContext statementContext) {
         // the correlated predicates of the HAVING clause (the filter below the apply) may already have
         // been pulled into the apply, and projections which only expose the output of the aggregates
         // may sit between the apply and the aggregates. Walk down to the aggregation of the subquery
@@ -660,9 +666,22 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         CorrelatedAggregatePredicates predicates =
                 CorrelatedAggregatePredicates.of(apply, correlatedPredicate,
                         aggregation.filtersAboveTheAggregation());
-        if (needCorrelatedAggregationOnOuter(apply, aggregation, correlatedPredicate, predicates)) {
+        boolean aggregateOnOuter = needCorrelatedAggregationOnOuter(apply, aggregation, correlatedPredicate,
+                predicates);
+        // Both strategies evaluate the subquery once per key, not once per outer row.
+        // On the inner-keyed equality path, any_value of the key itself is repeatable:
+        // every matching row has that same value.
+        Set<Expression> fixedValues = !aggregateOnOuter
+                && isEqualityBetweenTheOuterSideAndTheInnerSide(correlatedPredicate)
+                ? ImmutableSet.copyOf(Utils.getUnCorrelatedExprs(correlatedPredicate, apply.getCorrelationSlot()))
+                : ImmutableSet.of();
+        if (containsSensitiveSubqueryExpression(apply, predicates, fixedValues)) {
+            throw new AnalysisException("Unsupported correlated subquery with grouping and/or aggregation "
+                    + apply.right());
+        }
+        if (aggregateOnOuter) {
             Plan aggregatedOuter = pullUpCorrelatedPredicateByAggregatingOuter(
-                    apply, aggregation, unCorrelatedPredicate, predicates);
+                    apply, aggregation, unCorrelatedPredicate, predicates, statementContext);
             if (aggregatedOuter != null) {
                 return aggregatedOuter;
             }
@@ -1621,14 +1640,13 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      */
     private static Plan pullUpCorrelatedPredicateByAggregatingOuter(LogicalApply<?, ?> apply,
             TheAggregation aggregation, List<Expression> unCorrelatedPredicate,
-            CorrelatedAggregatePredicates predicates) {
+            CorrelatedAggregatePredicates predicates, StatementContext statementContext) {
         LogicalAggregate<?> agg = aggregation.domainAggregation();
         LogicalFilter<Plan> filter = aggregation.domainFilter();
         Set<Slot> correlationSlots = predicates.keySlots(apply.getCorrelationSlot());
         if (containsSensitiveExpression(apply.left(), correlationSlots)
                 || hasNonDeterministicRows(apply.left())
                 || containsNoneMovableFunction(apply.right())
-                || containsSensitiveSubqueryExpression(apply, predicates)
                 || referencesOuterSlot(apply.right(), ImmutableSet.copyOf(predicates.whereConjuncts),
                         apply.getCorrelationSlot())
                 || !predicates.isResolvable(apply, aggregation, filter)) {
@@ -1637,9 +1655,34 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
 
         // the domains of two outer rows are the same as soon as their correlation slots are equal,
         // so the correlation slots are the only outer information the aggregation needs
-        LogicalPlan outer = (LogicalPlan) apply.left();
+        // A nested WITH (including a shared input introduced by an earlier scalar) must
+        // remain in scope for both branches. Hoist anchors before copying only their consumers.
+        List<LogicalCTEProducer<Plan>> producers = new ArrayList<>();
+        LogicalPlan outer = (LogicalPlan) apply.left().accept(new PullUpCteAnchor(), producers);
         LogicalPlan keyInput = correlationKeyInput(outer, correlationSlots);
-        LogicalPlan outerCopy = LogicalPlanDeepCopier.INSTANCE.deepCopy(keyInput, new DeepCopierContext());
+        LogicalPlan outerCopy;
+        LogicalCTEProducer<Plan> sharedProducer = null;
+        if (keyInput.containsType(LogicalJoin.class)) {
+            // A dependent scalar needs the result of an earlier join. Copying that join
+            // doubles the preceding plan at each layer. Materialize the original input once
+            // and make both branches consumers instead. Independent scalars still copy only
+            // their pruned, inexpensive key input.
+            keyInput = outer;
+            LogicalPlan producerInput = LogicalPlanDeepCopier.INSTANCE.deepCopy(outer, new DeepCopierContext());
+            sharedProducer = new LogicalCTEProducer<>(statementContext.getNextCTEId(), producerInput);
+            LogicalCTEConsumer original = new LogicalCTEConsumer(statementContext.getNextRelationId(),
+                    sharedProducer.getCteId(), "", sharedProducer);
+            outerCopy = new LogicalCTEConsumer(statementContext.getNextRelationId(),
+                    sharedProducer.getCteId(), "", sharedProducer);
+            List<NamedExpression> originalOutputs = new ArrayList<>();
+            for (int i = 0; i < outer.getOutput().size(); i++) {
+                Slot output = outer.getOutput().get(i);
+                originalOutputs.add(new Alias(output.getExprId(), original.getOutput().get(i), output.getName()));
+            }
+            outer = new LogicalProject<>(originalOutputs, original);
+        } else {
+            outerCopy = LogicalPlanDeepCopier.INSTANCE.deepCopy(keyInput, new DeepCopierContext());
+        }
         List<Slot> keyInputOutput = keyInput.getOutput();
         List<Slot> outerCopyOutput = outerCopy.getOutput();
         Preconditions.checkState(keyInputOutput.size() == outerCopyOutput.size(),
@@ -1818,6 +1861,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
         for (Map.Entry<Expression, Expression> entry : slotToKey.entrySet()) {
             backConjuncts.add(new NullSafeEqual(entry.getKey(), entry.getValue()));
         }
+        Plan result;
         if (apply.isScalar()) {
             // A scalar subquery exposes the output of the aggregation of its correlated domain, and
             // its value is read from the first column of the right side (the keys are appended
@@ -1841,24 +1885,33 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
             //                   |     +-- t1
             //                   +-- Project([true as marker, t2.c1, t2.c2])
             //                         +-- t2
-            return new LogicalJoin<>(apply.isNeedAddSubOutputToProjects()
+            result = new LogicalJoin<>(apply.isNeedAddSubOutputToProjects()
                     ? JoinType.LEFT_OUTER_JOIN : JoinType.LEFT_SEMI_JOIN,
                     ExpressionUtils.EMPTY_CONDITION, backConjuncts, new DistributeHint(DistributeType.NONE),
                     apply.getMarkJoinSlotReference(), outer, newRight, null);
-        }
-        if (!apply.isExist()) {
+        } else if (!apply.isExist()) {
             // an IN/NOT IN subquery keeps its apply: the correlation filter pairs an outer row with
             // the aggregation of its own key (the aggregation of the domain of the outer row, the
             // empty domain included), and the rule which converts the IN into a join (InApplyToJoin)
             // compares the outer expression with the first column of the output of the aggregation
-            return new LogicalApply<>(apply.getCorrelationSlot(), apply.getSubqueryType(), apply.isNot(),
+            result = new LogicalApply<>(apply.getCorrelationSlot(), apply.getSubqueryType(), apply.isNot(),
                     apply.getCompareExpr(), apply.getTypeCoercionExpr(),
                     ExpressionUtils.optionalAnd(backConjuncts), apply.getMarkJoinSlotReference(),
                     apply.isNeedAddSubOutputToProjects(), apply.isMarkJoinSlotNotNull(), outer, newRight);
+        } else {
+            result = new LogicalJoin<>(apply.isNot() ? JoinType.LEFT_ANTI_JOIN : JoinType.LEFT_SEMI_JOIN,
+                    ExpressionUtils.EMPTY_CONDITION, backConjuncts, new DistributeHint(DistributeType.NONE),
+                    apply.getMarkJoinSlotReference(), outer, newRight, null);
         }
-        return new LogicalJoin<>(apply.isNot() ? JoinType.LEFT_ANTI_JOIN : JoinType.LEFT_SEMI_JOIN,
-                ExpressionUtils.EMPTY_CONDITION, backConjuncts, new DistributeHint(DistributeType.NONE),
-                apply.getMarkJoinSlotReference(), outer, newRight, null);
+        if (sharedProducer != null) {
+            statementContext.setCteProducer(sharedProducer.getCteId(), sharedProducer);
+            statementContext.addForceMaterializeCTE(sharedProducer.getCteId());
+            result = new LogicalCTEAnchor<>(sharedProducer.getCteId(), sharedProducer, result);
+        }
+        for (LogicalCTEProducer<Plan> producer : producers) {
+            result = new LogicalCTEAnchor<>(producer.getCteId(), producer, result);
+        }
+        return result;
     }
 
     /**
@@ -2424,10 +2477,15 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      * which only decorates an output that nothing reads is accepted.
      */
     private static boolean containsNonRepeatableExpression(Expression expression) {
-        // AIAgg can return different summaries for the same rows, without implementing
-        // VolatileExpression (its isDeterministic() is false).
-        return expression.anyMatch(node -> node instanceof AnyValue || node instanceof MinBy || node instanceof MaxBy
-                || node instanceof AIAgg
+        return containsNonRepeatableExpression(expression, ImmutableSet.of());
+    }
+
+    private static boolean containsNonRepeatableExpression(Expression expression, Set<Expression> fixedValues) {
+        // AI functions are nondeterministic without implementing VolatileExpression.
+        // GROUP_CONCAT may concatenate rows in different orders, including ties in ORDER BY.
+        return expression.anyMatch(node -> (node instanceof AnyValue && !fixedValues.contains(node.child(0)))
+                || node instanceof MinBy || node instanceof MaxBy
+                || node instanceof AIAgg || node instanceof AIFunction || node instanceof GroupConcat
                 || node instanceof WindowExpression
                         && assignsAValueOfItsOwnToTheTiedRows((WindowExpression) node));
     }
@@ -2504,7 +2562,7 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
      * wrapper rather than treating the synthetic any_value as non-repeatable by itself.
      */
     private static boolean containsSensitiveSubqueryExpression(LogicalApply<?, ?> apply,
-            CorrelatedAggregatePredicates predicates) {
+            CorrelatedAggregatePredicates predicates, Set<Expression> fixedValues) {
         for (Expression conjunct : predicates.havingPredicates()) {
             if (conjunct.containsType(NoneMovableFunction.class)) {
                 // the pulled predicates live on the apply instead of the plan of the subquery, whose
@@ -2517,11 +2575,10 @@ public class UnCorrelatedApplyAggregateFilter implements RewriteRuleFactory {
                 || exposesSensitiveValue(apply, volatileSlots)) {
             return true;
         }
-        Set<Slot> nonRepeatableSlots = collectSensitiveSlots(apply.right(),
-                UnCorrelatedApplyAggregateFilter::containsNonRepeatableExpression);
+        Predicate<Expression> isNonRepeatable = expression -> containsNonRepeatableExpression(expression, fixedValues);
+        Set<Slot> nonRepeatableSlots = collectSensitiveSlots(apply.right(), isNonRepeatable);
         return nonRepeatableSlots == null
-                || usesSensitive(predicates.havingPredicates(), nonRepeatableSlots,
-                        UnCorrelatedApplyAggregateFilter::containsNonRepeatableExpression)
+                || usesSensitive(predicates.havingPredicates(), nonRepeatableSlots, isNonRepeatable)
                 || exposesSensitiveValue(apply, nonRepeatableSlots);
     }
 

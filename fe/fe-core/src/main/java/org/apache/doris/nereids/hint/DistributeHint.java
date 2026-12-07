@@ -77,10 +77,13 @@ public class DistributeHint extends Hint {
         if (hintWhichWasCopied == null) {
             return;
         }
-        hintWhichWasCopied.setStatus(getStatus());
-        if (skewInfo != null && hintWhichWasCopied.getSkewInfo() != null) {
-            hintWhichWasCopied.setSkewInfo(hintWhichWasCopied.getSkewInfo()
-                    .withSuccessInSaltJoin(skewInfo.isSuccessInSkewRewrite()));
+        if (isSuccess()) {
+            hintWhichWasCopied.setStatus(HintStatus.SUCCESS);
+        }
+        // A physical shuffle can succeed without salting. A later unsalted copy must not
+        // erase salting success reported by a different copy.
+        if (skewInfo != null && skewInfo.isSuccessInSkewRewrite()) {
+            hintWhichWasCopied.setSkewInfo(hintWhichWasCopied.getSkewInfo().withSuccessInSaltJoin(true));
         }
         hintWhichWasCopied.reportTheRewritesToTheHintWhichWasCopied();
     }

@@ -24,6 +24,8 @@ import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.plugin.ConnectorWritePlanContext;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.hint.Hint;
+import org.apache.doris.nereids.hint.JoinSkewInfo;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.memo.GroupExpression;
@@ -44,6 +46,7 @@ import org.apache.doris.nereids.trees.expressions.WindowFrame.FrameUnitsType;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.window.RowNumber;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.AggPhase;
 import org.apache.doris.nereids.trees.plans.DistributeType;
@@ -270,6 +273,39 @@ class RequestPropertyDeriverTest {
                         ShuffleType.REQUIRE))
         ));
         Assertions.assertEquals(expected, actual);
+    }
+
+    @Test
+    void testCopiedShuffleHintReportsPhysicalSuccessWithoutSalting() {
+        SlotReference leftKey = new SlotReference("left", IntegerType.INSTANCE);
+        SlotReference rightKey = new SlotReference("right", IntegerType.INSTANCE);
+        GroupPlan leftPlan = new GroupPlan(new Group(GroupId.createGenerator().getNextId(),
+                new GroupExpression(new LogicalOneRowRelation(new RelationId(2), ImmutableList.of(leftKey)))
+                        .getPlan().getLogicalProperties()));
+        GroupPlan rightPlan = new GroupPlan(new Group(GroupId.createGenerator().getNextId(),
+                new GroupExpression(new LogicalOneRowRelation(new RelationId(3), ImmutableList.of(rightKey)))
+                        .getPlan().getLogicalProperties()));
+        DistributeHint statementHint = new DistributeHint(DistributeType.SHUFFLE_RIGHT,
+                new JoinSkewInfo(leftKey, ImmutableList.of(new NullLiteral(IntegerType.INSTANCE)), false));
+        DistributeHint copiedHint = new DistributeHint(DistributeType.SHUFFLE_RIGHT, statementHint.getSkewInfo());
+        copiedHint.setHintWhichWasCopied(statementHint);
+        PhysicalHashJoin<GroupPlan, GroupPlan> join = new PhysicalHashJoin<>(JoinType.INNER_JOIN,
+                ImmutableList.of(new EqualTo(leftKey, rightKey)), ExpressionUtils.EMPTY_CONDITION,
+                copiedHint, Optional.empty(), logicalProperties, leftPlan, rightPlan);
+        GroupExpression groupExpression = new GroupExpression(join, Lists.newArrayList(group, group));
+        new Group(null, groupExpression, null);
+
+        new RequestPropertyDeriver(null, jobContext).getRequestChildrenPropertyList(groupExpression);
+        Assertions.assertEquals(Hint.HintStatus.SUCCESS, statementHint.getStatus());
+        Assertions.assertFalse(statementHint.isSuccessInSkewRewrite());
+        Assertions.assertEquals("[shuffle]", statementHint.getExplainString());
+
+        // A different copy may have been salted; subsequent physical shuffle success must
+        // not reset the statement's successful salt status.
+        statementHint.setSkewInfo(statementHint.getSkewInfo().withSuccessInSaltJoin(true));
+        new RequestPropertyDeriver(null, jobContext).getRequestChildrenPropertyList(groupExpression);
+        Assertions.assertTrue(statementHint.isSuccessInSkewRewrite());
+        Assertions.assertFalse(copiedHint.isSuccessInSkewRewrite());
     }
 
     @Test

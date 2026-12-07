@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.catalog.Function.NullableMode;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.catalog.FunctionVolatility;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.trees.expressions.Add;
@@ -44,11 +45,13 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctio
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.GroupConcat;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MaxBy;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MinBy;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
 import org.apache.doris.nereids.trees.expressions.functions.agg.TopNArray;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIGenerate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -62,6 +65,9 @@ import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalApply;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
@@ -517,9 +523,12 @@ class UnCorrelatedApplyAggregateFilterTest {
 
     /** apply the rule which matches an apply on top of a filtered aggregation to the given plan */
     private static Plan applyTheRule(LogicalApply<?, ?> apply) {
-        ConnectContext connectContext = new ConnectContext();
+        return applyTheRule(apply, MemoTestUtils.createStatementContext(new ConnectContext(), ""));
+    }
+
+    private static Plan applyTheRule(LogicalApply<?, ?> apply, StatementContext statementContext) {
         Rule rule = new UnCorrelatedApplyAggregateFilter().buildRules().get(0);
-        List<Plan> transformed = rule.transform(apply, MemoTestUtils.createCascadesContext(connectContext, apply));
+        List<Plan> transformed = rule.transform(apply, MemoTestUtils.createCascadesContext(statementContext, apply));
         Assertions.assertEquals(1, transformed.size());
         return transformed.get(0);
     }
@@ -741,6 +750,31 @@ class UnCorrelatedApplyAggregateFilterTest {
     }
 
     @Test
+    public void testGroupConcatCorrelationKeyIsRejected() {
+        LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(0, "texts", 1);
+        Alias concat = new Alias(new GroupConcat(scan.getOutput().get(1)), "k");
+        Plan outer = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(concat), scan);
+        Assertions.assertThrows(AnalysisException.class,
+                () -> rewriteWithOuter(outer, ImmutableList.of(concat.toSlot())));
+    }
+
+    @Test
+    public void testProjectedAiInValueIsRejected() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "o", 1);
+        LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "i", 1);
+        Slot key = left.getOutput().get(0);
+        Plan where = new LogicalFilter<>(ImmutableSet.of(new LessThan(right.getOutput().get(0), key)), right);
+        Alias max = new Alias(new Max(right.getOutput().get(1)), "v");
+        Plan aggregate = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(max), where);
+        Alias ai = new Alias(new AIGenerate(new VarcharLiteral("resource"), max.toSlot()), "ai");
+        Plan project = new LogicalProject<>(ImmutableList.of(ai), aggregate);
+        LogicalApply<?, ?> apply = new LogicalApply<>(ImmutableList.of(key),
+                LogicalApply.SubQueryType.IN_SUBQUERY, false, Optional.of(left.getOutput().get(1)), Optional.empty(),
+                Optional.empty(), Optional.empty(), false, false, left, project);
+        Assertions.assertThrows(AnalysisException.class, () -> applyTheRule(apply));
+    }
+
+    @Test
     public void testAiAggregateCorrelationKeyIsRejected() {
         LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "texts", 1);
         Alias summary = new Alias(new AIAgg(new VarcharLiteral("resource"),
@@ -788,7 +822,8 @@ class UnCorrelatedApplyAggregateFilterTest {
 
     @Test
     public void testIndependentScalarSubqueriesHaveLinearScanCount() {
-        LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(0, "o", 1);
+        LogicalOlapScan scan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(),
+                PlanConstructor.newOlapTable(0, "o", 1), ImmutableList.of("db"));
         Slot key = scan.getOutput().get(0);
         Plan outer = scan;
         int scalarCount = 6;
@@ -807,28 +842,78 @@ class UnCorrelatedApplyAggregateFilterTest {
     }
 
     @Test
-    public void testKeyDependingOnEarlierScalarRetainsItsJoin() {
+    public void testDependentScalarSubqueriesHaveLinearScanCount() {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        StatementContext statementContext = MemoTestUtils.createStatementContext(context, "");
+        context.setThreadLocalInfo();
+        try {
+            // All source scans, deep copies and CTE consumers must allocate IDs from
+            // the same statement, just as they do during actual query planning.
+            Plan outer = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(),
+                    PlanConstructor.newOlapTable(0, "o", 1), ImmutableList.of("db"));
+            Slot key = outer.getOutput().get(0);
+            int depth = 20;
+            for (int i = 1; i <= depth; i++) {
+                Alias count = new Alias(new Count(), "dependent_count_" + i);
+                outer = rewriteScalarCount(outer, key, count, i, statementContext);
+                key = count.toSlot().withNullable(true);
+            }
+            // The first layer has three scans; every subsequent layer shares the prior
+            // result in a CTE and adds only its own inner scan.
+            Assertions.assertEquals(depth + 2, outer.collectToList(LogicalOlapScan.class::isInstance).size());
+            List<LogicalCTEProducer<?>> producers = outer.collectToList(LogicalCTEProducer.class::isInstance);
+            Assertions.assertEquals(depth - 1, producers.size());
+            for (LogicalCTEProducer<?> producer : producers) {
+                Assertions.assertTrue(statementContext.isForceMaterializeCTE(producer.getCteId()));
+            }
+            Assertions.assertEquals(depth - 1,
+                    producers.stream().map(LogicalCTEProducer::getCteId).distinct().count());
+            assertEveryProjectIsResolvable(outer);
+            assertJoinConditionsResolvable(outer);
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
+    public void testNestedCteAnchorIsHoistedBeforeCopyingKeys() {
+        StatementContext statementContext = MemoTestUtils.createStatementContext(new ConnectContext(), "");
         LogicalOlapScan scan = PlanConstructor.newLogicalOlapScan(0, "o", 1);
-        Slot key = scan.getOutput().get(0);
-        Alias first = new Alias(new Count(), "first_count");
-        Plan outer = rewriteScalarCount(scan, key, first, 1);
-        Slot dependentKey = first.toSlot().withNullable(true);
-        Plan rewritten = rewriteScalarCount(outer, dependentKey, new Alias(new Count(), "second_count"), 2);
-        // The second scalar needs the first scalar's output, so its key input must retain
-        // the earlier join (three scans in both copies plus the new inner scan).
-        Assertions.assertEquals(7, rewritten.collectToList(LogicalOlapScan.class::isInstance).size());
+        LogicalCTEProducer<Plan> producer = new LogicalCTEProducer<>(statementContext.getNextCTEId(), scan);
+        LogicalCTEConsumer consumer = new LogicalCTEConsumer(StatementScopeIdGenerator.newRelationId(),
+                producer.getCteId(), "cte", producer);
+        Plan anchor = new LogicalCTEAnchor<>(producer.getCteId(), producer, consumer);
+        Plan outer = new LogicalProject<>(ImmutableList.copyOf(consumer.getOutput()), anchor);
+        Plan rewritten = rewriteScalarCount(outer, consumer.getOutput().get(0),
+                new Alias(new Count(), "c"), 1, statementContext);
+        Assertions.assertInstanceOf(LogicalCTEAnchor.class, rewritten);
+        Assertions.assertEquals(1, rewritten.collectToList(LogicalCTEProducer.class::isInstance).size());
+        Assertions.assertEquals(2, rewritten.collectToList(LogicalCTEConsumer.class::isInstance).size());
+        assertEveryProjectIsResolvable(rewritten);
         assertJoinConditionsResolvable(rewritten);
     }
 
     private static Plan rewriteScalarCount(Plan outer, Slot key, Alias count, int offset) {
-        LogicalOlapScan inner = PlanConstructor.newLogicalOlapScan(offset, "i" + offset, 1);
+        return rewriteScalarCount(outer, key, count, offset,
+                MemoTestUtils.createStatementContext(new ConnectContext(), ""));
+    }
+
+    private static Plan rewriteScalarCount(Plan outer, Slot key, Alias count, int offset,
+            StatementContext statementContext) {
+        LogicalOlapScan inner = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(),
+                PlanConstructor.newOlapTable(offset, "i" + offset, 1), ImmutableList.of("db"));
         Plan filter = new LogicalFilter<>(ImmutableSet.of(
                 new LessThan(inner.getOutput().get(0), new Add(key, new BigIntLiteral(offset)))), inner);
         Plan aggregate = new LogicalAggregate<>(ImmutableList.of(), ImmutableList.of(count), filter);
         LogicalApply<?, ?> apply = new LogicalApply<>(ImmutableList.of(key),
                 LogicalApply.SubQueryType.SCALAR_SUBQUERY, false, Optional.empty(), Optional.empty(),
                 Optional.empty(), Optional.empty(), true, false, outer, aggregate);
-        return applyTheRule(apply);
+        return applyTheRule(apply, statementContext);
     }
 
     @Test
@@ -1081,6 +1166,44 @@ class UnCorrelatedApplyAggregateFilterTest {
         // the value which the IN compares is the first column of the subquery, so the key which the
         // rewrite appends to the output of the subquery may not take its place
         Assertions.assertEquals(count.toSlot(), newApply.right().getOutput().get(0).toSlot());
+    }
+
+    @Test
+    public void testEqualityScalarAnyValueOfKeyIsAccepted() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "o", 1);
+        LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "i", 1);
+        Slot key = left.getOutput().get(0);
+        Slot innerKey = right.getOutput().get(0);
+        Plan where = new LogicalFilter<>(ImmutableSet.of(new EqualTo(innerKey, key)), right);
+        Plan aggregate = new LogicalAggregate<>(ImmutableList.of(),
+                ImmutableList.of(new Alias(new AnyValue(innerKey), "v")), where);
+        LogicalApply<?, ?> apply = new LogicalApply<>(ImmutableList.of(key),
+                LogicalApply.SubQueryType.SCALAR_SUBQUERY, false, Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), true, false, left, aggregate);
+        LogicalApply<?, ?> rewritten = Assertions.assertInstanceOf(LogicalApply.class, applyTheRule(apply));
+        Assertions.assertTrue(rewritten.getCorrelationFilter().isPresent());
+        // A different payload is not fixed by the equality and cannot be shared.
+        Plan sensitiveAggregate = new LogicalAggregate<>(ImmutableList.of(),
+                ImmutableList.of(new Alias(new AnyValue(right.getOutput().get(1)), "v")), where);
+        LogicalApply<?, ?> sensitive = (LogicalApply<?, ?>) apply.withChildren(left, sensitiveAggregate);
+        Assertions.assertThrows(AnalysisException.class, () -> applyTheRule(sensitive));
+    }
+
+    @Test
+    public void testGroupedEqualityInWithVolatileHavingIsRejected() {
+        LogicalOlapScan left = PlanConstructor.newLogicalOlapScan(0, "o", 1);
+        LogicalOlapScan right = PlanConstructor.newLogicalOlapScan(1, "i", 1);
+        Slot key = left.getOutput().get(0);
+        Plan where = new LogicalFilter<>(ImmutableSet.of(new EqualTo(right.getOutput().get(0), key)), right);
+        Alias count = new Alias(new Count(), "c");
+        Plan aggregate = new LogicalAggregate<>(ImmutableList.of(right.getOutput().get(1)),
+                ImmutableList.of(count), where);
+        Plan having = new LogicalFilter<>(ImmutableSet.of(
+                new GreaterThan(new Add(count.toSlot(), new Random()), new DoubleLiteral(1.5))), aggregate);
+        LogicalApply<?, ?> apply = new LogicalApply<>(ImmutableList.of(key),
+                LogicalApply.SubQueryType.IN_SUBQUERY, false, Optional.of(key), Optional.empty(),
+                Optional.empty(), Optional.empty(), false, false, left, having);
+        Assertions.assertThrows(AnalysisException.class, () -> applyTheRule(apply));
     }
 
     @Test
