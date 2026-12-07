@@ -65,7 +65,7 @@ Status JniTableReader::prepare_split(const SplitReadOptions& options) {
     if (_is_table_level_count_active()) {
         return Status::OK();
     }
-    // JNI readers do not go through native TableReader::open_reader(), where native readers prepare
+    // JNI readers do not go through native NativeTableReader::open_reader(), where native readers prepare
     // file-local filters. Prepare the fresh per-split snapshot before it filters JNI blocks.
     RowDescriptor row_desc;
     for (const auto& conjunct : _conjuncts) {
@@ -88,7 +88,7 @@ Status JniTableReader::refresh_conjuncts(
         SCOPED_TIMER(_profile.file_reader_refresh_timer);
         RowDescriptor row_desc;
         for (const auto& conjunct : conjuncts) {
-            // JNI readers bypass native TableReader::open_reader(), so a late predicate would otherwise
+            // JNI readers bypass native NativeTableReader::open_reader(), so a late predicate would otherwise
             // replace the active snapshot without initializing its executable function state.
             RETURN_IF_ERROR(conjunct->prepare(_runtime_state, row_desc));
             RETURN_IF_ERROR(conjunct->open(_runtime_state));
@@ -119,7 +119,7 @@ Status JniTableReader::get_block(Block* output_block, bool* eos) {
 
     while (true) {
         // JNI readers can loop internally when conjuncts filter every Java batch. Mirror the base
-        // TableReader cancellation contract so a cancelled query does not drain the whole split.
+        // NativeTableReader cancellation contract so a cancelled query does not drain the whole split.
         if (_io_ctx != nullptr && _io_ctx->should_stop) {
             _eof = true;
             RETURN_IF_ERROR(_close_jni_scanner());

@@ -2505,7 +2505,7 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
             if (predicate_only) {
                 auto placeholder = old_column->clone_empty();
                 // Hidden predicate values are dead after the last filter, but every file-block
-                // column must retain the selected row count until TableReader drops hidden slots.
+                // column must retain the selected row count until NativeTableReader drops hidden slots.
                 placeholder->insert_many_defaults(*selected_rows);
                 file_block->replace_by_position(position, std::move(placeholder));
                 remember_column_selection(position);

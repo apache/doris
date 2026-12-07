@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "format_v2/file_reader.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 struct _bson_t;
 struct _mongoc_collection_t;
@@ -137,8 +137,8 @@ private:
     RuntimeProfile::Counter* _bytes_read = nullptr;
 };
 
-// TableReader integration retains generic split orchestration and final table-block materialization.
-class MongoReader final : public TableReader {
+// NativeTableReader integration retains generic split orchestration and final table-block materialization.
+class MongoReader final : public NativeTableReader {
 public:
     explicit MongoReader(MongoStreamFactory factory = {});
     Status prepare_split(const SplitReadOptions& options) override;

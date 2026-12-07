@@ -842,7 +842,7 @@ Status MongoFileReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_io_time);
     SCOPED_TIMER(_read_time);
     Status status = _open_stream();
-    // TableReader can finish preparing this split without a lease. The first read retries on
+    // NativeTableReader can finish preparing this split without a lease. The first read retries on
     // its scanner task and yields to the scheduler if another stream still owns the client.
     return status.is<ErrorCode::NEED_SEND_AGAIN>() ? Status::OK() : status;
 }
@@ -962,7 +962,7 @@ Status MongoFileReader::close() {
 MongoReader::MongoReader(MongoStreamFactory factory) : _factory(std::move(factory)) {}
 Status MongoReader::prepare_split(const SplitReadOptions& options) {
     RETURN_IF_ERROR(validate_mongodb_range(options.current_range));
-    return TableReader::prepare_split(options);
+    return NativeTableReader::prepare_split(options);
 }
 Status MongoReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     *reader = std::make_unique<MongoFileReader>(

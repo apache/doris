@@ -205,7 +205,7 @@ Status PaimonReader::prepare_split(const format::SplitReadOptions& options) {
             _original_file_path = paimon_params.original_file_path;
         }
     }
-    RETURN_IF_ERROR(format::TableReader::prepare_split(options));
+    RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     if (current_split_pruned()) {
@@ -252,7 +252,7 @@ Status PaimonReader::annotate_file_schema(std::vector<format::ColumnDefinition>*
 
 Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_request) {
     DORIS_CHECK(file_request != nullptr);
-    RETURN_IF_ERROR(format::TableReader::customize_file_scan_request(file_request));
+    RETURN_IF_ERROR(format::NativeTableReader::customize_file_scan_request(file_request));
     if (_need_metadata_columns()) {
         if (_original_file_path.empty()) {
             return Status::InvalidArgument(

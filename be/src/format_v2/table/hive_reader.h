@@ -18,14 +18,14 @@
 #pragma once
 
 #include "common/status.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 namespace doris::format::hive {
 // Adapts physical file schemas to Hive's column-mapping and Avro reader contracts.
-class HiveReader final : public format::TableReader {
+class HiveReader final : public format::NativeTableReader {
 public:
     ENABLE_FACTORY_CREATOR(HiveReader);
-    HiveReader() : TableReader(FileReadSemantics::hive()) {}
+    HiveReader() : NativeTableReader(FileReadSemantics::hive()) {}
     ~HiveReader() final = default;
 
     Status prepare_split(const format::SplitReadOptions& options) override;

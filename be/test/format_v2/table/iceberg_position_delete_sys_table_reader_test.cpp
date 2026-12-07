@@ -481,7 +481,7 @@ void check_normalized_delete_resource(TFileFormatType::type format, const std::s
     reader._current_range.__set_start_offset(37);
     reader._current_range.__set_size(64);
     ASSERT_TRUE(reader._init_split().ok());
-    const auto& file = *static_cast<format::TableReader*>(reader._position_reader.get())
+    const auto& file = *static_cast<format::NativeTableReader*>(reader._position_reader.get())
                                 ->_current_task->data_file;
     EXPECT_EQ(file.path, path.starts_with("viewfs:") ? "viewfs:///warehouse/delete.avro" : path);
     EXPECT_EQ(file.fs_name, path.starts_with("viewfs:") ? "viewfs:///" : "hdfs://namenode");
@@ -534,7 +534,7 @@ TEST(IcebergPositionDeleteSysTableV2ReaderTest, SystemDeletePlanUsesBinarySpatia
     target.children[0].type = make_nullable(std::make_shared<DataTypeVarbinary>());
     target.type = make_nullable(std::make_shared<DataTypeStruct>(
             DataTypes {target.children[0].type}, Strings {leaf.name}));
-    auto* native = static_cast<TableReader*>(reader._position_reader.get());
+    auto* native = static_cast<NativeTableReader*>(reader._position_reader.get());
     native->_projected_columns = {target};
     TableFileMappingPlan plan {.schema = {row}, .options = {}};
     ASSERT_TRUE(native->plan_file_mapping(&plan).ok());
@@ -564,7 +564,7 @@ TEST(IcebergPositionDeleteSysTableV2ProfileTest, ReusesChildCountersAcrossSplits
         for (int split = 0; split < 2; ++split) {
             reader._current_range = range_with_delete_file(delete_file);
             ASSERT_TRUE(reader._init_split().ok());
-            auto* cache = static_cast<format::TableReader*>(reader._position_reader.get())
+            auto* cache = static_cast<format::NativeTableReader*>(reader._position_reader.get())
                                   ->_file_reader_services->parquet_profile_cache;
             ASSERT_NE(cache, nullptr);
             ASSERT_NE(cache, &outer_cache);
@@ -573,7 +573,7 @@ TEST(IcebergPositionDeleteSysTableV2ProfileTest, ReusesChildCountersAcrossSplits
             }
             EXPECT_EQ(cache, shared_child);
             std::unique_ptr<format::FileReader> file;
-            ASSERT_TRUE(static_cast<format::TableReader*>(reader._position_reader.get())
+            ASSERT_TRUE(static_cast<format::NativeTableReader*>(reader._position_reader.get())
                                 ->create_file_reader(&file)
                                 .ok());
             auto* parquet_reader = dynamic_cast<parquet::ParquetReader*>(file.get());

@@ -39,7 +39,7 @@
 #include "exec/common/endian.h"
 #include "exec/scan/file_scan_io_context.h"
 #include "format/table/deletion_vector_reader.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "io/file_factory.h"
 #include "io/hdfs_builder.h"
 #include "runtime/runtime_state.h"
@@ -56,9 +56,9 @@ constexpr size_t ICEBERG_DELETION_VECTOR_MIN_BYTES = 12;
 
 // The unprojected deleted row still belongs to Iceberg's writer schema. Civil nanos must
 // survive schema admission even when the visitor reads only file_path and pos.
-class IcebergPositionDeleteTableReader final : public format::TableReader {
+class IcebergPositionDeleteTableReader final : public format::NativeTableReader {
 public:
-    IcebergPositionDeleteTableReader() : TableReader(format::FileReadSemantics::iceberg()) {}
+    IcebergPositionDeleteTableReader() : NativeTableReader(format::FileReadSemantics::iceberg()) {}
 };
 
 Status get_position_delete_file_format(const TIcebergDeleteFileDesc& delete_file,

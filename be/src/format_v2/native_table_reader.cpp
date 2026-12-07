@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 #include <bvar/status.h>
 #include <gen_cpp/ExternalTableSchema_types.h>
@@ -70,7 +70,7 @@
 
 namespace doris::format {
 
-std::optional<std::string> TableReader::_get_int96_timezone_override(
+std::optional<std::string> NativeTableReader::_get_int96_timezone_override(
         const TFileScanRangeParams* params) {
     if (params == nullptr) {
         return std::nullopt;
@@ -109,7 +109,7 @@ std::vector<PhysicalFileSplit> coalesce_physical_splits(std::vector<PhysicalFile
         return splits;
     }
 
-    const uint64_t target_size = static_cast<uint64_t>(target_split_size);
+    const auto target_size = static_cast<uint64_t>(target_split_size);
     std::vector<PhysicalFileSplit> merged;
     merged.reserve(splits.size());
     auto current = std::move(splits.front());
@@ -732,9 +732,9 @@ std::shared_ptr<io::FileSystemProperties> create_system_properties(
     return system_properties;
 }
 
-std::string TableReader::debug_string() const {
+std::string NativeTableReader::debug_string() const {
     std::ostringstream out;
-    out << "TableReader{format=" << file_format_to_string(_format)
+    out << "NativeTableReader{format=" << file_format_to_string(_format)
         << ", push_down_agg_type=" << push_down_agg_to_string(_push_down_agg_type)
         << ", aggregate_pushdown_tried=" << _aggregate_pushdown_tried
         << ", has_current_reader=" << (_data_reader.reader != nullptr)
@@ -819,7 +819,7 @@ Status TableReaderRuntime::annotate_projected_column(const TFileScanSlotInfo& sl
     return Status::OK();
 }
 
-std::optional<ColumnDefinition> TableReader::_find_table_column_by_field_id(
+std::optional<ColumnDefinition> NativeTableReader::_find_table_column_by_field_id(
         int32_t field_id, DataTypePtr type, bool include_historical_schemas) const {
     if (_scan_params == nullptr || !_scan_params->__isset.history_schema_info ||
         _scan_params->history_schema_info.empty()) {
@@ -863,7 +863,7 @@ std::optional<ColumnDefinition> TableReader::_find_table_column_by_field_id(
             *latest_field, std::move(type), supports_iceberg_scan_semantics_v1(_scan_params));
 }
 
-std::optional<std::vector<ColumnDefinition>> TableReader::_find_table_column_path_by_field_id(
+std::optional<std::vector<ColumnDefinition>> NativeTableReader::_find_table_column_path_by_field_id(
         int32_t field_id, DataTypePtr leaf_type, bool include_historical_schemas) const {
     if (_scan_params == nullptr || !_scan_params->__isset.history_schema_info ||
         _scan_params->history_schema_info.empty()) {
@@ -937,8 +937,8 @@ std::optional<std::vector<ColumnDefinition>> TableReader::_find_table_column_pat
 }
 
 std::optional<std::vector<ColumnDefinition>>
-TableReader::_find_table_column_identity_path_by_field_id(int32_t field_id,
-                                                          bool include_historical_schemas) const {
+NativeTableReader::_find_table_column_identity_path_by_field_id(
+        int32_t field_id, bool include_historical_schemas) const {
     if (_scan_params == nullptr || !_scan_params->__isset.history_schema_info ||
         _scan_params->history_schema_info.empty()) {
         return std::nullopt;
@@ -1089,7 +1089,7 @@ Status TableReaderRuntime::init(TableReadOptions&& options) {
     _push_down_count_columns = options.push_down_count_columns;
     _initial_condition_cache_digest = options.condition_cache_digest;
     _condition_cache_digest = _initial_condition_cache_digest;
-    _projected_columns = std::move(options.projected_columns);
+    _projected_columns = options.projected_columns;
     if (supports_iceberg_scan_semantics_v1(_scan_params)) {
         for (auto& projected_column : _projected_columns) {
             const auto* schema_field = find_external_root_field(_scan_params, projected_column);
@@ -1100,14 +1100,14 @@ Status TableReaderRuntime::init(TableReadOptions&& options) {
             }
         }
     }
-    _conjuncts = std::move(options.conjuncts);
+    _conjuncts = options.conjuncts;
     _predicate_snapshot = options.predicate_snapshot != nullptr
                                   ? options.predicate_snapshot
                                   : std::make_shared<PredicateSnapshot>(_conjuncts);
     return Status::OK();
 }
 
-Status TableReader::init(TableReadOptions&& options) {
+Status NativeTableReader::init(TableReadOptions&& options) {
     RETURN_IF_ERROR(TableReaderRuntime::init(std::move(options)));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.init_timer);
@@ -1120,7 +1120,7 @@ Status TableReader::init(TableReadOptions&& options) {
     return Status::OK();
 }
 
-Status TableReader::_build_table_filters_from_conjuncts() {
+Status NativeTableReader::_build_table_filters_from_conjuncts() {
     _table_filters.clear();
     _constant_pruning_safe_filter_count = 0;
     bool in_safe_prefix = true;
@@ -1195,19 +1195,16 @@ bool same_physical_scan_layout(const FileScanRequest& lhs, const FileScanRequest
             return false;
         }
     }
-    for (const auto& [column_id, _] : lhs.non_predicate_positions) {
-        // Deferred complex roots have a second physical slot whose output projection must remain
-        // stable independently from the eager predicate projection above.
-        if (!same_projection(column_id, true)) {
-            return false;
-        }
-    }
-    return true;
+    // Deferred complex roots have a second physical slot whose output projection must remain
+    // stable independently from the eager predicate projection above.
+    return std::ranges::all_of(lhs.non_predicate_positions, [&](const auto& position) {
+        return same_projection(position.first, true);
+    });
 }
 
 } // namespace
 
-std::optional<uint64_t> TableReader::_current_predicate_snapshot_digest() const {
+std::optional<uint64_t> NativeTableReader::_current_predicate_snapshot_digest() const {
     // CSV, ORC and JNI never consume adaptive predicate keys. In particular, preparing 10,000
     // CSV files must not hash the same multi-MiB Bloom filter 10,000 times.
     return _data_reader.reader->uses_predicate_snapshot_digest() ? _predicate_snapshot->digest()
@@ -1238,7 +1235,7 @@ Status TableReaderRuntime::refresh_conjuncts(
     return Status::OK();
 }
 
-Status TableReader::refresh_conjuncts(
+Status NativeTableReader::refresh_conjuncts(
         VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
         bool all_runtime_filters_applied,
         std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot) {
@@ -1310,7 +1307,7 @@ Status TableReader::refresh_conjuncts(
     return Status::OK();
 }
 
-Status TableReader::_open_local_filter_exprs(const FileScanRequest& file_request) {
+Status NativeTableReader::_open_local_filter_exprs(const FileScanRequest& file_request) {
     RowDescriptor row_desc;
     for (const auto& conjunct : file_request.conjuncts) {
         RETURN_IF_ERROR(conjunct->prepare(_runtime_state, row_desc));
@@ -1323,7 +1320,7 @@ Status TableReader::_open_local_filter_exprs(const FileScanRequest& file_request
     return Status::OK();
 }
 
-std::optional<uint64_t> TableReader::_condition_cache_localized_digest(
+std::optional<uint64_t> NativeTableReader::_condition_cache_localized_digest(
         const FileScanRequest& file_request) const {
     if (_condition_cache_digest == 0 || _push_down_agg_type == TPushAggOp::type::COUNT ||
         (_current_task == nullptr || _current_task->data_file == nullptr) ||
@@ -1354,7 +1351,7 @@ std::optional<uint64_t> TableReader::_condition_cache_localized_digest(
         return std::nullopt;
     }
     // Only scanner-driven splits provide a digest rebuilt from the exact RF snapshot. Keep the
-    // conservative behavior for standalone TableReader callers: their initial digest may describe
+    // conservative behavior for standalone NativeTableReader callers: their initial digest may describe
     // only static predicate P and must not store P AND RF under that key.
     if (!_condition_cache_digest_covers_current_split &&
         contains_runtime_filter(file_request.conjuncts)) {
@@ -1363,7 +1360,7 @@ std::optional<uint64_t> TableReader::_condition_cache_localized_digest(
     return localized_digest;
 }
 
-Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_request) {
+Status NativeTableReader::_init_reader_condition_cache(const FileScanRequest& file_request) {
     _condition_cache = nullptr;
     _condition_cache_ctx = nullptr;
     const auto localized_digest = _condition_cache_localized_digest(file_request);
@@ -1439,7 +1436,9 @@ Status TableReader::_init_reader_condition_cache(const FileScanRequest& file_req
     return Status::OK();
 }
 
-void TableReader::_finalize_reader_condition_cache() {
+// Keep refined-child coordination and EOF publication in one completion protocol.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity, readability-function-size)
+void NativeTableReader::_finalize_reader_condition_cache() {
     if (_condition_cache_split_participating) {
         DORIS_CHECK(_condition_cache_split_context != nullptr);
         const bool cache_hit = _condition_cache_ctx != nullptr && _condition_cache_ctx->is_hit;
@@ -1537,7 +1536,7 @@ void TableReader::_finalize_reader_condition_cache() {
     _condition_cache_ctx = nullptr;
 }
 
-Status TableReader::create_next_reader(bool* eos) {
+Status NativeTableReader::create_next_reader(bool* eos) {
     SCOPED_TIMER(_profile.create_reader_timer);
     DCHECK(_data_reader.reader == nullptr);
     if (_current_task == nullptr) {
@@ -1585,7 +1584,7 @@ Status TableReader::create_next_reader(bool* eos) {
     return Status::OK();
 }
 
-Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
+Status NativeTableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     DORIS_CHECK(_current_task != nullptr);
     DORIS_CHECK(_current_task->data_file != nullptr);
     auto decode = _decode_options;
@@ -1636,7 +1635,7 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     _all_runtime_filters_applied_for_split = options.all_runtime_filters_applied;
     _condition_cache_digest_covers_current_split = options.condition_cache_digest.has_value();
     if (options.condition_cache_digest.has_value()) {
-        // The split snapshot may include RFs that arrived after TableReader::init(). Use the digest
+        // The split snapshot may include RFs that arrived after NativeTableReader::init(). Use the digest
         // computed from that exact snapshot. Example: an initial P digest must not be used to store
         // the bitmap for P AND late RF{7, 9}; the scanner supplies digest(P AND RF{7, 9}) here.
         _condition_cache_digest = *options.condition_cache_digest;
@@ -1653,7 +1652,7 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     }
     // Update to current split format to handle ORC/PARQUET files in one table.
     _format = options.current_split_format;
-    _partition_values = std::move(options.partition_values);
+    _partition_values = options.partition_values;
     _global_rowid_context = options.global_rowid_context;
     _row_ids = options.row_ids;
     _remaining_table_level_count = -1;
@@ -1685,7 +1684,7 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     return Status::OK();
 }
 
-Status TableReader::prepare_split(const SplitReadOptions& options) {
+Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
     {
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
@@ -1748,8 +1747,11 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
     return _parse_delete_predicates(options);
 }
 
-Status TableReader::build_physical_splits(const FileScanSplit& source_split,
-                                          std::vector<FileScanSplit>* splits, bool* was_split) {
+// Keep planning-reader ownership and every error cleanup in one refinement transaction.
+// NOLINTNEXTLINE(readability-function-size)
+Status NativeTableReader::build_physical_splits(const FileScanSplit& source_split,
+                                                std::vector<FileScanSplit>* splits,
+                                                bool* was_split) {
     SCOPED_TIMER(_profile.total_timer);
     DORIS_CHECK(splits != nullptr);
     DORIS_CHECK(was_split != nullptr);
@@ -1961,7 +1963,7 @@ Status TableReaderRuntime::_build_partition_prune_block(Block* block) const {
     return Status::OK();
 }
 
-Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
+Status NativeTableReader::_parse_delete_predicates(const SplitReadOptions& options) {
     DeleteFileDesc desc {.fs_name = options.current_range.fs_name};
     bool has_delete_file = false;
     RETURN_IF_ERROR(_parse_deletion_vector_file(options.current_range.table_format_params, &desc,
@@ -2160,22 +2162,22 @@ std::string TableReaderRuntime::debug_string() const {
 } // namespace doris::format
 
 namespace doris::format {
-void TableReader::set_batch_size(size_t batch_size) {
+void NativeTableReader::set_batch_size(size_t batch_size) {
     _batch_size = std::max<size_t>(1, batch_size);
     if (_data_reader.reader != nullptr) {
         _data_reader.reader->set_batch_size(_batch_size);
     }
 }
 
-bool TableReader::current_split_pruned() const {
+bool NativeTableReader::current_split_pruned() const {
     return _current_split_pruned;
 }
 
-bool TableReader::current_split_uses_metadata_count() const {
+bool NativeTableReader::current_split_uses_metadata_count() const {
     return _current_split_uses_metadata_count;
 }
 
-Status TableReader::abort_split() {
+Status NativeTableReader::abort_split() {
     // Ignored open failures still spend time closing partially initialized readers. Include
     // that recovery path in the common lifecycle profile so NOT_FOUND cannot become invisible.
     SCOPED_TIMER(_profile.total_timer);
@@ -2194,7 +2196,7 @@ Status TableReader::abort_split() {
     return Status::OK();
 }
 
-Status TableReader::_prepare_native_batch(Block* block, bool* eos, bool* produced) {
+Status NativeTableReader::_prepare_native_batch(Block* block, bool* eos, bool* produced) {
     *produced = true;
     if (*eos) {
         return Status::OK();
@@ -2223,7 +2225,7 @@ Status TableReader::_prepare_native_batch(Block* block, bool* eos, bool* produce
     return Status::OK();
 }
 
-Status TableReader::get_block(Block* block, bool* eos) {
+Status NativeTableReader::get_block(Block* block, bool* eos) {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.exec_timer);
     block->clear_column_data();
@@ -2246,7 +2248,7 @@ Status TableReader::get_block(Block* block, bool* eos) {
     }
 }
 
-Status TableReader::_try_aggregate_batch(Block* block, bool* eos, bool* produced) {
+Status NativeTableReader::_try_aggregate_batch(Block* block, bool* eos, bool* produced) {
     *produced = false;
     if (_aggregate_pushdown_tried) {
         return Status::OK();
@@ -2266,7 +2268,7 @@ Status TableReader::_try_aggregate_batch(Block* block, bool* eos, bool* produced
     return Status::OK();
 }
 
-Status TableReader::_read_native_batch(Block* block, bool* has_rows) {
+Status NativeTableReader::_read_native_batch(Block* block, bool* has_rows) {
     *has_rows = false;
     bool current_eof = false;
     _data_reader.block_template.clear_column_data(
@@ -2301,7 +2303,7 @@ Status TableReader::_read_native_batch(Block* block, bool* has_rows) {
     return Status::OK();
 }
 
-Status TableReader::close() {
+Status NativeTableReader::close() {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.close_timer);
     if (_data_reader.reader) {
@@ -2315,42 +2317,43 @@ Status TableReader::close() {
     return Status::OK();
 }
 
-int64_t TableReader::condition_cache_hit_count() const {
+int64_t NativeTableReader::condition_cache_hit_count() const {
     return _condition_cache_hit_count;
 }
 
-Status TableReader::validate_projected_columns(const ProjectedColumnBuildContext& context) const {
+Status NativeTableReader::validate_projected_columns(
+        const ProjectedColumnBuildContext& context) const {
     (void)context;
     return Status::OK();
 }
 
-void TableReader::mark_current_data_file_immutable() {
+void NativeTableReader::mark_current_data_file_immutable() {
     DORIS_CHECK(_current_task != nullptr);
     DORIS_CHECK(_current_task->data_file != nullptr);
     _current_task->data_file->is_immutable = true;
 }
 
-Status TableReader::_parse_deletion_vector_file(const TTableFormatFileDesc& t_desc,
-                                                DeleteFileDesc* desc, bool* has_delete_file) {
+Status NativeTableReader::_parse_deletion_vector_file(const TTableFormatFileDesc& t_desc,
+                                                      DeleteFileDesc* desc, bool* has_delete_file) {
     *has_delete_file = false;
     return Status::OK();
 }
 
-Status TableReader::plan_file_mapping(TableFileMappingPlan*) {
+Status NativeTableReader::plan_file_mapping(TableFileMappingPlan*) {
     return Status::OK();
 }
-Status TableReader::prepare_output_materializer() {
+Status NativeTableReader::prepare_output_materializer() {
     return Status::OK();
 }
-Status TableReader::materialize_output(Block* block, size_t rows) {
+Status NativeTableReader::materialize_output(Block* block, size_t rows) {
     return finalize_chunk(block, rows);
 }
 
-Status TableReader::validate_file_mapping(const TableColumnMapper&) const {
+Status NativeTableReader::validate_file_mapping(const TableColumnMapper&) const {
     return Status::OK();
 }
 
-Status TableReader::_prepare_file_mapping() {
+Status NativeTableReader::_prepare_file_mapping() {
     // 1. Get file schema and create column mapping.
     std::vector<ColumnDefinition> file_schema;
     {
@@ -2386,7 +2389,7 @@ Status TableReader::_prepare_file_mapping() {
     return Status::OK();
 }
 
-Status TableReader::_build_file_scan_request(FileScanRequest* file_request) {
+Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request) {
     RETURN_IF_ERROR(_data_reader.column_mapper->create_scan_request(
             _table_filters, _projected_columns, file_request, _runtime_state));
     TableColumnMapper::collect_output_bindings(_data_reader.file_schema, file_request);
@@ -2422,7 +2425,7 @@ Status TableReader::_build_file_scan_request(FileScanRequest* file_request) {
     return Status::OK();
 }
 
-Status TableReader::_prepare_file_block(const FileScanRequest& request) {
+Status NativeTableReader::_prepare_file_block(const FileScanRequest& request) {
     _data_reader.file_block_layout.clear();
     _data_reader.block_template.clear();
     _file_scan_request.reset();
@@ -2464,12 +2467,12 @@ Status TableReader::_prepare_file_block(const FileScanRequest& request) {
                 {column.type->create_column(), column.type, column.name});
     }
     if (VLOG_DEBUG_IS_ON) {
-        VLOG_DEBUG << "TableReader debug: " << debug_string();
+        VLOG_DEBUG << "NativeTableReader debug: " << debug_string();
     }
     return Status::OK();
 }
 
-Status TableReader::open_reader() {
+Status NativeTableReader::open_reader() {
     SCOPED_TIMER(_profile.open_reader_timer);
     RETURN_IF_ERROR(_prepare_file_mapping());
     auto file_request = std::make_shared<FileScanRequest>();
@@ -2489,7 +2492,7 @@ Status TableReader::open_reader() {
     return prepare_output_materializer();
 }
 
-Status TableReader::_evaluate_constant_filters(bool* can_filter_all) {
+Status NativeTableReader::_evaluate_constant_filters(bool* can_filter_all) {
     DORIS_CHECK(can_filter_all != nullptr);
     DORIS_CHECK_LE(_constant_pruning_safe_filter_count, _table_filters.size());
     *can_filter_all = false;
@@ -2526,7 +2529,8 @@ Status TableReader::_evaluate_constant_filters(bool* can_filter_all) {
     return Status::OK();
 }
 
-bool TableReader::_table_filter_has_only_constant_entries(const TableFilter& table_filter) const {
+bool NativeTableReader::_table_filter_has_only_constant_entries(
+        const TableFilter& table_filter) const {
     const auto& filter_entries = _data_reader.column_mapper->filter_entries();
     for (const auto global_index : table_filter.global_indices) {
         const auto entry_it = filter_entries.find(global_index);
@@ -2537,8 +2541,8 @@ bool TableReader::_table_filter_has_only_constant_entries(const TableFilter& tab
     return !table_filter.global_indices.empty();
 }
 
-Status TableReader::_build_constant_filter_block(const TableFilter& table_filter,
-                                                 Block* eval_block) {
+Status NativeTableReader::_build_constant_filter_block(const TableFilter& table_filter,
+                                                       Block* eval_block) {
     DORIS_CHECK(eval_block != nullptr);
     eval_block->clear();
     const auto& mappings = _data_reader.column_mapper->mappings();
@@ -2566,8 +2570,8 @@ Status TableReader::_build_constant_filter_block(const TableFilter& table_filter
     return Status::OK();
 }
 
-Status TableReader::_materialize_constant_filter_column(ConstantIndex constant_index,
-                                                        ColumnPtr* column) {
+Status NativeTableReader::_materialize_constant_filter_column(ConstantIndex constant_index,
+                                                              ColumnPtr* column) {
     DORIS_CHECK(column != nullptr);
     const auto& constant_entry = _data_reader.column_mapper->constant_map().get(constant_index);
     DORIS_CHECK(constant_entry.expr != nullptr);
@@ -2586,26 +2590,26 @@ Status TableReader::_materialize_constant_filter_column(ConstantIndex constant_i
     return Status::OK();
 }
 
-bool TableReader::_filter_result_filters_all(const ColumnPtr& filter_column) {
+bool NativeTableReader::_filter_result_filters_all(const ColumnPtr& filter_column) {
     DORIS_CHECK(filter_column.get() != nullptr);
     DORIS_CHECK(filter_column->size() == 1);
     return !filter_column->get_bool(0);
 }
 
-Status TableReader::customize_file_scan_request(FileScanRequest* file_request) {
+Status NativeTableReader::customize_file_scan_request(FileScanRequest* file_request) {
     return _append_delete_predicate(file_request);
 }
 
-bool TableReader::_is_file_level_count_active() const {
+bool NativeTableReader::_is_file_level_count_active() const {
     return _remaining_file_level_count >= 0;
 }
 
-Status TableReader::_read_file_level_count(Block* block, bool* eos) {
+Status NativeTableReader::_read_file_level_count(Block* block, bool* eos) {
     return _read_count_batch(&_remaining_file_level_count, block, eos);
 }
 
-void TableReader::_append_file_scan_column(FileScanRequest* request, LocalColumnId column_id,
-                                           std::vector<LocalColumnIndex>* scan_columns) {
+void NativeTableReader::_append_file_scan_column(FileScanRequest* request, LocalColumnId column_id,
+                                                 std::vector<LocalColumnIndex>* scan_columns) {
     DORIS_CHECK(request != nullptr);
     DORIS_CHECK(scan_columns != nullptr);
     FileScanRequestBuilder builder(request);
@@ -2623,7 +2627,7 @@ void TableReader::_append_file_scan_column(FileScanRequest* request, LocalColumn
     }
 }
 
-Status TableReader::_append_delete_predicate(FileScanRequest* request) {
+Status NativeTableReader::_append_delete_predicate(FileScanRequest* request) {
     DORIS_CHECK(request != nullptr);
     if ((_delete_rows == nullptr || _delete_rows->empty()) &&
         (_deletion_vector == nullptr || _deletion_vector->isEmpty())) {
@@ -2650,7 +2654,7 @@ Status TableReader::_append_delete_predicate(FileScanRequest* request) {
     return Status::OK();
 }
 
-Status TableReader::close_current_reader() {
+Status NativeTableReader::close_current_reader() {
     _finalize_reader_condition_cache();
     {
         SCOPED_TIMER(_profile.file_reader_total_timer);
@@ -2675,7 +2679,7 @@ Status TableReader::close_current_reader() {
     return Status::OK();
 }
 
-Status TableReader::finalize_chunk(Block* block, const size_t rows) {
+Status NativeTableReader::finalize_chunk(Block* block, const size_t rows) {
     SCOPED_TIMER(_profile.finalize_timer);
     DORIS_CHECK(block->columns() == _projected_columns.size());
     DORIS_CHECK(block->columns() == _data_reader.column_mapper->mappings().size());
@@ -2708,12 +2712,12 @@ Status TableReader::finalize_chunk(Block* block, const size_t rows) {
     return Status::OK();
 }
 
-Status TableReader::materialize_virtual_columns(Block* table_block) {
+Status NativeTableReader::materialize_virtual_columns(Block* table_block) {
     return Status::OK();
 }
 
 #ifndef NDEBUG
-Status TableReader::_check_file_block_columns(std::string_view stage, size_t rows) {
+Status NativeTableReader::_check_file_block_columns(std::string_view stage, size_t rows) {
     DORIS_CHECK(_data_reader.block_template.columns() == _data_reader.file_block_layout.size());
     for (size_t idx = 0; idx < _data_reader.block_template.columns(); ++idx) {
         const auto& file_block_column = _data_reader.file_block_layout[idx];
@@ -2776,8 +2780,8 @@ Status TableReader::_check_file_block_columns(std::string_view stage, size_t row
 #endif
 
 #ifndef NDEBUG
-Status TableReader::_check_table_block_columns(std::string_view stage, const Block* block,
-                                               size_t rows) const {
+Status NativeTableReader::_check_table_block_columns(std::string_view stage, const Block* block,
+                                                     size_t rows) const {
     DORIS_CHECK(block != nullptr);
     DORIS_CHECK(block->columns() == _data_reader.column_mapper->mappings().size());
     for (size_t idx = 0; idx < block->columns(); ++idx) {
@@ -2838,7 +2842,7 @@ Status TableReader::_check_table_block_columns(std::string_view stage, const Blo
 }
 #endif
 
-Status TableReader::_truncate_char_or_varchar_columns(Block* block) {
+Status NativeTableReader::_truncate_char_or_varchar_columns(Block* block) {
     DORIS_CHECK(block != nullptr);
     if (_runtime_state == nullptr ||
         !_runtime_state->query_options().truncate_char_or_varchar_columns) {
@@ -2858,7 +2862,7 @@ Status TableReader::_truncate_char_or_varchar_columns(Block* block) {
     return Status::OK();
 }
 
-bool TableReader::_should_truncate_char_or_varchar_column(const ColumnMapping& mapping) {
+bool NativeTableReader::_should_truncate_char_or_varchar_column(const ColumnMapping& mapping) {
     if (mapping.table_type == nullptr) {
         return false;
     }
@@ -2886,7 +2890,8 @@ bool TableReader::_should_truncate_char_or_varchar_column(const ColumnMapping& m
     return file_len < 0 || target_len < file_len;
 }
 
-Status TableReader::_try_materialize_aggregate_pushdown_rows(Block* block, bool* pushed_down) {
+Status NativeTableReader::_try_materialize_aggregate_pushdown_rows(Block* block,
+                                                                   bool* pushed_down) {
     DORIS_CHECK(block != nullptr);
     DORIS_CHECK(pushed_down != nullptr);
     *pushed_down = false;
@@ -2932,7 +2937,7 @@ Status TableReader::_try_materialize_aggregate_pushdown_rows(Block* block, bool*
     return Status::OK();
 }
 
-bool TableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) const {
+bool NativeTableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) const {
     // Only COUNT and MIN/MAX can be push down.
     if (agg_type != TPushAggOp::type::COUNT && agg_type != TPushAggOp::type::MINMAX) {
         return false;
@@ -2945,7 +2950,7 @@ bool TableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) const 
     if (!_all_runtime_filters_applied_for_split) {
         return false;
     }
-    // Scanner owns the original conjunct list and evaluates it after TableReader finalizes
+    // Scanner owns the original conjunct list and evaluates it after NativeTableReader finalizes
     // rows. Even a slotless conjunct that cannot become a TableFilter must see every source
     // row before an aggregate reduces the stream to synthetic COUNT/MINMAX rows.
     if (!_conjuncts.empty()) {
@@ -2979,7 +2984,7 @@ bool TableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) const 
             return false;
         }
         const auto& mapping = _push_down_count_mapping();
-        // Metadata COUNT skips TableReader's normal materialization path. Only a trivial
+        // Metadata COUNT skips NativeTableReader's normal materialization path. Only a trivial
         // mapping is safe: for example, a nullable Parquet INT mapped to a NOT NULL table
         // BIGINT normally needs both an INT->BIGINT cast and nullability validation. Counting
         // footer values directly would bypass both operations and could hide invalid data.
@@ -2999,12 +3004,12 @@ bool TableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) const 
     });
 }
 
-ColumnPtr TableReader::_detach_column(ColumnPtr column) {
+ColumnPtr NativeTableReader::_detach_column(ColumnPtr column) {
     DORIS_CHECK(column.get() != nullptr);
     return IColumn::mutate(std::move(column));
 }
 
-ColumnPtr TableReader::_take_and_detach_block_column(Block* block, int position) {
+ColumnPtr NativeTableReader::_take_and_detach_block_column(Block* block, int position) {
     DORIS_CHECK(block != nullptr);
     DORIS_CHECK(position >= 0 && std::cmp_less(position, block->columns()));
     auto& source = block->get_by_position(position);
@@ -3017,8 +3022,9 @@ ColumnPtr TableReader::_take_and_detach_block_column(Block* block, int position)
 
 // A NULL ancestor masks required descendant placeholders; keep recursive alignment in one phase.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-Status TableReader::_align_column_nullability(ColumnPtr* column, const DataTypePtr& table_type,
-                                              const NullMap* nullable_parent_null_map) {
+Status NativeTableReader::_align_column_nullability(ColumnPtr* column,
+                                                    const DataTypePtr& table_type,
+                                                    const NullMap* nullable_parent_null_map) {
     DORIS_CHECK(column != nullptr);
     DORIS_CHECK(column->get() != nullptr);
     DORIS_CHECK(table_type != nullptr);
@@ -3135,7 +3141,7 @@ Status TableReader::_align_column_nullability(ColumnPtr* column, const DataTypeP
     return Status::OK();
 }
 
-Status TableReader::_execute_default_expr_without_root_type_check(
+Status NativeTableReader::_execute_default_expr_without_root_type_check(
         const VExprContextSPtr& default_expr, const Block* block,
         ColumnWithTypeAndName* result_data) {
     DORIS_CHECK(default_expr != nullptr);
@@ -3160,10 +3166,10 @@ Status TableReader::_execute_default_expr_without_root_type_check(
     return Status::OK();
 }
 
-Status TableReader::_cast_column_to_type(ColumnPtr* column, const DataTypePtr& file_type,
-                                         const DataTypePtr& table_type,
-                                         const std::string& column_name,
-                                         bool truncate_datetimev2_precision) const {
+Status NativeTableReader::_cast_column_to_type(ColumnPtr* column, const DataTypePtr& file_type,
+                                               const DataTypePtr& table_type,
+                                               const std::string& column_name,
+                                               bool truncate_datetimev2_precision) const {
     DORIS_CHECK(column != nullptr);
     DORIS_CHECK(column->get() != nullptr);
     DORIS_CHECK(file_type != nullptr);
@@ -3203,7 +3209,7 @@ Status TableReader::_cast_column_to_type(ColumnPtr* column, const DataTypePtr& f
     return Status::OK();
 }
 
-Status TableReader::_try_materialize_scalar_cast_with_runtime_nullability(
+Status NativeTableReader::_try_materialize_scalar_cast_with_runtime_nullability(
         const ColumnMapping& mapping, const Block* current_block, ColumnPtr* column,
         bool* handled) const {
     DORIS_CHECK(column != nullptr);
@@ -3252,7 +3258,7 @@ Status TableReader::_try_materialize_scalar_cast_with_runtime_nullability(
     return Status::OK();
 }
 
-Status TableReader::_materialize_present_child_mapping_column(
+Status NativeTableReader::_materialize_present_child_mapping_column(
         const ColumnMapping& mapping, const ColumnPtr& file_column, const size_t rows,
         ColumnPtr* column, const NullMap* nullable_parent_null_map) {
     DORIS_CHECK(column != nullptr);
@@ -3280,7 +3286,7 @@ Status TableReader::_materialize_present_child_mapping_column(
     return Status::OK();
 }
 
-Status TableReader::_materialize_default_or_missing_column(
+Status NativeTableReader::_materialize_default_or_missing_column(
         const ColumnMapping& mapping, const Block* current_block, const size_t rows,
         ColumnPtr* column, const NullMap* nullable_parent_null_map) {
     DORIS_CHECK(mapping.table_type != nullptr);
@@ -3314,9 +3320,10 @@ Status TableReader::_materialize_default_or_missing_column(
     return Status::OK();
 }
 
-Status TableReader::_materialize_mapping_column(const ColumnMapping& mapping, Block* current_block,
-                                                const size_t rows, ColumnPtr* column,
-                                                bool take_projection_result) {
+Status NativeTableReader::_materialize_mapping_column(const ColumnMapping& mapping,
+                                                      Block* current_block, const size_t rows,
+                                                      ColumnPtr* column,
+                                                      bool take_projection_result) {
     if (!mapping.is_trivial && mapping.file_local_id.has_value() &&
         !mapping.child_mappings.empty()) {
         DCHECK(mapping.projection != nullptr);
@@ -3366,10 +3373,9 @@ Status TableReader::_materialize_mapping_column(const ColumnMapping& mapping, Bl
     return _materialize_default_or_missing_column(mapping, current_block, rows, column);
 }
 
-Status TableReader::_materialize_complex_mapping_column(const ColumnMapping& mapping,
-                                                        const ColumnPtr& file_column,
-                                                        const size_t rows, ColumnPtr* column,
-                                                        const NullMap* nullable_parent_null_map) {
+Status NativeTableReader::_materialize_complex_mapping_column(
+        const ColumnMapping& mapping, const ColumnPtr& file_column, const size_t rows,
+        ColumnPtr* column, const NullMap* nullable_parent_null_map) {
     DORIS_CHECK(mapping.table_type != nullptr);
     DORIS_CHECK(file_column.get() != nullptr);
     const auto table_type = remove_nullable(mapping.table_type);
@@ -3393,7 +3399,7 @@ Status TableReader::_materialize_complex_mapping_column(const ColumnMapping& map
     return Status::OK();
 }
 
-std::vector<const ColumnMapping*> TableReader::_present_child_mappings_in_file_order(
+std::vector<const ColumnMapping*> NativeTableReader::_present_child_mappings_in_file_order(
         const std::vector<ColumnMapping>& child_mappings) {
     std::vector<const ColumnMapping*> result;
     result.reserve(child_mappings.size());
@@ -3410,7 +3416,7 @@ std::vector<const ColumnMapping*> TableReader::_present_child_mappings_in_file_o
     return result;
 }
 
-std::vector<const ColumnMapping*> TableReader::_child_mappings_in_table_type_order(
+std::vector<const ColumnMapping*> NativeTableReader::_child_mappings_in_table_type_order(
         const ColumnMapping& mapping, const DataTypeStruct& table_type) {
     std::vector<const ColumnMapping*> result;
     result.reserve(mapping.child_mappings.size());
@@ -3427,8 +3433,8 @@ std::vector<const ColumnMapping*> TableReader::_child_mappings_in_table_type_ord
     return result;
 }
 
-bool TableReader::_requires_parent_null_map_for_alignment(const ColumnPtr& column,
-                                                          const DataTypePtr& table_type) {
+bool NativeTableReader::_requires_parent_null_map_for_alignment(const ColumnPtr& column,
+                                                                const DataTypePtr& table_type) {
     DORIS_CHECK(column.get() != nullptr);
     DORIS_CHECK(table_type != nullptr);
     if (table_type->is_nullable()) {
@@ -3472,9 +3478,9 @@ bool TableReader::_requires_parent_null_map_for_alignment(const ColumnPtr& colum
     return false;
 }
 
-bool TableReader::_requires_parent_null_map_for_alignment_at(const ColumnPtr& column,
-                                                             const DataTypePtr& table_type,
-                                                             const size_t row) {
+bool NativeTableReader::_requires_parent_null_map_for_alignment_at(const ColumnPtr& column,
+                                                                   const DataTypePtr& table_type,
+                                                                   const size_t row) {
     DORIS_CHECK(column.get() != nullptr);
     DORIS_CHECK(table_type != nullptr);
     DORIS_CHECK(row < column->size());
@@ -3540,9 +3546,9 @@ bool TableReader::_requires_parent_null_map_for_alignment_at(const ColumnPtr& co
     return false;
 }
 
-bool TableReader::_requires_collection_parent_null_map(const NullMap* parent_null_map,
-                                                       const ColumnPtr& column,
-                                                       const DataTypePtr& table_type) {
+bool NativeTableReader::_requires_collection_parent_null_map(const NullMap* parent_null_map,
+                                                             const ColumnPtr& column,
+                                                             const DataTypePtr& table_type) {
     // Descendant null maps can be entry-sized. Scan them only when an inherited mask can
     // actually hide a row; absent/all-clear masks cannot authorize any physical child NULL.
     if (parent_null_map == nullptr ||
@@ -3554,10 +3560,9 @@ bool TableReader::_requires_collection_parent_null_map(const NullMap* parent_nul
 
 // Parent presence, defaults and physical child order must be reconciled together for each STRUCT.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-Status TableReader::_materialize_struct_mapping_column(const ColumnMapping& mapping,
-                                                       const ColumnPtr& file_column,
-                                                       const size_t rows, ColumnPtr* column,
-                                                       const NullMap* nullable_parent_null_map) {
+Status NativeTableReader::_materialize_struct_mapping_column(
+        const ColumnMapping& mapping, const ColumnPtr& file_column, const size_t rows,
+        ColumnPtr* column, const NullMap* nullable_parent_null_map) {
     DORIS_CHECK(mapping.table_type != nullptr);
     const auto* table_type =
             assert_cast<const DataTypeStruct*>(remove_nullable(mapping.table_type).get());
@@ -3645,10 +3650,9 @@ Status TableReader::_materialize_struct_mapping_column(const ColumnMapping& mapp
     return Status::OK();
 }
 
-Status TableReader::_materialize_array_mapping_column(const ColumnMapping& mapping,
-                                                      const ColumnPtr& file_column,
-                                                      const size_t rows, ColumnPtr* column,
-                                                      const NullMap* nullable_parent_null_map) {
+Status NativeTableReader::_materialize_array_mapping_column(
+        const ColumnMapping& mapping, const ColumnPtr& file_column, const size_t rows,
+        ColumnPtr* column, const NullMap* nullable_parent_null_map) {
     DORIS_CHECK(mapping.child_mappings.size() == 1);
     const auto full_file_column = file_column->convert_to_full_column_if_const();
     const NullMap* parent_null_map = nullptr;
@@ -3704,10 +3708,10 @@ Status TableReader::_materialize_array_mapping_column(const ColumnMapping& mappi
 
 // MAP keys, values and parent masks must advance over the same retained entries.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-Status TableReader::_materialize_map_mapping_column(const ColumnMapping& mapping,
-                                                    const ColumnPtr& file_column, const size_t rows,
-                                                    ColumnPtr* column,
-                                                    const NullMap* nullable_parent_null_map) {
+Status NativeTableReader::_materialize_map_mapping_column(const ColumnMapping& mapping,
+                                                          const ColumnPtr& file_column,
+                                                          const size_t rows, ColumnPtr* column,
+                                                          const NullMap* nullable_parent_null_map) {
     const auto full_file_column = file_column->convert_to_full_column_if_const();
     const NullMap* parent_null_map = nullptr;
     const auto* nested_file_column = _nested_column_if_nullable(full_file_column, &parent_null_map);
@@ -3801,8 +3805,8 @@ Status TableReader::_materialize_map_mapping_column(const ColumnMapping& mapping
     return Status::OK();
 }
 
-Status TableReader::_open_mapping_expr_tree(const ColumnMapping& mapping,
-                                            const RowDescriptor& row_desc) {
+Status NativeTableReader::_open_mapping_expr_tree(const ColumnMapping& mapping,
+                                                  const RowDescriptor& row_desc) {
     if (mapping.projection != nullptr) {
         RETURN_IF_ERROR(mapping.projection->prepare(_runtime_state, row_desc));
         RETURN_IF_ERROR(mapping.projection->open(_runtime_state));
@@ -3817,7 +3821,7 @@ Status TableReader::_open_mapping_expr_tree(const ColumnMapping& mapping,
     return Status::OK();
 }
 
-Status TableReader::_open_mapping_exprs() {
+Status NativeTableReader::_open_mapping_exprs() {
     RowDescriptor row_desc;
     for (const auto& mapping : _data_reader.column_mapper->mappings()) {
         RETURN_IF_ERROR(_open_mapping_expr_tree(mapping, row_desc));
@@ -3825,8 +3829,8 @@ Status TableReader::_open_mapping_exprs() {
     return Status::OK();
 }
 
-Status TableReader::_build_file_aggregate_request(TPushAggOp::type agg_type,
-                                                  FileAggregateRequest* request) const {
+Status NativeTableReader::_build_file_aggregate_request(TPushAggOp::type agg_type,
+                                                        FileAggregateRequest* request) const {
     DORIS_CHECK(request != nullptr);
     DORIS_CHECK(_supports_aggregate_pushdown(agg_type));
     request->agg_type = agg_type;
@@ -3860,9 +3864,8 @@ Status TableReader::_build_file_aggregate_request(TPushAggOp::type agg_type,
     return Status::OK();
 }
 
-Status TableReader::_materialize_aggregate_pushdown_rows(TPushAggOp::type agg_type,
-                                                         const FileAggregateResult& file_result,
-                                                         Block* block) {
+Status NativeTableReader::_materialize_aggregate_pushdown_rows(
+        TPushAggOp::type agg_type, const FileAggregateResult& file_result, Block* block) {
     DORIS_CHECK(agg_type == TPushAggOp::type::MINMAX);
     // MIN/MAX pushdown emits two rows, min first and max second, for each projected column.
     // The upper MIN/MAX aggregate consumes those two rows to produce the final aggregate value.
@@ -3911,7 +3914,7 @@ Status TableReader::_materialize_aggregate_pushdown_rows(TPushAggOp::type agg_ty
     return Status::OK();
 }
 
-const ColumnDefinition* TableReader::_find_column_definition(
+const ColumnDefinition* NativeTableReader::_find_column_definition(
         const std::vector<ColumnDefinition>& schema, LocalColumnId column_id) {
     for (const auto& field : schema) {
         if (field.file_local_id() == column_id.value()) {
@@ -3921,7 +3924,7 @@ const ColumnDefinition* TableReader::_find_column_definition(
     return nullptr;
 }
 
-bool TableReader::_can_push_down_minmax_for_mapping(const ColumnMapping& mapping) {
+bool NativeTableReader::_can_push_down_minmax_for_mapping(const ColumnMapping& mapping) {
     if (mapping.child_mappings.empty()) {
         // Direct mappings use a slot-ref projection to materialize the file column. The
         // projection does not transform ordering; casts and other conversions are already
@@ -3945,8 +3948,8 @@ bool TableReader::_can_push_down_minmax_for_mapping(const ColumnMapping& mapping
            _can_push_down_minmax_for_mapping(*mapped_child);
 }
 
-Status TableReader::build_aggregate_projection(const ColumnMapping& mapping,
-                                               LocalColumnIndex* projection) {
+Status NativeTableReader::build_aggregate_projection(const ColumnMapping& mapping,
+                                                     LocalColumnIndex* projection) {
     DORIS_CHECK(projection != nullptr);
     DORIS_CHECK(mapping.file_local_id.has_value());
     *projection = LocalColumnIndex::local(*mapping.file_local_id);
@@ -3968,8 +3971,8 @@ Status TableReader::build_aggregate_projection(const ColumnMapping& mapping,
     return Status::OK();
 }
 
-Status TableReader::_insert_aggregate_projection_value(const LocalColumnIndex& projection,
-                                                       const Field& value, IColumn* column) {
+Status NativeTableReader::_insert_aggregate_projection_value(const LocalColumnIndex& projection,
+                                                             const Field& value, IColumn* column) {
     DORIS_CHECK(column != nullptr);
     if (auto* nullable_column = check_and_get_column<ColumnNullable>(*column)) {
         RETURN_IF_ERROR(_insert_aggregate_projection_value(projection, value,

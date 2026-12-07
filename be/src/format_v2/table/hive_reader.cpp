@@ -365,7 +365,7 @@ Status HiveReader::prepare_split(const format::SplitReadOptions& options) {
                     static_cast<int>(_format), static_cast<int>(options.current_split_format));
         }
     }
-    return format::TableReader::prepare_split(options);
+    return format::NativeTableReader::prepare_split(options);
 }
 
 format::TableColumnMappingMode HiveReader::mapping_mode() const {
@@ -376,7 +376,7 @@ format::TableColumnMappingMode HiveReader::mapping_mode() const {
     //   - those options == false
     //     => BY_INDEX (mainly for Hive1 ORC `_col0` / `_col1`, match by top-level position;
     //                  Parquet exposes the same switch for consistency)
-    // TableReader updates `_format` in prepare_split(), so this is evaluated per split.
+    // NativeTableReader updates `_format` in prepare_split(), so this is evaluated per split.
     DORIS_CHECK(_runtime_state != nullptr);
     const auto& query_options = _runtime_state->query_options();
     bool use_column_names = true;
@@ -405,7 +405,8 @@ format::TableColumnMappingMode HiveReader::mapping_mode() const {
 Status HiveReader::annotate_projected_column(const TFileScanSlotInfo& slot_info,
                                              format::ProjectedColumnBuildContext* context,
                                              format::ColumnDefinition* column) const {
-    RETURN_IF_ERROR(format::TableReader::annotate_projected_column(slot_info, context, column));
+    RETURN_IF_ERROR(
+            format::NativeTableReader::annotate_projected_column(slot_info, context, column));
     DORIS_CHECK(context != nullptr);
     DORIS_CHECK(column != nullptr);
     if (!use_column_position_mapping(*context) ||

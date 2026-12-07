@@ -22,11 +22,11 @@
 #include <utility>
 #include <vector>
 
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 namespace doris::format::hudi {
 
-class HudiReader final : public format::TableReader {
+class HudiReader final : public format::NativeTableReader {
 public:
     ENABLE_FACTORY_CREATOR(HudiReader);
     ~HudiReader() final = default;
@@ -84,8 +84,8 @@ public:
 
 #ifdef BE_TEST
     void TEST_install_batch_size_children() {
-        _native_reader = std::make_unique<format::TableReader>();
-        _jni_reader = std::make_unique<format::TableReader>();
+        _native_reader = std::make_unique<format::NativeTableReader>();
+        _jni_reader = std::make_unique<format::NativeTableReader>();
     }
     std::pair<size_t, size_t> TEST_child_batch_sizes() const {
         return {static_cast<format::TableReaderRuntime*>(_native_reader.get())->TEST_batch_size(),

@@ -31,17 +31,17 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/jni/jni_table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/table/hudi_reader.h"
 #include "format_v2/table/paimon_reader.h"
-#include "format_v2/table_reader.h"
 #include "runtime/runtime_state.h"
 namespace doris::format {
-static_assert(std::is_base_of_v<ITableReader, TableReader>);
+static_assert(std::is_base_of_v<ITableReader, NativeTableReader>);
 static_assert(std::is_base_of_v<ITableReader, JniTableReader>);
-static_assert(!std::is_base_of_v<TableReader, JniTableReader>);
-static_assert(!std::is_base_of_v<TableReader, hudi::HudiHybridReader>);
-static_assert(!std::is_base_of_v<TableReader, paimon::PaimonHybridReader>);
+static_assert(!std::is_base_of_v<NativeTableReader, JniTableReader>);
+static_assert(!std::is_base_of_v<NativeTableReader, hudi::HudiHybridReader>);
+static_assert(!std::is_base_of_v<NativeTableReader, paimon::PaimonHybridReader>);
 
 TEST(FileReaderFactoryTest, DialectsAndResourceOwnershipStayIndependent) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};

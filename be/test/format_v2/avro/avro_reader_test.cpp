@@ -47,8 +47,8 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "format_v2/avro/avro_container_reader.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/table/hive_reader.h"
-#include "format_v2/table_reader.h"
 #include "io/fs/file_reader.h"
 #include "io/io_common.h"
 #include "runtime/memory/mem_tracker_limiter.h"
@@ -64,10 +64,10 @@ namespace {
 constexpr const char* ID_SCHEMA =
         R"({"type":"record","name":"r","fields":[{"name":"old_name","type":"long","field-id":11}]})";
 
-class AvroProjectionTableReader final : public TableReader {
+class AvroProjectionTableReader final : public NativeTableReader {
 public:
     explicit AvroProjectionTableReader(bool iceberg)
-            : TableReader(iceberg ? FileReadSemantics::iceberg() : FileReadSemantics {}) {}
+            : NativeTableReader(iceberg ? FileReadSemantics::iceberg() : FileReadSemantics {}) {}
 };
 
 class AvroReaderTest : public testing::Test {
@@ -1602,7 +1602,7 @@ TEST_F(AvroReaderTest, EmptyRootRecordsKeepTableCountRowsThroughANullableCarrier
     carrier.name = "__dummy_col";
     carrier.identifier = Field::create_field<TYPE_STRING>(carrier.name);
     carrier.type = make_nullable(std::make_shared<DataTypeString>());
-    TableReader table;
+    NativeTableReader table;
     ASSERT_TRUE(table.init({.projected_columns = {carrier},
                             .conjuncts = {},
                             .format = FileFormat::AVRO,
@@ -2011,7 +2011,7 @@ TEST_F(AvroReaderTest, UnprojectedNamesAreAdmittedForTheWholeMappingLifetime) {
     projected.name = "id";
     projected.identifier = Field::create_field<TYPE_STRING>("id");
     projected.type = make_nullable(std::make_shared<DataTypeInt32>());
-    TableReader table;
+    NativeTableReader table;
     ASSERT_TRUE(table.init({.projected_columns = {projected},
                             .conjuncts = {},
                             .format = FileFormat::AVRO,
@@ -3261,7 +3261,7 @@ TEST_F(AvroReaderTest, CompressedCountAdmitsOnlyLiveBufferCapacityAndReleasesOnC
                 carrier.name = "__dummy_col";
                 carrier.identifier = Field::create_field<TYPE_STRING>(carrier.name);
                 carrier.type = make_nullable(std::make_shared<DataTypeString>());
-                TableReader table;
+                NativeTableReader table;
                 ASSERT_TRUE(table.init({.projected_columns = {carrier},
                                         .conjuncts = {},
                                         .format = FileFormat::AVRO,

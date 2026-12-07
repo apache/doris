@@ -65,7 +65,7 @@ private:
 
 // Position of a file-local column in the Block produced by one FileScanRequest.
 //
-// This is assigned by TableColumnMapper/TableReader after predicate/non-predicate columns are
+// This is assigned by TableColumnMapper/NativeTableReader after predicate/non-predicate columns are
 // deduplicated. It is not a file schema id and it is not stable across requests. Use value() only
 // at the boundary where an existing Block or expression API still expects a size_t/int position.
 class LocalIndex {
@@ -81,7 +81,7 @@ private:
     size_t _index = 0;
 };
 
-// Position of a table/global output column in the final Block returned by TableReader.
+// Position of a table/global output column in the final Block returned by NativeTableReader.
 //
 // This type is reserved for boundaries that need to refer to caller-visible column order. It must
 // not be used to index a file-local Block, because schema evolution and lazy materialization can

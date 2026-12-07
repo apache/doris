@@ -221,7 +221,7 @@ Status build_nested_children_from_access_node(format::ColumnDefinition* column,
 //     struct children item and quantity.
 //   - MAP<STRING, STRUCT<full_name, age>> should create semantic children key/value directly, then
 //     expand the value struct children full_name and age. Do not introduce a physical entries
-//     wrapper here: ColumnMapper and TableReader treat MAP children as [key, value].
+//     wrapper here: ColumnMapper and NativeTableReader treat MAP children as [key, value].
 Status build_all_nested_children_from_schema(format::ColumnDefinition* column,
                                              const DataTypePtr& type, const std::string& path,
                                              const format::ColumnDefinition* schema_column,
@@ -376,7 +376,7 @@ Status build_map_children_from_access_node(format::ColumnDefinition* column,
         // A key-only MAP projection is not independently materializable yet. FileScannerV2 can
         // describe a projection such as `m.KEYS`, but the downstream file block -> table block path
         // still builds a ColumnMap from key column + value column + offsets. If the value child is
-        // omitted here, TableReader/ColumnMapper cannot reconstruct a valid table MAP column even
+        // omitted here, NativeTableReader/ColumnMapper cannot reconstruct a valid table MAP column even
         // though the query only needs keys.
         //
         // Example:

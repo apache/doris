@@ -56,27 +56,43 @@ struct ReadProfile {
 
 // Common query runtime and split semantics for native, JNI and Arrow execution.
 // This class owns no physical FileReader, column mapper, delete state or cache bitmap.
+// It remains abstract: each execution model supplies get_block() and its resource lifecycle.
 class TableReaderRuntime : public ITableReader {
 public:
+    // Store query-scoped options and establish counters before derived initialization is timed.
     Status init(TableReadOptions&& options) override;
+    // Normalize and retain the size hint; derived readers forward it to their active children.
     void set_batch_size(size_t batch_size) override;
+    // Install split snapshots/partitions, reset terminal COUNT state, and evaluate safe partition
+    // pruning or table-metadata COUNT. Derived implementations own prior physical-reader cleanup.
     Status prepare_split(const SplitReadOptions& options) override;
+    // Update shared snapshot/digest state; derived readers prepare executable predicates and
+    // propagate compatible changes to their own physical reader or active child.
     Status refresh_conjuncts(
             VExprContextSPtrs conjuncts,
             std::optional<uint64_t> condition_cache_digest = std::nullopt,
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr) override;
+    // Expose the result of the shared partition-pruning phase.
     bool current_split_pruned() const override { return _current_split_pruned; }
+    // Expose whether shared preparation selected table-metadata COUNT for this split.
     bool current_split_uses_metadata_count() const override {
         return _current_split_uses_metadata_count;
     }
+    // Default to no refinement without I/O. Native implementations or wrappers can override it.
     Status build_physical_splits(const FileScanSplit&, std::vector<FileScanSplit>*, bool*) override;
+    // Reset shared split flags/count state only; derived implementations release their resources.
     Status abort_split() override;
+    // Apply the shared abort reset only. This cannot close a JNI/Arrow/native resource it does not own.
     Status close() override;
+    // Keep cumulative hit accounting separate from split-state reset.
     int64_t condition_cache_hit_count() const override { return _condition_cache_hit_count; }
+    // Report the shared format state; derived readers may append implementation diagnostics.
     std::string debug_string() const override;
+    // Supply common table-global identities/default metadata using the pre-init build context.
     Status annotate_projected_column(const TFileScanSlotInfo&, ProjectedColumnBuildContext*,
                                      ColumnDefinition*) const override;
+    // Shared annotation imposes no additional whole-projection restriction.
     Status validate_projected_columns(const ProjectedColumnBuildContext&) const override {
         return Status::OK();
     }
@@ -86,16 +102,27 @@ public:
     bool TEST_conjuncts_empty() const { return _conjuncts.empty(); }
 #endif
 protected:
+    // Register stable query/file counter names; do not change public Profile paths with class names.
     void _init_profile_counters();
+    // Prepare and evaluate independent partition-pruning clones against a synthetic one-row block.
     Status _evaluate_partition_prune_conjuncts(const VExprContextSPtrs&, bool*);
+    // Admit only expressions whose early evaluation preserves observable evaluation semantics.
     static bool _is_safe_to_pre_execute(const VExprContextSPtr&);
+    // Materialize partition values in table-global coordinates for early predicate evaluation.
     Status _build_partition_prune_block(Block*) const;
+    // Treat both pending rows and terminal zero as an active table-metadata COUNT shortcut.
     bool _is_table_level_count_active() const;
+    // Fill synthetic cardinality carriers with the caller's existing schema and non-NULL defaults.
     Status _materialize_count_rows(size_t rows, Block* block) const;
+    // Emit one query-bounded synthetic batch and decrease the remaining metadata cardinality.
     Status _materialize_next_count_batch(int64_t* remaining_rows, Block* block) const;
+    // Share COUNT iteration between table/file shortcuts; terminal zero stays EOF until reset.
     Status _read_count_batch(int64_t* remaining_rows, Block* block, bool* eos);
+    // Consume the table-level count selected by shared split preparation, without opening storage.
     Status _read_table_level_count(Block* block, bool* eos);
+    // Charge returned physical rows to scanner-owned I/O statistics when those services exist.
     void _record_scan_rows(size_t rows);
+    // Enforce a declared character bound while preserving NULL maps and copy-on-write ownership.
     static void _truncate_char_or_varchar_column(Block* block, size_t idx, int len);
     std::vector<ColumnDefinition> _projected_columns;
     std::map<std::string, Field> _partition_values;

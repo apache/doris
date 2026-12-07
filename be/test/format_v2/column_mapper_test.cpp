@@ -49,8 +49,8 @@
 #include "exprs/vslot_ref.h"
 #include "format_v2/column_mapper_nested.h"
 #include "format_v2/expr/cast.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/schema_projection.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Exprs_types.h"
 #include "runtime/descriptors.h"
 #include "testutil/column_helper.h"
@@ -1297,7 +1297,7 @@ TEST(ColumnMapperCreateMappingTest, ByNameUsesNameMappingForNestedSchemaEvolutio
 // Scenario: SELECT * can carry only the full complex DataType without expanded nested
 // ColumnDefinitions. When an old file has map value STRUCT<age, name> and the table type is
 // STRUCT<age, full_name, gender>, the mapper must still build child mappings instead of letting
-// TableReader cast between incompatible struct shapes.
+// NativeTableReader cast between incompatible struct shapes.
 TEST(ColumnMapperCreateMappingTest, SynthesizesMissingMapValueStructChildrenFromType) {
     const auto int_type = i32();
     const auto string_type = str();
@@ -1877,7 +1877,7 @@ TEST(ColumnMapperCreateMappingTest, MissingColumnFallsBackToMissingMapping) {
 
 // ----------------------------------------------------------------------
 // L1 constants and virtual columns.
-// These tests verify non-file-backed mappings before TableReader materializes
+// These tests verify non-file-backed mappings before NativeTableReader materializes
 // their final values.
 // ----------------------------------------------------------------------
 
@@ -2236,7 +2236,7 @@ TEST(ColumnMapperLocalizeFiltersTest, VisibleLocalFilterAddsPredicateColumnAndCo
 // DORIS-29685: an ID-less Parquet file is matched by positional ids, so a struct root can be
 // mapped while its children stay unmatched. Final materialization then substitutes NULL for those
 // children, which means the physical slot no longer carries the table value: a whole-root predicate
-// such as LIKE(CAST(s AS STRING), '%null%') must stay above TableReader instead of being evaluated
+// such as LIKE(CAST(s AS STRING), '%null%') must stay above NativeTableReader instead of being evaluated
 // on the raw file slot (which would still see the child's physical value and drop the row).
 TEST(ColumnMapperLocalizeFiltersTest, PartiallyMappedStructRootPredicateStaysAboveFileReader) {
     auto table_struct = struct_col("s", 1, {field_id_col("inner", 2, i32())});
@@ -2430,7 +2430,7 @@ TEST(ColumnMapperScanRequestTest, OrdinaryPredicateSlotRetainsPayloadForScannerB
     EXPECT_EQ(request.predicate_columns[0].column_id(), LocalColumnId(0));
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(1));
-    // The scanner evaluates its table-level conjuncts after TableReader returns, so a visible
+    // The scanner evaluates its table-level conjuncts after NativeTableReader returns, so a visible
     // predicate slot cannot be replaced with a default-valued placeholder at the file boundary.
     EXPECT_TRUE(request.predicate_only_columns.empty());
 }
@@ -2622,7 +2622,7 @@ TEST(ColumnMapperScanRequestTest, ArrayStructPathBuildsNestedPredicateFilter) {
 
 // Production ARRAY and STRUCT accessors make their result nullable for missing indices and NULL
 // parents. That execution nullability must not hide a required table child when deciding whether
-// the file predicate may run before TableReader's schema validation.
+// the file predicate may run before NativeTableReader's schema validation.
 TEST(ColumnMapperScanRequestTest, ArrayStructPathKeepsNullableFileLeafAboveRequiredTableLeaf) {
     const auto required_int_type = i32();
     const auto nullable_int_type = make_nullable(required_int_type);
@@ -2653,7 +2653,7 @@ TEST(ColumnMapperScanRequestTest, ArrayStructPathKeepsNullableFileLeafAboveRequi
 }
 
 // ARRAY access projects every element child, so an unrelated narrowing sibling conversion must
-// remain visible to TableReader before any file-local predicate can discard its source row.
+// remain visible to NativeTableReader before any file-local predicate can discard its source row.
 TEST(ColumnMapperScanRequestTest, ArrayStructPathKeepsLossyProjectedSiblingAtTableLevel) {
     const auto int_type = i32();
     const auto bigint_type = i64();
@@ -3185,7 +3185,7 @@ TEST_F(ColumnMapperCastTest, NestedElementAtConjunctRewritesExactLiteralToFileTy
 
 // Scenario: an old file allows NULL for a nested leaf that the current table declares required.
 // Although every non-NULL INT value and the literal 15 can be promoted to BIGINT exactly, the
-// predicate must stay above TableReader. If `file_s.b > 15` ran first for rows [NULL, 20], it would
+// predicate must stay above NativeTableReader. If `file_s.b > 15` ran first for rows [NULL, 20], it would
 // discard NULL and prevent table-schema materialization from reporting the nullable-to-required
 // contract violation.
 TEST_F(ColumnMapperCastTest,
@@ -3219,7 +3219,7 @@ TEST_F(ColumnMapperCastTest,
 }
 
 // Scenario: a narrowing file-to-table cast can produce NULL or an error for values that do not fit
-// the table leaf. Evaluating that cast below TableReader can filter those rows before
+// the table leaf. Evaluating that cast below NativeTableReader can filter those rows before
 // _align_column_nullability() validates the required table child. Keep the predicate at table level
 // so schema materialization observes every source row first.
 TEST_F(ColumnMapperCastTest, NestedElementAtConjunctStaysTableLevelForNonLosslessFileToTableCast) {

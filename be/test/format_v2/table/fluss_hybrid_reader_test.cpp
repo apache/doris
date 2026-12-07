@@ -27,7 +27,7 @@
 #include "core/block/block.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 #include "util/stopwatch.hpp"
@@ -48,7 +48,7 @@ void take_a_clock_tick() {
 
 // Stands in for either child: it records what it was asked to prepare, which is all these tests
 // need - the children's own behaviour has its own tests.
-class RecordingChildReader : public format::TableReader {
+class RecordingChildReader : public format::NativeTableReader {
 public:
     Status prepare_split(const format::SplitReadOptions& options) override {
         prepared_ranges.push_back(options.current_range);
@@ -86,8 +86,8 @@ public:
                              std::optional<uint64_t> digest = std::nullopt, bool complete = false,
                              std::shared_ptr<const PredicateSnapshot> snapshot = nullptr) override {
         ++refresh_calls;
-        return TableReader::refresh_conjuncts(std::move(conjuncts), digest, complete,
-                                              std::move(snapshot));
+        return NativeTableReader::refresh_conjuncts(std::move(conjuncts), digest, complete,
+                                                    std::move(snapshot));
     }
     int abort_calls = 0;
     int refresh_calls = 0;

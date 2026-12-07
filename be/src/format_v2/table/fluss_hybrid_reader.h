@@ -77,7 +77,7 @@ public:
 private:
     /**
      * What one side of the dispatch cost and produced. Every reader of a scan shares one profile and
-     * therefore one set of the common TableReader timers, so without these a fluss scan's time is a
+     * therefore one set of the common NativeTableReader timers, so without these a fluss scan's time is a
      * single number covering the log side, the lake side and the paimon stack underneath it.
      */
     struct SideMetrics {

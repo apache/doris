@@ -481,7 +481,7 @@ protected:
         params.__set_file_type(TFileType::FILE_LOCAL);
         params.__set_format_type(TFileFormatType::FORMAT_AVRO);
         params.__set_enable_mapping_timestamp_tz(true);
-        std::unique_ptr<format::ITableReader> table = std::make_unique<format::TableReader>();
+        std::unique_ptr<format::ITableReader> table = std::make_unique<format::NativeTableReader>();
         if (load_source) {
             RETURN_IF_ERROR(configure_load(&params, &table));
         }
@@ -893,7 +893,7 @@ TEST(FileScannerV2Test, AvroUsesAdaptiveProbeAndLearnsNarrowAndWideRows) {
     options.__set_preferred_block_size_bytes(1024 * 1024);
     RuntimeState state(options, TQueryGlobals());
     RuntimeProfile profile("avro_adaptive");
-    FileScannerV2 scanner(&state, &profile, std::make_unique<format::TableReader>());
+    FileScannerV2 scanner(&state, &profile, std::make_unique<format::NativeTableReader>());
     scanner._adaptive_batch_predicted_rows_counter =
             ADD_COUNTER(&profile, "Predicted", TUnit::UNIT);
     scanner._adaptive_batch_actual_bytes_counter = ADD_COUNTER(&profile, "Actual", TUnit::BYTES);
@@ -953,7 +953,7 @@ struct RetryableCloseState {
     int close_calls = 0;
 };
 
-class RetryableCloseTableReader final : public format::TableReader {
+class RetryableCloseTableReader final : public format::NativeTableReader {
 public:
     explicit RetryableCloseTableReader(std::shared_ptr<RetryableCloseState> state)
             : _state(std::move(state)) {}
@@ -970,7 +970,7 @@ private:
     std::shared_ptr<RetryableCloseState> _state;
 };
 
-class CapturingSplitTableReader final : public format::TableReader {
+class CapturingSplitTableReader final : public format::NativeTableReader {
 public:
     Status prepare_split(const format::SplitReadOptions& options) override {
         conjunct_count = options.conjuncts.has_value() ? options.conjuncts->size() : 0;
@@ -982,7 +982,7 @@ public:
     size_t partition_prune_conjunct_count = 0;
 };
 
-class CapturingEncryptionInitReader final : public format::TableReader {
+class CapturingEncryptionInitReader final : public format::NativeTableReader {
 public:
     Status init(format::TableReadOptions&& options) override {
         aggregate = options.push_down_agg_type;
@@ -1031,7 +1031,7 @@ TEST(FileScannerV2Test, EncryptionCountDisablesMetadataAggregationForTheWholeSca
     }
 }
 
-class ErrorContextTableReader final : public format::TableReader {
+class ErrorContextTableReader final : public format::NativeTableReader {
 public:
     Status prepare_split(const format::SplitReadOptions&) override { return prepare_status; }
     Status refresh_conjuncts(VExprContextSPtrs, std::optional<uint64_t>, bool,
@@ -1616,7 +1616,7 @@ TEST(FileScannerV2Test, FileScanIoContextUsesExplicitQueryAdaptorOption) {
 }
 
 // Scenario: FileScannerV2 converts only the file formats implemented by format_v2 readers and
-// rejects everything else before TableReader::init sees an unsupported FileFormat.
+// rejects everything else before NativeTableReader::init sees an unsupported FileFormat.
 TEST(FileScannerV2Test, FileFormatConversionMatrix) {
     struct Case {
         TFileFormatType::type input;
@@ -1939,7 +1939,7 @@ TEST(FileScannerV2Test, DataFileSlotClassificationMatrix) {
 }
 
 // Scenario: table conjuncts are cloned into global-index space before they are handed to
-// TableReader. Explicit slot-id mappings use the required_slots order; missing mappings are an
+// NativeTableReader. Explicit slot-id mappings use the required_slots order; missing mappings are an
 // error because a scanner slot id is not a table-global ordinal.
 TEST(FileScannerV2Test, RewriteSlotRefsToGlobalIndexMatrix) {
     const auto int_type = std::make_shared<DataTypeInt32>();

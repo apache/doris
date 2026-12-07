@@ -26,7 +26,7 @@
 
 #include "common/status.h"
 #include "core/data_type/data_type.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "roaring/roaring64map.hh"
 

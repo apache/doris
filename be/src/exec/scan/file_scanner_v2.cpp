@@ -59,6 +59,7 @@
 #include "format_v2/jni/jdbc_reader.h"
 #include "format_v2/jni/max_compute_jni_reader.h"
 #include "format_v2/jni/trino_connector_jni_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/adbc_reader.h"
 #include "format_v2/table/es_reader.h"
@@ -72,7 +73,6 @@
 #include "format_v2/table/mongodb_reader.h"
 #include "format_v2/table/paimon_reader.h"
 #include "format_v2/table/remote_doris_reader.h"
-#include "format_v2/table_reader.h"
 #include "format_v2/wal/wal_table_reader.h"
 #include "io/cache/block_file_cache_profile.h"
 #include "io/fs/file_meta_cache.h"
@@ -138,7 +138,7 @@ bool is_partition_slot(const TFileScanSlotInfo& slot_info, const std::string& co
 
 bool is_data_file_slot(const TFileScanSlotInfo& slot_info, const std::string& column_name) {
     // CSV and other non-self-describing formats need FE slot descriptors for only the columns that
-    // are physically read from the file. Partition/default/virtual columns stay in TableReader's
+    // are physically read from the file. Partition/default/virtual columns stay in NativeTableReader's
     // mapping layer and are materialized after the file-local block is read. New FE provides an
     // explicit category; old FE falls back to `is_file_slot`.
     if (slot_info.__isset.category) {
@@ -536,7 +536,7 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
         if (_block_size_predictor != nullptr) {
             // JNI readers open eagerly in prepare_split(). Always seed the probe before preparing
             // the next split: its metadata-COUNT decision is not available yet, and the state
-            // exposed by TableReader can still describe the preceding split. Metadata shortcuts
+            // exposed by NativeTableReader can still describe the preceding split. Metadata shortcuts
             // ignore this batch size, while row-scan fallbacks need it for their first physical
             // read batch.
             _table_reader->set_batch_size(_predict_reader_batch_rows());
@@ -773,7 +773,7 @@ Status FileScannerV2::_create_table_reader_for_format(
     }
     const auto table_format = table_format_name(range);
     if (table_format == "NotSet" || table_format == "tvf") {
-        *reader = std::make_unique<format::TableReader>();
+        *reader = std::make_unique<format::NativeTableReader>();
     } else if (table_format == "hive") {
         *reader = format::hive::HiveReader::create_unique();
     } else if (table_format == "iceberg") {
@@ -1242,7 +1242,7 @@ bool FileScannerV2::_should_run_adaptive_batch_size(bool predictor_initialized,
                                                     bool current_split_uses_metadata_count) {
     // Metadata COUNT emits synthetic rows and has no physical row width to learn from. A raw COUNT
     // opcode is not sufficient here: unsupported argument counts, mappings, filters, or deletes
-    // make TableReader fall back to materializing normal rows, which still need adaptive batching.
+    // make NativeTableReader fall back to materializing normal rows, which still need adaptive batching.
     return predictor_initialized && !current_split_uses_metadata_count;
 }
 
@@ -1263,7 +1263,7 @@ void FileScannerV2::_update_adaptive_batch_size(const Block& block) {
     if (block.rows() == 0) {
         return;
     }
-    // The sample is taken after TableReader has finalized file-local columns to table columns.
+    // The sample is taken after NativeTableReader has finalized file-local columns to table columns.
     // This matches the memory shape seen by upstream operators and catches very wide nested
     // columns, such as map/string payloads, after the first probe batch.
     bool first_history_sample = !_block_size_predictor->has_history();

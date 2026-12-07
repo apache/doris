@@ -136,10 +136,10 @@ void set_iceberg_delete_field_id(ColumnDefinition* column) {
     }
 }
 
-class PositionDeleteFileTableReader final : public format::TableReader {
+class PositionDeleteFileTableReader final : public format::NativeTableReader {
 public:
     explicit PositionDeleteFileTableReader(const TFileEncryptionInfo* encryption)
-            : TableReader(format::FileReadSemantics::iceberg()) {
+            : NativeTableReader(format::FileReadSemantics::iceberg()) {
         if (encryption != nullptr) {
             _resource_encryption = *encryption;
         }
@@ -147,7 +147,7 @@ public:
     Status prepare_split(const format::SplitReadOptions& options) override {
         auto resource_options = options;
         resource_options.file_encryption = _resource_encryption;
-        RETURN_IF_ERROR(TableReader::prepare_split(resource_options));
+        RETURN_IF_ERROR(NativeTableReader::prepare_split(resource_options));
         return Status::OK();
     }
 

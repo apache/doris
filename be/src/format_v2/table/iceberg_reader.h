@@ -27,8 +27,8 @@
 #include "core/block/block.h"
 #include "format/table/iceberg_delete_file_reader_helper.h"
 #include "format_v2/file_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/table/iceberg_schema_utils.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 
 namespace doris {
@@ -46,17 +46,17 @@ namespace doris::format::iceberg {
 Status prepare_iceberg_initial_default_exprs(format::ColumnDefinition* column);
 
 // Iceberg table-level reader.
-// It reuses TableReader for split orchestration, dynamic partition pruning and table-block
+// It reuses NativeTableReader for split orchestration, dynamic partition pruning and table-block
 // finalization, while composing a FileReader for physical data-file reads instead of inheriting
 // from a concrete file-format reader.
-class IcebergTableReader : public format::TableReader {
+class IcebergTableReader : public format::NativeTableReader {
 public:
-    IcebergTableReader() : TableReader(FileReadSemantics::iceberg()) {}
+    IcebergTableReader() : NativeTableReader(FileReadSemantics::iceberg()) {}
     ~IcebergTableReader() override = default;
     static Status validate_variant_file_mappings(
             FileFormat format, const std::vector<format::ColumnMapping>& mappings);
     Status init(format::TableReadOptions&& options) override {
-        RETURN_IF_ERROR(format::TableReader::init(std::move(options)));
+        RETURN_IF_ERROR(format::NativeTableReader::init(std::move(options)));
         _mapper_options.mode = format::TableColumnMappingMode::BY_FIELD_ID;
         _mapper_options.reject_missing_required_field =
                 supports_iceberg_scan_semantics_v2(_scan_params);
@@ -103,7 +103,7 @@ protected:
         if (_positional_id_fallback) {
             return std::nullopt;
         }
-        return format::TableReader::_condition_cache_localized_digest(file_request);
+        return format::NativeTableReader::_condition_cache_localized_digest(file_request);
     }
 
     void configure_mapper_options(format::TableColumnMapperOptions* options) const {
@@ -143,7 +143,7 @@ private:
     static constexpr size_t ICEBERG_ROW_POS_BLOCK_POSITION = 1;
 
     bool _scan_has_any_authoritative_name_mapping() const;
-    // annotate_file_schema() runs before TableReader stores the file schema, so the mode is also
+    // annotate_file_schema() runs before NativeTableReader stores the file schema, so the mode is also
     // computable from the schema being annotated.
     format::TableColumnMappingMode _mapping_mode(
             const std::vector<format::ColumnDefinition>& file_schema) const {
@@ -190,7 +190,7 @@ private:
     // Append row position column to file scan request for position delete handling.
     Status _append_row_position_output_column(format::FileScanRequest* request);
     // Append equality delete predicates to file scan request based on the delete files in iceberg
-    // params. DeleteVector and position delete files use the common DeleteRows path in TableReader.
+    // params. DeleteVector and position delete files use the common DeleteRows path in NativeTableReader.
     using EqualityDeleteColumnPath = std::vector<const format::ColumnDefinition*>;
     Status _append_equality_delete_predicates(format::FileScanRequest* request);
     Status _append_equality_delete_predicate(

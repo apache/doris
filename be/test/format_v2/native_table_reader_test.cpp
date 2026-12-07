@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 #include <arrow/api.h>
 #include <arrow/io/api.h>
@@ -79,10 +79,10 @@
 
 namespace doris::format {
 
-TEST(TableReaderTest, Int96TimezoneOverridePreservesIntermediateSchemas) {
+TEST(NativeTableReaderTest, Int96TimezoneOverridePreservesIntermediateSchemas) {
     TFileScanRangeParams params;
-    EXPECT_FALSE(TableReader::_get_int96_timezone_override(nullptr).has_value());
-    EXPECT_FALSE(TableReader::_get_int96_timezone_override(&params).has_value());
+    EXPECT_FALSE(NativeTableReader::_get_int96_timezone_override(nullptr).has_value());
+    EXPECT_FALSE(NativeTableReader::_get_int96_timezone_override(&params).has_value());
     // Field 36 predates the version marker; its explicit value is already a complete contract.
     for (const std::string zone : {"Asia/Shanghai", "UTC", ""}) {
         using namespace apache::thrift::protocol;
@@ -96,29 +96,31 @@ TEST(TableReaderTest, Int96TimezoneOverridePreservesIntermediateSchemas) {
         protocol.writeStructEnd();
         params.read(&protocol);
         EXPECT_FALSE(params.__isset.parquet_timestamp_semantics_version);
-        ASSERT_TRUE(TableReader::_get_int96_timezone_override(&params).has_value());
-        EXPECT_EQ(*TableReader::_get_int96_timezone_override(&params), zone);
+        ASSERT_TRUE(NativeTableReader::_get_int96_timezone_override(&params).has_value());
+        EXPECT_EQ(*NativeTableReader::_get_int96_timezone_override(&params), zone);
     }
 
     params.__set_hive_parquet_time_zone("Asia/Shanghai");
     params.__set_parquet_timestamp_semantics_version(1);
-    ASSERT_TRUE(TableReader::_get_int96_timezone_override(&params).has_value());
-    EXPECT_EQ(*TableReader::_get_int96_timezone_override(&params), "Asia/Shanghai");
+    ASSERT_TRUE(NativeTableReader::_get_int96_timezone_override(&params).has_value());
+    EXPECT_EQ(*NativeTableReader::_get_int96_timezone_override(&params), "Asia/Shanghai");
 
     params.__isset.hive_parquet_time_zone = false;
-    ASSERT_TRUE(TableReader::_get_int96_timezone_override(&params).has_value());
-    EXPECT_TRUE(TableReader::_get_int96_timezone_override(&params)->empty());
+    ASSERT_TRUE(NativeTableReader::_get_int96_timezone_override(&params).has_value());
+    EXPECT_TRUE(NativeTableReader::_get_int96_timezone_override(&params)->empty());
 
     params.__set_parquet_timestamp_semantics_version(0);
-    EXPECT_FALSE(TableReader::_get_int96_timezone_override(&params).has_value());
+    EXPECT_FALSE(NativeTableReader::_get_int96_timezone_override(&params).has_value());
     params.__set_hive_parquet_time_zone("UTC");
-    ASSERT_TRUE(TableReader::_get_int96_timezone_override(&params).has_value());
-    EXPECT_EQ("UTC", *TableReader::_get_int96_timezone_override(&params));
+    ASSERT_TRUE(NativeTableReader::_get_int96_timezone_override(&params).has_value());
+    EXPECT_EQ("UTC", *NativeTableReader::_get_int96_timezone_override(&params));
 }
 
 namespace {
 
-std::vector<int32_t> projection_ids(const std::vector<LocalColumnIndex>& projections) {
+// Unity can combine this suite with mapper tests; keep their helper names distinct.
+std::vector<int32_t> native_reader_projection_ids(
+        const std::vector<LocalColumnIndex>& projections) {
     std::vector<int32_t> ids;
     ids.reserve(projections.size());
     for (const auto& projection : projections) {
@@ -140,9 +142,10 @@ TEST(LocalColumnIndexTest, MergeUnionsPartialChildrenAndFullProjectionDominates)
 
     ASSERT_TRUE(merge_local_column_index(&target, source).ok());
     ASSERT_FALSE(target.project_all_children);
-    ASSERT_EQ(std::vector<int32_t>({1, 2, 3}), projection_ids(target.children));
+    ASSERT_EQ(std::vector<int32_t>({1, 2, 3}), native_reader_projection_ids(target.children));
     ASSERT_FALSE(target.children[1].project_all_children);
-    ASSERT_EQ(std::vector<int32_t>({20, 21}), projection_ids(target.children[1].children));
+    ASSERT_EQ(std::vector<int32_t>({20, 21}),
+              native_reader_projection_ids(target.children[1].children));
     ASSERT_TRUE(target.children[2].project_all_children);
 
     LocalColumnIndex full_source {.index = 10};
@@ -151,7 +154,7 @@ TEST(LocalColumnIndexTest, MergeUnionsPartialChildrenAndFullProjectionDominates)
     ASSERT_TRUE(merge_local_column_index(&target, full_source).ok());
     ASSERT_TRUE(target.project_all_children);
     // The full projection makes selection-only children redundant, but child 4 carries semantics.
-    ASSERT_EQ(std::vector<int32_t>({4}), projection_ids(target.children));
+    ASSERT_EQ(std::vector<int32_t>({4}), native_reader_projection_ids(target.children));
     ASSERT_TRUE(target.children.back().timestamp_is_adjusted_to_utc.has_value());
     EXPECT_TRUE(*target.children.back().timestamp_is_adjusted_to_utc);
 
@@ -161,7 +164,7 @@ TEST(LocalColumnIndexTest, MergeUnionsPartialChildrenAndFullProjectionDominates)
     semantic_source.children.back().timestamp_is_adjusted_to_utc = false;
     ASSERT_TRUE(merge_local_column_index(&full_target, semantic_source).ok());
     ASSERT_TRUE(full_target.project_all_children);
-    ASSERT_EQ(std::vector<int32_t>({5}), projection_ids(full_target.children));
+    ASSERT_EQ(std::vector<int32_t>({5}), native_reader_projection_ids(full_target.children));
     ASSERT_TRUE(full_target.children[0].timestamp_is_adjusted_to_utc.has_value());
     EXPECT_FALSE(*full_target.children[0].timestamp_is_adjusted_to_utc);
 }
@@ -189,7 +192,7 @@ TEST(LocalColumnIndexTest, MergeKeepsTimestampSemanticsWhenProjectionBecomesFull
     EXPECT_TRUE(target.project_all_children);
     // Child 1 selected nothing beyond what the full projection already takes, so it goes; the two
     // that name a semantic stay.
-    ASSERT_EQ(std::vector<int32_t>({2, 3}), projection_ids(target.children));
+    ASSERT_EQ(std::vector<int32_t>({2, 3}), native_reader_projection_ids(target.children));
     ASSERT_TRUE(target.children[0].timestamp_is_adjusted_to_utc.has_value());
     EXPECT_TRUE(*target.children[0].timestamp_is_adjusted_to_utc);
     ASSERT_TRUE(target.children[1].timestamp_is_adjusted_to_utc.has_value());
@@ -207,8 +210,9 @@ TEST(LocalColumnIndexTest, MergeKeepsOnlyThePathToANestedTimestampSemantic) {
 
     ASSERT_TRUE(merge_local_column_index(&target, LocalColumnIndex {.index = 10}).ok());
     EXPECT_TRUE(target.project_all_children);
-    ASSERT_EQ(std::vector<int32_t>({1}), projection_ids(target.children));
-    ASSERT_EQ(std::vector<int32_t>({12}), projection_ids(target.children[0].children));
+    ASSERT_EQ(std::vector<int32_t>({1}), native_reader_projection_ids(target.children));
+    ASSERT_EQ(std::vector<int32_t>({12}),
+              native_reader_projection_ids(target.children[0].children));
     ASSERT_TRUE(target.children[0].children[0].timestamp_is_adjusted_to_utc.has_value());
     EXPECT_TRUE(*target.children[0].children[0].timestamp_is_adjusted_to_utc);
 }
@@ -565,14 +569,14 @@ private:
     std::string _name;
 };
 
-class TableReaderMaterializeTestHelper final : public TableReader {
+class TableReaderMaterializeTestHelper final : public NativeTableReader {
 public:
-    using TableReader::_materialize_mapping_column;
-    using TableReader::_materialize_complex_mapping_column;
-    using TableReader::_materialize_map_mapping_column;
+    using NativeTableReader::_materialize_mapping_column;
+    using NativeTableReader::_materialize_complex_mapping_column;
+    using NativeTableReader::_materialize_map_mapping_column;
 };
 
-TEST(TableReaderTest, UnknownCollectionChildrenPreserveOffsetsAndParentNulls) {
+TEST(NativeTableReaderTest, UnknownCollectionChildrenPreserveOffsetsAndParentNulls) {
     auto nested = std::make_shared<DataTypeUInt8>();
     nested->set_null_literal(true);
     const auto null_type = make_nullable(nested);
@@ -639,7 +643,7 @@ TEST(TableReaderTest, UnknownCollectionChildrenPreserveOffsetsAndParentNulls) {
     }
 }
 
-TEST(TableReaderTest, LastProjectionDetachesNestedMapWithoutCopyingStrings) {
+TEST(NativeTableReaderTest, LastProjectionDetachesNestedMapWithoutCopyingStrings) {
     auto keys = ColumnString::create();
     keys->insert_data(std::string(1UL << 20, 'k').data(), 1UL << 20);
     auto values = ColumnString::create();
@@ -1322,7 +1326,7 @@ ColumnDefinition make_table_column(int32_t id, const std::string& name, const Da
         column.identifier = Field::create_field<TYPE_INT>(id);
     }
     column.name = name;
-    // TableReader tests model external table scan descriptors. Those table columns are nullable
+    // NativeTableReader tests model external table scan descriptors. Those table columns are nullable
     // even when the Parquet file field itself is required, so keep the test schema aligned with
     // the real scan contract at the construction boundary.
     column.type = make_table_test_type(type);
@@ -1413,26 +1417,26 @@ MutableColumnPtr make_not_null_nullable_column(MutableColumnPtr nested_column) {
     return ColumnNullable::create(std::move(nested_column), std::move(null_map));
 }
 
-class TableReaderCharVarcharTestHelper final : public TableReader {
+class TableReaderCharVarcharTestHelper final : public NativeTableReader {
 public:
-    using TableReader::_should_truncate_char_or_varchar_column;
-    using TableReader::_truncate_char_or_varchar_column;
+    using NativeTableReader::_should_truncate_char_or_varchar_column;
+    using NativeTableReader::_truncate_char_or_varchar_column;
 };
 
-class TableReaderCastTestHelper final : public TableReader {
+class TableReaderCastTestHelper final : public NativeTableReader {
 public:
-    using TableReader::_cast_column_to_type;
-    using TableReader::_materialize_array_mapping_column;
-    using TableReader::_materialize_map_mapping_column;
-    using TableReader::_materialize_mapping_column;
-    using TableReader::_materialize_present_child_mapping_column;
-    using TableReader::_materialize_struct_mapping_column;
-    using TableReader::_project_collection_parent_null_map_for_hidden_entries;
-    using TableReader::_requires_collection_parent_null_map;
-    using TableReader::_requires_parent_null_map_for_alignment;
+    using NativeTableReader::_cast_column_to_type;
+    using NativeTableReader::_materialize_array_mapping_column;
+    using NativeTableReader::_materialize_map_mapping_column;
+    using NativeTableReader::_materialize_mapping_column;
+    using NativeTableReader::_materialize_present_child_mapping_column;
+    using NativeTableReader::_materialize_struct_mapping_column;
+    using NativeTableReader::_project_collection_parent_null_map_for_hidden_entries;
+    using NativeTableReader::_requires_collection_parent_null_map;
+    using NativeTableReader::_requires_parent_null_map_for_alignment;
 };
 
-TEST(TableReaderTest, TruncateCharOrVarcharPredicateOnlyAppliesToParquetStringWidthMismatch) {
+TEST(NativeTableReaderTest, TruncateCharOrVarcharPredicateOnlyAppliesToParquetStringWidthMismatch) {
     ColumnMapping mapping;
     mapping.table_type = std::make_shared<DataTypeString>(3, TYPE_VARCHAR);
     mapping.file_type = std::make_shared<DataTypeString>(10, TYPE_VARCHAR);
@@ -1453,7 +1457,7 @@ TEST(TableReaderTest, TruncateCharOrVarcharPredicateOnlyAppliesToParquetStringWi
             TableReaderCharVarcharTestHelper::_should_truncate_char_or_varchar_column(mapping));
 }
 
-TEST(TableReaderTest, TruncateCharOrVarcharColumnKeepsNullMap) {
+TEST(NativeTableReaderTest, TruncateCharOrVarcharColumnKeepsNullMap) {
     auto nested = ColumnString::create();
     nested->insert_data("abcdef", 6);
     nested->insert_data("xyz", 3);
@@ -1680,7 +1684,7 @@ public:
             _state->condition_cache_ctx->filter_result != nullptr &&
             !_state->condition_cache_ctx->filter_result->empty()) {
             // The real file reader marks a granule after local row-level predicates keep at least
-            // one row from that granule. The fake reader does it here so TableReader tests can
+            // one row from that granule. The fake reader does it here so NativeTableReader tests can
             // focus on condition-cache lifecycle decisions without depending on Parquet internals.
             (*_state->condition_cache_ctx->filter_result)[0] = true;
         }
@@ -1787,7 +1791,7 @@ private:
     bool _returned_batch = false;
 };
 
-class FakeTableReader final : public TableReader {
+class FakeTableReader final : public NativeTableReader {
 public:
     FakeTableReader(std::vector<ColumnDefinition> file_schema,
                     std::shared_ptr<FakeFileReaderState> state)
@@ -1816,9 +1820,9 @@ protected:
     }
 
     Status customize_file_scan_request(FileScanRequest* file_request) override {
-        RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
+        RETURN_IF_ERROR(NativeTableReader::customize_file_scan_request(file_request));
         if (_state->inject_delete_conjunct) {
-            // Table-format delete handling is represented in v2 by TableReader injecting
+            // Table-format delete handling is represented in v2 by NativeTableReader injecting
             // delete_conjuncts into the file scan request. The fake reader does not execute it;
             // this only tests that condition cache is disabled once such table-level delete state
             // is present in the request.
@@ -1850,7 +1854,7 @@ private:
     std::unique_ptr<segment_v2::ConditionCache> _cache;
 };
 
-class TransportRecordingTableReader final : public TableReader {
+class TransportRecordingTableReader final : public NativeTableReader {
 public:
     std::vector<std::shared_ptr<io::FileSystemProperties>> observed;
 
@@ -1919,13 +1923,13 @@ void check_split_transport_lifetime(TFileType::type shared_type) {
     EXPECT_TRUE(table.close().ok());
 }
 
-TEST(TableReaderTest, EachSplitSelectsItsOwnTransportWithoutChangingPriorReaders) {
+TEST(NativeTableReaderTest, EachSplitSelectsItsOwnTransportWithoutChangingPriorReaders) {
     for (const auto shared_type : {TFileType::FILE_S3, TFileType::FILE_HDFS}) {
         check_split_transport_lifetime(shared_type);
     }
 }
 
-TEST(TableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
+TEST(NativeTableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     std::vector<ColumnDefinition> projected_columns;
     auto partition_column = make_table_column(0, "part", std::make_shared<DataTypeInt32>());
     partition_column.is_partition_key = true;
@@ -1934,7 +1938,7 @@ TEST(TableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("scanner");
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -1965,7 +1969,7 @@ TEST(TableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     EXPECT_FALSE(reader.current_split_pruned());
 }
 
-TEST(TableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartitionPredicate) {
+TEST(NativeTableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartitionPredicate) {
     std::vector<ColumnDefinition> projected_columns;
     auto partition_column = make_table_column(0, "part", std::make_shared<DataTypeInt32>());
     partition_column.is_partition_key = true;
@@ -1974,7 +1978,7 @@ TEST(TableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartitionPredic
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("scanner");
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -2004,7 +2008,7 @@ TEST(TableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartitionPredic
     EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 0);
 }
 
-TEST(TableReaderTest, ConstantPruningStopsAtUnsafePredicate) {
+TEST(NativeTableReaderTest, ConstantPruningStopsAtUnsafePredicate) {
     std::vector<ColumnDefinition> projected_columns;
     auto partition_column = make_table_column(0, "part", std::make_shared<DataTypeInt32>());
     partition_column.is_partition_key = true;
@@ -2049,7 +2053,7 @@ TEST(TableReaderTest, ConstantPruningStopsAtUnsafePredicate) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, UnsafePredicateStaysOnScannerPath) {
+TEST(NativeTableReaderTest, UnsafePredicateStaysOnScannerPath) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     std::vector<ColumnDefinition> projected_columns;
@@ -2093,7 +2097,7 @@ TEST(TableReaderTest, UnsafePredicateStaysOnScannerPath) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, ArrayContainsReachesMetadataPruningSafeRequestPrefix) {
+TEST(NativeTableReaderTest, ArrayContainsReachesMetadataPruningSafeRequestPrefix) {
     const auto raw_array_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeInt32>());
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(3, "items", raw_array_type));
@@ -2131,7 +2135,7 @@ TEST(TableReaderTest, ArrayContainsReachesMetadataPruningSafeRequestPrefix) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, ComplexArrayContainsIsUnsafeForMetadataPruning) {
+TEST(NativeTableReaderTest, ComplexArrayContainsIsUnsafeForMetadataPruning) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto inner_array_type = std::make_shared<DataTypeArray>(int_type);
     const auto outer_array_type = std::make_shared<DataTypeArray>(inner_array_type);
@@ -2148,7 +2152,7 @@ TEST(TableReaderTest, ComplexArrayContainsIsUnsafeForMetadataPruning) {
     conjunct->close();
 }
 
-TEST(TableReaderTest, ConstantPruningStopsAtUnsafeSlotlessPredicate) {
+TEST(NativeTableReaderTest, ConstantPruningStopsAtUnsafeSlotlessPredicate) {
     std::vector<ColumnDefinition> projected_columns;
     auto partition_column = make_table_column(0, "part", std::make_shared<DataTypeInt32>());
     partition_column.is_partition_key = true;
@@ -2201,7 +2205,7 @@ TEST(TableReaderTest, ConstantPruningStopsAtUnsafeSlotlessPredicate) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, MetadataPruningBoundaryKeepsUnsafeSlotlessBarrier) {
+TEST(NativeTableReaderTest, MetadataPruningBoundaryKeepsUnsafeSlotlessBarrier) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     std::vector<ColumnDefinition> projected_columns;
@@ -2243,7 +2247,7 @@ TEST(TableReaderTest, MetadataPruningBoundaryKeepsUnsafeSlotlessBarrier) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, CanUseInjectedFileReaderForStandaloneUnitTest) {
+TEST(NativeTableReaderTest, CanUseInjectedFileReaderForStandaloneUnitTest) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     file_schema.push_back(make_file_column(1, "value", std::make_shared<DataTypeString>()));
@@ -2282,7 +2286,7 @@ TEST(TableReaderTest, CanUseInjectedFileReaderForStandaloneUnitTest) {
     ASSERT_NE(fake_state->last_request, nullptr);
     ASSERT_EQ(fake_state->last_request->local_positions.at(LocalColumnId(1)).value(), 0);
     ASSERT_EQ(fake_state->last_request->local_positions.at(LocalColumnId(0)).value(), 1);
-    EXPECT_EQ(projection_ids(fake_state->last_request->non_predicate_columns),
+    EXPECT_EQ(native_reader_projection_ids(fake_state->last_request->non_predicate_columns),
               std::vector<int32_t>({1, 0}));
     EXPECT_TRUE(fake_state->last_request->predicate_columns.empty());
 
@@ -2301,7 +2305,7 @@ TEST(TableReaderTest, CanUseInjectedFileReaderForStandaloneUnitTest) {
     EXPECT_TRUE(eos);
 }
 
-TEST(TableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAndRefresh) {
+TEST(NativeTableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAndRefresh) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     std::vector<ColumnDefinition> file_schema {
             make_file_column(0, "id", std::make_shared<DataTypeInt32>())};
@@ -2375,7 +2379,7 @@ TEST(TableReaderTest, PredicateSnapshotDigestIsLazyAndSharedAcrossSplitsAndRefre
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, PredicateSnapshotMemoizesUndigestibleResult) {
+TEST(NativeTableReaderTest, PredicateSnapshotMemoizesUndigestibleResult) {
     size_t calls = 0;
     PredicateSnapshot snapshot(
             {VExprContext::create_shared(std::make_shared<RecordingDigestPredicate>(&calls, 0))});
@@ -2386,7 +2390,7 @@ TEST(TableReaderTest, PredicateSnapshotMemoizesUndigestibleResult) {
     EXPECT_EQ(calls, 1);
 }
 
-TEST(TableReaderTest, SinglePhysicalSplitReusesPlanningReader) {
+TEST(NativeTableReaderTest, SinglePhysicalSplitReusesPlanningReader) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     std::vector<ColumnDefinition> projected_columns;
@@ -2440,7 +2444,7 @@ TEST(TableReaderTest, SinglePhysicalSplitReusesPlanningReader) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, MetadataAggregateKeepsPlanningReaderInsteadOfGeneratingChildren) {
+TEST(NativeTableReaderTest, MetadataAggregateKeepsPlanningReaderInsteadOfGeneratingChildren) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     std::vector<ColumnDefinition> projected_columns;
@@ -2486,7 +2490,7 @@ TEST(TableReaderTest, MetadataAggregateKeepsPlanningReaderInsteadOfGeneratingChi
     EXPECT_EQ(fake_state->close_count, 1);
 }
 
-TEST(TableReaderTest, PhysicalSplitPlanningProfilesZeroAndManyChildren) {
+TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesZeroAndManyChildren) {
     for (const int child_count : {0, 2}) {
         SCOPED_TRACE(child_count);
         std::vector<ColumnDefinition> file_schema;
@@ -2556,7 +2560,7 @@ TEST(TableReaderTest, PhysicalSplitPlanningProfilesZeroAndManyChildren) {
     }
 }
 
-TEST(TableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
+TEST(NativeTableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     std::vector<ColumnDefinition> projected_columns;
@@ -2630,7 +2634,7 @@ TEST(TableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     EXPECT_EQ(children[1].format_split_id, 2);
 }
 
-TEST(TableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
+TEST(NativeTableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     std::vector<ColumnDefinition> projected_columns;
@@ -2678,7 +2682,7 @@ TEST(TableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
     EXPECT_EQ(children[1].format_split_id_end, 4);
 }
 
-TEST(TableReaderTest, CooperativeStopDuringOpenClosesPartialReaderThroughInterface) {
+TEST(NativeTableReaderTest, CooperativeStopDuringOpenClosesPartialReaderThroughInterface) {
     for (const bool stop_init : {false, true}) {
         const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
         auto column = make_table_column(0, "id", std::make_shared<DataTypeInt32>());
@@ -2713,7 +2717,7 @@ TEST(TableReaderTest, CooperativeStopDuringOpenClosesPartialReaderThroughInterfa
     }
 }
 
-TEST(TableReaderTest, CooperativeAtomicStopClosesPartialReaderThroughInterface) {
+TEST(NativeTableReaderTest, CooperativeAtomicStopClosesPartialReaderThroughInterface) {
     for (const bool stop_init : {false, true}) {
         const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
         auto column = make_table_column(0, "id", std::make_shared<DataTypeInt32>());
@@ -2750,7 +2754,7 @@ TEST(TableReaderTest, CooperativeAtomicStopClosesPartialReaderThroughInterface) 
     }
 }
 
-TEST(TableReaderTest, PrepareSplitProfilesPreviousReaderTeardown) {
+TEST(NativeTableReaderTest, PrepareSplitProfilesPreviousReaderTeardown) {
     const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
     std::vector<ColumnDefinition> projected {
             make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
@@ -2786,7 +2790,7 @@ TEST(TableReaderTest, PrepareSplitProfilesPreviousReaderTeardown) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, PhysicalSplitPlanningProfilesAndClosesFailedReaders) {
+TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesAndClosesFailedReaders) {
     for (const bool fail_during_init : {true, false}) {
         SCOPED_TRACE(fail_during_init ? "init" : "build");
         std::vector<ColumnDefinition> file_schema;
@@ -2833,7 +2837,7 @@ TEST(TableReaderTest, PhysicalSplitPlanningProfilesAndClosesFailedReaders) {
     }
 }
 
-TEST(TableReaderTest, PrepareSplitReplacesInitialConjunctSnapshot) {
+TEST(NativeTableReaderTest, PrepareSplitReplacesInitialConjunctSnapshot) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -2871,7 +2875,7 @@ TEST(TableReaderTest, PrepareSplitReplacesInitialConjunctSnapshot) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
+TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     file_schema.push_back(make_file_column(1, "value", std::make_shared<DataTypeString>()));
@@ -2912,9 +2916,9 @@ TEST(TableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     ASSERT_NE(fake_state->pending_request, nullptr);
     EXPECT_EQ(fake_state->pending_request->local_positions,
               fake_state->last_request->local_positions);
-    EXPECT_EQ(projection_ids(fake_state->pending_request->predicate_columns),
+    EXPECT_EQ(native_reader_projection_ids(fake_state->pending_request->predicate_columns),
               std::vector<int32_t>({0}));
-    EXPECT_EQ(projection_ids(fake_state->pending_request->non_predicate_columns),
+    EXPECT_EQ(native_reader_projection_ids(fake_state->pending_request->non_predicate_columns),
               std::vector<int32_t>({1}));
     ASSERT_EQ(fake_state->pending_request->conjuncts.size(), 1);
     EXPECT_TRUE(fake_state->pending_request->conjuncts.front()->root()->is_rf_wrapper());
@@ -2923,7 +2927,7 @@ TEST(TableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, RefreshKeepsActiveMappingProjectionSnapshot) {
+TEST(NativeTableReaderTest, RefreshKeepsActiveMappingProjectionSnapshot) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -2966,7 +2970,7 @@ TEST(TableReaderTest, RefreshKeepsActiveMappingProjectionSnapshot) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, RefreshedConjunctDisablesTableLevelCount) {
+TEST(NativeTableReaderTest, RefreshedConjunctDisablesTableLevelCount) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -3008,7 +3012,7 @@ TEST(TableReaderTest, RefreshedConjunctDisablesTableLevelCount) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, PendingRuntimeFilterDisablesTableLevelCount) {
+TEST(NativeTableReaderTest, PendingRuntimeFilterDisablesTableLevelCount) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -3054,7 +3058,7 @@ TEST(TableReaderTest, PendingRuntimeFilterDisablesTableLevelCount) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, CountStarFallbackKeepsLateRuntimeFilterCarrierValues) {
+TEST(NativeTableReaderTest, CountStarFallbackKeepsLateRuntimeFilterCarrierValues) {
     const doris::test::ScopedTempDirectory test_dir("doris_table_reader_count_star_late_rf_test");
     const auto file_path = (test_dir.path() / "split.parquet").string();
     write_int_pair_parquet_file(file_path, {1, 2, 3, 4, 5, 6}, {10, 20, 30, 40, 50, 60},
@@ -3067,7 +3071,7 @@ TEST(TableReaderTest, CountStarFallbackKeepsLateRuntimeFilterCarrierValues) {
     TQueryOptions query_options;
     query_options.__set_batch_size(2);
     RuntimeState state {query_options, TQueryGlobals()};
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -3106,7 +3110,7 @@ TEST(TableReaderTest, CountStarFallbackKeepsLateRuntimeFilterCarrierValues) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, FinalRuntimeFilterRefreshRestoresCountStarPlaceholder) {
+TEST(NativeTableReaderTest, FinalRuntimeFilterRefreshRestoresCountStarPlaceholder) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(
             make_file_column(0, "planner_carrier", std::make_shared<DataTypeInt32>()));
@@ -3156,7 +3160,7 @@ TEST(TableReaderTest, FinalRuntimeFilterRefreshRestoresCountStarPlaceholder) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, FinalRuntimeFilterKeepsResidualPredicateInputMaterialized) {
+TEST(NativeTableReaderTest, FinalRuntimeFilterKeepsResidualPredicateInputMaterialized) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "residual_key", std::make_shared<DataTypeInt32>()));
     file_schema.push_back(make_file_column(1, "rf_key", std::make_shared<DataTypeInt32>()));
@@ -3204,7 +3208,7 @@ TEST(TableReaderTest, FinalRuntimeFilterKeepsResidualPredicateInputMaterialized)
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, SinglePhysicalSplitUsesFinalRuntimeFilterPlaceholderSnapshot) {
+TEST(NativeTableReaderTest, SinglePhysicalSplitUsesFinalRuntimeFilterPlaceholderSnapshot) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(
             make_file_column(0, "planner_carrier", std::make_shared<DataTypeInt32>()));
@@ -3254,7 +3258,7 @@ TEST(TableReaderTest, SinglePhysicalSplitUsesFinalRuntimeFilterPlaceholderSnapsh
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, PendingRuntimeFilterDisablesMinMaxPushdown) {
+TEST(NativeTableReaderTest, PendingRuntimeFilterDisablesMinMaxPushdown) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_pending_rf_minmax_test";
     std::filesystem::remove_all(test_dir);
@@ -3269,7 +3273,7 @@ TEST(TableReaderTest, PendingRuntimeFilterDisablesMinMaxPushdown) {
     set_name_identifiers(&projected_columns);
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -3309,7 +3313,7 @@ TEST(TableReaderTest, PendingRuntimeFilterDisablesMinMaxPushdown) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, SlotlessConjunctDisablesAggregatePushdown) {
+TEST(NativeTableReaderTest, SlotlessConjunctDisablesAggregatePushdown) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -3354,7 +3358,7 @@ TEST(TableReaderTest, SlotlessConjunctDisablesAggregatePushdown) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, AbortSplitClearsReaderAfterIgnorableNotFound) {
+TEST(NativeTableReaderTest, AbortSplitClearsReaderAfterIgnorableNotFound) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     std::vector<ColumnDefinition> projected_columns;
@@ -3396,7 +3400,7 @@ TEST(TableReaderTest, AbortSplitClearsReaderAfterIgnorableNotFound) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, PushDownCountRecordsReaderRowsBeforeClosingReader) {
+TEST(NativeTableReaderTest, PushDownCountRecordsReaderRowsBeforeClosingReader) {
     const auto nullable_int_type = make_nullable(std::make_shared<DataTypeInt32>());
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", nullable_int_type));
@@ -3449,7 +3453,7 @@ TEST(TableReaderTest, PushDownCountRecordsReaderRowsBeforeClosingReader) {
     EXPECT_EQ(fake_state->last_aggregate_request->columns[0].projection.local_id(), 0);
 }
 
-TEST(TableReaderTest, PushDownCountEmitsAtMostOneRuntimeBatch) {
+TEST(NativeTableReaderTest, PushDownCountEmitsAtMostOneRuntimeBatch) {
     const auto nullable_bigint_type = make_nullable(std::make_shared<DataTypeInt64>());
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", nullable_bigint_type));
@@ -3501,7 +3505,7 @@ TEST(TableReaderTest, PushDownCountEmitsAtMostOneRuntimeBatch) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, PushDownCountStarIgnoresProjectedPlaceholderColumn) {
+TEST(NativeTableReaderTest, PushDownCountStarIgnoresProjectedPlaceholderColumn) {
     const auto nullable_int_type = make_nullable(std::make_shared<DataTypeInt32>());
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "nullable_id", nullable_int_type));
@@ -3549,7 +3553,7 @@ TEST(TableReaderTest, PushDownCountStarIgnoresProjectedPlaceholderColumn) {
     EXPECT_TRUE(fake_state->last_aggregate_request->columns.empty());
 }
 
-TEST(TableReaderTest, PushDownCountFallsBackWhenSemanticArgumentsAreAbsent) {
+TEST(NativeTableReaderTest, PushDownCountFallsBackWhenSemanticArgumentsAreAbsent) {
     const auto nullable_int_type = make_nullable(std::make_shared<DataTypeInt32>());
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", nullable_int_type));
@@ -3591,7 +3595,7 @@ TEST(TableReaderTest, PushDownCountFallsBackWhenSemanticArgumentsAreAbsent) {
     EXPECT_FALSE(reader.current_split_uses_metadata_count());
 }
 
-TEST(TableReaderTest, PushDownCountFallsBackForMultipleArguments) {
+TEST(NativeTableReaderTest, PushDownCountFallsBackForMultipleArguments) {
     const auto nullable_int_type = make_nullable(std::make_shared<DataTypeInt32>());
     const auto nullable_string_type = make_nullable(std::make_shared<DataTypeString>());
     std::vector<ColumnDefinition> file_schema;
@@ -3635,7 +3639,7 @@ TEST(TableReaderTest, PushDownCountFallsBackForMultipleArguments) {
     EXPECT_FALSE(reader.current_split_uses_metadata_count());
 }
 
-TEST(TableReaderTest, PushDownCountFallsBackForNullableToRequiredMapping) {
+TEST(NativeTableReaderTest, PushDownCountFallsBackForNullableToRequiredMapping) {
     const auto nullable_int_type = make_nullable(std::make_shared<DataTypeInt32>());
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", nullable_int_type));
@@ -3680,7 +3684,7 @@ TEST(TableReaderTest, PushDownCountFallsBackForNullableToRequiredMapping) {
     EXPECT_FALSE(fake_state->last_aggregate_request.has_value());
 }
 
-TEST(TableReaderTest, PushDownCountFallsBackForCastMapping) {
+TEST(NativeTableReaderTest, PushDownCountFallsBackForCastMapping) {
     const auto nullable_int_type = make_nullable(std::make_shared<DataTypeInt32>());
     const auto nullable_bigint_type = make_nullable(std::make_shared<DataTypeInt64>());
     std::vector<ColumnDefinition> file_schema;
@@ -3722,7 +3726,7 @@ TEST(TableReaderTest, PushDownCountFallsBackForCastMapping) {
     EXPECT_FALSE(fake_state->last_aggregate_request.has_value());
 }
 
-TEST(TableReaderTest, PushDownCountStopConvertsAggregateEndOfFileToEos) {
+TEST(NativeTableReaderTest, PushDownCountStopConvertsAggregateEndOfFileToEos) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -3765,12 +3769,12 @@ TEST(TableReaderTest, PushDownCountStopConvertsAggregateEndOfFileToEos) {
     EXPECT_EQ(fake_state->close_count, 1);
 }
 
-TEST(TableReaderTest, NormalizesPhysicalDataLocationAndPreservesLogicalIdentity) {
+TEST(NativeTableReaderTest, NormalizesPhysicalDataLocationAndPreservesLogicalIdentity) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("physical_data_location");
     TFileScanRangeParams params;
     params.__set_file_type(TFileType::FILE_HDFS);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({.projected_columns = {},
                              .conjuncts = {},
                              .format = FileFormat::AVRO,
@@ -3802,7 +3806,7 @@ TEST(TableReaderTest, NormalizesPhysicalDataLocationAndPreservesLogicalIdentity)
     EXPECT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, DebugStringCoversReaderStateAndEnumNames) {
+TEST(NativeTableReaderTest, DebugStringCoversReaderStateAndEnumNames) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     file_schema.push_back(make_file_column(1, "value", std::make_shared<DataTypeString>()));
@@ -3863,7 +3867,7 @@ TEST(TableReaderTest, DebugStringCoversReaderStateAndEnumNames) {
                                            FileFormat::TEXT, FileFormat::JNI, FileFormat::ARROW};
     const std::vector<std::string> format_names {"ORC", "CSV", "JSON", "TEXT", "JNI", "ARROW"};
     for (size_t idx = 0; idx < formats.size(); ++idx) {
-        TableReader enum_reader;
+        NativeTableReader enum_reader;
         ASSERT_TRUE(enum_reader
                             .init({
                                     .projected_columns = {},
@@ -3884,7 +3888,7 @@ TEST(TableReaderTest, DebugStringCoversReaderStateAndEnumNames) {
                                                  TPushAggOp::type::COUNT_ON_INDEX};
     const std::vector<std::string> agg_names {"NONE", "MINMAX", "MIX", "COUNT_ON_INDEX"};
     for (size_t idx = 0; idx < agg_ops.size(); ++idx) {
-        TableReader enum_reader;
+        NativeTableReader enum_reader;
         ASSERT_TRUE(enum_reader
                             .init({
                                     .projected_columns = {},
@@ -3902,7 +3906,7 @@ TEST(TableReaderTest, DebugStringCoversReaderStateAndEnumNames) {
     }
 }
 
-TEST(TableReaderTest, AnnotateProjectedColumnUsesCurrentHistorySchemaForNestedTypes) {
+TEST(NativeTableReaderTest, AnnotateProjectedColumnUsesCurrentHistorySchemaForNestedTypes) {
     TFileScanRangeParams scan_params;
     scan_params.__set_current_schema_id(200);
 
@@ -3928,7 +3932,7 @@ TEST(TableReaderTest, AnnotateProjectedColumnUsesCurrentHistorySchemaForNestedTy
     ProjectedColumnBuildContext context;
     context.scan_params = &scan_params;
     TFileScanSlotInfo slot_info;
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.annotate_projected_column(slot_info, &context, &profile_column).ok());
 
     EXPECT_EQ(profile_column.get_identifier_field_id(), 20);
@@ -3948,7 +3952,7 @@ TEST(TableReaderTest, AnnotateProjectedColumnUsesCurrentHistorySchemaForNestedTy
     EXPECT_EQ(context.schema_column->children[1].children[1].get_identifier_field_id(), 25);
 }
 
-TEST(TableReaderTest, NestedCurrentNameWinsBeforeHistoricalAliasForComplexTypes) {
+TEST(NativeTableReaderTest, NestedCurrentNameWinsBeforeHistoricalAliasForComplexTypes) {
     auto profile_field = external_struct_field(
             "profile", 20,
             {external_array_field("renamed_payload", 21, external_schema_field("element", 22),
@@ -3969,7 +3973,7 @@ TEST(TableReaderTest, NestedCurrentNameWinsBeforeHistoricalAliasForComplexTypes)
     ColumnDefinition profile_column = make_table_column(-1, "profile", profile_type);
     ProjectedColumnBuildContext context {.scan_params = &scan_params};
     TFileScanSlotInfo slot_info;
-    TableReader reader;
+    NativeTableReader reader;
 
     ASSERT_TRUE(reader.annotate_projected_column(slot_info, &context, &profile_column).ok());
 
@@ -3983,7 +3987,7 @@ TEST(TableReaderTest, NestedCurrentNameWinsBeforeHistoricalAliasForComplexTypes)
     ASSERT_EQ(context.schema_column->children[1].children.size(), 2);
 }
 
-TEST(TableReaderTest, SchemaEvolutionRestoresSpatialIdentityWithoutProjection) {
+TEST(NativeTableReaderTest, SchemaEvolutionRestoresSpatialIdentityWithoutProjection) {
     const DataTypes types {
             std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY),
             std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY, "EPSG:3857"),
@@ -4008,7 +4012,7 @@ TEST(TableReaderTest, SchemaEvolutionRestoresSpatialIdentityWithoutProjection) {
             params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
             params.__set_current_schema_id(100);
             params.__set_history_schema_info({external_schema(100, {field})});
-            TableReader reader;
+            NativeTableReader reader;
             reader._scan_params = &params;
             DataTypePtr fallback = std::make_shared<DataTypeVarbinary>();
             if (nullable) {
@@ -4023,7 +4027,7 @@ TEST(TableReaderTest, SchemaEvolutionRestoresSpatialIdentityWithoutProjection) {
     }
 }
 
-TEST(TableReaderTest, SchemaEvolutionKeepsResolvedSpatialIdentity) {
+TEST(NativeTableReaderTest, SchemaEvolutionKeepsResolvedSpatialIdentity) {
     const DataTypes types {
             std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY),
             std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY, "EPSG:3857"),
@@ -4031,7 +4035,7 @@ TEST(TableReaderTest, SchemaEvolutionKeepsResolvedSpatialIdentity) {
             std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY, "EPSG:4326", "karney")};
     TColumnType carrier;
     carrier.__set_type(TPrimitiveType::STRING);
-    TableReader reader;
+    NativeTableReader reader;
     TFileScanSlotInfo slot_info;
     for (const auto& spatial : types) {
         for (bool nullable : {false, true}) {
@@ -4087,7 +4091,7 @@ TEST(TableReaderTest, SchemaEvolutionKeepsResolvedSpatialIdentity) {
     }
 }
 
-TEST(TableReaderTest, AnnotateProjectedColumnPrefersCurrentNameOverHistoricalAlias) {
+TEST(NativeTableReaderTest, AnnotateProjectedColumnPrefersCurrentNameOverHistoricalAlias) {
     auto renamed_field = external_schema_field("renamed_b", 1, {"b"});
     renamed_field.field_ptr->__set_name_mapping_is_authoritative(true);
     auto current_field = external_schema_field("b", 2);
@@ -4102,7 +4106,7 @@ TEST(TableReaderTest, AnnotateProjectedColumnPrefersCurrentNameOverHistoricalAli
     ColumnDefinition projected = make_table_column(-1, "b", std::make_shared<DataTypeInt32>());
     ProjectedColumnBuildContext context {.scan_params = &scan_params};
     TFileScanSlotInfo slot_info;
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.annotate_projected_column(slot_info, &context, &projected).ok());
 
     EXPECT_EQ(projected.get_identifier_field_id(), 2);
@@ -4110,7 +4114,7 @@ TEST(TableReaderTest, AnnotateProjectedColumnPrefersCurrentNameOverHistoricalAli
     EXPECT_TRUE(projected.name_mapping.empty());
 }
 
-TEST(TableReaderTest, LegacyPlanRetainsOrderedCurrentNameAndAliasLookup) {
+TEST(NativeTableReaderTest, LegacyPlanRetainsOrderedCurrentNameAndAliasLookup) {
     auto renamed_field = external_schema_field("renamed_b", 1, {"b"});
     renamed_field.field_ptr->__set_name_mapping_is_authoritative(true);
     auto current_field = external_schema_field("b", 2);
@@ -4125,7 +4129,7 @@ TEST(TableReaderTest, LegacyPlanRetainsOrderedCurrentNameAndAliasLookup) {
     ColumnDefinition projected = make_table_column(-1, "b", std::make_shared<DataTypeInt32>());
     ProjectedColumnBuildContext context {.scan_params = &old_fe_scan_params};
     TFileScanSlotInfo slot_info;
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.annotate_projected_column(slot_info, &context, &projected).ok());
 
     EXPECT_EQ(projected.get_identifier_field_id(), 1);
@@ -4133,7 +4137,7 @@ TEST(TableReaderTest, LegacyPlanRetainsOrderedCurrentNameAndAliasLookup) {
     EXPECT_EQ(projected.name_mapping, std::vector<std::string>({"b"}));
 }
 
-TEST(TableReaderTest, IcebergInitialDefaultMetadataOverridesGenericBinaryDefaultExpr) {
+TEST(NativeTableReaderTest, IcebergInitialDefaultMetadataOverridesGenericBinaryDefaultExpr) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_top_level_binary_initial_default_test";
@@ -4167,7 +4171,7 @@ TEST(TableReaderTest, IcebergInitialDefaultMetadataOverridesGenericBinaryDefault
 
     std::vector<ColumnDefinition> projected_columns = {id_column, binary_column};
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({.projected_columns = projected_columns,
                              .conjuncts = {},
                              .format = FileFormat::PARQUET,
@@ -4189,7 +4193,7 @@ TEST(TableReaderTest, IcebergInitialDefaultMetadataOverridesGenericBinaryDefault
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, IcebergLegacyPlanKeepsGenericBinaryDefaultExpr) {
+TEST(NativeTableReaderTest, IcebergLegacyPlanKeepsGenericBinaryDefaultExpr) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_legacy_binary_default_test";
     std::filesystem::remove_all(test_dir);
@@ -4211,7 +4215,7 @@ TEST(TableReaderTest, IcebergLegacyPlanKeepsGenericBinaryDefaultExpr) {
             Field::create_field<TYPE_VARBINARY>(StringView("Ej5FZ+ibEtOkVkJmFBdAAA=="))));
     ProjectedColumnBuildContext context {.scan_params = &old_fe_scan_params};
     TFileScanSlotInfo slot_info;
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.annotate_projected_column(slot_info, &context, &binary_column).ok());
 
     EXPECT_FALSE(binary_column.initial_default_value.has_value());
@@ -4237,7 +4241,7 @@ TEST(TableReaderTest, IcebergLegacyPlanKeepsGenericBinaryDefaultExpr) {
     auto id_column = make_table_column(-1, "id", std::make_shared<DataTypeInt32>());
     std::vector<ColumnDefinition> projected_columns = {id_column, binary_column};
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    TableReader data_reader;
+    NativeTableReader data_reader;
     ASSERT_TRUE(data_reader
                         .init({.projected_columns = projected_columns,
                                .conjuncts = {},
@@ -4258,7 +4262,7 @@ TEST(TableReaderTest, IcebergLegacyPlanKeepsGenericBinaryDefaultExpr) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ExplicitEmptyNameMappingDoesNotMatchCurrentFileName) {
+TEST(NativeTableReaderTest, ExplicitEmptyNameMappingDoesNotMatchCurrentFileName) {
     auto unmapped_field = external_schema_field("b", 2);
     unmapped_field.field_ptr->__set_name_mapping({});
     unmapped_field.field_ptr->__set_name_mapping_is_authoritative(true);
@@ -4271,7 +4275,7 @@ TEST(TableReaderTest, ExplicitEmptyNameMappingDoesNotMatchCurrentFileName) {
     ProjectedColumnBuildContext context;
     context.scan_params = &scan_params;
     TFileScanSlotInfo slot_info;
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.annotate_projected_column(slot_info, &context, &table_column).ok());
     ASSERT_TRUE(table_column.has_name_mapping);
 
@@ -4282,7 +4286,7 @@ TEST(TableReaderTest, ExplicitEmptyNameMappingDoesNotMatchCurrentFileName) {
     EXPECT_FALSE(mapper.mappings()[0].file_local_id.has_value());
 }
 
-TEST(TableReaderTest, LegacyFeEmptyNameMappingStillMatchesCurrentFileName) {
+TEST(NativeTableReaderTest, LegacyFeEmptyNameMappingStillMatchesCurrentFileName) {
     auto legacy_field = external_schema_field("b", 2);
     legacy_field.field_ptr->__set_name_mapping({});
     TFileScanRangeParams scan_params;
@@ -4294,7 +4298,7 @@ TEST(TableReaderTest, LegacyFeEmptyNameMappingStillMatchesCurrentFileName) {
     ProjectedColumnBuildContext context;
     context.scan_params = &scan_params;
     TFileScanSlotInfo slot_info;
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.annotate_projected_column(slot_info, &context, &table_column).ok());
     ASSERT_FALSE(table_column.has_name_mapping);
 
@@ -4306,7 +4310,7 @@ TEST(TableReaderTest, LegacyFeEmptyNameMappingStillMatchesCurrentFileName) {
     EXPECT_EQ(*mapper.mappings()[0].file_local_id, 0);
 }
 
-TEST(TableReaderTest, ComplexRematerializeCastsScalarChildToTableType) {
+TEST(NativeTableReaderTest, ComplexRematerializeCastsScalarChildToTableType) {
     const auto string_type = std::make_shared<DataTypeString>();
     const auto nullable_string_type = make_nullable(string_type);
     const auto file_struct_type = make_nullable(std::make_shared<DataTypeStruct>(
@@ -4369,7 +4373,7 @@ TEST(TableReaderTest, ComplexRematerializeCastsScalarChildToTableType) {
     EXPECT_EQ(city_values.get_data_at(1).to_string(), "London");
 }
 
-TEST(TableReaderTest, ComplexRematerializeCastsNonNullableScalarChildWithNullableFileType) {
+TEST(NativeTableReaderTest, ComplexRematerializeCastsNonNullableScalarChildWithNullableFileType) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto bigint_type = std::make_shared<DataTypeInt64>();
     const auto nullable_int_type = make_nullable(int_type);
@@ -4404,7 +4408,7 @@ TEST(TableReaderTest, ComplexRematerializeCastsNonNullableScalarChildWithNullabl
     EXPECT_EQ(child_values.get_element(1), 20);
 }
 
-TEST(TableReaderTest, ScalarCastUsesRuntimeNullableDateTimeColumnShape) {
+TEST(NativeTableReaderTest, ScalarCastUsesRuntimeNullableDateTimeColumnShape) {
     const auto file_type = std::make_shared<DataTypeDateTimeV2>(6);
     const auto table_type = make_nullable(file_type);
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -4450,7 +4454,7 @@ TEST(TableReaderTest, ScalarCastUsesRuntimeNullableDateTimeColumnShape) {
     EXPECT_EQ(result->size(), 1);
 }
 
-TEST(TableReaderTest, ScalarCastHandlesNullableRuntimeColumnForRequiredDateTime) {
+TEST(NativeTableReaderTest, ScalarCastHandlesNullableRuntimeColumnForRequiredDateTime) {
     const auto table_type = std::make_shared<DataTypeDateTimeV2>(6);
     const auto file_type = table_type;
     const auto runtime_type = make_nullable(file_type);
@@ -4497,7 +4501,7 @@ TEST(TableReaderTest, ScalarCastHandlesNullableRuntimeColumnForRequiredDateTime)
     EXPECT_EQ(result->size(), 1);
 }
 
-TEST(TableReaderTest, ScalarCastPromotesRequiredTargetForNullableRuntimeColumn) {
+TEST(NativeTableReaderTest, ScalarCastPromotesRequiredTargetForNullableRuntimeColumn) {
     const auto file_type = make_nullable(std::make_shared<DataTypeInt32>());
     const auto table_type = std::make_shared<DataTypeInt64>();
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -4528,7 +4532,7 @@ TEST(TableReaderTest, ScalarCastPromotesRequiredTargetForNullableRuntimeColumn) 
     EXPECT_EQ(nested_result.get_element(1), 20);
 }
 
-TEST(TableReaderTest, ScalarProjectionMaterializesNullableFileColumnAsRequiredTableColumn) {
+TEST(NativeTableReaderTest, ScalarProjectionMaterializesNullableFileColumnAsRequiredTableColumn) {
     const auto file_type = make_nullable(std::make_shared<DataTypeInt64>());
     const auto table_type = std::make_shared<DataTypeInt64>();
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -4576,7 +4580,7 @@ TEST(TableReaderTest, ScalarProjectionMaterializesNullableFileColumnAsRequiredTa
     EXPECT_EQ(required_result.get_element(1), 20);
 }
 
-TEST(TableReaderTest, ScalarProjectionRejectsNullInRequiredTableColumn) {
+TEST(NativeTableReaderTest, ScalarProjectionRejectsNullInRequiredTableColumn) {
     const auto file_type = make_nullable(std::make_shared<DataTypeInt64>());
     const auto table_type = std::make_shared<DataTypeInt64>();
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -4625,7 +4629,7 @@ TEST(TableReaderTest, ScalarProjectionRejectsNullInRequiredTableColumn) {
               std::string::npos);
 }
 
-TEST(TableReaderTest, CollectionParentMaskSkipsLargeArrayWhenNearerMaskCoversVisibleNull) {
+TEST(NativeTableReaderTest, CollectionParentMaskSkipsLargeArrayWhenNearerMaskCoversVisibleNull) {
     constexpr size_t visible_entries = 500000;
     const size_t entries = visible_entries + 1;
     const auto int_type = std::make_shared<DataTypeInt32>();
@@ -4649,7 +4653,7 @@ TEST(TableReaderTest, CollectionParentMaskSkipsLargeArrayWhenNearerMaskCoversVis
             &parent_null_map, nullable_elements, nullable_struct_type, 2, offsets));
 }
 
-TEST(TableReaderTest, CollectionParentMaskSkipsLargeMapWhenNearerMaskCoversVisibleNull) {
+TEST(NativeTableReaderTest, CollectionParentMaskSkipsLargeMapWhenNearerMaskCoversVisibleNull) {
     constexpr size_t visible_entries = 500000;
     const size_t entries = visible_entries + 1;
     const auto int_type = std::make_shared<DataTypeInt32>();
@@ -4673,7 +4677,7 @@ TEST(TableReaderTest, CollectionParentMaskSkipsLargeMapWhenNearerMaskCoversVisib
             &parent_null_map, nullable_value_structs, nullable_struct_type, 2, offsets));
 }
 
-TEST(TableReaderTest, CollectionParentMaskKeepsRequiredNullInHiddenEntry) {
+TEST(NativeTableReaderTest, CollectionParentMaskKeepsRequiredNullInHiddenEntry) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto struct_type =
             std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"value"});
@@ -4695,7 +4699,7 @@ TEST(TableReaderTest, CollectionParentMaskKeepsRequiredNullInHiddenEntry) {
             &parent_null_map, nullable_elements, nullable_struct_type, 2, offsets));
 }
 
-TEST(TableReaderTest, ReopenSplitAfterClose) {
+TEST(NativeTableReaderTest, ReopenSplitAfterClose) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_test";
     std::filesystem::remove_all(test_dir);
@@ -4716,7 +4720,7 @@ TEST(TableReaderTest, ReopenSplitAfterClose) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(
@@ -4731,8 +4735,8 @@ TEST(TableReaderTest, ReopenSplitAfterClose) {
 
     // Simulate the scanner lifecycle for three different splits:
     // init() once, then repeat prepare_split() -> get_block() -> close().
-    // This verifies TableReader::close() fully releases the previous low-level reader and task
-    // state, so a later prepare_split() can open and read a new split on the same TableReader.
+    // This verifies NativeTableReader::close() fully releases the previous low-level reader and task
+    // state, so a later prepare_split() can open and read a new split on the same NativeTableReader.
     // The table-level conjunct is also rebuilt for each split. The projection order puts value
     // before id, so the pushed conjunct has to be rewritten to the ParquetReader file-local block
     // position every time a new split is opened.
@@ -4766,8 +4770,8 @@ TEST(TableReaderTest, ReopenSplitAfterClose) {
 }
 
 // Scenario: requests without file-local row conjuncts do not produce a row-level survivor bitmap,
-// so TableReader must not enable condition cache.
-TEST(TableReaderTest, ConditionCacheSkipsRequestWithoutFileLocalConjuncts) {
+// so NativeTableReader must not enable condition cache.
+TEST(NativeTableReaderTest, ConditionCacheSkipsRequestWithoutFileLocalConjuncts) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -4804,7 +4808,7 @@ TEST(TableReaderTest, ConditionCacheSkipsRequestWithoutFileLocalConjuncts) {
 
 // A scanner predicate can localize to P AND Q in one schema and only Q after evolution.
 // Both the localized subset and the scanner/session/RF seed must distinguish cached bitmaps.
-TEST(TableReaderTest, ConditionCacheSeparatesLocalizedPredicatesAndScannerSeeds) {
+TEST(NativeTableReaderTest, ConditionCacheSeparatesLocalizedPredicatesAndScannerSeeds) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> schema {
             make_file_column(0, "id", std::make_shared<DataTypeInt32>())};
@@ -4852,7 +4856,7 @@ TEST(TableReaderTest, ConditionCacheSeparatesLocalizedPredicatesAndScannerSeeds)
     scan(false, 19, true);
 }
 
-TEST(TableReaderTest, ConditionCacheHashesLocalPredicatesOnceAndRejectsZeroDigest) {
+TEST(NativeTableReaderTest, ConditionCacheHashesLocalPredicatesOnceAndRejectsZeroDigest) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> schema {
             make_file_column(0, "id", std::make_shared<DataTypeInt32>())};
@@ -4890,7 +4894,7 @@ TEST(TableReaderTest, ConditionCacheHashesLocalPredicatesOnceAndRejectsZeroDiges
     }
 }
 
-TEST(TableReaderTest, ConditionCacheSeparatesInt96TimezoneContracts) {
+TEST(NativeTableReaderTest, ConditionCacheSeparatesInt96TimezoneContracts) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> file_schema {
             make_file_column(0, "id", std::make_shared<DataTypeInt32>())};
@@ -4944,7 +4948,7 @@ TEST(TableReaderTest, ConditionCacheSeparatesInt96TimezoneContracts) {
     scan(params, true);
 }
 
-TEST(TableReaderTest, Int96ConditionCacheCannotHideRowsUnderAnotherTimezone) {
+TEST(NativeTableReaderTest, Int96ConditionCacheCannotHideRowsUnderAnotherTimezone) {
     ScopedConditionCacheForTest cache;
     TimezoneUtils::load_timezones_to_cache();
     const doris::test::ScopedTempDirectory scoped_path("table_reader_test");
@@ -4988,7 +4992,7 @@ TEST(TableReaderTest, Int96ConditionCacheCannotHideRowsUnderAnotherTimezone) {
                  {"Asia/Shanghai", "1970-01-01 08:00:00.000000"}}) {
         TFileScanRangeParams params;
         params.__set_hive_parquet_time_zone(zone);
-        TableReader reader;
+        NativeTableReader reader;
         ASSERT_TRUE(reader.init({.projected_columns = columns,
                                  .conjuncts = {},
                                  .format = FileFormat::PARQUET,
@@ -5017,7 +5021,7 @@ TEST(TableReaderTest, Int96ConditionCacheCannotHideRowsUnderAnotherTimezone) {
                 VLiteral::create_shared(int_type, Field::create_field<TYPE_TINYINT>(4)));
         TFileScanRangeParams params;
         params.__set_hive_parquet_time_zone(zone);
-        TableReader reader;
+        NativeTableReader reader;
         ASSERT_TRUE(reader.init({.projected_columns = columns,
                                  .conjuncts = {prepared_conjunct(&state, predicate)},
                                  .format = FileFormat::PARQUET,
@@ -5049,9 +5053,9 @@ TEST(TableReaderTest, Int96ConditionCacheCannotHideRowsUnderAnotherTimezone) {
 }
 
 // Scenario: a standalone caller has only the initial digest for stable predicate P, while its
-// current conjunct snapshot also contains an RF. Without an explicit split digest, TableReader must
+// current conjunct snapshot also contains an RF. Without an explicit split digest, NativeTableReader must
 // not store P AND RF under P's stale key.
-TEST(TableReaderTest, ConditionCacheSkipsRuntimeFilterWithoutSplitDigest) {
+TEST(NativeTableReaderTest, ConditionCacheSkipsRuntimeFilterWithoutSplitDigest) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -5092,7 +5096,7 @@ TEST(TableReaderTest, ConditionCacheSkipsRuntimeFilterWithoutSplitDigest) {
 // Scenario: FileScannerV2 supplies a non-zero digest computed from the exact Ready RF payload in
 // this split. The RF wrapper is no longer a reason to disable condition cache; a MISS context is
 // created and can be published under that payload-specific key after EOF.
-TEST(TableReaderTest, ConditionCacheAllowsRuntimeFilterCoveredBySplitDigest) {
+TEST(NativeTableReaderTest, ConditionCacheAllowsRuntimeFilterCoveredBySplitDigest) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
@@ -5139,7 +5143,7 @@ TEST(TableReaderTest, ConditionCacheAllowsRuntimeFilterCoveredBySplitDigest) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEntry) {
+TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEntry) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
@@ -5204,7 +5208,7 @@ TEST(TableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEntry) {
     EXPECT_EQ(handle.get_base_granule(), 0);
 }
 
-TEST(TableReaderTest, ConditionCacheRefinedChildrenAssembleFragmentsOnceInAnyOrder) {
+TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenAssembleFragmentsOnceInAnyOrder) {
     constexpr int CHILDREN = 128;
     constexpr int64_t FILE_SIZE = CHILDREN * 100;
     constexpr uint64_t DIGEST = 23;
@@ -5288,7 +5292,7 @@ TEST(TableReaderTest, ConditionCacheRefinedChildrenAssembleFragmentsOnceInAnyOrd
     }
 }
 
-TEST(TableReaderTest, ConditionCacheRefinedChildrenRejectMismatchedOrIncompleteFragments) {
+TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenRejectMismatchedOrIncompleteFragments) {
     for (int failure = 0; failure < 3; ++failure) {
         ScopedConditionCacheForTest cache;
         RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -5342,7 +5346,7 @@ TEST(TableReaderTest, ConditionCacheRefinedChildrenRejectMismatchedOrIncompleteF
     }
 }
 
-TEST(TableReaderTest, ConditionCacheSerialEntryIsReusedByRefinedChild) {
+TEST(NativeTableReaderTest, ConditionCacheSerialEntryIsReusedByRefinedChild) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
@@ -5412,7 +5416,7 @@ TEST(TableReaderTest, ConditionCacheSerialEntryIsReusedByRefinedChild) {
     ASSERT_TRUE(child_reader.close().ok());
 }
 
-TEST(TableReaderTest, ConditionCacheLateRefreshBeforeOpenUsesRefreshedDigest) {
+TEST(NativeTableReaderTest, ConditionCacheLateRefreshBeforeOpenUsesRefreshedDigest) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
@@ -5493,9 +5497,9 @@ TEST(TableReaderTest, ConditionCacheLateRefreshBeforeOpenUsesRefreshedDigest) {
 }
 
 // Scenario: table-format delete files/deletion vectors are outside the data-file cache key. When
-// TableReader injects delete conjuncts into the file scan request, condition cache must be disabled
+// NativeTableReader injects delete conjuncts into the file scan request, condition cache must be disabled
 // for that split.
-TEST(TableReaderTest, ConditionCacheSkipsRequestWithDeleteConjuncts) {
+TEST(NativeTableReaderTest, ConditionCacheSkipsRequestWithDeleteConjuncts) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
 
@@ -5533,8 +5537,8 @@ TEST(TableReaderTest, ConditionCacheSkipsRequestWithDeleteConjuncts) {
 }
 
 // Scenario: a MISS bitmap is safe to publish only after the physical reader reaches EOF. This test
-// returns EOF together with the first batch and verifies TableReader publishes the marked bitmap.
-TEST(TableReaderTest, ConditionCacheMissPublishesBitmapAfterReaderEof) {
+// returns EOF together with the first batch and verifies NativeTableReader publishes the marked bitmap.
+TEST(NativeTableReaderTest, ConditionCacheMissPublishesBitmapAfterReaderEof) {
     ScopedConditionCacheForTest cache;
 
     std::vector<ColumnDefinition> file_schema;
@@ -5592,9 +5596,9 @@ TEST(TableReaderTest, ConditionCacheMissPublishesBitmapAfterReaderEof) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-// Scenario: LIMIT/cancel can close a reader before it reaches EOF. TableReader must drop the MISS
+// Scenario: LIMIT/cancel can close a reader before it reaches EOF. NativeTableReader must drop the MISS
 // bitmap because unvisited granules would still be false and unsafe for future cache hits.
-TEST(TableReaderTest, ConditionCacheMissIsDroppedWhenReaderClosesBeforeEof) {
+TEST(NativeTableReaderTest, ConditionCacheMissIsDroppedWhenReaderClosesBeforeEof) {
     ScopedConditionCacheForTest cache;
 
     std::vector<ColumnDefinition> file_schema;
@@ -5642,8 +5646,8 @@ TEST(TableReaderTest, ConditionCacheMissIsDroppedWhenReaderClosesBeforeEof) {
 }
 
 // Scenario: a stop request can arrive while a physical read is in progress. Even if the reader
-// converts that stop into eof=true, TableReader must not publish the partially visited MISS bitmap.
-TEST(TableReaderTest, ConditionCacheMissIsDroppedWhenStopTurnsReadIntoEof) {
+// converts that stop into eof=true, NativeTableReader must not publish the partially visited MISS bitmap.
+TEST(NativeTableReaderTest, ConditionCacheMissIsDroppedWhenStopTurnsReadIntoEof) {
     ScopedConditionCacheForTest cache;
 
     std::vector<ColumnDefinition> file_schema;
@@ -5695,7 +5699,7 @@ TEST(TableReaderTest, ConditionCacheMissIsDroppedWhenStopTurnsReadIntoEof) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(TableReaderTest, PushDownCountFromNewParquetReader) {
+TEST(NativeTableReaderTest, PushDownCountFromNewParquetReader) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_count_test";
     std::filesystem::remove_all(test_dir);
@@ -5710,7 +5714,7 @@ TEST(TableReaderTest, PushDownCountFromNewParquetReader) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -5736,7 +5740,7 @@ TEST(TableReaderTest, PushDownCountFromNewParquetReader) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, TableLevelCountUsesAssignedRowCount) {
+TEST(NativeTableReaderTest, TableLevelCountUsesAssignedRowCount) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_table_count_test";
     std::filesystem::remove_all(test_dir);
@@ -5752,7 +5756,7 @@ TEST(TableReaderTest, TableLevelCountUsesAssignedRowCount) {
     query_options.__set_batch_size(2);
     RuntimeState state {query_options, TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -5794,7 +5798,7 @@ TEST(TableReaderTest, TableLevelCountUsesAssignedRowCount) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, TableLevelCountRequiresExplicitCountStarArguments) {
+TEST(NativeTableReaderTest, TableLevelCountRequiresExplicitCountStarArguments) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_table_count_arguments_test";
     std::filesystem::remove_all(test_dir);
@@ -5811,7 +5815,7 @@ TEST(TableReaderTest, TableLevelCountRequiresExplicitCountStarArguments) {
             std::nullopt, std::vector<GlobalIndex> {GlobalIndex(0)}};
     for (const auto& count_arguments : unsafe_count_arguments) {
         RuntimeState state {TQueryOptions(), TQueryGlobals()};
-        TableReader reader;
+        NativeTableReader reader;
         ASSERT_TRUE(reader.init({
                                         .projected_columns = projected_columns,
                                         .conjuncts = {},
@@ -5844,7 +5848,7 @@ TEST(TableReaderTest, TableLevelCountRequiresExplicitCountStarArguments) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownMinMaxFromNewParquetReader) {
+TEST(NativeTableReaderTest, PushDownMinMaxFromNewParquetReader) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_minmax_test";
     std::filesystem::remove_all(test_dir);
@@ -5860,7 +5864,7 @@ TEST(TableReaderTest, PushDownMinMaxFromNewParquetReader) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -5891,7 +5895,7 @@ TEST(TableReaderTest, PushDownMinMaxFromNewParquetReader) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownMinMaxFallsBackForFileToTableCast) {
+TEST(NativeTableReaderTest, PushDownMinMaxFallsBackForFileToTableCast) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_minmax_cast_test";
     std::filesystem::remove_all(test_dir);
@@ -5906,7 +5910,7 @@ TEST(TableReaderTest, PushDownMinMaxFallsBackForFileToTableCast) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -5943,7 +5947,7 @@ TEST(TableReaderTest, PushDownMinMaxFallsBackForFileToTableCast) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownMinMaxFromProjectedStructLeaf) {
+TEST(NativeTableReaderTest, PushDownMinMaxFromProjectedStructLeaf) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_minmax_struct_test";
     std::filesystem::remove_all(test_dir);
@@ -5961,7 +5965,7 @@ TEST(TableReaderTest, PushDownMinMaxFromProjectedStructLeaf) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -5993,7 +5997,7 @@ TEST(TableReaderTest, PushDownMinMaxFromProjectedStructLeaf) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownMinMaxFallsBackForProjectedListStructLeaf) {
+TEST(NativeTableReaderTest, PushDownMinMaxFallsBackForProjectedListStructLeaf) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_minmax_list_test";
     std::filesystem::remove_all(test_dir);
@@ -6013,7 +6017,7 @@ TEST(TableReaderTest, PushDownMinMaxFallsBackForProjectedListStructLeaf) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -6062,7 +6066,7 @@ TEST(TableReaderTest, PushDownMinMaxFallsBackForProjectedListStructLeaf) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedListStructReadsSelectedElementChild) {
+TEST(NativeTableReaderTest, ProjectedListStructReadsSelectedElementChild) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_list_projection_test";
     std::filesystem::remove_all(test_dir);
@@ -6084,7 +6088,7 @@ TEST(TableReaderTest, ProjectedListStructReadsSelectedElementChild) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -6122,7 +6126,7 @@ TEST(TableReaderTest, ProjectedListStructReadsSelectedElementChild) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, NestedEqualityReachesParquetBloomProbe) {
+TEST(NativeTableReaderTest, NestedEqualityReachesParquetBloomProbe) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_nested_bloom_test";
     std::filesystem::remove_all(test_dir);
@@ -6155,7 +6159,7 @@ TEST(TableReaderTest, NestedEqualityReachesParquetBloomProbe) {
 
     RuntimeProfile profile("profile");
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(&state, equality)},
@@ -6183,7 +6187,7 @@ TEST(TableReaderTest, NestedEqualityReachesParquetBloomProbe) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ArrayAccessorDoesNotHideRequiredUnreferencedSibling) {
+TEST(NativeTableReaderTest, ArrayAccessorDoesNotHideRequiredUnreferencedSibling) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_array_sibling_nullability_test";
@@ -6216,7 +6220,7 @@ TEST(TableReaderTest, ArrayAccessorDoesNotHideRequiredUnreferencedSibling) {
     const auto root_type = projected_columns[0].type;
     auto predicate = table_array_struct_int_greater_than_expr(0, "items", root_type, table_element,
                                                               nullable_int_type, "a", 5);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(&state, predicate)},
@@ -6238,7 +6242,7 @@ TEST(TableReaderTest, ArrayAccessorDoesNotHideRequiredUnreferencedSibling) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ArrayAccessorDoesNotHideLossyUnreferencedSiblingConversion) {
+TEST(NativeTableReaderTest, ArrayAccessorDoesNotHideLossyUnreferencedSiblingConversion) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_array_sibling_conversion_test";
@@ -6268,7 +6272,7 @@ TEST(TableReaderTest, ArrayAccessorDoesNotHideLossyUnreferencedSiblingConversion
     const auto root_type = projected_columns[0].type;
     auto predicate = table_array_struct_int_greater_than_expr(0, "items", root_type, table_element,
                                                               make_nullable(int_type), "a", 5);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(&state, predicate)},
@@ -6290,7 +6294,7 @@ TEST(TableReaderTest, ArrayAccessorDoesNotHideLossyUnreferencedSiblingConversion
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, RejectedArrayAccessorFencesLaterDefaultConstantPruning) {
+TEST(NativeTableReaderTest, RejectedArrayAccessorFencesLaterDefaultConstantPruning) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_array_constant_pruning_barrier_test";
@@ -6333,7 +6337,7 @@ TEST(TableReaderTest, RejectedArrayAccessorFencesLaterDefaultConstantPruning) {
     default_predicate->add_child(VSlotRef::create_shared(1, 1, -1, nullable_int_type, "z"));
     default_predicate->add_child(table_int32_literal(7));
 
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(&state, accessor_predicate),
@@ -6357,7 +6361,7 @@ TEST(TableReaderTest, RejectedArrayAccessorFencesLaterDefaultConstantPruning) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedListStructReordersRenamedAndMissingElementChildren) {
+TEST(NativeTableReaderTest, ProjectedListStructReordersRenamedAndMissingElementChildren) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_list_schema_evolution_test";
     std::filesystem::remove_all(test_dir);
@@ -6387,7 +6391,7 @@ TEST(TableReaderTest, ProjectedListStructReordersRenamedAndMissingElementChildre
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -6435,7 +6439,7 @@ TEST(TableReaderTest, ProjectedListStructReordersRenamedAndMissingElementChildre
 
 // Scenario: when every projected array-element struct child is missing/default-only, the reader
 // still receives a full element projection and can materialize the default child without crashing.
-TEST(TableReaderTest, ProjectedListStructOnlyMissingElementChildFallsBackToFullElement) {
+TEST(NativeTableReaderTest, ProjectedListStructOnlyMissingElementChildFallsBackToFullElement) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_list_only_missing_child_test";
@@ -6459,7 +6463,7 @@ TEST(TableReaderTest, ProjectedListStructOnlyMissingElementChildFallsBackToFullE
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -6492,7 +6496,7 @@ TEST(TableReaderTest, ProjectedListStructOnlyMissingElementChildFallsBackToFullE
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownMinMaxFallsBackForProjectedMapValueStructLeaf) {
+TEST(NativeTableReaderTest, PushDownMinMaxFallsBackForProjectedMapValueStructLeaf) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_minmax_map_test";
     std::filesystem::remove_all(test_dir);
@@ -6517,7 +6521,7 @@ TEST(TableReaderTest, PushDownMinMaxFallsBackForProjectedMapValueStructLeaf) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -6562,7 +6566,7 @@ TEST(TableReaderTest, PushDownMinMaxFallsBackForProjectedMapValueStructLeaf) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedMapValueStructReordersRenamedAndMissingChildren) {
+TEST(NativeTableReaderTest, ProjectedMapValueStructReordersRenamedAndMissingChildren) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_map_schema_evolution_test";
     std::filesystem::remove_all(test_dir);
@@ -6594,7 +6598,7 @@ TEST(TableReaderTest, ProjectedMapValueStructReordersRenamedAndMissingChildren) 
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -6642,7 +6646,7 @@ TEST(TableReaderTest, ProjectedMapValueStructReordersRenamedAndMissingChildren) 
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, MaterializeMapKeyStructReordersRenamedChildren) {
+TEST(NativeTableReaderTest, MaterializeMapKeyStructReordersRenamedChildren) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto string_type = std::make_shared<DataTypeString>();
     const auto file_key_type =
@@ -6743,7 +6747,7 @@ TEST(TableReaderTest, MaterializeMapKeyStructReordersRenamedChildren) {
 
 // Scenario: map value struct materialization follows DataTypeStruct field order even when
 // ColumnMapping children arrive in a different order from projected ColumnDefinition children.
-TEST(TableReaderTest, MaterializeMapValueStructUsesTableTypeOrder) {
+TEST(NativeTableReaderTest, MaterializeMapValueStructUsesTableTypeOrder) {
     const auto key_type = std::make_shared<DataTypeString>();
     const auto string_type = std::make_shared<DataTypeString>();
     const auto file_value_type = std::make_shared<DataTypeStruct>(
@@ -6831,7 +6835,7 @@ TEST(TableReaderTest, MaterializeMapValueStructUsesTableTypeOrder) {
     EXPECT_EQ(gender_result.get_data_at(1).to_string(), "Male");
 }
 
-TEST(TableReaderTest, PushDownMinMaxOnlyUsesSelectedRowGroupInFileRange) {
+TEST(NativeTableReaderTest, PushDownMinMaxOnlyUsesSelectedRowGroupInFileRange) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_minmax_range_test";
     std::filesystem::remove_all(test_dir);
@@ -6846,7 +6850,7 @@ TEST(TableReaderTest, PushDownMinMaxOnlyUsesSelectedRowGroupInFileRange) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -6873,7 +6877,7 @@ TEST(TableReaderTest, PushDownMinMaxOnlyUsesSelectedRowGroupInFileRange) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownCountOnlyUsesSelectedRowGroupInFileRange) {
+TEST(NativeTableReaderTest, PushDownCountOnlyUsesSelectedRowGroupInFileRange) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_count_range_test";
     std::filesystem::remove_all(test_dir);
@@ -6887,7 +6891,7 @@ TEST(TableReaderTest, PushDownCountOnlyUsesSelectedRowGroupInFileRange) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -6912,7 +6916,7 @@ TEST(TableReaderTest, PushDownCountOnlyUsesSelectedRowGroupInFileRange) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownCountFallsBackWithTableConjunct) {
+TEST(NativeTableReaderTest, PushDownCountFallsBackWithTableConjunct) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_count_conjunct_test";
     std::filesystem::remove_all(test_dir);
@@ -6926,7 +6930,7 @@ TEST(TableReaderTest, PushDownCountFallsBackWithTableConjunct) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(
@@ -6954,7 +6958,7 @@ TEST(TableReaderTest, PushDownCountFallsBackWithTableConjunct) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownCountFallsBackWithFilter) {
+TEST(NativeTableReaderTest, PushDownCountFallsBackWithFilter) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_count_predicate_test";
     std::filesystem::remove_all(test_dir);
@@ -6968,7 +6972,7 @@ TEST(TableReaderTest, PushDownCountFallsBackWithFilter) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(
@@ -6996,7 +7000,7 @@ TEST(TableReaderTest, PushDownCountFallsBackWithFilter) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, NestedStructPredicateAcceptsTableNullableChildren) {
+TEST(NativeTableReaderTest, NestedStructPredicateAcceptsTableNullableChildren) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_nested_struct_predicate_nullability_test";
@@ -7015,7 +7019,7 @@ TEST(TableReaderTest, NestedStructPredicateAcceptsTableNullableChildren) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(
             reader.init({
                                 .projected_columns = projected_columns,
@@ -7047,7 +7051,7 @@ TEST(TableReaderTest, NestedStructPredicateAcceptsTableNullableChildren) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, PushDownMinMaxFallsBackWithoutDirectFileMapping) {
+TEST(NativeTableReaderTest, PushDownMinMaxFallsBackWithoutDirectFileMapping) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_minmax_missing_mapping_test";
     std::filesystem::remove_all(test_dir);
@@ -7062,7 +7066,7 @@ TEST(TableReaderTest, PushDownMinMaxFallsBackWithoutDirectFileMapping) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -7087,7 +7091,7 @@ TEST(TableReaderTest, PushDownMinMaxFallsBackWithoutDirectFileMapping) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, OpenReaderBuildsTableFiltersFromConjuncts) {
+TEST(NativeTableReaderTest, OpenReaderBuildsTableFiltersFromConjuncts) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_conjunct_filter_test";
     std::filesystem::remove_all(test_dir);
@@ -7102,7 +7106,7 @@ TEST(TableReaderTest, OpenReaderBuildsTableFiltersFromConjuncts) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(
@@ -7132,7 +7136,7 @@ TEST(TableReaderTest, OpenReaderBuildsTableFiltersFromConjuncts) {
 
     ASSERT_TRUE(reader.close().ok());
 
-    TableReader filtered_reader;
+    NativeTableReader filtered_reader;
     ASSERT_TRUE(filtered_reader
                         .init({
                                 .projected_columns = projected_columns,
@@ -7157,7 +7161,7 @@ TEST(TableReaderTest, OpenReaderBuildsTableFiltersFromConjuncts) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, OpenReaderPushesVExprPredicateToParquetReader) {
+TEST(NativeTableReaderTest, OpenReaderPushesVExprPredicateToParquetReader) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_column_predicate_test";
     std::filesystem::remove_all(test_dir);
@@ -7174,7 +7178,7 @@ TEST(TableReaderTest, OpenReaderPushesVExprPredicateToParquetReader) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(
@@ -7206,7 +7210,7 @@ TEST(TableReaderTest, OpenReaderPushesVExprPredicateToParquetReader) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, VExprPredicateSurvivesReopenSplit) {
+TEST(NativeTableReaderTest, VExprPredicateSurvivesReopenSplit) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_predicate_reopen_test";
     std::filesystem::remove_all(test_dir);
@@ -7224,7 +7228,7 @@ TEST(TableReaderTest, VExprPredicateSurvivesReopenSplit) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(
@@ -7257,7 +7261,7 @@ TEST(TableReaderTest, VExprPredicateSurvivesReopenSplit) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, CreateScanRequestDeduplicatesSharedPredicateColumns) {
+TEST(NativeTableReaderTest, CreateScanRequestDeduplicatesSharedPredicateColumns) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const std::vector<ColumnDefinition> projected_columns = {
             make_table_column(0, "a", int_type),
@@ -7292,22 +7296,25 @@ TEST(TableReaderTest, CreateScanRequestDeduplicatesSharedPredicateColumns) {
 
     // Both filters reference column a. It must still be read once as a predicate column, and a
     // predicate column must not be repeated as a non-predicate column.
-    EXPECT_EQ(projection_ids(file_request.predicate_columns), std::vector<int32_t>({0, 1, 2}));
-    EXPECT_EQ(projection_ids(file_request.non_predicate_columns), std::vector<int32_t>({3}));
+    EXPECT_EQ(native_reader_projection_ids(file_request.predicate_columns),
+              std::vector<int32_t>({0, 1, 2}));
+    EXPECT_EQ(native_reader_projection_ids(file_request.non_predicate_columns),
+              std::vector<int32_t>({3}));
     ASSERT_EQ(file_request.local_positions.size(), 4);
     EXPECT_EQ(file_request.local_positions.at(LocalColumnId(3)).value(), 0);
     EXPECT_EQ(file_request.local_positions.at(LocalColumnId(0)).value(), 1);
     EXPECT_EQ(file_request.local_positions.at(LocalColumnId(1)).value(), 2);
     EXPECT_EQ(file_request.local_positions.at(LocalColumnId(2)).value(), 3);
-    const auto predicate_column_ids = projection_ids(file_request.predicate_columns);
-    const auto non_predicate_column_ids = projection_ids(file_request.non_predicate_columns);
+    const auto predicate_column_ids = native_reader_projection_ids(file_request.predicate_columns);
+    const auto non_predicate_column_ids =
+            native_reader_projection_ids(file_request.non_predicate_columns);
     for (const auto predicate_column_id : predicate_column_ids) {
         EXPECT_TRUE(std::find(non_predicate_column_ids.begin(), non_predicate_column_ids.end(),
                               predicate_column_id) == non_predicate_column_ids.end());
     }
 }
 
-TEST(TableReaderTest, TrivialArrayChildProjectsNullableStructParentMask) {
+TEST(NativeTableReaderTest, TrivialArrayChildProjectsNullableStructParentMask) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto element_struct_type =
             std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"value"});
@@ -7385,7 +7392,7 @@ TEST(TableReaderTest, TrivialArrayChildProjectsNullableStructParentMask) {
               7);
 }
 
-TEST(TableReaderTest, ParentMaskProjectionOnlyWhenRequiredDescendantCanConsumeIt) {
+TEST(NativeTableReaderTest, ParentMaskProjectionOnlyWhenRequiredDescendantCanConsumeIt) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     auto mutable_values = ColumnInt32::create();
     mutable_values->get_data().assign({1, 2});
@@ -7413,7 +7420,7 @@ TEST(TableReaderTest, ParentMaskProjectionOnlyWhenRequiredDescendantCanConsumeIt
             nullptr, nullable_values_with_null, int_type));
 }
 
-TEST(TableReaderTest, CreateScanRequestPromotesProjectedColumnToPredicateColumn) {
+TEST(NativeTableReaderTest, CreateScanRequestPromotesProjectedColumnToPredicateColumn) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const std::vector<ColumnDefinition> projected_columns = {
             make_table_column(0, "id", int_type),
@@ -7435,15 +7442,17 @@ TEST(TableReaderTest, CreateScanRequestPromotesProjectedColumnToPredicateColumn)
     FileScanRequest file_request;
     ASSERT_TRUE(mapper.create_scan_request({table_filter}, projected_columns, &file_request).ok());
 
-    EXPECT_EQ(projection_ids(file_request.predicate_columns), std::vector<int32_t>({0}));
-    EXPECT_EQ(projection_ids(file_request.non_predicate_columns), std::vector<int32_t>({1}));
+    EXPECT_EQ(native_reader_projection_ids(file_request.predicate_columns),
+              std::vector<int32_t>({0}));
+    EXPECT_EQ(native_reader_projection_ids(file_request.non_predicate_columns),
+              std::vector<int32_t>({1}));
     EXPECT_TRUE(file_request.predicate_only_columns.empty());
     ASSERT_EQ(file_request.local_positions.size(), 2);
     EXPECT_EQ(file_request.local_positions.at(LocalColumnId(0)).value(), 1);
     EXPECT_EQ(file_request.local_positions.at(LocalColumnId(1)).value(), 0);
 }
 
-TEST(TableReaderTest, CreateScanRequestUsesColumnNameForByNamePredicateMapping) {
+TEST(NativeTableReaderTest, CreateScanRequestUsesColumnNameForByNamePredicateMapping) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     std::vector<ColumnDefinition> projected_columns = {
             make_table_column(10, "id", int_type),
@@ -7466,8 +7475,10 @@ TEST(TableReaderTest, CreateScanRequestUsesColumnNameForByNamePredicateMapping) 
     FileScanRequest file_request;
     ASSERT_TRUE(mapper.create_scan_request({table_filter}, projected_columns, &file_request).ok());
 
-    EXPECT_EQ(projection_ids(file_request.predicate_columns), std::vector<int32_t>({0}));
-    EXPECT_EQ(projection_ids(file_request.non_predicate_columns), std::vector<int32_t>({1}));
+    EXPECT_EQ(native_reader_projection_ids(file_request.predicate_columns),
+              std::vector<int32_t>({0}));
+    EXPECT_EQ(native_reader_projection_ids(file_request.non_predicate_columns),
+              std::vector<int32_t>({1}));
     ASSERT_EQ(file_request.conjuncts.size(), 1);
     const auto* localized_slot =
             assert_cast<const VSlotRef*>(file_request.conjuncts[0]->root()->children()[0].get());
@@ -7475,7 +7486,7 @@ TEST(TableReaderTest, CreateScanRequestUsesColumnNameForByNamePredicateMapping) 
     EXPECT_EQ(localized_slot->column_id(), 1);
 }
 
-TEST(TableReaderTest, OpenReaderPushesMultiColumnConjunctToParquetReader) {
+TEST(NativeTableReaderTest, OpenReaderPushesMultiColumnConjunctToParquetReader) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_multi_conjunct_test";
     std::filesystem::remove_all(test_dir);
@@ -7491,7 +7502,7 @@ TEST(TableReaderTest, OpenReaderPushesMultiColumnConjunctToParquetReader) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(
             reader.init({
                                 .projected_columns = projected_columns,
@@ -7531,7 +7542,7 @@ TEST(TableReaderTest, OpenReaderPushesMultiColumnConjunctToParquetReader) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedColumnsFillDefaultForParquetSchemaMismatch) {
+TEST(NativeTableReaderTest, ProjectedColumnsFillDefaultForParquetSchemaMismatch) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_schema_mismatch_test";
     std::filesystem::remove_all(test_dir);
@@ -7546,7 +7557,7 @@ TEST(TableReaderTest, ProjectedColumnsFillDefaultForParquetSchemaMismatch) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -7561,7 +7572,7 @@ TEST(TableReaderTest, ProjectedColumnsFillDefaultForParquetSchemaMismatch) {
     ASSERT_TRUE(reader.prepare_split(build_split_options(file_path)).ok());
 
     // The table projection asks for field id 99, but the ParquetReader exposes only file-local
-    // fields 0 and 1. Missing columns are allowed by the current mapper options, so TableReader
+    // fields 0 and 1. Missing columns are allowed by the current mapper options, so NativeTableReader
     // should still use the Parquet row count and fill a default column in table schema.
     Block block = build_table_block(projected_columns);
     bool eos = false;
@@ -7573,7 +7584,7 @@ TEST(TableReaderTest, ProjectedColumnsFillDefaultForParquetSchemaMismatch) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, DefaultExprResultMatchesNullableTableType) {
+TEST(NativeTableReaderTest, DefaultExprResultMatchesNullableTableType) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_nullable_default_test";
     std::filesystem::remove_all(test_dir);
@@ -7591,7 +7602,7 @@ TEST(TableReaderTest, DefaultExprResultMatchesNullableTableType) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -7625,7 +7636,7 @@ TEST(TableReaderTest, DefaultExprResultMatchesNullableTableType) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, DefaultExprAlignsNestedNullableArrayTableType) {
+TEST(NativeTableReaderTest, DefaultExprAlignsNestedNullableArrayTableType) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_nested_nullable_array_default_test";
@@ -7646,7 +7657,7 @@ TEST(TableReaderTest, DefaultExprAlignsNestedNullableArrayTableType) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -7687,7 +7698,7 @@ TEST(TableReaderTest, DefaultExprAlignsNestedNullableArrayTableType) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedColumnsFillMissingParquetColumnWithDefault) {
+TEST(NativeTableReaderTest, ProjectedColumnsFillMissingParquetColumnWithDefault) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_schema_mismatch_reject_test";
     std::filesystem::remove_all(test_dir);
@@ -7702,7 +7713,7 @@ TEST(TableReaderTest, ProjectedColumnsFillMissingParquetColumnWithDefault) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -7734,7 +7745,7 @@ TEST(TableReaderTest, ProjectedColumnsFillMissingParquetColumnWithDefault) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedStructFillsMissingChildWithBinaryInitialDefault) {
+TEST(NativeTableReaderTest, ProjectedStructFillsMissingChildWithBinaryInitialDefault) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_struct_missing_child_test";
     std::filesystem::remove_all(test_dir);
@@ -7761,7 +7772,7 @@ TEST(TableReaderTest, ProjectedStructFillsMissingChildWithBinaryInitialDefault) 
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -7796,7 +7807,7 @@ TEST(TableReaderTest, ProjectedStructFillsMissingChildWithBinaryInitialDefault) 
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, NestedMissingChildDefaultPreservesStructListAndMapNulls) {
+TEST(NativeTableReaderTest, NestedMissingChildDefaultPreservesStructListAndMapNulls) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_nested_missing_child_default_test";
@@ -7843,7 +7854,7 @@ TEST(TableReaderTest, NestedMissingChildDefaultPreservesStructListAndMapNulls) {
     std::vector<ColumnDefinition> projected_columns = {struct_column, list_column, map_column};
     set_name_identifiers(&projected_columns);
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -7917,7 +7928,7 @@ TEST(TableReaderTest, NestedMissingChildDefaultPreservesStructListAndMapNulls) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ReusedBlockClearsProjectedStructWithNullableChild) {
+TEST(NativeTableReaderTest, ReusedBlockClearsProjectedStructWithNullableChild) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_struct_nullable_child_reuse_test";
@@ -7942,7 +7953,7 @@ TEST(TableReaderTest, ReusedBlockClearsProjectedStructWithNullableChild) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -7975,7 +7986,7 @@ TEST(TableReaderTest, ReusedBlockClearsProjectedStructWithNullableChild) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedRenamedStructPreservesParentDeclaredChildNullability) {
+TEST(NativeTableReaderTest, ProjectedRenamedStructPreservesParentDeclaredChildNullability) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_struct_parent_child_nullability_test";
@@ -8000,7 +8011,7 @@ TEST(TableReaderTest, ProjectedRenamedStructPreservesParentDeclaredChildNullabil
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -8033,7 +8044,7 @@ TEST(TableReaderTest, ProjectedRenamedStructPreservesParentDeclaredChildNullabil
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedPartitionColumnUsesSplitPartitionValue) {
+TEST(NativeTableReaderTest, ProjectedPartitionColumnUsesSplitPartitionValue) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_partition_value_test";
     std::filesystem::remove_all(test_dir);
@@ -8049,7 +8060,7 @@ TEST(TableReaderTest, ProjectedPartitionColumnUsesSplitPartitionValue) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -8066,7 +8077,7 @@ TEST(TableReaderTest, ProjectedPartitionColumnUsesSplitPartitionValue) {
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
 
     // The file has a physical column with the same id/name. The split partition value should still
-    // take precedence and be materialized by TableReader.
+    // take precedence and be materialized by NativeTableReader.
     Block block = build_table_block(projected_columns);
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
@@ -8082,7 +8093,7 @@ TEST(TableReaderTest, ProjectedPartitionColumnUsesSplitPartitionValue) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ConstantPartitionFilterSkipsSplitWhenFalse) {
+TEST(NativeTableReaderTest, ConstantPartitionFilterSkipsSplitWhenFalse) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_constant_partition_filter_skip_test";
@@ -8099,7 +8110,7 @@ TEST(TableReaderTest, ConstantPartitionFilterSkipsSplitWhenFalse) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(
@@ -8126,7 +8137,7 @@ TEST(TableReaderTest, ConstantPartitionFilterSkipsSplitWhenFalse) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ConstantPartitionFilterKeepsSplitWhenTrue) {
+TEST(NativeTableReaderTest, ConstantPartitionFilterKeepsSplitWhenTrue) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir =
             scoped_test_dir.path() / "doris_table_reader_constant_partition_filter_keep_test";
@@ -8143,7 +8154,7 @@ TEST(TableReaderTest, ConstantPartitionFilterKeepsSplitWhenTrue) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {prepared_conjunct(
@@ -8171,7 +8182,7 @@ TEST(TableReaderTest, ConstantPartitionFilterKeepsSplitWhenTrue) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, RuntimeFilterOnConstantPartitionIsNotPreExecuted) {
+TEST(NativeTableReaderTest, RuntimeFilterOnConstantPartitionIsNotPreExecuted) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_constant_runtime_filter";
     std::filesystem::remove_all(test_dir);
@@ -8187,7 +8198,7 @@ TEST(TableReaderTest, RuntimeFilterOnConstantPartitionIsNotPreExecuted) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(
             reader.init({
                                 .projected_columns = projected_columns,
@@ -8217,7 +8228,7 @@ TEST(TableReaderTest, RuntimeFilterOnConstantPartitionIsNotPreExecuted) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ParquetReaderReadsOnlyRowGroupsInFileRange) {
+TEST(NativeTableReaderTest, ParquetReaderReadsOnlyRowGroupsInFileRange) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_file_range_test";
     std::filesystem::remove_all(test_dir);
@@ -8233,7 +8244,7 @@ TEST(TableReaderTest, ParquetReaderReadsOnlyRowGroupsInFileRange) {
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -8267,7 +8278,8 @@ TEST(TableReaderTest, ParquetReaderReadsOnlyRowGroupsInFileRange) {
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedColumnsUseMapperExpressionForSameNameDifferentIdParquetSchema) {
+TEST(NativeTableReaderTest,
+     ProjectedColumnsUseMapperExpressionForSameNameDifferentIdParquetSchema) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_same_name_diff_id_test";
     std::filesystem::remove_all(test_dir);
@@ -8281,7 +8293,7 @@ TEST(TableReaderTest, ProjectedColumnsUseMapperExpressionForSameNameDifferentIdP
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -8311,7 +8323,7 @@ TEST(TableReaderTest, ProjectedColumnsUseMapperExpressionForSameNameDifferentIdP
     std::filesystem::remove_all(test_dir);
 }
 
-TEST(TableReaderTest, ProjectedColumnsUseMapperExpressionsForParquetSchemaMismatch) {
+TEST(NativeTableReaderTest, ProjectedColumnsUseMapperExpressionsForParquetSchemaMismatch) {
     const doris::test::ScopedTempDirectory scoped_test_dir("table_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_table_reader_mapper_expr_test";
     std::filesystem::remove_all(test_dir);
@@ -8326,7 +8338,7 @@ TEST(TableReaderTest, ProjectedColumnsUseMapperExpressionsForParquetSchemaMismat
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     set_name_identifiers(&projected_columns);
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
@@ -8364,7 +8376,7 @@ TEST(TableReaderTest, ProjectedColumnsUseMapperExpressionsForParquetSchemaMismat
 
 } // namespace
 
-TEST(TableReaderTest, ComplexRematerializeCastsNullableScalarChildToRequiredTableType) {
+TEST(NativeTableReaderTest, ComplexRematerializeCastsNullableScalarChildToRequiredTableType) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto bigint_type = std::make_shared<DataTypeInt64>();
     const auto nullable_int_type = make_nullable(int_type);
@@ -8401,7 +8413,7 @@ TEST(TableReaderTest, ComplexRematerializeCastsNullableScalarChildToRequiredTabl
     EXPECT_EQ(result_values.get_element(1), 20);
 }
 
-TEST(TableReaderTest, ComplexRematerializeAllowsRequiredChildNullMaskedByParent) {
+TEST(NativeTableReaderTest, ComplexRematerializeAllowsRequiredChildNullMaskedByParent) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto bigint_type = std::make_shared<DataTypeInt64>();
     const auto nullable_int_type = make_nullable(int_type);
@@ -8461,7 +8473,7 @@ TEST(TableReaderTest, ComplexRematerializeAllowsRequiredChildNullMaskedByParent)
     EXPECT_EQ(assert_cast<const ColumnInt64&>(result_struct.get_column(0)).get_element(1), 10);
 }
 
-TEST(TableReaderTest, ComplexRematerializeRejectsRequiredChildNullUnderPresentParent) {
+TEST(NativeTableReaderTest, ComplexRematerializeRejectsRequiredChildNullUnderPresentParent) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto bigint_type = std::make_shared<DataTypeInt64>();
     const auto nullable_int_type = make_nullable(int_type);
@@ -8515,7 +8527,7 @@ TEST(TableReaderTest, ComplexRematerializeRejectsRequiredChildNullUnderPresentPa
     ASSERT_FALSE(status.ok());
 }
 
-TEST(TableReaderTest, ComplexRematerializeRejectsNullableFileStructForRequiredTableStruct) {
+TEST(NativeTableReaderTest, ComplexRematerializeRejectsNullableFileStructForRequiredTableStruct) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto bigint_type = std::make_shared<DataTypeInt64>();
     const auto nullable_int_type = make_nullable(int_type);
@@ -8569,7 +8581,7 @@ TEST(TableReaderTest, ComplexRematerializeRejectsNullableFileStructForRequiredTa
     ASSERT_FALSE(status.ok());
 }
 
-TEST(TableReaderTest, ComplexRematerializeAcceptsPresentFileStructForRequiredTableStruct) {
+TEST(NativeTableReaderTest, ComplexRematerializeAcceptsPresentFileStructForRequiredTableStruct) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto bigint_type = std::make_shared<DataTypeInt64>();
     const auto nullable_int_type = make_nullable(int_type);
@@ -8700,7 +8712,7 @@ static void expect_nested_spatial_binary_read(TableReaderCastTestHelper& reader,
     }
 }
 
-TEST(TableReaderTest, NestedSpatialLeavesPreserveExplicitBinarySchema) {
+TEST(NativeTableReaderTest, NestedSpatialLeavesPreserveExplicitBinarySchema) {
     const std::string wkb(
             "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?\x00\x00\x00\x00\x00\x00\x00@", 21);
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -8720,7 +8732,7 @@ TEST(TableReaderTest, NestedSpatialLeavesPreserveExplicitBinarySchema) {
     }
 }
 
-TEST(TableReaderTest, ComplexRematerializeCarriesAncestorMaskThroughRequiredStruct) {
+TEST(NativeTableReaderTest, ComplexRematerializeCarriesAncestorMaskThroughRequiredStruct) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto nullable_int_type = make_nullable(int_type);
     const auto file_inner_type = make_nullable(
@@ -8792,7 +8804,7 @@ TEST(TableReaderTest, ComplexRematerializeCarriesAncestorMaskThroughRequiredStru
     EXPECT_EQ(assert_cast<const ColumnInt32&>(result_inner.get_column(0)).get_element(1), 7);
 }
 
-TEST(TableReaderTest, ComplexRematerializeValidatesRequiredCollectionRootNulls) {
+TEST(NativeTableReaderTest, ComplexRematerializeValidatesRequiredCollectionRootNulls) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto nullable_int_type = make_nullable(int_type);
     const auto file_array_type = make_nullable(std::make_shared<DataTypeArray>(nullable_int_type));
@@ -8841,7 +8853,7 @@ TEST(TableReaderTest, ComplexRematerializeValidatesRequiredCollectionRootNulls) 
     EXPECT_TRUE(status.ok()) << status.to_string();
 }
 
-TEST(TableReaderTest, ComplexRematerializeMasksArrayEntriesHiddenByNullRow) {
+TEST(NativeTableReaderTest, ComplexRematerializeMasksArrayEntriesHiddenByNullRow) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto bigint_type = std::make_shared<DataTypeInt64>();
     const auto nullable_int_type = make_nullable(int_type);
@@ -8906,7 +8918,7 @@ TEST(TableReaderTest, ComplexRematerializeMasksArrayEntriesHiddenByNullRow) {
     EXPECT_TRUE(assert_cast<const ColumnNullable&>(*result_column).is_null_at(0));
 }
 
-TEST(TableReaderTest, ComplexRematerializeMasksMapEntriesHiddenByNullRow) {
+TEST(NativeTableReaderTest, ComplexRematerializeMasksMapEntriesHiddenByNullRow) {
     const auto int_type = std::make_shared<DataTypeInt32>();
     const auto bigint_type = std::make_shared<DataTypeInt64>();
     const auto string_type = make_nullable(std::make_shared<DataTypeString>());
@@ -8981,7 +8993,7 @@ TEST(TableReaderTest, ComplexRematerializeMasksMapEntriesHiddenByNullRow) {
     EXPECT_TRUE(assert_cast<const ColumnNullable&>(*result_column).is_null_at(0));
 }
 
-TEST(TableReaderTest, ComplexRematerializeMasksRetainedMapKeyForValueOnlyProjection) {
+TEST(NativeTableReaderTest, ComplexRematerializeMasksRetainedMapKeyForValueOnlyProjection) {
     const auto string_type = std::make_shared<DataTypeString>();
     const auto nullable_string_type = make_nullable(string_type);
     const auto int_type = std::make_shared<DataTypeInt32>();
@@ -9038,7 +9050,7 @@ TEST(TableReaderTest, ComplexRematerializeMasksRetainedMapKeyForValueOnlyProject
     EXPECT_TRUE(assert_cast<const ColumnNullable&>(*result_column).is_null_at(0));
 }
 
-TEST(TableReaderTest, CollectionParentMaskFastPathSkipsEntryScratchForClearMasks) {
+TEST(NativeTableReaderTest, CollectionParentMaskFastPathSkipsEntryScratchForClearMasks) {
     NullMap container_null_map(2, 0);
     NullMap ancestor_null_map(2, 0);
     ColumnArray::Offsets64 offsets {500000, 1000000};
@@ -9053,7 +9065,7 @@ TEST(TableReaderTest, CollectionParentMaskFastPathSkipsEntryScratchForClearMasks
     EXPECT_TRUE(projected_null_map.empty());
 }
 
-TEST(TableReaderTest, CollectionParentMaskSkipsLargeArrayWhenOnlyEmptyRowIsHidden) {
+TEST(NativeTableReaderTest, CollectionParentMaskSkipsLargeArrayWhenOnlyEmptyRowIsHidden) {
     constexpr size_t entries = 500000;
     auto values = ColumnInt32::create(entries, 0);
     auto value_null_map = ColumnUInt8::create(entries, 0);
@@ -9074,7 +9086,7 @@ TEST(TableReaderTest, CollectionParentMaskSkipsLargeArrayWhenOnlyEmptyRowIsHidde
     EXPECT_TRUE(projected_null_map.empty());
 }
 
-TEST(TableReaderTest, CollectionParentMaskSkipsLargeMapWhenOnlyEmptyRowIsHidden) {
+TEST(NativeTableReaderTest, CollectionParentMaskSkipsLargeMapWhenOnlyEmptyRowIsHidden) {
     constexpr size_t entries = 500000;
     auto values = ColumnInt32::create(entries, 0);
     auto value_null_map = ColumnUInt8::create(entries, 0);
@@ -9095,7 +9107,7 @@ TEST(TableReaderTest, CollectionParentMaskSkipsLargeMapWhenOnlyEmptyRowIsHidden)
     EXPECT_TRUE(projected_null_map.empty());
 }
 
-TEST(TableReaderTest, ArrayElementMaterializationPreservesNullMap) {
+TEST(NativeTableReaderTest, ArrayElementMaterializationPreservesNullMap) {
     const auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
     const auto string_type = make_nullable(std::make_shared<DataTypeString>());
     const auto struct_type = std::make_shared<DataTypeStruct>(DataTypes {int_type, string_type},

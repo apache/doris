@@ -133,7 +133,7 @@ struct ColumnMapping {
     DataTypePtr original_file_type;
     std::vector<ColumnDefinition> original_file_children;
     // File children after applying the scan projection. The order follows the file-local semantic
-    // schema, not table child order. TableReader uses this to map table-output children back to the
+    // schema, not table child order. NativeTableReader uses this to map table-output children back to the
     // file-local block layout when projection, predicate-only children, and schema evolution mix.
     std::vector<ColumnDefinition> projected_file_children;
     std::optional<bool> timestamp_is_adjusted_to_utc = std::nullopt;
@@ -274,7 +274,7 @@ protected:
     // should keep all required columns in one scan list.
     virtual bool enable_lazy_materialization() const { return true; }
     // Row-oriented readers such as CSV/Text cannot physically read only a nested child from one
-    // delimited text field. They must scan the whole complex top-level field and let TableReader
+    // delimited text field. They must scan the whole complex top-level field and let NativeTableReader
     // rematerialize the requested table child after row-level filters have run.
     virtual bool force_full_complex_scan_projection() const { return false; }
     // Only Parquet currently has a Variant physical shredding schema and a reader that can

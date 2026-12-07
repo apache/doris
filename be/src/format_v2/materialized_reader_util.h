@@ -40,7 +40,7 @@ struct ColumnDefinition;
 std::vector<ColumnDefinition> materialized_schema_children(const DataTypePtr& type);
 
 // Shared helpers for FileReader implementations that deserialize or build already materialized
-// Doris columns and then hand those columns to TableReader for final mapping.
+// Doris columns and then hand those columns to NativeTableReader for final mapping.
 ColumnPtr make_column_nullable_if_needed(ColumnPtr column, const DataTypePtr& target_type);
 
 // Optional profile counters for text-like readers. Native/JSON do not expose per-reader filter

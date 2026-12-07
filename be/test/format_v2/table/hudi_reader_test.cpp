@@ -138,10 +138,10 @@ TTableFormatFileDesc hudi_table_format_desc(std::optional<int64_t> schema_id) {
     return table_format_params;
 }
 
-class SlowInitTableReader final : public TableReader {
+class SlowInitTableReader final : public NativeTableReader {
 public:
     Status init(TableReadOptions&& options) override {
-        RETURN_IF_ERROR(TableReader::init(std::move(options)));
+        RETURN_IF_ERROR(NativeTableReader::init(std::move(options)));
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.init_timer);
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -155,7 +155,7 @@ public:
     }
 };
 
-class RefreshTrackingTableReader final : public TableReader {
+class RefreshTrackingTableReader final : public NativeTableReader {
 public:
     Status prepare_split(const SplitReadOptions&) override { return Status::OK(); }
 
@@ -165,9 +165,9 @@ public:
                              std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot =
                                      nullptr) override {
         ++refresh_count;
-        return TableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
-                                              all_runtime_filters_applied,
-                                              std::move(predicate_snapshot));
+        return NativeTableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
+                                                    all_runtime_filters_applied,
+                                                    std::move(predicate_snapshot));
     }
 
     int refresh_count = 0;
@@ -371,7 +371,7 @@ TEST(HudiHybridReaderTest, ForwardsLatePredicatesToActiveChild) {
                 child = tracking.get();
                 return tracking;
             },
-            [] { return std::make_unique<TableReader>(); });
+            [] { return std::make_unique<NativeTableReader>(); });
     ASSERT_TRUE(reader.init({
                                     .projected_columns = {},
                                     .conjuncts = {},

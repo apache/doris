@@ -1242,7 +1242,7 @@ Status AvroReader::init(RuntimeState* state) {
         std::unordered_set<const ::avro::Node*> ancestors;
         std::unordered_map<const ::avro::Node*, SchemaCost> schema_sizes;
         const auto schema_cost = expanded_schema_cost(root, &schema_sizes, &ancestors);
-        // get_schema(), TableReader and the mapper copy even unprojected writer fields. Include
+        // get_schema(), NativeTableReader and the mapper copy even unprojected writer fields. Include
         // their retained/transient full-schema copies and mapping names before building any tree.
         _impl->schema_scratch = schema_cost_add(schema_cost.retained, schema_cost.copy, 16);
         Impl::reserve_callback(_impl.get(), _impl->schema_scratch);

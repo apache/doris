@@ -45,7 +45,7 @@ Status HudiReader::prepare_split(const format::SplitReadOptions& options) {
             _split_schema_id = options.current_range.table_format_params.hudi_params.schema_id;
         }
     }
-    RETURN_IF_ERROR(format::TableReader::prepare_split(options));
+    RETURN_IF_ERROR(format::NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     if (current_split_pruned()) {
@@ -67,7 +67,7 @@ format::TableColumnMappingMode HudiReader::mapping_mode() const {
 }
 
 Status HudiReader::init(format::TableReadOptions&& options) {
-    RETURN_IF_ERROR(TableReader::init(std::move(options)));
+    RETURN_IF_ERROR(NativeTableReader::init(std::move(options)));
     // Hudi's native and JNI base-file readers share session-timezone INT96 semantics.
     _decode_options.int96_timezone = parquet_int96_time_zone();
     return Status::OK();

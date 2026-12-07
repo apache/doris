@@ -55,12 +55,12 @@
 #include "format_v2/avro/avro_reader.h"
 #include "format_v2/expr/equality_delete_predicate.h"
 #include "format_v2/expr/evolution_cast.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/orc/orc_reader.h"
 #include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/parquet/reader/column_reader.h"
 #include "format_v2/schema_projection.h"
 #include "format_v2/table/schema_history_util.h"
-#include "format_v2/table_reader.h"
 #include "io/file_factory.h"
 #include "util/debug_points.h"
 #include "util/string_util.h"
@@ -1538,7 +1538,8 @@ static VExprSPtr cast_equality_delete_key(VExprSPtr key_expr, const DataTypePtr&
 Status IcebergTableReader::annotate_projected_column(const TFileScanSlotInfo& slot_info,
                                                      format::ProjectedColumnBuildContext* context,
                                                      format::ColumnDefinition* column) const {
-    RETURN_IF_ERROR(format::TableReader::annotate_projected_column(slot_info, context, column));
+    RETURN_IF_ERROR(
+            format::NativeTableReader::annotate_projected_column(slot_info, context, column));
     DORIS_CHECK(context != nullptr);
     DORIS_CHECK(column != nullptr);
     if (!supports_iceberg_scan_semantics_v2(context->scan_params)) {
@@ -1711,7 +1712,7 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
     }
     auto resource_options = options;
     resource_options.file_encryption = encryption;
-    RETURN_IF_ERROR(TableReader::prepare_split(resource_options));
+    RETURN_IF_ERROR(NativeTableReader::prepare_split(resource_options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     if (current_split_pruned()) {
@@ -1777,7 +1778,7 @@ std::string IcebergTableReader::debug_string() const {
     equality_filters << "]";
 
     std::ostringstream out;
-    out << "IcebergTableReader{base=" << format::TableReader::debug_string()
+    out << "IcebergTableReader{base=" << format::NativeTableReader::debug_string()
         << ", iceberg_params=" << iceberg_params_debug_string(_iceberg_params)
         << ", row_lineage_first_row_id=" << _row_lineage_columns.first_row_id
         << ", row_lineage_last_updated_sequence_number="
@@ -1829,7 +1830,7 @@ Status IcebergTableReader::materialize_virtual_columns(Block* table_block) {
 }
 
 Status IcebergTableReader::customize_file_scan_request(format::FileScanRequest* file_request) {
-    RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
+    RETURN_IF_ERROR(NativeTableReader::customize_file_scan_request(file_request));
     if ((_row_lineage_columns.first_row_id >= 0 && _need_row_lineage_row_id()) ||
         _need_iceberg_rowid() || _need_iceberg_metadata()) {
         RETURN_IF_ERROR(_append_row_position_output_column(file_request));
@@ -1839,7 +1840,7 @@ Status IcebergTableReader::customize_file_scan_request(format::FileScanRequest* 
 }
 
 bool IcebergTableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type) const {
-    if (!TableReader::_supports_aggregate_pushdown(agg_type)) {
+    if (!NativeTableReader::_supports_aggregate_pushdown(agg_type)) {
         return false;
     }
     return _equality_delete_filters.empty();
@@ -2659,7 +2660,7 @@ Status IcebergTableReader::_init_position_delete_rows(
         return Status::OK();
     }
     // Position delete files and deletion vectors both become row-position deletes for the
-    // common TableReader DeletePredicate path. Keep the merged rows in a member vector because
+    // common NativeTableReader DeletePredicate path. Keep the merged rows in a member vector because
     // DeletePredicate stores a reference to the vector used by _delete_rows.
     _position_delete_rows_storage.insert(_position_delete_rows_storage.end(),
                                          position_delete_rows.begin(), position_delete_rows.end());

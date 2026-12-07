@@ -20,15 +20,15 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/schema_projection.h"
-#include "format_v2/table_reader.h"
 
 namespace doris::format {
 namespace {
 
-class TableReaderRequestTestHelper final : public TableReader {
+class TableReaderRequestTestHelper final : public NativeTableReader {
 public:
-    using TableReader::_append_file_scan_column;
+    using NativeTableReader::_append_file_scan_column;
 };
 
 // Scenario: FileScanRequestBuilder owns request-local block positions and merges repeated nested
@@ -57,7 +57,7 @@ TEST(FileScanRequestBuilderTest, MergesNestedProjectionAndKeepsStableBlockPositi
 }
 
 // Scenario: predicate scan columns dominate non-predicate columns because file readers return
-// predicate columns in the same file-local block and TableReader can reuse them for output.
+// predicate columns in the same file-local block and NativeTableReader can reuse them for output.
 TEST(FileScanRequestBuilderTest, PredicateColumnRemovesDuplicateNonPredicateColumn) {
     FileScanRequest request;
     FileScanRequestBuilder builder(&request);
@@ -145,7 +145,7 @@ TEST(FileScanRequestBuilderTest, EagerHiddenKeysAndOutputShareACompleteProjectio
     }
 }
 
-// Scenario: TableReader's format-specific customization path delegates to FileScanRequestBuilder
+// Scenario: NativeTableReader's format-specific customization path delegates to FileScanRequestBuilder
 // and preserves the same predicate/non-predicate de-duplication rule.
 TEST(TableReaderRequestTest, AppendPredicateColumnKeepsOtherNonPredicateColumns) {
     TableReaderRequestTestHelper reader;

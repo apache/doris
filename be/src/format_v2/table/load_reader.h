@@ -17,13 +17,13 @@
 
 #pragma once
 
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 namespace doris::format {
 
 // Adapts the existing file-load source/destination tuple protocol to a table reader.
-// Source materialization uses TableReader; finalization returns the destination schema.
-class LoadTableReader : public TableReader {
+// Source materialization uses NativeTableReader; finalization returns the destination schema.
+class LoadTableReader : public NativeTableReader {
 public:
     LoadTableReader(TupleDescriptor* source, const TupleDescriptor* destination);
     ~LoadTableReader() override;

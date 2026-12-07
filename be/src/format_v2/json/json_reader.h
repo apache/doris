@@ -132,7 +132,7 @@ private:
 
     Status _build_requested_columns(const FileScanRequest& request,
                                     std::vector<RequestedColumn>* columns) const;
-    // Reconciles TableReader's split/range descriptor with FileReader's concrete file description.
+    // Reconciles NativeTableReader's split/range descriptor with FileReader's concrete file description.
     TFileRangeDesc _json_range() const;
     Status _open_file_reader(bool need_schema = false);
     Status _create_decompressor();

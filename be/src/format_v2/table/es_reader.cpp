@@ -277,12 +277,12 @@ EsReader::EsReader(EsScrollStreamFactory stream_factory)
 
 Status EsReader::init(TableReadOptions&& options) {
     DORIS_CHECK(options.file_slot_descs != nullptr && options.scan_params != nullptr);
-    return TableReader::init(std::move(options));
+    return NativeTableReader::init(std::move(options));
 }
 
 Status EsReader::prepare_split(const SplitReadOptions& options) {
     RETURN_IF_ERROR(validate_es_range(options.current_range));
-    return TableReader::prepare_split(options);
+    return NativeTableReader::prepare_split(options);
 }
 
 Status EsReader::create_file_reader(std::unique_ptr<FileReader>* reader) {

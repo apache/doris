@@ -95,23 +95,22 @@ struct TableFileMappingPlan {
     TableColumnMapperOptions options;
 };
 
-// Native table-reader implementation of ITableReader.
-// This layer owns common table-level orchestration, such as split iteration, dynamic partition
-// pruning, delete handling and conversion from file-local blocks to table-schema blocks. Concrete
-// table-format readers only need to provide format-specific hooks for opening readers and parsing
-// split metadata.
-class TableReader : public TableReaderRuntime {
+// C++ FileReader/ColumnMapper implementation of the Scanner protocol. Scanner owns split
+// scheduling; this class owns the prepared file session, physical reader, mappings and cache bitmap.
+// Derived table formats declare schema/delete semantics and customize output through the hooks
+// below. Native opening, batch progression, finalization and cleanup stay in this fixed pipeline.
+class NativeTableReader : public TableReaderRuntime {
 public:
-    explicit TableReader(FileReadSemantics semantics = {}) : _file_semantics(semantics) {}
-    ~TableReader() override = default;
+    explicit NativeTableReader(FileReadSemantics semantics = {}) : _file_semantics(semantics) {}
+    ~NativeTableReader() override = default;
 
-    // Initialize common runtime options for the table reader. Subclasses may call this from their
+    // Initialize shared query state, then filesystem properties and stable decode options.
+    // No split or physical reader is opened here.
     // own init(options); table-format schema and split metadata are provided later per split.
     Status init(TableReadOptions&& options) override;
 
-    // FileScannerV2 adjusts this before each get_block() using an adaptive bytes-per-row estimate.
-    // Store it here as well as forwarding to the current reader so newly opened split readers start
-    // with the latest predicted batch size.
+    // Clamp the scanner hint to a positive size and forward it to the active physical reader;
+    // later file readers start with the same hint.
     void set_batch_size(size_t batch_size) override;
 
 #ifdef BE_TEST
@@ -125,47 +124,48 @@ public:
     bool TEST_conjuncts_empty() const { return _conjuncts.empty(); }
 #endif
 
-    // Prepare for reading a new split/task.
-    // 1. Pass a new split/task to reader, which will be used in subsequent open_reader() to initialize the underlying file reader.
-    // 2. Parse delete predicates from split/task information, which will be used for later dynamic filtering and delete handling.
+    // Close the preceding file session, reset native split state, and run shared pruning/COUNT
+    // preparation. Retain the canonical resource and parse deletes without eagerly opening data.
     Status prepare_split(const SplitReadOptions& options) override;
 
-    // Refresh row-level predicates for an already prepared split. Physical readers that support
-    // this operation decide the safe boundary at which the new immutable request becomes active.
-    // A supplied digest describes this exact conjunct snapshot for condition-cache isolation. RF
-    // completeness is monotonic within one split and enables safe COUNT(*) placeholder elision.
+    // Update shared snapshot state, then localize late predicates with an isolated mapper.
+    // Queue only physically compatible layouts and invalidate incomplete predicate-cache results.
     Status refresh_conjuncts(
             VExprContextSPtrs conjuncts,
             std::optional<uint64_t> condition_cache_digest = std::nullopt,
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
 
+    // Expose shared pruning state through the native execution model.
     bool current_split_pruned() const override;
+    // Expose the table-level metadata shortcut selected for this split.
     bool current_split_uses_metadata_count() const override;
 
-    // Refine a prepared source split into format-specific physical children. The default
-    // implementation currently handles native Parquet; wrappers dispatch to their active child.
+    // Refine a prepared source using physical reader capabilities. A planning reader is closed
+    // on failure; when refinement is unavailable, the original split remains readable.
     Status build_physical_splits(const FileScanSplit& source_split,
                                  std::vector<FileScanSplit>* splits, bool* was_split) override;
 
-    // Discard the active split after the caller decides an error is ignorable, for example a
-    // stale external-table file listing that returns NOT_FOUND. The next prepare_split() must start
-    // with no concrete reader or split-local state left from the failed split.
+    // Close any partially opened physical reader and discard the active task and incomplete
+    // cache state, so a subsequent prepare_split() cannot reuse the failed split.
     Status abort_split() override;
 
-    // Public entry point for reading a table-schema block. The base class opens the current reader,
-    // advances across EOF, and closes exhausted readers. Subclasses provide protected hooks for
-    // table-format-specific behavior.
+    // Drive lazy opening, metadata aggregation, physical batches and output materialization.
+    // Continue across empty batches; close EOF readers after their final output is materialized.
     Status get_block(Block* block, bool* eos) override;
 
-    // Close the table reader and the currently active file reader. Subclasses that hold additional
-    // table-format resources should override this and call TableReader::close() first.
+    // Close the active native reader, then reset task/count state. Derived owners also close
+    // their table-specific resources; successful repeated calls are harmless.
+    // table-format resources should override this and call NativeTableReader::close() first.
     Status close() override;
 
+    // Report cumulative native condition-cache hits across all files handled by this reader.
     int64_t condition_cache_hit_count() const override;
 
+    // Describe native task, mapping and physical-reader state without changing execution.
     std::string debug_string() const override;
 
+    // Accept the common pre-init projection contract; table-specific validation may refine it.
     Status validate_projected_columns(const ProjectedColumnBuildContext& context) const override;
 
 protected:
@@ -182,33 +182,64 @@ protected:
     std::optional<std::vector<ColumnDefinition>> _find_table_column_identity_path_by_field_id(
             int32_t field_id, bool include_historical_schemas) const;
 
-    // Parse deletion vector information from table format specific file description.
+    // Translate table-format split metadata into a neutral deletion-vector descriptor.
+    // The default reports no deletion vector and performs no I/O.
     virtual Status _parse_deletion_vector_file(const TTableFormatFileDesc& t_desc,
                                                DeleteFileDesc* desc, bool* has_delete_file);
 
-    // Advance to the next reader. This closes the current reader first and then opens the next
-    // concrete reader. Subclasses should not duplicate this loop.
+    // Create/init the retained task reader and enter the fixed open pipeline. Cooperative
+    // stop closes partial resources; a missing task completes the split.
     Status create_next_reader(bool* eos);
+    // Handle already-terminal calls, stop and synthetic COUNT, then lazily open data if needed.
+    // produced=true means this call is complete without reading another physical batch.
     Status _prepare_native_batch(Block* block, bool* eos, bool* produced);
+    // Attempt the current file metadata aggregate once. A successful synthetic batch bypasses
+    // physical decoding; cooperative EOF still runs native cleanup.
     Status _try_aggregate_batch(Block* block, bool* eos, bool* produced);
+    // Read one physical batch, materialize its output, then close on file EOF. Empty filtered
+    // batches leave progression to get_block(); the last nonempty batch precedes terminal EOF.
     Status _read_native_batch(Block* block, bool* has_rows);
+    // Construct a physical reader for the retained resource; the default uses FileReaderFactory.
+    // Adapters override construction only, while native code retains init/open/close ownership.
     virtual Status create_file_reader(std::unique_ptr<FileReader>* reader);
+    // Declare file-schema annotations and mapper policy before mapping is built. Derived formats
+    // may supply IDs/defaults/representations; ColumnMapper remains the authoritative matcher.
     virtual Status plan_file_mapping(TableFileMappingPlan* plan);
+    // Reject unsupported table-to-file mappings after request customization and reconciliation,
+    // before decoder opening. The default accepts the mapper result.
     virtual Status validate_file_mapping(const TableColumnMapper&) const;
 
-    // Open the concrete reader for the current split/task and build the file-local scan request.
+    // Run the fixed schema -> mapping -> request -> block/expression -> physical open pipeline,
+    // then prepare the output consumer. Subclasses extend the hooks instead of replacing it.
     Status open_reader();
+    // Read file schema, invoke the table-format plan, and build the authoritative column mapper
+    // and table-filter description for the current file.
     Status _prepare_file_mapping();
+    // Localize projection/predicates and output bindings, apply safe constant pruning, then
+    // customize and reconcile the request before validating/opening localized filters.
     Status _build_file_scan_request(FileScanRequest* request);
+    // Build file-local block positions and projected types from the completed request.
+    // The physical layout remains fixed while compatible late predicates are refreshed.
     Status _prepare_file_block(const FileScanRequest& request);
-    // Consumer-specific output preparation cannot replace native opening or cleanup.
+    // Prepare consumer-specific state after physical open and condition-cache initialization.
+    // The default is empty; Load binds its typed/lexical/JSON destination views here.
     virtual Status prepare_output_materializer();
+    // Materialize table-global columns from mapper results, add virtual columns and enforce
+    // character bounds before a consumer can change the output schema or row count.
+    // finalize_chunk(); Load overrides it to apply source defaults, filters and destination casts.
     virtual Status materialize_output(Block* block, size_t rows);
 
+    // Describe table-global predicate dependencies and the safe constant-pruning prefix before
+    // ColumnMapper translates them into file-local expressions.
     Status _build_table_filters_from_conjuncts();
+    // Prepare/open localized executable predicates against the current query runtime.
     Status _open_local_filter_exprs(const FileScanRequest& file_request);
+    // Bind a complete predicate/split identity and attach the hit or miss bitmap to the reader.
     Status _init_reader_condition_cache(const FileScanRequest& file_request);
+    // Publish only complete EOF results, coordinating physical children when needed.
+    // Abort/stop discards partial misses so another split cannot skip unexamined rows.
     void _finalize_reader_condition_cache();
+    // Request a shared digest only for physical readers that consume adaptive predicate keys.
     std::optional<uint64_t> _current_predicate_snapshot_digest() const;
     // Return the file-local predicate digest only when its row bitmap is cacheable. Table formats
     // must reject unstable physical bindings (such as Iceberg positional ID fallback), even when
@@ -216,39 +247,48 @@ protected:
     virtual std::optional<uint64_t> _condition_cache_localized_digest(
             const FileScanRequest& file_request) const;
 
+    // Evaluate only the proven safe constant prefix against synthetic mapped values, allowing
+    // whole-file rejection without changing predicate evaluation order.
     Status _evaluate_constant_filters(bool* can_filter_all);
 
+    // Check mapper dependencies, including hidden fields, before allowing early evaluation.
     bool _table_filter_has_only_constant_entries(const TableFilter& table_filter) const;
 
+    // Build a one-row table-global block from mapper constants for one early predicate.
     Status _build_constant_filter_block(const TableFilter& table_filter, Block* eval_block);
 
+    // Expand a mapper constant/default in table coordinates for safe early filtering.
     Status _materialize_constant_filter_column(ConstantIndex constant_index, ColumnPtr* column);
 
+    // Interpret a constant filter result with nullable Boolean semantics.
     static bool _filter_result_filters_all(const ColumnPtr& filter_column);
 
+    // Add table-format delete/virtual-column dependencies or consumer decode requirements.
+    // ColumnMapper reconciles added demands before physical opening or a compatible refresh.
     virtual Status customize_file_scan_request(FileScanRequest* file_request);
 
+    // Check whether a previously selected file-metadata COUNT still owns pending or terminal state.
     bool _is_file_level_count_active() const;
 
+    // Consume a selected file-metadata COUNT through the shared synthetic batch implementation.
     Status _read_file_level_count(Block* block, bool* eos);
 
+    // Merge a required file-local column into the request while keeping local block positions valid.
     void _append_file_scan_column(FileScanRequest* request, LocalColumnId column_id,
                                   std::vector<LocalColumnIndex>* scan_columns);
 
-    // Append DeletePredicate to file scan request if there are deletes. The predicate will be evaluated in file reader level and filter out deleted rows before returning data to table reader.
+    // Attach already-resolved position/deletion-vector predicates in file-local row coordinates.
     Status _append_delete_predicate(FileScanRequest* request);
 
-    // Close the current concrete reader. This hook is called by both create_next_reader() and
-    // close(), so it should remain idempotent.
+    // Finalize cache accounting, close the physical reader and release its mapping, request and
+    // task together. Keep owned resources available if physical close fails.
     Status close_current_reader();
 
     // Materialize the projected schema. Subclasses may then transform its columns and rows
     // into their output schema; the active reader remains alive until this hook returns.
     Status finalize_chunk(Block* block, const size_t rows);
 
-    // Materialize virtual columns in the table block, such as Iceberg _row_id and
-    // _last_updated_sequence_number. This runs after normal column materialization so finalize
-    // expressions can reference those virtual columns.
+    // Fill table-format virtual output columns after ordinary mappings. The default is empty.
     virtual Status materialize_virtual_columns(Block* table_block);
 
 #ifndef NDEBUG
@@ -267,8 +307,12 @@ protected:
     // - table STRING, any file type: no truncation because the target has no bound.
     static bool _should_truncate_char_or_varchar_column(const ColumnMapping& mapping);
 
+    // Build and execute one permitted file aggregate, then emit its mapped output or fall back
+    // to decoding when physical metadata cannot answer it.
     Status _try_materialize_aggregate_pushdown_rows(Block* block, bool* pushed_down);
 
+    // Declare table-semantic eligibility for an aggregate; physical metadata support is checked
+    // separately so deletes or unsupported projections retain row-reading semantics.
     virtual bool _supports_aggregate_pushdown(TPushAggOp::type agg_type) const;
 
     static ColumnPtr _detach_column(ColumnPtr column);
@@ -419,7 +463,7 @@ protected:
             return nullptr;
         }
         projected_null_map->resize(child_rows);
-        std::fill(projected_null_map->begin(), projected_null_map->end(), 0);
+        std::ranges::fill(*projected_null_map, 0);
         size_t begin = 0;
         for (size_t row = 0; row < rows; ++row) {
             const size_t end = offsets[row];

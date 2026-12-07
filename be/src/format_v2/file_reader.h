@@ -54,7 +54,7 @@ class TableColumnMapper;
 struct TableColumnMapperOptions;
 
 // Format-local description of one independently readable part of a file. Scanner scheduling
-// policy is attached only after this descriptor crosses the TableReader boundary.
+// policy is attached only after this descriptor crosses the NativeTableReader boundary.
 struct PhysicalFileSplit {
     int64_t start_offset = 0;
     int64_t size = -1;
@@ -82,7 +82,7 @@ struct FileScanRequest {
     std::vector<LocalColumnIndex> non_predicate_columns;
     // Predicate columns introduced only to evaluate hidden filter slots. Their values are dead
     // after all file-local predicates run, although the shared file block still needs row-shaped
-    // placeholders until TableReader finalizes projected columns.
+    // placeholders until NativeTableReader finalizes projected columns.
     std::vector<LocalColumnId> predicate_only_columns;
     // file-local column id -> file-local output block position.
     std::map<LocalColumnId, LocalIndex> local_positions;
@@ -350,7 +350,7 @@ struct FileAggregateRequest {
 
 struct FileAggregateResult {
     struct Column {
-        // Mirrors FileAggregateRequest::Column::projection so TableReader can put the returned
+        // Mirrors FileAggregateRequest::Column::projection so NativeTableReader can put the returned
         // aggregate value back into the matching projected nested shape.
         LocalColumnIndex projection;
         bool has_min = false;
@@ -448,7 +448,7 @@ public:
     // because inference precedes FE physical-slot planning.
     virtual Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
 
-    // Create the mapper that matches this reader's scan-request capabilities. TableReader still
+    // Create the mapper that matches this reader's scan-request capabilities. NativeTableReader still
     // owns table-format semantics such as BY_NAME/BY_FIELD_ID/BY_INDEX, partition values and
     // default expressions; the FileReader only chooses whether file-local requests support columnar
     // lazy materialization/pruning or must materialize one flat list of required columns.
@@ -523,14 +523,14 @@ public:
         return Status::NotSupported("FileReader does not support metadata-only aggregate pushdown");
     }
 
-    // Condition cache is managed by TableReader and consumed by physical file readers.
+    // Condition cache is managed by NativeTableReader and consumed by physical file readers.
     // On cache HIT, readers may skip granules whose cached bit is false before doing column IO.
     // On cache MISS, readers mark a granule true when row-level predicates keep at least one row
     // in that granule. Readers that cannot map batch rows to stable file-global row ids should
     // keep the default no-op implementation.
     virtual void set_condition_cache_context(std::shared_ptr<ConditionCacheContext> ctx) {}
 
-    // Total rows covered by this physical reader. TableReader uses it to pre-size the miss bitmap.
+    // Total rows covered by this physical reader. NativeTableReader uses it to pre-size the miss bitmap.
     // Readers should return 0 if the metadata is unavailable or the row coordinate is unstable.
     virtual int64_t get_total_rows() const { return 0; }
 

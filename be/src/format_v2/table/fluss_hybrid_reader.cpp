@@ -31,7 +31,7 @@
 namespace doris::format::fluss {
 namespace {
 
-// This reader's own profile lines, all under the shared TableReader layer. A side's timer is the
+// This reader's own profile lines, all under the shared NativeTableReader layer. A side's timer is the
 // display parent of everything belonging to that side, so a profile reader sees which half of the
 // scan the time went to before seeing anything finer.
 constexpr const char* METRIC_LOG_READ_TIME = "FlussLogReadTime";

@@ -202,7 +202,7 @@ private:
     static constexpr size_t PROFILE_SAMPLE_INTERVAL = 1024;
     uint64_t _read_line_calls = 0;
     bool _sample_current_line = false;
-    // Zero means use the runtime default until TableReader supplies its predicted row cap.
+    // Zero means use the runtime default until NativeTableReader supplies its predicted row cap.
     size_t _batch_size = 0;
     std::string _reader_name;
 };

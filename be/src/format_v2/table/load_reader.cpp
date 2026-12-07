@@ -447,16 +447,16 @@ Status LoadTableReader::init(TableReadOptions&& options) {
     }
     // Destination predicates must run after conversions and error accounting. Passing them to
     // the source reader would both bind the wrong slots and change rejected-row statistics.
-    return TableReader::init({.projected_columns = std::move(_source_columns),
-                              .conjuncts = {},
-                              .format = options.format,
-                              .scan_params = options.scan_params,
-                              .io_ctx = options.io_ctx,
-                              .runtime_state = options.runtime_state,
-                              .scanner_profile = options.scanner_profile,
-                              .file_slot_descs = &_source_file_slots,
-                              .push_down_agg_type = TPushAggOp::NONE,
-                              .condition_cache_digest = 0});
+    return NativeTableReader::init({.projected_columns = std::move(_source_columns),
+                                    .conjuncts = {},
+                                    .format = options.format,
+                                    .scan_params = options.scan_params,
+                                    .io_ctx = options.io_ctx,
+                                    .runtime_state = options.runtime_state,
+                                    .scanner_profile = options.scanner_profile,
+                                    .file_slot_descs = &_source_file_slots,
+                                    .push_down_agg_type = TPushAggOp::NONE,
+                                    .condition_cache_digest = 0});
 }
 
 Status LoadTableReader::_init_source_columns() {
@@ -543,7 +543,7 @@ Status LoadTableReader::prepare_split(const SplitReadOptions& options) {
         column->get(0, field);
         source_options.partition_values.insert_or_assign(slot->col_name(), std::move(field));
     }
-    return TableReader::prepare_split(source_options);
+    return NativeTableReader::prepare_split(source_options);
 }
 
 Status LoadTableReader::refresh_conjuncts(VExprContextSPtrs, std::optional<uint64_t>, bool,
@@ -671,7 +671,7 @@ Status LoadTableReader::_convert(Block* output) {
 }
 
 Status LoadTableReader::validate_file_mapping(const TableColumnMapper& mapper) const {
-    RETURN_IF_ERROR(TableReader::validate_file_mapping(mapper));
+    RETURN_IF_ERROR(NativeTableReader::validate_file_mapping(mapper));
     for (const auto& mapping : mapper.mappings()) {
         const auto position = mapping.global_index.value();
         if (mapping.file_local_id.has_value() || _projected_columns[position].is_partition_key) {
@@ -794,7 +794,7 @@ Status LoadTableReader::materialize_output(Block* block, size_t physical_rows) {
     if (_avro_load) {
         RETURN_IF_ERROR(_materialize_avro_source(physical_rows));
     } else {
-        RETURN_IF_ERROR(TableReader::finalize_chunk(&_source, physical_rows));
+        RETURN_IF_ERROR(NativeTableReader::finalize_chunk(&_source, physical_rows));
     }
     RETURN_IF_ERROR(_materialize_missing_values());
     const auto rows = _source.rows();
@@ -809,7 +809,7 @@ Status LoadTableReader::materialize_output(Block* block, size_t physical_rows) {
 
 Status LoadTableReader::abort_split() {
     _source.clear();
-    return TableReader::abort_split();
+    return NativeTableReader::abort_split();
 }
 
 Status LoadTableReader::customize_file_scan_request(FileScanRequest* request) {
@@ -835,14 +835,14 @@ Status LoadTableReader::create_file_reader(std::unique_ptr<FileReader>* reader) 
                                                    _io_ctx, _scanner_profile, _projected_columns);
         return Status::OK();
     }
-    return TableReader::create_file_reader(reader);
+    return NativeTableReader::create_file_reader(reader);
 }
 
 Status LoadTableReader::close() {
     if (_closed) {
         return Status::OK();
     }
-    RETURN_IF_ERROR(TableReader::close());
+    RETURN_IF_ERROR(NativeTableReader::close());
     _pre_filters.clear();
     _destination_exprs.clear();
     _source_defaults.clear();

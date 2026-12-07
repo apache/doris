@@ -82,9 +82,9 @@
 #include "format/format_common.h"
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/deletion_vector_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_reader.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/ExternalTableSchema_types.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -1928,7 +1928,7 @@ ColumnDefinition make_table_column(int32_t id, const std::string& name, const Da
         column.identifier = Field::create_field<TYPE_INT>(id);
     }
     column.name = name;
-    // TableReader tests model external table scan descriptors. Those table columns are nullable
+    // NativeTableReader tests model external table scan descriptors. Those table columns are nullable
     // even when the Parquet file field itself is required, so keep the test schema aligned with
     // the real scan contract at the construction boundary.
     column.type = make_table_test_type(type);

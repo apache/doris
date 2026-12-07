@@ -24,7 +24,7 @@
 #include <vector>
 
 #include "format_v2/file_reader.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 namespace doris {
 class ScrollParser;
@@ -91,7 +91,7 @@ private:
     RuntimeProfile::Counter* _rows_read = nullptr;
 };
 
-class EsReader final : public TableReader {
+class EsReader final : public NativeTableReader {
 public:
     explicit EsReader(EsScrollStreamFactory stream_factory = {});
     Status init(TableReadOptions&& options) override;

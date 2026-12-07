@@ -88,10 +88,10 @@ Status init_metadata_reader(paimon::PaimonReader* reader,
                          .scanner_profile = nullptr});
 }
 
-class SlowInitTableReader final : public TableReader {
+class SlowInitTableReader final : public NativeTableReader {
 public:
     Status init(TableReadOptions&& options) override {
-        RETURN_IF_ERROR(TableReader::init(std::move(options)));
+        RETURN_IF_ERROR(NativeTableReader::init(std::move(options)));
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.init_timer);
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -105,7 +105,7 @@ public:
     }
 };
 
-class RefreshTrackingTableReader final : public TableReader {
+class RefreshTrackingTableReader final : public NativeTableReader {
 public:
     Status prepare_split(const SplitReadOptions&) override { return Status::OK(); }
 
@@ -115,15 +115,15 @@ public:
                              std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot =
                                      nullptr) override {
         ++refresh_count;
-        return TableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
-                                              all_runtime_filters_applied,
-                                              std::move(predicate_snapshot));
+        return NativeTableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
+                                                    all_runtime_filters_applied,
+                                                    std::move(predicate_snapshot));
     }
 
     int refresh_count = 0;
 };
 
-class SplitFormatTrackingTableReader final : public TableReader {
+class SplitFormatTrackingTableReader final : public NativeTableReader {
 public:
     Status prepare_split(const SplitReadOptions& options) override {
         prepared_format = options.current_split_format;
@@ -672,7 +672,7 @@ TEST(PaimonReaderTest, DeletionVectorRejectsInvalidRange) {
 }
 
 TEST(PaimonReaderTest, DecodeDeletionVectorBufferUsesSharedFormatHelper) {
-    // Scenario: format_v2 TableReader reads a raw Paimon BitmapDeletionVector range and delegates
+    // Scenario: format_v2 NativeTableReader reads a raw Paimon BitmapDeletionVector range and delegates
     // the binary parsing to the same helper used by the format reader path.
     const auto buffer = build_paimon_deletion_vector_buffer({0, 3, 5});
     DeletionVector deletion_vector;
@@ -1290,8 +1290,8 @@ TEST(PaimonHybridReaderTest, NormalizesLegacyNativeSplitFormatBeforeChildPrepare
                 tracking_reader = child.get();
                 return child;
             },
-            [] { return std::make_unique<TableReader>(); },
-            [] { return std::make_unique<TableReader>(); });
+            [] { return std::make_unique<NativeTableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); });
     ASSERT_TRUE(reader.init({
                                     .projected_columns = {},
                                     .conjuncts = {},
@@ -1339,8 +1339,8 @@ TEST(PaimonHybridReaderTest, ForwardsLatePredicatesToActiveChild) {
                 child = tracking.get();
                 return tracking;
             },
-            [] { return std::make_unique<TableReader>(); },
-            [] { return std::make_unique<TableReader>(); });
+            [] { return std::make_unique<NativeTableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); });
     ASSERT_TRUE(reader.init({
                                     .projected_columns = {},
                                     .conjuncts = {},
@@ -1459,8 +1459,8 @@ TEST(PaimonHybridReaderTest, DispatchesRustSplitToRustChild) {
     paimon::PaimonHybridReader reader;
     SplitFormatTrackingTableReader* tracking_reader = nullptr;
     reader.TEST_set_child_reader_factories(
-            [] { return std::make_unique<TableReader>(); },
-            [] { return std::make_unique<TableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); },
             [&] {
                 auto child = std::make_unique<SplitFormatTrackingTableReader>();
                 tracking_reader = child.get();
@@ -1540,8 +1540,8 @@ TEST(PaimonHybridReaderTest, ForwardsLatePredicatesToRustChild) {
     paimon::PaimonHybridReader reader;
     RefreshTrackingTableReader* rust_child = nullptr;
     reader.TEST_set_child_reader_factories(
-            [] { return std::make_unique<TableReader>(); },
-            [] { return std::make_unique<TableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); },
+            [] { return std::make_unique<NativeTableReader>(); },
             [&] {
                 auto tracking = std::make_unique<RefreshTrackingTableReader>();
                 rust_child = tracking.get();

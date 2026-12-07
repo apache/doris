@@ -17,11 +17,11 @@
 
 #pragma once
 
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 namespace doris::format::wal {
 
-class WalTableReader final : public TableReader {
+class WalTableReader final : public NativeTableReader {
 public:
     Status annotate_projected_column(const TFileScanSlotInfo& slot_info,
                                      ProjectedColumnBuildContext* context,
