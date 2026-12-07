@@ -35,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.Relation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
@@ -267,6 +268,9 @@ public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<Materia
     @Override
     public Optional<MaterializeSource> visitPhysicalCatalogRelation(
             PhysicalCatalogRelation relation, ProbeContext context) {
+        if (relation instanceof PhysicalFileScan && ((PhysicalFileScan) relation).getVectorSearch().isPresent()) {
+            return Optional.empty();
+        }
         if (checkRelationTableSupportedType(relation)
                     && relation.getOutput().contains(context.slot)
                     && !relation.getOperativeSlots().contains(context.slot)
