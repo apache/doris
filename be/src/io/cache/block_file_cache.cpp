@@ -715,7 +715,9 @@ FileBlockCell* BlockFileCache::get_cell(const UInt128Wrapper& hash, size_t offse
 }
 
 bool BlockFileCache::need_to_move(FileCacheType cell_type, FileCacheType query_type) const {
-    return query_type != FileCacheType::DISPOSABLE && cell_type != FileCacheType::DISPOSABLE;
+    // Even a disposable read counts as a hit for eviction within the TTL queue.
+    return cell_type == FileCacheType::TTL ||
+           (query_type != FileCacheType::DISPOSABLE && cell_type != FileCacheType::DISPOSABLE);
 }
 
 FileBlocks BlockFileCache::get_impl(const UInt128Wrapper& hash, const CacheContext& context,
@@ -3103,25 +3105,23 @@ void BlockFileCache::run_background_block_lru_update() {
 
 std::vector<std::tuple<size_t, size_t, FileCacheType, uint64_t>>
 BlockFileCache::get_hot_blocks_meta(const UInt128Wrapper& hash) const {
-    int64_t cur_time = std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
+    const int64_t cur_time = steady_clock_seconds();
     SCOPED_CACHE_LOCK(_mutex, this);
     std::vector<std::tuple<size_t, size_t, FileCacheType, uint64_t>> blocks_meta;
     if (auto iter = _files.find(hash); iter != _files.end()) {
-        for (auto& pair : _files.find(hash)->second) {
-            const FileBlockCell* cell = &pair.second;
-            if (cell->file_block->cache_class() != FileCacheType::DISPOSABLE) {
-                if (cell->file_block->cache_type() == FileCacheType::TTL ||
-                    (cell->atime != 0 &&
-                     cur_time - cell->atime <
-                             get_queue(cell->file_block->cache_type()).get_hot_data_interval())) {
-                    // The receiver decides protection from the tablet itself; it needs the class.
-                    blocks_meta.emplace_back(pair.first, cell->size(),
-                                             cell->file_block->cache_class(),
-                                             cell->file_block->expiration_time());
-                }
+        for (const auto& [offset, cell] : iter->second) {
+            const auto& block = *cell.file_block;
+            const auto queue = block.cache_type();
+            const auto cache_class = block.cache_class();
+            if (queue != FileCacheType::TTL &&
+                (cache_class == FileCacheType::DISPOSABLE || cell.atime == 0 ||
+                 cur_time - cell.atime >= get_queue(queue).get_hot_data_interval())) {
+                continue;
             }
+            // The warmup protocol has no DISPOSABLE type. Such a block is exported only from TTL.
+            const auto warmup_type =
+                    cache_class == FileCacheType::DISPOSABLE ? FileCacheType::TTL : cache_class;
+            blocks_meta.emplace_back(offset, cell.size(), warmup_type, block.expiration_time());
         }
     }
     return blocks_meta;

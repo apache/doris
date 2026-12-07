@@ -182,13 +182,51 @@ TEST_F(BlockFileCacheTest, ttl_policy_keeps_block_class) {
     EXPECT_EQ(block_of(cache, "index", 0)->cache_type(), FileCacheType::TTL);
     EXPECT_EQ(block_of(cache, "index", 0)->cache_class(), FileCacheType::INDEX);
 
+    const auto disposable_hash = BlockFileCache::hash("disposable");
+    auto read_context = context_of(1, FileCacheType::NORMAL, 0, &stats);
+    cache.get_or_set(disposable_hash, 0, kBlockSize, read_context);
+    const auto disposable_meta = cache.get_hot_blocks_meta(disposable_hash);
+    ASSERT_EQ(disposable_meta.size(), 1);
+    EXPECT_EQ(std::get<2>(disposable_meta.front()), FileCacheType::TTL);
+    const auto index_meta = cache.get_hot_blocks_meta(BlockFileCache::hash("index"));
+    ASSERT_EQ(index_meta.size(), 2);
+    EXPECT_EQ(std::get<2>(index_meta.front()), FileCacheType::INDEX);
+
     // The TTL is removed: the blocks go back to the queue of their own class.
     registry->upsert(1, {0, now});
     sweep_all(cache, now);
     EXPECT_EQ(block_of(cache, "index", 0)->cache_type(), FileCacheType::INDEX);
     EXPECT_EQ(block_of(cache, "disposable", 0)->cache_type(), FileCacheType::DISPOSABLE);
+    EXPECT_TRUE(cache.get_hot_blocks_meta(disposable_hash).empty());
     EXPECT_EQ(queue_size(cache, FileCacheType::TTL), 0);
     EXPECT_EQ(queue_size(cache, FileCacheType::INDEX), 2 * kBlockSize);
+}
+
+TEST_F(BlockFileCacheTest, ttl_policy_disposable_hit_updates_lru) {
+    TtlPolicyTestGuard guard;
+    test::set_config(config::enable_file_cache_async_touch_on_get_or_set, false);
+    test::set_config(config::enable_file_cache_query_limit, false);
+    fs::remove_all(cache_base_path);
+    fs::create_directories(cache_base_path);
+    auto settings = ttl_policy_test_settings();
+    settings.capacity = 2 * kBlockSize;
+    settings.ttl_queue_size = settings.capacity;
+    settings.query_queue_size = 0;
+    settings.index_queue_size = 0;
+    settings.disposable_queue_size = 0;
+    BlockFileCache cache(cache_base_path, settings);
+    open_cache(cache);
+    TabletCachePolicyRegistry::instance()->upsert(1, {.ttl_seconds = 3600, .ctime = UnixSeconds()});
+    ReadStatistics stats;
+    auto normal = context_of(1, FileCacheType::NORMAL, 0, &stats);
+    auto disposable = context_of(1, FileCacheType::DISPOSABLE, 0, &stats);
+    fill(cache, "A", 1, normal);
+    fill(cache, "B", 1, normal);
+    cache.get_or_set(BlockFileCache::hash("A"), 0, kBlockSize, disposable);
+    fill(cache, "C", 1, normal);
+    EXPECT_TRUE(is_cached(cache, "A", 0));
+    EXPECT_FALSE(is_cached(cache, "B", 0));
+    EXPECT_TRUE(is_cached(cache, "C", 0));
 }
 
 // The queues follow ALTER and expiry, in both directions.
