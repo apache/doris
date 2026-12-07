@@ -350,6 +350,11 @@ private:
     Status fold_block_grams(BlockState* state);
     // Drops the summary for this index (the gram limit, or memory it cannot get).
     void abandon_gram_summary(BlockState* state);
+    bool try_reclaim_gram_summary(BlockState* state);
+    // Reserves mandatory build/finalize memory, reclaiming optional gram_summary_ on
+    // MEM_LIMIT_EXCEEDED.
+    Status reserve_required_bytes(MemoryReporter::Reservation* reservation, uint64_t bytes,
+                                  BlockState* state = nullptr);
     // Serializes the summary at finalize, or leaves it out (see the definition).
     Status build_dict_gram_summary_section();
     Status build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain);

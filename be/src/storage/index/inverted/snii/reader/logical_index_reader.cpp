@@ -102,12 +102,14 @@ constexpr size_t kTermLookupEntryCharge =
         sizeof(std::pair<std::string, LogicalIndexReader::BatchLookupResult>) + 2 * sizeof(void*) +
         64 + 2 * (kTermLookupMaxTermBytes + 1) + kTermLookupMaxInlineBytes + 6 * 16;
 
+#ifdef BE_TEST
 // Blocks opened by prefix walks, for tests only (see prefix_walk_block_count). Relaxed atomic:
 // never a sync point.
 std::atomic<uint64_t>& prefix_walk_block_atomic() {
     static std::atomic<uint64_t> counter {0};
     return counter;
 }
+#endif
 
 // L0/L1 tiering threshold (bytes). Defaults to kBsbfResidentMaxBytes; the env
 // SNII_BSBF_RESIDENT_MAX overrides it for tuning and for exercising the
@@ -1211,7 +1213,7 @@ Status LogicalIndexReader::visit_prefix_terms(
     // stays empty without a summary (or with one of a version this reader does not know) or with
     // a text shorter than a gram, and is all zero when no block can hold the text.
     uint32_t summary_ordinal = std::numeric_limits<uint32_t>::max();
-    if (required_text.size() >= format::kDictGramBytes &&
+    if (resident_dict_blocks_.empty() && required_text.size() >= format::kDictGramBytes &&
         section_refs().dict_gram_summary.length != 0) {
         summary_ordinal = bounded || !prefix.empty() ? start + 1 : start;
     }
@@ -1224,7 +1226,9 @@ Status LogicalIndexReader::visit_prefix_terms(
         if (!candidates.empty() && (candidates[ord / 64] & (uint64_t {1} << (ord % 64))) == 0) {
             continue;
         }
+#ifdef BE_TEST
         prefix_walk_block_atomic().fetch_add(1, std::memory_order_relaxed);
+#endif
         const DictBlockReader* br = nullptr;
         std::shared_ptr<const DecodedDictBlock> pin;
         RETURN_IF_ERROR(dict_block_reader_for_ordinal(ord, cache, &pin, &br));
@@ -1283,7 +1287,11 @@ Status LogicalIndexReader::dict_gram_candidates(std::string_view text,
 }
 
 uint64_t prefix_walk_block_count() {
+#ifdef BE_TEST
     return prefix_walk_block_atomic().load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
 }
 
 Status LogicalIndexReader::visit_term_range(std::string_view lower_inclusive,

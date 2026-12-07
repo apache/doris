@@ -96,6 +96,22 @@ void append_dict_gram_codes(std::string_view term, std::vector<uint32_t>* out) {
     }
 }
 
+bool DictGramSet::contains(uint32_t code) const {
+    DORIS_CHECK_LT(code, kEmpty);
+    if (slots_.empty()) {
+        return false;
+    }
+    const size_t mask = slots_.size() - 1;
+    for (size_t slot = gram_slot(code) & mask;; slot = (slot + 1) & mask) {
+        if (slots_[slot] == code) {
+            return true;
+        }
+        if (slots_[slot] == kEmpty) {
+            return false;
+        }
+    }
+}
+
 bool DictGramSet::insert(uint32_t code) {
     DORIS_CHECK_LT(code, kEmpty);
     DCHECK(has_room(1));

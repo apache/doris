@@ -81,6 +81,8 @@ inline size_t dict_gram_count(std::string_view term) {
 // a writer can charge the growth to its memory reporter first.
 class DictGramSet {
 public:
+    // True when `code` is already in the set.
+    bool contains(uint32_t code) const;
     // True when `code` was not in the set; it is then added. The set must have room for it.
     bool insert(uint32_t code);
     // Makes room for `count` codes in all, so inserting up to that many allocates nothing.

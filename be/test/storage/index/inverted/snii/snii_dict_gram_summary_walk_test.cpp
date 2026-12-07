@@ -100,12 +100,17 @@ writer::SniiIndexInput index_input(const std::vector<std::string>& terms, bool w
 }
 
 Status build_terms(const std::vector<std::string>& terms, bool with_summary, MemoryFile* file,
-                   SniiSegmentReader* segment_reader, LogicalIndexReader* index_reader) {
+                   SniiSegmentReader* segment_reader, LogicalIndexReader* index_reader,
+                   bool resident_dict = false) {
     const writer::SniiIndexInput input = index_input(terms, with_summary);
     writer::SniiCompoundWriter writer(file);
     RETURN_IF_ERROR(writer.add_logical_index(input));
     RETURN_IF_ERROR(writer.finish());
     RETURN_IF_ERROR(SniiSegmentReader::open(file, segment_reader));
+    if (resident_dict) {
+        return segment_reader->open_index(kIndexId, kIndexSuffix, index_reader);
+    }
+    snii_test::ScopedEnv on_demand("SNII_DICT_RESIDENT_MAX", "0");
     return segment_reader->open_index(kIndexId, kIndexSuffix, index_reader);
 }
 
@@ -344,7 +349,10 @@ TEST(SniiDictGramSummaryWalk, RewriteKeepsTheSummary) {
     SniiSegmentReader segment_reader;
     LogicalIndexReader index_reader;
     assert_ok(SniiSegmentReader::open(&rewritten, &segment_reader));
-    assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+    {
+        snii_test::ScopedEnv on_demand("SNII_DICT_RESIDENT_MAX", "0");
+        assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+    }
     SniiIndexSource index_source(index_reader);
     assert_ok(warm(index_source));
     std::vector<std::string> terms;
@@ -453,6 +461,155 @@ TEST(SniiDictGramSummaryWalk, SummaryThatCannotBeReservedIsLeftOut) {
     assert_ok(expand(source, index_query::TermPatternKind::kContains, "cache", &terms, &visited));
     EXPECT_EQ(terms, kLiteralTerms);
     EXPECT_EQ(visited, index_reader.n_dict_blocks());
+}
+
+// Optional gram collection belongs to dictionary vocabulary workspace, not the hard postings
+// workspace shared with StreamingTermEncoder.
+TEST(SniiDictGramSummaryWalk, GramCollectionDoesNotConsumePostingsWorkspace) {
+    writer::MemoryReporter reporter(nullptr, /*cap_bytes=*/64ULL << 20,
+                                    writer::MemoryReporter::CapPolicy::kSpillThreshold,
+                                    /*postings_cap_bytes=*/160ULL * 1024);
+    writer::SniiIndexInput input = index_input(corpus(), /*with_summary=*/true);
+    std::vector<writer::TermPostings> terms = std::move(input.terms);
+    input.terms.clear();
+    input.mem_reporter = &reporter;
+
+    MemoryFile file;
+    writer::SniiCompoundWriter compound(&file);
+    writer::SniiStreamedIndexSession* session = nullptr;
+    assert_ok(compound.begin_streamed_index(std::move(input), &session));
+    for (size_t i = 0; i < terms.size(); ++i) {
+        writer::SpanTermPostingSource source(terms[i].docids, terms[i].freqs,
+                                             terms[i].positions_flat);
+        assert_ok(session->push_term(
+                writer::StreamedTermPostings {.term = std::move(terms[i].term),
+                                              .retain_positions = terms[i].retain_positions,
+                                              .source = &source}));
+        if (i == 0) {
+            // DictGramSet holds >= 64 KiB after the first term; postings_current_bytes() must
+            // reflect only block metadata and inline postings, not gram collection.
+            EXPECT_LT(reporter.postings_current_bytes(), 16ULL * 1024);
+        }
+    }
+    assert_ok(session->finish());
+    assert_ok(compound.finish());
+
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(SniiSegmentReader::open(&file, &segment_reader));
+    assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+    EXPECT_GT(index_reader.section_refs().dict_gram_summary.length, 0U);
+}
+
+// A long repetitive term (e.g. "aaaa...") has tens of thousands of 3-byte windows but only one
+// distinct trigram, so collection must not pre-reserve slots for every window occurrence.
+TEST(SniiDictGramSummaryWalk, LongRepetitiveTermReservesOnlyDistinctGrams) {
+    int64_t live = 0;
+    int64_t peak = 0;
+    writer::MemoryReporter reporter(
+            [&](int64_t delta) {
+                live += delta;
+                peak = std::max(peak, live);
+            },
+            /*cap_bytes=*/16ULL << 20, writer::MemoryReporter::CapPolicy::kHardLimit);
+
+    std::vector<std::string> terms = corpus();
+    terms.emplace_back(256 * 1024, 'a');
+    std::ranges::sort(terms);
+    writer::SniiIndexInput input = index_input(terms, /*with_summary=*/true);
+    input.mem_reporter = &reporter;
+
+    MemoryFile file;
+    writer::SniiCompoundWriter compound(&file);
+    assert_ok(compound.add_logical_index(input));
+    assert_ok(compound.finish());
+
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(SniiSegmentReader::open(&file, &segment_reader));
+    {
+        snii_test::ScopedEnv on_demand("SNII_DICT_RESIDENT_MAX", "0");
+        assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+    }
+    EXPECT_GT(index_reader.section_refs().dict_gram_summary.length, 0U);
+    EXPECT_LT(peak, 3ULL << 20);
+}
+
+// When remaining headroom under a hard cap at finish/finalize cannot satisfy mandatory dictionary,
+// null-bitmap, or BSBF reservations while optional gram_summary_ holds enough bytes, the writer
+// must reclaim gram_summary_ and succeed rather than failing the session.
+TEST(SniiDictGramSummaryWalk, MandatoryFinalizeReclaimsOptionalSummaryUnderTightCap) {
+    constexpr uint64_t kCap = uint64_t {1} << 30;
+    for (const auto& [term_count, headroom] :
+         {std::pair<uint32_t, uint64_t> {3003, 0},
+          std::pair<uint32_t, uint64_t> {60000, 32ULL * 1024}}) {
+        SCOPED_TRACE(term_count);
+        writer::MemoryReporter reporter(nullptr, kCap,
+                                        writer::MemoryReporter::CapPolicy::kHardLimit);
+        writer::MemoryReporter::Reservation taken = reporter.make_reservation();
+
+        std::vector<std::string> vocab;
+        vocab.reserve(term_count);
+        for (uint32_t i = 0; i < term_count; ++i) {
+            char key[16];
+            std::snprintf(key, sizeof(key), "k%05u", i);
+            vocab.emplace_back(key);
+        }
+        writer::SniiIndexInput input = index_input(vocab, /*with_summary=*/true);
+        input.null_docids = {0, 2, 4};
+        std::vector<writer::TermPostings> terms = std::move(input.terms);
+        input.terms.clear();
+        input.mem_reporter = &reporter;
+
+        MemoryFile file;
+        writer::SniiCompoundWriter compound(&file);
+        writer::SniiStreamedIndexSession* session = nullptr;
+        ASSERT_TRUE(compound.begin_streamed_index(std::move(input), &session).ok());
+        for (writer::TermPostings& term : terms) {
+            writer::SpanTermPostingSource source(term.docids, term.freqs, term.positions_flat);
+            assert_ok(session->push_term(
+                    writer::StreamedTermPostings {.term = std::move(term.term),
+                                                  .retain_positions = term.retain_positions,
+                                                  .source = &source}));
+        }
+        // 3003 terms + 0 B headroom leaves a trailing open DICT block and forces reclaim during
+        // trailing-block flush; 60000 terms + 32 KiB headroom lets trailing-block flush pass and
+        // forces reclaim inside finalize_build() when reserving the 256 KiB BSBF section.
+        assert_ok(
+                taken.set_bytes(kCap - static_cast<uint64_t>(reporter.current_bytes()) - headroom));
+        assert_ok(session->finish());
+        assert_ok(compound.finish());
+
+        SniiSegmentReader segment_reader;
+        LogicalIndexReader index_reader;
+        assert_ok(SniiSegmentReader::open(&file, &segment_reader));
+        assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+        EXPECT_EQ(index_reader.section_refs().dict_gram_summary.length, 0U);
+        EXPECT_GT(index_reader.section_refs().bsbf.length, 0U);
+        EXPECT_GT(index_reader.section_refs().null_bitmap.length, 0U);
+    }
+}
+
+// When all dictionary blocks fit in resident_dict_blocks_ (<= 256 KiB), scanning them in memory
+// performs zero file I/O and must not issue a read_at for dict_gram_summary.
+TEST(SniiDictGramSummaryWalk, ResidentDictionarySkipsSummaryFileRead) {
+    MemoryFile file;
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(build_terms(corpus(), /*with_summary=*/true, &file, &segment_reader, &index_reader,
+                          /*resident_dict=*/true));
+    const format::RegionRef summary = index_reader.section_refs().dict_gram_summary;
+    ASSERT_GT(summary.length, 0U);
+    SniiIndexSource source(index_reader);
+    assert_ok(warm(source));
+
+    file.clear_reads();
+    std::vector<std::string> terms;
+    uint64_t visited = 0;
+    assert_ok(expand(source, index_query::TermPatternKind::kContains, "cache", &terms, &visited));
+    EXPECT_EQ(terms, kLiteralTerms);
+    EXPECT_EQ(reads_of(file, summary), 0U);
+    EXPECT_TRUE(file.reads().empty());
 }
 
 } // namespace doris::snii::reader
