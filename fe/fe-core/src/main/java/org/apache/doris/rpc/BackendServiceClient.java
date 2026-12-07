@@ -17,6 +17,7 @@
 
 package org.apache.doris.rpc;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DNSCache;
 import org.apache.doris.proto.InternalService;
@@ -65,16 +66,11 @@ public class BackendServiceClient {
     }
 
     public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc) {
-        this(address, resolvedIp, executor, internalRpc, null);
-    }
-
-    // dnsCache is the cache resolvedIp came from, or null. An RPC that ends with UNAVAILABLE marks
-    // the hostname there for a new lookup.
-    public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc,
-            DNSCache dnsCache) {
         this.address = address;
         this.resolvedIp = resolvedIp;
-        this.dnsCache = dnsCache;
+        // The cache resolvedIp came from (BackendServiceProxy resolves through it). An RPC that
+        // cannot reach the backend marks the hostname there for a new lookup.
+        this.dnsCache = Env.getCurrentEnv().getDnsCache();
         channel = CHANNEL_PROVIDER.createChannel(address, resolvedIp, executor, internalRpc);
         Channel interceptedChannel = ClientInterceptors.intercept(channel, new UnreachableInterceptor());
         stub = PBackendServiceGrpc.newFutureStub(interceptedChannel);
@@ -260,7 +256,7 @@ public class BackendServiceClient {
      * rebuilds the channel if the address changed or the channel is not in a normal state.
      */
     private void onUnreachable() {
-        if (dnsCache == null || resolvedIp == null || resolvedIp.isEmpty() || channel.isShutdown()) {
+        if (resolvedIp == null || resolvedIp.isEmpty() || channel.isShutdown()) {
             return;
         }
         dnsCache.invalidateAfterRpcFailure(address.getHostname(), resolvedIp);

@@ -253,8 +253,7 @@ public class BackendServiceProxy {
             }
             if (serviceClientExtIp == null) {
                 // Pass resolved IP to BackendServiceClient to avoid DNS resolution at gRPC layer
-                BackendServiceClient client = new BackendServiceClient(
-                        address, realIp, grpcThreadPool, internalRpc, dnsCache);
+                BackendServiceClient client = new BackendServiceClient(address, realIp, grpcThreadPool, internalRpc);
                 serviceMap.put(address, new BackendServiceClientExtIp(realIp, client));
             }
             return serviceMap.get(address).client;
