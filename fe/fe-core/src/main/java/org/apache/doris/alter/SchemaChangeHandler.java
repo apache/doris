@@ -3690,6 +3690,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     Env.getCurrentEnv().getAnalysisManager().removeTableStats(olapTable.getId());
                     Env.getCurrentEnv().getAnalysisManager().dropStats(olapTable, null);
                 }
+                Env.getCurrentEnv().onTableChanged(olapTable, Env.QUERY_AND_MTMV_CACHES);
 
                 if (isDropIndex) {
                     // send drop rpc to be
@@ -3723,6 +3724,7 @@ public class SchemaChangeHandler extends AlterHandler {
                     Env.getCurrentEnv().getAnalysisManager().removeTableStats(olapTable.getId());
                     Env.getCurrentEnv().getAnalysisManager().dropStats(olapTable, null);
                 }
+                Env.getCurrentEnv().onTableChanged(olapTable, Env.SCHEMA_AND_AGG_CACHES);
             }
             LOG.info("finished modify table's add or drop or modify columns. table: {}, job: {}, is replay: {}",
                     olapTable.getName(), jobId, isReplay);

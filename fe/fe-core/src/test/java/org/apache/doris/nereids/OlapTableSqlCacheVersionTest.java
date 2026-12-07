@@ -99,11 +99,21 @@ class OlapTableSqlCacheVersionTest {
     void testMetadataChangesInvalidate() throws Exception {
         OlapTable table = table();
         OlapTableSqlCacheVersion cached = snapshot(table);
-        table.addPartition(partition(table, 30, 1));
-        Assertions.assertFalse(cached.matches(table, 2));
+        // Adding a brand-new empty partition does not change visible rows until table version advances.
+        table.addEmptyPartition(partition(table, 30, 1));
+        Assertions.assertTrue(cached.matches(table, 2));
+        // Once any data write advances table version, the changed partition topology invalidates the cache.
+        table.getPartition(30).updateVisibleVersionAndTime(2, 200);
+        table.updateVisibleVersionAndTime(3, 200);
+        Assertions.assertFalse(cached.matches(table, 3));
+        // Recovering or restoring a partition via addPartition invalidates immediately even at the same version.
+        cached = snapshot(table);
+        table.addPartition(partition(table, 40, 2));
+        Assertions.assertFalse(cached.matches(table, 3));
+        // Schema version changes invalidate immediately even at the same table version.
         cached = snapshot(table);
         table.getIndexMetaByIndexId(table.getBaseIndexId()).setSchemaVersion(1);
-        Assertions.assertFalse(cached.matches(table, 2));
+        Assertions.assertFalse(cached.matches(table, 3));
     }
 
     @Test

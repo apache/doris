@@ -549,6 +549,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             Env.getCurrentEnv().getQueryStats().clear(Env.getCurrentEnv().getCurrentCatalog().getId(), db.getId());
             Env.getCurrentEnv().getDictionaryManager().dropDbDictionaries(dbName);
             Env.getCurrentEnv().getEditLog().logDropDb(info);
+            Env.getCurrentEnv().onDatabaseChanged(INTERNAL_CATALOG_NAME, dbName);
         } finally {
             unlock();
         }
@@ -636,6 +637,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 Env.getCurrentEnv().getEditLog().logRecoverDb(recoverInfo);
                 db.unmarkDropped();
                 registerDbFunctionsToNereids(db);
+                Env.getCurrentEnv().onDatabaseChanged(INTERNAL_CATALOG_NAME, db.getFullName());
             } finally {
                 MetaLockUtils.writeUnlockTables(tableList);
                 db.writeUnlock();
@@ -828,6 +830,8 @@ public class InternalCatalog implements CatalogIf<Database> {
 
                 DatabaseInfo dbInfo = new DatabaseInfo(dbName, newDbName, -1L, QuotaType.NONE);
                 Env.getCurrentEnv().getEditLog().logDatabaseRename(dbInfo);
+                Env.getCurrentEnv().onDatabaseChanged(INTERNAL_CATALOG_NAME, dbName);
+                Env.getCurrentEnv().onDatabaseChanged(INTERNAL_CATALOG_NAME, newDbName);
             } finally {
                 // db lock
                 db.writeUnlock();
@@ -1920,7 +1924,8 @@ public class InternalCatalog implements CatalogIf<Database> {
                     if (isTempPartition) {
                         olapTable.addTempPartition(partition);
                     } else {
-                        olapTable.addPartition(partition);
+                        olapTable.addEmptyPartition(partition);
+                        Env.getCurrentEnv().onTableChanged(olapTable, Env.PARTITION_TOPOLOGY_CACHES);
                     }
                     partitionPublished = true;
                     LOG.info("succeed in creating partition[{}], temp: {}", partitionId, isTempPartition);
@@ -2036,7 +2041,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             if (info.isTempPartition()) {
                 olapTable.addTempPartition(partition);
             } else {
-                olapTable.addPartition(partition);
+                olapTable.addEmptyPartition(partition);
             }
 
             PartitionItem partitionItem = null;

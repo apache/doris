@@ -408,12 +408,6 @@ public class Alter {
             Env.getCurrentEnv().getMtmvService().alterTable(oldBaseTableInfo, newBaseTableInfo,
                     currentAlterOps.hasReplaceTableOp(), queryJudgedChange);
         }
-        olapTable.writeLock();
-        try {
-            Env.getCurrentEnv().onTableChanged(olapTable);
-        } finally {
-            olapTable.writeUnlock();
-        }
         return needProcessOutsideTableLock;
     }
 
@@ -908,6 +902,9 @@ public class Alter {
                         inlineViewDef, newFullSchema, variables, comment);
                 Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
                 Env.getCurrentEnv().getEditLog().logModifyViewDef(alterViewInfo);
+                if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                    Env.getCurrentEnv().onTableChanged(view, Env.QUERY_AND_MTMV_CACHES);
+                }
                 LOG.info("modify view[{}] definition to {}", viewName, inlineViewDef);
             } finally {
                 view.writeUnlock();
@@ -1398,6 +1395,8 @@ public class Alter {
                     // and does not require compatibility
                     if (isReplay) {
                         mtmv.compatible(Env.getCurrentEnv().getCatalogMgr());
+                    } else {
+                        Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
                     }
                     return;
                 case ALTER_IVM_INFO:
@@ -1420,6 +1419,9 @@ public class Alter {
             }
             if (editLogItem != null) {
                 editLogItem.await();
+            }
+            if (!isReplay) {
+                Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
             }
         } catch (UserException e) {
             // if MTMV has been dropped, ignore this exception
@@ -1450,9 +1452,15 @@ public class Alter {
                     alterMTMV.getMvProperties().get(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES));
             alterIvmExcludedTriggerTables(db, mtmv, oldExcludedTriggerTables,
                     newExcludedTriggerTables, alterMTMV, isReplay);
+            if (!isReplay) {
+                Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
+            }
             return;
         }
         mtmv.alterMvProperties(alterMTMV, isReplay);
+        if (!isReplay) {
+            Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
+        }
     }
 
     private void alterIvmExcludedTriggerTables(Database db, MTMV mtmv,

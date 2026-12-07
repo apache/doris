@@ -145,12 +145,12 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     @Override
     public Object getPartitionMetaVersion(CatalogRelation scan) throws RpcException {
-        return getVisibleVersion();
+        return getPartitionTopologyVersion();
     }
 
     @Override
     public long getPartitionMetaLoadTimeMillis(CatalogRelation scan) {
-        return getVisibleVersionTime();
+        return partitionTopologyUpdateTimeMs;
     }
 
     public enum OlapTableState {
@@ -188,10 +188,13 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     @SerializedName(value = "itp", alternate = {"idToPartition"})
     @Getter
     protected ConcurrentHashMap<Long, Partition> idToPartition = new ConcurrentHashMap<>();
-    // Incremented only when the formal partition id set changes. Prepared short-circuit point query cache uses this
-    // to invalidate stale partition pruning metadata without reacting to ordinary data writes. This is transient and
-    // rebuilt from zero after deserialization because prepared statement cache is also in-memory.
+    // partitionTopologyVersion increments on every formal partition id set change (used by prepared short-circuit
+    // point query cache, sorted partition range cache, and partition-level SQL cache once data advances).
+    // sqlCacheTopologyVersion increments on every formal partition change except adding a brand-new empty partition,
+    // so drop/recover/replace/truncate invalidate partition-level SQL cache immediately even before onTableChanged.
     private transient AtomicLong partitionTopologyVersion = new AtomicLong(0L);
+    private transient AtomicLong sqlCacheTopologyVersion = new AtomicLong(0L);
+    private transient volatile long partitionTopologyUpdateTimeMs = System.currentTimeMillis();
     // handled in postgsonprocess. Sorted, and weakly consistent so that lock-free readers
     // (e.g. EXPLAIN plan rendering) never hit ConcurrentModificationException while the table
     // write lock holder adds/drops partitions.
@@ -946,6 +949,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
                 && partitionInfo.getType() != PartitionType.LIST;
         partitionInfo.resetPartitionIdForRestore(partitionMap,
                 reserveReplica ? null : restoreReplicaAlloc, isSinglePartition);
+        bumpPartitionTopologyVersion();
 
         boolean createNewColocateGroup = false;
         Map<Tag, List<List<Long>>> backendsPerBucketSeq = null;
@@ -1419,6 +1423,15 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         }
     }
 
+    /** Add a brand-new empty formal partition without immediately invalidating partition-level SQL cache. */
+    public void addEmptyPartition(Partition partition) {
+        Partition previousPartition = idToPartition.put(partition.getId(), partition);
+        nameToPartition.put(partition.getName(), partition);
+        if (previousPartition == null) {
+            bumpPartitionTopologyVersionOnly();
+        }
+    }
+
     // This is a private method.
     // Call public "dropPartitionAndReserveTablet" and "dropPartition"
     private Partition dropPartition(long dbId, String partitionName, boolean isForceDrop, boolean reserveTablets) {
@@ -1520,7 +1533,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         // 2. If "ifForceDrop" is true, the partition will be dropped immediately
         Partition partition = recyclePartitionParam.partition;
         if (partition != null) {
-            idToPartition.remove(partition.getId());
+            if (idToPartition.remove(partition.getId()) != null) {
+                bumpPartitionTopologyVersion();
+            }
             dropPartitionCommon(dbId, isForceDrop, recyclePartitionParam, partition, false);
         }
         return partition;
@@ -1737,8 +1752,18 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return partitionTopologyVersion.get();
     }
 
+    public long getSqlCacheTopologyVersion() {
+        return sqlCacheTopologyVersion.get();
+    }
+
     private void bumpPartitionTopologyVersion() {
+        sqlCacheTopologyVersion.incrementAndGet();
+        bumpPartitionTopologyVersionOnly();
+    }
+
+    private void bumpPartitionTopologyVersionOnly() {
         partitionTopologyVersion.incrementAndGet();
+        partitionTopologyUpdateTimeMs = System.currentTimeMillis();
     }
 
     public Set<String> getCopiedBfColumns() {
@@ -2176,6 +2201,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     @Override
     public void gsonPostProcess() throws IOException {
         partitionTopologyVersion = new AtomicLong(0L);
+        sqlCacheTopologyVersion = new AtomicLong(0L);
+        partitionTopologyUpdateTimeMs = System.currentTimeMillis();
 
         // HACK: the index id in MaterializedIndexMeta is not equals to the index id
         // saved in OlapTable, because the table restore from snapshot is not reset
