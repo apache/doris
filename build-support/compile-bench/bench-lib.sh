@@ -17,8 +17,9 @@
 # under the License.
 
 ##############################################################
-# Helper library for `build.sh --compile-bench`.
-# This file is sourced by build.sh, not executed.
+# Helper library for `build.sh --compile-bench` and
+# `run-be-ut.sh --compile-bench`.
+# This file is sourced by those scripts, not executed.
 #
 # One benchmark run collects everything under
 #   be/compile-bench-results/<run_id>/
@@ -37,15 +38,20 @@ _compile_bench_now_ms() {
     python3 -c 'import time; print(int(time.time() * 1000))'
 }
 
-# compile_bench_init <doris_home>
+# compile_bench_init <doris_home> [<build_type> <build_dir> <flavor>]
 # Prepares the run directory, disables every compile cache and installs the
-# timing wrapper as the compiler launcher. Mutates:
+# timing wrapper as the compiler launcher. build.sh passes <doris_home> only:
+# the build type comes from BUILD_TYPE and the flavor is "be". run-be-ut.sh
+# passes its CMake build type, its own always-cold build dir and "be-ut".
+# Mutates:
 #   CMAKE_USE_CCACHE_CXX / CMAKE_USE_CCACHE_C  (launcher slot: ccache -> wrapper)
 #   COMPILE_BENCH_CMAKE_ARGS                   (extra -D args for the BE cmake call)
 #   COMPILE_BENCH_BUILD_DIR                    (dedicated always-cold build dir)
 #   EXTRA_CXX_FLAGS                            (+ -ftime-trace when requested)
 compile_bench_init() {
     local doris_home="$1"
+    local cmake_build_type="${2:-${BUILD_TYPE:-Release}}"
+    local flavor="${4:-be}"
 
     if ! command -v python3 &>/dev/null; then
         echo "ERROR: --compile-bench requires python3 (timing wrapper and report generator)."
@@ -56,8 +62,7 @@ compile_bench_init() {
     COMPILE_BENCH_RUN_DIR="${doris_home}/be/compile-bench-results/${COMPILE_BENCH_RUN_ID}"
     mkdir -p "${COMPILE_BENCH_RUN_DIR}"
 
-    local cmake_build_type="${BUILD_TYPE:-Release}"
-    COMPILE_BENCH_BUILD_DIR="${doris_home}/be/build_${cmake_build_type}_compile_bench"
+    COMPILE_BENCH_BUILD_DIR="${3:-${doris_home}/be/build_${cmake_build_type}_compile_bench}"
 
     # Consumed by cc-timing-wrapper.py in every compiler process.
     export DORIS_COMPILE_BENCH_DIR="${COMPILE_BENCH_RUN_DIR}"
@@ -95,6 +100,7 @@ compile_bench_init() {
 
     {
         printf 'run_id\t%s\n' "${COMPILE_BENCH_RUN_ID}"
+        printf 'flavor\t%s\n' "${flavor}"
         printf 'doris_home\t%s\n' "${doris_home}"
         printf 'build_dir\t%s\n' "${COMPILE_BENCH_BUILD_DIR}"
         printf 'date_utc\t%s\n' "$(date -u '+%Y-%m-%d %H:%M:%S')"
@@ -108,6 +114,12 @@ compile_bench_init() {
         printf 'cxx\t%s\n' "${CXX}"
         printf 'cxx_version\t%s\n' "${cxx_version}"
         printf 'enable_pch\t%s\n' "${ENABLE_PCH}"
+        if [[ "${flavor}" == "be-ut" ]]; then
+            printf 'enable_be_ut_pch\t%s\n' "${ENABLE_BE_UT_PCH:-OFF}"
+            printf 'enable_be_ut_unity\t%s\n' "${ENABLE_BE_UT_UNITY:-ON}"
+        fi
+        printf 'enable_unity_build\t%s\n' "${ENABLE_UNITY_BUILD:-ON}"
+        printf 'dev_debug_info\t%s\n' "${DORIS_DEV_DEBUG_INFO:-full}"
         printf 'use_avx2\t%s\n' "${USE_AVX2}"
         printf 'time_trace\t%s\n' "${COMPILE_BENCH_TIME_TRACE}"
         printf 'git_commit\t%s\n' "${git_commit}"
@@ -117,12 +129,16 @@ compile_bench_init() {
     COMPILE_BENCH_T0="$(_compile_bench_now_ms)"
 
     echo "***************************************"
-    echo "* BE compile benchmark mode (--compile-bench)"
+    echo "* BE compile benchmark mode (--compile-bench, ${flavor})"
     echo "*   run dir     : ${COMPILE_BENCH_RUN_DIR}"
     echo "*   build dir   : ${COMPILE_BENCH_BUILD_DIR} (recreated from scratch)"
     echo "*   ccache      : DISABLED (timing wrapper installed as launcher)"
     echo "*   -ftime-trace: ${COMPILE_BENCH_TIME_TRACE}"
-    echo "*   BE-only build: FE/cloud/java-extensions/packaging are skipped"
+    if [[ "${flavor}" == "be-ut" ]]; then
+        echo "*   UT build only: doris_be_test is built, no test is run"
+    else
+        echo "*   BE-only build: FE/cloud/java-extensions/packaging are skipped"
+    fi
     echo "***************************************"
 }
 

@@ -64,6 +64,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_reader.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -184,13 +185,11 @@ protected:
         auto engine = std::make_unique<StorageEngine>(options);
         _engine = engine.get();
         ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
-        _saved_adaptive_batch_size = config::enable_adaptive_batch_size;
         // Row-count limits only, so the Block boundaries of a read are deterministic.
-        config::enable_adaptive_batch_size = false;
+        test::set_config(config::enable_adaptive_batch_size, false);
     }
 
     void TearDown() override {
-        config::enable_adaptive_batch_size = _saved_adaptive_batch_size;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
         _engine = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
@@ -243,11 +242,8 @@ protected:
     // flushed after segment i. Rows of a segment must be in key order.
     RowsetSharedPtr write_rowset(const TabletSchemaSPtr& schema,
                                  const std::vector<std::vector<Row>>& segments, int64_t version) {
-        static int64_t next_rowset_id = 10000;
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(next_rowset_id++);
-        context.rowset_id = rowset_id;
+        context.rowset_id = _engine->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.rowset_state = VISIBLE;
         context.tablet_schema = schema;
@@ -355,7 +351,6 @@ protected:
 
     StorageEngine* _engine = nullptr;
     std::string _absolute_dir;
-    bool _saved_adaptive_batch_size = false;
 };
 
 // The segment merge orders the rows of one key (and one sequence value) by the data_id of their

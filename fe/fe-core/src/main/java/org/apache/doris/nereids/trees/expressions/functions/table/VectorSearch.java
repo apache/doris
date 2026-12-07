@@ -18,12 +18,16 @@
 package org.apache.doris.nereids.trees.expressions.functions.table;
 
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Properties;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
 import org.apache.doris.tablefunction.VectorSearchTableValuedFunction;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 
+import java.util.List;
 import java.util.Set;
 
 /** vector_search: the rows of a plugin catalog's table nearest to a query vector. */
@@ -33,16 +37,38 @@ public class VectorSearch extends ExternalSearch {
     }
 
     public VectorSearch(Properties properties, Set<String> deferredArguments) {
-        super(VectorSearchTableValuedFunction.NAME, properties, deferredArguments);
+        this(properties, deferredArguments, null);
+    }
+
+    private VectorSearch(Properties properties, Set<String> deferredArguments,
+            ExternalSearchTableValuedFunction preparedFunction) {
+        super(VectorSearchTableValuedFunction.NAME, properties, deferredArguments, preparedFunction);
     }
 
     @Override
     public VectorSearch withDeferredArguments(Set<String> deferredArguments) {
-        return new VectorSearch(getTVFProperties(), deferredArguments);
+        return new VectorSearch(getTVFProperties(), deferredArguments,
+                this.deferredArguments.equals(deferredArguments) ? preparedFunction : null);
+    }
+
+    @Override
+    public VectorSearch withSearchFunction(ExternalSearchTableValuedFunction function) {
+        return new VectorSearch(getTVFProperties(), deferredArguments, function);
+    }
+
+    @Override
+    public VectorSearch withChildren(List<Expression> children) {
+        Preconditions.checkArgument(children.size() == 1);
+        Properties properties = (Properties) children.get(0);
+        return new VectorSearch(properties, deferredArguments,
+                properties.equals(getTVFProperties()) ? preparedFunction : null);
     }
 
     @Override
     protected TableValuedFunctionIf toCatalogFunction() {
+        if (preparedFunction != null) {
+            return preparedFunction;
+        }
         try {
             return new VectorSearchTableValuedFunction(getTVFProperties().getMap(), deferredArguments);
         } catch (Throwable t) {

@@ -150,7 +150,7 @@ public:
 
     // create a new column iterator. Client should delete returned iterator
     virtual Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* col,
-                                const StorageReadOptions*, bool enable_read_ahead = false);
+                                const StorageReadOptions*);
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_array_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_struct_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
@@ -237,6 +237,9 @@ public:
 #ifdef BE_TEST
     void check_data_by_zone_map_for_test(const MutableColumnPtr& dst) const;
 #endif
+
+protected:
+    ColumnReader(FieldType type, FieldType item_type);
 
 private:
     friend class VariantColumnReader;
@@ -1099,14 +1102,15 @@ private:
 // uses [Paris, Paris] as its zonemap and produces "Paris" without caching that request's reader.
 class ConstantColumnReader : public ColumnReader {
 public:
-    explicit ConstantColumnReader(Field value, FieldType meta_type)
-            : _value(std::move(value)), _schema_type(meta_type) {
+    explicit ConstantColumnReader(Field value, FieldType meta_type,
+                                  FieldType item_type = FieldType::OLAP_FIELD_TYPE_NONE)
+            : ColumnReader(meta_type, item_type), _value(std::move(value)) {
         // A null Field still needs its schema type. For example, an old segment after adding a
         // nullable BIGINT column has value NULL but must report BIGINT to the read pipeline.
-        if (_schema_type == FieldType::OLAP_FIELD_TYPE_UNKNOWN ||
-            _schema_type == FieldType::OLAP_FIELD_TYPE_NONE) {
+        if (meta_type == FieldType::OLAP_FIELD_TYPE_UNKNOWN ||
+            meta_type == FieldType::OLAP_FIELD_TYPE_NONE) {
             throw Exception(ErrorCode::INTERNAL_ERROR, "constant field type {} is not valid",
-                            static_cast<int>(_schema_type));
+                            static_cast<int>(meta_type));
         }
         if (!_value.is_null()) {
             const auto field_type = primitive_type_to_storage_field_type(_value.get_type());
@@ -1114,44 +1118,35 @@ public:
             // VARCHAR DEFAULT 'Paris' is represented as STRING even though the schema remains
             // VARCHAR, so validate the compatible string family instead of exact enum identity.
             const bool compatible_string_types =
-                    is_string_type(field_type) && is_string_type(_schema_type);
-            if (field_type != _schema_type && !compatible_string_types) {
+                    is_string_type(field_type) && is_string_type(meta_type);
+            if (field_type != meta_type && !compatible_string_types) {
                 throw Exception(ErrorCode::INTERNAL_ERROR,
                                 "constant field type {} does not match schema type {}",
-                                static_cast<int>(_value.get_type()),
-                                static_cast<int>(_schema_type));
+                                static_cast<int>(_value.get_type()), static_cast<int>(meta_type));
             }
         }
     }
 
     bool has_zone_map() const override { return true; }
 
-    FieldType get_meta_type() override { return _schema_type; }
-
     Status match_condition(const AndBlockColumnPredicate* col_predicates,
                            bool* matched) const override;
 
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* /*col*/,
-                        const StorageReadOptions* /*opt*/,
-                        bool /*enable_read_ahead*/ = false) override {
+                        const StorageReadOptions* /*opt*/) override {
         *iterator = std::make_unique<ConstantColumnIterator>(_value);
         return Status::OK();
     }
 
     Status get_segment_zone_map(segment_v2::ZoneMap* zone_map) const override;
 
-    // For example, an index added together with `city DEFAULT 'Paris'` has no index file in an old
-    // segment; nullptr tells the caller to evaluate the constant value instead.
-    Status new_index_iterator(const std::shared_ptr<IndexFileReader>&, const TabletIndex*,
-                              const std::string&, uint32_t, size_t,
-                              std::unique_ptr<IndexIterator>* iterator) override {
-        *iterator = nullptr;
-        return Status::OK();
-    }
+    Status new_index_iterator(const std::shared_ptr<IndexFileReader>& index_file_reader,
+                              const TabletIndex* index_meta, const std::string& rowset_id,
+                              uint32_t segment_id, size_t rows_of_segment,
+                              std::unique_ptr<IndexIterator>* iterator) override;
 
 private:
     Field _value;
-    FieldType _schema_type;
 };
 
 } // namespace segment_v2

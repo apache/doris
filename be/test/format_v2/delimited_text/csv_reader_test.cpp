@@ -55,6 +55,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -578,11 +579,9 @@ protected:
 TEST_F(CsvV2ReaderTest, S3PrefetchPreservesSplitRowsAndReadStatistics) {
     auto* env = ExecEnv::GetInstance();
     auto saved_pool = std::move(env->_buffered_reader_prefetch_thread_pool);
-    const auto saved_in_memory_size = config::in_memory_file_size;
     Defer restore([&] {
         env->_buffered_reader_prefetch_thread_pool.reset();
         env->_buffered_reader_prefetch_thread_pool = std::move(saved_pool);
-        config::in_memory_file_size = saved_in_memory_size;
         ObjStorageClientFactory::instance().clear_client_creator_for_test();
     });
     ASSERT_TRUE(ThreadPoolBuilder("CsvPrefetchTest")
@@ -591,7 +590,7 @@ TEST_F(CsvV2ReaderTest, S3PrefetchPreservesSplitRowsAndReadStatistics) {
                         .build(&env->_buffered_reader_prefetch_thread_pool)
                         .ok());
     // Keep the small fixture on the same prefetch path as a large S3 CSV file.
-    config::in_memory_file_size = 0;
+    test::set_config(config::in_memory_file_size, 0);
     auto client = std::make_shared<CsvPrefetchS3Client>();
     ObjStorageClientFactory::instance().set_client_creator_for_test(
             [client](const ObjStorageClientConfig&) { return client; });
@@ -792,9 +791,7 @@ TEST_F(CsvV2ReaderTest, HonorsChangingBatchSizeAndZeroPrediction) {
 }
 
 TEST_F(CsvV2ReaderTest, BatchPredictionStillHonorsByteBudget) {
-    const bool saved = config::enable_adaptive_batch_size;
-    Defer restore {[&] { config::enable_adaptive_batch_size = saved; }};
-    config::enable_adaptive_batch_size = true;
+    test::set_config(config::enable_adaptive_batch_size, true);
     _state._query_options.__set_preferred_block_size_bytes(1);
     auto reader = create_reader(_file_path, &_params, _slots, &_state, &_profile);
     reader->set_batch_size(100);
@@ -1446,14 +1443,11 @@ TEST_F(CsvV2ReaderTest, MultiCharacterSeparatorAcrossOutputBufferRefill) {
     _params.file_attributes.text_params.__set_enclose('"');
     _params.file_attributes.text_params.__set_escape('\\');
 
-    const bool enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params("NewPlainTextLineReader.shrink_output_buf",
                                              {{"output_buf_size", "32"}});
-    Defer restore_debug_point([enable_debug_points]() {
-        DebugPoints::instance()->remove("NewPlainTextLineReader.shrink_output_buf");
-        config::enable_debug_points = enable_debug_points;
-    });
+    Defer restore_debug_point(
+            []() { DebugPoints::instance()->remove("NewPlainTextLineReader.shrink_output_buf"); });
 
     auto reader = create_reader(refill_path, &_params, slots, &_state, &_profile);
     std::vector<ColumnDefinition> schema;

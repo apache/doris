@@ -25,6 +25,7 @@
 #include "common/config.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
+#include "testutil/test_config.h"
 
 using namespace lucene::analysis;
 
@@ -32,22 +33,25 @@ namespace doris::segment_v2::inverted_index {
 
 class KuromojiAnalyzerTest : public ::testing::Test {
 protected:
-    bool _saved = false;
-    void SetUp() override { _saved = config::enable_kuromoji_analyzer; }
-    void TearDown() override { config::enable_kuromoji_analyzer = _saved; }
 };
 
-TEST_F(KuromojiAnalyzerTest, DictMissingThrows) {
+DORIS_TEST_CONFIG(KuromojiAnalyzerTest, DictMissingThrows) {
     config::enable_kuromoji_analyzer = true;
+}
+
+TEST_F(KuromojiAnalyzerTest, DictMissingThrows) {
     EXPECT_ANY_THROW({
         (void)InvertedIndexAnalyzer::create_builtin_analyzer(
                 InvertedIndexParserType::PARSER_KUROMOJI, INVERTED_INDEX_PARSER_KUROMOJI_SEARCH,
                 "true", "none");
     });
+}
+
+DORIS_TEST_CONFIG(KuromojiAnalyzerTest, DisabledByConfigThrows) {
+    config::enable_kuromoji_analyzer = false;
 }
 
 TEST_F(KuromojiAnalyzerTest, DisabledByConfigThrows) {
-    config::enable_kuromoji_analyzer = false;
     EXPECT_ANY_THROW({
         (void)InvertedIndexAnalyzer::create_builtin_analyzer(
                 InvertedIndexParserType::PARSER_KUROMOJI, INVERTED_INDEX_PARSER_KUROMOJI_SEARCH,
@@ -55,8 +59,11 @@ TEST_F(KuromojiAnalyzerTest, DisabledByConfigThrows) {
     });
 }
 
-TEST_F(KuromojiAnalyzerTest, RejectsUnknownParserMode) {
+DORIS_TEST_CONFIG(KuromojiAnalyzerTest, RejectsUnknownParserMode) {
     config::enable_kuromoji_analyzer = true;
+}
+
+TEST_F(KuromojiAnalyzerTest, RejectsUnknownParserMode) {
     EXPECT_ANY_THROW({
         (void)InvertedIndexAnalyzer::create_builtin_analyzer(
                 InvertedIndexParserType::PARSER_KUROMOJI, "bogus", "true", "none");

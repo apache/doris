@@ -34,11 +34,12 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.NavigableSet;
 import java.util.OptionalLong;
 import java.util.TreeMap;
 import java.util.regex.Pattern;
 
-/** Resolves Doris time-travel selectors on the main chain to immutable Lance version IDs. */
+/** Resolves Doris time-travel selectors on a chain of versions (the main chain or a branch) to Lance version IDs. */
 final class LanceSnapshotResolver {
     /** The time formats {@link #parseTimestamp} accepts, for error messages. */
     static final String TIMESTAMP_FORMATS = "'yyyy-MM-dd HH:mm:ss' or 'yyyy-MM-dd HH:mm:ss.SSS'";
@@ -86,10 +87,10 @@ final class LanceSnapshotResolver {
     }
 
     /**
-     * Whether a {@code FOR VERSION AS OF} value is a version number. A signed number counts as one, so
-     * that {@code '-1'} is reported as an invalid version.
+     * Whether a {@code FOR VERSION AS OF} value is a version number rather than a tag name. A signed number
+     * counts as one, so that {@code '-1'} is reported as an invalid version.
      */
-    private static boolean isVersionNumber(String value) {
+    static boolean isVersionNumber(String value) {
         return VERSION_NUMBER.matcher(value).matches();
     }
 
@@ -163,38 +164,64 @@ final class LanceSnapshotResolver {
     }
 
     /**
-     * Resolves {@code FOR TIME AS OF} on the main chain from the commit times its manifests record.
+     * Resolves {@code FOR TIME AS OF} on a chain whose versions storage holds; see
+     * {@link #versionAtOrBefore(Collection, NavigableSet, long, String)}.
+     */
+    static long versionAtOrBefore(Collection<Version> listed, long timestampMillis, String requestedText) {
+        return versionAtOrBefore(listed, null, timestampMillis, requestedText);
+    }
+
+    /**
+     * Resolves {@code FOR TIME AS OF} on one chain of versions from the commit times its manifests record.
      *
      * <p>Selects the version committed last at or before the requested time, compared in full: a commit
      * later within the requested millisecond is after it. Of versions committed at the same instant, the
      * newest. As in Iceberg, commit times are compared as recorded, without assuming they grow with
      * version numbers.
      *
-     * <p>Lance numbers a chain's commits consecutively, so a number the listing skips is a version cleanup
-     * removed, and it took its commit time with it. As Iceberg drops its snapshot log before a removed
-     * snapshot, only the versions newer than the newest removed one are candidates; a time none of them
-     * covers fails rather than reading an older snapshot.
+     * <p>A version removed by cleanup takes its commit time with it, so it could have been the answer. As
+     * Iceberg drops its snapshot log before a removed snapshot, only the versions newer than the newest removed
+     * one are candidates; a time none of them covers fails rather than reading an older snapshot.
      *
      * @param listed the chain's versions as a storage listing shows them
+     * @param recorded the versions a namespace records for a managed chain, which are the chain; null when the
+     *         chain is what storage holds. Lance numbers a chain's commits consecutively, under a namespace too
+     *         (DirectoryNamespace accepts only the next version), so a number the listing skips is a removed
+     *         version, and on a managed chain so is a number between its oldest and newest recorded version
+     *         that the namespace lacks, and a recorded version the listing lacks
      * @param requestedText the user's {@code FOR TIME AS OF} text, echoed in the error message
      * @throws HistoryRemovedException if no candidate qualifies and a removed version cut the history
      * @throws NoVersionAtOrBeforeException if no candidate qualifies otherwise
      */
-    static long versionAtOrBefore(Collection<Version> listed, long timestampMillis, String requestedText) {
+    static long versionAtOrBefore(Collection<Version> listed, NavigableSet<Long> recorded, long timestampMillis,
+            String requestedText) {
         NavigableMap<Long, Version> byId = new TreeMap<>();
         for (Version version : listed) {
-            byId.put(version.getId(), version);
+            if (recorded == null || recorded.contains(version.getId())) {
+                byId.put(version.getId(), version);
+            }
         }
         List<Version> history = new ArrayList<>();
         Long removed = null;
-        Long expected = byId.isEmpty() ? null : byId.lastKey();
-        for (Version version : byId.descendingMap().values()) {
-            if (version.getId() != expected) {
-                removed = expected;
-                break;
+        if (recorded == null) {
+            Long expected = byId.isEmpty() ? null : byId.lastKey();
+            for (Version version : byId.descendingMap().values()) {
+                if (version.getId() != expected) {
+                    removed = expected;
+                    break;
+                }
+                history.add(version);
+                expected = version.getId() - 1;
             }
-            history.add(version);
-            expected = version.getId() - 1;
+        } else if (!recorded.isEmpty()) {
+            for (long id = recorded.last(); id >= recorded.first(); id--) {
+                Version version = recorded.contains(id) ? byId.get(id) : null;
+                if (version == null) {
+                    removed = id;
+                    break;
+                }
+                history.add(version);
+            }
         }
         Instant requested = Instant.ofEpochMilli(timestampMillis);
         Long removedVersion = removed;

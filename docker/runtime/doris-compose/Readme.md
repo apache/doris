@@ -71,7 +71,7 @@ docker buildx build --pull --no-cache --load \
 ```
 
 For Doris 2.0, pass a maintained Java 8 Jammy image through `JDK_IMAGE`, for
-example `eclipse-temurin:8u512-b09-jdk-jammy@sha256:dfbb2839b4aa0f356ed4dc1025b2612ac0518de9c74fb6c32cf929856d8f5325`.
+example `eclipse-temurin:8u514-b01-jdk-jammy@sha256:1875de38138b685e8fb03963db7a4bb1427c397c6eeb46f87e9e68ef427fa1b7`.
 Doris 2.1 and newer continue to use Java 17 in this compose workflow.
 Custom JDK inputs must provide Ubuntu Jammy, `JAVA_HOME`, and a CA bundle.
 
