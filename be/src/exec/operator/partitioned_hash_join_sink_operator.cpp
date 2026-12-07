@@ -20,7 +20,9 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
+#include <thread>
 
 #include "common/logging.h"
 #include "common/status.h"
@@ -32,6 +34,7 @@
 #include "exec/spill/spill_file_writer.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/runtime_profile.h"
+#include "util/debug_points.h"
 #include "util/pretty_printer.h"
 
 namespace doris {
@@ -82,6 +85,7 @@ Status PartitionedHashJoinSinkLocalState::close(RuntimeState* state, Status exec
     Defer release_probe {[&]() {
         if (_release_probe_on_close) {
             _dependency->set_ready_to_read();
+            _release_probe_timer.reset();
         }
     }};
     auto& p = _parent->cast<PartitionedHashJoinSinkOperatorX>();
@@ -108,6 +112,15 @@ bool PartitionedHashJoinSinkLocalState::_inner_releases_probe_on_close() const {
     auto* inner_sink_state = _shared_state->_inner_runtime_state->get_sink_local_state();
     return inner_sink_state != nullptr &&
            assert_cast<HashJoinBuildSinkLocalState*>(inner_sink_state)->_release_probe_on_close;
+}
+
+void PartitionedHashJoinSinkLocalState::_hold_probe_until_close(RuntimeState* state) {
+    _release_probe_on_close = true;
+    // Drop the inner sink's timer: no task waits on the inner probe dependency it releases.
+    auto* inner_sink_state = assert_cast<HashJoinBuildSinkLocalState*>(
+            _shared_state->_inner_runtime_state->get_sink_local_state());
+    inner_sink_state->_release_probe_timer.reset();
+    _release_probe_timer = start_probe_release_timer(state, _shared_state->source_deps.front());
 }
 
 size_t PartitionedHashJoinSinkLocalState::revocable_mem_size(RuntimeState* state) const {
@@ -572,12 +585,21 @@ Status PartitionedHashJoinSinkOperatorX::sink_impl(RuntimeState* state, Block* i
         }
         // The inner sink publishes its runtime filters when it is closed in close().
         if (local_state._inner_releases_probe_on_close()) {
-            local_state._release_probe_on_close = true;
-            local_state._release_probe_timer = start_probe_release_timer(
-                    state, local_state._shared_state->source_deps.front());
+            local_state._hold_probe_until_close(state);
         } else {
             local_state._dependency->set_ready_to_read();
         }
+        // Widens the window between eos and close(); the inner sink's debug point sleeps
+        // before the release decision above, so it does not.
+        DBUG_EXECUTE_IF("PartitionedHashJoinSinkOperatorX::sink_impl.short_circuit_eos_sleep", {
+            if (!local_state._shared_state->_is_spilled &&
+                local_state._shared_state->_inner_shared_state->short_circuit_for_probe) {
+                auto sleep_ms = DebugPoints::instance()->get_debug_param_or_default<int32_t>(
+                        "PartitionedHashJoinSinkOperatorX::sink_impl.short_circuit_eos_sleep",
+                        "sleep_ms", 2000);
+                std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+            }
+        });
     }
     return Status::OK();
 }

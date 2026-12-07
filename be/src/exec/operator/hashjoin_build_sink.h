@@ -25,11 +25,10 @@
 namespace doris {
 class HashJoinBuildSinkOperatorX;
 
-// Releases `probe_dependency` if it is still blocked after `runtime_filter_wait_time_ms`, capped by
-// `config::short_circuit_probe_max_hold_ms`, so that a probe held back until the runtime filters
-// are published cannot wait forever, e.g. when the filter size sync of another BE never completes.
-// If the build takes longer than that, the probe is released before the filters are published, and
-// they can be published as DISABLED as without the hold.
+// How long a short-circuited probe is held back until the runtime filters are published:
+// `runtime_filter_wait_time_ms` capped by `config::short_circuit_probe_max_hold_ms`. 0 means no
+// hold. The timer bounds the hold, e.g. when the size sync of another BE never completes.
+int32_t short_circuit_probe_max_hold_ms(RuntimeState* state);
 std::shared_ptr<RuntimeFilterTimer> start_probe_release_timer(
         RuntimeState* state, std::shared_ptr<Dependency> probe_dependency);
 

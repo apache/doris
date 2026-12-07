@@ -36,6 +36,7 @@
 #include "exprs/hybrid_set.h"
 #include "runtime/exec_env.h"
 #include "testutil/column_helper.h"
+#include "testutil/test_config.h"
 #include "util/brpc_client_cache.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -722,23 +723,24 @@ TEST_F(RuntimeFilterProducerTest, publish_release_wrapper) {
     ASSERT_EQ(producer->_wrapper, nullptr);
 }
 
+DORIS_TEST_CONFIG(RuntimeFilterProducerTest, sync_filter_size_rpc_fail_releases_merged_producers) {
+    config::enable_debug_points = true;
+}
+
 // The size-sync RPC is sent by the last local producer only. When it fails, the other producers
 // merged into the request wait for the same sync, so they must be released too, not only the
 // sender.
 TEST_F(RuntimeFilterProducerTest, sync_filter_size_rpc_fail_releases_merged_producers) {
     const std::string debug_point = "RuntimeFilterProducer::send_size.rpc_fail";
-    const bool old_enable_debug_points = config::enable_debug_points;
     auto* old_client_cache = ExecEnv::GetInstance()->_internal_client_cache;
     std::unique_ptr<BrpcClientCache<PBackendService_Stub>> client_cache;
     if (old_client_cache == nullptr) {
         client_cache = std::make_unique<BrpcClientCache<PBackendService_Stub>>();
         ExecEnv::GetInstance()->_internal_client_cache = client_cache.get();
     }
-    config::enable_debug_points = true;
     DebugPoints::instance()->add(debug_point);
     Defer restore {[&]() {
         DebugPoints::instance()->remove(debug_point);
-        config::enable_debug_points = old_enable_debug_points;
         ExecEnv::GetInstance()->_internal_client_cache = old_client_cache;
     }};
 

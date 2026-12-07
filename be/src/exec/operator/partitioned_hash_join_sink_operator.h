@@ -86,6 +86,8 @@ protected:
     // Whether the inner sink releases its probe in close().
     // See `HashJoinBuildSinkOperatorX::sink_impl`.
     bool _inner_releases_probe_on_close() const;
+    // Holds back the probe until close() or until the release timer expires.
+    void _hold_probe_until_close(RuntimeState* state);
 
     friend class PartitionedHashJoinSinkOperatorX;
 

@@ -21,8 +21,6 @@
 #include <utility>
 #include <vector>
 
-#include "exec/pipeline/dependency.h"
-#include "exec/runtime_filter/runtime_filter.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "runtime/query_context.h"
 #include "util/brpc_closure.h"

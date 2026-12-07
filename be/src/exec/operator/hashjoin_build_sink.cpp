@@ -126,12 +126,14 @@ Status HashJoinBuildSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo
     return Status::OK();
 }
 
+int32_t short_circuit_probe_max_hold_ms(RuntimeState* state) {
+    return std::min(state->runtime_filter_wait_time_ms(), config::short_circuit_probe_max_hold_ms);
+}
+
 std::shared_ptr<RuntimeFilterTimer> start_probe_release_timer(
         RuntimeState* state, std::shared_ptr<Dependency> probe_dependency) {
-    const int32_t hold_ms =
-            std::min(state->runtime_filter_wait_time_ms(), config::short_circuit_probe_max_hold_ms);
-    auto timer = std::make_shared<RuntimeFilterTimer>(MonotonicMillis(), hold_ms,
-                                                      std::move(probe_dependency));
+    auto timer = std::make_shared<RuntimeFilterTimer>(
+            MonotonicMillis(), short_circuit_probe_max_hold_ms(state), std::move(probe_dependency));
     ExecEnv::GetInstance()->runtime_filter_timer_queue()->push_filter_timer({timer});
     return timer;
 }
@@ -254,6 +256,7 @@ Status HashJoinBuildSinkLocalState::close(RuntimeState* state, Status exec_statu
     Defer release_probe {[&]() {
         if (_release_probe_on_close) {
             _dependency->set_ready_to_read(p._use_shared_hash_table ? _task_idx : 0);
+            _release_probe_timer.reset(); // the timer queue then drops it
         }
     }};
     Defer defer {[&]() {
@@ -973,14 +976,13 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
     }
 
     if (eos) {
-        // A short-circuited probe returns eos without reading its input. If it runs before this
-        // sink publishes its runtime filters in close(), the probe pipeline closes and wakes up
-        // this task early, and terminate() publishes the filters as DISABLED. A disabled input
-        // disables the merged global filter, so the probe-side scans of all instances lose it.
-        // So release such a probe only after the runtime filters are published, or when the
-        // timer of `start_probe_release_timer` expires at the latest.
-        if (local_state._should_build_hash_table && !_runtime_filter_descs.empty() &&
-            local_state._shared_state->short_circuit_for_probe) {
+        // A short-circuited probe finishes without reading its input. Released here, it could
+        // close the probe pipeline before close() publishes the runtime filters, wake this task
+        // early, and terminate() would publish them as DISABLED, which disables the merged filter.
+        // So hold it until close() or the release timer, also on non-builders of a shared hash
+        // table, whose filters go to the local merger.
+        if (!_runtime_filter_descs.empty() && local_state._shared_state->short_circuit_for_probe &&
+            short_circuit_probe_max_hold_ms(state) > 0) {
             const auto channel = _use_shared_hash_table ? local_state._task_idx : 0;
             local_state._release_probe_on_close = true;
             local_state._release_probe_timer = start_probe_release_timer(

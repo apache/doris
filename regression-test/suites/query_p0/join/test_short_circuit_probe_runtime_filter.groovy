@@ -24,7 +24,8 @@ import org.apache.doris.regression.action.ProfileAction
 //
 // The debug point makes a sink whose probe short-circuits sleep at eos. When every build instance
 // is empty, all probes short-circuit, so without the fix the probe pipeline closes during the sleep
-// and the filters are disabled on every run.
+// and the filters are disabled on every run. With spill enabled, the partitioned hash join sink
+// uses a debug point of its own.
 suite("test_short_circuit_probe_runtime_filter", "nonConcurrent") {
     sql "set disable_join_reorder=true"
     sql "set parallel_pipeline_task_num=2"
@@ -85,10 +86,13 @@ suite("test_short_circuit_probe_runtime_filter", "nonConcurrent") {
                 "a probe-side scan got a disabled runtime filter: ${description}")
     }
 
+    def hashJoinSleep = "HashJoinBuildSinkOperatorX::sink_impl.short_circuit_eos_sleep"
+    def partitionedSleep = "PartitionedHashJoinSinkOperatorX::sink_impl.short_circuit_eos_sleep"
     try {
-        GetDebugPoint().enableDebugPointForAllBEs(
-                "HashJoinBuildSinkOperatorX::sink_impl.short_circuit_eos_sleep", [sleep_ms: 2000])
         for (def enableSpill : [false, true]) {
+            GetDebugPoint().disableDebugPointForAllBEs(enableSpill ? hashJoinSleep : partitionedSleep)
+            GetDebugPoint().enableDebugPointForAllBEs(enableSpill ? partitionedSleep : hashJoinSleep,
+                    [sleep_ms: 500])
             sql "set enable_spill=${enableSpill}"
             sql "set enable_force_spill=false"
             requiredContents = enableSpill ? [] : ["SkipProcess"]
@@ -104,7 +108,7 @@ suite("test_short_circuit_probe_runtime_filter", "nonConcurrent") {
             }
         }
     } finally {
-        GetDebugPoint().disableDebugPointForAllBEs(
-                "HashJoinBuildSinkOperatorX::sink_impl.short_circuit_eos_sleep")
+        GetDebugPoint().disableDebugPointForAllBEs(hashJoinSleep)
+        GetDebugPoint().disableDebugPointForAllBEs(partitionedSleep)
     }
 }

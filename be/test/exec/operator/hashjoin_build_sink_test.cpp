@@ -52,7 +52,7 @@
 #include "runtime/runtime_state.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -561,20 +561,19 @@ TEST_F(HashJoinBuildSinkTest, ReleaseShortCircuitProbeOnClose) {
         // Let `config::short_circuit_probe_max_hold_ms` pass before close(), with a longer
         // runtime filter wait time, as in cloud mode.
         bool release_by_hold_cap = false;
+        // Set `config::short_circuit_probe_max_hold_ms` to 0, which turns the hold off.
+        bool no_hold = false;
         bool expect_released_at_eos = false;
     };
     if (ExecEnv::GetInstance()->runtime_filter_timer_queue() == nullptr) {
         ExecEnv::GetInstance()->_init_runtime_filter_timer_queue();
     }
+    const auto default_max_hold_ms = config::short_circuit_probe_max_hold_ms;
     // All cases share one query context, so each one registers its own filter id.
     int next_filter_id = 0;
     auto run_case = [&](const Case& c) {
-        const auto max_hold_ms = config::short_circuit_probe_max_hold_ms;
-        Defer restore_max_hold_ms {
-                [&]() { config::short_circuit_probe_max_hold_ms = max_hold_ms; }};
-        if (c.release_by_hold_cap) {
-            config::short_circuit_probe_max_hold_ms = 1000;
-        }
+        test::set_config(config::short_circuit_probe_max_hold_ms,
+                         c.no_hold ? 0 : (c.release_by_hold_cap ? 1000 : default_max_hold_ms));
         auto tnode = _helper.create_test_plan_node(c.op_type, {TPrimitiveType::INT}, {true},
                                                    {c.input == Input::ONE_NULL_KEY});
         if (c.with_runtime_filter) {
@@ -693,6 +692,9 @@ TEST_F(HashJoinBuildSinkTest, ReleaseShortCircuitProbeOnClose) {
     run_case({.op_type = TJoinOp::RIGHT_OUTER_JOIN, .release_by_timer = true});
     // A runtime filter wait time longer than the cap does not hold the probe longer.
     run_case({.op_type = TJoinOp::RIGHT_OUTER_JOIN, .release_by_hold_cap = true});
+    run_case({.op_type = TJoinOp::RIGHT_OUTER_JOIN,
+              .no_hold = true,
+              .expect_released_at_eos = true});
     // Without runtime filters there is nothing to wait for.
     run_case({.op_type = TJoinOp::RIGHT_OUTER_JOIN,
               .with_runtime_filter = false,
@@ -735,9 +737,10 @@ protected:
         MockRuntimeState* builder_state;
         // runtime_states for non-builder tasks (task_idx=1..N-1)
         std::vector<std::shared_ptr<MockRuntimeState>> non_builder_states;
+        std::vector<std::unique_ptr<RuntimeFilterMgr>> local_rf_mgrs;
     };
 
-    BroadcastJoinSetup setup_broadcast_join(int num_instances) {
+    BroadcastJoinSetup setup_broadcast_join(int num_instances, bool with_runtime_filter = false) {
         BroadcastJoinSetup result;
 
         auto tnode = _helper.create_test_plan_node(TJoinOp::INNER_JOIN, {TPrimitiveType::INT},
@@ -745,6 +748,24 @@ protected:
 
         tnode.hash_join_node.__isset.is_broadcast_join = true;
         tnode.hash_join_node.is_broadcast_join = true;
+        if (with_runtime_filter) {
+            auto src_expr = tnode.hash_join_node.eq_join_conjuncts[0].right;
+            tnode.__isset.runtime_filters = true;
+            tnode.runtime_filters.push_back(TRuntimeFilterDescBuilder(0, src_expr, 0).build());
+        }
+        // Each task registers its runtime filter producers in its own local manager.
+        auto prepare_runtime_filters = [&](MockRuntimeState* state) {
+            if (!with_runtime_filter) {
+                return;
+            }
+            result.local_rf_mgrs.push_back(std::make_unique<RuntimeFilterMgr>(false));
+            state->set_runtime_filter_mgr(result.local_rf_mgrs.back().get());
+            state->set_desc_tbl(_helper.desc_tbl);
+            // The mock task execution context is not a PipelineFragmentContext, which registering
+            // a runtime filter producer would read.
+            state->_task_execution_context_inited = false;
+            state->_query_options.__set_runtime_filter_wait_time_ms(600000);
+        };
 
         auto [probe_op, sink_op] = _helper.create_operators(tnode);
         EXPECT_TRUE(probe_op);
@@ -774,6 +795,7 @@ protected:
             non_builder_state->_query_id = _helper.runtime_state->_query_id;
             non_builder_state->resize_op_id_to_local_state(-100);
             non_builder_state->set_max_operator_id(-100);
+            prepare_runtime_filters(non_builder_state.get());
 
             LocalSinkStateInfo info {
                     .task_idx = i,
@@ -799,6 +821,7 @@ protected:
         }
 
         // Set up builder task (task_idx=0) using _helper.runtime_state
+        prepare_runtime_filters(_helper.runtime_state.get());
         LocalSinkStateInfo builder_info {
                 .task_idx = 0,
                 .parent_profile = _helper.runtime_profile.get(),
@@ -985,6 +1008,41 @@ TEST_F(SharedHashTableSignalTest, MultipleNonBuildersAllReturnEOFWhenTerminated)
         st = setup.sink_op->close(non_builder_state, Status::OK());
         ASSERT_TRUE(st.ok()) << st.to_string();
     }
+}
+
+// A non-builder of a shared hash table holds back its short-circuited probe until its close()
+// publishes its runtime filters too: if released at eos, the probes could finish first, wake the
+// non-builder up early and make terminate() merge a DISABLED filter into the local merger.
+TEST_F(SharedHashTableSignalTest, NonBuilderReleasesShortCircuitProbeOnClose) {
+    if (ExecEnv::GetInstance()->runtime_filter_timer_queue() == nullptr) {
+        ExecEnv::GetInstance()->_init_runtime_filter_timer_queue();
+    }
+    auto setup = setup_broadcast_join(2, true);
+    auto& source_deps = setup.shared_state->cast<HashJoinSharedState>()->source_deps;
+    auto* non_builder_state = setup.non_builder_states[0].get();
+    auto* non_builder_local_state =
+            assert_cast<HashJoinBuildSinkLocalState*>(non_builder_state->get_sink_local_state());
+
+    // An empty build side short-circuits the inner join probes.
+    Block empty_block;
+    auto st = setup.sink_op->sink(setup.builder_state, &empty_block, true);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_FALSE(source_deps[0]->ready());
+    st = setup.sink_op->close(setup.builder_state, Status::OK());
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_TRUE(source_deps[0]->ready());
+    ASSERT_TRUE(setup.sink_op->_signaled);
+
+    st = setup.sink_op->sink(non_builder_state, &empty_block, true);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_FALSE(source_deps[1]->ready());
+
+    ASSERT_EQ(non_builder_local_state->_runtime_filter_producer_helper->_producers.size(), 1);
+    auto producer = non_builder_local_state->_runtime_filter_producer_helper->_producers[0];
+    st = setup.sink_op->close(non_builder_state, Status::OK());
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_TRUE(source_deps[1]->ready());
+    ASSERT_EQ(producer->_rf_state, RuntimeFilterProducer::State::PUBLISHED);
 }
 
 } // namespace doris

@@ -144,7 +144,6 @@ Status RuntimeFilterProducer::send_size(RuntimeState* state, uint64_t local_filt
         if (!ready_to_sync) {
             return Status::OK();
         }
-        merged_producers.assign(context->producers.begin(), context->producers.end());
         received_sum_size = context->merger->get_received_sum_size();
         if (!_has_remote_target) {
             for (const auto& filter : context->producers) {
@@ -152,6 +151,7 @@ Status RuntimeFilterProducer::send_size(RuntimeState* state, uint64_t local_filt
             }
             return Status::OK();
         }
+        merged_producers.assign(context->producers.begin(), context->producers.end());
         local_filter_size = received_sum_size;
 
     } else if (!_has_remote_target) {
@@ -224,13 +224,18 @@ void RuntimeFilterProducer::set_synced_size(uint64_t global_size) {
 }
 
 void RuntimeFilterProducer::release_on_sync_size_error(const std::string& reason) {
-    std::unique_lock<std::recursive_mutex> l(_rmtx);
-    if (_rf_state != State::WAITING_FOR_SYNCED_SIZE || _released_on_sync_size_error) {
-        return;
+    std::shared_ptr<CountedFinishDependency> dependency;
+    {
+        std::unique_lock<std::recursive_mutex> l(_rmtx);
+        if (_rf_state != State::WAITING_FOR_SYNCED_SIZE || _released_on_sync_size_error) {
+            return;
+        }
+        _released_on_sync_size_error = true;
+        _wrapper->set_state(RuntimeFilterWrapper::State::DISABLED, reason);
+        dependency = _dependency;
     }
-    _released_on_sync_size_error = true;
-    _wrapper->set_state(RuntimeFilterWrapper::State::DISABLED, reason);
-    _dependency->sub();
+    // sub() may wake up the sink task, so call it outside `_rmtx`.
+    dependency->sub();
 }
 
 Status RuntimeFilterProducer::init(size_t local_size) {
