@@ -133,8 +133,8 @@ Status VariantExternalMetaReader::lookup_meta_by_path(const std::string& rel_pat
 
     // 3. Derive column id from root_col_id and key ordinal, then read ColumnMetaPB.
     auto col_id = _root_col_id + 1 + ordinal;
-    return ExternalColMetaUtil::read_col_meta(_file_reader, *_footer, _meta_ptrs, col_id, out_meta,
-                                              stats, source_io_ctx);
+    return ExternalColMetaUtil::read_col_meta(_file_reader, _meta_ptrs, col_id, out_meta, stats,
+                                              source_io_ctx);
 }
 
 Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tree,
@@ -161,8 +161,8 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
             auto col_id = _root_col_id + 1 + ordinal;
 
             ColumnMetaPB meta;
-            RETURN_IF_ERROR(ExternalColMetaUtil::read_col_meta(
-                    _file_reader, *_footer, _meta_ptrs, col_id, &meta, stats, source_io_ctx));
+            RETURN_IF_ERROR(ExternalColMetaUtil::read_col_meta(_file_reader, _meta_ptrs, col_id,
+                                                               &meta, stats, source_io_ctx));
 
             if (!meta.has_column_path_info()) {
                 continue;

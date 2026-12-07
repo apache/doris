@@ -212,6 +212,12 @@ TEST(ExternalColMetaUtilTest, PointersAndUidMapValidation) {
     EXPECT_EQ(ptrs.region_start, 100U);
     EXPECT_EQ(ptrs.num_columns, 2U);
     EXPECT_EQ(ptrs.region_end, 210U);
+    // Offsets are precomputed during parsing: entry i starts after all preceding entries.
+    ASSERT_EQ(ptrs.entries.size(), 2U);
+    EXPECT_EQ(ptrs.entries[0].pos, 100U);
+    EXPECT_EQ(ptrs.entries[0].size, 50U);
+    EXPECT_EQ(ptrs.entries[1].pos, 150U);
+    EXPECT_EQ(ptrs.entries[1].size, 60U);
 
     std::unordered_map<int32_t, size_t> uid2colid;
     EXPECT_TRUE(ExternalColMetaUtil::parse_uid_to_colid_map(footer, ptrs, &uid2colid).ok());
@@ -680,13 +686,13 @@ TEST(ExternalColMetaUtilTest, WriteAndReadV3SegmentExternalMetaRoundTrip) {
     // 6. Read ColumnMetaPB back from external meta region and verify it matches the
     //    original unique_ids.
     ColumnMetaPB meta0;
-    st = ExternalColMetaUtil::read_col_meta(fr, loaded_footer, ptrs, /*col_id=*/0, &meta0);
+    st = ExternalColMetaUtil::read_col_meta(fr, ptrs, /*col_id=*/0, &meta0);
     ASSERT_TRUE(st.ok()) << st.to_json();
     EXPECT_EQ(meta0.unique_id(), 10);
     EXPECT_EQ(meta0.column_id(), 0);
 
     ColumnMetaPB meta1;
-    st = ExternalColMetaUtil::read_col_meta(fr, loaded_footer, ptrs, /*col_id=*/1, &meta1);
+    st = ExternalColMetaUtil::read_col_meta(fr, ptrs, /*col_id=*/1, &meta1);
     ASSERT_TRUE(st.ok()) << st.to_json();
     EXPECT_EQ(meta1.unique_id(), 20);
     EXPECT_EQ(meta1.column_id(), 1);
@@ -745,7 +751,7 @@ TEST(ExternalColMetaUtilTest, BuildSegmentAndVerifyDataAndFooterMeta) {
     // Read back per-column meta from external region and check uid/col_id mapping.
     for (uint32_t cid = 0; cid < ptrs.num_columns; ++cid) {
         ColumnMetaPB meta;
-        st = ExternalColMetaUtil::read_col_meta(fr, loaded_footer, ptrs, cid, &meta);
+        st = ExternalColMetaUtil::read_col_meta(fr, ptrs, cid, &meta);
         ASSERT_TRUE(st.ok()) << st.to_json();
         EXPECT_EQ(meta.unique_id(), tablet_schema->column(cid).unique_id());
         EXPECT_EQ(meta.column_id(), cid);
@@ -755,36 +761,28 @@ TEST(ExternalColMetaUtilTest, BuildSegmentAndVerifyDataAndFooterMeta) {
 // Validate argument checks in read_col_meta that do not trigger any IO.
 TEST(ExternalColMetaUtilTest, ReadColMetaArgumentValidation) {
     SegmentFooterPB footer;
-    // Prepare one entry.
+    // Prepare one 16-byte entry, so the region covers [100, 116).
+    footer.set_col_meta_region_start(100);
     auto* e = footer.add_column_meta_entries();
     e->set_unique_id(1);
     e->set_length(16);
 
     ExternalColMetaUtil::ExternalMetaPointers ptrs;
+    ASSERT_TRUE(ExternalColMetaUtil::parse_external_meta_pointers(footer, &ptrs).ok());
+    ASSERT_EQ(ptrs.entries.size(), 1U);
+    EXPECT_EQ(ptrs.entries[0].pos, 100U);
+    EXPECT_EQ(ptrs.entries[0].size, 16U);
+
     ColumnMetaPB meta;
     io::FileReaderSPtr dummy_reader; // not used on these failing paths
 
     // 1) col_id out of range.
-    ptrs.num_columns = 1;
-    ptrs.region_start = 100;
-    ptrs.region_end = 200;
-    Status st = ExternalColMetaUtil::read_col_meta(dummy_reader, footer, ptrs,
-                                                   /*col_id=*/1, &meta);
+    Status st = ExternalColMetaUtil::read_col_meta(dummy_reader, ptrs, /*col_id=*/1, &meta);
     EXPECT_FALSE(st.ok());
 
-    // 2) footer.column_meta_entries_size() != ptrs.num_columns.
-    ptrs.num_columns = 2;
-    st = ExternalColMetaUtil::read_col_meta(dummy_reader, footer, ptrs,
-                                            /*col_id=*/0, &meta);
-    EXPECT_FALSE(st.ok());
-
-    // 3) Invalid meta slice (pos + size > region_end).
-    ptrs.num_columns = 1;
-    ptrs.region_start = 100;
-    ptrs.region_end = 105;
-    footer.mutable_column_meta_entries(0)->set_length(32);
-    st = ExternalColMetaUtil::read_col_meta(dummy_reader, footer, ptrs,
-                                            /*col_id=*/0, &meta);
+    // 2) Invalid meta slice (pos + size > region_end).
+    ptrs.region_end = ptrs.region_start + 8;
+    st = ExternalColMetaUtil::read_col_meta(dummy_reader, ptrs, /*col_id=*/0, &meta);
     EXPECT_FALSE(st.ok());
 }
 
@@ -815,9 +813,10 @@ TEST(ExternalColMetaUtilTest, ReadColMetaIOAndParseErrors) {
     ptrs.region_start = 0;
     ptrs.region_end = ptrs.region_start + e->length();
     ptrs.num_columns = 1;
+    ptrs.entries = {{ptrs.region_start, e->length()}};
 
     ColumnMetaPB meta;
-    st = ExternalColMetaUtil::read_col_meta(short_fr, footer, ptrs, /*col_id=*/0, &meta);
+    st = ExternalColMetaUtil::read_col_meta(short_fr, ptrs, /*col_id=*/0, &meta);
     EXPECT_FALSE(st.ok()); // short read should fail
 
     // 2) Parse error: enough bytes but not a valid ColumnMetaPB.
@@ -840,8 +839,9 @@ TEST(ExternalColMetaUtilTest, ReadColMetaIOAndParseErrors) {
     ptrs.region_start = 0;
     ptrs.region_end = ptrs.region_start + e->length();
     ptrs.num_columns = 1;
+    ptrs.entries = {{ptrs.region_start, e->length()}};
 
-    st = ExternalColMetaUtil::read_col_meta(parse_fr, footer, ptrs, /*col_id=*/0, &meta);
+    st = ExternalColMetaUtil::read_col_meta(parse_fr, ptrs, /*col_id=*/0, &meta);
     EXPECT_FALSE(st.ok()); // ParseFromArray should fail on bogus data
 }
 

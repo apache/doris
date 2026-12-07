@@ -101,8 +101,8 @@ private:
 class ColumnMetaAccessorV3 : public ColumnMetaAccessor::Impl {
 public:
     ColumnMetaAccessorV3(io::FileReaderSPtr file_reader,
-                         const ExternalColMetaUtil::ExternalMetaPointers& ptrs)
-            : _file_reader(std::move(file_reader)), _ptrs(ptrs) {}
+                         ExternalColMetaUtil::ExternalMetaPointers ptrs)
+            : _file_reader(std::move(file_reader)), _ptrs(std::move(ptrs)) {}
 
     Status build_uid_to_colid_map(
             const SegmentFooterPB& footer,
@@ -111,14 +111,13 @@ public:
         return ExternalColMetaUtil::parse_uid_to_colid_map(footer, _ptrs, uid_to_colid);
     }
 
-    Status get_column_meta_by_column_ordinal_id(const SegmentFooterPB& footer,
-                                                uint32_t column_ordinal_id, ColumnMetaPB* out,
-                                                OlapReaderStatistics* stats,
+    Status get_column_meta_by_column_ordinal_id(const SegmentFooterPB&, uint32_t column_ordinal_id,
+                                                ColumnMetaPB* out, OlapReaderStatistics* stats,
                                                 const io::IOContext* source_io_ctx) const override {
         // Prefer external Column Meta Region first.
         if (column_ordinal_id < _ptrs.num_columns) {
-            return ExternalColMetaUtil::read_col_meta(_file_reader, footer, _ptrs,
-                                                      column_ordinal_id, out, stats, source_io_ctx);
+            return ExternalColMetaUtil::read_col_meta(_file_reader, _ptrs, column_ordinal_id, out,
+                                                      stats, source_io_ctx);
         }
         return Status::Corruption(
                 "no column meta available for column_id={} (inline/external missing)",

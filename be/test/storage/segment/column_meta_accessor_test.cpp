@@ -746,8 +746,7 @@ TEST(ColumnMetaAccessorTest, RowStoreColumnDoesNotUseDictEncoding) {
     ASSERT_TRUE(ExternalColMetaUtil::parse_external_meta_pointers(footer, &ptrs).ok());
     ColumnMetaPB row_store_meta;
     ASSERT_TRUE(
-            ExternalColMetaUtil::read_col_meta(reader, footer, ptrs, /*col_id=*/1, &row_store_meta)
-                    .ok());
+            ExternalColMetaUtil::read_col_meta(reader, ptrs, /*col_id=*/1, &row_store_meta).ok());
     EXPECT_EQ(kRowStoreUid, row_store_meta.unique_id());
     EXPECT_EQ(static_cast<int>(FieldType::OLAP_FIELD_TYPE_STRING), row_store_meta.type());
     EXPECT_EQ(PLAIN_ENCODING_V3, row_store_meta.encoding());

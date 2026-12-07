@@ -57,10 +57,18 @@ namespace doris::segment_v2 {
 class ExternalColMetaUtil {
 public:
     struct ExternalMetaPointers {
+        // Location of one ColumnMetaPB inside the Column Meta Region.
+        struct Entry {
+            uint64_t pos = 0;  // absolute file offset
+            uint32_t size = 0; // serialized byte length
+        };
         uint64_t region_start = 0;
         // region_end is one-past-the-end file offset of the Column Meta Region.
         uint64_t region_end = 0;
         uint32_t num_columns = 0;
+        // One entry per column_meta_entries element, so reading meta i is a table lookup.
+        // entries.size() == num_columns; both are filled by parse_external_meta_pointers().
+        std::vector<Entry> entries;
     };
 
     // Parse three external meta pointers from Footer.
@@ -77,12 +85,11 @@ public:
     static bool is_valid_meta_slice(uint64_t pos, uint64_t size, const ExternalMetaPointers& p);
 
     // Read one ColumnMetaPB from external Column Meta Region; use INDEX cache lane because
-    // it's small metadata. Column offsets are derived from footer.column_meta_lengths via
-    // prefix sums.
+    // it's small metadata. The position and size come from p.entries[col_id], which
+    // parse_external_meta_pointers() prepared once for the whole footer.
     static Status read_col_meta(const io::FileReaderSPtr& file_reader,
-                                const SegmentFooterPB& footer, const ExternalMetaPointers& p,
-                                uint32_t col_id, ColumnMetaPB* out_meta,
-                                OlapReaderStatistics* stats = nullptr,
+                                const ExternalMetaPointers& p, uint32_t col_id,
+                                ColumnMetaPB* out_meta, OlapReaderStatistics* stats = nullptr,
                                 const io::IOContext* source_io_ctx = nullptr);
 
     // Write external ColumnMetaPB contiguous region + footer pointers + column_meta_entries.
