@@ -177,6 +177,45 @@ public class SqlCacheContext {
         return metadataVersions.isCurrent();
     }
 
+    /** Pre-register name/db/catalog metadata revisions before resolving a table from catalog/meta cache. */
+    public synchronized void watchTableNameBeforeResolve(String catalog, String db, String table) {
+        if (catalog == null || db == null || table == null) {
+            return;
+        }
+        metadataVersions.watchTableName(new FullTableName(catalog, db, table));
+    }
+
+    /** Pre-register tableId and canonical name revisions before locking/reading table or candidate MTMV metadata. */
+    public synchronized void watchTable(TableIf tableIf) {
+        watchTable(tableIf, null, null, null);
+    }
+
+    /**
+     * Pre-register tableId and canonical name revisions, and preserve the lookup qualifier name
+     * used to resolve {@code tableIf} so a concurrent table swap/rename before this call still
+     * invalidates cache publication.
+     */
+    public synchronized void watchTable(TableIf tableIf, String lookupCatalog, String lookupDb, String lookupTable) {
+        if (tableIf == null) {
+            return;
+        }
+        FullTableName lookupName = (lookupCatalog != null && lookupDb != null && lookupTable != null)
+                ? new FullTableName(lookupCatalog, lookupDb, lookupTable) : null;
+        DatabaseIf database = tableIf.getDatabase();
+        CatalogIf catalog = database == null ? null : database.getCatalog();
+        FullTableName canonicalName = catalog == null ? null
+                : new FullTableName(catalog.getName(), database.getFullName(), tableIf.getName());
+        if (canonicalName == null && lookupName == null) {
+            return;
+        }
+        metadataVersions.watchTable(tableIf.getId(), canonicalName, lookupName);
+    }
+
+    /** Discard temporary pre-resolution watches (e.g. unselected candidate MTMVs) before caching. */
+    public synchronized void clearWatchedMetadataVersions() {
+        metadataVersions.clearWatched();
+    }
+
     /** computeAffectQueryResultVariables */
     public static String computeAffectQueryResultVariables(SessionVariable sessionVariable) {
         if (sessionVariable == null) {
