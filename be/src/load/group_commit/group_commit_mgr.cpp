@@ -231,6 +231,7 @@ Status LoadBlockQueue::finish_wal_load(const UniqueId& load_id, size_t target,
     RETURN_IF_ERROR(_remove_load_id_without_lock(load_id));
     if (target <= _wal_synced_offset) {
         waiter->result = Status::OK();
+        wal_sync_acked_loads << 1;
         return Status::OK();
     }
     _pending_wal_acks.push_back({target, waiter});

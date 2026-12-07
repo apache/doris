@@ -272,7 +272,10 @@ TEST_P(WalGroupSyncTest, ConcurrentAsyncAcksShareWalSync) {
     EXPECT_TRUE(read_dep->ready());
 
     // An EOS arriving after its bytes are durable skips the ongoing second sync.
+    EXPECT_EQ(initial_acks + 2, metric(acked));
     ASSERT_TRUE(finish(4).ok());
+    EXPECT_EQ(initial_acks + 3, metric(acked));
+    EXPECT_EQ(initial_successes + 1, metric(successes));
     EXPECT_TRUE(waiters[4]->finish_dep->ready());
     EXPECT_FALSE(queue->contain_load_id(ids[4]));
     // Only the ACKs for loads 2 and 3 remain pending.
@@ -303,7 +306,7 @@ TEST_P(WalGroupSyncTest, ConcurrentAsyncAcksShareWalSync) {
         EXPECT_FALSE(read().ok());
     }
     mgr.stop();
-    EXPECT_EQ(initial_acks + (sync_fails ? 2 : 4), metric(acked));
+    EXPECT_EQ(initial_acks + (sync_fails ? 3 : 5), metric(acked));
     EXPECT_EQ(initial_successes + (sync_fails ? 1 : 2), metric(successes));
     EXPECT_EQ(initial_samples + 2, metric(samples));
     for (size_t i = 0; i < ids.size(); ++i) {
