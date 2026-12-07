@@ -794,7 +794,8 @@ DEFINE_mBool(enable_adaptive_write_buffer_size, "true");
 // max buffer size used in memtable for the aggregated table, default 400MB
 DEFINE_mInt64(write_buffer_size_for_agg, "104857600");
 DEFINE_mInt64(min_write_buffer_size_for_partial_update, "1048576");
-// max parallel flush task per memtable writer
+// A writer waits at this many outstanding flush tasks (queued plus running).
+// GROUP writers use twice the threshold for their data and changelog tasks.
 DEFINE_mInt32(memtable_flush_running_count_limit, "2");
 
 // maximum sleep time to wait for memory when writing or flushing memtable.

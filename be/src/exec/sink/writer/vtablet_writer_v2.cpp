@@ -546,6 +546,7 @@ Status VTabletWriterV2::write(RuntimeState* state, Block& input_block) {
 Status VTabletWriterV2::_write_memtable(std::shared_ptr<Block> block, int64_t tablet_id,
                                         const Rows& rows) {
     auto st = Status::OK();
+    const auto& load_cancel_status = _delta_writer_for_tablet->load_cancel_status();
     auto delta_writer = _delta_writer_for_tablet->get_or_create(tablet_id, [&]() {
         std::vector<std::shared_ptr<LoadStreamStub>> streams;
         st = _select_streams(tablet_id, rows.partition_id, rows.index_id, streams);
@@ -565,6 +566,7 @@ Status VTabletWriterV2::_write_memtable(std::shared_ptr<Block> block, int64_t ta
                 .write_file_cache = _write_file_cache,
                 .storage_vault_id {},
                 .enable_table_memtable_backpressure = _tablet_finder->is_adaptive_random_bucket(),
+                .load_cancel_status = load_cancel_status,
         };
         bool index_not_found = true;
         for (const auto& index : _schema->indexes()) {
@@ -594,27 +596,20 @@ Status VTabletWriterV2::_write_memtable(std::shared_ptr<Block> block, int64_t ta
                      << ", load_id=" << print_id(_load_id) << ", err: " << st;
         return Status::InternalError("failed to open DeltaWriter {}: {}", tablet_id, st.msg());
     }
+    const auto cancel_check = [state = _state, &load_cancel_status] {
+        if (!load_cancel_status->ok()) {
+            return load_cancel_status->status();
+        }
+        return state->is_cancelled() ? state->cancel_reason() : Status::OK();
+    };
     {
         SCOPED_TIMER(_wait_mem_limit_timer);
         ExecEnv::GetInstance()->memtable_memory_limiter()->handle_memtable_flush(
-                [state = _state]() { return state->is_cancelled(); },
-                _state->workload_group().get());
-        if (_state->is_cancelled()) {
-            return _state->cancel_reason();
-        }
+                [&] { return !cancel_check().ok(); }, _state->workload_group().get());
+        RETURN_IF_ERROR(cancel_check());
     }
     SCOPED_TIMER(_write_memtable_timer);
-    bool memtable_flushed = false;
-    st = delta_writer->write(
-            block.get(), rows.row_payload,
-            [state = _state]() {
-                if (state->is_cancelled()) {
-                    return state->cancel_reason();
-                }
-                return Status::OK();
-            },
-            &memtable_flushed);
-    return st;
+    return delta_writer->write(block.get(), rows.row_payload, cancel_check);
 }
 
 void VTabletWriterV2::_cancel(Status status) {

@@ -52,6 +52,7 @@
 
 namespace doris {
 
+class AtomicStatus;
 class DeltaWriterV2;
 class RuntimeProfile;
 
@@ -72,12 +73,15 @@ public:
                  RuntimeProfile* profile = nullptr);
 
     // cancel all delta writers in this DeltaWriterV2Map
-    void cancel(Status status);
+    void cancel(const Status& status);
+
+    const std::shared_ptr<AtomicStatus>& load_cancel_status() const { return _cancel_status; }
 
     size_t size() const { return _map.size(); }
 
 private:
     UniqueId _load_id;
+    const std::shared_ptr<AtomicStatus> _cancel_status;
     std::mutex _mutex;
     std::unordered_map<int64_t, std::shared_ptr<DeltaWriterV2>> _map;
     std::atomic<int> _use_cnt;

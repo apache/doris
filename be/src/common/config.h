@@ -876,7 +876,7 @@ DECLARE_mBool(enable_adaptive_write_buffer_size);
 DECLARE_mInt64(write_buffer_size_for_agg);
 
 DECLARE_mInt64(min_write_buffer_size_for_partial_update);
-// max parallel flush task per memtable writer
+// Per-writer threshold for queued and running flush tasks (doubled for GROUP).
 DECLARE_mInt32(memtable_flush_running_count_limit);
 
 // maximum sleep time to wait for memory when writing or flushing memtable.

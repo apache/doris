@@ -101,7 +101,7 @@ public:
 
     const FlushStatistic& get_flush_token_stats();
 
-    uint64_t flush_running_count() const;
+    bool flush_limit_reached() const;
 
     uint64_t workload_group_id() const;
 

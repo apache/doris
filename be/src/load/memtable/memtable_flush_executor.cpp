@@ -145,6 +145,9 @@ Status FlushToken::_submit_sub_tasks(ThreadPool* pool,
                 return _flush_status;
             }
         }
+        // Completion takes this same lock: a fast task must not decrement its count
+        // before submit() returns and records the successful dispatch.
+        std::lock_guard<std::mutex> lock(_mutex);
         Status submit_st = pool->submit(std::move(sub_tasks[i]));
         if (UNLIKELY(!submit_st.ok())) {
             {
