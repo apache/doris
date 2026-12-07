@@ -212,10 +212,9 @@ public class MaterializedViewUtils {
      */
     private static boolean checkPartitionRefExpression(Collection<RelatedTableColumnInfo> refExpressions) {
         String expectedDateTruncUnit = null;
-        Map<BaseTableInfo, Optional<String>> tableUnits = new HashMap<>();
+        Map<BaseTableInfo, Optional<String>> originalTableUnits = new HashMap<>();
         for (RelatedTableColumnInfo tableColumnInfo : refExpressions) {
-            Optional<String> unit = PartitionIncrementMaintainer.extractDateTruncUnit(
-                    tableColumnInfo.getPartitionExpression());
+            Optional<String> unit = PartitionIncrementMaintainer.extractDateTruncUnit(tableColumnInfo);
             if (unit == null) {
                 return false;
             }
@@ -229,11 +228,13 @@ public class MaterializedViewUtils {
                     return false;
                 }
             }
-            BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
-            if (tableInfo != null) {
-                Optional<String> previousUnit = tableUnits.putIfAbsent(tableInfo, unit);
-                if (previousUnit != null && !previousUnit.equals(unit)) {
-                    return false;
+            if (tableColumnInfo.isOriginalPartition()) {
+                BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
+                if (tableInfo != null) {
+                    Optional<String> previousUnit = originalTableUnits.putIfAbsent(tableInfo, unit);
+                    if (previousUnit != null && !previousUnit.equals(unit)) {
+                        return false;
+                    }
                 }
             }
         }

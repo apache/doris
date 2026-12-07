@@ -287,6 +287,68 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
                 () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
     }
 
+    @Test
+    void testUnionWithInnerJoinDerivedPartitionKey() throws Exception {
+        createDateSource("union_join_a");
+        createDateSource("union_join_b");
+        createDateSource("union_join_c");
+        MTMV mv = createPartitionedMv("union_join_mv", "q",
+                "SELECT a.q, b.v FROM (SELECT date_trunc(dt, 'day') AS q FROM union_join_a) a "
+                        + "JOIN union_join_b b ON b.dt = a.q "
+                        + "UNION ALL SELECT date_trunc(c.dt, 'day') AS q, c.v FROM union_join_c c");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(3, analyzed.getPctInfos().size());
+    }
+
+    @Test
+    void testDateV2DayTruncIdentityInUnion() throws Exception {
+        for (String table : ImmutableList.of("datev2_union_a", "datev2_union_b")) {
+            createTable("CREATE TABLE " + table + " (d DATE NOT NULL, v VARCHAR(10)) "
+                    + "DUPLICATE KEY(d) PARTITION BY RANGE(d) "
+                    + "(PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02'))) "
+                    + "DISTRIBUTED BY HASH(d) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        }
+        MTMV mv = createPartitionedMv("datev2_union_mv", "q",
+                "SELECT date_trunc(d, 'day') AS q, v FROM datev2_union_a "
+                        + "UNION ALL SELECT d AS q, v FROM datev2_union_b");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(2, analyzed.getPctInfos().size());
+    }
+
+    @Test
+    void testJoinWithEqualDayAndBarePartitionKeys() throws Exception {
+        createDateSource("eq_join_a");
+        createDateSource("eq_join_b");
+        MTMV mv = createPartitionedMv("eq_join_mv", "q",
+                "SELECT a.q, a.dt, b.v FROM (SELECT date_trunc(dt, 'day') AS q, dt FROM eq_join_a) a "
+                        + "JOIN eq_join_b b ON a.q = b.dt AND a.dt = b.dt");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(2, analyzed.getPctInfos().size());
+    }
+
+    @Test
+    void testJoinOfDayUnionAndBareUnionOverSameTables() throws Exception {
+        createDateSource("same_tbl_union_t");
+        createDateSource("same_tbl_union_u");
+        MTMV mv = createPartitionedMv("same_tbl_union_join_mv", "q",
+                "SELECT a.q, b.v FROM ("
+                        + "SELECT date_trunc(dt, 'day') AS q FROM same_tbl_union_t "
+                        + "UNION ALL SELECT date_trunc(dt, 'day') AS q FROM same_tbl_union_u) a "
+                        + "JOIN ("
+                        + "SELECT dt, v FROM same_tbl_union_t "
+                        + "UNION ALL SELECT dt, v FROM same_tbl_union_u) b ON a.q = b.dt");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(2, analyzed.getPctInfos().size());
+    }
+
     private void createDateSource(String table) throws Exception {
         createTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, v VARCHAR(10)) "
                 + "DUPLICATE KEY(dt) PARTITION BY RANGE(dt) "

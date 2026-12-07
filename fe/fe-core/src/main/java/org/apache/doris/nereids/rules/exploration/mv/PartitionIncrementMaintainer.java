@@ -134,15 +134,15 @@ public class PartitionIncrementMaintainer {
             List<Plan> children = union.children();
             List<PartitionIncrementCheckContext> childrenContextList = new ArrayList<>();
             Slot unionSlotToCheck = output.get(index);
+            RelatedTableColumnInfo unionSlotInfo = context.getPartitionAndRefExpressionMap().get(unionSlotToCheck);
             for (int i = 0; i < children.size(); i++) {
                 List<SlotReference> regularChildOutput = union.getRegularChildOutput(i);
                 SlotReference childMvPartitionSlot = regularChildOutput.get(index);
                 Optional<Expression> childPartitionExpression = replace(childMvPartitionSlot, unionSlotToCheck,
-                        context.getPartitionAndRefExpressionMap().get(unionSlotToCheck)
-                                .getPartitionExpression());
+                        unionSlotInfo.getPartitionExpression());
                 PartitionIncrementCheckContext childContext = new PartitionIncrementCheckContext(childMvPartitionSlot,
                         childPartitionExpression.orElse(null), context.getProducerCteIdToPlanMap(),
-                        children.get(i), context.getCascadesContext());
+                        children.get(i), context.getCascadesContext(), unionSlotInfo.isOriginalPartition());
                 children.get(i).accept(this, childContext);
                 childrenContextList.add(childContext);
             }
@@ -165,20 +165,22 @@ public class PartitionIncrementMaintainer {
                     }
                     if (tableColumnInfo.isFromTablePartitionColumn()) {
                         childAnyIsFromTablePartitionColumn = true;
-                        Optional<String> unit = extractDateTruncUnit(tableColumnInfo.getPartitionExpression());
+                        Optional<String> unit = extractDateTruncUnit(tableColumnInfo);
                         if (unit == null) {
                             context.addFailReason("union all child partition expression has invalid date_trunc");
                             context.setFailFast(true);
                             return null;
                         }
-                        if (expectedUnionUnit == null) {
-                            expectedUnionUnit = unit;
-                        } else if (!expectedUnionUnit.equals(unit)) {
-                            context.addFailReason(String.format(
-                                    "union all child partition date_trunc units do not match: %s vs %s",
-                                    expectedUnionUnit.orElse("none"), unit.orElse("none")));
-                            context.setFailFast(true);
-                            return null;
+                        if (tableColumnInfo.isOriginalPartition()) {
+                            if (expectedUnionUnit == null) {
+                                expectedUnionUnit = unit;
+                            } else if (!expectedUnionUnit.equals(unit)) {
+                                context.addFailReason(String.format(
+                                        "union all child partition date_trunc units do not match: %s vs %s",
+                                        expectedUnionUnit.orElse("none"), unit.orElse("none")));
+                                context.setFailFast(true);
+                                return null;
+                            }
                         }
                     }
                 }
@@ -276,6 +278,9 @@ public class PartitionIncrementMaintainer {
                     context.getShuttledEqualSlotSet().add(partitionEqualSlotPair.value());
                 }
                 for (Slot partitionEqualSlot : partitionEqualSlotPair.key()) {
+                    if (context.getPartitionAndRefExpressionMap().containsKey(partitionEqualSlot)) {
+                        continue;
+                    }
                     // If equal slot set founded, add the slot and ref expression to checker context
                     Optional<Expression> replacedPartitionExpression = replace(partitionEqualSlot, partitionSlotToCheck,
                             context.getPartitionAndRefExpressionMap().get(partitionSlotToCheck)
@@ -711,11 +716,12 @@ public class PartitionIncrementMaintainer {
     }
 
     /**
-     * Return the normalized lower-case date_trunc time unit of a partition expression,
-     * empty when the expression contains no date_trunc, or null when it contains
-     * multiple date_trunc calls or a non-literal unit.
+     * Return the normalized lower-case date_trunc time unit of a partition column info,
+     * empty when the expression contains no effective date_trunc (including day truncation on
+     * DATE/DATEV2), or null when it contains multiple date_trunc calls or a non-literal unit.
      */
-    public static Optional<String> extractDateTruncUnit(Optional<Expression> partitionExpression) {
+    public static Optional<String> extractDateTruncUnit(RelatedTableColumnInfo columnInfo) {
+        Optional<Expression> partitionExpression = columnInfo.getPartitionExpression();
         if (!partitionExpression.isPresent()) {
             return Optional.empty();
         }
@@ -731,7 +737,12 @@ public class PartitionIncrementMaintainer {
         if (!(unitExpr instanceof Literal)) {
             return null;
         }
-        return Optional.of(((Literal) unitExpr).getStringValue().toLowerCase(Locale.ROOT));
+        String unit = ((Literal) unitExpr).getStringValue().toLowerCase(Locale.ROOT);
+        DataType dataType = columnInfo.getPartitionNamedExpression().getDataType();
+        if ("day".equals(unit) && (dataType.isDateType() || dataType.isDateV2Type())) {
+            return Optional.empty();
+        }
+        return Optional.of(unit);
     }
 
     /**
@@ -821,8 +832,19 @@ public class PartitionIncrementMaintainer {
                 Expression mvPartitionExpression, Map<CTEId, Plan> producerCteIdToPlanMap,
                 Plan originalPlan,
                 CascadesContext cascadesContext) {
+            this(mvPartitionColumn, mvPartitionExpression, producerCteIdToPlanMap, originalPlan, cascadesContext, true);
+        }
+
+        /**
+         * Construct partition increment check context with explicit original-partition provenance.
+         */
+        public PartitionIncrementCheckContext(NamedExpression mvPartitionColumn,
+                Expression mvPartitionExpression, Map<CTEId, Plan> producerCteIdToPlanMap,
+                Plan originalPlan,
+                CascadesContext cascadesContext,
+                boolean isOriginalPartition) {
             this.partitionAndRefExpressionMap.put(mvPartitionColumn, RelatedTableColumnInfo.of(
-                    mvPartitionColumn, mvPartitionExpression, true, false));
+                    mvPartitionColumn, mvPartitionExpression, isOriginalPartition, false));
             this.cascadesContext = cascadesContext;
             this.producerCteIdToPlanMap = producerCteIdToPlanMap;
             this.originalPlan = originalPlan;
@@ -867,8 +889,8 @@ public class PartitionIncrementMaintainer {
         public boolean putPartitionAndRefExpression(NamedExpression key, RelatedTableColumnInfo value) {
             RelatedTableColumnInfo existing = partitionAndRefExpressionMap.get(key);
             if (existing != null) {
-                Optional<String> existingUnit = extractDateTruncUnit(existing.getPartitionExpression());
-                Optional<String> newUnit = extractDateTruncUnit(value.getPartitionExpression());
+                Optional<String> existingUnit = extractDateTruncUnit(existing);
+                Optional<String> newUnit = extractDateTruncUnit(value);
                 if (existingUnit == null || newUnit == null || !existingUnit.equals(newUnit)) {
                     addFailReason(String.format("conflicting partition expressions for %s: %s vs %s",
                             key, existing.getPartitionExpression().orElse(null),
