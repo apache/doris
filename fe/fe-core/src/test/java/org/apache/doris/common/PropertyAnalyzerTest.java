@@ -34,6 +34,7 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.thrift.TCompressionType;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
@@ -824,7 +825,7 @@ public class PropertyAnalyzerTest {
 
     @Test
     public void testCheckDefaultVariantMaxSparseColumnStatisticsSize() {
-        // The default_variant_* variables can only be set with debug points enabled.
+        // The debug_variant_* variables can only be set with debug points enabled.
         boolean originalEnableDebugPoints = Config.enable_debug_points;
         try {
             Config.enable_debug_points = true;
@@ -1147,6 +1148,32 @@ public class PropertyAnalyzerTest {
         for (String invalid : new String[] {"%", "%2", "%2e", "%20", "a%25%"}) {
             Assertions.assertThrows(AnalysisException.class,
                     () -> PropertyAnalyzer.validateVariantStoragePath("parent." + invalid));
+        }
+    }
+
+    @Test
+    public void testCompressionTypeCaseAndDefaultResolution() throws Exception {
+        String original = Config.default_compression_type;
+        try {
+            Config.default_compression_type = "default_compression";
+            Assertions.assertEquals(TCompressionType.LZ4F,
+                    PropertyAnalyzer.getDefaultCompressionType());
+            Assertions.assertEquals(TCompressionType.LZ4F,
+                    PropertyAnalyzer.stringToCompressionType("DEFAULT_COMPRESSION"));
+
+            Config.default_compression_type = "none";
+            Assertions.assertEquals(TCompressionType.NO_COMPRESSION,
+                    PropertyAnalyzer.getDefaultCompressionType());
+            Assertions.assertEquals(TCompressionType.NO_COMPRESSION,
+                    PropertyAnalyzer.stringToCompressionType("default_compression"));
+
+            Config.default_compression_type = "zstd";
+            Assertions.assertEquals(TCompressionType.ZSTD,
+                    PropertyAnalyzer.getDefaultCompressionType());
+            Assertions.assertEquals(TCompressionType.ZSTD,
+                    PropertyAnalyzer.stringToCompressionType("DEFAULT_COMPRESSION"));
+        } finally {
+            Config.default_compression_type = original;
         }
     }
 }

@@ -41,6 +41,9 @@ import org.apache.doris.filesystem.properties.BackendStorageProperties;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.thrift.TDataSinkType;
+import org.apache.doris.thrift.TExpr;
+import org.apache.doris.thrift.TExprNode;
+import org.apache.doris.thrift.TExprNodeType;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.TFileFormatType;
@@ -53,13 +56,20 @@ import org.apache.doris.thrift.TIcebergRewritableDeleteFileSet;
 import org.apache.doris.thrift.TIcebergTableSink;
 import org.apache.doris.thrift.TIcebergWriteType;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TPrimitiveType;
+import org.apache.doris.thrift.TScalarType;
+import org.apache.doris.thrift.TSlotRef;
 import org.apache.doris.thrift.TSortField;
 import org.apache.doris.thrift.TSortInfo;
+import org.apache.doris.thrift.TTypeDesc;
+import org.apache.doris.thrift.TTypeNode;
+import org.apache.doris.thrift.TTypeNodeType;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.HasTableOperations;
@@ -85,6 +95,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
@@ -238,7 +249,7 @@ public class IcebergWritePlanProviderTest {
         props.put("write.metadata.metrics.column.payload", "counts");
         Table parquet = catalog.createTable(TableIdentifier.of("db1", "variants"), schema,
                 PartitionSpec.unpartitioned(), props);
-        TIcebergTableSink sink = planSink(parquet, contextWithStorage(), variantInsert(parquet, "variants"));
+        TIcebergTableSink sink = planSink(parquet, contextWithStorage(), insertOnlyId(parquet, "variants"));
         Assertions.assertTrue(sink.getSchemaJson().contains("\"type\":\"variant\""), sink.getSchemaJson());
         Assertions.assertTrue(sink.isCollectColumnStats());
 
@@ -246,7 +257,7 @@ public class IcebergWritePlanProviderTest {
         Table orc = catalog.createTable(TableIdentifier.of("db1", "orc_variants"), schema,
                 PartitionSpec.unpartitioned(), props);
         DorisConnectorException orcError = Assertions.assertThrows(DorisConnectorException.class,
-                () -> planSink(orc, contextWithStorage(), variantInsert(orc, "orc_variants")));
+                () -> planSink(orc, contextWithStorage(), insertOnlyId(orc, "orc_variants")));
         Assertions.assertTrue(orcError.getMessage().contains("require Parquet data files, but found ORC"),
                 orcError.getMessage());
 
@@ -255,17 +266,123 @@ public class IcebergWritePlanProviderTest {
         Table shredded = catalog.createTable(TableIdentifier.of("db1", "shredded_variants"), schema,
                 PartitionSpec.unpartitioned(), props);
         DorisConnectorException shredError = Assertions.assertThrows(DorisConnectorException.class,
-                () -> planSink(shredded, contextWithStorage(), variantInsert(shredded, "shredded_variants")));
+                () -> planSink(shredded, contextWithStorage(), insertOnlyId(shredded, "shredded_variants")));
         Assertions.assertTrue(shredError.getMessage().contains("unshredded"), shredError.getMessage());
     }
 
     /** An INSERT into {@code id} only, bound to the whole write schema of the table. */
-    private static WriteHandle variantInsert(Table table, String tableName) {
+    private static WriteHandle insertOnlyId(Table table, String tableName) {
         RecordingConnectorContext context = contextWithStorage();
         IcebergTableHandle tableHandle = new IcebergTableHandle("db1", tableName);
         List<ConnectorColumn> columns = providerFor(table, context).getWriteColumns(
                 sessionFor(table, context), tableHandle, Optional.empty()).orElseThrow(AssertionError::new);
         return new WriteHandle(tableHandle).columns(columns.subList(0, 1)).boundTargetColumns(columns);
+    }
+
+    @Test
+    public void planWriteValidatesSpatialTableFormatForEveryDataOperation() {
+        for (Type spatial : Arrays.asList(Types.GeometryType.crs84(), Types.GeographyType.crs84())) {
+            for (Type payload : spatialPayloadTypes(spatial)) {
+                Schema schema = spatialSchema(payload);
+                Table alias = spatialTable(schema, 3, "parquet", PartitionSpec.unpartitioned());
+                alias.updateProperties().set("write-format", "orc").commit();
+                for (Table table : Arrays.asList(
+                        spatialTable(schema, 2, "parquet", PartitionSpec.unpartitioned()),
+                        spatialTable(schema, 3, "orc", PartitionSpec.unpartitioned()), alias)) {
+                    for (WriteOperation operation : Arrays.asList(WriteOperation.INSERT, WriteOperation.OVERWRITE,
+                            WriteOperation.UPDATE, WriteOperation.MERGE, WriteOperation.REWRITE)) {
+                        // Even an INSERT into id alone writes a data file with the full spatial target schema.
+                        WriteHandle handle = operation == WriteOperation.INSERT ? insertOnlyId(table, "spatial")
+                                : new WriteHandle(new IcebergTableHandle("db1", "spatial"));
+                        handle.writeOperation(operation).overwrite(operation == WriteOperation.OVERWRITE);
+                        String message = IcebergWriterHelper.getFormatVersion(table) < 3
+                                ? "spatial columns require format-version >= 3" : "spatial columns require Parquet";
+                        assertSpatialWriteRejected(table, handle, message);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void planWriteRejectsReferencedSpatialCrs() {
+        for (Type spatial : Arrays.asList(Types.GeometryType.of("projjson:custom"),
+                Types.GeographyType.of("projjson:custom", EdgeAlgorithm.SPHERICAL))) {
+            Table table = spatialTable(spatialSchema(spatial), 3, "parquet", PartitionSpec.unpartitioned());
+            WriteHandle handle = new WriteHandle(new IcebergTableHandle("db1", "spatial"));
+            assertSpatialWriteRejected(table, handle, "Referenced spatial CRS");
+        }
+    }
+
+    @Test
+    public void planWriteAllowsOrdinaryPartitionKeyAndSpatialValues() {
+        for (Type spatial : Arrays.asList(Types.GeometryType.crs84(), Types.GeographyType.crs84())) {
+            for (Type payload : spatialPayloadTypes(spatial)) {
+                Schema schema = spatialSchema(payload);
+                Table table = spatialTable(schema, 3, "parquet",
+                        PartitionSpec.builderFor(schema).identity("id").build());
+                TIcebergTableSink sink = planSink(table, contextWithStorage(), insertOnlyId(table, "spatial"));
+                Assertions.assertEquals(TFileFormatType.FORMAT_PARQUET, sink.getFileFormat());
+                Assertions.assertEquals(table.spec().specId(), sink.getPartitionSpecId());
+                Assertions.assertEquals(SchemaParser.toJson(table.schema()), sink.getSchemaJson());
+            }
+        }
+    }
+
+    @Test
+    public void planWriteAllowsVoidSpatialPartitionSources() {
+        Schema schema = spatialSchema(Types.GeometryType.crs84());
+        PartitionSpec spec = PartitionSpecParser.fromJson(schema,
+                "{\"spec-id\":0,\"fields\":[{\"name\":\"retired_shape\",\"transform\":\"void\","
+                        + "\"source-id\":2,\"field-id\":1000}]}");
+        Table table = spatialTable(schema, 3, "parquet", spec);
+        Assertions.assertDoesNotThrow(() -> planSink(table, contextWithStorage(), insertOnlyId(table, "spatial")));
+    }
+
+    @Test
+    public void planWriteAllowsDeleteOnlyPathsForIncompatibleSpatialTables() {
+        for (Type spatial : Arrays.asList(Types.GeometryType.crs84(), Types.GeographyType.crs84())) {
+            Schema schema = spatialSchema(spatial);
+            for (Table table : Arrays.asList(spatialTable(schema, 2, "parquet", PartitionSpec.unpartitioned()),
+                    spatialTable(schema, 3, "orc", PartitionSpec.unpartitioned()))) {
+                Assertions.assertDoesNotThrow(() -> planDeleteSink(table, contextWithStorage(),
+                        new WriteHandle(new IcebergTableHandle("db1", "spatial"))
+                                .writeOperation(WriteOperation.DELETE)));
+                TIcebergMergeSink sink = planMergeSink(table, contextWithStorage(),
+                        new WriteHandle(new IcebergTableHandle("db1", "spatial"))
+                                .writeOperation(WriteOperation.MERGE).writesDataFiles(false));
+                Assertions.assertFalse(sink.isWritesDataFiles());
+            }
+        }
+    }
+
+    private static List<Type> spatialPayloadTypes(Type spatial) {
+        return Arrays.asList(spatial, Types.ListType.ofOptional(3, spatial),
+                Types.MapType.ofOptional(3, 4, Types.StringType.get(), spatial),
+                Types.StructType.of(Types.NestedField.optional(3, "shape", spatial)));
+    }
+
+    private static Schema spatialSchema(Type payload) {
+        return new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "payload", payload));
+    }
+
+    private static Table spatialTable(Schema schema, int formatVersion, String fileFormat, PartitionSpec spec) {
+        Map<String, String> properties = IcebergSchemaBuilder.buildTableProperties(Map.of(
+                TableProperties.FORMAT_VERSION, Integer.toString(formatVersion),
+                TableProperties.DEFAULT_FILE_FORMAT, fileFormat,
+                "write.data.path", "oss://bucket/wh/db1/spatial/data"));
+        // Model an externally supplied V2 spatial schema without asking the SDK to create that invalid table.
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "spatial"),
+                formatVersion < 3 ? SCHEMA : schema, spec, properties);
+        return formatVersion < 3 ? withMetadata(table, "schema", schema) : table;
+    }
+
+    private static void assertSpatialWriteRejected(Table table, WriteHandle handle, String message) {
+        RecordingConnectorContext context = contextWithStorage();
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> providerFor(table, context).planWrite(sessionFor(table, context), handle));
+        Assertions.assertTrue(error.getMessage().contains(message), error.getMessage());
     }
 
     private static InMemoryCatalog freshCatalog() {
@@ -293,6 +410,17 @@ public class IcebergWritePlanProviderTest {
         tableProps.put("write.data.path", "oss://bucket/wh/db1/t2/data");
         return catalog.createTable(TableIdentifier.of("db1", "t2"), SCHEMA,
                 PartitionSpec.unpartitioned(), tableProps);
+    }
+
+    private static Table nestedSortedTable(InMemoryCatalog catalog) {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "s", Types.StructType.of(
+                        Types.NestedField.optional(3, "k", Types.IntegerType.get()))));
+        Table table = catalog.createTable(TableIdentifier.of("db1", "t2"), schema,
+                PartitionSpec.unpartitioned(), ImmutableMap.of("write.format.default", "parquet",
+                        "write.data.path", "oss://bucket/wh/db1/t2/data"));
+        table.replaceSortOrder().asc("s.k", NullOrder.NULLS_FIRST).commit();
+        return catalog.loadTable(TableIdentifier.of("db1", "t2"));
     }
 
     /** A format-version 3 table (exercises the merge sink's row-lineage schema append + v3 delete path). */
@@ -1582,17 +1710,117 @@ public class IcebergWritePlanProviderTest {
     // ───────────────────────────── sort info (engine-built, stamped) ─────────────────────────────
 
     @Test
+    public void plannedIdentitySortOrderReachesCommittedManifest() throws TException {
+        for (WriteOperation operation : Arrays.asList(WriteOperation.INSERT, WriteOperation.OVERWRITE,
+                WriteOperation.REWRITE, WriteOperation.UPDATE, WriteOperation.MERGE)) {
+            Table table = unpartitionedUnsortedTable(freshCatalog());
+            table.replaceSortOrder().asc("id", NullOrder.NULLS_FIRST).commit();
+            int expectedOrderId = operation == WriteOperation.UPDATE || operation == WriteOperation.MERGE
+                    ? 0 : table.sortOrder().orderId();
+            assertPlannedFileSortOrder(table, operation, identitySortInfo(true, true), expectedOrderId);
+        }
+    }
+
+    @Test
+    public void plannedUnsupportedSortOrdersReachManifestAsUnsorted() throws TException {
+        for (WriteOperation operation : Arrays.asList(
+                WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.REWRITE)) {
+            Table bucket = unpartitionedUnsortedTable(freshCatalog());
+            bucket.replaceSortOrder().asc(Expressions.bucket("id", 4)).commit();
+            Table truncate = unpartitionedUnsortedTable(freshCatalog());
+            truncate.replaceSortOrder().asc(Expressions.truncate("id", 10)).commit();
+            for (Table table : Arrays.asList(bucket, truncate, nestedSortedTable(freshCatalog()))) {
+                assertPlannedFileSortOrder(table, operation, identitySortInfo(true, true), 0);
+            }
+        }
+    }
+
+    private static void assertPlannedFileSortOrder(Table table, WriteOperation operation,
+            TSortInfo sortInfo, int expectedOrderId) throws TException {
+        String location = table.properties().get("write.data.path");
+        DataFile original = DataFiles.builder(table.spec()).withPath(location + "/original.parquet")
+                .withFormat(FileFormat.PARQUET).withRecordCount(1L).withFileSizeInBytes(128L).build();
+        table.newAppend().appendFile(original).commit();
+        int tableOrderId = table.sortOrder().orderId();
+        RecordingConnectorContext context = contextWithStorage();
+        WriteSession session = sessionFor(table, context);
+        IcebergConnectorTransaction transaction = (IcebergConnectorTransaction)
+                session.getCurrentTransaction().orElseThrow(AssertionError::new);
+        providerFor(table, context).planWrite(session,
+                new WriteHandle(new IcebergTableHandle("db1", "t2")).writeOperation(operation)
+                        .overwrite(operation == WriteOperation.OVERWRITE).sortInfo(sortInfo));
+        if (operation == WriteOperation.REWRITE) {
+            transaction.updateRewriteFiles(Collections.singletonList(original));
+        }
+        TIcebergCommitData fragment = new TIcebergCommitData();
+        fragment.setFilePath(location + "/planned.parquet");
+        fragment.setFileSize(128L);
+        fragment.setRowCount(1L);
+        fragment.setFileContent(TFileContent.DATA);
+        transaction.addCommitData(new TSerializer(new TBinaryProtocol.Factory()).serialize(fragment));
+        transaction.commit();
+
+        table.refresh();
+        List<DataFile> added = new ArrayList<>();
+        table.currentSnapshot().addedDataFiles(table.io()).forEach(added::add);
+        Assertions.assertEquals(1, added.size(), operation + " must commit one planned data file");
+        Assertions.assertEquals(Integer.valueOf(expectedOrderId), added.get(0).sortOrderId(),
+                operation + " must commit the order bound by its actual sink plan");
+        Assertions.assertEquals(tableOrderId, table.sortOrder().orderId(),
+                "the effective file order must not change the table's default sort order");
+    }
+
+    @Test
     public void planWriteStampsHandleSortInfoOntoSink() {
         Table table = partitionedSortedTable(freshCatalog());
-        TSortInfo engineBuilt = new TSortInfo();
-        engineBuilt.setIsAscOrder(Collections.singletonList(true));
-        engineBuilt.setNullsFirst(Collections.singletonList(true));
+        TSortInfo engineBuilt = identitySortInfo(true, true);
         TIcebergTableSink sink = planSink(table, contextWithStorage(),
                 new WriteHandle(new IcebergTableHandle("db1", "t1")).sortInfo(engineBuilt));
 
         Assertions.assertEquals(engineBuilt, sink.getSortInfo(),
                 "the engine-built TSortInfo (from the connector's declared write-sort columns) must be "
                         + "stamped onto the sink verbatim");
+    }
+
+    private static TSortInfo identitySortInfo(boolean ascending, boolean nullsFirst) {
+        TTypeNode typeNode = new TTypeNode();
+        typeNode.setType(TTypeNodeType.SCALAR);
+        typeNode.setScalarType(new TScalarType(TPrimitiveType.INT));
+        TTypeDesc type = new TTypeDesc();
+        type.setTypes(Collections.singletonList(typeNode));
+        TExprNode slot = new TExprNode();
+        slot.setNodeType(TExprNodeType.SLOT_REF);
+        slot.setType(type);
+        slot.setNumChildren(0);
+        slot.setOutputScale(0);
+        slot.setSlotRef(new TSlotRef(0, 0));
+        TExpr expression = new TExpr();
+        expression.setNodes(Collections.singletonList(slot));
+        TSortInfo sortInfo = new TSortInfo();
+        sortInfo.setOrderingExprs(Collections.singletonList(expression));
+        sortInfo.setIsAscOrder(Collections.singletonList(ascending));
+        sortInfo.setNullsFirst(Collections.singletonList(nullsFirst));
+        return sortInfo;
+    }
+
+    @Test
+    public void planWriteEmptyOrPartialSortInfoLeavesSinkUnsorted() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        table.replaceSortOrder().asc("id", NullOrder.NULLS_FIRST).desc("name", NullOrder.NULLS_LAST).commit();
+        for (TSortInfo sortInfo : Arrays.asList(new TSortInfo(), identitySortInfo(true, true))) {
+            TIcebergTableSink sink = planSink(table, contextWithStorage(),
+                    new WriteHandle(new IcebergTableHandle("db1", "t2")).sortInfo(sortInfo));
+            Assertions.assertFalse(sink.isSetSortInfo(), "an incomplete key list must not enable the sort writer");
+        }
+    }
+
+    @Test
+    public void planWriteUnsupportedSortOrderOmitsHandleSortInfo() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        table.replaceSortOrder().asc(Expressions.truncate("id", 10)).commit();
+        TIcebergTableSink sink = planSink(table, contextWithStorage(),
+                new WriteHandle(new IcebergTableHandle("db1", "t2")).sortInfo(identitySortInfo(true, true)));
+        Assertions.assertFalse(sink.isSetSortInfo(), "sorting the source column is not the declared transform sort");
     }
 
     @Test
@@ -1650,25 +1878,68 @@ public class IcebergWritePlanProviderTest {
     }
 
     @Test
-    public void getWriteSortColumnsNonNullEmptyForSortOrderWithoutIdentityColumns() {
-        // A table sorted ONLY by a non-identity transform (e.g. bucket) still HAS a write sort order, so
-        // legacy unconditionally sets an (empty) sort_info inside the isSorted() branch -> BE uses the
-        // sort writer. The connector must signal this as a non-null EMPTY list (not null), so the engine
-        // emits an empty TSortInfo. MUTATION: returning null here -> BE uses the plain writer -> red.
-        InMemoryCatalog catalog = freshCatalog();
-        Map<String, String> tableProps = new HashMap<>();
-        tableProps.put("write.format.default", "parquet");
-        tableProps.put("write.data.path", "oss://bucket/wh/db1/t3/data");
-        Table table = catalog.createTable(TableIdentifier.of("db1", "t3"), SCHEMA,
-                PartitionSpec.unpartitioned(), tableProps);
+    public void getWriteSortColumnsNullForBucketSortOrder() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
         table.replaceSortOrder().asc(Expressions.bucket("id", 4)).commit();
-        Table reloaded = catalog.loadTable(TableIdentifier.of("db1", "t3"));
+        Assertions.assertNull(providerFor(table, contextWithStorage())
+                .getWriteSortColumns(sessionFor(table, contextWithStorage()),
+                        new IcebergTableHandle("db1", "t2")),
+                "an unsupported sort order must not produce an empty-key sort writer");
+    }
 
-        List<ConnectorWriteSortColumn> cols = providerFor(reloaded, contextWithStorage())
-                .getWriteSortColumns(sessionFor(reloaded, contextWithStorage()),
-                        new IcebergTableHandle("db1", "t3"));
-        Assertions.assertNotNull(cols, "a sorted table (even by a non-identity transform) has a write sort order");
-        Assertions.assertTrue(cols.isEmpty(), "no identity column resolves -> empty list -> empty TSortInfo");
+    @Test
+    public void getWriteSortColumnsNullForTruncateSortOrder() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        table.replaceSortOrder().asc(Expressions.truncate("id", 10)).commit();
+        Assertions.assertNull(providerFor(table, contextWithStorage())
+                .getWriteSortColumns(sessionFor(table, contextWithStorage()),
+                        new IcebergTableHandle("db1", "t2")));
+    }
+
+    @Test
+    public void getWriteSortColumnsNullForMixedSortOrder() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        table.replaceSortOrder().asc(Expressions.truncate("id", 10)).desc("name", NullOrder.NULLS_LAST).commit();
+        Assertions.assertNull(providerFor(table, contextWithStorage())
+                .getWriteSortColumns(sessionFor(table, contextWithStorage()),
+                        new IcebergTableHandle("db1", "t2")),
+                "the identity suffix cannot stand in for the full lexicographic order");
+    }
+
+    @Test
+    public void getWriteSortColumnsNullForNestedSortOrder() {
+        Table table = nestedSortedTable(freshCatalog());
+        Assertions.assertNull(providerFor(table, contextWithStorage())
+                .getWriteSortColumns(sessionFor(table, contextWithStorage()),
+                        new IcebergTableHandle("db1", "t2")));
+    }
+
+    @Test
+    public void getWriteSortColumnsKeepsIdentityFieldOrderDirectionAndNullOrder() {
+        Table table = unpartitionedUnsortedTable(freshCatalog());
+        table.replaceSortOrder().desc("name", NullOrder.NULLS_LAST).asc("id", NullOrder.NULLS_FIRST).commit();
+        List<ConnectorWriteSortColumn> columns = providerFor(table, contextWithStorage())
+                .getWriteSortColumns(sessionFor(table, contextWithStorage()),
+                        new IcebergTableHandle("db1", "t2"));
+        Assertions.assertEquals(2, columns.size());
+        Assertions.assertEquals(1, columns.get(0).getColumnIndex());
+        Assertions.assertFalse(columns.get(0).isAsc());
+        Assertions.assertFalse(columns.get(0).isNullsFirst());
+        Assertions.assertEquals(0, columns.get(1).getColumnIndex());
+        Assertions.assertTrue(columns.get(1).isAsc());
+        Assertions.assertTrue(columns.get(1).isNullsFirst());
+    }
+
+    @Test
+    public void getWriteSortColumnsRejectsMissingBoundIdentityField() {
+        Table table = partitionedSortedTable(freshCatalog());
+        List<ConnectorColumn> boundColumns = Collections.singletonList(
+                new ConnectorColumn("name", ConnectorType.of("STRING"), "", true, null)
+                        .withUniqueId(table.schema().findField("name").fieldId()));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> providerFor(table, contextWithStorage())
+                        .getWriteSortColumns(sessionFor(table, contextWithStorage()),
+                                new IcebergTableHandle("db1", "t1"), boundColumns));
     }
 
     @Test
@@ -2770,6 +3041,31 @@ public class IcebergWritePlanProviderTest {
                 "merge sort_fields carry the iceberg source field id directly (legacy SortField.sourceId), not a column index");
         Assertions.assertTrue(sf.isAscending());
         Assertions.assertTrue(sf.isNullFirst());
+    }
+
+    @Test
+    public void planWriteMergeSinkUnsupportedSortOrderOmitsSortFields() {
+        Table transformed = unpartitionedUnsortedTable(freshCatalog());
+        transformed.replaceSortOrder().asc(Expressions.truncate("id", 10)).asc("name").commit();
+        for (Table table : Arrays.asList(transformed, nestedSortedTable(freshCatalog()))) {
+            TIcebergMergeSink sink = planMergeSink(table, contextWithStorage(),
+                    new WriteHandle(new IcebergTableHandle("db1", "t2")).writeOperation(WriteOperation.UPDATE));
+            Assertions.assertFalse(sink.isSetSortFields(),
+                    "unsupported sort fields must not be reduced to an identity subset");
+        }
+    }
+
+    @Test
+    public void unsupportedDataSortOrderDoesNotPreventDeleteOnlyWrites() {
+        Table table = nestedSortedTable(freshCatalog());
+        TIcebergDeleteSink deleteSink = planDeleteSink(table, contextWithStorage(),
+                new WriteHandle(new IcebergTableHandle("db1", "t2"))
+                        .writeOperation(WriteOperation.DELETE).writesDataFiles(false));
+        Assertions.assertNotNull(deleteSink);
+        TIcebergMergeSink mergeSink = planMergeSink(table, contextWithStorage(),
+                new WriteHandle(new IcebergTableHandle("db1", "t2"))
+                        .writeOperation(WriteOperation.MERGE).writesDataFiles(false));
+        Assertions.assertFalse(mergeSink.isWritesDataFiles());
     }
 
     @Test

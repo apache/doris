@@ -19,6 +19,7 @@ package org.apache.doris.mysql.authenticate;
 
 import org.apache.doris.authentication.AuthenticationException;
 import org.apache.doris.authentication.AuthenticationFailureType;
+import org.apache.doris.authentication.AuthenticationTransportPolicy;
 
 import com.google.common.base.Strings;
 
@@ -28,22 +29,24 @@ public final class AuthenticationFailureSummary {
     private final AuthenticationFailureType failureType;
     private final String detailMessage;
     private final String clientVisibleMessage;
+    private final boolean secureTransportRequired;
 
     private AuthenticationFailureSummary(AuthenticationFailureType failureType, String detailMessage,
-            String clientVisibleMessage) {
+            String clientVisibleMessage, boolean secureTransportRequired) {
         this.failureType = Objects.requireNonNull(failureType, "failureType");
         this.detailMessage = Strings.nullToEmpty(detailMessage);
         this.clientVisibleMessage = Strings.nullToEmpty(clientVisibleMessage);
+        this.secureTransportRequired = secureTransportRequired;
     }
 
     public static AuthenticationFailureSummary forFailureType(AuthenticationFailureType failureType,
             String detailMessage) {
-        return new AuthenticationFailureSummary(failureType, detailMessage, "");
+        return new AuthenticationFailureSummary(failureType, detailMessage, "", false);
     }
 
     public static AuthenticationFailureSummary forClientVisibleFailure(AuthenticationFailureType failureType,
             String detailMessage, String clientVisibleMessage) {
-        return new AuthenticationFailureSummary(failureType, detailMessage, clientVisibleMessage);
+        return new AuthenticationFailureSummary(failureType, detailMessage, clientVisibleMessage, false);
     }
 
     public static AuthenticationFailureSummary forException(AuthenticationException exception, String fallbackMessage) {
@@ -56,11 +59,25 @@ public final class AuthenticationFailureSummary {
         String detailMessage = Strings.isNullOrEmpty(safeException.getMessage())
                 ? fallbackMessage
                 : safeException.getMessage();
-        return new AuthenticationFailureSummary(safeException.getFailureType(), detailMessage, clientVisibleMessage);
+        return new AuthenticationFailureSummary(safeException.getFailureType(), detailMessage,
+                clientVisibleMessage, false);
     }
 
     public AuthenticationFailureType getFailureType() {
         return failureType;
+    }
+
+    public static AuthenticationFailureSummary secureTransportRequired() {
+        String message = AuthenticationTransportPolicy.SECURE_TRANSPORT_REQUIRED;
+        return new AuthenticationFailureSummary(AuthenticationFailureType.ACCESS_DENIED, message, message, true);
+    }
+
+    public boolean isSecureTransportRequired() {
+        return secureTransportRequired;
+    }
+
+    String getDiagnosticCode() {
+        return secureTransportRequired ? "SECURE_TRANSPORT_REQUIRED" : failureType.name();
     }
 
     public String getDetailMessage() {

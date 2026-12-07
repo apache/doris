@@ -764,60 +764,76 @@ TEST_F(ThreadPoolTest, TestTokenConcurrency) {
                                   total_num_tokens_submitted.load());
 }
 
-static void MyFunc(int idx, int n) {
-    LOG(INFO) << idx << ", " << std::this_thread::get_id() << " before sleep " << n << " seconds";
-    sleep(n);
-    LOG(INFO) << idx << ", " << std::this_thread::get_id() << " after sleep " << n << " seconds";
-}
-
 TEST_F(ThreadPoolTest, TestNormal) {
+    using Mode = ThreadPool::ExecutionMode;
+    constexpr int task_count = 10;
+    constexpr int max_threads = 5;
+    constexpr auto timeout = std::chrono::seconds(5);
     std::unique_ptr<ThreadPool> thread_pool;
-    static_cast<void>(ThreadPoolBuilder("my_pool")
-                              .set_min_threads(0)
-                              .set_max_threads(5)
-                              .set_max_queue_size(10)
-                              .set_idle_timeout(std::chrono::milliseconds(2000))
-                              .build(&thread_pool));
+    ASSERT_TRUE(ThreadPoolBuilder("my_pool")
+                        .set_min_threads(0)
+                        .set_max_threads(max_threads)
+                        .set_max_queue_size(task_count)
+                        .set_idle_timeout(std::chrono::milliseconds(2000))
+                        .build(&thread_pool));
 
-    std::unique_ptr<ThreadPoolToken> token1 =
-            thread_pool->new_token(ThreadPool::ExecutionMode::CONCURRENT, 2);
-    for (int i = 0; i < 10; i++) {
-        static_cast<void>(token1->submit_func([i]() { MyFunc(i, 1); }));
-    }
-    token1->wait();
-    EXPECT_EQ(0, token1->num_tasks());
+    auto check_wait = [&](Mode mode, int limit, int concurrency, int dispatched) {
+        SCOPED_TRACE(limit);
+        CountDownLatch started(concurrency);
+        CountDownLatch release(1);
+        std::atomic<int> completed {0};
+        auto token = thread_pool->new_token(mode, limit);
+        Defer unblock {[&] { release.count_down(); }};
+        for (int i = 0; i < task_count; ++i) {
+            ASSERT_TRUE(token->submit_func([&] {
+                started.count_down();
+                release.wait();
+                ++completed;
+            }));
+        }
+        ASSERT_TRUE(started.wait_for(timeout));
+        {
+            // Count dispatched tasks under the pool lock. An extra dispatch can still be
+            // waiting for a worker, so observing only tasks that have started can miss it.
+            std::lock_guard lock(thread_pool->_lock);
+            EXPECT_EQ(dispatched, token->_num_submitted_tasks);
+        }
+        release.count_down();
+        token->wait();
+        EXPECT_EQ(0, token->num_tasks());
+        EXPECT_EQ(task_count, completed.load());
+    };
+    ASSERT_NO_FATAL_FAILURE(check_wait(Mode::CONCURRENT, 2, 2, 2));
+    ASSERT_NO_FATAL_FAILURE(check_wait(Mode::CONCURRENT, 20, max_threads, task_count));
+    ASSERT_NO_FATAL_FAILURE(check_wait(Mode::CONCURRENT, 1, 1, 1));
+    ASSERT_NO_FATAL_FAILURE(check_wait(Mode::SERIAL, 1, 1, 1));
 
-    std::unique_ptr<ThreadPoolToken> token2 =
-            thread_pool->new_token(ThreadPool::ExecutionMode::CONCURRENT, 20);
-    for (int i = 0; i < 10; i++) {
-        static_cast<void>(token2->submit_func([i]() { MyFunc(i, 1); }));
+    CountDownLatch started(max_threads);
+    CountDownLatch release(1);
+    std::atomic<int> completed {0};
+    auto token = thread_pool->new_token(Mode::CONCURRENT, 20);
+    std::jthread shutdown_thread;
+    Defer unblock {[&] { release.count_down(); }};
+    for (int i = 0; i < task_count; ++i) {
+        ASSERT_TRUE(token->submit_func([&] {
+            started.count_down();
+            release.wait();
+            ++completed;
+        }));
     }
-    token2->wait();
-    EXPECT_EQ(0, token2->num_tasks());
-
-    std::unique_ptr<ThreadPoolToken> token3 =
-            thread_pool->new_token(ThreadPool::ExecutionMode::CONCURRENT, 1);
-    for (int i = 0; i < 10; i++) {
-        static_cast<void>(token3->submit_func([i]() { MyFunc(i, 1); }));
+    ASSERT_TRUE(started.wait_for(timeout));
+    ASSERT_EQ(task_count - max_threads, token->num_tasks());
+    shutdown_thread = std::jthread([&] { token->shutdown(); });
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (token->num_tasks() != 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
     }
-    token3->wait();
-    EXPECT_EQ(0, token3->num_tasks());
-
-    std::unique_ptr<ThreadPoolToken> token4 =
-            thread_pool->new_token(ThreadPool::ExecutionMode::SERIAL);
-    for (int i = 0; i < 10; i++) {
-        static_cast<void>(token4->submit_func([i]() { MyFunc(i, 1); }));
-    }
-    token4->wait();
-    EXPECT_EQ(0, token4->num_tasks());
-
-    std::unique_ptr<ThreadPoolToken> token5 =
-            thread_pool->new_token(ThreadPool::ExecutionMode::CONCURRENT, 20);
-    for (int i = 0; i < 10; i++) {
-        static_cast<void>(token5->submit_func([i]() { MyFunc(i, 1); }));
-    }
-    token5->shutdown();
-    EXPECT_EQ(0, token5->num_tasks());
+    // All workers remain occupied until release. Only shutdown can empty the queued tasks.
+    EXPECT_EQ(0, token->num_tasks());
+    release.count_down();
+    shutdown_thread.join();
+    EXPECT_EQ(0, token->num_tasks());
+    EXPECT_EQ(max_threads, completed.load());
 }
 
 TEST_F(ThreadPoolTest, TestThreadPoolDynamicAdjustMaximumMinimum) {
@@ -899,46 +915,55 @@ TEST_F(ThreadPoolTest, TestThreadPoolDynamicAdjustMaximumMinimum) {
     EXPECT_EQ(0, _pool->num_threads());
 }
 
+static void check_single_worker_token(ThreadPoolToken& token, int task_count) {
+    CountDownLatch started(1);
+    CountDownLatch release(1);
+    std::atomic<int> completed {0};
+    Defer drain {[&] {
+        release.count_down();
+        token.wait();
+    }};
+    for (int i = 0; i < task_count; ++i) {
+        ASSERT_TRUE(token.submit_func([&] {
+            started.count_down();
+            release.wait();
+            ++completed;
+        }));
+    }
+    ASSERT_TRUE(started.wait_for(std::chrono::seconds(5)));
+    // With one worker parked, the remaining work has to stay on this token.
+    EXPECT_EQ(task_count - 1, token.num_tasks());
+    release.count_down();
+    token.wait();
+    EXPECT_EQ(task_count, completed.load());
+    EXPECT_EQ(0, token.num_tasks());
+}
+
 TEST_F(ThreadPoolTest, TestThreadTokenSerial) {
     std::unique_ptr<ThreadPool> thread_pool;
-    static_cast<void>(ThreadPoolBuilder("my_pool")
-                              .set_min_threads(0)
-                              .set_max_threads(1)
-                              .set_max_queue_size(10)
-                              .set_idle_timeout(std::chrono::milliseconds(2000))
-                              .build(&thread_pool));
+    ASSERT_TRUE(ThreadPoolBuilder("my_pool")
+                        .set_min_threads(0)
+                        .set_max_threads(1)
+                        .set_max_queue_size(10)
+                        .set_idle_timeout(std::chrono::milliseconds(2000))
+                        .build(&thread_pool));
 
-    std::unique_ptr<ThreadPoolToken> token1 =
-            thread_pool->new_token(ThreadPool::ExecutionMode::SERIAL, 2);
-    static_cast<void>(token1->submit_func([]() { MyFunc(0, 1); }));
-    std::cout << "after submit 1" << std::endl;
-    token1->wait();
-    ASSERT_EQ(0, token1->num_tasks());
-    for (int i = 0; i < 10; i++) {
-        static_cast<void>(token1->submit_func([i]() { MyFunc(i, 1); }));
-    }
-    std::cout << "after submit 1" << std::endl;
-    token1->wait();
-    ASSERT_EQ(0, token1->num_tasks());
+    auto token = thread_pool->new_token(ThreadPool::ExecutionMode::SERIAL, 2);
+    ASSERT_NO_FATAL_FAILURE(check_single_worker_token(*token, 1));
+    ASSERT_NO_FATAL_FAILURE(check_single_worker_token(*token, 10));
 }
 
 TEST_F(ThreadPoolTest, TestThreadTokenConcurrent) {
     std::unique_ptr<ThreadPool> thread_pool;
-    static_cast<void>(ThreadPoolBuilder("my_pool")
-                              .set_min_threads(0)
-                              .set_max_threads(1)
-                              .set_max_queue_size(10)
-                              .set_idle_timeout(std::chrono::milliseconds(2000))
-                              .build(&thread_pool));
+    ASSERT_TRUE(ThreadPoolBuilder("my_pool")
+                        .set_min_threads(0)
+                        .set_max_threads(1)
+                        .set_max_queue_size(10)
+                        .set_idle_timeout(std::chrono::milliseconds(2000))
+                        .build(&thread_pool));
 
-    std::unique_ptr<ThreadPoolToken> token1 =
-            thread_pool->new_token(ThreadPool::ExecutionMode::CONCURRENT, 2);
-    for (int i = 0; i < 10; i++) {
-        static_cast<void>(token1->submit_func([i]() { MyFunc(i, 1); }));
-    }
-    std::cout << "after submit 1" << std::endl;
-    token1->wait();
-    ASSERT_EQ(0, token1->num_tasks());
+    auto token = thread_pool->new_token(ThreadPool::ExecutionMode::CONCURRENT, 2);
+    ASSERT_NO_FATAL_FAILURE(check_single_worker_token(*token, 10));
 }
 
 } // namespace doris

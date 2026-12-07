@@ -465,9 +465,20 @@ public class ExpressionUtils {
      * Choose the minimum slot from input parameter.
      */
     public static <S extends NamedExpression> S selectMinimumColumn(Collection<S> slots) {
+        return selectMinimumColumn(slots, true);
+    }
+
+    /** Choose a fallback while optionally retaining the historical authorization policy. */
+    public static <S extends NamedExpression> S selectMinimumColumn(Collection<S> slots,
+            boolean requireSupportedFallback) {
         Preconditions.checkArgument(!slots.isEmpty());
         S minSlot = null;
         for (S slot : slots) {
+            // Positive-width composite or computed outputs may still require UNSUPPORTED inputs.
+            if (requireSupportedFallback && slot.anyMatch(expression ->
+                    ((Expression) expression).getDataType().typeContainsUnsupported())) {
+                continue;
+            }
             if (minSlot == null) {
                 minSlot = slot;
             } else {
@@ -479,7 +490,8 @@ public class ExpressionUtils {
                         || minSlot.getDataType().width() <= 0 ? slot : minSlot;
             }
         }
-        return minSlot;
+        // Keep an output for row cardinality; the type check rejects it if no readable output exists.
+        return minSlot != null ? minSlot : slots.iterator().next();
     }
 
     /**

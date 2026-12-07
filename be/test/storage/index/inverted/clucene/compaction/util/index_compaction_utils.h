@@ -25,6 +25,7 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 #include "CLucene/StdHeader.h"
@@ -33,6 +34,8 @@
 #include "json2pb/json_to_pb.h"
 #include "json2pb/pb_to_json.h"
 #include "storage/compaction/base_compaction.h"
+#include "storage/index/index_common.h"
+#include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_query_context.h"
 #include "storage/index/inverted/clucene/clucene_index_reader.h"
@@ -44,6 +47,7 @@
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/storage_engine.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -291,9 +295,16 @@ class IndexCompactionUtils {
         r->close();
         _CLLDELETE(r);
     }
-    static Status check_idx_file_correctness_impl(lucene::index::IndexReader* idx_reader,
-                                                  lucene::index::IndexReader* normal_idx_reader) {
-        // compare numDocs
+    struct ComparisonReaderDeleter {
+        void operator()(lucene::index::IndexReader* reader) const {
+            reader->close();
+            _CLLDELETE(reader);
+        }
+    };
+    using ComparisonReader = std::unique_ptr<lucene::index::IndexReader, ComparisonReaderDeleter>;
+
+    static Status check_idx_file_correctness_impl(const ComparisonReader& idx_reader,
+                                                  const ComparisonReader& normal_idx_reader) {
         if (idx_reader->numDocs() != normal_idx_reader->numDocs()) {
             return Status::InternalError(
                     "index compaction correctness check failed, numDocs not equal, idx_numDocs={}, "
@@ -301,100 +312,69 @@ class IndexCompactionUtils {
                     idx_reader->numDocs(), normal_idx_reader->numDocs());
         }
 
-        lucene::index::TermEnum* term_enum = idx_reader->terms();
-        lucene::index::TermEnum* normal_term_enum = normal_idx_reader->terms();
-        lucene::index::TermDocs* term_docs = nullptr;
-        lucene::index::TermDocs* normal_term_docs = nullptr;
-
-        // iterate TermEnum
-        while (term_enum->next() && normal_term_enum->next()) {
-            std::string token = lucene_wcstoutf8string(term_enum->term(false)->text(),
-                                                       term_enum->term(false)->textLength());
-            std::string field = lucene_wcstoutf8string(
-                    term_enum->term(false)->field(), lenOfString(term_enum->term(false)->field()));
-            std::string normal_token =
-                    lucene_wcstoutf8string(normal_term_enum->term(false)->text(),
-                                           normal_term_enum->term(false)->textLength());
-            std::string normal_field =
-                    lucene_wcstoutf8string(normal_term_enum->term(false)->field(),
-                                           lenOfString(normal_term_enum->term(false)->field()));
-            // compare token and field
-            if (field != normal_field) {
+        std::unique_ptr<lucene::index::TermEnum> term_enum(idx_reader->terms());
+        std::unique_ptr<lucene::index::TermEnum> normal_term_enum(normal_idx_reader->terms());
+        segment_v2::TermDocsPtr term_docs(idx_reader->termDocs());
+        segment_v2::TermDocsPtr normal_term_docs(normal_idx_reader->termDocs());
+        while (true) {
+            // Advance each cursor once. A short-circuit loop can consume the only extra term
+            // from the left cursor before the check for trailing terms sees it.
+            const bool has_term = term_enum->next();
+            const bool normal_has_term = normal_term_enum->next();
+            if (has_term != normal_has_term) {
                 return Status::InternalError(
-                        "index compaction correctness check failed, fields not equal, field={}, "
-                        "normal_field={}",
-                        field, field);
+                        "index compaction correctness check failed, number of terms not equal");
             }
-            if (token != normal_token) {
-                return Status::InternalError(
-                        "index compaction correctness check failed, tokens not equal, token={}, "
-                        "normal_token={}",
-                        token, normal_token);
+            if (!has_term) {
+                return Status::OK();
             }
 
-            // get term's docId and freq
-            term_docs = idx_reader->termDocs(term_enum->term(false));
-            normal_term_docs = normal_idx_reader->termDocs(normal_term_enum->term(false));
+            const auto* term = term_enum->term(false);
+            const auto* normal_term = normal_term_enum->term(false);
+            const std::wstring_view text(term->text(), term->textLength());
+            const std::wstring_view normal_text(normal_term->text(), normal_term->textLength());
+            if (std::wstring_view(term->field()) != normal_term->field() || text != normal_text) {
+                return Status::InternalError(
+                        "index compaction correctness check failed, terms not equal: {}:{}, {}:{}",
+                        lucene_wcstoutf8string(term->field(), lenOfString(term->field())),
+                        lucene_wcstoutf8string(text.data(), text.size()),
+                        lucene_wcstoutf8string(normal_term->field(),
+                                               lenOfString(normal_term->field())),
+                        lucene_wcstoutf8string(normal_text.data(), normal_text.size()));
+            }
 
-            // compare term's docId and freq
-            while (term_docs->next() && normal_term_docs->next()) {
+            // Reuse the posting cursors. The matching segment's term enumeration also carries
+            // the seek position, so opening a new cursor and looking up each term is redundant.
+            term_docs->seek(term_enum.get());
+            normal_term_docs->seek(normal_term_enum.get());
+            while (true) {
+                const bool has_doc = term_docs->next();
+                const bool normal_has_doc = normal_term_docs->next();
+                if (has_doc != normal_has_doc) {
+                    return Status::InternalError(
+                            "index compaction correctness check failed, number of docs not equal "
+                            "for term={}",
+                            lucene_wcstoutf8string(text.data(), text.size()));
+                }
+                if (!has_doc) {
+                    break;
+                }
                 if (term_docs->doc() != normal_term_docs->doc() ||
                     term_docs->freq() != normal_term_docs->freq()) {
                     return Status::InternalError(
-                            "index compaction correctness check failed, docId or freq not equal, "
-                            "docId={}, normal_docId={}, freq={}, normal_freq={}",
-                            term_docs->doc(), normal_term_docs->doc(), term_docs->freq(),
-                            normal_term_docs->freq());
+                            "index compaction correctness check failed, docId or freq not equal "
+                            "for term={}, docId={}, normal_docId={}, freq={}, normal_freq={}",
+                            lucene_wcstoutf8string(text.data(), text.size()), term_docs->doc(),
+                            normal_term_docs->doc(), term_docs->freq(), normal_term_docs->freq());
                 }
             }
-
-            // check if there are remaining docs
-            if (term_docs->next() || normal_term_docs->next()) {
-                return Status::InternalError(
-                        "index compaction correctness check failed, number of docs not equal for "
-                        "term={}, normal_term={}",
-                        token, normal_token);
-            }
-            if (term_docs) {
-                term_docs->close();
-                _CLLDELETE(term_docs);
-            }
-            if (normal_term_docs) {
-                normal_term_docs->close();
-                _CLLDELETE(normal_term_docs);
-            }
         }
-
-        // check if there are remaining terms
-        if (term_enum->next() || normal_term_enum->next()) {
-            return Status::InternalError(
-                    "index compaction correctness check failed, number of terms not equal");
-        }
-        if (term_enum) {
-            term_enum->close();
-            _CLLDELETE(term_enum);
-        }
-        if (normal_term_enum) {
-            normal_term_enum->close();
-            _CLLDELETE(normal_term_enum);
-        }
-        if (idx_reader) {
-            idx_reader->close();
-            _CLLDELETE(idx_reader);
-        }
-        if (normal_idx_reader) {
-            normal_idx_reader->close();
-            _CLLDELETE(normal_idx_reader);
-        }
-        return Status::OK();
     }
 
     static Status check_idx_file_correctness(lucene::store::Directory* index_reader,
                                              lucene::store::Directory* normal_index_reader) {
-        lucene::index::IndexReader* idx_reader = lucene::index::IndexReader::open(index_reader);
-        lucene::index::IndexReader* normal_idx_reader =
-                lucene::index::IndexReader::open(normal_index_reader);
-
+        ComparisonReader idx_reader(lucene::index::IndexReader::open(index_reader));
+        ComparisonReader normal_idx_reader(lucene::index::IndexReader::open(normal_index_reader));
         return check_idx_file_correctness_impl(idx_reader, normal_idx_reader);
     }
 
@@ -405,21 +385,16 @@ class IndexCompactionUtils {
                     normal_index_readers) {
         lucene::util::ValueArray<lucene::index::IndexReader*> readers(index_readers.size());
         for (int i = 0; i < index_readers.size(); i++) {
-            lucene::index::IndexReader* idx_reader =
-                    lucene::index::IndexReader::open(index_readers[i].get());
-            readers[i] = idx_reader;
+            readers[i] = lucene::index::IndexReader::open(index_readers[i].get());
         }
         lucene::util::ValueArray<lucene::index::IndexReader*> normal_readers(
                 normal_index_readers.size());
         for (int i = 0; i < normal_index_readers.size(); i++) {
-            lucene::index::IndexReader* normal_idx_reader =
-                    lucene::index::IndexReader::open(normal_index_readers[i].get());
-            normal_readers[i] = normal_idx_reader;
+            normal_readers[i] = lucene::index::IndexReader::open(normal_index_readers[i].get());
         }
 
-        auto* idx_reader = new lucene::index::MultiReader(&readers, true);
-        auto* normal_idx_reader = new lucene::index::MultiReader(&normal_readers, true);
-
+        ComparisonReader idx_reader(new lucene::index::MultiReader(&readers, true));
+        ComparisonReader normal_idx_reader(new lucene::index::MultiReader(&normal_readers, true));
         return check_idx_file_correctness_impl(idx_reader, normal_idx_reader);
     }
 
@@ -430,9 +405,9 @@ class IndexCompactionUtils {
                     custom_check = nullptr,
             int64_t max_rows_per_segment = 100000, int32_t output_segment_start_id = 0,
             const std::optional<StorageResource>& output_storage_resource = std::nullopt) {
-        config::inverted_index_compaction_enable = is_index_compaction;
+        test::set_config(config::inverted_index_compaction_enable, is_index_compaction);
         // control max rows in one block
-        config::compaction_batch_size = max_rows_per_segment;
+        test::set_config(config::compaction_batch_size, max_rows_per_segment);
         // only base compaction can handle delete predicate
         BaseCompaction compaction(*engine_ref, tablet);
         compaction._input_rowsets = std::move(rowsets);
@@ -445,16 +420,28 @@ class IndexCompactionUtils {
         ctx.max_rows_per_segment = max_rows_per_segment;
         // Empty for a local output rowset, which is what is_local_rowset() keys off.
         ctx.storage_resource = output_storage_resource;
+        if (compaction._should_compact_indexes()) {
+            compaction.construct_index_compaction_columns(ctx);
+        }
         RETURN_IF_ERROR(compaction.construct_output_rowset_writer(ctx));
         if (output_segment_start_id != 0) {
             compaction._output_rs_writer->set_segment_start_id(output_segment_start_id);
         }
 
-        compaction._stats.rowid_conversion = compaction._rowid_conversion.get();
+        // These fixtures contain no changelog-only rowsets. Follow the production
+        // storage selection instead of forcing the default dense representation.
+        compaction._data_input_rowsets = compaction._input_rowsets;
+        compaction.prepare_rowid_conversion(ctx);
         RETURN_IF_ERROR(Merger::vertical_merge_rowsets(
                 tablet, compaction.compaction_type(), *(compaction._cur_tablet_schema),
                 input_rs_readers, compaction._output_rs_writer.get(), max_rows_per_segment - 1, 5,
                 &compaction._stats));
+        if (compaction._stats.rowid_conversion != nullptr &&
+            compaction._stats.rowid_conversion->mode() == RowIdConversion::Mode::COMPRESSED) {
+            std::vector<uint32_t> destination_rows;
+            RETURN_IF_ERROR(compaction._output_rs_writer->get_segment_num_rows(&destination_rows));
+            RETURN_IF_ERROR(compaction._stats.rowid_conversion->finalize(destination_rows));
+        }
 
         const auto& dst_writer =
                 dynamic_cast<BaseBetaRowsetWriter*>(compaction._output_rs_writer.get());
@@ -625,14 +612,13 @@ class IndexCompactionUtils {
     }
 
     static RowsetWriterContext rowset_writer_context(
-            const std::unique_ptr<DataDir>& data_dir, const TabletSchemaSPtr& schema,
-            const std::string& tablet_path, int64_t& inc_id, int64_t max_rows_per_segment = 200,
+            StorageEngine& engine, const std::unique_ptr<DataDir>& data_dir,
+            const TabletSchemaSPtr& schema, const std::string& tablet_path, int64_t& inc_id,
+            int64_t max_rows_per_segment = 200,
             const std::optional<StorageResource>& storage_resource = std::nullopt,
             int64_t tablet_id = 0, bool write_file_cache = false) {
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        context.rowset_id = rowset_id;
+        context.rowset_id = engine.next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = data_dir.get();
         context.rowset_state = VISIBLE;
@@ -669,8 +655,8 @@ class IndexCompactionUtils {
         for (int i = 0; i < data.size(); i++) {
             const auto& res = RowsetFactory::create_rowset_writer(
                     *engine_ref,
-                    rowset_writer_context(data_dir, schema, tablet->tablet_path(), inc_id,
-                                          max_rows_per_segment, storage_resource,
+                    rowset_writer_context(*engine_ref, data_dir, schema, tablet->tablet_path(),
+                                          inc_id, max_rows_per_segment, storage_resource,
                                           tablet->tablet_id(), write_file_cache),
                     false);
             EXPECT_TRUE(res.has_value()) << res.error();

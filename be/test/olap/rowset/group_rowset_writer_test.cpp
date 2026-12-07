@@ -47,6 +47,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -61,14 +62,11 @@ constexpr std::string_view kStorageRootDir = "/ut_dir/group_rowset_writer_test";
 class GroupRowsetWriterTest : public testing::Test {
 protected:
     void SetUp() override {
-        _saved_aggregate_non_mow_key_bounds = config::enable_aggregate_non_mow_key_bounds;
-        config::enable_aggregate_non_mow_key_bounds = true;
-
         char buffer[MAX_PATH_LEN];
         getcwd(buffer, MAX_PATH_LEN);
 
         _storage_root_path = std::string(buffer) + std::string(kStorageRootDir);
-        config::storage_root_path = _storage_root_path;
+        test::set_config(config::storage_root_path, _storage_root_path);
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_storage_root_path).ok());
         EXPECT_TRUE(io::global_local_filesystem()->create_directory(_storage_root_path).ok());
 
@@ -113,17 +111,15 @@ protected:
         ASSERT_TRUE(_changelog_tablet != nullptr);
         ASSERT_TRUE(_changelog_tablet->need_read_delete_bitmap());
 
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
     }
 
     void TearDown() override {
         DebugPoints::instance()->clear();
-        config::enable_debug_points = false;
         _tablet.reset();
         _changelog_tablet.reset();
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_storage_root_path).ok());
-        config::enable_aggregate_non_mow_key_bounds = _saved_aggregate_non_mow_key_bounds;
     }
 
     Block create_block(int start_key, int num_rows) const {
@@ -182,6 +178,7 @@ protected:
         changelog_options.source.partial_update_info = partial_update_info;
         changelog_options.source.mow_context = mow_context;
         changelog_options.source.source_write_type = DataWriteType::TYPE_DIRECT;
+        RETURN_IF_ERROR_RESULT(testutil::resolve_test_changelog_layout(changelog_context));
 
         auto lsn_buffer = AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
         lsn_buffer->append_range_for_test(1000, num_rows);
@@ -260,6 +257,7 @@ protected:
         cfg.source.base_tablet = _tablet;
         cfg.source.is_transient_rowset_writer = true;
         cfg.source.source_write_type = DataWriteType::TYPE_DIRECT;
+        RETURN_IF_ERROR(testutil::resolve_test_changelog_layout(changelog_context));
         auto lsn_buffer = AutoIncIDBuffer::create_shared(1, 1, kChangelogLsnAutoIncId);
         lsn_buffer->append_range_for_test(1000, num_rows);
         std::vector<int64_t> allocated_lsns;
@@ -297,8 +295,11 @@ protected:
     TCreateTabletReq _request;
     TCreateTabletReq _changelog_request;
     std::string _storage_root_path;
-    bool _saved_aggregate_non_mow_key_bounds = false;
 };
+
+DORIS_TEST_SUITE_CONFIG(GroupRowsetWriterTest) {
+    config::enable_aggregate_non_mow_key_bounds = true;
+}
 
 TEST_F(GroupRowsetWriterTest, sub_writer_rollback) {
     std::unique_ptr<GroupRowsetWriter> group_writer;
@@ -407,8 +408,7 @@ TEST_F(GroupRowsetWriterTest, partialUpdateSkipsHiddenNonKeyColumns) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*changelog_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
 
     RowsetReaderSharedPtr rowset_reader;
@@ -479,8 +479,7 @@ TEST_F(GroupRowsetWriterTest, keyOnlyFixedPartialUpdatePreservesNarrowBlock) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*changelog_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
 
     RowsetReaderSharedPtr rowset_reader;

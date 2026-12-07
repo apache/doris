@@ -19,6 +19,7 @@
 
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 
 #include "agent/be_exec_version_manager.h"
@@ -189,6 +190,32 @@ TEST_F(WalReaderWriterTest, TestReadIncompleteLastRecord) {
         }
         EXPECT_TRUE(wal_reader.finalize().ok());
     }
+}
+
+TEST_F(WalReaderWriterTest, TestRejectsWrongChecksum) {
+    const std::string path = _s_test_data_path + "/wrong_checksum";
+    PBlock written;
+    generate_block(written, 0);
+    WalWriter writer(path);
+    ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+    ASSERT_TRUE(writer.append_blocks({&written}).ok());
+    ASSERT_TRUE(writer.finalize().ok());
+
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(file.is_open());
+    file.seekg(-1, std::ios::end);
+    char byte = 0;
+    ASSERT_TRUE(file.get(byte));
+    file.seekp(-1, std::ios::end);
+    ASSERT_TRUE(file.put(static_cast<char>(byte ^ 1)));
+    file.close();
+
+    WalFileReader reader(path);
+    ASSERT_TRUE(reader.init().ok());
+    PBlock block;
+    const auto status = reader.read_block(block);
+    EXPECT_TRUE(status.is<ErrorCode::INTERNAL_ERROR>()) << status;
+    EXPECT_NE(status.to_string().find("checksum failed"), std::string::npos) << status;
 }
 
 TEST_F(WalReaderWriterTest, TestReadIncompleteHeader) {

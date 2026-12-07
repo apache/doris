@@ -52,6 +52,9 @@ header:
     # Recorded method-surface baseline; ConnectorMetadataSurfaceTest reads every
     # non-blank line as a method signature, so a header would break the test.
     - "fe/fe-connector/fe-connector-spi/src/test/resources/connector-metadata-methods.txt"
+    # Rust-generated Java commit-protocol fixture; every byte is base64 data consumed by the test.
+    # A license header would alter the decoded protocol bytes.
+    - "fe/fe-connector/fe-connector-paimon/src/test/resources/paimon/rust-append-v14.base64"
     # Recorded plugin API surface baselines, one per plugin family. Same reason as
     # above: each *PluginSurfaceTest.readBaseline() adds every non-blank line to the
     # expected signature set, so a header would be read back as phantom signatures.
@@ -135,6 +138,11 @@ header:
     - "be/src/util/sse2neo.h"
     - "be/src/util/sse2neon.h"
     - "be/src/storage/index/inverted/analysis/analyzer/kuromoji/dict/darts.h"
+    - "be/src/storage/index/inverted/analysis/tokenizer/jieba/dict_trie.h"
+    - "be/src/storage/index/inverted/analysis/tokenizer/jieba/hmm_model.h"
+    - "be/src/storage/index/inverted/analysis/tokenizer/jieba/segmenter.h"
+    - "be/src/storage/index/inverted/analysis/tokenizer/jieba/string_util.h"
+    - "be/src/storage/index/inverted/analysis/tokenizer/jieba/unicode.h"
     - "be/src/pch/*"
     - "be/test/data"
     - "be/test/expected_result"
@@ -175,4 +183,5 @@ header:
     - "thirdparty/LICENSE.txt"
     - "fs_brokers/cdc_client/src/main/java/io/debezium/**"
     - "fs_brokers/cdc_client/src/main/java/com/github/shyiko/**"
+    - "fs_brokers/cdc_client/src/main/antlr4/io/debezium/**"
   comment: on-failure

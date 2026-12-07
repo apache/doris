@@ -47,6 +47,11 @@ public class BackendServiceClient {
     public static final Logger LOG = LogManager.getLogger(BackendServiceClient.class);
     private static final BackendServiceClientChannelProvider CHANNEL_PROVIDER =
             BackendServiceClientChannelProviderFactory.create();
+
+    public static boolean supportsPrivateFileKeys() {
+        return CHANNEL_PROVIDER.supportsPrivateFileKeys();
+    }
+
     private final TNetworkAddress address;
     private final String resolvedIp;
     private final DNSCache dnsCache;
@@ -56,21 +61,30 @@ public class BackendServiceClient {
     private final long execPlanTimeout;
 
     public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor) {
-        this(address, resolvedIp, executor, null);
+        this(address, resolvedIp, executor, true);
+    }
+
+    public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc) {
+        this(address, resolvedIp, executor, internalRpc, null);
     }
 
     // dnsCache is the cache resolvedIp came from, or null. An RPC that ends with UNAVAILABLE marks
     // the hostname there for a new lookup.
-    public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, DNSCache dnsCache) {
+    public BackendServiceClient(TNetworkAddress address, String resolvedIp, Executor executor, boolean internalRpc,
+            DNSCache dnsCache) {
         this.address = address;
         this.resolvedIp = resolvedIp;
         this.dnsCache = dnsCache;
-        channel = CHANNEL_PROVIDER.createChannel(address, resolvedIp, executor);
+        channel = CHANNEL_PROVIDER.createChannel(address, resolvedIp, executor, internalRpc);
         Channel interceptedChannel = ClientInterceptors.intercept(channel, new UnreachableInterceptor());
         stub = PBackendServiceGrpc.newFutureStub(interceptedChannel);
         blockingStub = PBackendServiceGrpc.newBlockingStub(interceptedChannel);
         // execPlanTimeout should be greater than future.get timeout, otherwise future will throw ExecutionException
         execPlanTimeout = Config.remote_fragment_exec_timeout_ms + 5000;
+    }
+
+    public static boolean supportsRemoteWorkers() {
+        return CHANNEL_PROVIDER.supportsRemoteWorkers();
     }
 
     // Is the underlying channel in a normal state? (That means the RPC call will not fail immediately)
