@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docker,external_docker_kerberos") {
+// Paimon suites can reset FE's global UGI security mode to SIMPLE and disable HDFS SASL inside catalog doAs.
+suite("test_iceberg_hms_manifest_kerberos", "p0,external,kerberos,external_docker,external_docker_kerberos,nonConcurrent") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableKerberosTest"))) {
         return
     }
