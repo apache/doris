@@ -2785,6 +2785,11 @@ TEST_P(VariantWriterCompatibilityTest, ReopenedVariantRowsetLayoutAndValues) {
                     };
                     path_values("hot", {"9007199254740995", "9007199254740998", "NULL"});
                     path_values("a.c", {"9007199254740993", "NULL", "NULL"});
+                    path_values("a-b", {"9007199254740994", "NULL", "NULL"});
+                    path_values("é", {"9007199254740996", "NULL", "NULL"});
+                    path_values("中", {"9007199254740997", "NULL", "NULL"});
+                    path_values("a", {R"({"c":9007199254740993})", "NULL", "NULL"});
+                    path_values("a.missing", {"NULL", "NULL", "NULL"});
                 }
 
                 for (int bucket = 0; bucket < buckets; ++bucket) {
@@ -3111,19 +3116,26 @@ TEST_F(VariantColumnWriterReaderTest, HistoricalV1DocAndBucketSparseMatchCurrent
         ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(legacy)->load_segments(&segments).ok());
         ASSERT_EQ(segments.size(), 1);
         std::vector<std::string> whole, parents, leaves;
-        ASSERT_TRUE(
-                read_reopened_variant_path(segments[0], "", &whole, /*read_as_v2=*/true, 1).ok());
-        ASSERT_TRUE(
-                read_reopened_variant_path(segments[0], "deep", &parents, /*read_as_v2=*/true, 1)
-                        .ok());
-        ASSERT_TRUE(read_reopened_variant_path(segments[0], "hot", &leaves, /*read_as_v2=*/true, 1)
-                            .ok());
-        auto expected = values;
-        expected.emplace_back("NULL");
-        EXPECT_EQ(whole, expected);
-        EXPECT_EQ(parents,
-                  (std::vector<std::string> {R"({"old":"c1"})", R"({"old":"c2"})", "NULL"}));
-        EXPECT_EQ(leaves, (std::vector<std::string> {"1", "2", "NULL"}));
+        for (bool read_as_v2 : {false, true}) {
+            SCOPED_TRACE(read_as_v2);
+            ASSERT_TRUE(read_reopened_variant_path(segments[0], "", &whole, read_as_v2, 1).ok());
+            ASSERT_TRUE(
+                    read_reopened_variant_path(segments[0], "deep", &parents, read_as_v2, 1).ok());
+            ASSERT_TRUE(
+                    read_reopened_variant_path(segments[0], "hot", &leaves, read_as_v2, 1).ok());
+            ASSERT_EQ(whole.size(), values.size() + 1);
+            for (size_t row = 0; row < values.size(); ++row) {
+                SCOPED_TRACE(row);
+                rapidjson::Document actual, expected;
+                ASSERT_FALSE(actual.Parse(whole[row].c_str()).HasParseError()) << whole[row];
+                ASSERT_FALSE(expected.Parse(values[row].c_str()).HasParseError());
+                EXPECT_EQ(actual, expected) << whole[row];
+            }
+            EXPECT_EQ(whole.back(), "NULL");
+            EXPECT_EQ(parents,
+                      (std::vector<std::string> {R"({"old":"c1"})", R"({"old":"c2"})", "NULL"}));
+            EXPECT_EQ(leaves, (std::vector<std::string> {"1", "2", "NULL"}));
+        }
 
         const int64_t current_id = 13210 + doc;
         init_variant_tablet(current_id, 1, false, false, doc,
