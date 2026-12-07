@@ -333,7 +333,7 @@ TEST_F(TabletCachePolicyRegistryTest, prune_keeps_policy_refreshed_meanwhile) {
     Defer disable_sp {[&]() { sp->disable_processing(); }};
     SyncPoint::CallbackGuard guard;
     sp->set_call_back(
-            "TabletCachePolicyRegistry::prune:collected",
+            "TabletCachePolicyRegistry::_prune:collected",
             [&](auto&& args) {
                 if (try_any_cast<TabletCachePolicyRegistry*>(args[0]) != &_registry) {
                     return;

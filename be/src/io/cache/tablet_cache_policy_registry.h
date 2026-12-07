@@ -138,16 +138,16 @@ private:
     std::optional<TabletCachePolicy> _erase_policy_unlocked(int64_t tablet_id);
     // Bumps the version of each direction the change from `before` to `after` (nullopt: tablet
     // unknown) may move the tablet's blocks in.
-    void bump_versions(const std::optional<TabletCachePolicy>& before,
-                       const std::optional<TabletCachePolicy>& after);
-    void persist(int64_t tablet_id, const std::optional<TabletCachePolicy>& policy);
+    void _bump_versions(const std::optional<TabletCachePolicy>& before,
+                        const std::optional<TabletCachePolicy>& after);
+    void _persist(int64_t tablet_id, const std::optional<TabletCachePolicy>& policy);
     // Takes at most `budget` tablets to fetch: the due ones, and the noted ones still unknown.
     // A tablet whose fetch failed recently is dropped instead; it is noted or reported again
     // later. Caller holds _refresh_mutex.
-    std::vector<int64_t> take_due(int64_t now, size_t budget);
+    std::vector<int64_t> _take_due(int64_t now, size_t budget);
     // Forgets the policies nobody needs any more. Caller holds _refresh_mutex.
-    void prune(int64_t now);
-    void refresh_loop();
+    void _prune(int64_t now);
+    void _refresh_loop();
 
     mutable std::shared_mutex _mutex;
     std::unordered_map<int64_t, Entry> _entries;

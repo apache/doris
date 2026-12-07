@@ -146,8 +146,8 @@ std::optional<TabletCachePolicy> TabletCachePolicyRegistry::_erase_policy_unlock
     return before;
 }
 
-void TabletCachePolicyRegistry::bump_versions(const std::optional<TabletCachePolicy>& before,
-                                              const std::optional<TabletCachePolicy>& after) {
+void TabletCachePolicyRegistry::_bump_versions(const std::optional<TabletCachePolicy>& before,
+                                               const std::optional<TabletCachePolicy>& after) {
     auto bump = [](std::atomic<uint64_t>& version) {
         version.fetch_add(1, std::memory_order_acq_rel);
     };
@@ -173,8 +173,8 @@ void TabletCachePolicyRegistry::bump_versions(const std::optional<TabletCachePol
     }
 }
 
-void TabletCachePolicyRegistry::persist(int64_t tablet_id,
-                                        const std::optional<TabletCachePolicy>& policy) {
+void TabletCachePolicyRegistry::_persist(int64_t tablet_id,
+                                         const std::optional<TabletCachePolicy>& policy) {
     std::lock_guard lock(_stores_mutex);
     for (auto* store : _stores) {
         if (policy.has_value()) {
@@ -208,8 +208,8 @@ void TabletCachePolicyRegistry::upsert(int64_t tablet_id, const TabletCachePolic
     if (before == policy) {
         return;
     }
-    bump_versions(before, policy);
-    persist(tablet_id, policy);
+    _bump_versions(before, policy);
+    _persist(tablet_id, policy);
 }
 
 void TabletCachePolicyRegistry::erase(int64_t tablet_id) {
@@ -221,8 +221,8 @@ void TabletCachePolicyRegistry::erase(int64_t tablet_id) {
     if (!before.has_value()) {
         return;
     }
-    bump_versions(before, std::nullopt);
-    persist(tablet_id, std::nullopt);
+    _bump_versions(before, std::nullopt);
+    _persist(tablet_id, std::nullopt);
 }
 
 void TabletCachePolicyRegistry::restore(int64_t tablet_id, const TabletCachePolicy& policy) {
@@ -238,7 +238,7 @@ void TabletCachePolicyRegistry::restore(int64_t tablet_id, const TabletCachePoli
         before = _set_policy_unlocked(tablet_id, policy, 0);
         _entries[tablet_id].reported_at_s = UnixSeconds();
     }
-    bump_versions(before, policy);
+    _bump_versions(before, policy);
 }
 
 void TabletCachePolicyRegistry::note_tablet(int64_t tablet_id) {
@@ -278,7 +278,7 @@ void TabletCachePolicyRegistry::report_cached_tablets(const std::vector<int64_t>
     _due.insert(due.begin(), due.end());
 }
 
-std::vector<int64_t> TabletCachePolicyRegistry::take_due(int64_t now, size_t budget) {
+std::vector<int64_t> TabletCachePolicyRegistry::_take_due(int64_t now, size_t budget) {
     std::unordered_set<int64_t> noted;
     {
         std::lock_guard pending_lock(_pending_mutex);
@@ -298,7 +298,7 @@ std::vector<int64_t> TabletCachePolicyRegistry::take_due(int64_t now, size_t bud
     return batch;
 }
 
-void TabletCachePolicyRegistry::prune(int64_t now) {
+void TabletCachePolicyRegistry::_prune(int64_t now) {
     if (now < _next_prune_s) {
         return;
     }
@@ -320,7 +320,7 @@ void TabletCachePolicyRegistry::prune(int64_t now) {
             }
         }
     }
-    TEST_SYNC_POINT_CALLBACK("TabletCachePolicyRegistry::prune:collected", this, &unused);
+    TEST_SYNC_POINT_CALLBACK("TabletCachePolicyRegistry::_prune:collected", this, &unused);
     for (int64_t id : unused) {
         std::optional<TabletCachePolicy> before;
         {
@@ -331,8 +331,8 @@ void TabletCachePolicyRegistry::prune(int64_t now) {
             }
         }
         if (before.has_value()) {
-            bump_versions(before, std::nullopt);
-            persist(id, std::nullopt);
+            _bump_versions(before, std::nullopt);
+            _persist(id, std::nullopt);
         }
     }
 }
@@ -340,8 +340,8 @@ void TabletCachePolicyRegistry::prune(int64_t now) {
 void TabletCachePolicyRegistry::refresh(size_t budget) {
     std::lock_guard refresh_lock(_refresh_mutex);
     const int64_t now = UnixSeconds();
-    const std::vector<int64_t> batch = take_due(now, budget);
-    prune(now);
+    const std::vector<int64_t> batch = _take_due(now, budget);
+    _prune(now);
     const Fetcher& fetch = _fetcher ? _fetcher : Fetcher(fetch_from_tablet_meta);
     for (size_t i = 0; i < batch.size(); ++i) {
         const int64_t tablet_id = batch[i];
@@ -383,7 +383,7 @@ void TabletCachePolicyRegistry::register_cache() {
         std::lock_guard stop_lock(_stop_mutex);
         _stop_refresh = false;
     }
-    _refresh_thread = std::thread(&TabletCachePolicyRegistry::refresh_loop, this);
+    _refresh_thread = std::thread(&TabletCachePolicyRegistry::_refresh_loop, this);
 }
 
 void TabletCachePolicyRegistry::unregister_cache() {
@@ -400,7 +400,7 @@ void TabletCachePolicyRegistry::unregister_cache() {
     _refresh_thread.join();
 }
 
-void TabletCachePolicyRegistry::refresh_loop() {
+void TabletCachePolicyRegistry::_refresh_loop() {
     Thread::set_self_name("file_cache_tablet_policy_refresh");
     while (true) {
         {
