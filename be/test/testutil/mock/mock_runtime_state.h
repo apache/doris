@@ -16,44 +16,25 @@
 // under the License.
 
 #pragma once
-#include "runtime/fragment_mgr.h"
+
+#include <memory>
+
 #include "runtime/runtime_state.h"
-#include "testutil/mock/mock_descriptors.h"
-#include "testutil/mock/mock_query_context.h"
 
 namespace doris {
 
-class MockContext : public TaskExecutionContext {};
-
-class MockFragmentManager : public FragmentMgr {
-public:
-    MockFragmentManager(Status& status_, ExecEnv* exec_env)
-            : FragmentMgr(exec_env), status(status_) {}
-    void cancel_query(const TUniqueId query_id, const Status reason) override { status = reason; }
-
-private:
-    Status& status;
-};
+class MockContext;
+class MockDescriptorTbl1;
+struct MockQueryContext;
 
 class MockRuntimeState : public RuntimeState {
 public:
-    MockRuntimeState() {
-        set_task_execution_context(_mock_context);
-        _query_ctx_uptr->set_mock_ai_resource();
-        _query_ctx = _query_ctx_uptr.get();
-
-        _mock_desc_tbl = std::make_unique<MockDescriptorTbl1>();
-        set_desc_tbl(_mock_desc_tbl.get());
-    }
-    MockRuntimeState(const TQueryGlobals& query_globals)
-            : RuntimeState(TQueryOptions(), query_globals) {
-        _mock_desc_tbl = std::make_unique<MockDescriptorTbl1>();
-        set_desc_tbl(_mock_desc_tbl.get());
-    }
+    MockRuntimeState();
+    MockRuntimeState(const TQueryGlobals& query_globals);
     MockRuntimeState(const TUniqueId& query_id, int32_t fragment_id,
                      const TQueryOptions& query_options, const TQueryGlobals& query_globals,
-                     ExecEnv* exec_env, QueryContext* ctx)
-            : RuntimeState(query_id, fragment_id, query_options, query_globals, exec_env, ctx) {}
+                     ExecEnv* exec_env, QueryContext* ctx);
+    ~MockRuntimeState() override;
 
     int batch_size() const override { return _batch_size; }
 
@@ -79,20 +60,14 @@ public:
     // When adaptive is disabled, fall back to RuntimeState's behavior (kMax)
     // so the value is always a legal byte budget; tests should gate on
     // config::enable_adaptive_batch_size directly to detect the disabled state.
-    size_t preferred_block_size_bytes() const override {
-        if (config::enable_adaptive_batch_size &&
-            _query_options.__isset.preferred_block_size_bytes) {
-            return _query_options.preferred_block_size_bytes;
-        }
-        return RuntimeState::preferred_block_size_bytes();
-    }
+    size_t preferred_block_size_bytes() const override;
 
     // default batch size
     int _batch_size = 4096;
     bool _enable_shared_exchange_sink_buffer = true;
     bool _enable_share_hash_table_for_broadcast_join = true;
-    std::shared_ptr<MockContext> _mock_context = std::make_shared<MockContext>();
-    std::shared_ptr<MockQueryContext> _query_ctx_uptr = MockQueryContext::create();
+    std::shared_ptr<MockContext> _mock_context;
+    std::shared_ptr<MockQueryContext> _query_ctx_uptr;
     WorkloadGroupPtr _workload_group = nullptr;
     std::unique_ptr<MockDescriptorTbl1> _mock_desc_tbl;
 };

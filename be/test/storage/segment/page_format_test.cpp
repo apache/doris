@@ -70,6 +70,7 @@
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/slice.h"
 
@@ -1158,30 +1159,24 @@ Status write_golden_files(const std::filesystem::path& directory, const GoldenFi
 class PageFormatTest : public testing::Test {
 protected:
     void SetUp() override {
-        _saved_disable_storage_page_cache = config::disable_storage_page_cache;
-        config::disable_storage_page_cache = true;
         // The goldens hold bitmaps serialized under the defaults of these configs, which other
         // tests leave changed.
-        _saved_bitmap_serialize_version = config::bitmap_serialize_version;
-        config::bitmap_serialize_version = 1;
-        _saved_enable_set_in_bitmap_value = config::enable_set_in_bitmap_value;
-        config::enable_set_in_bitmap_value = true;
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(kTestDir).ok());
     }
 
     void TearDown() override {
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
-        config::disable_storage_page_cache = _saved_disable_storage_page_cache;
-        config::bitmap_serialize_version = _saved_bitmap_serialize_version;
-        config::enable_set_in_bitmap_value = _saved_enable_set_in_bitmap_value;
     }
 
 private:
-    bool _saved_disable_storage_page_cache = false;
-    int16_t _saved_bitmap_serialize_version = 1;
-    bool _saved_enable_set_in_bitmap_value = true;
 };
+
+DORIS_TEST_SUITE_CONFIG(PageFormatTest) {
+    config::disable_storage_page_cache = true;
+    config::bitmap_serialize_version = 1;
+    config::enable_set_in_bitmap_value = true;
+}
 
 // Registering a storage type's encoding without a spec above would leave its pages unpinned.
 TEST_F(PageFormatTest, EveryRegisteredStorageTypeHasASpec) {

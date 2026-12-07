@@ -36,6 +36,7 @@
 #include "runtime/runtime_profile.h"
 #include "service/http/http_client.h"
 #include "testutil/column_helper.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {

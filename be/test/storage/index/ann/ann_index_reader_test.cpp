@@ -37,6 +37,7 @@
 #include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 
 using namespace doris::vector_search_utils;
 
@@ -130,6 +131,10 @@ protected:
     std::unique_ptr<TabletIndex> _tablet_index;
     std::shared_ptr<MockIndexFileReader> _mock_index_file_reader;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnIndexReaderTest) {
+    doris::declare_vector_search_test_config();
+}
 
 TEST_F(AnnIndexReaderTest, AllEmptyRangeResultsRespectDistanceContract) {
     using namespace segment_v2;

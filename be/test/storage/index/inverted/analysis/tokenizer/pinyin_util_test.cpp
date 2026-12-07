@@ -28,14 +28,13 @@
 #include "common/logging.h"
 #include "storage/index/inverted/analysis/tokenizer/pinyin/pinyin_format.h"
 #include "storage/index/inverted/analysis/tokenizer/pinyin/pinyin_formatter.h"
+#include "testutil/test_config.h"
 #include "unicode/utf8.h"
 
 namespace doris::segment_v2::inverted_index {
 
 class PinyinUtilTest : public ::testing::Test {
 protected:
-    std::string original_dict_path_;
-
     std::string test_str =
             "正品行货 正品行货 "
             "码完代码，他起身关上电脑，用滚烫的开水为自己泡制一碗腾着热气的老坛酸菜面。中国的程序员"
@@ -52,12 +51,10 @@ protected:
     void SetUp() override {
         FLAGS_v = 5;
 
-        original_dict_path_ = config::inverted_index_dict_path;
         const char* doris_home = std::getenv("DORIS_HOME");
-        config::inverted_index_dict_path = std::string(doris_home) + "../../dict";
+        ASSERT_NE(doris_home, nullptr);
+        test::set_config(config::inverted_index_dict_path, std::string(doris_home) + "../../dict");
     }
-
-    void TearDown() override { config::inverted_index_dict_path = original_dict_path_; }
 
     size_t getUtf8CharCount(const std::string& text) {
         size_t char_count = 0;
