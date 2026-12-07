@@ -159,11 +159,6 @@ v.k3	array<bigint>	Yes	false	\N	NONE
 v.k4	double	Yes	false	\N	NONE
 v.k5	json	Yes	false	\N	NONE
 v.oooo.xxxx.xxx	bigint	Yes	false	\N	NONE
-v2.a	bigint	Yes	false	\N	NONE
-v2.b	json	Yes	false	\N	NONE
-v2.c.c	bigint	Yes	false	\N	NONE
-v2.c.e	double	Yes	false	\N	NONE
-v2.oooo.xxxx.xxx	bigint	Yes	false	\N	NONE
 
 -- !sql_10_3 --
 k	bigint	Yes	true	\N	

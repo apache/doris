@@ -99,7 +99,8 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
             }
             Set<String> bfColumns = IndexInfoProcDir.getBloomFilterColumns(table);
             ProcResult baseSchema = IndexSchemaProcNode.createResult(schema, bfColumns, List.of());
-            List<PartitionTablets> partitionTablets = FetchRemoteTabletSchemaUtil.snapshotPartitions(partitions);
+            List<PartitionTablets> partitionTablets = FetchRemoteTabletSchemaUtil.snapshotPartitions(
+                    partitions, indexId);
             Optional<Set<Integer>> capturedVariantRootIds = variantRootIds;
             return new RemoteIndexSchemaProcNode(baseSchema, bfColumns,
                     () -> fetchRemoteSchema(partitionTablets, generation, sampleByPartition, capturedVariantRootIds));

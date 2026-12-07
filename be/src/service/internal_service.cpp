@@ -42,6 +42,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -1428,8 +1429,11 @@ Result<std::vector<RowsetSharedPtr>> capture_desc_rowsets(const BaseTabletSPtr& 
 
 Status collect_local_variant_schemas(const PFetchRemoteSchemaRequest& request,
                                      PFetchRemoteSchemaResponse* response,
-                                     std::vector<TabletSchemaSPtr>& schemas) {
+                                     std::vector<TabletSchemaSPtr>& schemas,
+                                     std::chrono::steady_clock::time_point request_start) {
     const auto backend = BackendOptions::get_local_backend();
+    const auto timeout_ms =
+            config::is_cloud_mode() ? config::fetch_remote_schema_rpc_timeout_ms : -1;
     for (const auto& location : request.tablet_location()) {
         if (backend.host != location.host() || config::brpc_port != location.brpc_port()) {
             continue;
@@ -1438,6 +1442,17 @@ Status collect_local_variant_schemas(const PFetchRemoteSchemaRequest& request,
                 request.report_tablet_coverage() ? response->mutable_tablet_coverage() : nullptr;
         for (int i = 0; i < location.tablet_id_size(); ++i) {
             int64_t tablet_id = location.tablet_id(i);
+            int64_t version = location.tablet_visible_version_size() == 0
+                                      ? -1
+                                      : location.tablet_visible_version(i);
+            // Use a local budget from worker receipt, including time spent waiting for the pool.
+            if (version >= 0 && timeout_ms >= 0 &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - request_start)
+                                .count() >= timeout_ms) {
+                return Status::NetworkError(
+                        "Extended DESCRIBE worker timed out before reading tablet {}", tablet_id);
+            }
             auto tablet = ExecEnv::get_tablet(tablet_id);
             if (!tablet.has_value()) {
                 // Local placement can be stale while another replica still covers this tablet.
@@ -1452,9 +1467,6 @@ Status collect_local_variant_schemas(const PFetchRemoteSchemaRequest& request,
                 return tablet.error().prepend(
                         fmt::format("Extended DESCRIBE could not get tablet {}. ", tablet_id));
             }
-            int64_t version = location.tablet_visible_version_size() == 0
-                                      ? -1
-                                      : location.tablet_visible_version(i);
             auto rowsets = capture_desc_rowsets(tablet.value(), version);
             if (!rowsets.has_value()) {
                 // A replica which has not caught up cannot prove coverage for this tablet.
@@ -1477,7 +1489,8 @@ Status collect_local_variant_schemas(const PFetchRemoteSchemaRequest& request,
 }
 
 Status fetch_variant_extended_schema(const PFetchRemoteSchemaRequest& request,
-                                     PFetchRemoteSchemaResponse* response) {
+                                     PFetchRemoteSchemaResponse* response,
+                                     std::chrono::steady_clock::time_point request_start) {
     bool verify_versions = std::ranges::any_of(request.tablet_location(), [](const auto& location) {
         return location.tablet_visible_version_size() > 0;
     });
@@ -1497,7 +1510,7 @@ Status fetch_variant_extended_schema(const PFetchRemoteSchemaRequest& request,
     if (request.is_coordinator()) {
         RETURN_IF_ERROR(collect_remote_variant_schemas(request, schemas, versions_verified));
     } else {
-        RETURN_IF_ERROR(collect_local_variant_schemas(request, response, schemas));
+        RETURN_IF_ERROR(collect_local_variant_schemas(request, response, schemas, request_start));
     }
     response->set_tablet_versions_verified(versions_verified);
     if (schemas.empty()) {
@@ -1521,7 +1534,8 @@ void PInternalService::fetch_remote_tablet_schema(google::protobuf::RpcControlle
                                                   const PFetchRemoteSchemaRequest* request,
                                                   PFetchRemoteSchemaResponse* response,
                                                   google::protobuf::Closure* done) {
-    bool ret = _heavy_work_pool.try_offer([request, response, done]() {
+    const auto request_start = std::chrono::steady_clock::now();
+    bool ret = _heavy_work_pool.try_offer([request, response, done, request_start]() {
         brpc::ClosureGuard closure_guard(done);
         Status st;
         try {
@@ -1531,8 +1545,8 @@ void PInternalService::fetch_remote_tablet_schema(google::protobuf::RpcControlle
             auto mem_tracker = MemTrackerLimiter::create_shared(
                     MemTrackerLimiter::Type::OTHER, "InternalService::fetch_remote_tablet_schema");
             SCOPED_ATTACH_TASK(mem_tracker);
-            ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = fetch_variant_extended_schema(*request, response),
-                                             st);
+            ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                    st = fetch_variant_extended_schema(*request, response, request_start), st);
         } catch (const std::bad_alloc& e) {
             st = Status::MemoryLimitExceeded("Extended DESCRIBE allocation failed: {}", e.what());
         } catch (const std::exception& e) {

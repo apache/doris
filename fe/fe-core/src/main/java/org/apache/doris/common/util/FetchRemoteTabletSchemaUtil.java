@@ -22,6 +22,7 @@ import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MapType;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ScalarType;
@@ -92,14 +93,20 @@ public class FetchRemoteTabletSchemaUtil {
     }
 
     /** Capture tablet lists under the table lock. Cloud visibility can require a separate RPC. */
-    public static List<PartitionTablets> snapshotPartitions(Collection<Partition> partitions) {
+    public static List<PartitionTablets> snapshotPartitions(Collection<Partition> partitions, long indexId)
+            throws AnalysisException {
         boolean cloudMode = Config.isCloudMode();
         List<PartitionTablets> snapshot = Lists.newArrayList();
         for (Partition partition : partitions) {
             long visibleVersion = cloudMode ? -1L : partition.getVisibleVersion();
-            if (cloudMode || visibleVersion > Partition.PARTITION_INIT_VERSION) {
-                snapshot.add(new PartitionTablets(partition, partition.getBaseIndex().getTablets(), visibleVersion));
+            if (!cloudMode && visibleVersion <= Partition.PARTITION_INIT_VERSION) {
+                continue;
             }
+            MaterializedIndex index = partition.getIndex(indexId);
+            if (index == null) {
+                throw new AnalysisException("Index " + indexId + " does not exist in partition " + partition.getId());
+            }
+            snapshot.add(new PartitionTablets(partition, index.getTablets(), visibleVersion));
         }
         return snapshot;
     }

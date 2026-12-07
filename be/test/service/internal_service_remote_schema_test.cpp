@@ -29,9 +29,11 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "cloud/config.h"
 #include "common/config.h"
 #include "load/channel/load_stream_mgr.h"
 #include "runtime/exec_env.h"
@@ -371,6 +373,48 @@ TEST(InternalServiceRemoteSchemaTest, UsesLegacySchemaWhenOnlyProofIsUnavailable
 }
 
 class InternalServiceRemoteSchemaWorkerTest : public index_storage_test::IndexStorageTestFixture {};
+
+TEST_F(InternalServiceRemoteSchemaWorkerTest, ExpiredCloudRequestStopsBeforeReadingTablet) {
+    ScopedConfigValue heavy_threads(config::brpc_heavy_work_pool_threads, 1);
+    ScopedConfigValue light_threads(config::brpc_light_work_pool_threads, 1);
+    ScopedConfigValue peer_threads(config::brpc_peer_fetch_pool_threads, 1);
+    ScopedConfigValue flight_threads(config::brpc_arrow_flight_work_pool_threads, 1);
+    ScopedConfigValue load_threads(config::brpc_load_light_work_pool_threads, 1);
+    ScopedConfigValue cloud_mode(config::deploy_mode, std::string("cloud"));
+    ScopedConfigValue rpc_timeout(config::fetch_remote_schema_rpc_timeout_ms, int64_t {0});
+
+    ExecEnv worker_env;
+    worker_env._load_stream_mgr = std::make_unique<LoadStreamMgr>(1);
+    PInternalService worker(&worker_env);
+    PFetchRemoteSchemaRequest request;
+    request.set_is_coordinator(false);
+    request.set_report_tablet_coverage(true);
+    auto* location = request.add_tablet_location();
+    location->set_host(BackendOptions::get_local_backend().host);
+    location->set_brpc_port(config::brpc_port);
+    location->add_tablet_id(710053);
+    location->add_tablet_visible_version(2);
+
+    PFetchRemoteSchemaResponse response;
+    std::promise<void> finished;
+    auto reply = finished.get_future();
+    Defer drain {[&] {
+        worker._heavy_work_pool.shutdown();
+        worker._heavy_work_pool.join();
+        worker_env.load_stream_mgr()->set_heavy_work_pool(nullptr);
+    }};
+    worker.fetch_remote_tablet_schema(nullptr, &request, &response,
+                                      brpc::NewCallback(signal_schema_response, &finished));
+    ASSERT_EQ(std::future_status::ready, reply.wait_for(10s));
+    ASSERT_TRUE(response.has_status());
+    EXPECT_TRUE(Status::create(response.status()).is<ErrorCode::NETWORK_ERROR>());
+    ASSERT_EQ(1, response.status().error_msgs_size());
+    EXPECT_NE(std::string::npos,
+              response.status().error_msgs(0).find("timed out before reading tablet 710053"));
+    EXPECT_FALSE(response.has_tablet_coverage());
+    EXPECT_FALSE(response.has_tablet_versions_verified());
+    EXPECT_FALSE(response.has_merged_schema());
+}
 
 TEST_F(InternalServiceRemoteSchemaWorkerTest, LegacyRequestSkipsMissingLocalTablet) {
     ScopedConfigValue heavy_threads(config::brpc_heavy_work_pool_threads, 1);

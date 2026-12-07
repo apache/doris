@@ -343,6 +343,51 @@ class FetchRemoteTabletSchemaUtilTest {
     }
 
     @Test
+    void readsVariantPathsFromTheRequestedRollup() throws Exception {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        MaterializedIndexMeta baseMeta = Mockito.mock(MaterializedIndexMeta.class);
+        MaterializedIndexMeta rollupMeta = Mockito.mock(MaterializedIndexMeta.class);
+        Mockito.when(table.getBaseIndexId()).thenReturn(1L);
+        Mockito.when(table.getIndexMetaByIndexId(1L)).thenReturn(baseMeta);
+        Mockito.when(table.getIndexMetaByIndexId(2L)).thenReturn(rollupMeta);
+        Mockito.when(table.requiresColumnUniqueIds()).thenReturn(true);
+        Column rollupRoot = new Column("v", Type.VARIANT);
+        rollupRoot.setUniqueId(1);
+        Mockito.when(table.getSchemaByIndexId(2L)).thenReturn(List.of(rollupRoot));
+
+        Partition partition = Mockito.mock(Partition.class);
+        Mockito.when(partition.getVisibleVersion()).thenReturn(3L);
+        Tablet baseTablet = tabletWithReplicas(101);
+        Tablet rollupTablet = tabletWithReplicas(202);
+        MaterializedIndex base = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(base.getTablets()).thenReturn(List.of(baseTablet));
+        Mockito.when(partition.getBaseIndex()).thenReturn(base);
+        MaterializedIndex rollup = Mockito.mock(MaterializedIndex.class);
+        Mockito.when(rollup.getTablets()).thenReturn(List.of(rollupTablet));
+        Mockito.when(partition.getIndex(2L)).thenReturn(rollup);
+        Mockito.when(table.getPartitions()).thenReturn(List.of(partition));
+
+        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        Mockito.when(proxy.fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
+            PFetchRemoteSchemaRequest request = invocation.getArgument(1);
+            Assertions.assertEquals(List.of(202L), request.getTabletLocation(0).getTabletIdList());
+            Assertions.assertEquals(List.of(3L), request.getTabletLocation(0).getTabletVisibleVersionList());
+            return Futures.immediateFuture(PFetchRemoteSchemaResponse.newBuilder()
+                    .setStatus(OK).setTabletVersionsVerified(true)
+                    .setMergedSchema(TabletSchemaPB.newBuilder().addColumn(
+                            ColumnPB.newBuilder().setUniqueId(-1).setName("v.key").setType("INT")
+                                    .setColumnPathInfo(ColumnPathInfo.newBuilder().setParrentColumnUniqueId(1))))
+                    .build());
+        });
+        try (MockedStatic<Config> configStatic = Mockito.mockStatic(Config.class)) {
+            configStatic.when(Config::isCloudMode).thenReturn(false);
+            ProcResult result = withBackends(proxy, true, false,
+                    () -> new RemoteIndexSchemaProcDir(table, 2L).fetchResult());
+            Assertions.assertEquals(List.of("v", "v.key"), result.getRows().stream().map(row -> row.get(0)).toList());
+        }
+    }
+
+    @Test
     void rejectsRemoteColumnsFromAConcurrentLightSchemaChange() throws Exception {
         OlapTable table = Mockito.mock(OlapTable.class);
         MaterializedIndexMeta indexMeta = Mockito.mock(MaterializedIndexMeta.class);
@@ -354,7 +399,7 @@ class FetchRemoteTabletSchemaUtilTest {
         Partition partition = Mockito.mock(Partition.class);
         MaterializedIndex index = Mockito.mock(MaterializedIndex.class);
         Mockito.when(partition.getVisibleVersion()).thenReturn(2L);
-        Mockito.when(partition.getBaseIndex()).thenReturn(index);
+        Mockito.when(partition.getIndex(1L)).thenReturn(index);
         Tablet tablet = tabletWithReplicas(101);
         Mockito.when(index.getTablets()).thenReturn(List.of(tablet));
         Mockito.when(table.getPartitions()).thenReturn(List.of(partition));
@@ -434,7 +479,7 @@ class FetchRemoteTabletSchemaUtilTest {
         MaterializedIndex replacement = Mockito.mock(MaterializedIndex.class);
         Mockito.when(replacement.getTablets()).thenReturn(List.of(replacementTablet));
         AtomicReference<MaterializedIndex> baseIndex = new AtomicReference<>(original);
-        Mockito.when(partition.getBaseIndex()).thenAnswer(invocation -> {
+        Mockito.when(partition.getIndex(indexId)).thenAnswer(invocation -> {
             Assertions.assertTrue(lock.getReadHoldCount() > 0);
             return baseIndex.get();
         });
