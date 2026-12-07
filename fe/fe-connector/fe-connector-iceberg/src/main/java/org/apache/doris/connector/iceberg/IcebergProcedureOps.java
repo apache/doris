@@ -248,13 +248,15 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         Function<Table, List<RewriteDataGroup>> planTasks = table -> {
             IcebergWriterHelper.validateWriteFormat(table);
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
-            RewriteDataFilePlanner.Plan plan = planner.plan(IcebergScanPlanning.requiresServerSideScanPlanning(table)
-                    ? table : wrapTableForProcedure(table));
+            Table planningTable = IcebergScanPlanning.requiresServerSideScanPlanning(table)
+                    ? table : wrapTableForProcedure(table);
+            RewriteDataFilePlanner.Plan plan = planner.plan(planningTable);
             if (plan.getGroups().isEmpty()) {
                 return plan.getGroups();
             }
+            // Inferring the write format can also scan manifests on Iceberg's worker pool.
             IcebergWriteSchemaContext schemaContext = IcebergWriteSchemaContext.create(
-                    table, handle.getTableName(), Optional.empty(), plan.getOutputSpec(),
+                    planningTable, handle.getTableName(), Optional.empty(), plan.getOutputSpec(),
                     catalogProps.isEnableMappingVarbinary(), catalogProps.isEnableMappingTimestampTz());
             // Group sessions have their own statement scopes. Transfer the selected definition through the
             // outer statement's shared transaction instead of resolving the current spec in each group.
