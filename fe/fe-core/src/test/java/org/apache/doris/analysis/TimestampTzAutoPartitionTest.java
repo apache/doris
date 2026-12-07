@@ -564,6 +564,49 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
     }
 
     @Test
+    void listKeepsCompositeKeysWithCollidingNames() throws Exception {
+        createTable("CREATE TABLE tz_auto.list_name_collision "
+                + "(a VARCHAR(64) NOT NULL, ts TIMESTAMPTZ(0) NOT NULL, b VARCHAR(64) NOT NULL) "
+                + "DUPLICATE KEY(a, ts, b) AUTO PARTITION BY LIST(a, ts, b) () "
+                + "DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("list_name_collision");
+        List<List<String>> keys = List.of(
+                List.of("a", "2024-06-17 08:00:00+08:00", "xx312024-06-17 00:00:00+00:0025"),
+                List.of("a12024-06-17 00:00:00+00:0025xx", "2024-06-17 08:00:00+08:00", "3"));
+        TCreatePartitionRequest request = new TCreatePartitionRequest();
+        request.setDbId(db.getId());
+        request.setTableId(table.getId());
+        for (List<String> key : keys) {
+            request.addToPartitionValues(key.stream().map(value -> new TNullableStringLiteral().setValue(value))
+                    .collect(Collectors.toList()));
+        }
+
+        TCreatePartitionResult result = request(request);
+        Assertions.assertEquals(2, result.getPartitionsSize());
+        Assertions.assertEquals(2, table.getPartitionNum());
+        Set<PartitionKey> expectedKeys = new HashSet<>();
+        for (List<String> key : keys) {
+            expectedKeys.add(PartitionKey.createListPartitionKey(
+                    key.stream().map(PartitionValue::new).collect(Collectors.toList()),
+                    table.getPartitionInfo().getPartitionColumns()));
+        }
+        Set<PartitionKey> actualKeys = table.getPartitionInfo().getIdToItem(false).values().stream()
+                .flatMap(item -> ((ListPartitionItem) item).getItems().stream()).collect(Collectors.toSet());
+        Assertions.assertEquals(expectedKeys, actualKeys);
+
+        // Equivalent instants must reuse both partitions, including the one with a suffixed name.
+        for (List<TNullableStringLiteral> key : request.getPartitionValues()) {
+            key.get(1).setValue("2024-06-17 00:00:00+00:00");
+        }
+        request.addToPartitionValues(request.getPartitionValues().get(0));
+        TCreatePartitionResult repeat = request(request);
+        Assertions.assertEquals(2, table.getPartitionNum());
+        Assertions.assertEquals(result.getPartitions().stream().map(p -> p.getId()).collect(Collectors.toSet()),
+                repeat.getPartitions().stream().map(p -> p.getId()).collect(Collectors.toSet()));
+    }
+
+    @Test
     void listIndexKeepsCompositeNullAndFormalKeyIdentity() throws Exception {
         createTable("CREATE TABLE tz_auto.list_composite (id INT, ts TIMESTAMPTZ(6) NULL) "
                 + "DUPLICATE KEY(id) AUTO PARTITION BY LIST(id, ts) "

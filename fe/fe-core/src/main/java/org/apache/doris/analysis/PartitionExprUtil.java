@@ -270,10 +270,11 @@ public class PartitionExprUtil {
             String filterStr = curPartitionValues.stream()
                     .map(s -> (s == null) ? "X" : (s + s.length()))
                     .reduce("", (s1, s2) -> s1 + s2);
-            if (filterPartitionValues.contains(filterStr)) {
+            // TIMESTAMPTZ LIST keys are deduplicated by lookup.listNames below. Distinct composite
+            // keys can have the same encoded text, which is only a candidate partition name.
+            if ((!hasTimestampTz || partitionType != PartitionType.LIST) && !filterPartitionValues.add(filterStr)) {
                 continue;
             }
-            filterPartitionValues.add(filterStr);
             if (partitionType == PartitionType.RANGE) {
                 String beginTime = curPartitionValues.get(0); // have check range type size must be 1
                 Type partitionColumnType = partitionColumn.get(0).getType();
