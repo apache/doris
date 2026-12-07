@@ -5620,6 +5620,7 @@ public class Env {
 
     // entry of rename table operation
     public void renameTable(Database db, Table table, String newTableName) throws DdlException {
+        String oldTableName;
         db.writeLockOrDdlException();
         try {
             table.writeLockOrDdlException();
@@ -5629,7 +5630,7 @@ public class Env {
                     olapTable.checkNormalStateForAlter();
                 }
 
-                String oldTableName = table.getName();
+                oldTableName = table.getName();
                 if (Env.isStoredTableNamesLowerCase() && !Strings.isNullOrEmpty(newTableName)) {
                     newTableName = newTableName.toLowerCase();
                 }
@@ -5664,6 +5665,11 @@ public class Env {
                 TableInfo tableInfo = TableInfo.createForTableRename(db.getId(), table.getId(), oldTableName,
                         newTableName);
                 editLog.logTableRename(tableInfo);
+                // Advance the O(1) metadata revision cells under the rename locks so concurrent
+                // queries that resolved oldTableName cannot publish stale SQL cache entries,
+                // while deferring broad cache eviction until after releasing db.writeLock().
+                getSqlCacheManager().invalidateMetadataVersionsAboutTable(table.getId(),
+                        new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), oldTableName));
                 LOG.info("rename table[{}] to {}", oldTableName, newTableName);
             } finally {
                 table.writeUnlock();
@@ -5671,6 +5677,7 @@ public class Env {
         } finally {
             db.writeUnlock();
         }
+        onTableChanged(table, oldTableName);
     }
 
     public void refreshExternalTableSchema(Database db, Table table, List<Column> newSchema) {
