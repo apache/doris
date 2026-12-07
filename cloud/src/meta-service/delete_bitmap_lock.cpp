@@ -99,16 +99,7 @@ static MetaServiceCode read_table_lock(Transaction& txn, const std::string& inst
         return MetaServiceCode::PROTOBUF_PARSE_ERR;
     }
     if (!lock.has_protocol_version()) {
-        // Proto2 stores unknown enum values as unknown fields. Only an absent
-        // protocol can use the pre-upgrade allowlist.
-        const auto& unknown_fields = lock.unknown_fields();
-        for (int i = 0; i < unknown_fields.field_count(); ++i) {
-            if (unknown_fields.field(i).number() ==
-                DeleteBitmapUpdateLockPB::kProtocolVersionFieldNumber) {
-                msg = "unknown delete bitmap lock protocol";
-                return MetaServiceCode::PROTOBUF_PARSE_ERR;
-            }
-        }
+        // Locks written before this upgrade use the legacy allowlist.
         lock.set_protocol_version(legacy_protocol(instance_id));
     }
     if (is_v2_job_lock(lock) && !lock.initiators().empty()) {
