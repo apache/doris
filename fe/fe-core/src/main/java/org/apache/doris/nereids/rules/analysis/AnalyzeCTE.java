@@ -85,7 +85,7 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
             CascadesContext outerCascadesCtx = CascadesContext.newContextWithCteContext(
                     ctx.cascadesContext, logicalCTE.child(), result.first, null);
             outerCascadesCtx.withPlanProcess(ctx.cascadesContext.showPlanProcess(), () -> {
-                outerCascadesCtx.newAnalyzer().analyze();
+                outerCascadesCtx.newSubAnalyzer().analyze();
             });
             ctx.cascadesContext.setLeadingDisableJoinReorder(outerCascadesCtx.isLeadingDisableJoinReorder());
             Plan root = outerCascadesCtx.getRewritePlan();
@@ -130,7 +130,7 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
                 CascadesContext innerCascadesCtx = CascadesContext.newContextWithCteContext(
                         cascadesContext, parsedCtePlan, outerCteCtx, null);
                 innerCascadesCtx.withPlanProcess(cascadesContext.showPlanProcess(), () -> {
-                    innerCascadesCtx.newAnalyzer().analyze();
+                    innerCascadesCtx.newSubAnalyzer().analyze();
                 });
                 cascadesContext.addPlanProcesses(innerCascadesCtx.getPlanProcesses());
                 LogicalPlan analyzedCtePlan = (LogicalPlan) innerCascadesCtx.getRewritePlan();
@@ -169,7 +169,7 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
         CascadesContext innerAnchorCascadesCtx = CascadesContext.newContextWithCteContext(
                 cascadesContext, anchorChild, outerCteCtx, recursiveCteCtx);
         innerAnchorCascadesCtx.withPlanProcess(cascadesContext.showPlanProcess(), () -> {
-            innerAnchorCascadesCtx.newAnalyzer().analyze();
+            innerAnchorCascadesCtx.newSubAnalyzer().analyze();
         });
         cascadesContext.addPlanProcesses(innerAnchorCascadesCtx.getPlanProcesses());
         LogicalPlan analyzedAnchorChild = (LogicalPlan) innerAnchorCascadesCtx.getRewritePlan();
@@ -195,7 +195,7 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
         CascadesContext innerRecursiveCascadesCtx = CascadesContext.newContextWithCteContext(
                 cascadesContext, recursiveChild, outerCteCtx, recursiveCteCtx);
         innerRecursiveCascadesCtx.withPlanProcess(cascadesContext.showPlanProcess(), () -> {
-            innerRecursiveCascadesCtx.newAnalyzer().analyze();
+            innerRecursiveCascadesCtx.newSubAnalyzer().analyze();
         });
         cascadesContext.addPlanProcesses(innerRecursiveCascadesCtx.getPlanProcesses());
         LogicalPlan analyzedRecursiveChild = (LogicalPlan) innerRecursiveCascadesCtx.getRewritePlan();

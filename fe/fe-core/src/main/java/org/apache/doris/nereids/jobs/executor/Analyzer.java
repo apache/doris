@@ -60,6 +60,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalView;
 import org.apache.doris.nereids.util.MoreFieldsThread;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
 import java.util.List;
@@ -70,7 +71,10 @@ import java.util.List;
  */
 public class Analyzer extends AbstractBatchJobExecutor {
 
-    public static final List<RewriteJob> ANALYZE_JOBS = buildAnalyzeJobs();
+    public static final List<RewriteJob> ANALYZE_JOBS = buildAnalyzeJobs(true);
+    public static final List<RewriteJob> SUB_ANALYZE_JOBS = buildAnalyzeJobs(false);
+
+    private final List<RewriteJob> jobs;
 
     /**
      * constructor of Analyzer. For view, we only do bind relation since other analyze step will do by outer Analyzer.
@@ -78,12 +82,26 @@ public class Analyzer extends AbstractBatchJobExecutor {
      * @param cascadesContext current context for analyzer
      */
     public Analyzer(CascadesContext cascadesContext) {
+        this(cascadesContext, ANALYZE_JOBS);
+    }
+
+    private Analyzer(CascadesContext cascadesContext, List<RewriteJob> jobs) {
         super(cascadesContext);
+        this.jobs = jobs;
+    }
+
+    /**
+     * Creates an analyzer for sub-plans (CTE bodies, SQL views, subqueries) that share the outer
+     * {@code StatementContext}. Sub-analyses skip top-level IVM rewrite rules so IVM normalization
+     * and refresh rewrites only run once on the full outer statement plan.
+     */
+    public static Analyzer newSubAnalyzer(CascadesContext cascadesContext) {
+        return new Analyzer(cascadesContext, SUB_ANALYZE_JOBS);
     }
 
     @Override
     public List<RewriteJob> getJobs() {
-        return ANALYZE_JOBS;
+        return jobs;
     }
 
     /**
@@ -115,14 +133,28 @@ public class Analyzer extends AbstractBatchJobExecutor {
         };
     }
 
-    private static List<RewriteJob> buildAnalyzeJobs() {
+    private static List<RewriteJob> buildAnalyzeJobs(boolean includeIvmJobs) {
         return notTraverseChildrenOf(
                 ImmutableSet.of(LogicalView.class, LogicalCTEAnchor.class),
-                Analyzer::buildAnalyzerJobs
+                () -> buildAnalyzerJobs(includeIvmJobs)
         );
     }
 
-    private static List<RewriteJob> buildAnalyzerJobs() {
+    private static List<RewriteJob> buildAnalyzerJobs(boolean includeIvmJobs) {
+        ImmutableList.Builder<RewriteJob> jobList = ImmutableList.builder();
+        jobList.addAll(buildCommonAnalyzerJobs());
+        if (includeIvmJobs) {
+            jobList.add(custom(RuleType.IVM_NORMALIZE_MTMV, IvmNormalizeMTMV::new));
+            jobList.add(bottomUp(new IvmFullRefreshMTMV()));
+            jobList.add(custom(RuleType.IVM_INCR_REFRESH_MTMV, IvmIncrRefreshMTMV::new));
+        }
+        // for cte: analyze producer -> analyze consumer -> rewrite consumer -> rewrite producer,
+        // in order to ensure cte consumer had right nullable attribute, need adjust nullable at analyze phase.
+        jobList.add(custom(RuleType.ADJUST_NULLABLE, () -> new AdjustNullable(true)));
+        return jobList.build();
+    }
+
+    private static List<RewriteJob> buildCommonAnalyzerJobs() {
         return jobs(
             // we should eliminate hint before "Subquery unnesting".
             topDown(new AnalyzeCTE()),
@@ -212,13 +244,7 @@ public class Analyzer extends AbstractBatchJobExecutor {
             topDown(
                     // merge normal filter and hidden column filter
                     new MergeFilters()
-            ),
-            custom(RuleType.IVM_NORMALIZE_MTMV, IvmNormalizeMTMV::new),
-            bottomUp(new IvmFullRefreshMTMV()),
-            custom(RuleType.IVM_INCR_REFRESH_MTMV, IvmIncrRefreshMTMV::new),
-            // for cte: analyze producer -> analyze consumer -> rewrite consumer -> rewrite producer,
-            // in order to ensure cte consumer had right nullable attribute, need adjust nullable at analyze phase.
-            custom(RuleType.ADJUST_NULLABLE, () -> new AdjustNullable(true))
+            )
         );
     }
 }

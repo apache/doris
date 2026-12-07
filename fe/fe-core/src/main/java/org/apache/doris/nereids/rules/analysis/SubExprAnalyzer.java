@@ -285,7 +285,7 @@ class SubExprAnalyzer<T> extends DefaultExpressionRewriter<T> {
         Scope subqueryScope = new Scope(getScope().getOuterScope(),
                 getScope().getSlots(), getScope().getAsteriskSlots());
         subqueryContext.setOuterScope(subqueryScope);
-        subqueryContext.newAnalyzer().analyze();
+        subqueryContext.newSubAnalyzer().analyze();
         return new AnalyzedResult((LogicalPlan) subqueryContext.getRewritePlan(),
                 subqueryScope.getCorrelatedSlots());
     }
