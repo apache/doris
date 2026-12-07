@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
@@ -38,6 +39,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
+import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -139,6 +141,24 @@ class EliminateNullAwareLeftAntiJoinTest extends TestWithFeService implements Me
                 ImmutableList.of(new EqualTo(extended, other.getOutput().get(0))))).getJoinType());
         Assertions.assertEquals(JoinType.NULL_AWARE_LEFT_ANTI_JOIN, rewrite(antiJoin(other, outer,
                 ImmutableList.of(new EqualTo(other.getOutput().get(0), extended)))).getJoinType());
+
+        Slot original = (joinType.isRightOuterJoin() ? first : second).getOutput().get(0);
+        Assertions.assertFalse(original.nullable());
+        Assertions.assertEquals(extended.getExprId(), original.getExprId());
+        Assertions.assertTrue(other.getOutput().get(0).nullable());
+        Assertions.assertTrue(other.getLogicalProperties().getTrait().isUniformAndNotNull(other.getOutput().get(0)));
+
+        // Test the rule before AdjustNullable: the equality still holds the schema NOT NULL slot,
+        // but the rule must consult the outer join's null-extended output with the same ExprId.
+        Rule rule = new EliminateNullAwareLeftAntiJoin().build();
+        LogicalJoin<?, ?> outerProbe = antiJoin(outer, other,
+                ImmutableList.of(new EqualTo(original, other.getOutput().get(0))));
+        Assertions.assertSame(outerProbe,
+                rule.transform(outerProbe, MemoTestUtils.createCascadesContext(connectContext, outerProbe)).get(0));
+        LogicalJoin<?, ?> outerBuild = antiJoin(other, outer,
+                ImmutableList.of(new EqualTo(other.getOutput().get(0), original)));
+        Assertions.assertSame(outerBuild,
+                rule.transform(outerBuild, MemoTestUtils.createCascadesContext(connectContext, outerBuild)).get(0));
     }
 
     @Test
