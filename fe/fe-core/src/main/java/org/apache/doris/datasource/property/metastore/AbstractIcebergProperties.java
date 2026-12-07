@@ -285,17 +285,12 @@ public abstract class AbstractIcebergProperties extends MetastoreProperties {
 
     protected void preserveHadoopGcsFileIO(List<StorageProperties> storagePropertiesList,
             Map<String, String> fileIOProperties, Configuration conf) {
-        boolean rest = IcebergExternalCatalog.ICEBERG_REST.equals(getIcebergCatalogType());
+        if (IcebergExternalCatalog.ICEBERG_REST.equals(getIcebergCatalogType())) {
+            // REST defaults and overrides must merge before the compatibility resolver is selected.
+            return;
+        }
         String ioImpl = fileIOProperties.get(CatalogProperties.FILE_IO_IMPL);
-        if (!ResolvingFileIO.class.getName().equals(ioImpl) && !(rest && ioImpl == null)) {
-            return;
-        }
-        if (rest && ((IcebergRestProperties) this).isIcebergRestVendedCredentialsEnabled()) {
-            return;
-        }
-        // SDK storage options (including encryption and billing) must retain their native semantics.
-        // REST-only gcp.auth.* options do not select a storage identity.
-        if (NativeGcsResolvingFileIO.hasSdkGcsProperties(fileIOProperties)) {
+        if (!ResolvingFileIO.class.getName().equals(ioImpl)) {
             return;
         }
         AbstractS3CompatibleProperties s3Target = null;
@@ -316,7 +311,7 @@ public abstract class AbstractIcebergProperties extends MetastoreProperties {
             }
         }
         // The SDK generic resolver ignores Hadoop's credential source and impersonation settings.
-        // Preserve that identity unless SDK storage options or an explicit FileIO selected another path.
+        // The resolver preserves that identity unless an effective SDK credential selects another path.
         if (hadoopGcs) {
             fileIOProperties.put(CatalogProperties.FILE_IO_IMPL, NativeGcsResolvingFileIO.class.getName());
         }
