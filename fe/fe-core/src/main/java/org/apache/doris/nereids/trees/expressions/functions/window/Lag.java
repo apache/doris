@@ -115,6 +115,12 @@ public class Lag extends WindowFunction implements TernaryExpression, Explicitly
 
     @Override
     public List<FunctionSignature> getSignatures() {
+        DataType valueType = child(0).getDataType();
+        Expression defaultValue = getDefaultValue();
+        if (valueType.isVariantType()
+                && (defaultValue.isNullLiteral() || defaultValue.getDataType().isVariantType())) {
+            return ImmutableList.of(FunctionSignature.ret(valueType).args(valueType, BigIntType.INSTANCE, valueType));
+        }
         return SIGNATURES;
     }
 
