@@ -17,7 +17,11 @@
 
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexHNSW.h>
+#include <faiss/IndexIDMap.h>
 #include <faiss/IndexIVFFlat.h>
+#include <faiss/impl/io.h>
+#include <faiss/index_io.h>
+#include <faiss/invlists/PreadInvertedLists.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <omp.h>
@@ -26,7 +30,9 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <memory>
@@ -39,17 +45,316 @@
 #include "common/metrics/doris_metrics.h"
 #include "faiss/impl/FaissException.h"
 #include "storage/index/ann/ann_index.h"
+#include "storage/index/ann/ann_index_files.h"
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
 // metrics.h not used directly here
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/index/ann/vector_search_utils.h"
+#include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/cpu_info.h"
 #include "util/defer_op.h"
 
 using namespace doris::segment_v2;
 
 namespace doris {
+
+// Verify native IVF labels and HNSW IDMap through serialization and query-time filtering.
+TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
+    test::set_config(config::enable_ann_index_empty_array, false);
+    // FAISS serialization and readers do not consult the index-writer feature flag.
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
+    for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
+                      FaissBuildParameter::IndexType::IVF_ON_DISK}) {
+        for (auto metric :
+             {FaissBuildParameter::MetricType::L2, FaissBuildParameter::MetricType::IP}) {
+            SCOPED_TRACE(static_cast<int>(type));
+            SCOPED_TRACE(static_cast<int>(metric));
+            const bool l2 = metric == FaissBuildParameter::MetricType::L2;
+            FaissBuildParameter build;
+            build.dim = 2;
+            // Connect this tiny fixture fully so recall does not obscure row-ID mapping.
+            build.max_degree = 64;
+            build.ivf_nlist = 1;
+            build.index_type = type;
+            build.metric_type = metric;
+            FaissVectorIndex writer;
+            writer.build(build);
+            std::vector<float> vectors;
+            std::vector<Int64> labels;
+            constexpr int rows = 193;
+            for (int i = 0; i < 64; ++i) {
+                vectors.insert(vectors.end(), {static_cast<float>(i), 1.0f});
+                labels.push_back(3 * i + 1);
+            }
+            ASSERT_TRUE(writer.train(64, vectors.data()).ok());
+            ASSERT_TRUE(writer.add_with_ids(64, vectors.data(), labels.data()).ok());
+            std::shared_ptr<lucene::store::Directory> dir =
+                    std::make_shared<lucene::store::RAMDirectory>();
+            ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+            EXPECT_TRUE(dir->fileExists(faiss_index_fila_name));
+            EXPECT_FALSE(dir->fileExists("ann.sparse.v1.faiss"));
+
+            // A native FAISS reader must understand the file without a Doris bitmap header.
+            faiss::VectorIOReader native_bytes;
+            auto input = std::unique_ptr<lucene::store::IndexInput>(
+                    dir->openInput(faiss_index_fila_name));
+            native_bytes.data.resize(cast_set<size_t>(input->length()));
+            input->readBytes(native_bytes.data.data(), cast_set<int32_t>(native_bytes.data.size()));
+            input->close();
+            const int read_flags = faiss::IO_FLAG_SKIP_PRECOMPUTE_TABLE |
+                                   (type == FaissBuildParameter::IndexType::IVF_ON_DISK
+                                            ? faiss::IO_FLAG_SKIP_IVF_DATA
+                                            : 0);
+            auto native =
+                    std::unique_ptr<faiss::Index>(faiss::read_index(&native_bytes, read_flags));
+            EXPECT_EQ(native->ntotal, 64);
+            EXPECT_EQ(dynamic_cast<faiss::IndexIDMap*>(native.get()) != nullptr,
+                      type == FaissBuildParameter::IndexType::HNSW);
+
+            FaissVectorIndex reader;
+            reader.set_type(type == FaissBuildParameter::IndexType::HNSW ? AnnIndexType::HNSW
+                            : type == FaissBuildParameter::IndexType::IVF
+                                    ? AnnIndexType::IVF
+                                    : AnnIndexType::IVF_ON_DISK);
+            reader.set_metric(l2 ? AnnIndexMetric::L2 : AnnIndexMetric::IP);
+            reader.set_ivfdata_cache_key_prefix("sparse_labels_" +
+                                                std::to_string(static_cast<int>(metric)));
+            ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+            EXPECT_EQ(reader._indexed_rows, nullptr);
+            // Concurrent first complements share one complete domain, including IDs-only disk reads.
+            std::barrier start(4);
+            std::vector<std::future<Status>> initializations;
+            for (int i = 0; i < 4; ++i) {
+                initializations.emplace_back(std::async(std::launch::async, [&] {
+                    start.arrive_and_wait();
+                    return reader._init_indexed_rows();
+                }));
+            }
+            for (auto& initialization : initializations) {
+                ASSERT_TRUE(initialization.get().ok());
+            }
+            roaring::Roaring indexed;
+            for (auto id : labels) {
+                indexed.add(cast_set<uint32_t>(id));
+            }
+            EXPECT_EQ(*reader._indexed_rows, indexed);
+            HNSWSearchParameters hnsw;
+            hnsw.ef_search = 256;
+            IVFSearchParameters ivf;
+            ivf.nprobe = 1;
+            IndexSearchParameters& params = type == FaissBuildParameter::IndexType::HNSW
+                                                    ? static_cast<IndexSearchParameters&>(hnsw)
+                                                    : static_cast<IndexSearchParameters&>(ivf);
+            const float query[] = {l2 ? 0.0f : 1.0f, 0.0f};
+            for (bool delete_best : {false, true}) {
+                roaring::Roaring allowed;
+                allowed.addRange(0, rows);
+                const int best = l2 ? 0 : 63;
+                if (delete_best) {
+                    allowed.remove(labels[best]);
+                }
+                params.roaring = &allowed;
+                params.rows_of_segment = rows;
+                IndexSearchResult topn;
+                ASSERT_TRUE(reader.ann_topn_search(query, 1, params, topn).ok());
+                const int winner = delete_best ? (l2 ? 1 : 62) : best;
+                ASSERT_EQ(topn.row_ids->size(), 1);
+                EXPECT_EQ((*topn.row_ids)[0], labels[winner]);
+                EXPECT_FLOAT_EQ(topn.distances[0], l2 ? std::sqrt(winner * winner + 1.0f)
+                                                      : static_cast<float>(winner));
+                for (bool less : {false, true}) {
+                    params.is_le_or_lt = less;
+                    IndexSearchResult range;
+                    ASSERT_TRUE(reader.range_search(query, 10.5f, params, range).ok());
+                    roaring::Roaring expected;
+                    for (int i = 0; i < 64; ++i) {
+                        if ((i <= 10) == less && (!delete_best || i != best)) {
+                            expected.add(labels[i]);
+                        }
+                    }
+                    EXPECT_EQ(*range.roaring, expected);
+                }
+                // Exact boundaries must survive sparse labels, deletes and complements.
+                const float boundary_query[] = {l2 ? 0.0F : 1.0F, l2 ? 1.0F : 0.0F};
+                for (float radius : {-1.0F, 0.0F, 3.0F, 63.0F}) {
+                    for (bool less : {false, true}) {
+                        for (bool inclusive : {false, true}) {
+                            SCOPED_TRACE(fmt::format("radius={} less={} inclusive={}", radius, less,
+                                                     inclusive));
+                            params.is_le_or_lt = less;
+                            params.include_boundary = inclusive;
+                            IndexSearchResult range;
+                            ASSERT_TRUE(reader.range_search(boundary_query, radius, params, range)
+                                                .ok());
+                            roaring::Roaring expected;
+                            for (int i = 0; i < 64; ++i) {
+                                const auto distance = static_cast<float>(i);
+                                const bool matches =
+                                        (less ? distance < radius : distance > radius) ||
+                                        (inclusive && distance == radius);
+                                if (matches && (!delete_best || i != best)) {
+                                    expected.add(labels[i]);
+                                }
+                            }
+                            EXPECT_EQ(*range.roaring, expected);
+                        }
+                    }
+                }
+                params.include_boundary = false;
+            }
+        }
+    }
+}
+
+TEST_F(VectorSearchTest, FailedIvfIdReadDoesNotPublishPartialDomain) {
+    struct FailOnceIdsReader : faiss::RandomAccessReader {
+        mutable int reads = 0;
+        void read_at(size_t offset, void* output, size_t bytes) const override {
+            ++reads;
+            if (reads == 2) {
+                throw Exception(ErrorCode::IO_ERROR, "injected second-list failure");
+            }
+            const faiss::idx_t id = offset == 8 ? 0 : 3;
+            EXPECT_EQ(bytes, sizeof(id));
+            std::memcpy(output, &id, sizeof(id));
+        }
+    };
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.index_type = FaissBuildParameter::IndexType::IVF_ON_DISK;
+    build.ivf_nlist = 2;
+    FaissVectorIndex index;
+    index.build(build);
+    auto* ivf = dynamic_cast<faiss::IndexIVF*>(index._index.get());
+    ASSERT_NE(ivf, nullptr);
+    std::vector<faiss::OnDiskOneList> lists(2);
+    for (size_t i = 0; i < lists.size(); ++i) {
+        lists[i].size = lists[i].capacity = 1;
+        lists[i].offset = i * 16;
+    }
+    auto pread = std::make_unique<faiss::PreadInvertedLists>(2, 8, std::move(lists));
+    auto reader = std::make_unique<FailOnceIdsReader>();
+    auto* reader_ptr = reader.get();
+    pread->set_reader(std::move(reader));
+    ivf->replace_invlists(pread.release(), true);
+    auto status = index._init_indexed_rows();
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>());
+    EXPECT_EQ(index._indexed_rows, nullptr);
+    ASSERT_TRUE(index._init_indexed_rows().ok());
+    EXPECT_EQ(*index._indexed_rows, roaring::Roaring::bitmapOf(2, 0, 3));
+    EXPECT_EQ(reader_ptr->reads, 4);
+    ASSERT_TRUE(index._init_indexed_rows().ok());
+    EXPECT_EQ(reader_ptr->reads, 4);
+}
+
+TEST_F(VectorSearchTest, LegacyDenseHnswNeedsNoLabelCollection) {
+    FaissBuildParameter build;
+    build.dim = 2;
+    build.max_degree = 8;
+    FaissVectorIndex writer;
+    writer.build(build);
+    const float vectors[] = {0, 0, 1, 0, 2, 0, 3, 0};
+    ASSERT_TRUE(writer.add(4, vectors).ok());
+    auto dir = std::make_shared<lucene::store::RAMDirectory>();
+    ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+    FaissVectorIndex reader;
+    reader.set_type(AnnIndexType::HNSW);
+    reader.set_metric(AnnIndexMetric::L2);
+    ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+    EXPECT_NE(dynamic_cast<faiss::IndexHNSW*>(reader._index.get()), nullptr);
+    EXPECT_EQ(dynamic_cast<faiss::IndexIDMap*>(reader._index.get()), nullptr);
+    roaring::Roaring allowed = roaring::Roaring::bitmapOf(3, 0, 1, 2);
+    HNSWSearchParameters params;
+    params.ef_search = 32;
+    params.roaring = &allowed;
+    params.rows_of_segment = 4;
+    const float query[] = {0, 0};
+    IndexSearchResult result;
+    params.is_le_or_lt = true;
+    ASSERT_TRUE(reader.range_search(query, 1.5f, params, result).ok());
+    EXPECT_EQ(*result.roaring, roaring::Roaring::bitmapOf(2, 0, 1));
+    EXPECT_EQ(reader._indexed_rows, nullptr);
+    params.is_le_or_lt = false;
+    ASSERT_TRUE(reader.range_search(query, 1.5f, params, result).ok());
+    EXPECT_EQ(*result.roaring, roaring::Roaring::bitmapOf(1, 2));
+    EXPECT_EQ(reader._indexed_rows, nullptr);
+}
+
+TEST_F(VectorSearchTest, DenseIvfComplementsDoNotCollectAllListIds) {
+    ScopedStoragePageCache cache(16 * 1024 * 1024);
+    for (auto type :
+         {FaissBuildParameter::IndexType::IVF, FaissBuildParameter::IndexType::IVF_ON_DISK}) {
+        FaissBuildParameter build;
+        build.dim = 2;
+        build.index_type = type;
+        build.ivf_nlist = 1;
+        FaissVectorIndex writer;
+        writer.build(build);
+        std::vector<float> vectors;
+        for (int i = 0; i < 64; ++i) {
+            vectors.insert(vectors.end(), {static_cast<float>(i), 0.0f});
+        }
+        ASSERT_TRUE(writer.train(64, vectors.data()).ok());
+        ASSERT_TRUE(writer.add(64, vectors.data()).ok());
+        auto dir = std::make_shared<lucene::store::RAMDirectory>();
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        FaissVectorIndex reader;
+        reader.set_type(type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
+                                                                    : AnnIndexType::IVF_ON_DISK);
+        reader.set_ivfdata_cache_key_prefix("dense_complement");
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+        EXPECT_EQ(reader.get_num_rows_in_index(), 64);
+        roaring::Roaring allowed;
+        allowed.addRange(0, 64);
+        IVFSearchParameters params;
+        params.roaring = &allowed;
+        params.rows_of_segment = 64;
+        params.is_le_or_lt = false;
+        const float query[] = {0, 0};
+        IndexSearchResult result;
+        ASSERT_TRUE(reader.range_search(query, 10.5f, params, result).ok());
+        roaring::Roaring expected;
+        expected.addRange(11, 64);
+        EXPECT_EQ(*result.roaring, expected);
+        EXPECT_EQ(reader._indexed_rows, nullptr);
+    }
+}
+
+TEST_F(VectorSearchTest, AllEmptySparseIndexNeedsNoTraining) {
+    for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
+                      FaissBuildParameter::IndexType::IVF_ON_DISK}) {
+        FaissBuildParameter build;
+        build.dim = 2;
+        build.max_degree = 16;
+        build.ivf_nlist = 1;
+        build.index_type = type;
+        FaissVectorIndex writer;
+        writer.build(build);
+        roaring::Roaring empty_rows;
+        empty_rows.addRange(0, 3);
+        ASSERT_TRUE(writer.add_with_ids(0, nullptr, nullptr).ok());
+        auto dir = std::make_shared<lucene::store::RAMDirectory>();
+        ASSERT_TRUE(vector_search_utils::save_to_directory(&writer, dir).ok());
+        FaissVectorIndex reader;
+        reader.set_type(type == FaissBuildParameter::IndexType::HNSW  ? AnnIndexType::HNSW
+                        : type == FaissBuildParameter::IndexType::IVF ? AnnIndexType::IVF
+                                                                      : AnnIndexType::IVF_ON_DISK);
+        ASSERT_TRUE(vector_search_utils::load_from_directory(&reader, dir).ok());
+        HNSWSearchParameters params;
+        params.roaring = &empty_rows;
+        params.rows_of_segment = 3;
+        const float query[] = {0, 0};
+        IndexSearchResult result;
+        ASSERT_TRUE(reader.ann_topn_search(query, 1, params, result).ok());
+        EXPECT_TRUE(result.roaring->isEmpty());
+        for (bool less : {false, true}) {
+            params.is_le_or_lt = less;
+            ASSERT_TRUE(reader.range_search(query, 1, params, result).ok());
+            EXPECT_TRUE(result.roaring->isEmpty());
+        }
+    }
+}
 
 // Test saving and loading an index
 TEST_F(VectorSearchTest, TestSaveAndLoad) {
@@ -252,10 +557,7 @@ TEST_F(VectorSearchTest, OmpThreadBudgetNeverExceedsLimit) {
     // Keep this workload small to avoid long-running BE UT under ASAN.
     constexpr int kNumVectors = 500;
 
-    const auto old_omp_threads_limit = config::omp_threads_limit;
-    config::omp_threads_limit = 1;
-    Defer reset_omp_threads_limit(
-            [&old_omp_threads_limit]() { config::omp_threads_limit = old_omp_threads_limit; });
+    test::set_config(config::omp_threads_limit, 1);
 
     auto* budget_metric = DorisMetrics::instance()->ann_index_build_index_threads;
     std::atomic<bool> start {false};
@@ -318,27 +620,25 @@ class AnnOmpThreadBudgetTest : public VectorSearchTest {
 public:
     void SetUp() override {
         VectorSearchTest::SetUp();
-        _old_limit = config::omp_threads_limit;
-        _old_threads_per_task = config::ann_index_build_threads_per_task;
         _old_num_cores = CpuInfo::num_cores_;
         _old_omp_threads = omp_get_max_threads();
     }
 
     void TearDown() override {
         EXPECT_EQ(DorisMetrics::instance()->ann_index_build_index_threads->value(), 0);
-        config::omp_threads_limit = _old_limit;
-        config::ann_index_build_threads_per_task = _old_threads_per_task;
         CpuInfo::num_cores_ = _old_num_cores;
         omp_set_num_threads(_old_omp_threads);
         VectorSearchTest::TearDown();
     }
 
 private:
-    int _old_limit = 0;
-    int _old_threads_per_task = 0;
     int _old_num_cores = 0;
     int _old_omp_threads = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnOmpThreadBudgetTest) {
+    doris::declare_vector_search_test_config();
+}
 
 } // namespace
 
@@ -347,6 +647,9 @@ TEST_F(AnnOmpThreadBudgetTest, ConfigurationRejectsInvalidReservations) {
     EXPECT_FALSE(field.valmutable);
     const auto& validate = config::RegisterConfValidator::_s_field_validator->at(
             "ann_index_build_threads_per_task");
+    // The test feeds the validator values it rejects, which only a direct write gets into the
+    // field; test::set_config() would refuse them.
+    test::expect_config_change(config::ann_index_build_threads_per_task);
     for (int value : {-2, 0}) {
         config::ann_index_build_threads_per_task = value;
         EXPECT_FALSE(validate()) << value;
@@ -373,8 +676,8 @@ TEST_F(AnnOmpThreadBudgetTest, FixedAndAutomaticReservations) {
     for (const auto& test : cases) {
         SCOPED_TRACE(testing::Message()
                      << "total=" << test.total << ", per_task=" << test.per_task);
-        config::omp_threads_limit = test.total;
-        config::ann_index_build_threads_per_task = test.per_task;
+        test::set_config(config::omp_threads_limit, test.total);
+        test::set_config(config::ann_index_build_threads_per_task, test.per_task);
         FaissVectorIndex index;
         auto mock = std::make_unique<testing::StrictMock<MockFaissBuildIndex>>();
         auto check_budget = [&](faiss::idx_t, const float*) {
@@ -393,8 +696,8 @@ TEST_F(AnnOmpThreadBudgetTest, FixedAndAutomaticReservations) {
 }
 
 TEST_F(AnnOmpThreadBudgetTest, AutomaticReservationsKeepFirstCpuSnapshot) {
-    config::omp_threads_limit = -1;
-    config::ann_index_build_threads_per_task = -1;
+    test::set_config(config::omp_threads_limit, -1);
+    test::set_config(config::ann_index_build_threads_per_task, -1);
     const int expected_threads = CpuInfo::num_cores() < 32 ? 1 : 4;
     const int expected_limit = std::max(1, CpuInfo::num_cores() * 4 / 5);
     float value = 0;
@@ -415,21 +718,21 @@ TEST_F(AnnOmpThreadBudgetTest, AutomaticReservationsKeepFirstCpuSnapshot) {
     // Also request the whole budget to verify that auto total sizing uses the same snapshot.
     for (int cores : {1, 64}) {
         CpuInfo::num_cores_ = cores;
-        config::ann_index_build_threads_per_task = -1;
+        test::set_config(config::ann_index_build_threads_per_task, -1);
         EXPECT_TRUE(index.train(0, &value).ok());
-        config::ann_index_build_threads_per_task = std::numeric_limits<int>::max();
+        test::set_config(config::ann_index_build_threads_per_task, std::numeric_limits<int>::max());
         EXPECT_TRUE(index.add(0, &value).ok());
     }
 }
 
 TEST_F(AnnOmpThreadBudgetTest, ConcurrentCallsKeepFixedReservations) {
-    config::ann_index_build_threads_per_task = 4;
+    test::set_config(config::ann_index_build_threads_per_task, 4);
     float value = 0;
     auto* metric = DorisMetrics::instance()->ann_index_build_index_threads;
     // Two calls fit in 10 slots. With 7 slots, the second must wait rather than take 3.
     for (int total : {10, 7}) {
         SCOPED_TRACE(total);
-        config::omp_threads_limit = total;
+        test::set_config(config::omp_threads_limit, total);
         std::promise<void> first_entered;
         auto first_entered_future = first_entered.get_future();
         std::promise<void> release_first;
@@ -481,8 +784,8 @@ TEST_F(AnnOmpThreadBudgetTest, ConcurrentCallsKeepFixedReservations) {
 }
 
 TEST_F(AnnOmpThreadBudgetTest, FailedTrainingReleasesReservation) {
-    config::omp_threads_limit = 4;
-    config::ann_index_build_threads_per_task = 4;
+    test::set_config(config::omp_threads_limit, 4);
+    test::set_config(config::ann_index_build_threads_per_task, 4);
     float value = 0;
     FaissVectorIndex index;
     auto mock = std::make_unique<testing::StrictMock<MockFaissBuildIndex>>();
@@ -1016,7 +1319,9 @@ TEST_F(VectorSearchTest, RangeSearchAllRowsAsCandidates) {
                     << "Distance mismatch at rank " << i;
         }
 
+        // Complement the strict native L2 < radius search with L2 >= radius.
         doris_search_params.is_le_or_lt = false;
+        doris_search_params.include_boundary = true;
         doris_search_params.roaring = all_rows.get();
         for (size_t i = 0; i < num_vectors; ++i) {
             doris_search_params.roaring->add(i);
@@ -1125,7 +1430,9 @@ TEST_F(VectorSearchTest, RangeSearchWithSelector1) {
                     << "Distance mismatch at rank " << i;
         }
 
+        // Complement the strict native L2 < radius search with L2 >= radius.
         doris_search_params.is_le_or_lt = false;
+        doris_search_params.include_boundary = true;
         IndexSearchResult doris_search_result2;
         ASSERT_EQ(index1->range_search(query_vec.data(), radius, doris_search_params,
                                        doris_search_result2)
@@ -1621,8 +1928,7 @@ TEST_F(VectorSearchTest, InnerProductRangeSearchZeroAndNegativeRadius) {
 }
 
 TEST_F(VectorSearchTest, IVFOnDiskSaveLoadAndSearch) {
-    AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
 
     auto index1 = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;
@@ -1662,29 +1968,43 @@ TEST_F(VectorSearchTest, IVFOnDiskSaveLoadAndSearch) {
     ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, result).ok());
     EXPECT_GT(result.roaring->cardinality(), 0u);
     EXPECT_GT(result.ivf_on_disk_cache_miss_cnt, 0);
+    auto* page_cache = StoragePageCache::instance();
+    EXPECT_GT(page_cache->mem_tracker(DATA_PAGE)->consumption(), 0);
+    EXPECT_EQ(page_cache->mem_tracker(INDEX_PAGE)->consumption(), 0);
+
+    IndexSearchResult warm_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, warm_result).ok());
+    EXPECT_GT(warm_result.ivf_on_disk_cache_hit_cnt, 0);
+    EXPECT_EQ(warm_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*warm_result.roaring, *result.roaring);
+
+    // Clearing the shared data-page cache must evict IVF lists too.
+    page_cache->_data_page_cache->prune_all(true);
+    IndexSearchResult reloaded_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, reloaded_result).ok());
+    EXPECT_GT(reloaded_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*reloaded_result.roaring, *result.roaring);
+
+    // Even a warm page cache must be bypassed when storage page caching is disabled.
+    test::set_config(config::disable_storage_page_cache, true);
+    IndexSearchResult uncached_result;
+    ASSERT_TRUE(index2->ann_topn_search(query_vec.data(), 10, search_params, uncached_result).ok());
+    EXPECT_EQ(uncached_result.ivf_on_disk_cache_hit_cnt, 0);
+    EXPECT_EQ(uncached_result.ivf_on_disk_cache_miss_cnt, 0);
+    EXPECT_EQ(*uncached_result.roaring, *result.roaring);
+    for (size_t i = 0; i < result.roaring->cardinality(); ++i) {
+        EXPECT_FLOAT_EQ(warm_result.distances[i], result.distances[i]);
+        EXPECT_FLOAT_EQ(reloaded_result.distances[i], result.distances[i]);
+        EXPECT_FLOAT_EQ(uncached_result.distances[i], result.distances[i]);
+    }
 }
 
-// Searching WITHOUT a list cache has to read, not recurse.
-//
-// faiss documents RandomAccessReader::borrow()'s default as "allocates a buffer
-// and calls read_at()", and CachedRandomAccessReader::read_at() is implemented by
-// calling borrow(). Falling back to the base borrow() when
-// AnnIndexIVFListCache::instance() is null is therefore unbounded mutual
-// recursion. Every other IVF-on-disk test above installs the cache first, which
-// is exactly why nothing has ever hit it.
-//
-// exec_env_init installs the cache unconditionally at BE startup, so a running BE
-// does not reach this today. It is a trap for any unit test that does not know to
-// install one -- it does not fail, it never returns -- and for any change that
-// makes the cache optional.
-//
-// The search runs on a worker with a deadline because before the fix it does not
-// return at all: called inline it would hang the whole suite instead of failing
-// this one case. Everything the worker touches is shared-owned so a hung thread
-// cannot outlive its arguments.
-TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
-    ASSERT_EQ(AnnIndexIVFListCache::instance(), nullptr)
-            << "this case is about the no-cache path, but something installed a cache";
+// With no page cache, borrow() must read directly: the base borrow() calls read_at(),
+// which calls borrow() again. Keep a deadline so that recursion cannot hang the suite.
+TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutPageCacheStillReads) {
+    auto* previous_cache = StoragePageCache::instance();
+    ExecEnv::GetInstance()->set_storage_page_cache(nullptr);
+    Defer restore_cache([&] { ExecEnv::GetInstance()->set_storage_page_cache(previous_cache); });
 
     auto builder = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;
@@ -1709,7 +2029,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
 
     auto index = std::make_shared<FaissVectorIndex>();
     index->set_type(AnnIndexType::IVF_ON_DISK);
-    index->set_ivfdata_cache_key_prefix("ut_no_list_cache");
+    index->set_ivfdata_cache_key_prefix("ut_no_page_cache");
     ASSERT_TRUE(vector_search_utils::load_from_directory(index.get(), dir).ok());
 
     auto query_vec = std::make_shared<std::vector<float>>(
@@ -1732,7 +2052,7 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
     const bool returned = ready.wait_for(std::chrono::seconds(60)) == std::future_status::ready;
     if (!returned) {
         worker.detach();
-        FAIL() << "the search never returned: borrow() recurses when there is no list cache";
+        FAIL() << "the search never returned: borrow() recurses when there is no page cache";
     }
     worker.join();
     ASSERT_TRUE(ready.get().ok());
@@ -1743,10 +2063,9 @@ TEST_F(VectorSearchTest, IVFOnDiskSearchWithoutTheListCacheStillReads) {
 // CachedRandomAccessReader with its _io_mutex).  On the first round
 // (cold cache) threads contend on the same _io_mutex; the first thread
 // through loads from "disk" while the rest hit the double-check cache
-// lookup path (lines 372-375 in faiss_ann_index.cpp).
+// lookup path.
 TEST_F(VectorSearchTest, IVFOnDiskConcurrentSearchStampedeProtection) {
-    AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    Defer destroy_cache([] { AnnIndexIVFListCache::destroy_global_cache(); });
+    ScopedStoragePageCache cache(64 * 1024 * 1024);
 
     auto index_builder = std::make_unique<FaissVectorIndex>();
     FaissBuildParameter params;

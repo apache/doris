@@ -141,6 +141,9 @@ void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t colum
     meta->set_result_is_nullable(column.get_result_is_nullable());
     meta->set_function_name(column.get_aggregation_name());
     meta->set_be_exec_version(column.get_be_exec_version());
+    if (column.get_agg_state_result_type()) {
+        column.get_agg_state_result_type()->to_protobuf(meta->mutable_agg_state_result_type());
+    }
 }
 
 Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
@@ -287,6 +290,7 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
 
     opts.rowset_ctx = _opts.rowset_ctx;
     opts.file_writer = _file_writer;
+    opts.inline_index_bytes = &_inline_index_bytes;
     opts.compression_type = _opts.compression_type;
     opts.footer = &_footer;
     if (_opts.rowset_ctx != nullptr) {
@@ -768,6 +772,10 @@ Status VerticalSegmentWriter::finalize_columns(uint64_t* index_size) {
         }
     }
     uint64_t file_index_end = _file_writer->bytes_appended();
+    // Readers fetch inline VARIANT indexes through their page pointers. Preloading them would
+    // fetch whole cache blocks, including data pages between nearby indexes in wide segments.
+    *index_size += _inline_index_bytes;
+    _inline_index_bytes = 0;
     _index_file_cache_info.add_index_range(index_start, file_index_end - index_start);
     // reset all column writers
     clear();

@@ -188,8 +188,11 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
     """
     sql """switch ${catalogName}"""
     sql """use ${dbName}"""
+    def originalRustWriter = sql "SELECT @@enable_paimon_rust_writer"
 
     try {
+        // Spill and oversized-record failures below exercise the Java sort buffer.
+        sql "SET enable_paimon_rust_writer=false"
         def assertTableEquals = { String tableName, String orderBy ->
             def sparkRows = spark_paimon """SELECT * FROM paimon.${dbName}.${tableName} ${orderBy}"""
             def dorisRows = sql """SELECT * FROM ${tableName} ${orderBy}"""
@@ -571,6 +574,7 @@ suite("test_paimon_write_transaction", "p0,external,paimon") {
         order_qt_txn_multi """SELECT id, name, score FROM t_multi ORDER BY id"""
         assertTableEquals("t_multi", "ORDER BY id")
     } finally {
+        sql "SET enable_paimon_rust_writer=${originalRustWriter[0][0]}"
         sql """drop catalog if exists ${catalogName}"""
     }
 }

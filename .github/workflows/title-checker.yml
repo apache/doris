@@ -29,7 +29,7 @@ permissions:
 jobs:
   PR-title-checker:
     name: "PR title checker"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Check Title
         env:

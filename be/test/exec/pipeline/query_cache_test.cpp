@@ -51,6 +51,7 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "testutil/column_helper.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -704,10 +705,10 @@ TEST_F(QueryCacheTest, runtime_decision_stale_incremental_cloud_mode) {
 
     // Incremental merge only supports local storage for now.
     std::string saved_deploy_mode = config::deploy_mode;
-    config::deploy_mode = "cloud";
+    test::set_config(config::deploy_mode, "cloud");
     QueryCacheRuntime runtime(cache_param, cache.get());
     auto decision = runtime.get_or_make_decision(scan_ranges);
-    config::deploy_mode = saved_deploy_mode;
+    test::set_config(config::deploy_mode, saved_deploy_mode);
 
     EXPECT_EQ(decision->mode, QueryCacheInstanceDecision::Mode::MISS);
     EXPECT_TRUE(decision->key_valid);
@@ -1129,12 +1130,12 @@ TEST_F(QueryCacheIncrementalTest, fallback_on_capture_error) {
     // The storage debug point simulates such a failure, e.g. a rowset object
     // missing for a found path.
     create_tablet(TKeysType::DUP_KEYS, false, {{0, 50}, {51, 100}});
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params("Tablet::capture_consistent_versions.inject_failure",
                                              {{"tablet_id", "-2"}});
     auto decision = make_stale_decision();
     DebugPoints::instance()->remove("Tablet::capture_consistent_versions.inject_failure");
-    config::enable_debug_points = false;
+    test::set_config(config::enable_debug_points, false);
     EXPECT_EQ(decision->mode, QueryCacheInstanceDecision::Mode::MISS);
     EXPECT_TRUE(decision->key_valid);
     EXPECT_EQ(decision->incremental_fallback_reason, "delta versions not capturable");

@@ -101,6 +101,8 @@ ResultSinkOperatorX::ResultSinkOperatorX(int operator_id, int node_id,
                              : sink.type),
           _enable_arrow_type_metadata(sink.__isset.enable_arrow_type_metadata &&
                                       sink.enable_arrow_type_metadata),
+          _arrow_flight_sql_map_as_list(sink.__isset.arrow_flight_sql_map_as_list &&
+                                        sink.arrow_flight_sql_map_as_list),
           _result_sink_buffer_size_rows(_sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL
                                                 ? config::arrow_flight_result_sink_buffer_size_rows
                                                 : RESULT_SINK_BUFFER_SIZE),
@@ -120,11 +122,11 @@ Status ResultSinkOperatorX::prepare(RuntimeState* state) {
     if (_sink_type == TResultSinkType::ARROW_FLIGHT_PROTOCOL) {
         // Capability negotiation selects one immutable policy for schema fetches and batches.
         if (_enable_arrow_type_metadata) {
-            _arrow_schema_convertor =
-                    std::make_shared<ArrowFlightSchemaConvertor>(state->timezone());
+            _arrow_schema_convertor = std::make_shared<ArrowFlightSchemaConvertor>(
+                    state->timezone(), _arrow_flight_sql_map_as_list);
         } else {
-            _arrow_schema_convertor =
-                    std::make_shared<LegacyArrowFlightSchemaConvertor>(state->timezone());
+            _arrow_schema_convertor = std::make_shared<LegacyArrowFlightSchemaConvertor>(
+                    state->timezone(), _arrow_flight_sql_map_as_list);
         }
     }
 

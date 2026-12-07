@@ -138,8 +138,8 @@ def main():
                     help="per-TU timeout in seconds (counts as failure)")
     ap.add_argument("--include-tests", action="store_true",
                     help="also sweep be/test TUs (point --build-dir at a "
-                         "-DMAKE_TEST=ON tree; be/test builds without a PCH, "
-                         "so the UT line always compiles natural closures)")
+                         "-DMAKE_TEST=ON tree; use --no-pch to check natural "
+                         "include closures with a test PCH enabled)")
     args = ap.parse_args()
 
     src_prefix = os.path.join(REPO_ROOT, "be", "src") + os.sep
