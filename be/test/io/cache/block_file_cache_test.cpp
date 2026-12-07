@@ -91,7 +91,8 @@ io::BlockFileCache* create_cached_remote_reader_test_cache(const fs::path& cache
     CHECK(st.ok()) << st;
     auto* cache = FileCacheFactory::instance()->_path_to_cache[cache_base_path];
     CHECK(cache != nullptr) << cache_base_path;
-    wait_until_cache_ready(*cache);
+    const auto ready = wait_until_cache_ready(*cache);
+    CHECK(ready) << ready.message();
     return cache;
 }
 
@@ -278,7 +279,7 @@ public:
         fs::create_directories(_path);
         auto status = _factory->create_file_cache(_path, settings);
         ASSERT_TRUE(status.ok()) << status;
-        wait_until_cache_ready(*cache());
+        ASSERT_TRUE(wait_until_cache_ready(*cache()));
     }
 
     BlockFileCache* cache() const { return _factory->get_caches().front().get(); }
@@ -287,6 +288,28 @@ private:
     std::string _path;
     FileCacheFactory* _previous_factory;
     std::unique_ptr<FileCacheFactory> _factory = std::make_unique<FileCacheFactory>();
+};
+
+class ScopedFileCacheDiskCapacity {
+public:
+    ScopedFileCacheDiskCapacity(const fs::path& parent, size_t capacity) {
+        auto* sp = SyncPoint::get_instance();
+        sp->set_call_back(
+                "FileCacheFactory::disk_capacity",
+                [parent, capacity](auto&& args) {
+                    const auto& path = *try_any_cast<const std::string*>(args[0]);
+                    if (fs::path(path).parent_path() == parent) {
+                        *try_any_cast<size_t*>(args[1]) = capacity;
+                    }
+                },
+                &_disk_stats);
+        sp->enable_processing();
+    }
+
+    ~ScopedFileCacheDiskCapacity() { SyncPoint::get_instance()->disable_processing(); }
+
+private:
+    SyncPoint::CallbackGuard _disk_stats;
 };
 
 } // namespace
@@ -484,7 +507,7 @@ TEST_F(BlockFileCacheTest, get_downloaded_blocks_if_fully_covered_is_read_only) 
 
     io::BlockFileCache mgr(local_cache_path, cached_remote_reader_cache_settings());
     ASSERT_TRUE(mgr.initialize().ok());
-    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
+    ASSERT_TRUE(wait_until_cache_ready(mgr));
 
     ReadStatistics read_stats;
     io::CacheContext context;
@@ -682,7 +705,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_admission)
     ASSERT_TRUE(mgr.initialize().ok());
     // Let the loader see an empty cache before writing blocks. A nonempty cache without a
     // version file can make the loader walk the host filesystem to estimate its file count.
-    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
+    ASSERT_TRUE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 5;
@@ -725,7 +748,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_is_query_w
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
-    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
+    ASSERT_TRUE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 15;
@@ -782,7 +805,7 @@ TEST_F(BlockFileCacheTest, get_or_set_remote_scan_cache_write_limiter_segment_me
 
     io::BlockFileCache mgr(local_cache_path, remote_only_on_miss_test_settings());
     ASSERT_TRUE(mgr.initialize().ok());
-    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
+    ASSERT_TRUE(wait_until_cache_ready(mgr));
 
     TUniqueId query_id;
     query_id.hi = 25;
@@ -2911,8 +2934,7 @@ TEST_F(BlockFileCacheTest, run_in_resource_limit_mode) {
     }
 }
 
-#if 0 // load from meta store won't trigger this test
-TEST_F(BlockFileCacheTest, fix_tmp_file) {
+static void check_async_load(bool disk_resource_limited) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -2936,81 +2958,24 @@ TEST_F(BlockFileCacheTest, fix_tmp_file) {
     context.cache_type = other_context.cache_type = io::FileCacheType::NORMAL;
     context.query_id = query_id;
     auto key = io::BlockFileCache::hash("key1");
-    std::atomic_bool flag1 {false}, flag2 {false};
-    SyncPoint::CallbackGuard guard1;
-    sp->set_call_back(
-            "BlockFileCache::TmpFile1",
-            [&](auto&&) {
-                while (!flag1) {
-                }
-            },
-            &guard1);
-    SyncPoint::CallbackGuard guard2;
-    sp->set_call_back(
-            "BlockFileCache::TmpFile2", [&](auto&&) { flag2 = true; }, &guard2);
-    io::BlockFileCache cache(cache_base_path, settings);
-    ASSERT_TRUE(cache.initialize());
-    auto holder = cache.get_or_set(key, 100, 1, context); /// Add range [9, 9]
-    auto blocks = fromHolder(holder);
-    ASSERT_EQ(blocks.size(), 1);
-    assert_range(1, blocks[0], io::FileBlock::Range(100, 100), io::FileBlock::State::EMPTY);
-    ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
-    assert_range(2, blocks[0], io::FileBlock::Range(100, 100), io::FileBlock::State::DOWNLOADING);
-    auto key_str = key.to_string();
-    auto subdir = fs::path(cache_base_path) / key_str.substr(0, 3) /
-                  (key_str + "_" + std::to_string(blocks[0]->expiration_time()));
-    ASSERT_TRUE(fs::exists(subdir));
-    size_t size = blocks[0]->range().size();
-    std::string data(size, '0');
-    Slice result(data.data(), size);
-    ASSERT_TRUE(blocks[0]->append(result));
-    flag1 = true;
-    while (!flag2) {
-    }
-    ASSERT_TRUE(blocks[0]->finalize());
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-}
-#endif
-
-TEST_F(BlockFileCacheTest, test_async_load) {
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-    test_file_cache(io::FileCacheType::NORMAL);
-    auto sp = SyncPoint::get_instance();
-    sp->enable_processing();
-    TUniqueId query_id;
-    query_id.hi = 1;
-    query_id.lo = 1;
-    io::FileCacheSettings settings;
-    settings.query_queue_size = 30;
-    settings.query_queue_elements = 5;
-    settings.capacity = 30;
-    settings.max_file_block_size = 30;
-    settings.max_query_cache_size = 30;
-    io::CacheContext context, other_context;
-    ReadStatistics rstats;
-    context.stats = &rstats;
-    other_context.stats = &rstats;
-    context.cache_type = other_context.cache_type = io::FileCacheType::NORMAL;
-    context.query_id = query_id;
-    auto key = io::BlockFileCache::hash("key1");
-    std::atomic_bool flag1 {false};
+    CountDownLatch loaded(1);
+    CountDownLatch resume(1);
     SyncPoint::CallbackGuard guard1;
     sp->set_call_back(
             "BlockFileCache::TmpFile2",
             [&](auto&&) {
-                while (!flag1) {
-                }
+                loaded.count_down();
+                resume.wait();
             },
             &guard1);
+    Defer disable {[sp] { sp->disable_processing(); }};
     io::BlockFileCache cache(cache_base_path, settings);
+    Defer release {[&] { resume.count_down(); }};
     ASSERT_TRUE(cache.initialize());
-    std::this_thread::sleep_for(std::chrono::milliseconds(10)); // wait to load disk
-    auto holder = cache.get_or_set(key, 100, 1, context);       /// Add range [9, 9]
+    ASSERT_TRUE(loaded.wait_for(std::chrono::seconds(10)));
+    ASSERT_FALSE(cache.get_async_open_success());
+    cache._disk_resource_limit_mode = disk_resource_limited;
+    auto holder = cache.get_or_set(key, 100, 1, context);
     auto blocks = fromHolder(holder);
     ASSERT_EQ(blocks.size(), 1);
     assert_range(1, blocks[0], io::FileBlock::Range(100, 100), io::FileBlock::State::EMPTY);
@@ -3025,82 +2990,20 @@ TEST_F(BlockFileCacheTest, test_async_load) {
     Slice result(data.data(), size);
     ASSERT_TRUE(blocks[0]->append(result));
     ASSERT_TRUE(blocks[0]->finalize());
-    flag1 = true;
-    for (int i = 0; i < 100; i++) {
-        if (cache.get_async_open_success()) {
-            break;
-        };
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    EXPECT_EQ(cache.get_file_blocks_num(io::FileCacheType::NORMAL), 10);
+    resume.count_down();
+    ASSERT_TRUE(wait_until_cache_ready(cache));
+    EXPECT_EQ(cache.get_file_blocks_num(io::FileCacheType::NORMAL), disk_resource_limited ? 9 : 10);
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
+}
+
+TEST_F(BlockFileCacheTest, test_async_load) {
+    ASSERT_NO_FATAL_FAILURE(check_async_load(false));
 }
 
 TEST_F(BlockFileCacheTest, test_async_load_with_limit) {
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-    test_file_cache(io::FileCacheType::NORMAL);
-    auto sp = SyncPoint::get_instance();
-    sp->enable_processing();
-    TUniqueId query_id;
-    query_id.hi = 1;
-    query_id.lo = 1;
-    io::FileCacheSettings settings;
-    settings.query_queue_size = 30;
-    settings.query_queue_elements = 5;
-    settings.capacity = 30;
-    settings.max_file_block_size = 30;
-    settings.max_query_cache_size = 30;
-    io::CacheContext context, other_context;
-    ReadStatistics rstats;
-    context.stats = &rstats;
-    other_context.stats = &rstats;
-    context.cache_type = other_context.cache_type = io::FileCacheType::NORMAL;
-    context.query_id = query_id;
-    auto key = io::BlockFileCache::hash("key1");
-    std::atomic_bool flag1 {false};
-    SyncPoint::CallbackGuard guard1;
-    sp->set_call_back(
-            "BlockFileCache::TmpFile2",
-            [&](auto&&) {
-                while (!flag1) {
-                }
-            },
-            &guard1);
-    io::BlockFileCache cache(cache_base_path, settings);
-    ASSERT_TRUE(cache.initialize());
-    std::this_thread::sleep_for(std::chrono::milliseconds(10)); // wait to load disk
-    cache._disk_resource_limit_mode = true;
-    auto holder = cache.get_or_set(key, 100, 1, context); /// Add range [9, 9]
-    auto blocks = fromHolder(holder);
-    ASSERT_EQ(blocks.size(), 1);
-    assert_range(1, blocks[0], io::FileBlock::Range(100, 100), io::FileBlock::State::EMPTY);
-    ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
-    assert_range(2, blocks[0], io::FileBlock::Range(100, 100), io::FileBlock::State::DOWNLOADING);
-    auto key_str = key.to_string();
-    auto subdir = fs::path(cache_base_path) / key_str.substr(0, 3) /
-                  (key_str + "_" + std::to_string(blocks[0]->expiration_time()));
-    ASSERT_TRUE(fs::exists(subdir));
-    size_t size = blocks[0]->range().size();
-    std::string data(size, '0');
-    Slice result(data.data(), size);
-    ASSERT_TRUE(blocks[0]->append(result));
-    ASSERT_TRUE(blocks[0]->finalize());
-    flag1 = true;
-    for (int i = 0; i < 100; i++) {
-        if (cache.get_async_open_success()) {
-            break;
-        };
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    EXPECT_EQ(cache.get_file_blocks_num(io::FileCacheType::NORMAL), 9);
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
+    ASSERT_NO_FATAL_FAILURE(check_async_load(true));
 }
 
 TEST_F(BlockFileCacheTest, ttl_normal) {
@@ -3696,7 +3599,7 @@ TEST_F(BlockFileCacheTest, clear_file_cache_sync_removes_releasable_blocks_synch
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -3793,7 +3696,7 @@ TEST_F(BlockFileCacheTest, remove_downloading_block_forgets_its_queue_iterator) 
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -3877,7 +3780,7 @@ TEST_F(BlockFileCacheTest, change_cache_type_keeps_removed_downloading_block_out
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -3964,7 +3867,7 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_reclaims_stranded_busy_blocks
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -4071,7 +3974,7 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_honours_batch_limit) {
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -4129,7 +4032,7 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_ignores_block_recreated_at_sa
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -4206,7 +4109,7 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_reclaims_empty_blocks) {
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -4264,7 +4167,7 @@ TEST_F(BlockFileCacheTest, recycle_deleting_blocks_reclaims_block_removed_while_
 
     io::BlockFileCache cache(my_cache_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -4345,7 +4248,7 @@ TEST_F(BlockFileCacheTest, clear_file_cache_sync_factory_rejects_concurrent_sync
     ASSERT_TRUE(factory->create_file_cache(my_cache_path, settings).ok());
     auto* cache = factory->get_by_path(my_cache_path);
     ASSERT_NE(cache, nullptr);
-    wait_until_cache_ready(*cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
 
     io::CacheContext context;
     context.cache_type = io::FileCacheType::NORMAL;
@@ -4486,7 +4389,7 @@ TEST_F(BlockFileCacheTest, test_evict_metrics_only_count_downloaded_blocks) {
     settings.max_query_cache_size = 30;
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     ReadStatistics rstats;
@@ -4569,7 +4472,7 @@ TEST_F(BlockFileCacheTest, late_holder_remove_skips_missing_cache_cell) {
 
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     ReadStatistics rstats;
@@ -4640,7 +4543,7 @@ TEST_F(BlockFileCacheTest, late_holder_remove_skips_replaced_cache_cell) {
 
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     ReadStatistics rstats;
@@ -4812,6 +4715,33 @@ TEST_F(BlockFileCacheTest, test_factory_1) {
     FileCacheFactory::instance()->_capacity = 0;
 }
 
+TEST_F(BlockFileCacheTest, factory_clamps_create_and_reset_to_disk_capacity) {
+    constexpr size_t disk_capacity = 4_mb;
+    const auto parent = caches_dir / "factory_capacity_limits";
+    fs::remove_all(parent);
+    Defer cleanup {[&] { fs::remove_all(parent); }};
+    ScopedFileCacheDiskCapacity disk_stats(parent, disk_capacity);
+    FileCacheFactory factory;
+    for (size_t requested : {0_mb, 2_mb, 4_mb, 8_mb}) {
+        SCOPED_TRACE(requested);
+        const auto path = (parent / std::to_string(requested)).string();
+        auto settings = get_file_cache_settings(2_mb, 0);
+        settings.capacity = requested;
+        auto status = factory.create_file_cache(path, settings);
+        ASSERT_TRUE(status.ok()) << status;
+        auto* cache = factory.get_by_path(path);
+        ASSERT_NE(nullptr, cache);
+        ASSERT_TRUE(wait_until_cache_ready(*cache));
+        EXPECT_EQ(requested == 2_mb ? 2_mb : disk_capacity, cache->capacity());
+        for (size_t reset : {0_mb, 2_mb, 4_mb, 8_mb}) {
+            SCOPED_TRACE(reset);
+            const auto detail = factory.reset_capacity(path, reset);
+            EXPECT_EQ(reset == 2_mb ? 2_mb : disk_capacity, cache->capacity()) << detail;
+        }
+    }
+    EXPECT_EQ(4 * disk_capacity, factory.get_capacity());
+}
+
 TEST_F(BlockFileCacheTest, create_file_caches_preserves_config_order) {
     reset_file_cache_factory_for_test();
     std::string cache_path2 = caches_dir / "cache2" / "";
@@ -4869,7 +4799,7 @@ TEST_F(BlockFileCacheTest, create_file_caches_preserves_config_order) {
     EXPECT_EQ(FileCacheFactory::instance()->get_capacity(), 360);
 
     for (const auto& cache : caches) {
-        wait_until_cache_ready(*cache);
+        ASSERT_TRUE(wait_until_cache_ready(*cache));
     }
 
     for (int i = 0; i < 64; ++i) {
@@ -4920,7 +4850,7 @@ TEST_F(BlockFileCacheTest, create_file_caches_rejects_a_factory_left_without_any
     EXPECT_EQ(skipped, std::vector<std::string> {broken_path});
     ASSERT_EQ(FileCacheFactory::instance()->get_cache_instance_size(), 1);
     EXPECT_EQ(FileCacheFactory::instance()->get_caches()[0]->get_base_path(), usable_path);
-    wait_until_cache_ready(*FileCacheFactory::instance()->get_caches()[0]);
+    ASSERT_TRUE(wait_until_cache_ready(*FileCacheFactory::instance()->get_caches()[0]));
 }
 
 TEST_F(BlockFileCacheTest, test_factory_2) {
@@ -4962,9 +4892,13 @@ TEST_F(BlockFileCacheTest, test_factory_2) {
 }
 
 TEST_F(BlockFileCacheTest, test_factory_3) {
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
+    constexpr size_t disk_capacity = 4_mb;
+    const auto parent = caches_dir / "factory_large_capacity";
+    const auto path = (parent / "cache").string();
+    fs::remove_all(parent);
+    Defer cleanup {[&] { fs::remove_all(parent); }};
+    ScopedFileCacheDiskCapacity disk_stats(parent, disk_capacity);
+    FileCacheFactory factory;
     io::FileCacheSettings settings;
     settings.query_queue_size = INT64_MAX;
     settings.query_queue_elements = 100000000;
@@ -4975,24 +4909,12 @@ TEST_F(BlockFileCacheTest, test_factory_3) {
     settings.capacity = INT64_MAX;
     settings.max_file_block_size = 30;
     settings.max_query_cache_size = 30;
-    ASSERT_TRUE(FileCacheFactory::instance()->create_file_cache(cache_base_path, settings).ok());
-    auto key = io::BlockFileCache::hash("key1");
-    auto cache = FileCacheFactory::instance()->get_by_path(key);
-    int i = 0;
-    while (i++ < 1000) {
-        if (cache->get_async_open_success()) {
-            break;
-        };
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_LT(i, 1000);
-    EXPECT_LT(cache->capacity(), INT64_MAX);
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    FileCacheFactory::instance()->_caches.clear();
-    FileCacheFactory::instance()->_path_to_cache.clear();
-    FileCacheFactory::instance()->_capacity = 0;
+    const auto status = factory.create_file_cache(path, settings);
+    ASSERT_TRUE(status.ok()) << status;
+    auto* cache = factory.get_by_path(path);
+    ASSERT_NE(nullptr, cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
+    EXPECT_EQ(disk_capacity, cache->capacity());
 }
 
 TEST_F(BlockFileCacheTest, test_hash_key) {
@@ -6132,88 +6054,63 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_init) {
 }
 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_concurrent) {
-    std::string cache_base_path = caches_dir / "cached_remote_file_reader_concurrent" / "";
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-    TUniqueId query_id;
-    query_id.hi = 1;
-    query_id.lo = 1;
-    io::FileCacheSettings settings;
-    settings.query_queue_size = 6291456;
-    settings.query_queue_elements = 6;
-    settings.index_queue_size = 1048576;
-    settings.index_queue_elements = 1;
-    settings.disposable_queue_size = 1048576;
-    settings.disposable_queue_elements = 1;
-    settings.capacity = 8388608;
-    settings.max_file_block_size = 1048576;
-    settings.max_query_cache_size = 0;
-    io::CacheContext context;
-    ReadStatistics rstats;
-    context.stats = &rstats;
-    context.query_id = query_id;
-    ASSERT_TRUE(FileCacheFactory::instance()->create_file_cache(cache_base_path, settings).ok());
-    auto cache = FileCacheFactory::instance()->_path_to_cache[cache_base_path];
-    for (int i = 0; i < 100; i++) {
-        if (cache->get_async_open_success()) {
-            break;
-        };
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    const auto path = caches_dir / "cached_remote_file_reader_concurrent";
+    ScopedCachedRemoteReaderCache cache_scope(path.string());
+    ASSERT_NO_FATAL_FAILURE(cache_scope.open());
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader));
     io::FileReaderOptions opts;
-    opts.cache_type = io::cache_type_from_string("file_block_cache");
+    opts.cache_type = io::FileCachePolicy::FILE_BLOCK_CACHE;
     opts.is_doris_table = true;
-    bool flag1 = false;
     opts.tablet_id = 10086;
-    auto reader = std::make_shared<CachedRemoteFileReader>(local_reader, opts);
-    auto sp = SyncPoint::get_instance();
+    CachedRemoteFileReader reader(local_reader, opts);
+
+    CountDownLatch downloader_entered(1);
+    CountDownLatch waiter_entered(1);
+    CountDownLatch resume_downloader(1);
+    auto* sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard downloading;
+    SyncPoint::CallbackGuard empty;
+    sp->set_call_back(
+            "CachedRemoteFileReader::DOWNLOADING",
+            [&](auto&&) {
+                waiter_entered.count_down();
+                resume_downloader.count_down();
+            },
+            &downloading);
+    sp->set_call_back(
+            "CachedRemoteFileReader::EMPTY",
+            [&](auto&&) {
+                downloader_entered.count_down();
+                resume_downloader.wait();
+            },
+            &empty);
     sp->enable_processing();
-    Defer defer {[sp] {
-        sp->clear_call_back("CachedRemoteFileReader::DOWNLOADING");
-        sp->clear_call_back("CachedRemoteFileReader::EMPTY");
-    }};
-    sp->set_call_back("CachedRemoteFileReader::DOWNLOADING", [&](auto&&) { flag1 = true; });
-    sp->set_call_back("CachedRemoteFileReader::EMPTY", [&](auto&&) {
-        while (!flag1) {
-        }
-    });
-    std::thread thread([&]() {
-        SCOPED_INIT_THREAD_CONTEXT();
-        std::string buffer;
-        buffer.resize(64_kb);
+    Defer disable {[sp] { sp->disable_processing(); }};
+
+    auto read_and_check = [&] {
+        std::string buffer(64_kb, '\0');
         IOContext io_ctx;
         FileCacheStatistics stats;
         io_ctx.file_cache_stats = &stats;
-        size_t bytes_read {0};
-        ASSERT_TRUE(reader->read_at(100, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx)
-                            .ok());
+        size_t bytes_read = 0;
+        auto status =
+                reader.read_at(100, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(buffer.size(), bytes_read);
         EXPECT_EQ(std::string(64_kb, '0'), buffer);
+    };
+    std::jthread downloader([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        read_and_check();
     });
-    std::string buffer;
-    buffer.resize(64_kb);
-    IOContext io_ctx;
-    FileCacheStatistics stats;
-    io_ctx.file_cache_stats = &stats;
-    size_t bytes_read {0};
-    ASSERT_TRUE(
-            reader->read_at(100, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
-    EXPECT_EQ(std::string(64_kb, '0'), buffer);
-    if (thread.joinable()) {
-        thread.join();
-    }
-    EXPECT_TRUE(reader->close().ok());
-    EXPECT_TRUE(reader->closed());
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    FileCacheFactory::instance()->_caches.clear();
-    FileCacheFactory::instance()->_path_to_cache.clear();
-    FileCacheFactory::instance()->_capacity = 0;
+    Defer release {[&] { resume_downloader.count_down(); }};
+    ASSERT_TRUE(downloader_entered.wait_for(std::chrono::seconds(10)));
+    ASSERT_NO_FATAL_FAILURE(read_and_check());
+    EXPECT_EQ(0, waiter_entered.count());
+    downloader.join();
+    EXPECT_TRUE(reader.close().ok());
+    EXPECT_TRUE(reader.closed());
 }
 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_concurrent_2) {
@@ -6465,100 +6362,6 @@ TEST_F(BlockFileCacheTest, test_async_load_with_error_file_1) {
     }
 }
 
-TEST_F(BlockFileCacheTest, test_async_load_with_error_file_2) {
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-    test_file_cache(io::FileCacheType::INDEX);
-    auto sp = SyncPoint::get_instance();
-    Defer defer {[sp] { sp->clear_all_call_backs(); }};
-    sp->enable_processing();
-    io::FileCacheSettings settings;
-    settings.index_queue_size = 30;
-    settings.index_queue_elements = 5;
-    settings.capacity = 30;
-    settings.max_file_block_size = 30;
-    settings.max_query_cache_size = 30;
-    io::CacheContext context;
-    ReadStatistics rstats;
-    context.stats = &rstats;
-    context.cache_type = io::FileCacheType::INDEX;
-    auto key = io::BlockFileCache::hash("key1");
-    io::BlockFileCache cache(cache_base_path, settings);
-    ASSERT_TRUE(cache.initialize());
-    std::string dir;
-    if (auto storage = dynamic_cast<FSFileCacheStorage*>(cache._storage.get());
-        storage != nullptr) {
-        dir = storage->get_path_in_local_cache_v2(key, 0);
-    }
-    std::atomic_bool flag1 = false;
-    std::atomic_bool flag2 = false;
-    SyncPoint::CallbackGuard guard1;
-    sp->set_call_back(
-            "BlockFileCache::TmpFile1",
-            [&](auto&&) {
-                FileWriterPtr writer;
-                ASSERT_TRUE(global_local_filesystem()->create_file(dir / "error", &writer).ok());
-                ASSERT_TRUE(writer->append(Slice("111", 3)).ok());
-                ASSERT_TRUE(writer->close().ok());
-
-                ASSERT_TRUE(
-                        global_local_filesystem()->create_file(dir / "10086_tmp", &writer).ok());
-                ASSERT_TRUE(writer->append(Slice("111", 3)).ok());
-                ASSERT_TRUE(writer->close().ok());
-
-                ASSERT_TRUE(
-                        global_local_filesystem()->create_file(dir / "20086_idx", &writer).ok());
-                ASSERT_TRUE(writer->close().ok());
-
-                ASSERT_TRUE(
-                        global_local_filesystem()->create_file(dir / "30086_idx", &writer).ok());
-                ASSERT_TRUE(writer->append(Slice("111", 3)).ok());
-                ASSERT_TRUE(writer->close().ok());
-                while (!flag1) {
-                }
-            },
-            &guard1);
-    SyncPoint::CallbackGuard guard2;
-    sp->set_call_back(
-            "BlockFileCache::TmpFile2", [&](auto&&) { flag2 = true; }, &guard2);
-    sp->set_call_back("BlockFileCache::REMOVE_FILE", [&](auto&& args) {
-        if (*try_any_cast<std::string*>(args[0]) == "30086_idx") {
-            static_cast<void>(global_local_filesystem()->delete_file(dir / "30086_idx"));
-        }
-    });
-    io::BlockFileCache cache(cache_base_path, settings);
-    ASSERT_TRUE(cache.initialize());
-    auto holder = cache.get_or_set(key, 100, 1, context); /// Add range [9, 9]
-    auto blocks = fromHolder(holder);
-    ASSERT_EQ(blocks.size(), 1);
-    assert_range(1, blocks[0], io::FileBlock::Range(100, 100), io::FileBlock::State::EMPTY);
-    ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
-    assert_range(2, blocks[0], io::FileBlock::Range(100, 100), io::FileBlock::State::DOWNLOADING);
-    auto subdir = fs::path(cache_base_path) / key_str.substr(0, 3) /
-                  (key_str + "_" + std::to_string(blocks[0]->expiration_time()));
-    ASSERT_TRUE(fs::exists(subdir));
-    size_t size = blocks[0]->range().size();
-    std::string data(size, '0');
-    Slice result(data.data(), size);
-    ASSERT_TRUE(blocks[0]->append(result));
-    ASSERT_TRUE(blocks[0]->finalize());
-    flag1 = true;
-    for (int i = 0; i < 100 && !flag2; i++) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(flag2);
-    for (int i = 0; i < 100; i++) {
-        if (cache.get_async_open_success()) {
-            break;
-        };
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-}
 #endif
 
 TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_1) {
@@ -9022,7 +8825,7 @@ TEST_F(BlockFileCacheTest, evict_in_advance_skip_warmup_blocks) {
 
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     cache._need_evict_cache_in_advance = true;
     test::set_config(config::enable_evict_file_cache_in_advance, true);
@@ -9257,7 +9060,7 @@ TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
         cache._recycle_keys.enqueue(key);
     }
     ASSERT_TRUE(cache.initialize());
-    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(cache));
+    ASSERT_TRUE(wait_until_cache_ready(cache));
     cache.check_need_evict_cache_in_advance();
     ASSERT_TRUE(cache._need_evict_cache_in_advance.load());
 
@@ -9320,113 +9123,74 @@ TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
 }
 
 TEST_F(BlockFileCacheTest, validate_get_or_set_crash) {
+    const auto path = caches_dir / "get_or_set_during_filesystem_load";
+    fs::remove_all(path);
+    Defer cleanup {[&] { fs::remove_all(path); }};
+    const auto key = BlockFileCache::hash("key1");
+    const auto hash = key.to_string();
+    const auto key_dir = path / hash.substr(0, 3) / (hash + "_0");
+    ASSERT_TRUE(global_local_filesystem()->create_directory(key_dir).ok());
+    FileWriterPtr writer;
+    ASSERT_TRUE(global_local_filesystem()->create_file(key_dir / "0_tmp", &writer).ok());
+    ASSERT_TRUE(writer->append(Slice("333", 3)).ok());
+    ASSERT_TRUE(writer->close().ok());
+
+    // A pre-v3 directory uses the estimated inode count to decide whether to scan. Supply
+    // fixed filesystem statistics and let the real loader scan this directory and its tmp file.
+    FSFileCacheStorage::InodeEstimationTestHooks inode_hooks;
+    inode_hooks.statvfs_override = [](const std::string&, struct statvfs* stat) {
+        stat->f_files = 1024;
+        stat->f_ffree = 0;
+        return 0;
+    };
+    inode_hooks.non_cache_override = [](const FSFileCacheStorage&) { return 0; };
+    inode_hooks.cache_dir_override = [](const FSFileCacheStorage&) { return 0; };
+    FSFileCacheStorage::set_inode_estimation_test_hooks(&inode_hooks);
+    Defer reset_inode_hooks {[] { FSFileCacheStorage::set_inode_estimation_test_hooks(nullptr); }};
+
+    CountDownLatch scanning(1);
+    CountDownLatch resume(1);
+    auto* sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard scan;
+    sp->set_call_back(
+            "BlockFileCache::BeforeScan",
+            [&](auto&&) {
+                scanning.count_down();
+                resume.wait();
+            },
+            &scan);
+    sp->enable_processing();
+    Defer disable {[sp] { sp->disable_processing(); }};
+
+    auto settings = cached_remote_reader_cache_settings();
+    settings.max_file_block_size = 100000;
+    BlockFileCache cache(path.string(), settings);
+    Defer release {[&] { resume.count_down(); }};
+    ASSERT_TRUE(cache.initialize());
+    ASSERT_TRUE(scanning.wait_for(std::chrono::seconds(10)));
+    EXPECT_FALSE(wait_until_cache_ready(cache, std::chrono::milliseconds(5)));
+    CacheContext context;
+    ReadStatistics stats;
+    context.stats = &stats;
+    context.cache_type = FileCacheType::DISPOSABLE;
     {
-        if (fs::exists(cache_base_path)) {
-            fs::remove_all(cache_base_path);
-        }
-        fs::create_directories(cache_base_path);
-
-        auto sp = SyncPoint::get_instance();
-        sp->enable_processing();
-
-        TUniqueId query_id;
-        query_id.hi = 1;
-        query_id.lo = 1;
-        io::FileCacheSettings settings;
-
-        settings.ttl_queue_size = 5000000;
-        settings.ttl_queue_elements = 50000;
-        settings.query_queue_size = 3000000;
-        settings.query_queue_elements = 30000;
-        settings.index_queue_size = 1000000;
-        settings.index_queue_elements = 10000;
-        settings.disposable_queue_size = 1000000;
-        settings.disposable_queue_elements = 10000;
-        settings.capacity = 10000000;
-        settings.max_file_block_size = 100000;
-        settings.max_query_cache_size = 30;
-
-        // block the async load process
-        std::atomic_bool flag1 {false};
-        SyncPoint::CallbackGuard guard1;
-        sp->set_call_back(
-                "BlockFileCache::BeforeScan",
-                [&](auto&&) {
-                    // create a tmp file in hash "key1"   lru_cache_test/cache1/f36/f36131fb4ba563c17e727cd0cdd63689_0/0_tmp
-                    ASSERT_TRUE(global_local_filesystem()->create_directory(
-                            fs::current_path() / "lru_cache_test" / "cache1" / "f36" /
-                            "f36131fb4ba563c17e727cd0cdd63689_0"));
-                    FileWriterPtr writer;
-                    ASSERT_TRUE(global_local_filesystem()
-                                        ->create_file("lru_cache_test/cache1/f36/"
-                                                      "f36131fb4ba563c17e727cd0cdd63689_0/0_tmp",
-                                                      &writer)
-                                        .ok());
-                    ASSERT_TRUE(writer->append(Slice("333", 3)).ok());
-                    ASSERT_TRUE(writer->close().ok());
-                    while (!flag1) {
-                    }
-                },
-                &guard1);
-
-        io::BlockFileCache cache(cache_base_path, settings);
-        ASSERT_TRUE(cache.initialize());
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-        // make a get request in async open phase
-        {
-            io::CacheContext context1;
-            ReadStatistics rstats;
-            context1.stats = &rstats;
-            context1.cache_type = io::FileCacheType::DISPOSABLE;
-            context1.query_id = query_id;
-            auto key1 = io::BlockFileCache::hash("key1");
-            LOG(INFO) << key1.to_string();
-            auto holder = cache.get_or_set(key1, 0, 100000, context1);
-        }
-
-        // continue async load
-        flag1 = true;
-        int i = 0;
-        for (; i < 100; i++) {
-            if (cache.get_async_open_success()) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        ASSERT_TRUE(cache.get_async_open_success());
-
-        io::CacheContext context1;
-        ReadStatistics rstats;
-        context1.stats = &rstats;
-        context1.cache_type = io::FileCacheType::DISPOSABLE;
-        context1.query_id = query_id;
-        auto key1 = io::BlockFileCache::hash("key1");
-
-        // get key1 againqq
-        int64_t offset = 0;
-        {
-            auto holder = cache.get_or_set(key1, offset, 100000, context1);
-            auto blocks = fromHolder(holder);
-            ASSERT_EQ(blocks.size(), 1);
-
-            assert_range(1, blocks[0], io::FileBlock::Range(offset, offset + 99999),
-                         io::FileBlock::State::EMPTY);
-            ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
-            download(blocks[0]);
-            assert_range(2, blocks[0], io::FileBlock::Range(offset, offset + 99999),
-                         io::FileBlock::State::DOWNLOADED);
-
-            blocks.clear();
-        }
+        auto holder = cache.get_or_set(key, 0, 100000, context);
+        ASSERT_EQ(1, holder.file_blocks.size());
+        EXPECT_EQ(FileBlock::State::EMPTY, holder.file_blocks.front()->state());
     }
 
-    SyncPoint::get_instance()->disable_processing();
-    SyncPoint::get_instance()->clear_all_call_backs();
-
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
+    resume.count_down();
+    ASSERT_TRUE(wait_until_cache_ready(cache));
+    auto holder = cache.get_or_set(key, 0, 100000, context);
+    auto blocks = fromHolder(holder);
+    ASSERT_EQ(1, blocks.size());
+    assert_range(1, blocks[0], FileBlock::Range(0, 99999), FileBlock::State::EMPTY);
+    ASSERT_EQ(FileBlock::get_caller_id(), blocks[0]->get_or_set_downloader());
+    const std::string bytes(100000, '0');
+    ASSERT_TRUE(blocks[0]->append(Slice(bytes.data(), bytes.size())).ok());
+    ASSERT_TRUE(blocks[0]->finalize().ok());
+    EXPECT_TRUE(fs::exists(blocks[0]->get_cache_file()));
+    assert_range(2, blocks[0], FileBlock::Range(0, 99999), FileBlock::State::DOWNLOADED);
 }
 
 extern bvar::Adder<uint64_t> g_skip_local_cache_io_sum_bytes;
@@ -10095,14 +9859,14 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_normal_index) {
 }
 
 TEST_F(BlockFileCacheTest, test_reset_capacity) {
-    std::string cache_path2 = caches_dir / "cache2" / "";
-
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    if (fs::exists(cache_path2)) {
-        fs::remove_all(cache_path2);
-    }
+    constexpr size_t disk_capacity = 4_mb;
+    const auto parent = caches_dir / "factory_reset_capacity";
+    const auto first_path = (parent / "cache1").string();
+    const auto second_path = (parent / "cache2").string();
+    fs::remove_all(parent);
+    Defer cleanup {[&] { fs::remove_all(parent); }};
+    ScopedFileCacheDiskCapacity disk_stats(parent, disk_capacity);
+    FileCacheFactory factory;
 
     io::FileCacheSettings settings;
     settings.query_queue_size = 30;
@@ -10114,62 +9878,35 @@ TEST_F(BlockFileCacheTest, test_reset_capacity) {
     settings.capacity = 90;
     settings.max_file_block_size = 30;
     settings.max_query_cache_size = 30;
-    ASSERT_TRUE(FileCacheFactory::instance()->create_file_cache(cache_base_path, settings).ok());
-    ASSERT_TRUE(FileCacheFactory::instance()->create_file_cache(cache_path2, settings).ok());
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-    EXPECT_EQ(FileCacheFactory::instance()->get_cache_instance_size(), 2);
-    EXPECT_EQ(FileCacheFactory::instance()->get_capacity(), 180);
-
-    // valid path + valid capacity
-    auto s = FileCacheFactory::instance()->reset_capacity(cache_base_path, 80);
-    LOG(INFO) << s;
-    EXPECT_EQ(FileCacheFactory::instance()->get_capacity(), 170);
-
-    // empty path + valid capacity
-    s = FileCacheFactory::instance()->reset_capacity("", 70);
-    LOG(INFO) << s;
-    EXPECT_EQ(FileCacheFactory::instance()->get_capacity(), 140);
-
-    // invalid path + valid capacity
-    s = FileCacheFactory::instance()->reset_capacity("/not/exist/haha", 70);
-    LOG(INFO) << s;
-    EXPECT_EQ(FileCacheFactory::instance()->get_capacity(), 140);
-
-    // valid path + invalid capacity
-    s = FileCacheFactory::instance()->reset_capacity(cache_base_path, INT64_MAX);
-    LOG(INFO) << s;
-    EXPECT_LT(FileCacheFactory::instance()->get_capacity(), INT64_MAX);
-    EXPECT_GT(FileCacheFactory::instance()->get_capacity(), 70);
-
-    // valid path + zero capacity
-    s = FileCacheFactory::instance()->reset_capacity(cache_base_path, 0);
-    LOG(INFO) << s;
-    EXPECT_LT(FileCacheFactory::instance()->get_capacity(), INT64_MAX);
-    EXPECT_GT(FileCacheFactory::instance()->get_capacity(), 70);
-
-    // empty path + invalid capacity
-    s = FileCacheFactory::instance()->reset_capacity("", INT64_MAX);
-    LOG(INFO) << s;
-    EXPECT_LT(FileCacheFactory::instance()->get_capacity(), INT64_MAX);
-    EXPECT_GT(FileCacheFactory::instance()->get_capacity(), 70);
-
-    // empty path + zero capacity
-    s = FileCacheFactory::instance()->reset_capacity("", 0);
-    LOG(INFO) << s;
-    EXPECT_LT(FileCacheFactory::instance()->get_capacity(), INT64_MAX);
-    EXPECT_GT(FileCacheFactory::instance()->get_capacity(), 70);
-
-    FileCacheFactory::instance()->clear_file_caches(true);
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
+    for (const auto& path : {first_path, second_path}) {
+        const auto status = factory.create_file_cache(path, settings);
+        ASSERT_TRUE(status.ok()) << status;
+        auto* cache = factory.get_by_path(path);
+        ASSERT_NE(nullptr, cache);
+        ASSERT_TRUE(wait_until_cache_ready(*cache));
     }
-    if (fs::exists(cache_path2)) {
-        fs::remove_all(cache_path2);
+    EXPECT_EQ(2, factory.get_cache_instance_size());
+    EXPECT_EQ(180, factory.get_capacity());
+
+    factory.reset_capacity(first_path, 80);
+    EXPECT_EQ(170, factory.get_capacity());
+
+    factory.reset_capacity("", 70);
+    EXPECT_EQ(140, factory.get_capacity());
+
+    EXPECT_EQ("Unknown the cache path /not/exist/haha",
+              factory.reset_capacity("/not/exist/haha", 70));
+    EXPECT_EQ(140, factory.get_capacity());
+
+    constexpr int64_t large_capacity = INT64_MAX;
+    for (int64_t requested : {large_capacity, int64_t {0}}) {
+        const auto detail = factory.reset_capacity(first_path, requested);
+        EXPECT_EQ(disk_capacity + 70, factory.get_capacity()) << detail;
     }
-    FileCacheFactory::instance()->_caches.clear();
-    FileCacheFactory::instance()->_path_to_cache.clear();
-    FileCacheFactory::instance()->_capacity = 0;
+    for (int64_t requested : {large_capacity, int64_t {0}}) {
+        const auto detail = factory.reset_capacity("", requested);
+        EXPECT_EQ(2 * disk_capacity, factory.get_capacity()) << detail;
+    }
 }
 
 TEST_F(BlockFileCacheTest, DISABLE_cached_remote_file_reader_direct_read_and_evict_cache) {

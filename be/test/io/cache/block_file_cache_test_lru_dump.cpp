@@ -532,7 +532,7 @@ TEST_F(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
 
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     ReadStatistics rstats;
@@ -595,7 +595,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
         fs::remove_all(cache_base_path);
     }};
     auto* cache = factory->_path_to_cache.at(cache_base_path);
-    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(*cache));
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader));
     io::FileReaderOptions opts;
