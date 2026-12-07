@@ -101,6 +101,57 @@ Result<std::shared_ptr<lucene::search::IndexSearcher>> open_optional_clucene_sta
     return std::make_shared<lucene::search::IndexSearcher>(reader, true);
 }
 
+// A segment's CLucene searcher of a field as the statistics read it, and the norm length sums kept
+// with it, like SniiStatsReader: with the searcher cache on, outside tests, the searcher the query
+// path caches; with enable_inverted_index_searcher_cache off, one the query owns. No searcher when
+// the segment has no terms for the field.
+struct CluceneStatsSearcher {
+    std::shared_ptr<lucene::search::IndexSearcher> owned_searcher;
+    segment_v2::NormLengthSums owned_norm_length_sums;
+    InvertedIndexCacheHandle cache_handle;
+    lucene::search::IndexSearcher* searcher = nullptr;
+    segment_v2::NormLengthSums* norm_length_sums = nullptr;
+};
+
+Status open_clucene_stats_searcher(const segment_v2::IndexFileReader& file_reader,
+                                   const TabletIndex* index, const io::IOContext* io_ctx,
+                                   [[maybe_unused]] bool use_searcher_cache,
+                                   CluceneStatsSearcher* out) {
+#ifndef BE_TEST
+    if (use_searcher_cache) {
+        InvertedIndexSearcherCache::CacheKey cache_key(file_reader.get_index_file_cache_key(index));
+        if (!InvertedIndexSearcherCache::instance()->lookup(cache_key, &out->cache_handle)) {
+            auto opened =
+                    DORIS_TRY(open_optional_clucene_stats_searcher(file_reader, index, io_ctx));
+            if (opened == nullptr) {
+                return Status::OK();
+            }
+            const size_t reader_size = opened->getReader()->getTermInfosRAMUsed();
+            auto* cache_value = new segment_v2::CluceneSearcherCacheValue(
+                    std::move(opened), reader_size, UnixMillis());
+            InvertedIndexSearcherCache::instance()->insert(cache_key, cache_value,
+                                                           &out->cache_handle);
+        }
+        auto* cache_value = out->cache_handle.get<segment_v2::CluceneSearcherCacheValue>();
+        // CAST(v['n'] AS BIGINT) = 1 caches the BKD searcher of v.n under this key, so a BKD index
+        // can also arrive from the cache: no terms, as in open_optional_clucene_stats_searcher.
+        const auto* fulltext_searcher =
+                std::get_if<segment_v2::FulltextIndexSearcherPtr>(&cache_value->searcher);
+        if (fulltext_searcher == nullptr) {
+            return Status::OK();
+        }
+        out->searcher = fulltext_searcher->get();
+        out->norm_length_sums = &cache_value->norm_length_sums;
+        return Status::OK();
+    }
+#endif
+    out->owned_searcher =
+            DORIS_TRY(open_optional_clucene_stats_searcher(file_reader, index, io_ctx));
+    out->searcher = out->owned_searcher.get();
+    out->norm_length_sums = &out->owned_norm_length_sums;
+    return Status::OK();
+}
+
 Result<std::unique_ptr<::doris::snii::reader::LogicalIndexReader>> open_snii_stats_reader(
         const segment_v2::IndexFileReader& file_reader, const TabletIndex* index,
         const io::IOContext* io_ctx) {
@@ -120,44 +171,51 @@ Result<std::unique_ptr<::doris::snii::reader::LogicalIndexReader>> open_snii_sta
 }
 
 // A segment's SNII logical index as the statistics read it, and the norm length sums kept with it.
-// Outside tests the reader is the one the query path caches in the searcher cache, so the sums
-// live and are evicted with it, and a query whose segments are cached opens no index.
+// With the searcher cache on, outside tests, the reader is the one the query path caches, so the
+// sums live and are evicted with it, and a query whose segments are cached opens no index. With
+// enable_inverted_index_searcher_cache off, the query owns the reader and its sums, as the query
+// path then does.
 struct SniiStatsReader {
-#ifdef BE_TEST
     std::unique_ptr<::doris::snii::reader::LogicalIndexReader> owned_reader;
     segment_v2::NormLengthSums owned_norm_length_sums;
-#else
     InvertedIndexCacheHandle cache_handle;
-#endif
     const ::doris::snii::reader::LogicalIndexReader* reader = nullptr;
     segment_v2::NormLengthSums* norm_length_sums = nullptr;
 };
 
-Status open_snii_stats_reader(const std::shared_ptr<segment_v2::IndexFileReader>& file_reader,
+Status open_snii_stats_reader(const segment_v2::IndexFileReader& file_reader,
                               const TabletIndex* index, const io::IOContext* io_ctx,
-                              SniiStatsReader* out) {
-#ifdef BE_TEST
-    out->owned_reader = DORIS_TRY(open_snii_stats_reader(*file_reader, index, io_ctx));
+                              [[maybe_unused]] bool use_searcher_cache, SniiStatsReader* out) {
+#ifndef BE_TEST
+    if (use_searcher_cache) {
+        InvertedIndexSearcherCache::CacheKey cache_key(file_reader.get_index_file_cache_key(index));
+        if (!InvertedIndexSearcherCache::instance()->lookup(cache_key, &out->cache_handle)) {
+            auto opened = DORIS_TRY(open_snii_stats_reader(file_reader, index, io_ctx));
+            // As the query path does before it charges and shares the reader (SniiIndexReader):
+            // the queries that find this reader in the cache look their terms up through it, and
+            // a reader cached without the term lookup cache would serve every one of them
+            // without it.
+            opened->enable_term_lookup_cache();
+            const size_t reader_size = std::max<size_t>(opened->memory_usage(), 1);
+            // The query path's reader keeps the segment's file reader, which the segment keeps
+            // anyway; this one keeps only the bytes it reads, not this query's file reader and
+            // its directory of every logical index of the segment.
+            auto* cache_value = new segment_v2::SniiLogicalReaderCacheValue(
+                    std::move(opened), reader_size, UnixMillis(),
+                    file_reader.snii_io_reader_shared());
+            InvertedIndexSearcherCache::instance()->insert(cache_key, cache_value,
+                                                           &out->cache_handle);
+        }
+        auto* cache_value = out->cache_handle.get<segment_v2::SniiLogicalReaderCacheValue>();
+        out->reader = cache_value->reader.get();
+        out->norm_length_sums = &cache_value->norm_length_sums;
+        DORIS_CHECK(out->reader != nullptr);
+        return Status::OK();
+    }
+#endif
+    out->owned_reader = DORIS_TRY(open_snii_stats_reader(file_reader, index, io_ctx));
     out->reader = out->owned_reader.get();
     out->norm_length_sums = &out->owned_norm_length_sums;
-#else
-    InvertedIndexSearcherCache::CacheKey cache_key(file_reader->get_index_file_cache_key(index));
-    if (!InvertedIndexSearcherCache::instance()->lookup(cache_key, &out->cache_handle)) {
-        auto opened = DORIS_TRY(open_snii_stats_reader(*file_reader, index, io_ctx));
-        // As the query path does before it charges and shares the reader (SniiIndexReader): the
-        // queries that find this reader in the cache look their terms up through it, and a reader
-        // cached without the term lookup cache would serve every one of them without it.
-        opened->enable_term_lookup_cache();
-        const size_t reader_size = std::max<size_t>(opened->memory_usage(), 1);
-        auto* cache_value = new segment_v2::SniiLogicalReaderCacheValue(
-                std::move(opened), reader_size, UnixMillis(), file_reader);
-        InvertedIndexSearcherCache::instance()->insert(cache_key, cache_value, &out->cache_handle);
-    }
-    auto* cache_value = out->cache_handle.get<segment_v2::SniiLogicalReaderCacheValue>();
-    out->reader = cache_value->reader.get();
-    out->norm_length_sums = &cache_value->norm_length_sums;
-#endif
-    DORIS_CHECK(out->reader != nullptr);
     return Status::OK();
 }
 
@@ -518,11 +576,12 @@ Status CollectionStatistics::collect_full_collection(
         return Status::OK();
     }
 
+    const bool use_searcher_cache = state->query_options().enable_inverted_index_searcher_cache;
     for (const auto& rowset : rowsets) {
         DORIS_CHECK(rowset != nullptr);
         for (auto seg : rowset->segments()) {
             auto status = process_segment(rowset, seg, tablet_schema.get(), collect_infos,
-                                          hidden_rows, io_ctx);
+                                          hidden_rows, io_ctx, use_searcher_cache);
             if (!status.ok()) {
                 if (tablet_schema->get_inverted_index_storage_format() !=
                             InvertedIndexStorageFormatPB::SNII &&
@@ -640,7 +699,7 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
                                              const TabletSchema* tablet_schema,
                                              const CollectInfoMap& collect_infos,
                                              const MowHiddenRows* hidden_rows,
-                                             io::IOContext* io_ctx) {
+                                             io::IOContext* io_ctx, bool use_searcher_cache) {
     auto seg_path = DORIS_TRY(seg.path());
     auto rowset_meta = rowset->rowset_meta();
 
@@ -680,8 +739,8 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
                 continue;
             }
             SniiStatsReader stats_reader;
-            RETURN_IF_ERROR(open_snii_stats_reader(idx_file_reader, collect_info.index_meta, io_ctx,
-                                                   &stats_reader));
+            RETURN_IF_ERROR(open_snii_stats_reader(*idx_file_reader, collect_info.index_meta,
+                                                   io_ctx, use_searcher_cache, &stats_reader));
             const auto& logical_reader = *stats_reader.reader;
             ::doris::snii::reader::SniiIndexSource source(logical_reader);
             index_query::IndexScoringStats scoring_stats;
@@ -735,51 +794,13 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
     int32_t total_segment_docs = 0;
 
     for (const auto& [ws_field_name, collect_info] : collect_infos) {
-        lucene::search::IndexSearcher* index_searcher = nullptr;
-        lucene::index::IndexReader* index_reader = nullptr;
-#ifdef BE_TEST
-        std::shared_ptr<lucene::search::IndexSearcher> owned_index_searcher;
-#else
-        InvertedIndexCacheHandle inverted_index_cache_handle;
-#endif
-#ifdef BE_TEST
-        owned_index_searcher = DORIS_TRY(open_optional_clucene_stats_searcher(
-                *idx_file_reader, collect_info.index_meta, io_ctx));
-        if (owned_index_searcher == nullptr) {
-            continue; // This field has no index in this segment; collect the other fields.
+        CluceneStatsSearcher stats_searcher;
+        RETURN_IF_ERROR(open_clucene_stats_searcher(*idx_file_reader, collect_info.index_meta,
+                                                    io_ctx, use_searcher_cache, &stats_searcher));
+        if (stats_searcher.searcher == nullptr) {
+            continue; // This field has no terms in this segment; collect the other fields.
         }
-        index_searcher = owned_index_searcher.get();
-        index_reader = index_searcher->getReader();
-#else
-        auto index_file_key = idx_file_reader->get_index_file_cache_key(collect_info.index_meta);
-        InvertedIndexSearcherCache::CacheKey searcher_cache_key(index_file_key);
-
-        if (!InvertedIndexSearcherCache::instance()->lookup(searcher_cache_key,
-                                                            &inverted_index_cache_handle)) {
-            auto searcher_ptr = DORIS_TRY(open_optional_clucene_stats_searcher(
-                    *idx_file_reader, collect_info.index_meta, io_ctx));
-            if (searcher_ptr == nullptr) {
-                continue; // This field has no index in this segment; collect the other fields.
-            }
-            index_reader = searcher_ptr->getReader();
-            size_t reader_size = index_reader->getTermInfosRAMUsed();
-            auto* cache_value = new CluceneSearcherCacheValue(std::move(searcher_ptr), reader_size,
-                                                              UnixMillis());
-            InvertedIndexSearcherCache::instance()->insert(searcher_cache_key, cache_value,
-                                                           &inverted_index_cache_handle);
-        }
-
-        auto searcher_variant =
-                inverted_index_cache_handle.get<CluceneSearcherCacheValue>()->searcher;
-        // CAST(v['n'] AS BIGINT) = 1 caches the BKD searcher of v.n under this key, so a BKD index
-        // can also arrive from the cache: no terms, as in open_optional_clucene_stats_searcher.
-        const auto* fulltext_searcher = std::get_if<FulltextIndexSearcherPtr>(&searcher_variant);
-        if (fulltext_searcher == nullptr) {
-            continue;
-        }
-        index_searcher = fulltext_searcher->get();
-        index_reader = index_searcher->getReader();
-#endif
+        lucene::index::IndexReader* index_reader = stats_searcher.searcher->getReader();
         auto source = segment_v2::clucene_index_source(segment_v2::non_owning_reader(index_reader),
                                                        collect_info.lucene_field, io_ctx);
         index_query::IndexScoringStats scoring_stats;
@@ -795,15 +816,9 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset,
             };
             // The statistics keep no norms, so the norm length sums of a segment are summed once
             // and kept with the searcher.
-#ifdef BE_TEST
-            segment_v2::NormLengthSums norm_length_sums;
-            segment_v2::NormLengthSums* sums = &norm_length_sums;
-#else
-            segment_v2::NormLengthSums* sums =
-                    &inverted_index_cache_handle.get<CluceneSearcherCacheValue>()->norm_length_sums;
-#endif
             RETURN_IF_ERROR(collection_statistics_detail::exclude_hidden_docs(
-                    *source, ws_field_name, hidden_docs, read_null_docs, sums, &scoring_stats));
+                    *source, ws_field_name, hidden_docs, read_null_docs,
+                    stats_searcher.norm_length_sums, &scoring_stats));
         }
         total_segment_docs =
                 std::max(total_segment_docs, static_cast<int32_t>(scoring_stats.doc_count));

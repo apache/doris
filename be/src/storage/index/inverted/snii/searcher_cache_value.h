@@ -34,8 +34,20 @@ struct SniiLogicalReaderCacheValue final : InvertedIndexSearcherCache::CacheValu
             : CacheValue(mem_size, visit_time),
               index_file_reader(std::move(file_reader)),
               reader(std::move(opened)) {}
+    // Keeps only the byte reader `opened` reads through. The BM25 statistics open a file reader
+    // of their own for each segment, whose container directory lists every logical index of the
+    // segment; the cached reader of each field must not keep a copy of it.
+    SniiLogicalReaderCacheValue(std::unique_ptr<::doris::snii::reader::LogicalIndexReader> opened,
+                                size_t mem_size, int64_t visit_time,
+                                std::shared_ptr<::doris::snii::io::FileReader> byte_reader)
+            : CacheValue(mem_size, visit_time),
+              index_byte_reader(std::move(byte_reader)),
+              reader(std::move(opened)) {}
 
+    // What `reader` reads through, one of the two: the query path's segment file reader, or the
+    // byte reader alone.
     std::shared_ptr<IndexFileReader> index_file_reader;
+    std::shared_ptr<::doris::snii::io::FileReader> index_byte_reader;
     std::unique_ptr<::doris::snii::reader::LogicalIndexReader> reader;
     // The norm length sums merge-on-write BM25 statistics need of the index.
     NormLengthSums norm_length_sums;

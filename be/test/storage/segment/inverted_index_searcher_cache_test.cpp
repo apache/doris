@@ -27,6 +27,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/exception.h"
 #include "common/status.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/local_file_system.h"
@@ -396,6 +397,36 @@ TEST(NormLengthSumsTest, // NOLINT(readability-function-cognitive-complexity) --
     EXPECT_EQ(computed, 7);
 }
 
+// A query whose computation of a sum throws gives the sum up, as one whose computation fails does:
+// the next query computes it.
+TEST(NormLengthSumsTest, ThrowingComputationGivesUpTheSum) {
+    auto value = std::make_shared<NormLengthSums>();
+    uint64_t sum = 0;
+    auto throwing = [](uint64_t*) -> Status {
+        throw Exception(Status::InternalError("bad norms"));
+    };
+    EXPECT_THROW(static_cast<void>(value->non_null_norm_length_sum(L"a", throwing, &sum)),
+                 Exception);
+
+    // Computed on a thread of its own, so that a sum left taken fails the test rather than blocks
+    // it: the thread then waits for ever, holding `value` and the promise it shares.
+    auto retried = std::make_shared<std::promise<uint64_t>>();
+    auto retried_sum = retried->get_future();
+    std::thread([value, retried] {
+        uint64_t out = 0;
+        const Status status = value->non_null_norm_length_sum(
+                L"a",
+                [](uint64_t* computed) {
+                    *computed = 5;
+                    return Status::OK();
+                },
+                &out);
+        retried->set_value(status.ok() ? out : 0);
+    }).detach();
+    ASSERT_EQ(retried_sum.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_EQ(retried_sum.get(), 5);
+}
+
 // Queries that need a sum being computed wait for it instead of reading the same norms, while a
 // query of another set of rows goes on. When computing a sum fails, a waiting query computes it.
 TEST(NormLengthSumsTest,                 // NOLINT(readability-function-cognitive-complexity) --
@@ -438,14 +469,18 @@ TEST(NormLengthSumsTest,                 // NOLINT(readability-function-cognitiv
         EXPECT_TRUE(value.hidden_norm_length_sum(L"a", other_rows, compute, &sum).ok());
         return sum;
     });
-    ASSERT_EQ(other.wait_for(std::chrono::seconds(10)), std::future_status::ready);
-    EXPECT_EQ(other.get(), 8);
+    // Asserted only once every thread is released: were the other set to wait for the first,
+    // asserting at once would return with the threads still blocked on `release`.
+    const bool other_went_on =
+            other.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     release.set_value();
     first.join();
     for (auto& waiter : waiters) {
         waiter.join();
     }
+    ASSERT_TRUE(other_went_on) << "the other set of rows waited for the first one";
+    EXPECT_EQ(other.get(), 8);
     EXPECT_EQ(first_sum, 7);
     for (const uint64_t sum : waiter_sums) {
         EXPECT_EQ(sum, 7);

@@ -170,7 +170,8 @@ private:
                                 CollectInfoMap* collect_infos);
     Status process_segment(const RowsetSharedPtr& rowset, const RowsetSegmentView& seg,
                            const TabletSchema* tablet_schema, const CollectInfoMap& collect_infos,
-                           const MowHiddenRows* hidden_rows, io::IOContext* io_ctx);
+                           const MowHiddenRows* hidden_rows, io::IOContext* io_ctx,
+                           bool use_searcher_cache);
     Status admit_snii_scoring_segment(const std::wstring& field_name, uint64_t index_doc_count,
                                       uint64_t sum_total_term_freq, bool has_positions,
                                       bool has_norms,

@@ -59,6 +59,8 @@
 #include "storage/index/inverted/reader/predicate_collector.h"
 #include "storage/index/inverted/snii/format/phrase_bigram.h"
 #include "storage/index/inverted/snii/query/bm25_scorer.h"
+#include "storage/index/inverted/snii/reader/snii_index_source.h"
+#include "storage/index/inverted/snii/searcher_cache_value.h"
 #include "storage/index/inverted/snii/snii_doris_adapter.h"
 #include "storage/index/inverted/snii/snii_query_test_util.h"
 #include "storage/index/inverted/snii/stats/snii_stats_provider.h"
@@ -72,6 +74,7 @@
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
+#include "util/time.h"
 
 namespace doris {
 
@@ -1652,6 +1655,39 @@ TEST_F(CollectionStatisticsTest, SniiScoringLookupUsesCallerIoContext) {
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_GT(collect_stats.inverted_index_range_read_count,
               open_stats.inverted_index_range_read_count);
+}
+
+// The SNII reader the statistics cache keeps only the bytes it reads, not the file reader that
+// opened it, whose directory lists every logical index of the segment: with that file reader freed,
+// the cached reader still reads its norms and terms.
+TEST_F(CollectionStatisticsTest, SniiCachedReaderOutlivesItsFileReader) {
+    snii::snii_test::ScopedEnv force_nonresident_dict("SNII_DICT_RESIDENT_MAX", "0");
+    auto tablet_schema = create_snii_schema();
+    const std::string segment_path = test_dir_ + "/snii_cached_reader_0.dat";
+    ASSERT_TRUE(write_snii_scoring_segment(segment_path).ok());
+
+    const std::string index_path_prefix {
+            segment_v2::InvertedIndexDescriptor::get_index_file_path_prefix(segment_path)};
+    auto file_reader = std::make_shared<segment_v2::IndexFileReader>(
+            io::global_local_filesystem(), index_path_prefix, InvertedIndexStorageFormatPB::SNII);
+    ASSERT_TRUE(file_reader->init(config::inverted_index_read_buffer_size, nullptr).ok());
+    const auto index_metas = tablet_schema->inverted_indexs(1);
+    ASSERT_EQ(index_metas.size(), 1);
+    auto opened = file_reader->open_snii_index(index_metas.front(), nullptr);
+    ASSERT_TRUE(opened.has_value()) << opened.error();
+    segment_v2::SniiLogicalReaderCacheValue cache_value(std::move(opened.value()), 1, UnixMillis(),
+                                                        file_reader->snii_io_reader_shared());
+    const std::weak_ptr<segment_v2::IndexFileReader> opening_reader = file_reader;
+    file_reader.reset();
+    ASSERT_TRUE(opening_reader.expired());
+
+    ::doris::snii::reader::SniiIndexSource source(*cache_value.reader);
+    uint64_t norm_lengths = 0;
+    ASSERT_TRUE(source.sum_norm_lengths(&norm_lengths).ok());
+    EXPECT_EQ(norm_lengths, 3);
+    uint64_t alpha_docs = 0;
+    ASSERT_TRUE(source.doc_freq("alpha", &alpha_docs).ok());
+    EXPECT_EQ(alpha_docs, 2);
 }
 
 TEST_F(CollectionStatisticsTest, SniiStatsProviderUsesPhysicalTokenCount) {

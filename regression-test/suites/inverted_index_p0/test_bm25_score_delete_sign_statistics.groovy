@@ -20,7 +20,7 @@
 // scores with those of a duplicate-key table loaded with the rows a query returns, on every index
 // storage format: after the loads; after a cumulative compaction, which keeps the rows with the
 // delete sign; after a full compaction, which drops them; and after BUILD INDEX on rows loaded
-// before the index existed.
+// before the index existed. After the loads they are also compared without the searcher cache.
 suite("test_bm25_score_delete_sign_statistics", "p0") {
     def scores = { String table ->
         def rows = sql """
@@ -69,7 +69,9 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
     }
     // Short documents, whose lengths the norms of every format hold exactly, and NULLs; rows a
     // later load overwrites, which the delete bitmap hides; and rows deleted with the delete sign,
-    // as CDC loads and DELETE write them.
+    // as CDC loads and DELETE write them. The overwriting and deleting rows come in two loads each,
+    // so that each tablet holds the five small loads after the first that a cumulative compaction
+    // needs before it merges them.
     def load = { String table ->
         sql """
             INSERT INTO ${table}
@@ -79,19 +81,43 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
                                         repeat('alpha ', cast(number % 5 AS INT))))
             FROM numbers('number' = '600')
         """
-        sql """
-            INSERT INTO ${table}
-            SELECT number * 5, concat_ws(' ', 'jobs again', repeat('beta ', cast(number % 4 AS INT)))
-            FROM numbers('number' = '100')
-        """
+        for (half in ["number < 50", "number >= 50"]) {
+            sql """
+                INSERT INTO ${table}
+                SELECT number * 5, concat_ws(' ', 'jobs again', repeat('beta ', cast(number % 4 AS INT)))
+                FROM numbers('number' = '100') WHERE ${half}
+            """
+        }
         sql "SET show_hidden_columns = true"
-        sql """
-            INSERT INTO ${table} (id, content, __DORIS_DELETE_SIGN__)
-            SELECT number * 7 + 1, concat_ws(' ', 'jobs deleted', repeat('gamma ', cast(number % 3 AS INT))), 1
-            FROM numbers('number' = '80')
-        """
+        for (half in ["number < 40", "number >= 40"]) {
+            sql """
+                INSERT INTO ${table} (id, content, __DORIS_DELETE_SIGN__)
+                SELECT number * 7 + 1, concat_ws(' ', 'jobs deleted', repeat('gamma ', cast(number % 3 AS INT))), 1
+                FROM numbers('number' = '80') WHERE ${half}
+            """
+        }
         sql "SET show_hidden_columns = false"
         sql "DELETE FROM ${table} WHERE id % 11 = 2"
+    }
+    // A cumulative compaction without enough loads to merge leaves the tablet as it was, and the
+    // comparison after it would score the loads again: some rowset of each tablet must span loads.
+    def assertCumulativeCompacted = { String table ->
+        def backendIdToIp = [:]
+        def backendIdToHttpPort = [:]
+        getBackendIpHttpPort(backendIdToIp, backendIdToHttpPort)
+        for (tablet in sql_return_maparray("SHOW TABLETS FROM ${table}")) {
+            def (code, out, err) = be_show_tablet_status(backendIdToIp["${tablet.BackendId}"],
+                    backendIdToHttpPort["${tablet.BackendId}"], tablet.TabletId)
+            assertEquals(0, code)
+            def rowsets = parseJson(out.trim()).rowsets
+            def merged = rowsets.any { rowset ->
+                def versions = rowset =~ /^\[(\d+)-(\d+)\]/
+                versions.find() && versions.group(1).toLong() >= 2
+                        && versions.group(2).toLong() > versions.group(1).toLong()
+            }
+            assertTrue(merged, "the cumulative compaction of ${table} merged no loads of tablet "
+                    + "${tablet.TabletId}: ${rowsets}")
+        }
     }
     def waitBuildIndex = { String table ->
         for (int waited = 0; waited < 300; ++waited) {
@@ -119,7 +145,16 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
         sql "sync"
 
         assertSameScores(visible, mow, "${format}, after the loads")
+        // Without the searcher cache the statistics open readers of their own and sum the norms of
+        // the hidden rows themselves.
+        sql "SET enable_inverted_index_searcher_cache = false"
+        try {
+            assertSameScores(visible, mow, "${format}, after the loads, without the searcher cache")
+        } finally {
+            sql "UNSET VARIABLE enable_inverted_index_searcher_cache"
+        }
         trigger_and_wait_compaction(mow, "cumulative")
+        assertCumulativeCompacted(mow)
         assertSameScores(visible, mow, "${format}, after a cumulative compaction")
         trigger_and_wait_compaction(mow, "full")
         assertSameScores(visible, mow, "${format}, after a full compaction")

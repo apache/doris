@@ -118,6 +118,11 @@ public:
     // SNII only: the raw byte source backing this container, handed to
     // SniiCompoundWriter::inherit for the sequential prefix copy.
     doris::snii::io::FileReader* snii_io_reader() const { return _snii_file_reader.get(); }
+    // SNII only: the same byte source, for a reader that outlives this file reader, such as a
+    // cached logical index reader.
+    std::shared_ptr<doris::snii::io::FileReader> snii_io_reader_shared() const {
+        return _snii_file_reader;
+    }
     // SNII only: true when the opened container holds a blob logical index
     // (BKD / ANN). False when this reader opened no SNII container at all.
     bool snii_has_blob_index() const {

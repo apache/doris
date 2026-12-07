@@ -104,20 +104,19 @@ private:
             _computing.push_back(key);
         }
         // Computed outside the lock, which other queries of the index take to read their sums.
-        // Also when `compute` throws, the key is given up, so a waiting query computes the sum.
-        bool kept = false;
+        // However this query leaves, by an error, or by an exception of `compute` or of keeping
+        // the sum, the key is given up and the waiting queries wake: they find the sum kept, or
+        // one of them computes it.
         Defer give_up {[&] {
             {
                 std::scoped_lock lock(_mutex);
-                if (kept) {
-                    _keep(key, *out);
-                }
                 _computing.erase(std::ranges::find(_computing, key));
             }
             _computed.notify_all();
         }};
         RETURN_IF_ERROR(compute(out));
-        kept = true;
+        std::scoped_lock lock(_mutex);
+        _keep(key, *out);
         return Status::OK();
     }
 
