@@ -1301,7 +1301,6 @@ DEFINE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent, "85");
 DEFINE_mInt32(file_cache_evict_in_advance_interval_ms, "1000");
 DEFINE_mInt64(file_cache_evict_in_advance_batch_bytes, "31457280"); // 30MB
 DEFINE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold, "1000");
-DEFINE_mInt64(file_cache_evict_max_skipped_blocks_per_scan, "4096");
 DEFINE_mInt64(file_cache_evict_max_scan_entries, "4096");
 
 DEFINE_mBool(enable_read_cache_file_directly, "true");
@@ -1337,10 +1336,7 @@ DEFINE_mBool(enable_reader_dryrun_when_download_file_cache, "true");
 DEFINE_mInt64(file_cache_background_monitor_interval_ms, "5000");
 DEFINE_mInt64(file_cache_tablet_policy_refresh_interval_s, "1800");
 DEFINE_mInt64(file_cache_tablet_policy_refresh_batch, "64");
-DEFINE_mInt64(file_cache_queue_sweep_interval_ms, "1000");
 DEFINE_mInt64(file_cache_queue_sweep_batch_blocks, "2000");
-DEFINE_mInt64(file_cache_queue_sweep_backstop_interval_s, "86400");
-DEFINE_mInt64(file_cache_ttl_relocate_batch_blocks, "256");
 DEFINE_mInt64(file_cache_background_lru_dump_interval_ms, "60000");
 // dump queue only if the queue update specific times through several dump intervals
 DEFINE_mInt64(file_cache_background_lru_dump_update_cnt_threshold, "1000");

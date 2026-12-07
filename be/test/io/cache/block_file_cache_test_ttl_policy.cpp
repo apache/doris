@@ -39,7 +39,7 @@ class TtlPolicyTestGuard {
 public:
     TtlPolicyTestGuard() {
         // The tests drive the queue sweep, the eviction and the policy refresh themselves.
-        test::set_config(config::file_cache_queue_sweep_interval_ms, 3600 * 1000);
+        test::set_config(config::file_cache_queue_sweep_batch_blocks, 0);
         test::set_config(config::enable_evict_file_cache_in_advance, false);
         test::set_config(config::file_cache_tablet_policy_refresh_batch, 0);
         auto* registry = TabletCachePolicyRegistry::instance();
@@ -319,17 +319,12 @@ TEST_F(BlockFileCacheTest, ttl_policy_time_eviction_skips_hot_demoted_blocks) {
         cold->atime = -cache._normal_queue.get_hot_data_interval();
     }
 
-    // Two hot entries exhaust the budget before the scan reaches the cold one.
-    test::set_config(config::file_cache_evict_max_skipped_blocks_per_scan, 2);
-    fill_block("index_at_limit", 0, index_context);
-    EXPECT_FALSE(is_cached(cache, "old_index", 0));
-    ASSERT_TRUE(is_cached(cache, "cold_normal", 0));
-
-    // With one more skip available, the same cold block can be reclaimed ahead of INDEX.
-    test::set_config(config::file_cache_evict_max_skipped_blocks_per_scan, 3);
+    // The scan skips both hot entries to reclaim the cold block ahead of INDEX.
+    const auto skipped = cache._evict_skipped_blocks->get_value();
     fill_block("new_index", 0, index_context);
     EXPECT_FALSE(is_cached(cache, "cold_normal", 0));
-    EXPECT_TRUE(is_cached(cache, "index_at_limit", 0));
+    EXPECT_EQ(cache._evict_skipped_blocks->get_value() - skipped, 2);
+    EXPECT_TRUE(is_cached(cache, "old_index", 0));
     EXPECT_TRUE(is_cached(cache, "new_index", 0));
     EXPECT_TRUE(is_cached(cache, "hot_ttl", 0));
     EXPECT_TRUE(is_cached(cache, "hot_ttl", 1));
@@ -912,34 +907,36 @@ TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_keeps_protected_blocks
 
 TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_limits_skipped_blocks_per_queue) {
     TtlPolicyTestGuard guard;
-    test::set_config(config::file_cache_evict_max_skipped_blocks_per_scan, 2);
+    constexpr size_t skip_limit = BlockFileCache::kMaxSkippedBlocksPerScan;
     auto settings = ttl_policy_test_settings();
     settings.storage = "memory";
+    settings.max_file_block_size = 1;
     BlockFileCache cache(cache_base_path, settings);
     open_cache(cache);
     ReadStatistics stats;
     auto disposable = context_of(0, FileCacheType::DISPOSABLE, 0, &stats);
     auto normal = context_of(0, FileCacheType::NORMAL, 0, &stats);
-    complete_into_memory(
-            cache.get_or_set(BlockFileCache::hash("disposable"), 0, 3 * kBlockSize, disposable));
-    complete_into_memory(
-            cache.get_or_set(BlockFileCache::hash("normal"), 0, 2 * kBlockSize, normal));
+    const auto disposable_key = BlockFileCache::hash("disposable");
+    const auto normal_key = BlockFileCache::hash("normal");
+    auto pinned_disposable = cache.get_or_set(disposable_key, 0, skip_limit, disposable);
+    complete_into_memory(pinned_disposable);
+    complete_into_memory(cache.get_or_set(disposable_key, skip_limit, 1, disposable));
+    auto pinned_normal = cache.get_or_set(normal_key, 0, 1, normal);
+    complete_into_memory(pinned_normal);
+    complete_into_memory(cache.get_or_set(normal_key, 1, 1, normal));
 
     // The first queue exhausts its budget. The next queue can skip its own busy block.
-    auto pinned_blocks =
-            std::array {block_of(cache, "disposable", 0), block_of(cache, "disposable", 1),
-                        block_of(cache, "normal", 0)};
     const auto skipped = cache._evict_skipped_blocks->get_value();
     const auto truncated = cache._evict_skip_limit_hits->get_value();
     {
         std::lock_guard cache_lock(cache._mutex);
         cache._disk_resource_limit_mode = true;
-        EXPECT_TRUE(cache.try_reserve_during_async_load(kBlockSize, cache_lock));
+        EXPECT_TRUE(cache.try_reserve_during_async_load(1, cache_lock));
         cache._disk_resource_limit_mode = false;
+        EXPECT_NE(cache.get_cell(disposable_key, skip_limit, cache_lock), nullptr);
+        EXPECT_EQ(cache.get_cell(normal_key, 1, cache_lock), nullptr);
     }
-    EXPECT_TRUE(is_cached(cache, "disposable", 2));
-    EXPECT_FALSE(is_cached(cache, "normal", 1));
-    EXPECT_EQ(cache._evict_skipped_blocks->get_value() - skipped, 3);
+    EXPECT_EQ(cache._evict_skipped_blocks->get_value() - skipped, skip_limit + 1);
     EXPECT_EQ(cache._evict_skip_limit_hits->get_value() - truncated, 1);
 }
 

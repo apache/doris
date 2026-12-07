@@ -1358,10 +1358,6 @@ DECLARE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent);
 DECLARE_mInt32(file_cache_evict_in_advance_interval_ms);
 DECLARE_mInt64(file_cache_evict_in_advance_batch_bytes);
 DECLARE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold);
-// The most blocks one eviction scan of a queue may skip because they cannot be released.
-// Bounds the time spent under the cache lock when the cold end of a queue is occupied by
-// blocks that cannot be evicted; the scan gives up on that queue once it is reached.
-DECLARE_mInt64(file_cache_evict_max_skipped_blocks_per_scan);
 // Max LRU entries one cache reservation examines while holding the cache lock, across all of its
 // eviction scans (the other queues by time and by size, its own queue, and the query's own queue
 // under enable_file_cache_query_limit); evict-in-advance passes are reservations too. When the
@@ -1407,13 +1403,8 @@ DECLARE_mInt64(file_cache_tablet_policy_refresh_interval_s);
 // The most tablet policies fetched per second.
 DECLARE_mInt64(file_cache_tablet_policy_refresh_batch);
 // The queue sweep moves blocks between the TTL queue and their class queue when their tablet's
-// TTL changed or ran out. It walks at most this many blocks per round, one round per interval.
-DECLARE_mInt64(file_cache_queue_sweep_interval_ms);
+// TTL changed or ran out. Each cache path scans at most this many blocks per one-second round.
 DECLARE_mInt64(file_cache_queue_sweep_batch_blocks);
-// Every queue is swept at least this often, even when no TTL changed.
-DECLARE_mInt64(file_cache_queue_sweep_backstop_interval_s);
-// The most protected blocks one eviction scan moves out of a class queue to the TTL queue.
-DECLARE_mInt64(file_cache_ttl_relocate_batch_blocks);
 DECLARE_Int32(file_cache_downloader_thread_num_min);
 DECLARE_Int32(file_cache_downloader_thread_num_max);
 // used to persist lru information before be reboot and load the info back

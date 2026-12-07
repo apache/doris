@@ -603,8 +603,8 @@ private:
                                      std::vector<FileBlockCell*>& to_evict,
                                      std::vector<FileBlockCell*>& to_relocate,
                                      std::vector<FileBlockCell*>* in_use = nullptr);
-    // Counts one block an eviction scan had to skip; true once the scan has skipped
-    // file_cache_evict_max_skipped_blocks_per_scan blocks and should give up on the queue.
+    // Stop scanning a queue after this many skips under the cache lock.
+    static constexpr size_t kMaxSkippedBlocksPerScan = 4096;
     bool skip_evict_candidate(size_t& skipped);
 
     // Records what one reservation's eviction scans examined, once the reservation is decided.

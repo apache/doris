@@ -8753,89 +8753,46 @@ TEST_F(BlockFileCacheTest, evict_in_advance_keeps_ttl_queue_within_quota) {
     }
 }
 
-// An eviction scan gives up on a queue once it has skipped
-// file_cache_evict_max_skipped_blocks_per_scan blocks that cannot be released, instead of walking
-// the rest of the queue under the cache lock.
 TEST_F(BlockFileCacheTest, evict_scan_stops_after_too_many_unreleasable_blocks) {
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-    TUniqueId query_id;
-    query_id.hi = 1;
-    query_id.lo = 1;
+    constexpr size_t skip_limit = BlockFileCache::kMaxSkippedBlocksPerScan;
     io::FileCacheSettings settings;
-    settings.ttl_queue_size = 5000000;
-    settings.ttl_queue_elements = 50000;
-    settings.query_queue_size = 10000000;
-    settings.query_queue_elements = 100000;
-    settings.index_queue_size = 1000000;
-    settings.index_queue_elements = 10000;
-    settings.disposable_queue_size = 1000000;
-    settings.disposable_queue_elements = 10000;
-    settings.capacity = 10000000;
-    settings.max_file_block_size = 100000;
-    settings.max_query_cache_size = 30;
-
+    settings.storage = "memory";
+    settings.capacity = skip_limit + 1;
+    settings.query_queue_size = settings.capacity;
+    settings.query_queue_elements = settings.capacity;
+    settings.max_file_block_size = 1;
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
-    for (int i = 0; i < 100; i++) {
-        if (cache.get_async_open_success()) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(cache.get_async_open_success());
+    wait_until_cache_ready(cache);
 
     io::CacheContext context;
-    ReadStatistics rstats;
-    context.stats = &rstats;
-    context.query_id = query_id;
-    context.cache_type = io::FileCacheType::NORMAL;
-    auto key = io::BlockFileCache::hash("key");
-    // The ten coldest blocks stay referenced, so they cannot be released.
-    std::vector<io::FileBlocksHolder> pinned;
-    for (int64_t offset = 0; offset < 2000000; offset += 100000) {
-        auto holder = cache.get_or_set(key, offset, 100000, context);
-        auto blocks = fromHolder(holder);
-        ASSERT_EQ(blocks.size(), 1);
-        ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
-        download(blocks[0]);
-        if (offset < 1000000) {
-            pinned.push_back(std::move(holder));
-        }
-    }
+    ReadStatistics stats;
+    context.stats = &stats;
+    const auto key = BlockFileCache::hash("key");
+    auto pinned = cache.get_or_set(key, 0, skip_limit, context);
+    complete_into_memory(pinned);
+    complete_into_memory(cache.get_or_set(key, skip_limit, 1, context));
 
-    auto find = [&](std::vector<FileBlockCell*>& to_evict) {
-        std::lock_guard<std::mutex> cache_lock(cache._mutex);
+    std::lock_guard cache_lock(cache._mutex);
+    std::vector<FileBlockCell*> to_evict;
+    auto scan = [&] {
+        // Leave the reservation budget unlimited to exercise the per-queue skip limit.
+        BlockFileCache::EvictScanBudget budget(0);
         size_t removed_size = 0;
         size_t cur_removed_size = 0;
-        BlockFileCache::EvictScanBudget budget(config::file_cache_evict_max_scan_entries);
-        cache.find_evict_candidates(io::FileCacheType::NORMAL, 300000, cache._cur_cache_size,
-                                    removed_size, to_evict, cache_lock, cur_removed_size, true,
-                                    budget);
-        return removed_size;
+        cache.find_evict_candidates(FileCacheType::NORMAL, 1, cache._cur_cache_size, removed_size,
+                                    to_evict, cache_lock, cur_removed_size, true, budget);
     };
+    scan();
+    EXPECT_TRUE(to_evict.empty());
+    EXPECT_EQ(cache._evict_skip_limit_hits->get_value(), 1);
+    EXPECT_EQ(cache._evict_skipped_blocks->get_value(), skip_limit);
 
-    test::set_config(config::file_cache_evict_max_skipped_blocks_per_scan, 5);
-    std::vector<FileBlockCell*> to_evict;
-    ASSERT_EQ(find(to_evict), 0);
-    ASSERT_TRUE(to_evict.empty());
-    ASSERT_EQ(cache._evict_skip_limit_hits->get_value(), 1);
-    ASSERT_EQ(cache._evict_skipped_blocks->get_value(), 5);
-
-    test::set_config(config::file_cache_evict_max_skipped_blocks_per_scan, 100);
-    to_evict.clear();
-    ASSERT_EQ(find(to_evict), 300000);
-    ASSERT_EQ(to_evict.size(), 3);
-    ASSERT_EQ(to_evict[0]->file_block->offset(), 1000000);
-    ASSERT_EQ(cache._evict_skip_limit_hits->get_value(), 1);
-    ASSERT_EQ(cache._evict_skipped_blocks->get_value(), 10);
-
-    pinned.clear();
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
+    // The scan rotated the pinned blocks, leaving the releasable block at the front.
+    scan();
+    ASSERT_EQ(to_evict.size(), 1);
+    EXPECT_EQ(to_evict.front()->file_block->offset(), skip_limit);
+    EXPECT_EQ(cache._evict_skipped_blocks->get_value(), skip_limit);
 }
 
 TEST_F(BlockFileCacheTest, evict_in_advance_skip_warmup_blocks) {

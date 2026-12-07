@@ -68,6 +68,10 @@ namespace doris::io {
 
 namespace {
 
+constexpr size_t kTtlRelocateBatchBlocks = 256;
+constexpr std::chrono::seconds kQueueSweepInterval {1};
+constexpr int64_t kQueueSweepBackstopIntervalS = 24 * 60 * 60;
+
 constexpr std::array<FileCacheType, 4> LRU_LOG_REPLAY_TYPES = {
         FileCacheType::TTL, FileCacheType::INDEX, FileCacheType::NORMAL, FileCacheType::DISPOSABLE};
 
@@ -1569,8 +1573,7 @@ bool BlockFileCache::try_collect_evict_candidate(FileBlockCell& cell, int64_t no
     // A tablet may gain TTL before the sweep reaches this cell. Even a busy block can move
     // queues; defer the move until the scan finishes using the queue's iterators.
     if (!ttl_queue && is_protected(block, now)) {
-        if (to_relocate.size() <
-            static_cast<size_t>(config::file_cache_ttl_relocate_batch_blocks)) {
+        if (to_relocate.size() < kTtlRelocateBatchBlocks) {
             to_relocate.push_back(&cell);
         }
         return false;
@@ -1629,7 +1632,7 @@ void BlockFileCache::find_evict_candidates(FileCacheType queue_type, size_t size
 }
 
 bool BlockFileCache::skip_evict_candidate(size_t& skipped) {
-    if (++skipped < static_cast<size_t>(config::file_cache_evict_max_skipped_blocks_per_scan)) {
+    if (++skipped < kMaxSkippedBlocksPerScan) {
         return false;
     }
     *_evict_skip_limit_hits << 1;
@@ -2494,8 +2497,7 @@ void BlockFileCache::complete_loaded_cell(FileBlockCell& cell, int64_t tablet_id
 void BlockFileCache::start_queue_sweeps(int64_t now) {
     auto& state = _queue_sweep;
     auto is_active = [&](FileCacheType type) { return state.active[file_cache_type_index(type)]; };
-    const bool backstop_due =
-            now - state.last_backstop_at >= config::file_cache_queue_sweep_backstop_interval_s;
+    const bool backstop_due = now - state.last_backstop_at >= kQueueSweepBackstopIntervalS;
     // A pass over the TTL queue picks up blocks whose tablet lost its TTL, or whose deadline
     // passed, since the previous pass started. A pass under way is never restarted; what
     // changes meanwhile starts the next one.
@@ -2587,8 +2589,7 @@ void BlockFileCache::run_background_queue_sweep() {
     while (!_close) {
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(
-                                                   config::file_cache_queue_sweep_interval_ms));
+            _close_cv.wait_for(close_lock, kQueueSweepInterval);
             if (_close) {
                 break;
             }
@@ -2610,14 +2611,14 @@ void BlockFileCache::run_background_queue_sweep() {
             _queue_sweep.last_report_at = now;
         }
         // Blocks being loaded are put in the right queue as they are loaded.
-        if (!_async_open_done) {
+        auto budget = static_cast<size_t>(config::file_cache_queue_sweep_batch_blocks);
+        if (!_async_open_done || budget == 0) {
             continue;
         }
         start_queue_sweeps(now);
         // One budget for all queues bounds how long the cache lock is held. The TTL queue goes
         // first: blocks that lost protection there hold its quota, while a protected block left
         // in a class queue is moved by the first eviction scan that meets it.
-        size_t budget = static_cast<size_t>(config::file_cache_queue_sweep_batch_blocks);
         SCOPED_CACHE_LOCK(_mutex, this);
         for (auto type : {FileCacheType::TTL, FileCacheType::INDEX, FileCacheType::NORMAL,
                           FileCacheType::DISPOSABLE}) {
