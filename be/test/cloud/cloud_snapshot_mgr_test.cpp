@@ -248,14 +248,14 @@ TEST_F(CloudSnapshotMgrTest, ConvertRowsetsPreservesMultipleInvertedIndexesOnSam
     col2->set_is_key(false);
     col2->set_aggregation("NONE");
 
-    TabletIndexPB* idx_icu = input_schema->add_index();
+    doris::TabletIndexPB* idx_icu = input_schema->add_index();
     idx_icu->set_index_id(1001);
     idx_icu->set_index_name("idx_icu");
     idx_icu->set_index_type(IndexType::INVERTED);
     idx_icu->add_col_unique_id(2);
     (*idx_icu->mutable_properties())["analyzer"] = "icu";
 
-    TabletIndexPB* idx_bigram = input_schema->add_index();
+    doris::TabletIndexPB* idx_bigram = input_schema->add_index();
     idx_bigram->set_index_id(1002);
     idx_bigram->set_index_name("idx_bigram");
     idx_bigram->set_index_type(IndexType::INVERTED);

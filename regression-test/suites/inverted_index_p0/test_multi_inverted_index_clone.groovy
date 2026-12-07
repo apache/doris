@@ -90,6 +90,23 @@ suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
         FROM numbers("number" = "20")
     """
 
+    def getRowsetVersions = { String metaUrl ->
+        def (code, out, err) = curl("GET", metaUrl)
+        assertEquals(0, code)
+        return parseJson(out.trim()).rs_metas.collect { [it.start_version as long, it.end_version as long] }
+    }
+
+    // With min_load_replica_num = 1, wait until every replica has published both warm-up loads (version 3)
+    // on disk before building the clone gap.
+    long warmUpVersion = 3L
+    Awaitility.await().atMost(30, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until {
+        def curReplicas = sql_return_maparray("SHOW TABLETS FROM test_multi_inverted_index_clone")
+        curReplicas.size() == replicaNum && curReplicas.every {
+            (it.Version as long) == warmUpVersion && it.LstFailedVersion.toString() == "-1"
+                    && getRowsetVersions(it.MetaUrl).collect { v -> v[1] }.max() == warmUpVersion
+        }
+    }
+
     def replicas = sql_return_maparray("SHOW TABLETS FROM test_multi_inverted_index_clone")
             .sort { a, b -> (a.ReplicaId as long) <=> (b.ReplicaId as long) }
     assertEquals(replicaNum, replicas.size())
@@ -100,12 +117,6 @@ suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
     String targetReplicaId = targetReplica.ReplicaId
     long baseVersion = targetReplica.Version as long
     long expectedVersion = baseVersion + 2
-
-    def getRowsetVersions = { String metaUrl ->
-        def (code, out, err) = curl("GET", metaUrl)
-        assertEquals(0, code)
-        return parseJson(out.trim()).rs_metas.collect { [it.start_version as long, it.end_version as long] }
-    }
 
     // A BAD replica on a table whose replicas cover every alive BE is FORCE_REDUNDANT, so the scheduler
     // could drop and recreate it with a full clone. Keep the scheduler off while the version gap is built,
@@ -182,6 +193,8 @@ suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
     }
 
     sql """ SET use_fix_replica = ${targetReplicaIdx} """
+    sql """ SET enable_match_without_inverted_index = false """
+    sql """ SET enable_fallback_on_missing_inverted_index = false """
     order_qt_icu """
         SELECT k1, k2 FROM test_multi_inverted_index_clone
         WHERE txt MATCH_PHRASE '営業職' USING ANALYZER analyzer_71271_icu

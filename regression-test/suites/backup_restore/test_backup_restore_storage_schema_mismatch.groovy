@@ -22,7 +22,12 @@ suite("test_backup_restore_storage_schema_mismatch", "backup_restore") {
         // Restoring a snapshot kept on local is not supported in cloud mode.
         return
     }
+    String dbName = "test_backup_restore_storage_schema_mismatch_db"
+    sql "CREATE DATABASE IF NOT EXISTS ${dbName}"
+    sql "USE ${dbName}"
+
     def syncer = getSyncer()
+    syncer.context.db = dbName
     String colSnapshot = "br_storage_schema_col_snap_" + UUID.randomUUID().toString().replace("-", "")
     String idxSnapshot = "br_storage_schema_idx_snap_" + UUID.randomUUID().toString().replace("-", "")
 
@@ -36,7 +41,7 @@ suite("test_backup_restore_storage_schema_mismatch", "backup_restore") {
     """
     sql "INSERT INTO br_storage_schema_col VALUES (1, 10, 'apple'), (2, 20, 'banana')"
     sql "ALTER TABLE br_storage_schema_col DROP COLUMN tmp"
-    sql """BACKUP SNAPSHOT ${context.dbName}.${colSnapshot} TO `__keep_on_local__`
+    sql """BACKUP SNAPSHOT ${dbName}.${colSnapshot} TO `__keep_on_local__`
         ON (br_storage_schema_col) PROPERTIES ("type" = "full")"""
     syncer.waitSnapshotFinish()
 
@@ -50,14 +55,14 @@ suite("test_backup_restore_storage_schema_mismatch", "backup_restore") {
     """
     assertTrue(syncer.getSnapshot(colSnapshot, "br_storage_schema_col"))
     assertTrue(syncer.restoreSnapshot())
-    syncer.waitRestoreError(context.dbName, "already exist but with different schema")
+    syncer.waitRestoreError(dbName, "already exist but with different schema")
 
     // Restoring after dropping the hand-made table creates it from the backup.
     sql "DROP TABLE br_storage_schema_col FORCE"
     assertTrue(syncer.getSnapshot(colSnapshot, "br_storage_schema_col"))
     assertTrue(syncer.restoreSnapshot())
-    syncer.waitAllRestoreFinish(context.dbName)
-    def restoreRows = sql_return_maparray "SHOW RESTORE FROM ${context.dbName}"
+    syncer.waitAllRestoreFinish(dbName)
+    def restoreRows = sql_return_maparray "SHOW RESTORE FROM ${dbName}"
     assertEquals("FINISHED", restoreRows.last().State)
     order_qt_col "SELECT * FROM br_storage_schema_col"
 
@@ -74,7 +79,7 @@ suite("test_backup_restore_storage_schema_mismatch", "backup_restore") {
         PROPERTIES ("replication_num" = "1")
     """
     sql "INSERT INTO br_storage_schema_idx VALUES (1, 'hello world'), (2, 'apache doris')"
-    sql """BACKUP SNAPSHOT ${context.dbName}.${idxSnapshot} TO `__keep_on_local__`
+    sql """BACKUP SNAPSHOT ${dbName}.${idxSnapshot} TO `__keep_on_local__`
         ON (br_storage_schema_idx) PROPERTIES ("type" = "full")"""
     syncer.waitSnapshotFinish()
 
@@ -91,13 +96,13 @@ suite("test_backup_restore_storage_schema_mismatch", "backup_restore") {
     """
     assertTrue(syncer.getSnapshot(idxSnapshot, "br_storage_schema_idx"))
     assertTrue(syncer.restoreSnapshot())
-    syncer.waitRestoreError(context.dbName, "already exist but with different schema")
+    syncer.waitRestoreError(dbName, "already exist but with different schema")
 
     sql "DROP TABLE br_storage_schema_idx FORCE"
     assertTrue(syncer.getSnapshot(idxSnapshot, "br_storage_schema_idx"))
     assertTrue(syncer.restoreSnapshot())
-    syncer.waitAllRestoreFinish(context.dbName)
-    restoreRows = sql_return_maparray "SHOW RESTORE FROM ${context.dbName}"
+    syncer.waitAllRestoreFinish(dbName)
+    restoreRows = sql_return_maparray "SHOW RESTORE FROM ${dbName}"
     assertEquals("FINISHED", restoreRows.last().State)
     order_qt_idx "SELECT * FROM br_storage_schema_idx WHERE v MATCH_ANY 'hello doris'"
 
@@ -105,8 +110,8 @@ suite("test_backup_restore_storage_schema_mismatch", "backup_restore") {
     sql "TRUNCATE TABLE br_storage_schema_idx"
     assertTrue(syncer.getSnapshot(idxSnapshot, "br_storage_schema_idx"))
     assertTrue(syncer.restoreSnapshot())
-    syncer.waitAllRestoreFinish(context.dbName)
-    restoreRows = sql_return_maparray "SHOW RESTORE FROM ${context.dbName}"
+    syncer.waitAllRestoreFinish(dbName)
+    restoreRows = sql_return_maparray "SHOW RESTORE FROM ${dbName}"
     assertEquals("FINISHED", restoreRows.last().State)
     order_qt_idx_again "SELECT * FROM br_storage_schema_idx WHERE v MATCH_ANY 'hello doris'"
 }
