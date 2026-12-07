@@ -315,7 +315,7 @@ void PartitionedHashJoinSinkOperatorTest::run_short_circuit_probe_case(ProbeRele
         ExecEnv::GetInstance()->_init_runtime_filter_timer_queue();
     }
     _helper.runtime_state->_query_options.__set_runtime_filter_wait_time_ms(
-            release == ProbeRelease::BY_TIMER ? 100 : 600000);
+            release == ProbeRelease::BY_TIMER ? 1000 : 600000);
     auto [_, sink_operator] = _helper.create_operators();
 
     auto shared_state = std::make_shared<MockPartitionedHashJoinSharedState>();

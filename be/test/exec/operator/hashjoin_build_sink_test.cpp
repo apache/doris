@@ -751,7 +751,8 @@ protected:
         if (with_runtime_filter) {
             auto src_expr = tnode.hash_join_node.eq_join_conjuncts[0].right;
             tnode.__isset.runtime_filters = true;
-            tnode.runtime_filters.push_back(TRuntimeFilterDescBuilder(0, src_expr, 0).build());
+            tnode.runtime_filters.push_back(
+                    TRuntimeFilterDescBuilder(0, src_expr, 0).set_is_broadcast_join(true).build());
         }
         // Each task registers its runtime filter producers in its own local manager.
         auto prepare_runtime_filters = [&](MockRuntimeState* state) {

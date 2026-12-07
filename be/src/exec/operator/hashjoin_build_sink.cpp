@@ -126,14 +126,14 @@ Status HashJoinBuildSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo
     return Status::OK();
 }
 
-int32_t short_circuit_probe_max_hold_ms(RuntimeState* state) {
+int32_t short_circuit_probe_hold_ms(RuntimeState* state) {
     return std::min(state->runtime_filter_wait_time_ms(), config::short_circuit_probe_max_hold_ms);
 }
 
 std::shared_ptr<RuntimeFilterTimer> start_probe_release_timer(
         RuntimeState* state, std::shared_ptr<Dependency> probe_dependency) {
     auto timer = std::make_shared<RuntimeFilterTimer>(
-            MonotonicMillis(), short_circuit_probe_max_hold_ms(state), std::move(probe_dependency));
+            MonotonicMillis(), short_circuit_probe_hold_ms(state), std::move(probe_dependency));
     ExecEnv::GetInstance()->runtime_filter_timer_queue()->push_filter_timer({timer});
     return timer;
 }
@@ -982,7 +982,7 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
         // So hold it until close() or the release timer, also on non-builders of a shared hash
         // table, whose filters go to the local merger.
         if (!_runtime_filter_descs.empty() && local_state._shared_state->short_circuit_for_probe &&
-            short_circuit_probe_max_hold_ms(state) > 0) {
+            short_circuit_probe_hold_ms(state) > 0) {
             const auto channel = _use_shared_hash_table ? local_state._task_idx : 0;
             local_state._release_probe_on_close = true;
             local_state._release_probe_timer = start_probe_release_timer(

@@ -28,7 +28,7 @@ class HashJoinBuildSinkOperatorX;
 // How long a short-circuited probe is held back until the runtime filters are published:
 // `runtime_filter_wait_time_ms` capped by `config::short_circuit_probe_max_hold_ms`. 0 means no
 // hold. The timer bounds the hold, e.g. when the size sync of another BE never completes.
-int32_t short_circuit_probe_max_hold_ms(RuntimeState* state);
+int32_t short_circuit_probe_hold_ms(RuntimeState* state);
 std::shared_ptr<RuntimeFilterTimer> start_probe_release_timer(
         RuntimeState* state, std::shared_ptr<Dependency> probe_dependency);
 
