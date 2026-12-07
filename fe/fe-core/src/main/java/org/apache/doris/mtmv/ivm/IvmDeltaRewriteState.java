@@ -18,12 +18,12 @@
 package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
-import org.apache.doris.catalog.stream.StreamRowCountEstimator;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -383,9 +383,12 @@ class IvmDeltaRewriteState {
                     continue;
                 }
                 hasPendingPartition = true;
-                long partRows = StreamRowCountEstimator.rowCount(partition.getIndex(table.getBaseIndexId()));
-                if (partRows > 0) {
-                    tableRebuildRows = LongMath.saturatedAdd(tableRebuildRows, partRows);
+                MaterializedIndex baseIndex = partition.getIndex(table.getBaseIndexId());
+                if (baseIndex != null) {
+                    long partRows = baseIndex.getRowCount();
+                    if (partRows > 0) {
+                        tableRebuildRows = LongMath.saturatedAdd(tableRebuildRows, partRows);
+                    }
                 }
             }
             if (hasPendingPartition && tableRebuildRows == 0L && !hasWindowLimit) {
