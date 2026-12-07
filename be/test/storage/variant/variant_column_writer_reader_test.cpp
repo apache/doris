@@ -11353,6 +11353,11 @@ TEST_F(VariantColumnWriterReaderTest, ReopenedVariantRowsetLayoutAndValues) {
                 };
                 path_values("hot", {"9007199254740995", "9007199254740998", "NULL"});
                 path_values("a.c", {"9007199254740993", "NULL", "NULL"});
+                path_values("a-b", {"9007199254740994", "NULL", "NULL"});
+                path_values("é", {"9007199254740996", "NULL", "NULL"});
+                path_values("中", {"9007199254740997", "NULL", "NULL"});
+                path_values("a", {R"({"c":9007199254740993})", "NULL", "NULL"});
+                path_values("a.missing", {"NULL", "NULL", "NULL"});
 
                 for (int bucket = 0; bucket < buckets; ++bucket) {
                     SCOPED_TRACE(bucket);
