@@ -124,8 +124,13 @@ class IvmJoinDeltaHandler {
         for (int i = 0; i < join.children().size(); i++) {
             Optional<IvmDeltaRewriteResult> delta = join.child(i).accept(visitor, context);
             if (delta.isPresent()) {
-                contributions.add(rewriteJoinContribution(join, i == 0,
-                        rebindDeltaToSource(join.child(i), delta.get()), rewriteState));
+                IvmDeltaRewriteResult boundDelta = rebindDeltaToSource(join.child(i), delta.get());
+                if (i == 1 && join.getJoinType() == JoinType.LEFT_SEMI_JOIN) {
+                    contributions.add(rewriteSemiJoinTransition(join, boundDelta, rewriteState, true));
+                    contributions.add(rewriteSemiJoinTransition(join, boundDelta, rewriteState, false));
+                } else {
+                    contributions.add(rewriteJoinContribution(join, i == 0, boundDelta, rewriteState));
+                }
             }
         }
         return helper.combineDeltaResults(contributions, join.getOutput());
@@ -158,15 +163,57 @@ class IvmJoinDeltaHandler {
             return rewriteOuterContribution(join, deltaOnLeft, delta, leftInput, rightInput, rewriteState);
         } else if (deltaOnLeft) {
             Pair<Plan, Map<Slot, Slot>> rightPreSnapshot = helper.preSnapshot(join.right(), rewriteState);
-            return rewriteInnerJoinContribution(join, true, delta.plan,
+            return rewriteDirectJoinContribution(join, true, delta.plan,
                     helper.mapBusinessOutputs(join.left().getOutput(), delta.plan.getOutput()),
                     rightPreSnapshot.first, rightPreSnapshot.second, delta, rewriteState);
         } else {
             Pair<Plan, Map<Slot, Slot>> leftPostSnapshot = helper.postSnapshot(join.left(), rewriteState);
-            return rewriteInnerJoinContribution(join, false, leftPostSnapshot.first,
+            return rewriteDirectJoinContribution(join, false, leftPostSnapshot.first,
                     helper.mapBusinessOutputs(join.left().getOutput(), leftPostSnapshot.first.getOutput()), delta.plan,
                     helper.mapBusinessOutputs(join.right().getOutput(), delta.plan.getOutput()), delta, rewriteState);
         }
+    }
+
+    /**
+     * Right-side changes affect a semi join only when a left row gains its first match or loses its last.
+     * The left delta has already been evaluated against the old right side. Use the new left state here so
+     * two-sided changes are counted once, and check both right snapshots to handle duplicate matches.
+     */
+    private IvmDeltaRewriteResult rewriteSemiJoinTransition(LogicalJoin<? extends Plan, ? extends Plan> join,
+            IvmDeltaRewriteResult rightDelta, IvmDeltaRewriteState rewriteState, boolean insert) {
+        SideInput left = sideInput(join.left(), helper.postSnapshot(join.left(), rewriteState));
+        SideInput changedRight = sideInput(join.right(), helper.freshPlan(rightDelta.plan).first);
+        SideInput before = sideInput(join.right(), helper.preSnapshot(join.right(), rewriteState));
+        SideInput after = sideInput(join.right(), helper.postSnapshot(join.right(), rewriteState));
+        LogicalJoin<Plan, Plan> affected = buildMembershipJoin(join, JoinType.LEFT_SEMI_JOIN,
+                left, changedRight);
+        LogicalJoin<Plan, Plan> matched = buildMembershipJoin(join, JoinType.LEFT_SEMI_JOIN,
+                new SideInput(affected, left.mapping), insert ? after : before);
+        LogicalJoin<Plan, Plan> transitioned = buildMembershipJoin(join, JoinType.LEFT_ANTI_JOIN,
+                new SideInput(matched, left.mapping), insert ? before : after);
+
+        ImmutableList.Builder<NamedExpression> projects = ImmutableList.builder();
+        for (Slot slot : join.getOutput()) {
+            projects.add(new Alias(left.mapping.get(slot), slot.getName()));
+        }
+        TinyIntLiteral factor = new TinyIntLiteral((byte) (insert ? 1 : -1));
+        Alias dmlFactor = new Alias(factor, Column.IVM_DML_FACTOR_COL);
+        // The right child is visited after the left, so its sequence wins for a row changed by both sides.
+        Alias sequence = new Alias(rewriteState.toSequenceByDmlFactor(factor, rightDelta.maxDeltaIndex),
+                Column.SEQUENCE_COL);
+        projects.add(dmlFactor);
+        projects.add(sequence);
+        LogicalProject<Plan> project = new LogicalProject<>(projects.build(), transitioned);
+        return new IvmDeltaRewriteResult(project, dmlFactor.toSlot(), sequence.toSlot(), rightDelta.maxDeltaIndex);
+    }
+
+    private LogicalJoin<Plan, Plan> buildMembershipJoin(LogicalJoin<? extends Plan, ? extends Plan> join,
+            JoinType joinType, SideInput left, SideInput right) {
+        Map<Slot, Slot> mapping = new HashMap<>(left.mapping);
+        mapping.putAll(right.mapping);
+        return new LogicalJoin<>(joinType, ExpressionUtils.replace(join.getHashJoinConjuncts(), mapping),
+                ExpressionUtils.replace(join.getOtherJoinConjuncts(), mapping), left.plan, right.plan,
+                JoinReorderContext.EMPTY);
     }
 
     private IvmDeltaRewriteResult rewriteOuterContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
@@ -189,7 +236,7 @@ class IvmJoinDeltaHandler {
                 deltaSideChild, rewriteState, delta.maxDeltaIndex));
     }
 
-    private IvmDeltaRewriteResult rewriteInnerJoinContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
+    private IvmDeltaRewriteResult rewriteDirectJoinContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
             boolean deltaOnLeft, Plan leftPlan, Map<Slot, Slot> leftMapping,
             Plan rightPlan, Map<Slot, Slot> rightMapping, IvmDeltaRewriteResult delta,
             IvmDeltaRewriteState rewriteState) {

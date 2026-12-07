@@ -25,6 +25,7 @@ import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.mtmv.ivm.IvmRewriteResult;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.jobs.JobContext;
+import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
@@ -113,13 +114,10 @@ public class IvmNormalizeMTMV implements CustomRewriter {
      * <p>{@link KeysType#DUP_KEYS} means the MV is a detail table a refresh only ever appends to,
      * and it needs both halves of "no refresh can undo or rewrite a row the MV already holds": every
      * base table is an append-only detail table, whose changelog carries APPEND events only, and no
-     * operator of the query corrects a row already materialized. Of the operators the normalize
-     * supports, exactly two do correct one -- an aggregate, whose delta changes the row of a group
-     * (DISTINCT included, and GROUPING SETS, which is a repeat of aggregates), and an outer join,
-     * whose null side stops matching -- so those are what this asks for. Everything else that would
-     * need the row-id path is outside what the normalize supports and is rejected there instead
-     * (UNION DISTINCT, semi/anti joins, windows, limits), which is why this names the two rather
-     * than every shape that is not.
+     * operator of the query needs the row-id delta path. An aggregate can change a group's row, and
+     * an outer join can replace a null-extended row. A left semi join uses the same row-id path to
+     * handle the first and last matching row on the right. Unsupported shapes are rejected during
+     * normalization.
      *
      * <p>A query that qualifies for the detail model is still built on the unique-key one when the MV
      * is created with {@code ivm_force_mow}, which is the user's way to ask for the model that
@@ -138,9 +136,13 @@ public class IvmNormalizeMTMV implements CustomRewriter {
                 node instanceof LogicalAggregate
                         || node instanceof LogicalRepeat
                         || (node instanceof LogicalJoin
-                                && ((LogicalJoin<?, ?>) node).getJoinType().isOuterJoin())
+                                && usesRowIdForJoin(((LogicalJoin<?, ?>) node).getJoinType()))
                         || (node instanceof SupportChangelog
                                 && !((SupportChangelog) node).isChangelogAppendOnly()));
         return needsRowIdMaintenance ? KeysType.UNIQUE_KEYS : KeysType.DUP_KEYS;
+    }
+
+    private boolean usesRowIdForJoin(JoinType type) {
+        return type.isOuterJoin() || type == JoinType.LEFT_SEMI_JOIN;
     }
 }

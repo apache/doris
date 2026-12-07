@@ -19,6 +19,9 @@ package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeNameFormat;
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -27,9 +30,12 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.util.JoinUtils;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -46,7 +52,7 @@ import java.util.stream.Collectors;
  *
  * <p>The join gate is the one gate that carries a per-model policy: how many join types a model can
  * maintain differs. An append-only detail MV maintains only {@link #DETAIL_JOIN_TYPES}, a unique-key MV
- * also maintains the outer joins ({@link #UNIQ_JOIN_TYPES}). The accepted set is therefore the caller's,
+ * also maintains outer and left semi joins ({@link #UNIQ_JOIN_TYPES}). The accepted set is therefore the caller's,
  * but the gate as a whole is shared, because a mark join's mark is orthogonal to its type: the apply
  * rewrites put one on a LEFT_SEMI, a LEFT_ANTI, a NULL_AWARE_LEFT_ANTI, or even a CROSS join, so a test
  * of the join type alone does not reject it. A mark join reaches rows the MV does not hold as the query's
@@ -63,7 +69,8 @@ final class IvmNormalizeCommonChecker {
     /** Join types a unique-key MV can maintain; see {@link IvmNormalizeUniqKeysMTMV}. */
     static final Set<JoinType> UNIQ_JOIN_TYPES =
             ImmutableSet.of(JoinType.INNER_JOIN, JoinType.CROSS_JOIN,
-                    JoinType.LEFT_OUTER_JOIN, JoinType.RIGHT_OUTER_JOIN, JoinType.FULL_OUTER_JOIN);
+                    JoinType.LEFT_OUTER_JOIN, JoinType.RIGHT_OUTER_JOIN, JoinType.FULL_OUTER_JOIN,
+                    JoinType.LEFT_SEMI_JOIN);
 
     private IvmNormalizeCommonChecker() {
     }
@@ -127,6 +134,30 @@ final class IvmNormalizeCommonChecker {
                     "IVM does not support join type " + join.getJoinType() + ". Only "
                             + allowedJoinTypes.stream().map(JoinType::toString).collect(Collectors.joining(", "))
                             + " are supported.");
+        }
+        if (join.getJoinType() == JoinType.LEFT_SEMI_JOIN) {
+            checkSemiJoinCondition(join);
+        }
+    }
+
+    private static void checkSemiJoinCondition(LogicalJoin<? extends Plan, ? extends Plan> join) {
+        List<Expression> conditions = ImmutableList.<Expression>builder()
+                .addAll(join.getHashJoinConjuncts())
+                .addAll(join.getOtherJoinConjuncts())
+                .build();
+        Pair<List<Expression>, List<Expression>> equiAndResidual = JoinUtils.extractExpressionForHashTable(
+                join.left().getOutput(), join.right().getOutput(), conditions);
+        if (equiAndResidual.first.isEmpty() || !equiAndResidual.second.isEmpty()
+                || conditions.stream().anyMatch(e -> !(e instanceof EqualTo))) {
+            throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
+                    "IVM LEFT SEMI JOIN requires ordinary equality join predicates");
+        }
+        // An ON input can be a slot for a volatile expression from a child projection.
+        // Matching the delta and the two snapshots must evaluate the same inputs.
+        if (join.anyMatch(node -> ((Plan) node).getExpressions().stream()
+                .anyMatch(Expression::containsNondeterministic))) {
+            throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
+                    "IVM LEFT SEMI JOIN requires deterministic inputs and join predicates");
         }
     }
 }

@@ -30,6 +30,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
@@ -38,6 +39,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MurmurHash3128;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Uuid;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -712,10 +714,47 @@ class IvmNormalizeUniqKeysMTMVJoinTest extends IvmDeltaTestBase {
     }
 
     @Test
+    void testNormalizeLeftSemiJoinPreservesLeftIdentity() {
+        LogicalOlapScan left = buildMowScan(1, "semi_left");
+        LogicalOlapScan right = buildMowScan(2, "semi_right");
+        LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                ImmutableList.of(new EqualTo(left.getOutput().get(0), right.getOutput().get(0))),
+                left, right, JoinReorderContext.EMPTY);
+        IvmRewriteResult result = getRewriteResult(join);
+        LogicalJoin<?, ?> normalizedJoin = (LogicalJoin<?, ?>) result.getNormalizedPlan()
+                .collectToList(LogicalJoin.class::isInstance).get(0);
+        Slot id = IvmUtil.findRowIdSlot(normalizedJoin.getOutput(), "semi join");
+        Assertions.assertEquals(IvmUtil.findRowIdSlot(normalizedJoin.left().getOutput(), "left"), id);
+        Assertions.assertTrue(result.isDeterministic(id));
+    }
+
+    @Test
+    void testNormalizeRejectsNonEquiLeftSemiJoin() {
+        LogicalOlapScan left = buildMowScan(1, "semi_left");
+        LogicalOlapScan right = buildMowScan(2, "semi_right");
+        LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                ImmutableList.of(), ImmutableList.of(new GreaterThan(left.getOutput().get(0), right.getOutput().get(0))),
+                left, right, JoinReorderContext.EMPTY);
+        assertIvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED, () -> normalizeJoinPlan(join));
+    }
+
+    @Test
+    void testNormalizeRejectsVolatileLeftSemiJoinInput() {
+        LogicalOlapScan left = buildMowScan(1, "semi_left");
+        LogicalOlapScan right = buildMowScan(2, "semi_right");
+        Alias volatileKey = new Alias(new Uuid(), "volatile_key");
+        LogicalProject<?> volatileRight = new LogicalProject<>(ImmutableList.of(volatileKey), right);
+        LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                ImmutableList.of(new EqualTo(left.getOutput().get(0), volatileKey.toSlot())),
+                left, volatileRight, JoinReorderContext.EMPTY);
+        assertIvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED, () -> normalizeJoinPlan(join));
+    }
+
+    @Test
     void testNormalizeUnsupportedJoinTypeThrowsPlanPattern() {
         LogicalOlapScan scanA = buildMowScan(1, "a");
         LogicalOlapScan scanB = buildMowScan(2, "b");
-        LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+        LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.LEFT_ANTI_JOIN,
                 ImmutableList.of(new EqualTo(scanA.getOutput().get(0), scanB.getOutput().get(0))),
                 scanA, scanB, JoinReorderContext.EMPTY);
 

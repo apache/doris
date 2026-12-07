@@ -507,6 +507,22 @@ public class CreateMTMVCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testCreateIvmLeftSemiJoinWithAppendOnlyInputsUsesUniqueKey() throws Exception {
+        createIvmDupTable("ivm_semi_dup_left");
+        createIvmDupTable("ivm_semi_dup_right");
+        createMtmv("CREATE MATERIALIZED VIEW ivm_semi_dup_mv\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT l.k1, l.v1 FROM ivm_semi_dup_left l\n"
+                + " LEFT SEMI JOIN ivm_semi_dup_right r ON l.k1 = r.k1;");
+
+        MTMV mtmv = getMtmv("ivm_semi_dup_mv");
+        Assertions.assertTrue(mtmv.isIvm());
+        Assertions.assertTrue(mtmv.getEnableUniqueKeyMergeOnWrite());
+        Assertions.assertNotNull(mtmv.getColumn(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
     public void testCreateIncrementalMTMVRejectsNonIvmMtmvBase() throws Exception {
         createIvmMowTable("mtmv_non_ivm_base_source");
         boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
