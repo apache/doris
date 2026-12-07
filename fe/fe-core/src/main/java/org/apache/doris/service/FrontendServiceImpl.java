@@ -3161,11 +3161,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             status.setStatusCode(TStatusCode.NOT_FOUND);
             status.addToErrorMsgs(e.getMessage());
         } catch (UserException e) {
-            LOG.warn("failed to get stream load plan, label: {}", request.getLabel(), e);
+            logStreamLoadPlanFailure("failed to get stream load plan, label: {}", request, e);
             status.setStatusCode(TStatusCode.ANALYSIS_ERROR);
             status.addToErrorMsgs(e.getMessage());
         } catch (Throwable e) {
-            LOG.warn("stream load catch unknown result, label: {}", request.getLabel(), e);
+            logStreamLoadPlanFailure("stream load catch unknown result, label: {}", request, e);
             status.setStatusCode(TStatusCode.INTERNAL_ERROR);
             status.addToErrorMsgs(e.getClass().getSimpleName() + ": " + Strings.nullToEmpty(e.getMessage()));
             return result;
@@ -3173,6 +3173,15 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             ConnectContext.remove();
         }
         return result;
+    }
+
+    private static void logStreamLoadPlanFailure(String message, TStreamLoadPutRequest request, Throwable error) {
+        if (Strings.isNullOrEmpty(request.getLoadSql())) {
+            LOG.warn(message, request.getLabel(), error);
+        } else {
+            // SQL planning exceptions can repeat the original input in their message and cause.
+            LOG.warn(message + " ({})", request.getLabel(), error.getClass().getSimpleName());
+        }
     }
 
     private void deleteMultiTableStreamLoadJobIndex(long txnId) {
@@ -3253,10 +3262,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             // coord.getQueryOptions().setNewVersionUnixTimestamp(true);
             httpStreamParams.setParams(coord.getStreamLoadPlan());
         } catch (UserException e) {
-            LOG.warn("exec sql error", e);
+            LOG.warn("exec sql error ({})", e.getClass().getSimpleName());
             throw e;
         } catch (Throwable e) {
-            LOG.warn("exec sql: {} catch unknown result. ", originStmt, e);
+            LOG.warn("exec sql error catch unknown result ({})", e.getClass().getSimpleName());
             throw new UserException("exec sql error catch unknown result. " + e.getMessage());
         }
         return httpStreamParams;
@@ -3336,10 +3345,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             setHttpStreamLoadTableProperties(httpStreamParams, result);
             result.setWaitInternalGroupCommitFinish(Config.wait_internal_group_commit_finish);
         } catch (UserException e) {
-            LOG.warn("exec sql error", e);
+            LOG.warn("exec sql error ({})", e.getClass().getSimpleName());
             throw e;
         } catch (Throwable e) {
-            LOG.warn("exec sql error catch unknown result.", e);
+            LOG.warn("exec sql error catch unknown result ({})", e.getClass().getSimpleName());
             throw new UserException("exec sql error catch unknown result." + e);
         }
     }
