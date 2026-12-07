@@ -87,6 +87,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private Runnable invalidate;
     private DeltaLakeWriteSchema schema;
     private DeltaLakeOverwrite overwrite;
+    private DeltaLakeStatementScope.ReadFence readFence = DeltaLakeStatementScope.ReadFence.NONE;
     private String probe;
     private State state = State.OPEN;
     private long rows;
@@ -110,6 +111,13 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
             DeltaLakeOverwrite overwrite, DeltaLakeTableHandle table, DeltaLakeUnityCatalog.WriteStorage storage,
             Runnable invalidateCaches) {
+        beginWrite(snapshot, binding, location, overwrite, table, storage,
+                DeltaLakeStatementScope.ReadFence.NONE, invalidateCaches);
+    }
+
+    synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
+            DeltaLakeOverwrite overwrite, DeltaLakeTableHandle table, DeltaLakeUnityCatalog.WriteStorage storage,
+            DeltaLakeStatementScope.ReadFence readFence, Runnable invalidateCaches) {
         if (state != State.OPEN || base != null) {
             throw new DorisConnectorException("Delta transaction is already bound or closed");
         }
@@ -117,6 +125,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             throw new DorisConnectorException("Delta INSERT output path differs from the analyzed table");
         }
         this.overwrite = overwrite;
+        this.readFence = readFence;
         this.table = table;
         this.storage = storage;
         schema = binding;
@@ -233,6 +242,10 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             state = State.COMMITTING;
         }
         try {
+            // An unbound/legacy transaction has NONE. A bound view also validates no-output writes.
+            if (readFence != DeltaLakeStatementScope.ReadFence.NONE) {
+                readFence.isSelfRead(base.getVersion());
+            }
             // A static overwrite can remove existing files even when the SELECT produced no rows.
             boolean staticOverwrite = overwrite != null
                     && overwrite.mode() != DeltaLakeOverwrite.Mode.DYNAMIC_PARTITION;
@@ -300,7 +313,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                         return;
                     }
                 }
-                result = write.commit(engine, schema, files.values(), removals);
+                result = write.commit(engine, schema, files.values(), removals,
+                        readFence.isSelfRead(base.getVersion()));
             } catch (Exception failure) {
                 if ((removals != null || catalog != null) && attempts.uncertainVersions.isEmpty()
                         && !hasCause(failure, CommitStateUnknownException.class)
@@ -308,6 +322,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                         && DeltaKernelCompat.versionConflict(limit)) {
                     attempt = rebase(attempt, verifyTableIdentity(), removals, fingerprint, retries);
                     continue;
+                }
+                if (attempts.uncertainVersions.isEmpty() && !hasCause(failure, CommitStateUnknownException.class)
+                        && failure instanceof MaxCommitRetryLimitReachedException limit
+                        && DeltaKernelCompat.versionConflict(limit) && readFence.isSelfRead(base.getVersion())) {
+                    throw selfReadConflict(failure);
                 }
                 resolveFailure(engine, attempts, removals, failure);
                 return;
@@ -326,6 +345,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         if (retries == maxRetries) {
             throw new DorisConnectorException(operationName() + " exhausted " + retries + " retries");
         }
+        if (latest.getVersion() > attempt.getVersion() && readFence.isSelfRead(base.getVersion())) {
+            throw selfReadConflict(null);
+        }
         if (latest.getVersion() <= attempt.getVersion()
                 || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(latest))) {
             throw new DorisConnectorException("Concurrent table change during " + operationName());
@@ -335,6 +357,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     commitRange(attempt.getVersion() + 1, latest.getVersion()));
         }
         return latest;
+    }
+
+    private DorisConnectorException selfReadConflict(Throwable cause) {
+        return new DorisConnectorException("Delta " + operationName()
+                + " self-read conflicts with a concurrent table version; retry the statement", cause);
     }
 
     private void resolveFailure(Engine engine, Attempts attempts, DeltaKernelCompat.OverwriteFiles removals,
@@ -585,6 +612,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         storage = null;
         schema = null;
         overwrite = null;
+        readFence = DeltaLakeStatementScope.ReadFence.NONE;
         invalidate = null;
     }
 

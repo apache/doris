@@ -77,6 +77,34 @@ class DeltaLakeStatementScopeTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void readFenceIsLivePerPhysicalTableAndPreservesEveryObservedVersion() throws Exception {
+        Snapshot old = create();
+        var handle = new DeltaLakeTableHandle("db", "t", old);
+        var scope = new TestingConnectorSession(QUERY).getStatementScope();
+        try {
+            var writer = session(QUERY, 1, scope);
+            var reader = session(QUERY, 2, scope);
+            var fence = DeltaLakeStatementScope.readFence(writer, handle, runtime);
+            Assertions.assertFalse(fence.isSelfRead(0));
+            DeltaLakeStatementScope.recordRead(reader, handle.withTimeTravel(true), runtime);
+            Assertions.assertFalse(fence.isSelfRead(0), "historical read at the same version is exempt");
+            DeltaLakeStatementScope.recordRead(reader, handle.asSystemTable(DeltaLakeTableKind.FILES), runtime);
+            Assertions.assertTrue(fence.isSelfRead(0));
+            DeltaLakeStatementScope.recordRead(reader, handle.withTimeTravel(true), runtime);
+            Assertions.assertTrue(fence.isSelfRead(0), "TT must not erase an existing ordinary dependency");
+            append();
+            var newer = new DeltaLakeTableHandle("db", "t", latest());
+            DeltaLakeStatementScope.recordRead(reader, newer, runtime);
+            Assertions.assertThrows(DorisConnectorException.class, () -> fence.isSelfRead(0));
+            Assertions.assertThrows(DorisConnectorException.class, () -> fence.isSelfRead(1));
+            Assertions.assertFalse(DeltaLakeStatementScope.readFence(session("next-query", 1, scope), handle, runtime)
+                    .isSelfRead(0));
+        } finally {
+            scope.closeAll();
+        }
+    }
+
+    @Test
     void coordinatesAreSharedButSnapshotsUseEachCallersEngineAndRegistration() throws Exception {
         Snapshot old = create();
         append();

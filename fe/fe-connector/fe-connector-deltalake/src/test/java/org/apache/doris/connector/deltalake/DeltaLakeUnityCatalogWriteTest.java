@@ -691,6 +691,28 @@ class DeltaLakeUnityCatalogWriteTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void managedSelfReadAppendRejectsAdvanceAndRatificationCollision(boolean atPublication) throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            appendManaged(connector, 1, false, false);
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> appendManaged(connector, 2, false, false, Map.of(), true, () -> {
+                        if (atPublication) {
+                            stagedConflicts.set(1);
+                        } else {
+                            appendManaged(connector, 3, false, true);
+                        }
+                    }));
+            Assertions.assertTrue(failure.getMessage().contains("self-read"), failure::getMessage);
+            Assertions.assertEquals(2, catalogVersion.get());
+            Assertions.assertFalse(Files.exists(warehouse.resolve("table/part-00000-a-b-c-d-2.c000.snappy.parquet")));
+        }
+    }
+
     @Test
     void managedAppendExhaustsTenRebasesWithInsertDiagnostic() throws Exception {
         try (var uc = resolver()) {
@@ -852,6 +874,16 @@ class DeltaLakeUnityCatalogWriteTest {
 
     private void appendManaged(Connector connector, int sequence, boolean overwrite, boolean lose,
             Map<String, String> spec) throws Exception {
+        appendManaged(connector, sequence, overwrite, lose, spec, false, () -> { });
+    }
+
+    @FunctionalInterface
+    private interface CommitCheckpoint {
+        void run() throws Exception;
+    }
+
+    private void appendManaged(Connector connector, int sequence, boolean overwrite, boolean lose,
+            Map<String, String> spec, boolean selfRead, CommitCheckpoint checkpoint) throws Exception {
         var session = new TestingConnectorSession("a-b") {
             private ConnectorTransaction current;
 
@@ -889,6 +921,11 @@ class DeltaLakeUnityCatalogWriteTest {
                     .setPartitionValues(spec.isEmpty() ? List.of() : List.of("1"))
                     .setPartitionNullMask(spec.isEmpty() ? List.of() : List.of(false));
             transaction.addCommitData(new TSerializer(new TBinaryProtocol.Factory()).serialize(data));
+            if (selfRead) {
+                var pin = metadata.beginQuerySnapshot(session, handle).orElseThrow();
+                metadata.applySnapshot(session, handle, pin);
+            }
+            checkpoint.run();
             loseResponse.set(lose);
             transaction.commit();
             Assertions.assertTrue(Files.exists(file));

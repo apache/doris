@@ -378,6 +378,28 @@ class DeltaLakeCdfTest {
         String gap = Instant.ofEpochMilli(ict + 10).toString();
         var empty = pin(base, Map.of("start_timestamp", gap, "end_timestamp", gap));
         Assertions.assertEquals(new DeltaLakeCdfRange(3, 2, 2), DeltaLakeCdfRange.fromPin(empty));
+        Assertions.assertEquals("time-travel", both.getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+        Assertions.assertEquals("time-travel", empty.getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+        var closedAtLatest = pin(base, Map.of("start_version", "1", "end_version", "3"));
+        Assertions.assertEquals("time-travel",
+                closedAtLatest.getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+        var changes = metadata.getSysTableHandle(null, base, "changes").orElseThrow();
+        var closed = (DeltaLakeTableHandle) metadata.applySnapshot(null, changes, both);
+        Assertions.assertTrue(closed.isTimeTravel());
+        Assertions.assertEquals(DeltaLakeCdfRange.fromPin(both), closed.cdf());
+        for (var bounds : List.of(Map.of("start_version", "1"),
+                Map.of("start_version", "1", "end_version", "99"))) {
+            var live = pin(base, bounds);
+            Assertions.assertEquals(3, live.getSnapshotId());
+            Assertions.assertEquals("ordinary", live.getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+            var liveHandle = (DeltaLakeTableHandle) metadata.applySnapshot(null, changes, live);
+            Assertions.assertFalse(liveHandle.isTimeTravel());
+            Assertions.assertEquals(DeltaLakeCdfRange.fromPin(live), liveHandle.cdf());
+        }
+        Assertions.assertEquals("time-travel", pin(base, Map.of("start_version", "1", "end_timestamp",
+                Instant.ofEpochMilli(ict + 200).toString())).getProperties().get(DeltaLakeConnectorMetadata.READ_MODE));
+        Assertions.assertThrows(DorisConnectorException.class, () -> pin(base, Map.of("start_version", "1",
+                "end_timestamp", Instant.ofEpochMilli(ict + 999).toString())));
         Assertions.assertEquals(3, pin(base, Map.of("start_timestamp", gap, "end_version", "3")).getSnapshotId());
         Assertions.assertThrows(RuntimeException.class, () -> pin(base, Map.of("start_version", "0",
                 "end_timestamp", Instant.ofEpochMilli(999).toString())));

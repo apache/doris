@@ -62,6 +62,23 @@ class DeltaLakeSnapshotPinTest {
     private final Engine engine = DefaultEngine.create(new Configuration());
 
     @Test
+    void readModeCopiesDoNotMutateCachedHandlesAndSurviveSerialization() throws Exception {
+        commit(0, "id", new StructType().add("id", LongType.LONG));
+        Snapshot snapshot = TableManager.loadSnapshot(table.toString()).build(engine);
+        var ordinary = new DeltaLakeTableHandle("db", "table", snapshot);
+        var historical = ordinary.withTimeTravel(true);
+        Assertions.assertFalse(ordinary.isTimeTravel());
+        Assertions.assertTrue(historical.isTimeTravel());
+        Assertions.assertTrue(historical.withoutSnapshot().isTimeTravel());
+        Assertions.assertTrue(historical.withSnapshot(snapshot).isTimeTravel());
+        Assertions.assertTrue(historical.asSystemTable(DeltaLakeTableKind.FILES).isTimeTravel());
+        Assertions.assertTrue(historical.withCdf(new DeltaLakeCdfRange(0, 0, 0)).isTimeTravel());
+        Assertions.assertTrue(roundTrip(historical).isTimeTravel());
+        Assertions.assertFalse(historical.withTimeTravel(false).isTimeTravel());
+        Assertions.assertTrue(historical.isTimeTravel());
+    }
+
+    @Test
     void alignedHandleReusesSnapshotAndReferenceWithoutChangingTheOriginalPin() throws Exception {
         var schema = new StructType().add("id", LongType.LONG);
         commit(0, "original", schema);

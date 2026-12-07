@@ -684,12 +684,12 @@ final class DeltaKernelCompat {
 
     record WriteAttempt(Snapshot snapshot, boolean mixedCdf, boolean managed) {
         TransactionCommitResult commit(Engine engine, DeltaLakeWriteSchema schema,
-                Collection<TDeltaLakeCommitData> files, OverwriteFiles removals) throws IOException {
+                Collection<TDeltaLakeCommitData> files, OverwriteFiles removals, boolean selfRead) throws IOException {
             if (removals != null) {
                 checkAppendOnly(snapshot.getMetadata(), true);
             }
             Transaction txn = snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
-                    .withMaxRetries(removals == null && !managed ? 10 : 0).build(engine);
+                    .withMaxRetries(removals == null && !managed && !selfRead ? 10 : 0).build(engine);
             Row state = txn.getTransactionState(engine);
             List<Row> actions = new ArrayList<>(files.size() + (removals == null ? 0 : removals.actions.size()));
             if (removals != null) {

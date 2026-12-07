@@ -218,6 +218,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         DeltaLakeConnectorTransaction transaction = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
                 .orElseThrow(() -> new DorisConnectorException("Delta Lake INSERT requires a bound transaction"));
         transaction.beginWrite(base, binding, location, scope, table, storage,
+                DeltaLakeStatementScope.readFence(session, table, runtime),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }

@@ -174,7 +174,7 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
             }
             if (readFirst) {
                 var failure = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
-                Assertions.assertTrue(failure.getMessage().contains("conflicts with OVERWRITE"), failure::getMessage);
+                Assertions.assertTrue(failure.getMessage().contains("self-read"), failure::getMessage);
                 Assertions.assertEquals(2, latest().getVersion());
                 Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2), name(OTHER, 1)), activeNames());
                 Assertions.assertTrue(request.getBoundWriteMetadataIdentity().contains(":1:"));
@@ -261,9 +261,9 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
     }
 
     @ParameterizedTest
-    @CsvSource({"WHOLE_TABLE,a,true", "STATIC_PARTITION,a,true", "DYNAMIC_PARTITION,a,true",
-            "STATIC_PARTITION,b,false", "DYNAMIC_PARTITION,b,false"})
-    void readBeforeWriteKeepsItsBaseAndChecksExternalAppends(String mode, String target, boolean conflict)
+    @CsvSource({"WHOLE_TABLE,a", "STATIC_PARTITION,a", "DYNAMIC_PARTITION,a",
+            "STATIC_PARTITION,b", "DYNAMIC_PARTITION,b"})
+    void readBeforeWriteKeepsItsBaseAndChecksExternalAppends(String mode, String target)
             throws Exception {
         try (Connector connector = selfOverwriteConnector();
                 ConnectorMetadata metadata = connector.getMetadata(null);
@@ -286,16 +286,10 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
                     file(tx, QUERY, ++sequence, partition);
                 }
             }
-            if (conflict) {
-                var failure = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
-                Assertions.assertTrue(failure.getMessage().contains("conflicts with OVERWRITE"), failure::getMessage);
-                Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2), name(OTHER, 1)), activeNames());
-                Assertions.assertEquals(2, latest().getVersion());
-            } else {
-                tx.commit();
-                Assertions.assertEquals(Set.of(name(SEED, 1), name(OTHER, 1), name(QUERY, 1)), activeNames());
-                Assertions.assertEquals(3, latest().getVersion());
-            }
+            var failure = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
+            Assertions.assertTrue(failure.getMessage().contains("self-read"), failure::getMessage);
+            Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2), name(OTHER, 1)), activeNames());
+            Assertions.assertEquals(2, latest().getVersion());
             var refreshed = (DeltaLakeTableHandle) metadata.getTableHandle(new TestingConnectorSession("after"),
                     "db", "t").orElseThrow();
             Assertions.assertEquals(latest().getVersion(), refreshed.getVersion());

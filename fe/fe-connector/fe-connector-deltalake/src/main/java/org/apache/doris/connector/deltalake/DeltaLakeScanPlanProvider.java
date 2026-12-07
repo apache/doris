@@ -162,6 +162,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         planningReuseHit = false;
         request.getScanContext().checkCancelled();
         DeltaLakeTableHandle handle = (DeltaLakeTableHandle) request.getTableHandle();
+        DeltaLakeStatementScope.recordRead(session, handle, runtime);
         if (handle.kind().systemTable != null) {
             return runtime.execute(() -> handle.kind().systemTable.streamSplits(
                     session, runtime, handle, request, streamingCount || request.isCountPushdown()));
@@ -316,6 +317,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         return runtime.execute(() -> {
             DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
             DeltaLakeTableHandle handle = (DeltaLakeTableHandle) request.getTableHandle();
+            DeltaLakeStatementScope.recordRead(session, handle, runtime);
             if (handle.kind().systemTable != null) {
                 return handle.kind().systemTable.planScan(session, runtime, handle, request);
             }
@@ -433,6 +435,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     public boolean canServeMetadataOnlyCount(ConnectorSession session, ConnectorTableHandle handle,
             Optional<ConnectorExpression> filter) {
         DeltaLakeTableHandle delta = (DeltaLakeTableHandle) handle;
+        DeltaLakeStatementScope.recordRead(session, delta, runtime);
         return delta.kind() == DeltaLakeTableKind.DATA && filter.isEmpty()
                 && runtime.execute(() -> countSummary(session, delta).count.isPresent());
     }

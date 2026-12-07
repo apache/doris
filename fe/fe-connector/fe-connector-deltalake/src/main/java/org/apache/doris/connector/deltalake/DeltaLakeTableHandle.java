@@ -44,6 +44,7 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     private final DeltaLakeTableKind kind;
     private final transient Snapshot snapshot;
     private final DeltaLakeCdfRange cdf;
+    private final boolean timeTravel;
 
     DeltaLakeTableHandle(String database, String table, Snapshot snapshot) {
         this(database, table, DeltaLakeTableReference.filesystem(snapshot.getPath()), snapshot);
@@ -51,13 +52,15 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
 
     DeltaLakeTableHandle(String database, String table, DeltaLakeTableReference reference, Snapshot snapshot) {
         this(database, table, reference, DeltaKernelCompat.tableId(snapshot), DeltaKernelCompat.tableId(snapshot),
-                snapshot.getVersion(), snapshot, DeltaLakeTableKind.DATA, null);
+                snapshot.getVersion(), snapshot, DeltaLakeTableKind.DATA, null, false);
     }
 
     private DeltaLakeTableHandle(String database, String table, DeltaLakeTableReference reference, String tableId,
-            String snapshotTableId, long version, Snapshot snapshot, DeltaLakeTableKind kind, DeltaLakeCdfRange cdf) {
+            String snapshotTableId, long version, Snapshot snapshot, DeltaLakeTableKind kind, DeltaLakeCdfRange cdf,
+            boolean timeTravel) {
         this.snapshotTableId = snapshotTableId;
         this.cdf = cdf;
+        this.timeTravel = timeTravel;
         this.database = database;
         this.table = table;
         this.reference = reference;
@@ -72,12 +75,12 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
         DeltaLakeTableReference coordinates =
                 new DeltaLakeTableReference(reference.path, reference.registrationId, reference.managed);
         return new DeltaLakeTableHandle(database, table, coordinates, tableId, getSnapshotTableId(), version, null,
-                kind, cdf);
+                kind, cdf, timeTravel);
     }
 
     DeltaLakeTableHandle asSystemTable(DeltaLakeTableKind systemTableKind) {
         return new DeltaLakeTableHandle(database, table, reference, tableId, getSnapshotTableId(), version,
-                snapshot, systemTableKind, cdf);
+                snapshot, systemTableKind, cdf, timeTravel);
     }
 
     DeltaLakeCdfRange cdf() {
@@ -90,7 +93,16 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
 
     DeltaLakeTableHandle withCdf(DeltaLakeCdfRange range) {
         return new DeltaLakeTableHandle(database, table, reference, tableId, getSnapshotTableId(), version,
-                snapshot, kind, range);
+                snapshot, kind, range, timeTravel);
+    }
+
+    boolean isTimeTravel() {
+        return timeTravel;
+    }
+
+    DeltaLakeTableHandle withTimeTravel(boolean explicit) {
+        return new DeltaLakeTableHandle(database, table, reference, tableId, getSnapshotTableId(), version,
+                snapshot, kind, cdf, explicit);
     }
 
     DeltaLakeTableKind kind() {
@@ -182,7 +194,7 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     private DeltaLakeTableHandle wrap(Snapshot pinned) {
         DeltaKernelCompat.prepareForConcurrentReads(pinned);
         return new DeltaLakeTableHandle(database, table, reference, tableId, DeltaKernelCompat.tableId(pinned),
-                pinned.getVersion(), pinned, kind, null);
+                pinned.getVersion(), pinned, kind, null, timeTravel);
     }
 
     DeltaLakeTableHandle withSnapshot(Snapshot pinned) {

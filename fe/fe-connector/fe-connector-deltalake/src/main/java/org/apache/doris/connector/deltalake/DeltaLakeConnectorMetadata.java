@@ -61,6 +61,7 @@ import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
 final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
+    static final String READ_MODE = "deltalake.read-mode";
     static final String TABLE_ID = "deltalake.table-id";
     static final String SNAPSHOT_TABLE_ID = "deltalake.snapshot-table-id";
     private final DeltaLakeRuntime runtime;
@@ -495,20 +496,23 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
                 DeltaLakeTableHandle pinned = DeltaLakeStatementScope.atVersion(session, aligned,
                         aligned.getVersion(), () -> aligned);
                 pinned.verifySnapshotTableId(aligned.getSnapshotTableId());
-                return pinSnapshot(pinned);
+                DeltaLakeStatementScope.recordRead(session, pinned.withTimeTravel(false), runtime);
+                return pinSnapshot(pinned, false);
             } catch (RuntimeException failure) {
                 metaCache.invalidateTable(delta.getDatabase(), delta.getTable());
                 throw failure;
             }
         }
-        return pinSnapshot(delta);
+        DeltaLakeStatementScope.recordRead(session, delta.withTimeTravel(false), runtime);
+        return pinSnapshot(delta, false);
     }
 
-    private static Optional<ConnectorMvccSnapshot> pinSnapshot(DeltaLakeTableHandle delta) {
+    private static Optional<ConnectorMvccSnapshot> pinSnapshot(DeltaLakeTableHandle delta, boolean timeTravel) {
         return Optional.of(ConnectorMvccSnapshot.builder().snapshotId(delta.getVersion())
                 .schemaId(delta.getVersion()).retainSchema(true)
                 .property(TABLE_ID, delta.getTableId())
-                .property(SNAPSHOT_TABLE_ID, delta.getSnapshotTableId()).build());
+                .property(SNAPSHOT_TABLE_ID, delta.getSnapshotTableId())
+                .property(READ_MODE, timeTravel ? "time-travel" : "ordinary").build());
     }
 
     @Override
@@ -537,7 +541,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         DeltaLakeTableHandle pinned = DeltaLakeStatementScope.atVersion(session, delta, resolved.getVersion(),
                 () -> resolved);
         pinned.verifySnapshotTableId(resolved.getSnapshotTableId());
-        return pinSnapshot(pinned);
+        return pinSnapshot(pinned, true);
     }
 
     private static long parseVersion(String value) {
@@ -572,7 +576,11 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         long version = incremental ? snapshot.getSchemaId() : snapshot.getSnapshotId();
         DeltaLakeTableHandle pinned = delta.getVersion() == version ? delta : loadVersion(session, delta, version);
         pinned.verifySnapshotTableId(snapshot.getProperties().getOrDefault(SNAPSHOT_TABLE_ID, delta.getTableId()));
-        return incremental ? pinned.withCdf(DeltaLakeCdfRange.fromPin(snapshot)) : pinned;
+        DeltaLakeTableHandle result = incremental ? pinned.withCdf(DeltaLakeCdfRange.fromPin(snapshot)) : pinned;
+        // Per-reference copies keep ordinary and explicit historical reads at the same version independent.
+        result = result.withTimeTravel("time-travel".equals(snapshot.getProperties().get(READ_MODE)));
+        DeltaLakeStatementScope.recordRead(session, result, runtime);
+        return result;
     }
 
     private DeltaLakeTableHandle loadVersion(ConnectorSession session, DeltaLakeTableHandle delta, long version) {

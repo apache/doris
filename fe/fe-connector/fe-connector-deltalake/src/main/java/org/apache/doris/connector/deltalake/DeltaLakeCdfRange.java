@@ -59,11 +59,12 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
     static final String START = "deltalake.cdf.start";
     private static final Set<String> KEYS = Set.of("start_version", "start_timestamp", "end_version", "end_timestamp");
 
-    private ConnectorMvccSnapshot pin(String tableId, Snapshot output) {
+    private ConnectorMvccSnapshot pin(String tableId, Snapshot output, boolean fixedEnd) {
         return ConnectorMvccSnapshot.builder().snapshotId(end).schemaId(schemaVersion).retainSchema(true)
                 .property(DeltaLakeConnectorMetadata.TABLE_ID, tableId)
                 .property(DeltaLakeConnectorMetadata.SNAPSHOT_TABLE_ID, DeltaKernelCompat.tableId(output))
-                .property(START, Long.toString(start)).build();
+                .property(START, Long.toString(start))
+                .property(DeltaLakeConnectorMetadata.READ_MODE, fixedEnd ? "time-travel" : "ordinary").build();
     }
 
     static DeltaLakeCdfRange fromPin(ConnectorMvccSnapshot pin) {
@@ -111,13 +112,16 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         long schemaVersion = end;
         Snapshot output = snapshot(runtime, handle, schemaVersion, latest);
         DeltaLakeCdfRange range = new DeltaLakeCdfRange(start, end, schemaVersion);
+        // Future version ends are clamped and still depend on latest; endAt rejects future timestamp ends.
+        boolean fixedEnd = bounds.containsKey("end_version") && version(bounds.get("end_version")) <= last
+                || endTime != null;
         if (start > end) {
             // For a gap between commits, validate the snapshot that supplies the output schema.
             validateCdfSnapshot(output, handle.reference().managed);
-            return range.pin(handle.getTableId(), output);
+            return range.pin(handle.getTableId(), output, fixedEnd);
         }
         range.window(session, handle, () -> range.buildWindow(runtime, handle, latest, output, log));
-        return range.pin(handle.getTableId(), output);
+        return range.pin(handle.getTableId(), output, fixedEnd);
     }
 
     private static void validateCdfSnapshot(Snapshot snapshot, boolean managed) {
