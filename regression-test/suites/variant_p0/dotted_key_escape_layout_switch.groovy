@@ -45,9 +45,11 @@ suite("dotted_key_escape_layout_switch", "p0,nonConcurrent") {
             trigger_and_wait_compaction("dotted_key_escape_switch", "full")
             order_qt_percent_schema "desc dotted_key_escape_switch"
             order_qt_percent "select id,v,v['a.b'],v['a']['b'],v['a%2Eb'],v['50%'] from dotted_key_escape_switch"
-            def tablet = sql_return_maparray("show tablets from dotted_key_escape_switch")[0].TabletId
-            order_qt_first_output """select count(*),sum(NUM_SEGMENTS),sum(ROWSET_NUM_ROWS)
-                from information_schema.rowsets where TABLET_ID=${tablet} and NUM_SEGMENTS>0"""
+            def replica = sql_return_maparray("show tablets from dotted_key_escape_switch")[0]
+            def rowsetStats = """select count(*),sum(NUM_SEGMENTS),sum(ROWSET_NUM_ROWS)
+                from information_schema.rowsets
+                where TABLET_ID=${replica.TabletId} and BACKEND_ID=${replica.BackendId} and NUM_SEGMENTS>0"""
+            order_qt_first_output rowsetStats
             sql """insert into dotted_key_escape_switch values
                 (3,parse_to_variant('{"a.b":103}')),(5,parse_to_variant('{"a.b":105}')),
                 (7,parse_to_variant('{"a.b":107}')),(9,parse_to_variant('{"a.b":109}')),
@@ -56,8 +58,7 @@ suite("dotted_key_escape_layout_switch", "p0,nonConcurrent") {
             trigger_and_wait_compaction("dotted_key_escape_switch", "full")
             order_qt_dot_schema "desc dotted_key_escape_switch"
             order_qt_dot "select id,v,v['a.b'],v['a']['b'],v['a%2Eb'],v['50%'] from dotted_key_escape_switch"
-            order_qt_second_output """select count(*),sum(NUM_SEGMENTS),sum(ROWSET_NUM_ROWS)
-                from information_schema.rowsets where TABLET_ID=${tablet} and NUM_SEGMENTS>0"""
+            order_qt_second_output rowsetStats
         }
     }
     // Zero means unlimited. The finite-cap branch must retain a sparse path too.

@@ -38,9 +38,10 @@ suite("dotted_key_escape_semantics", "p0,nonConcurrent") {
         (4, parse_to_variant('{"a%2Eb":1,"x.y":2}')),
         (5, parse_to_variant('{"50%":1}')),
         (6, parse_to_variant('{"s.t":"hello","s":{"t":"nested"},"pct%":"percent"}'))"""
-    def valueTablet = sql_return_maparray("show tablets from dotted_key_escape_values")[0].TabletId
+    def valueReplica = sql_return_maparray("show tablets from dotted_key_escape_values")[0]
     order_qt_one_segment """select sum(NUM_SEGMENTS),sum(ROWSET_NUM_ROWS)
-        from information_schema.rowsets where TABLET_ID=${valueTablet}"""
+        from information_schema.rowsets
+        where TABLET_ID=${valueReplica.TabletId} and BACKEND_ID=${valueReplica.BackendId}"""
     order_qt_values "select id,v from dotted_key_escape_values"
     order_qt_paths """select id,v['a'],v['a.b'],v['a']['b'],v.a.b,v['a%2Eb'],v['50%']
         from dotted_key_escape_values"""
