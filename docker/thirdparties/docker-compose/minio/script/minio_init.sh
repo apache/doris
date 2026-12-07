@@ -17,16 +17,9 @@
 # under the License.
 
 {
-    while true; do
-        if mc ping --count 1 local; then
-            echo "minio server is reachable."
-            mc config host add local http://localhost:9000 minioadmin minioadmin
-            mc mb -p local/test-bucket
-            break
-        else
-            echo "minio server is not reachable. Retrying in 1 seconds..."
-            sleep 1
-        fi
+    # A reachable server may still be starting or may have an empty data directory.
+    until mc mb --ignore-existing local/test-bucket; do
+        sleep 1
     done
 } &
 
