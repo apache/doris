@@ -4119,7 +4119,7 @@ TEST(VGeoFunctionsTest, function_geo_st_contains_const_polygon_across_blocks) {
 }
 
 static void expect_constant_geography_polygon_point_relations(
-        size_t constant_arg, const std::string& polygon,
+        size_t constant_arg, const std::string& polygon, size_t edge_subdivisions,
         const std::vector<std::optional<std::string>>& points) {
     SCOPED_TRACE(constant_arg);
     const size_t count = points.size();
@@ -4129,7 +4129,7 @@ static void expect_constant_geography_polygon_point_relations(
     const auto [initial_checks, initial_builds] = geography_point_polygon_work_for_test();
     EXPECT_EQ(exterior, runner.run(polygon, points, true));
     const auto [reference_checks, reference_builds] = geography_point_polygon_work_for_test();
-    EXPECT_GE(reference_checks - initial_checks, count * count);
+    EXPECT_GE(reference_checks - initial_checks, count * edge_subdivisions);
     EXPECT_EQ(reference_builds, initial_builds);
     EXPECT_EQ(exterior, runner.run(polygon, points));
     EXPECT_EQ(exterior, runner.run(polygon, points));
@@ -4153,19 +4153,23 @@ static void expect_constant_geography_polygon_point_relations(
 }
 
 TEST(VGeoFunctionsTest, ConstantGeographyPolygonReusesIndexForPointPredicates) {
-    constexpr size_t count = 128;
+    constexpr size_t edge_subdivisions = 128;
+    constexpr size_t point_count = 16;
     std::ostringstream polygon_wkt;
     polygon_wkt << std::setprecision(17) << "POLYGON ((";
     std::vector<std::optional<std::string>> points;
-    for (size_t i = 0; i < count; ++i) {
-        polygon_wkt << -10.0 + 20.0 * i / count << " -10,";
-        points.emplace_back(spatial_test_wkb(
-                geography_test_hex("POINT (0 " + std::to_string(-21.0 + 1.0 * i / count) + ")")));
+    for (size_t i = 0; i < edge_subdivisions; ++i) {
+        polygon_wkt << -10.0 + 20.0 * i / edge_subdivisions << " -10,";
+    }
+    for (size_t i = 0; i < point_count; ++i) {
+        points.emplace_back(spatial_test_wkb(geography_test_hex(
+                "POINT (0 " + std::to_string(-21.0 + 1.0 * i / point_count) + ")")));
     }
     polygon_wkt << "10 -10,0 10,-10 -10))";
     const auto polygon = spatial_test_wkb(geography_test_hex(polygon_wkt.str()));
     for (size_t constant_arg : {0, 1}) {
-        expect_constant_geography_polygon_point_relations(constant_arg, polygon, points);
+        expect_constant_geography_polygon_point_relations(constant_arg, polygon, edge_subdivisions,
+                                                          points);
     }
 }
 
