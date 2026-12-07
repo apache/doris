@@ -34,6 +34,8 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -67,6 +69,8 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/uuid_value.h"
+#include "cpp/obj-storage/client/obj_storage_client_factory.h"
+#include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "exec/common/endian.h"
 #include "exec/scan/access_path_parser.h"
 #include "exprs/runtime_filter_expr.h"
@@ -96,6 +100,7 @@
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/hash_util.hpp"
+#include "util/s3_client_registry.h"
 #include "util/timezone_utils.h"
 #include "util/url_coding.h"
 
@@ -9238,6 +9243,112 @@ TEST(IcebergV2ReaderTest, IcebergRowLineageRemainsFileLocalAfterDeleteFiltering)
     std::filesystem::remove_all(test_dir);
 }
 
+// Serve real Parquet/DV fixtures through the normal S3 filesystem and reader
+// paths, substituting immutable fixture bytes for remote object IO.
+class FixtureS3Client final : public S3ObjStorageClient {
+public:
+    explicit FixtureS3Client(std::shared_ptr<const std::map<std::string, std::string>> files)
+            : S3ObjStorageClient(std::shared_ptr<Aws::S3::S3Client> {}), _files(std::move(files)) {}
+
+    ObjStorageHeadResult head_object(const ObjStoragePath& path) override {
+        return {.resp = ObjStorageResponse::OK(),
+                .file_size = static_cast<int64_t>(_files->at(path.key).size())};
+    }
+
+    ObjStorageResponse get_object(const ObjStoragePath& path, void* buffer, size_t offset,
+                                  size_t length, size_t* bytes_read) override {
+        const auto& data = _files->at(path.key);
+        DORIS_CHECK(offset <= data.size());
+        *bytes_read = std::min(length, data.size() - offset);
+        std::memcpy(buffer, data.data() + offset, *bytes_read);
+        return ObjStorageResponse::OK();
+    }
+
+private:
+    std::shared_ptr<const std::map<std::string, std::string>> _files;
+};
+
+DORIS_TEST_CONFIG(IcebergV2ReaderTest, ColdS3SplitSharesClientForDeletesAndData) {
+    config::enable_file_cache = false;
+}
+
+TEST(IcebergV2ReaderTest, ColdS3SplitSharesClientForDeletesAndData) {
+    const doris::test::ScopedTempDirectory directory("iceberg_s3_scope");
+    const std::string data_url = "s3://scope-bucket/data.parquet";
+    const auto data_path = (directory.path() / "data.parquet").string();
+    const auto position_path = (directory.path() / "position.parquet").string();
+    const auto equality_path = (directory.path() / "equality.parquet").string();
+    const auto vector_path = (directory.path() / "vector.bin").string();
+    write_int_pair_parquet_file(data_path, {1, 2, 3, 4, 5}, {10, 20, 30, 40, 50},
+                                {"one", "two", "three", "four", "five"});
+    write_position_delete_parquet_file(position_path, {data_url}, {1});
+    write_iceberg_equality_delete_parquet_file(equality_path, 0, 4);
+    const auto vector_size = write_iceberg_deletion_vector_file(vector_path, {1});
+    auto files = std::make_shared<std::map<std::string, std::string>>();
+    for (const auto& path : {data_path, position_path, equality_path, vector_path}) {
+        std::ifstream input(path, std::ios::binary);
+        files->emplace(std::filesystem::path(path).filename().string(),
+                       std::string(std::istreambuf_iterator<char>(input), {}));
+    }
+
+    S3ClientRegistry::instance();
+    auto& factory = ObjStorageClientFactory::instance();
+    auto original_cache = std::move(factory._client_cache);
+    auto registry = std::make_shared<S3ClientRegistry>();
+    registry->init_cache(0, 300);
+    factory.set_client_cache([&](const ObjStorageClientConfig& config, const std::string& bucket) {
+        auto result = registry->get_or_create(
+                {.config = config, .bucket = bucket},
+                [&](const S3ClientKey&) -> Result<S3ClientRegistry::Client> {
+                    return std::make_shared<FixtureS3Client>(files);
+                });
+        DORIS_CHECK(result.has_value());
+        return ObjStorageClientBuildResult {.client = std::move(result).value()};
+    });
+    Defer restore_factory([&] { factory._client_cache.swap(original_cache); });
+    for (bool use_vector : {false, true}) {
+        const auto before = registry->stats();
+        auto params = make_local_parquet_scan_params();
+        params.__set_file_type(TFileType::FILE_S3);
+        params.properties = {{"AWS_ENDPOINT", "http://scope.invalid"},
+                             {"AWS_REGION", "us-east-1"},
+                             {"AWS_ACCESS_KEY", "scope-ak"},
+                             {"AWS_SECRET_KEY", "scope-sk"}};
+        RuntimeProfile profile("s3_scope");
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        io::FileReaderStats read_stats;
+        io::FileCacheStatistics cache_stats;
+        auto io_ctx = make_io_context(&read_stats, &cache_stats);
+        ShardedKVCache cache(1);
+        const std::vector<ColumnDefinition> columns {
+                make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+        {
+            iceberg::IcebergTableReader reader;
+            init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+            auto split = build_split_options(data_path);
+            split.current_range.__set_path(data_url);
+            split.cache = &cache;
+            std::vector<TIcebergDeleteFileDesc> deletes {
+                    make_iceberg_equality_delete_file("s3://scope-bucket/equality.parquet", {0})};
+            deletes.push_back(use_vector ? make_iceberg_deletion_vector(
+                                                   "s3://scope-bucket/vector.bin", 0, vector_size)
+                                         : make_iceberg_position_delete_file(
+                                                   "s3://scope-bucket/position.parquet"));
+            split.current_range.__set_table_format_params(
+                    make_iceberg_table_format_desc(data_url, deletes, use_vector ? 3 : 2));
+            ASSERT_TRUE(reader.prepare_split(split).ok());
+            EXPECT_EQ(read_iceberg_ids(&reader, columns), (std::vector<int32_t> {1, 3, 5}));
+            EXPECT_EQ(registry->stats().created - before.created, 1);
+            EXPECT_EQ(registry->stats().cached, 0);
+            ASSERT_TRUE(reader.close().ok());
+            // close() ends a split, not the scan; its scope still owns the client.
+            EXPECT_EQ(registry->stats().live, 1);
+        }
+        EXPECT_EQ(registry->stats().live, 0);
+        EXPECT_EQ(registry->stats().indexed, 0);
+    }
+}
+
 TEST(IcebergV2ReaderTest, IcebergTableReaderAppliesPositionDeleteFile) {
     const doris::test::ScopedTempDirectory scoped_test_dir("iceberg_reader_test");
     const auto test_dir = scoped_test_dir.path() / "doris_iceberg_position_delete_file_test";
@@ -9785,6 +9896,7 @@ TEST(IcebergTableReaderTest, DeleteParquetFactoryReusesScannerCounters) {
     doris::format::iceberg::IcebergTableReader reader;
     reader._scanner_profile = &profile;
     reader._parquet_profile_cache = &cache;
+    reader._system_properties = std::make_shared<io::FileSystemProperties>();
     TFileScanRangeParams params;
     TQueryOptions options;
     TQueryGlobals globals;

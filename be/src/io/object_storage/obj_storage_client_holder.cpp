@@ -38,7 +38,8 @@ ObjStorageClientHolder::~ObjStorageClientHolder() = default;
 
 Result<std::shared_ptr<ObjStorageClient>> ObjStorageClientHolder::create_client(
         const ObjStorageClientConfig& conf, S3ClientScope* scope) const {
-    S3ClientRegistry::instance();
+    // ExecEnv installs BE retention after initializing memory tracking. Standalone
+    // tools keep the shared factory policy without constructing a tracked registry.
     ObjStorageClientBuildResult result;
     if (scope) {
         auto scoped = scope->get_or_create({.config = conf, .bucket = _bucket});

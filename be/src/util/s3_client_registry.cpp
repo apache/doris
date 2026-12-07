@@ -37,6 +37,16 @@
 #include "util/defer_op.h"
 
 namespace doris {
+namespace {
+
+using AccessTime = std::shared_ptr<std::atomic<int64_t>>;
+
+struct RegisteredClient {
+    S3ClientRegistry::Client client;
+    AccessTime last_access_ms;
+};
+
+} // namespace
 
 class S3ClientRegistry::ClientCache final : public LRUCachePolicy {
 public:
@@ -45,6 +55,7 @@ public:
                              idle_timeout_seconds, /*num_shards=*/1,
                              /*element_count_capacity=*/0, /*enable_prune=*/true,
                              /*is_lru_k=*/false),
+              _configured_capacity(capacity),
               _cached_metric(
                       [](void* p) { return static_cast<ClientCache*>(p)->get_element_count(); },
                       this) {
@@ -60,7 +71,8 @@ public:
         close();
     }
 
-    void retain(const Client& client) {
+    void retain(const RegisteredClient& acquired) {
+        const auto& client = acquired.client;
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(mem_tracker());
         {
             std::lock_guard lock(_lifecycle_mutex);
@@ -85,12 +97,16 @@ public:
         CacheKey key(reinterpret_cast<const char*>(&identity), sizeof(identity));
         auto* handle = lookup(key);
         const auto now = now_millis();
-        if (handle) {
-            static_cast<Value*>(value(handle))
-                    ->last_access_ms.store(now, std::memory_order_relaxed);
-        } else {
+        // All cache values for this client share one timestamp, including a
+        // replacement after concurrent misses. A delayed t=0 request cannot
+        // overwrite a t=900 access and cause expiry at t=1000 with a 1s TTL.
+        auto previous = acquired.last_access_ms->load(std::memory_order_relaxed);
+        while (previous < now && !acquired.last_access_ms->compare_exchange_weak(
+                                         previous, now, std::memory_order_relaxed)) {
+        }
+        if (!handle) {
             TEST_SYNC_POINT("S3ClientRegistry::cache_miss");
-            handle = insert(key, new Value(client, now), 1, sizeof(Value));
+            handle = insert(key, new Value(client, acquired.last_access_ms), 1, sizeof(Value));
         }
         release(handle);
     }
@@ -107,7 +123,7 @@ public:
         auto info = _cache->prune_if(
                 [&](const LRUHandle* handle) {
                     return now - static_cast<const Value*>(handle->value)
-                                           ->last_access_ms.load(std::memory_order_relaxed) >=
+                                           ->last_access_ms->load(std::memory_order_relaxed) >=
                            timeout_ms;
                 },
                 false);
@@ -127,9 +143,14 @@ public:
     }
 
     int64_t reset_initial_capacity(double weight) override {
-        // Raising mem_limit scales byte-cache budgets, but must not increase
-        // the configured SDK object-count ceiling (e.g. 64 must not become 128).
-        return adjust_capacity_weighted(weight);
+        std::lock_guard lock(_lock);
+        // MemInfo passes new/previous physical memory, not new/startup memory.
+        // Keep the cumulative ratio: 100 -> 50 -> 40 must shrink twice. Do not
+        // clamp the ratio itself, so a later recovery restores the original cap.
+        _physical_memory_scale *= weight;
+        _initial_capacity = static_cast<size_t>(static_cast<double>(_configured_capacity) *
+                                                std::min(_physical_memory_scale, 1.0));
+        return adjust_capacity_weighted_unlocked(1.0);
     }
 
     void close() {
@@ -144,9 +165,10 @@ public:
 
 private:
     struct Value final : LRUCacheValueBase {
-        Value(Client owner, int64_t now) : client(std::move(owner)), last_access_ms(now) {}
+        Value(Client owner, AccessTime access_time)
+                : client(std::move(owner)), last_access_ms(std::move(access_time)) {}
         Client client;
-        std::atomic<int64_t> last_access_ms;
+        AccessTime last_access_ms;
     };
 
     int64_t freed_memory(const PrunedInfo& info) const override {
@@ -161,6 +183,8 @@ private:
         return now;
     }
 
+    const size_t _configured_capacity;
+    double _physical_memory_scale = 1.0;
     bool _closed = false;
     size_t _retainers = 0;
     std::mutex _lifecycle_mutex;
@@ -193,8 +217,8 @@ struct S3ClientRegistry::Impl : std::enable_shared_from_this<Impl> {
             // pointer while the old SDK destructor was still running.
             std::lock_guard lock(state->mutex);
             auto it = state->entries.find(conf);
-            if (it != state->entries.end() && !it->second.owner_before(identity) &&
-                !identity.owner_before(it->second)) {
+            if (it != state->entries.end() && !it->second.client.owner_before(identity) &&
+                !identity.owner_before(it->second.client)) {
                 state->entries.erase(it);
             }
             state->destroyed.add(1);
@@ -208,12 +232,27 @@ struct S3ClientRegistry::Impl : std::enable_shared_from_this<Impl> {
     };
 
     struct Pending {
-        std::promise<Result<Client>> promise;
-        std::shared_future<Result<Client>> future = promise.get_future().share();
+        std::promise<Result<RegisteredClient>> promise;
+        std::shared_future<Result<RegisteredClient>> future = promise.get_future().share();
     };
     template <typename Value>
     using Map = std::unordered_map<S3ClientKey, Value, S3ClientKeyHash, std::equal_to<S3ClientKey>,
                                    CustomStdAllocator<std::pair<const S3ClientKey, Value>>>;
+
+    struct Entry {
+        std::weak_ptr<ObjStorageClient> client;
+        AccessTime last_access_ms;
+    };
+
+    // Allocate tracked nodes before taking mutex. Only the unordered_map bucket
+    // array may still grow at insert; its non-waiting allocation stays tracked.
+    template <typename Value>
+    static typename Map<Value>::node_type prepare_node(const S3ClientKey& key, Value value) {
+        TEST_SYNC_POINT_CALLBACK("S3ClientRegistry::before_node_allocation", &key);
+        Map<Value> staging;
+        staging.emplace(key, std::move(value));
+        return staging.extract(staging.begin());
+    }
 
     Impl()
             : tracker(MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER,
@@ -228,43 +267,60 @@ struct S3ClientRegistry::Impl : std::enable_shared_from_this<Impl> {
         indexed_metric.reset();
         inflight_metric.reset();
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
-        Map<std::weak_ptr<ObjStorageClient>>().swap(entries);
+        Map<Entry>().swap(entries);
         Map<std::shared_ptr<Pending>>().swap(pending);
     }
 
-    Result<Client> acquire(const S3ClientKey& conf, const Creator& creator) {
+    Result<RegisteredClient> acquire(const S3ClientKey& conf, const Creator& creator) {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
         // A weak lock may become the last owner while other users finish IO.
-        // Release both clients and completed futures outside the registry mutex.
+        // Release clients, completed futures and unused nodes outside mutex.
         Client client;
         std::shared_ptr<Pending> task;
+        typename Map<std::shared_ptr<Pending>>::node_type node;
         bool leader = false;
-        {
-            std::lock_guard lock(mutex);
-            if (closed) {
-                return ResultError(Status::InternalError("S3 client registry is closed"));
-            }
-            auto it = entries.find(conf);
-            if (it != entries.end()) {
-                client = it->second.lock();
-                if (client) {
-                    hits.add(1);
-                    return client;
+        while (true) {
+            {
+                std::lock_guard lock(mutex);
+                if (closed) {
+                    return ResultError(Status::InternalError("S3 client registry is closed"));
                 }
-                // The old SDK destructor can still be running. Its lifetime guard
-                // will not erase a newer client published for this configuration.
-                entries.erase(it);
+                auto it = entries.find(conf);
+                if (it != entries.end()) {
+                    client = it->second.client.lock();
+                    if (client) {
+                        hits.add(1);
+                        return RegisteredClient {.client = std::move(client),
+                                                 .last_access_ms = it->second.last_access_ms};
+                    }
+                    // The old SDK destructor can still be running. Its lifetime guard
+                    // will not erase a newer client published for this configuration.
+                    entries.erase(it);
+                }
+                // Count one miss per call, including followers, even though node
+                // allocation requires a second lookup before publication.
+                if (node.empty()) {
+                    misses.add(1);
+                }
+                auto creating = pending.find(conf);
+                if (creating != pending.end()) {
+                    waits.add(1);
+                    task = creating->second;
+                    break;
+                }
+                // Allocation below releases mutex. Recheck both maps on return:
+                // another request may have created or published this key meanwhile.
+                if (!node.empty()) {
+                    task = node.mapped();
+                    SCOPED_SKIP_MEMORY_CHECK();
+                    auto inserted = pending.insert(std::move(node));
+                    DORIS_CHECK(inserted.inserted);
+                    leader = true;
+                    break;
+                }
             }
-            misses.add(1);
-            auto creating = pending.find(conf);
-            if (creating != pending.end()) {
-                waits.add(1);
-                task = creating->second;
-            } else {
-                task = std::make_shared<Pending>();
-                pending.emplace(conf, task);
-                leader = true;
-            }
+            task = std::make_shared<Pending>();
+            node = prepare_node(conf, task);
         }
         if (!leader) {
             return task->future.get();
@@ -272,16 +328,27 @@ struct S3ClientRegistry::Impl : std::enable_shared_from_this<Impl> {
         return create_and_publish(conf, creator, task);
     }
 
-    Result<Client> create_and_publish(const S3ClientKey& conf, const Creator& creator,
-                                      const std::shared_ptr<Pending>& task) {
+    Result<RegisteredClient> create_and_publish(const S3ClientKey& conf, const Creator& creator,
+                                                const std::shared_ptr<Pending>& task) {
         try {
-            auto result = creator(conf);
+            auto result = [&]() -> Result<RegisteredClient> {
+                auto built = creator(conf);
+                if (!built.has_value()) {
+                    failures.add(1);
+                    return ResultError(std::move(built).error());
+                }
+                DORIS_CHECK(built.value() != nullptr);
+                built.value()->set_lifetime_guard(
+                        std::make_shared<ClientLifetime>(shared_from_this(), conf, built.value()));
+                return RegisteredClient {
+                        .client = std::move(built).value(),
+                        .last_access_ms = std::make_shared<std::atomic<int64_t>>(0)};
+            }();
+            typename Map<Entry>::node_type node;
             if (result.has_value()) {
-                DORIS_CHECK(result.value() != nullptr);
-                result.value()->set_lifetime_guard(
-                        std::make_shared<ClientLifetime>(shared_from_this(), conf, result.value()));
-            } else {
-                failures.add(1);
+                const auto& acquired = result.value();
+                node = prepare_node(conf, Entry {.client = acquired.client,
+                                                 .last_access_ms = acquired.last_access_ms});
             }
             {
                 std::lock_guard lock(mutex);
@@ -289,8 +356,11 @@ struct S3ClientRegistry::Impl : std::enable_shared_from_this<Impl> {
                 // client, but a closing registry no longer indexes new clients.
                 if (result.has_value() && !closed) {
                     TEST_SYNC_POINT_CALLBACK("S3ClientRegistry::before_publication", nullptr);
-                    auto [_, inserted] = entries.emplace(conf, result.value());
-                    DORIS_CHECK(inserted);
+                    // Node checks/waits ran above. Rehashing must not wait for a
+                    // GC that can destroy clients and need this same mutex.
+                    SCOPED_SKIP_MEMORY_CHECK();
+                    auto inserted = entries.insert(std::move(node));
+                    DORIS_CHECK(inserted.inserted);
                 }
                 task->promise.set_value(result);
                 pending.erase(conf);
@@ -344,7 +414,7 @@ struct S3ClientRegistry::Impl : std::enable_shared_from_this<Impl> {
     Counter destroyed;
     Counter live;
     Counter failures;
-    Map<std::weak_ptr<ObjStorageClient>> entries;
+    Map<Entry> entries;
     Map<std::shared_ptr<Pending>> pending;
     bool closed = false;
     // Only the process factory publishes the global bvar names. Isolated
@@ -397,13 +467,16 @@ S3ClientRegistry::~S3ClientRegistry() {
 Result<S3ClientRegistry::Client> S3ClientRegistry::get_or_create(const S3ClientKey& conf,
                                                                  const Creator& creator) {
     auto result = _impl->acquire(conf, creator);
+    if (!result.has_value()) {
+        return ResultError(std::move(result).error());
+    }
     // Invalid configuration/provider failures never enter the retention cache.
-    if (result.has_value() && _cache) {
+    if (_cache) {
         // LRU eviction can destroy SDK clients and re-enter the weak index.
         // Do this after acquire() has released the registry mutex.
         _cache->retain(result.value());
     }
-    return result;
+    return std::move(result).value().client;
 }
 
 S3ClientRegistry::Stats S3ClientRegistry::stats() const {
@@ -481,8 +554,7 @@ Result<std::shared_ptr<ObjStorageClient>> S3ClientScope::get_or_create(const S3C
         }
     }
     // SDK construction and losing-owner destruction run outside the scope lock.
-    // The factory's single-flight registry coordinates overlapping acquisitions.
-    S3ClientRegistry::instance();
+    // BE's installed factory registry coordinates overlapping acquisitions.
     auto result = ObjStorageClientFactory::instance().create(conf.config, true, conf.bucket);
     // Invalid configuration or provider construction failure remains retryable.
     if (!result.client) {

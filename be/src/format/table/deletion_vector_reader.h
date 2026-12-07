@@ -66,7 +66,7 @@ class DeletionVectorReader {
 public:
     DeletionVectorReader(RuntimeState* state, RuntimeProfile* profile,
                          const TFileScanRangeParams& params, const TFileRangeDesc& range,
-                         io::IOContext* io_ctx)
+                         io::IOContext* io_ctx, std::shared_ptr<S3ClientScope> s3_client_scope = {})
             : _state(state), _profile(profile), _params(params), _parent_io_ctx(io_ctx) {
         _desc = DeleteFileDesc {
                 .key = "",
@@ -76,13 +76,15 @@ public:
                 .size = range.size,
                 .file_size = range.__isset.file_size ? range.file_size : -1,
                 .modification_time = range.__isset.modification_time ? range.modification_time : 0};
+        _system_properties.s3_client_scope = std::move(s3_client_scope);
         _init_io_context();
     }
     DeletionVectorReader(RuntimeState* state, RuntimeProfile* profile,
                          const TFileScanRangeParams& params, const DeleteFileDesc& desc,
-                         io::IOContext* io_ctx)
+                         io::IOContext* io_ctx, std::shared_ptr<S3ClientScope> s3_client_scope = {})
             : _state(state), _profile(profile), _params(params), _parent_io_ctx(io_ctx) {
         _desc = desc;
+        _system_properties.s3_client_scope = std::move(s3_client_scope);
         _init_io_context();
     }
     ~DeletionVectorReader();

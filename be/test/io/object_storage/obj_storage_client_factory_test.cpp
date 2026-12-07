@@ -2032,6 +2032,23 @@ TEST_F(S3ClientFactoryTest, PartialExecEnvTeardownPreservesFactory) {
     EXPECT_EQ(before.client, after.client);
 }
 
+TEST_F(S3ClientFactoryTest, ExecEnvOwnsRegistryThroughTeardown) {
+    const bool was_ready = ExecEnv::ready();
+    Defer restore_ready([was_ready] { ExecEnv::_s_ready = was_ready; });
+    ExecEnv env;
+    auto registry = std::make_shared<S3ClientRegistry>();
+    std::weak_ptr<S3ClientRegistry> weak = registry;
+    env._s3_client_registry = registry;
+    registry.reset();
+    // Model static destruction dropping the factory and singleton owners first.
+    // Environment cleanup must use its own live reference, never instance().
+    EXPECT_FALSE(weak.expired());
+    env.set_ready();
+    env.destroy();
+    EXPECT_EQ(env._s3_client_registry, nullptr);
+    EXPECT_TRUE(weak.expired());
+}
+
 TEST_F(S3ClientFactoryTest, ScopeReusesSequentialFileReadersAndReleasesAtEnd) {
     CloudModeConfigGuard cloud_mode(true);
     const auto before = S3ClientRegistry::instance()->stats();

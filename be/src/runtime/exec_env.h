@@ -80,6 +80,7 @@ namespace kerberos {
 class KerberosTicketMgr;
 }
 
+class S3ClientRegistry;
 class QueryCache;
 class WorkloadSchedPolicyMgr;
 class BfdParser;
@@ -588,6 +589,7 @@ private:
     LookupConnectionCache* _lookup_connection_cache = nullptr;
     RowCache* _row_cache = nullptr;
     CacheManager* _cache_manager = nullptr;
+    std::shared_ptr<S3ClientRegistry> _s3_client_registry;
     IdManager* _id_manager = nullptr;
     ProcessProfile* _process_profile = nullptr;
     HeapProfiler* _heap_profiler = nullptr;

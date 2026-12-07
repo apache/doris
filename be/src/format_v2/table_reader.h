@@ -396,7 +396,8 @@ public:
         _remaining_table_level_count = -1;
         _remaining_file_level_count = -1;
         _current_split_uses_metadata_count = false;
-        _system_properties.reset();
+        // close() is also the boundary between splits. Keep init-time filesystem
+        // properties and their scan-scoped clients for prepare_split() to reuse.
         return Status::OK();
     }
 

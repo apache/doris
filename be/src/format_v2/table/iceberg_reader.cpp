@@ -2384,6 +2384,9 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
         delete_range.__set_fs_name(_current_task->data_file->fs_name);
     }
     auto system_properties = _delete_file_system_properties(scan_params);
+    // Delete files open before the data reader on a cold split. Retain their
+    // clients in the same scan scope even when global retention is disabled.
+    system_properties->s3_client_scope = _system_properties->s3_client_scope;
     auto file_description = _delete_file_description(delete_range);
     std::shared_ptr<io::IOContext> io_ctx(&delete_io_ctx->io_ctx, [](io::IOContext*) {});
     const bool enable_mapping_timestamp_tz = scan_params.__isset.enable_mapping_timestamp_tz &&

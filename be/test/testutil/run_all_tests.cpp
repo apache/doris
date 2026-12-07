@@ -44,6 +44,7 @@
 #include "util/cpu_info.h"
 #include "util/disk_info.h"
 #include "util/mem_info.h"
+#include "util/s3_client_registry.h"
 #include "util/threadpool.h"
 #include "util/timezone_utils.h"
 
@@ -96,6 +97,9 @@ int main(int argc, char** argv) {
 
     doris::init_glog("be-test");
     doris::ensure_aws_sdk_initialized(doris::config::aws_log_level);
+    // Mirror BE startup after the tracking environment is initialized. Holders
+    // must also work in standalone tools, so they no longer install this policy.
+    doris::S3ClientRegistry::instance();
 #ifdef USE_AZURE
     doris::initialize_azure_sdk(doris::config::azure_log_level);
 #endif

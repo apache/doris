@@ -337,8 +337,9 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
 
     // Initialize on the main thread, after CacheManager exists and before
     // storage-engine/packed-file workers can acquire clients concurrently.
-    S3ClientRegistry::instance()->init_cache(config::s3_client_cache_capacity,
-                                             config::s3_client_cache_stale_sweep_time_sec);
+    _s3_client_registry = S3ClientRegistry::instance();
+    _s3_client_registry->init_cache(config::s3_client_cache_capacity,
+                                    config::s3_client_cache_stale_sweep_time_sec);
 
     if (config::is_cloud_mode()) {
         io::FileRangeReadSchedulerOptions options {
@@ -1089,8 +1090,11 @@ void ExecEnv::destroy() {
     // https://github.com/apache/doris/issues/24082#issuecomment-1712544039
     // Partial/offline ExecEnvs do not own the process-wide client's cache. The
     // initialized environment releases it before its CacheManager disappears.
-    if (_cache_manager) {
-        S3ClientRegistry::instance()->release_cache();
+    // An implicit static ExecEnv teardown can run after the factory and the
+    // singleton reference have been destroyed. Use the owner acquired at init.
+    if (_s3_client_registry) {
+        _s3_client_registry->release_cache();
+        _s3_client_registry.reset();
     }
     SAFE_DELETE(_cache_manager);
     _file_cache_open_fd_cache.reset(nullptr);

@@ -519,6 +519,46 @@ TEST(S3ClientRegistryTest, CloseWaitsForCreationAndPreservesReturnedOwner) {
     EXPECT_EQ(registry.stats().live, 0);
 }
 
+TEST(S3ClientRegistryTest, NodeAllocationDoesNotHoldRegistryMutex) {
+    S3ClientRegistry registry;
+    auto old_owner = registry.get_or_create(client_conf("old"), fake_creator()).value();
+    auto* sync = SyncPoint::get_instance();
+    sync->enable_processing();
+    Defer disable_sync([&] { sync->disable_processing(); });
+    std::promise<void> entered;
+    std::promise<void> resume;
+    auto gate = resume.get_future().share();
+    std::atomic<int> allocations = 0;
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "S3ClientRegistry::before_node_allocation",
+            [&](auto&& args) {
+                const auto* key = try_any_cast<const S3ClientKey*>(args[0]);
+                if (*key == client_conf("new") && allocations++ == 0) {
+                    entered.set_value();
+                    gate.wait();
+                }
+            },
+            &guard);
+    auto creating = std::async(std::launch::async, [&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        return registry.get_or_create(client_conf("new"), fake_creator());
+    });
+    entered.get_future().wait();
+    auto other = std::async(std::launch::async, [&, owner = std::move(old_owner)]() mutable {
+        SCOPED_INIT_THREAD_CONTEXT();
+        // Final-owner cleanup and a different key must progress even if the first
+        // caller is waiting for memory during tracked node allocation.
+        owner.reset();
+        return registry.get_or_create(client_conf("other"), fake_creator());
+    });
+    EXPECT_EQ(other.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    resume.set_value();
+    EXPECT_TRUE(creating.get().has_value());
+    EXPECT_TRUE(other.get().has_value());
+    EXPECT_EQ(registry.stats().inflight, 0);
+}
+
 TEST(S3ClientRegistryTest, ExternalOwnerCanOutliveRegistry) {
     std::weak_ptr<ObjStorageClient> weak;
     S3ClientRegistry::Client client;
@@ -847,6 +887,74 @@ TEST_F(S3ClientCacheTest, CapacityAdjustmentAndDisabledRetention) {
     EXPECT_TRUE(registry.get_or_create(client_conf(), fake_creator()).has_value());
     EXPECT_EQ(registry.stats().cached, 0);
     EXPECT_EQ(registry.stats().live, 0);
+}
+
+TEST_F(S3ClientCacheTest, ConsecutiveMemoryLimitChangesUseRollingBaseline) {
+    S3ClientRegistry registry;
+    registry.init_cache(100, 300);
+    auto* policy = CacheManager::instance()->_caches[CachePolicy::CacheType::S3_CLIENT_CACHE];
+    policy->reset_initial_capacity(0.5);
+    EXPECT_EQ(policy->initial_capacity(), 50);
+    policy->reset_initial_capacity(0.8);
+    EXPECT_EQ(policy->initial_capacity(), 40);
+    EXPECT_EQ(policy->get_capacity(), 40);
+    policy->adjust_capacity_weighted(0.5);
+    EXPECT_EQ(policy->get_capacity(), 20);
+    policy->reset_initial_capacity(2.5);
+    EXPECT_EQ(policy->initial_capacity(), 100);
+    EXPECT_EQ(policy->get_capacity(), 100);
+    policy->reset_initial_capacity(2);
+    EXPECT_EQ(policy->get_capacity(), 100);
+    policy->reset_initial_capacity(0.5);
+    EXPECT_EQ(policy->get_capacity(), 100);
+}
+
+TEST_F(S3ClientCacheTest, DelayedAccessCannotRegressIdleTimestamp) {
+    for (bool cache_miss : {false, true}) {
+        clock = 0;
+        S3ClientRegistry registry;
+        registry.init_cache(4, 1);
+        auto owner = registry.get_or_create(client_conf(), fake_creator()).value();
+        std::weak_ptr<ObjStorageClient> weak = owner;
+        if (cache_miss) {
+            prune_all();
+        }
+        clock = 0;
+        std::promise<void> sampled;
+        std::promise<void> resume;
+        auto gate = resume.get_future().share();
+        std::atomic<int> samples = 0;
+        SyncPoint::get_instance()->set_call_back("S3ClientRegistry::cache_clock", [&](auto&& args) {
+            *try_any_cast<int64_t*>(args[0]) = clock.load();
+            if (++samples == 1) {
+                sampled.set_value();
+                gate.wait();
+            }
+        });
+        std::once_flag resumed;
+        auto unblock = [&] { std::call_once(resumed, [&] { resume.set_value(); }); };
+        Defer resume_on_exit(unblock);
+        auto delayed = std::async(std::launch::async, [&] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            return registry.get_or_create(client_conf(), fake_creator()).value();
+        });
+        sampled.get_future().wait();
+        clock = 900;
+        EXPECT_EQ(registry.get_or_create(client_conf(), fake_creator()).value(), owner);
+        unblock();
+        EXPECT_EQ(delayed.get(), owner);
+        owner.reset();
+        clock = 1000;
+        sweep();
+        EXPECT_FALSE(weak.expired()) << "cache_miss=" << cache_miss;
+        clock = 1900;
+        sweep();
+        EXPECT_TRUE(weak.expired());
+        // The callback captures synchronization state from this iteration.
+        SyncPoint::get_instance()->set_call_back(
+                "S3ClientRegistry::cache_clock",
+                [this](auto&& args) { *try_any_cast<int64_t*>(args[0]) = clock.load(); });
+    }
 }
 
 TEST_F(S3ClientCacheTest, NamedCleanupWithDisabledRetentionDoesNotRegisterPolicy) {

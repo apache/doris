@@ -108,7 +108,9 @@ and asynchronous operations retain their own references and continue to work.
 An active client remains discoverable through the weak registry even after
 eviction. The retention limit therefore bounds cache ownership, not all active
 clients or their SDK-owned memory in bytes. Scan/block scopes also preserve
-reuse when global retention is disabled or evicted.
+reuse when global retention is disabled or evicted. A table scan shares its
+clients with position/equality delete files and deletion vectors, and keeps
+them across split close/reopen until the table reader is destroyed.
 
 When retention is enabled, the `s3_client_cached` bvar counts retained entries. `s3_client_created`,
 `s3_client_destroyed`, `s3_client_live` and `s3_client_indexed` expose object
