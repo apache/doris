@@ -141,6 +141,13 @@ public class PartitionExprUtil {
         return null;
     }
 
+    /** A concurrent ADD claimed a newly planned LIST name for another typed key. */
+    public static class ListPartitionNameConflictException extends AnalysisException {
+        public ListPartitionNameConflictException(String message) {
+            super(message);
+        }
+    }
+
     /** Separates metadata reuse from DDL and preserves the expected RANGE bounds until result lookup. */
     public static class AutoPartitionPlan {
         private final Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
@@ -202,8 +209,12 @@ public class PartitionExprUtil {
                         }
                     }
                     if (!unmatchedKeys.isEmpty()) {
-                        throw new AnalysisException("Keys of partition " + name + " of table " + table.getId()
-                                + " changed during automatic partition creation; retry the load");
+                        String message = "Keys of partition " + name + " of table " + table.getId()
+                                + " changed during automatic partition creation; retry the load";
+                        if (descriptions.containsKey(name)) {
+                            throw new ListPartitionNameConflictException(message);
+                        }
+                        throw new AnalysisException(message);
                     }
                 }
                 ids.add(partition.getId());

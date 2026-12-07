@@ -564,6 +564,69 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
     }
 
     @Test
+    void concurrentListKeysWithCollidingNames() throws Exception {
+        createTable("CREATE TABLE tz_auto.concurrent_list_name_collision "
+                + "(a VARCHAR(64) NOT NULL, ts TIMESTAMPTZ(0) NOT NULL, b VARCHAR(64) NOT NULL) "
+                + "DUPLICATE KEY(a, ts, b) AUTO PARTITION BY LIST(a, ts, b) () "
+                + "DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("concurrent_list_name_collision");
+        List<List<String>> keys = List.of(
+                List.of("a", "2024-06-17 08:00:00+08:00", "xx312024-06-17 00:00:00+00:0025"),
+                List.of("a12024-06-17 00:00:00+00:0025xx", "2024-06-17 08:00:00+08:00", "3"));
+        CyclicBarrier beforePublication = new CyclicBarrier(2);
+        AtomicLong addCalls = new AtomicLong();
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            // Both requests must plan against the empty table. A retry must not wait on this barrier.
+            if (addCalls.incrementAndGet() <= 2) {
+                beforePublication.await(30, TimeUnit.SECONDS);
+            }
+            return invocation.callRealMethod();
+        }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        try {
+            List<Future<TCreatePartitionResult>> results = new ArrayList<>();
+            for (List<String> key : keys) {
+                TCreatePartitionRequest request = new TCreatePartitionRequest();
+                request.setDbId(db.getId());
+                request.setTableId(table.getId());
+                request.setPartitionValues(List.of(key.stream()
+                        .map(value -> new TNullableStringLiteral().setValue(value)).collect(Collectors.toList())));
+                results.add(workers.submit(() -> {
+                    try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+                        mocked.when(Env::getCurrentEnv).thenReturn(env);
+                        return new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(request);
+                    }
+                }));
+            }
+            List<TCreatePartitionResult> completed = new ArrayList<>();
+            for (Future<TCreatePartitionResult> pending : results) {
+                completed.add(pending.get(60, TimeUnit.SECONDS));
+            }
+            Set<Long> returnedIds = new HashSet<>();
+            for (int i = 0; i < completed.size(); i++) {
+                TCreatePartitionResult result = completed.get(i);
+                Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+                Assertions.assertEquals(1, result.getPartitionsSize());
+                long id = result.getPartitions().get(0).getId();
+                returnedIds.add(id);
+                PartitionKey expected = PartitionKey.createListPartitionKey(
+                        keys.get(i).stream().map(PartitionValue::new).collect(Collectors.toList()),
+                        table.getPartitionInfo().getPartitionColumns());
+                Assertions.assertEquals(List.of(expected),
+                        ((ListPartitionItem) table.getPartitionInfo().getItem(id)).getItems());
+            }
+            Assertions.assertEquals(2, returnedIds.size());
+            Assertions.assertEquals(2, table.getPartitionNum());
+            Assertions.assertEquals(3, addCalls.get());
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
     void listKeepsCompositeKeysWithCollidingNames() throws Exception {
         createTable("CREATE TABLE tz_auto.list_name_collision "
                 + "(a VARCHAR(64) NOT NULL, ts TIMESTAMPTZ(0) NOT NULL, b VARCHAR(64) NOT NULL) "
@@ -604,6 +667,45 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         Assertions.assertEquals(2, table.getPartitionNum());
         Assertions.assertEquals(result.getPartitions().stream().map(p -> p.getId()).collect(Collectors.toSet()),
                 repeat.getPartitions().stream().map(p -> p.getId()).collect(Collectors.toSet()));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void listNameConflictRetryRespectsLimits(boolean reachPartitionLimit) throws Exception {
+        OlapTable table = create("list_retry_limit_" + reachPartitionLimit, "LIST (ts) ()");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
+        AtomicLong addCalls = new AtomicLong();
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            AddPartitionOp operation = invocation.getArgument(2);
+            String name = operation.getSingeRangePartitionDesc().getPartitionName();
+            long day = 17 + addCalls.incrementAndGet();
+            // Publish a different key under the chosen name before each automatic ADD.
+            alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD PARTITION " + name
+                    + " VALUES IN ('2024-06-" + day + " 00:00:00+00:00')");
+            return invocation.callRealMethod();
+        }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        int oldLimit = Config.max_auto_partition_num;
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            if (reachPartitionLimit) {
+                Config.max_auto_partition_num = 1;
+            }
+            TCreatePartitionRequest request = new TCreatePartitionRequest();
+            request.setDbId(db.getId());
+            request.setTableId(table.getId());
+            request.setPartitionValues(List.of(List.of(
+                    new TNullableStringLiteral().setValue("2024-06-17 08:00:00+08:00"))));
+            TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(request);
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode(), result.toString());
+            Assertions.assertEquals(0, result.getPartitionsSize());
+            Assertions.assertEquals(reachPartitionLimit ? 1 : 3, addCalls.get());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains(reachPartitionLimit
+                    ? "max_auto_partition_num" : "changed during automatic partition creation"));
+        } finally {
+            Config.max_auto_partition_num = oldLimit;
+        }
     }
 
     @Test
@@ -772,7 +874,10 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
                 + " VALUES IN ('2024-06-19 00:00:00+00:00')");
         table.readLock();
         try {
-            Assertions.assertThrows(AnalysisException.class, () -> plan.getPartitionIds(table));
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> plan.getPartitionIds(table));
+            Assertions.assertEquals(AnalysisException.class, error.getClass(),
+                    "A replaced existing partition must fail without replanning");
         } finally {
             table.readUnlock();
         }

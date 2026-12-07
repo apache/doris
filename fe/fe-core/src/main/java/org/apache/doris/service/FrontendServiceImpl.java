@@ -388,6 +388,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     private static final CertificateRuntimeAuthService CERT_RUNTIME_AUTH_SERVICE =
             CertificateRuntimeAuthFactory.getInstance();
 
+    private static final int MAX_AUTO_PARTITION_ATTEMPTS = 3;
     private static final String NOT_MASTER_ERR_MSG = "FE is not master";
 
     private MasterImpl masterImpl;
@@ -4837,7 +4838,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             partitionValues.add(request.partitionValues.get(i));
         }
-        PartitionExprUtil.AutoPartitionPlan partitionPlan;
         try {
             if (!request.isSetOriginalPartitionValues() && partitionInfo.getType() == PartitionType.RANGE
                     && partitionInfo.getPartitionColumns().get(0).getType().isTimeStampTz()
@@ -4860,60 +4860,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     throw new AnalysisException("Original partition values must align with single-column RANGE values");
                 }
             }
-            partitionPlan = PartitionExprUtil.planAutomaticPartitions(olapTable,
-                    request.isSetOriginalPartitionValues() ? request.getOriginalPartitionValues() : partitionValues,
-                    partitionInfo);
         } catch (AnalysisException ex) {
             errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
             result.setStatus(errorStatus);
             LOG.warn("send create partition error status: {}", result);
             return result;
-        }
-
-        olapTable.readLock();
-        try {
-            int partitionNum = olapTable.getPartitionNum();
-            int newPartitionNum = 0;
-            for (String partitionName : partitionPlan.getNewPartitionNames()) {
-                if (!olapTable.checkPartitionNameExist(partitionName)) {
-                    newPartitionNum++;
-                }
-            }
-            long expectedPartitionNum = (long) partitionNum + newPartitionNum;
-            int autoPartitionLimit = Config.max_auto_partition_num;
-            if (expectedPartitionNum > autoPartitionLimit) {
-                String errorMessage = String.format(
-                        "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
-                        expectedPartitionNum, autoPartitionLimit);
-                LOG.warn(errorMessage);
-                errorStatus.setErrorMsgs(Lists.newArrayList(errorMessage));
-                result.setStatus(errorStatus);
-                LOG.warn("send create partition error status: {}", result);
-                return result;
-            }
-        } finally {
-            olapTable.readUnlock();
-        }
-
-        Map<String, AddPartitionOp> addPartitionClauseMap;
-        try {
-            addPartitionClauseMap = partitionPlan.buildAddPartitionOps(olapTable);
-        } catch (AnalysisException ex) {
-            errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
-            result.setStatus(errorStatus);
-            return result;
-        }
-        for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
-            try {
-                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
-            } catch (DdlException e) {
-                LOG.warn(e);
-                errorStatus.setErrorMsgs(
-                        Lists.newArrayList(String.format("create partition failed. error:%s", e.getMessage())));
-                result.setStatus(errorStatus);
-                LOG.warn("send create partition error status: {}", result);
-                return result;
-            }
         }
 
         // build partition & tablets
@@ -4926,40 +4877,16 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 && request.isEnableAdaptiveRandomBucket();
         boolean loadToSingleTablet = request.isSetLoadToSingleTablet() && request.isLoadToSingleTablet();
         final boolean hasBeEndpoint = request.isSetBeEndpoint();
-        List<PartitionResultSnapshot> partitionSnapshots = new ArrayList<>();
-
-        olapTable.readLock();
+        List<PartitionResultSnapshot> partitionSnapshots;
         try {
-            // Retain the actual-count check for concurrent changes and configuration updates during creation.
-            int partitionNum = olapTable.getPartitionNum();
-            int autoPartitionLimit = Config.max_auto_partition_num;
-            if (partitionNum > autoPartitionLimit) {
-                String errorMessage = String.format(
-                        "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
-                        partitionNum, autoPartitionLimit);
-                LOG.warn(errorMessage);
-                errorStatus.setErrorMsgs(Lists.newArrayList(errorMessage));
-                result.setStatus(errorStatus);
-                LOG.warn("send create partition error status: {}", result);
-                return result;
-            } else if (partitionNum > autoPartitionLimit * 8 / 10) {
-                LOG.warn("Table {}.{} auto partition count {} is approaching limit {} (>80%)."
-                            + " Consider increasing max_auto_partition_num.",
-                        db.getFullName(), olapTable.getName(), partitionNum, autoPartitionLimit);
-            }
-
-            try {
-                partitionSnapshots.addAll(snapshotPartitionResultsById(olapTable,
-                        partitionPlan.getPartitionIds(olapTable), loadToSingleTablet,
-                        enableAdaptiveRandomBucket, "auto partition"));
-            } catch (UserException ex) {
-                errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
-                result.setStatus(errorStatus);
-                LOG.warn("send create partition error status: {}", result);
-                return result;
-            }
-        } finally {
-            olapTable.readUnlock();
+            partitionSnapshots = createAutomaticPartitionSnapshots(db, olapTable,
+                    request.isSetOriginalPartitionValues() ? request.getOriginalPartitionValues() : partitionValues,
+                    partitionInfo, loadToSingleTablet, enableAdaptiveRandomBucket);
+        } catch (UserException ex) {
+            errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
+            result.setStatus(errorStatus);
+            LOG.warn("send create partition error status: {}", result);
+            return result;
         }
 
         // Lazy: resolved on the first CloudTablet that needs it (skipped on cache-hit).
@@ -5424,6 +5351,70 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             LOG.debug("send replace partition result: {}", result);
         }
         return result;
+    }
+
+    private static List<PartitionResultSnapshot> createAutomaticPartitionSnapshots(Database db, OlapTable table,
+            List<List<TNullableStringLiteral>> partitionValues, PartitionInfo partitionInfo,
+            boolean loadToSingleTablet, boolean enableAdaptiveRandomBucket) throws UserException {
+        for (int attempt = 1; ; attempt++) {
+            PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(
+                    table, partitionValues, partitionInfo);
+            table.readLock();
+            try {
+                int newPartitionNum = 0;
+                for (String name : plan.getNewPartitionNames()) {
+                    if (!table.checkPartitionNameExist(name)) {
+                        newPartitionNum++;
+                    }
+                }
+                long expectedPartitionNum = (long) table.getPartitionNum() + newPartitionNum;
+                int autoPartitionLimit = Config.max_auto_partition_num;
+                if (expectedPartitionNum > autoPartitionLimit) {
+                    throw new AnalysisException(String.format(
+                            "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
+                            expectedPartitionNum, autoPartitionLimit));
+                }
+            } finally {
+                table.readUnlock();
+            }
+
+            for (AddPartitionOp operation : plan.buildAddPartitionOps(table).values()) {
+                try {
+                    Env.getCurrentEnv().addPartition(db, table.getName(), operation, false, 0, true, null, true);
+                } catch (DdlException ex) {
+                    LOG.warn(ex);
+                    throw new DdlException("create partition failed. error:" + ex.getMessage(), ex);
+                }
+            }
+
+            table.readLock();
+            try {
+                // Recheck after publication: a concurrent request or config change can alter the limit.
+                int partitionNum = table.getPartitionNum();
+                int autoPartitionLimit = Config.max_auto_partition_num;
+                if (partitionNum > autoPartitionLimit) {
+                    throw new AnalysisException(String.format(
+                            "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
+                            partitionNum, autoPartitionLimit));
+                } else if (partitionNum > autoPartitionLimit * 8 / 10) {
+                    LOG.warn("Table {}.{} auto partition count {} is approaching limit {} (>80%)."
+                                    + " Consider increasing max_auto_partition_num.",
+                            db.getFullName(), table.getName(), partitionNum, autoPartitionLimit);
+                }
+                return snapshotPartitionResultsById(table, plan.getPartitionIds(table), loadToSingleTablet,
+                        enableAdaptiveRandomBucket, "auto partition");
+            } catch (PartitionExprUtil.ListPartitionNameConflictException ex) {
+                if (attempt >= MAX_AUTO_PARTITION_ATTEMPTS) {
+                    throw ex;
+                }
+                // ADD IF NOT EXISTS may have accepted another key's name. Replan from fresh metadata
+                // after releasing the lock; do not retry unrelated DDL or result-validation failures.
+                LOG.debug("Retry automatic LIST partition creation for table {} after name conflict, attempt {}",
+                        table.getId(), attempt, ex);
+            } finally {
+                table.readUnlock();
+            }
+        }
     }
 
     private static final class PartitionResultSnapshot {
