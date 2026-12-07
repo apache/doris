@@ -67,6 +67,7 @@ import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
+import org.apache.doris.mtmv.ivm.IvmAutoRefreshCost;
 import org.apache.doris.mtmv.ivm.IvmFailureClassifier;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshContext;
@@ -424,6 +425,11 @@ public class MTMVTask extends AbstractTask {
             // partition states and only then is the partition set they describe final.
             List<RefreshAttemptType> attempts = buildAttempts(request, queryAnalysis.containsOneRowRelation());
             MTMVRefreshContext refreshContext = buildRefreshContext(tableIfs);
+            Optional<PartitionRefreshPlan> costBasedPlan = selectPartitionRefreshByCost(
+                    request, attempts, queryAnalysis, refreshContext);
+            if (costBasedPlan.isPresent()) {
+                attempts = List.of(RefreshAttemptType.PARTITIONS, RefreshAttemptType.COMPLETE);
+            }
             boolean disablePartitionRefresh = false;
             failureStage = IvmRefreshFailureStage.EXECUTION_FAILED.name();
             for (RefreshAttemptType attemptType : attempts) {
@@ -442,7 +448,10 @@ public class MTMVTask extends AbstractTask {
                         if (disablePartitionRefresh) {
                             break;
                         }
-                        if (executePartitionBasedRefresh(refreshContext, request, ctx)) {
+                        boolean refreshed = costBasedPlan.isPresent()
+                                ? executePartitionBasedRefresh(costBasedPlan.get(), request, ctx)
+                                : executePartitionBasedRefresh(refreshContext, request, ctx);
+                        if (refreshed) {
                             return;
                         }
                         break;
@@ -738,6 +747,28 @@ public class MTMVTask extends AbstractTask {
         return taskContext.getTriggerMode() != MTMVTaskTriggerMode.MANUAL
                 || !CollectionUtils.isEmpty(mtmv.getExcludedTriggerTables())
                 || containsOneRowRelation;
+    }
+
+    private Optional<PartitionRefreshPlan> selectPartitionRefreshByCost(RefreshRequest request,
+            List<RefreshAttemptType> attempts, MTMVPlanUtil.QueryAnalysisResult analysis,
+            MTMVRefreshContext context) throws AnalysisException {
+        if (request.refreshMode != RefreshMode.AUTO || !request.allowFallback
+                || !attempts.contains(RefreshAttemptType.IVM) || !attempts.contains(RefreshAttemptType.PARTITIONS)
+                || !mtmv.isIvmCostBasedAutoRefreshEnabled() || Config.isCloudMode() || !analysis.hasSingleOlapScan()) {
+            return Optional.empty();
+        }
+        PartitionRefreshPlan partitionPlan = planPartitionRefresh(context, request);
+        if (!partitionPlan.canRefreshByPartitions) {
+            return Optional.empty();
+        }
+        IvmAutoRefreshCost.Assessment assessment =
+                IvmAutoRefreshCost.assess(partitionPlan.context, analysis, partitionPlan.partitions);
+        if (!assessment.prefersPartitions()) {
+            return Optional.empty();
+        }
+        LOG.info("Cost-based AUTO selected partition refresh for {} partitions, mv={}, taskId={}",
+                partitionPlan.partitions.size(), mtmv.getName(), getTaskId());
+        return Optional.of(partitionPlan);
     }
 
     private PartitionRefreshPlan planPartitionRefresh(MTMVRefreshContext context,
@@ -1314,7 +1345,11 @@ public class MTMVTask extends AbstractTask {
 
     private boolean executePartitionBasedRefresh(MTMVRefreshContext refreshContext,
             RefreshRequest request, ConnectContext ctx) throws JobException, AnalysisException {
-        PartitionRefreshPlan partitionPlan = planPartitionRefresh(refreshContext, request);
+        return executePartitionBasedRefresh(planPartitionRefresh(refreshContext, request), request, ctx);
+    }
+
+    private boolean executePartitionBasedRefresh(PartitionRefreshPlan partitionPlan,
+            RefreshRequest request, ConnectContext ctx) throws JobException, AnalysisException {
         if (!partitionPlan.canRefreshByPartitions) {
             if (request.allowFallback) {
                 LOG.warn("MTMV partition refresh fell back for mv={}, reason={}, taskId={}",

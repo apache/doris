@@ -100,6 +100,11 @@ public class ExplainCommand extends Command implements NoForward {
                 // they register under "" (ConnectorSessionBuilder), a key every such context shares.
                 explainCtx.setQueryId(UniqueIdUtils.fastUniqueId());
             }
+            Optional<String> explainText = explainable.getExplainText(explainCtx);
+            if (explainText.isPresent()) {
+                executor.handleExplainStmt(explainText.get(), true);
+                return;
+            }
             if (explainable instanceof InsertIntoTableCommand
                     || explainable instanceof InsertOverwriteTableCommand
                     || explainable instanceof UpdateCommand) {

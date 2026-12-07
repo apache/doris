@@ -34,6 +34,11 @@ public interface Explainable {
         return ctx;
     }
 
+    /** A command can explain a decision without producing a physical plan. */
+    default Optional<String> getExplainText(ConnectContext ctx) throws Exception {
+        return Optional.empty();
+    }
+
     default Optional<NereidsPlanner> getExplainPlanner(LogicalPlan logicalPlan, StatementContext ctx) throws Exception {
         return Optional.empty();
     }

@@ -182,7 +182,8 @@ public class OlapTableStream extends BaseTableStream {
         }
     }
 
-    Map<Long, PartitionStreamState> snapshotPartitionStates(Collection<Long> partitionIds) {
+    /** Copies the committed state for the selected partitions without changing their offsets. */
+    public Map<Long, PartitionStreamState> snapshotPartitionStates(Collection<Long> partitionIds) {
         Map<Long, PartitionStreamState> snapshot = Maps.newHashMapWithExpectedSize(partitionIds.size());
         synchronized (partitionStatesLock) {
             for (long id : partitionIds) {

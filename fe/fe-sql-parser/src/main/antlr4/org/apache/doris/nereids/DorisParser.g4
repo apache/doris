@@ -1415,6 +1415,7 @@ refreshPolicy
 explainRefreshPolicy
     : INCREMENTAL (WITH ALL STREAMS)?
     | COMPLETE
+    | AUTO
     ;
 
 refreshFallback

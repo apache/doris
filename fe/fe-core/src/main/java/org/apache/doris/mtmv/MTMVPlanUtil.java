@@ -74,9 +74,14 @@ import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 import org.apache.doris.nereids.trees.plans.commands.info.MTMVPartitionDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.SimpleColumnDefinition;
+import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.CharType;
 import org.apache.doris.nereids.types.DataType;
@@ -326,12 +331,34 @@ public class MTMVPlanUtil {
         private final Set<TableIf> allLevelTables;
         private final Set<TableIf> oneLevelTables;
         private final boolean containsOneRowRelation;
+        private final boolean singleOlapScan;
+        private final boolean containsAggregate;
 
         public QueryAnalysisResult(Set<TableIf> allLevelTables, Set<TableIf> oneLevelTables,
                 boolean containsOneRowRelation) {
+            this(allLevelTables, oneLevelTables, containsOneRowRelation, false, false);
+        }
+
+        private QueryAnalysisResult(Set<TableIf> allLevelTables, Set<TableIf> oneLevelTables,
+                boolean containsOneRowRelation, boolean singleOlapScan, boolean containsAggregate) {
             this.allLevelTables = allLevelTables;
             this.oneLevelTables = oneLevelTables;
             this.containsOneRowRelation = containsOneRowRelation;
+            this.singleOlapScan = singleOlapScan;
+            this.containsAggregate = containsAggregate;
+        }
+
+        private static QueryAnalysisResult fromPlan(Set<TableIf> allLevelTables, Set<TableIf> oneLevelTables,
+                Plan analyzedPlan) {
+            boolean aggregate = false;
+            Plan plan = analyzedPlan;
+            while (plan instanceof LogicalSink || plan instanceof LogicalProject || plan instanceof LogicalFilter
+                    || plan instanceof LogicalAggregate || plan instanceof LogicalSubQueryAlias) {
+                aggregate |= plan instanceof LogicalAggregate;
+                plan = plan.child(0);
+            }
+            return new QueryAnalysisResult(allLevelTables, oneLevelTables,
+                    analyzedPlan.containsType(LogicalOneRowRelation.class), plan instanceof LogicalOlapScan, aggregate);
         }
 
         public Set<TableIf> getAllLevelTables() {
@@ -344,6 +371,14 @@ public class MTMVPlanUtil {
 
         public boolean containsOneRowRelation() {
             return containsOneRowRelation;
+        }
+
+        public boolean hasSingleOlapScan() {
+            return singleOlapScan;
+        }
+
+        public boolean containsAggregate() {
+            return containsAggregate;
         }
     }
 
@@ -362,9 +397,9 @@ public class MTMVPlanUtil {
             try {
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
                 planner.planWithLock(logicalPlan, PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN);
-                return new QueryAnalysisResult(Sets.newHashSet(ctx.getStatementContext().getTables().values()),
+                return QueryAnalysisResult.fromPlan(Sets.newHashSet(ctx.getStatementContext().getTables().values()),
                         Sets.newHashSet(ctx.getStatementContext().getOneLevelTables().values()),
-                        planner.getAnalyzedPlan().containsType(LogicalOneRowRelation.class));
+                        planner.getAnalyzedPlan());
             } finally {
                 ctx.setStatementContext(original);
             }
