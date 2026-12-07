@@ -1869,6 +1869,10 @@ Status CompactionMixin::modify_rowsets() {
             std::lock_guard wrlock(_tablet->get_header_lock());
             SCOPED_SIMPLE_TRACE_IF_TIMEOUT(TRACE_TABLET_LOCK_THRESHOLD);
 
+            // Schema change may have replaced the inputs. Reject them before updating
+            // pending transactions or the tablet delete bitmap.
+            RETURN_IF_ERROR(tablet()->check_rowsets_to_delete(_input_rowsets));
+
             // Here we will calculate all the rowsets delete bitmaps which are committed but not published to reduce the calculation pressure
             // of publish phase.
             // All rowsets which need to recalculate have been published so we don't need to acquire lock.
@@ -1919,7 +1923,7 @@ Status CompactionMixin::modify_rowsets() {
             }
 
             tablet()->merge_delete_bitmap(output_rowset_delete_bitmap);
-            RETURN_IF_ERROR(tablet()->modify_rowsets(output_rowsets, _input_rowsets, true));
+            RETURN_IF_ERROR(tablet()->modify_rowsets(output_rowsets, _input_rowsets));
         }
     } else {
         std::lock_guard wrlock(_tablet->get_header_lock());

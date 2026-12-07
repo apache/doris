@@ -397,7 +397,7 @@ void SchemaChangeCompactionTest::interleave(bool check_atomicity) {
 TEST_F(SchemaChangeCompactionTest, RejectsStaleInputsAndPublishesPendingWrite) {
     interleave(false);
 }
-TEST_F(SchemaChangeCompactionTest, DISABLED_RejectedOutputLeavesNoDeleteBitmap) {
+TEST_F(SchemaChangeCompactionTest, RejectedOutputLeavesNoDeleteBitmap) {
     interleave(true);
 }
 } // namespace
