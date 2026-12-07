@@ -395,7 +395,7 @@ WrapperType prepare_impl(const CastOptions& options, const DataTypePtr& origin_f
     case PrimitiveType::TYPE_CHAR:
     case PrimitiveType::TYPE_VARCHAR:
     case PrimitiveType::TYPE_STRING:
-        return create_string_wrapper(from_type, options.serialize_for_file_load);
+        return create_string_wrapper(from_type);
     case PrimitiveType::TYPE_ARRAY:
         return create_array_wrapper(options, from_type,
                                     static_cast<const DataTypeArray&>(*to_type));

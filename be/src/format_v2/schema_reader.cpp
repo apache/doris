@@ -118,7 +118,7 @@ Status fetch_file_schema(const TFileScanRangeParams& params, const TFileRangeDes
                                                   timestamp_tz);
     } else if (params.format_type == TFileFormatType::FORMAT_AVRO) {
         reader = std::make_unique<avro::AvroReader>(properties, file, io_ctx, profile, timestamp_tz,
-                                                    varbinary);
+                                                    true);
     } else {
         return Status::NotSupported("Unsupported format {} for V2 schema inference",
                                     params.format_type);

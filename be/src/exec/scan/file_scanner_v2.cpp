@@ -465,7 +465,7 @@ Status FileScannerV2::_get_block_wrapped(RuntimeState* state, Block* block, bool
                 *eof = false;
                 continue;
             }
-            if (_should_skip_empty(status, _should_stop || _io_ctx->should_stop)) {
+            if (_should_skip_empty(status, _should_stop || _io_ctx->scan_stopped())) {
                 // END_OF_FILE here means the reader discovered a valid split with no data while
                 // opening or probing it, not that the Scanner has exhausted all splits, e.g. a
                 // zero-byte CSV with an explicit schema. Treat it like V1's empty-file path: finish
@@ -554,7 +554,7 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
             RETURN_IF_ERROR(_complete_current_split());
             continue;
         }
-        if (_should_skip_empty(status, _should_stop || _io_ctx->should_stop)) {
+        if (_should_skip_empty(status, _should_stop || _io_ctx->scan_stopped())) {
             // Schema discovery can reach EOF before a split becomes prepared. A header-only Native
             // file follows this path, while a reader that discovers emptiness on its first
             // get_block() follows the symmetric branch in _get_block_impl(). Both paths must
@@ -580,7 +580,7 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
                     split_status,
                     can_ignore_not_found_file(_current_range,
                                               config::ignore_not_found_file_in_external_table),
-                    _should_stop || _io_ctx->should_stop);
+                    _should_stop || _io_ctx->scan_stopped());
             if (ignored_split_status == IgnoredSplitStatus::NOT_FOUND) {
                 RETURN_IF_ERROR(_table_reader->abort_split());
                 COUNTER_UPDATE(_not_found_file_counter, 1);
@@ -664,7 +664,6 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
             .condition_cache_digest =
                     _local_state != nullptr ? _local_state->get_condition_cache_digest() : 0,
             .predicate_snapshot = _predicate_snapshot,
-            .is_load_source = _is_load,
     }));
     return Status::OK();
 }
@@ -693,7 +692,8 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
         format_type != TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES &&
         format_type != TFileFormatType::FORMAT_AVRO) {
         return Status::NotSupported(
-                "FileScannerV2 row-id fetch supports only Parquet, ORC and Avro, file format={}",
+                "FileScannerV2 row-id fetch supports only Parquet, encrypted Parquet, ORC and "
+                "Avro, file format={}",
                 to_string(format_type));
     }
 
@@ -1169,6 +1169,7 @@ Status FileScannerV2::_to_file_format(TFileFormatType::type format_type,
 
 Status FileScannerV2::_init_io_ctx() {
     _io_ctx = create_file_scan_io_context(_state);
+    _io_ctx->scan_stop_token = _scan_stop_token;
     return Status::OK();
 }
 
@@ -1302,6 +1303,8 @@ Status FileScannerV2::close(RuntimeState* state) {
 }
 
 void FileScannerV2::try_stop() {
+    // Readers can be expanding buffered blocks without issuing more I/O after LIMIT.
+    _scan_stop_token->store(true, std::memory_order_relaxed);
     Scanner::try_stop();
     _split_source->stop();
     if (_io_ctx) {

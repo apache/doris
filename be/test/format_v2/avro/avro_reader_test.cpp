@@ -437,19 +437,26 @@ protected:
         Block amount;
         const auto amount_status =
                 scan_hive(decimal_type, hive_record_schema(decimal, true), hdfs, &amount);
-        ASSERT_TRUE(amount_status.ok()) << amount_status;
-        ASSERT_EQ(amount.rows(), 1);
-        EXPECT_EQ(amount.get_by_position(0).type->to_string(*amount.get_by_position(0).column, 0),
-                  "-123.45");
+        // Hive's FIXED carrier is binary; its decimal tag does not request decimal decoding.
+        EXPECT_FALSE(amount_status.ok());
         for (const auto& type :
              {R"({"type":"fixed","name":"other","size":4,"logicalType":"decimal","precision":9,"scale":2})",
               R"({"type":"fixed","name":"d","size":8,"logicalType":"decimal","precision":9,"scale":2})",
-              R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":8,"scale":2})",
-              R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":9,"scale":3})",
               R"({"type":"bytes","logicalType":"decimal","precision":9,"scale":2})"}) {
             Block rejected;
-            EXPECT_FALSE(
-                    scan_hive(decimal_type, hive_record_schema(type, true), hdfs, &rejected).ok());
+            EXPECT_FALSE(scan_hive(std::make_shared<DataTypeVarbinary>(),
+                                   hive_record_schema(type, true), hdfs, &rejected)
+                                 .ok());
+        }
+        for (const auto& type :
+             {R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":8,"scale":2})",
+              R"({"type":"fixed","name":"d","size":4,"logicalType":"decimal","precision":9,"scale":3})"}) {
+            Block unchanged;
+            ASSERT_TRUE(scan_hive(std::make_shared<DataTypeVarbinary>(),
+                                  hive_record_schema(type, true), hdfs, &unchanged)
+                                .ok());
+            EXPECT_EQ(unchanged.get_by_position(0).column->get_data_at(0).to_string(),
+                      std::string("\xff\xff\xcf\xc7", 4));
         }
         for (const auto& type : {std::make_shared<DataTypeDecimal<TYPE_DECIMAL32>>(8, 2),
                                  std::make_shared<DataTypeDecimal<TYPE_DECIMAL32>>(9, 3)}) {
@@ -473,10 +480,10 @@ protected:
         const auto status = scan_hive(
                 projected, literal ? hive_record_schema(value_schema, true) : "", hdfs, &block);
         if (!literal) {
-            // An implicit Hive BINARY reader is BYTES; Avro cannot resolve FIXED(decimal)
-            // to it. Raw FIXED bytes are a carrier only after exact literal resolution.
+            // An implicit Hive BINARY reader is BYTES; it cannot resolve a FIXED writer.
+            // A matching explicit literal must first resolve the FIXED name and width.
             EXPECT_FALSE(status.ok()) << status;
-            EXPECT_NE(status.to_string().find("logical type"), std::string::npos) << status;
+            EXPECT_NE(status.to_string().find("physical type"), std::string::npos) << status;
             return;
         }
         ASSERT_TRUE(status.ok()) << status << " shape=" << shape;
@@ -924,6 +931,129 @@ private:
     uint64_t _read_calls = 0;
     bool _closed = false;
 };
+
+TEST_F(AvroReaderTest, AtomicScannerStopReturnsCleanEof) {
+    write_ids(::avro::NULL_CODEC);
+    auto input = reader();
+    ASSERT_TRUE(initialize(input.get()).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0, ROW_POSITION_COLUMN_ID}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    auto stop = std::make_shared<std::atomic_bool>(false);
+    input->_io_ctx->scan_stop_token = stop;
+    stop->store(true, std::memory_order_relaxed);
+    size_t rows = 42;
+    bool eof = false;
+    const auto status = input->get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(eof);
+    EXPECT_EQ(rows, 0);
+    EXPECT_EQ(block.rows(), 0);
+    EXPECT_TRUE(input->close().ok());
+}
+
+TEST_F(AvroReaderTest, QueryCancellationRetainsItsErrorStatus) {
+    write_ids(::avro::NULL_CODEC);
+    auto input = reader();
+    ASSERT_TRUE(initialize(input.get()).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    auto block = block_for({0}, request.get());
+    ASSERT_TRUE(input->open(request).ok());
+    state.cancel(Status::Cancelled("injected Avro query cancellation"));
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = input->get_block(&block, &rows, &eof);
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    EXPECT_NE(status.to_string().find("injected Avro query cancellation"), std::string::npos);
+    EXPECT_TRUE(input->close().ok());
+}
+
+TEST_F(AvroReaderTest, ContainerStopInterruptsCompressedExpansion) {
+    const auto shape = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"v","type":"string"}]})");
+    for (const auto codec : {::avro::DEFLATE_CODEC, ::avro::ZSTD_CODEC}) {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), shape, 16 * 1024 * 1024,
+                                                            codec);
+        ::avro::GenericDatum datum(shape);
+        datum.value<::avro::GenericRecord>().fieldAt(0) =
+                ::avro::GenericDatum(std::string(8 * 1024 * 1024, 'x'));
+        writer.write(datum);
+        writer.close();
+        auto physical = reader();
+        ASSERT_TRUE(initialize(physical.get()).ok());
+        auto context = std::make_shared<io::IOContext>();
+        bool expanding = false;
+        size_t admitted = 0;
+        AvroContainerReader input(
+                physical->_tracing_file_reader, context,
+                [&](size_t bytes) {
+                    if (expanding && bytes >= 64 * 1024) {
+                        admitted += bytes;
+                        context->should_stop = true;
+                    }
+                },
+                [](const ::avro::GenericDatum&, bool) {},
+                [](size_t) { return std::shared_ptr<void> {}; }, nullptr);
+        expanding = true;
+        try {
+            (void)input.hasMoreBefore(std::numeric_limits<int64_t>::max());
+            FAIL() << "Expansion ignored the scanner stop signal";
+        } catch (const Exception& e) {
+            EXPECT_TRUE(e.to_status().is<ErrorCode::END_OF_FILE>()) << e.to_status();
+        }
+        EXPECT_LT(admitted, 1024 * 1024);
+        EXPECT_TRUE(physical->close().ok());
+    }
+}
+
+TEST_F(AvroReaderTest, ContainerStopInterruptsBufferedCollectionReadAndSkip) {
+    const std::string json = R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":{"type":"array","items":"null"}}]})";
+    // A positive block of 4096 NULL items has no item payload to trigger another file read.
+    write_header_json(json, std::vector<uint8_t> {0x80, 0x40, 0});
+    auto physical = reader();
+    ASSERT_TRUE(initialize(physical.get()).ok());
+    for (const bool skip : {false, true}) {
+        auto context = std::make_shared<io::IOContext>();
+        bool decoding = false;
+        AvroContainerReader input(
+                physical->_tracing_file_reader, context, [](size_t) {},
+                [&](const ::avro::GenericDatum&, bool before) {
+                    // Stop after read() entered, while resetting the buffered array. Checking
+                    // only at the public entry point would still decode all 4096 NULL items.
+                    if (decoding && !before) {
+                        context->should_stop = true;
+                    }
+                },
+                [](size_t) { return std::shared_ptr<void> {}; }, nullptr);
+        const auto offset = input.position();
+        input.init(input.dataSchema(), offset);
+        ASSERT_TRUE(input.hasMoreBefore(std::numeric_limits<int64_t>::max()));
+        auto datum = input.make_datum();
+        decoding = true;
+        context->should_stop = skip;
+        try {
+            if (skip) {
+                input.skip();
+            } else {
+                input.read(*datum);
+            }
+            FAIL() << "Buffered collection ignored the scanner stop signal";
+        } catch (const Exception& e) {
+            EXPECT_TRUE(e.to_status().is<ErrorCode::END_OF_FILE>()) << e.to_status();
+        }
+        if (!skip) {
+            EXPECT_TRUE(context->scan_stopped());
+            EXPECT_LT(datum->value<::avro::GenericRecord>()
+                              .fieldAt(0)
+                              .value<::avro::GenericArray>()
+                              .value()
+                              .size(),
+                      1024);
+        }
+    }
+    EXPECT_TRUE(physical->close().ok());
+}
 
 TEST_F(AvroReaderTest, VirtualLargeFilePrefixReadsRespectRangeStartBudget) {
     constexpr size_t file_bytes = VirtualAvroPrefixFileReader::kFileBytes;
@@ -3840,8 +3970,16 @@ TEST_F(AvroReaderTest, ImmutableHeaderMetadataRemainsChargedAcrossPhysicalCountS
 }
 
 TEST_F(AvroReaderTest, HiveReaderAnnotationsRespectThePhysicalCarrier) {
-    const std::vector<std::string> annotations {"char", "varchar", "DECIMAL",
-                                                R"(application-\u00e9)"};
+    const std::vector<std::string> annotations {"char",
+                                                "varchar",
+                                                "DECIMAL",
+                                                R"(application-\u00e9)",
+                                                "time-micros",
+                                                "timestamp-micros",
+                                                "timestamp-nanos",
+                                                "local-timestamp-millis",
+                                                "local-timestamp-micros",
+                                                "local-timestamp-nanos"};
     write_header_json(R"({"type":"record","name":"r","fields":[{"name":"v","type":"long"}]})",
                       std::vector<uint8_t> {14});
     for (const auto& logical : annotations) {
@@ -3855,6 +3993,45 @@ TEST_F(AvroReaderTest, HiveReaderAnnotationsRespectThePhysicalCarrier) {
         ASSERT_EQ(output.rows(), 1);
         EXPECT_EQ((*output.get_by_position(0).column)[0].get<TYPE_BIGINT>(), 7);
     }
+}
+
+TEST_F(AvroReaderTest, HiveUuidAnnotatedStringsKeepTheirStringValues) {
+    const std::string json = R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":["null",{"type":"string","logicalType":"uuid"}],"default":null}]})";
+    for (const std::string value : {"123e4567-e89b-12d3-a456-426614174000", "not-a-uuid"}) {
+        std::vector<uint8_t> encoded {2, static_cast<uint8_t>(value.size() * 2)};
+        encoded.insert(encoded.end(), value.begin(), value.end());
+        write_header_json(json, encoded);
+        for (const std::string& literal : {json, std::string()}) {
+            Block output;
+            const auto status =
+                    scan_hive(std::make_shared<DataTypeString>(), literal, false, &output);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(output.rows(), 1);
+            EXPECT_EQ(output.get_by_position(0).column->get_data_at(0).to_string(), value);
+        }
+    }
+}
+
+TEST_F(AvroReaderTest, OrdinaryUuidReaderSchemaKeepsItsLogicalIdentity) {
+    const std::string uuid = R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":["null",{"type":"string","logicalType":"uuid"}],"default":null}]})";
+    const std::string plain = R"({"type":"record","name":"r","fields":[{"name":"v",
+      "type":["null","string"],"default":null}]})";
+    const std::string value = "123e4567-e89b-12d3-a456-426614174000";
+    std::vector<uint8_t> encoded {2, static_cast<uint8_t>(value.size() * 2)};
+    encoded.insert(encoded.end(), value.begin(), value.end());
+    write_header_json(uuid, encoded);
+    auto input = reader();
+    ASSERT_TRUE(initialize(input.get()).ok());
+    EXPECT_TRUE(input->validate_read_schema(uuid, uuid).ok());
+    EXPECT_FALSE(input->validate_read_schema(plain, plain).ok());
+    ASSERT_TRUE(input->close().ok());
+    write_header_json(plain, encoded);
+    input = reader();
+    ASSERT_TRUE(initialize(input.get()).ok());
+    EXPECT_FALSE(input->validate_read_schema(uuid, uuid).ok());
+    EXPECT_TRUE(input->close().ok());
 }
 
 TEST_F(AvroReaderTest, HiveFixedReaderIgnoresItsNoncanonicalDecimalAnnotation) {

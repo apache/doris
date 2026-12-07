@@ -99,7 +99,6 @@ Status EvolutionCast::execute_column_impl(VExprContext* context, const Block* bl
 }
 
 void EvolutionCast::configure_cast_options(CastOptions& options) const {
-    options.serialize_for_file_load = _serialize_for_file_load;
     if (_strict) {
         options.strict_mode = true;
     } else if (remove_nullable(_children[0]->data_type())->get_primitive_type() == TYPE_DATEV2 &&

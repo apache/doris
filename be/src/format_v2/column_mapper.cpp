@@ -392,7 +392,6 @@ struct FileSlotRewriteInfo {
 
 struct RewriteContext {
     RuntimeState* runtime_state = nullptr;
-    bool serialize_for_file_load = false;
     std::vector<VExprSPtr> created_exprs {};
 
     void add_created_expr(VExprSPtr expr) { created_exprs.push_back(std::move(expr)); }
@@ -1122,8 +1121,7 @@ static VExprSPtr cast_file_expr_to_table_type(const VExprSPtr& file_expr,
     DORIS_CHECK(rewrite_context != nullptr);
     // Localized filters perform the same evolution as projection; SQL non-strict casts must
     // not replace an overflowing retained DATE with NULL and filter it out before materialization.
-    auto cast_expr = EvolutionCast::create_shared(table_type, false, false,
-                                                  rewrite_context->serialize_for_file_load);
+    auto cast_expr = EvolutionCast::create_shared(table_type, false, false);
     cast_expr->add_child(file_expr);
     rewrite_context->add_created_expr(cast_expr);
     return cast_expr;
@@ -2280,8 +2278,7 @@ static Status apply_scan_projection_to_mapping_file_type(const FileScanRequest& 
     return apply_projection_to_mapping_file_type(*projection, mapping);
 }
 
-static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position,
-                               bool serialize_for_file_load) {
+static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position) {
     DORIS_CHECK(mapping->file_local_id.has_value());
     if (mapping->is_trivial || needs_complex_rematerialize(*mapping)) {
         mapping->projection = VExprContext::create_shared(VSlotRef::create_shared(
@@ -2291,8 +2288,7 @@ static void rebuild_projection(ColumnMapping* mapping, LocalIndex block_position
     }
 
     auto expr = EvolutionCast::create_shared(mapping->table_type,
-                                             mapping->truncate_datetimev2_precision, false,
-                                             serialize_for_file_load);
+                                             mapping->truncate_datetimev2_precision, false);
     expr->add_child(VSlotRef::create_shared(cast_set<int>(block_position.value()),
                                             cast_set<int>(block_position.value()), -1,
                                             mapping->file_type, mapping->file_column_name));
@@ -2704,8 +2700,7 @@ Status TableColumnMapper::create_scan_request(
         DORIS_CHECK(position_it != file_request->local_positions.end())
                 << file_request->local_positions.size() << " " << *mapping.file_local_id << " "
                 << mapping.file_column_name;
-        rebuild_projection(&mapping, file_request->non_predicate_position(local_id),
-                           _options.serialize_for_file_load);
+        rebuild_projection(&mapping, file_request->non_predicate_position(local_id));
     }
     return Status::OK();
 }
@@ -2736,10 +2731,8 @@ Status TableColumnMapper::reconcile_scan_request_after_customization(
                                    !same_projected_file_shape(previous_file_children,
                                                               mapping.projected_file_children);
             if (is_output) {
-                rebuild_projection(
-                        &mapping,
-                        file_request->non_predicate_position(LocalColumnId(*mapping.file_local_id)),
-                        _options.serialize_for_file_load);
+                rebuild_projection(&mapping, file_request->non_predicate_position(
+                                                     LocalColumnId(*mapping.file_local_id)));
             }
         }
     }
@@ -2866,9 +2859,7 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             }
             // Scanner evaluates the original conjunct after final materialization. Only predicates
             // whose result is stable across repeated execution may also run as a file-local copy.
-            RewriteContext rewrite_context {
-                    .runtime_state = runtime_state,
-                    .serialize_for_file_load = _options.serialize_for_file_load};
+            RewriteContext rewrite_context {.runtime_state = runtime_state};
             VExprSPtr rewrite_root;
             Status clone_status;
             try {

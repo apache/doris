@@ -41,6 +41,7 @@ public:
     int64_t condition_cache_hit_count() const override { return 0; }
 
 protected:
+    Status open_reader() override;
     Status finalize_chunk(Block* block, size_t rows) override;
     Status validate_file_mapping(const TableColumnMapper& mapper) const override;
     Status customize_file_scan_request(FileScanRequest* request) override;
@@ -48,6 +49,9 @@ protected:
     TableColumnMappingMode mapping_mode() const override;
 
 private:
+    struct AvroLoadState;
+    std::unique_ptr<AvroLoadState> _avro_load;
+    Status _materialize_avro_source(size_t rows);
     Status _init_source_columns();
     Status _materialize_missing_values();
     Status _convert(Block* output);

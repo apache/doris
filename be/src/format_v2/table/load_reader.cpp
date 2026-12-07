@@ -17,19 +17,373 @@
 
 #include "format_v2/table/load_reader.h"
 
+#include "core/column/column_array.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "core/string_buffer.hpp"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
 #include "format_v2/arrow/arrow_stream_reader.h"
 #include "format_v2/wal/wal_reader.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 
 namespace doris::format {
+
+namespace {
+
+// FE source expressions retain their VARCHAR contract. Only consumers whose value semantics
+// agree with a typed cast may bypass that view; in particular STRUCT equality ignores names.
+bool same_load_value_shape(const DataTypePtr& from, const DataTypePtr& to) {
+    if (from->is_nullable() && !to->is_nullable()) {
+        return false;
+    }
+    const auto source = remove_nullable(from);
+    const auto target = remove_nullable(to);
+    // Master exposes physical BYTES as VARBINARY. Its typed STRING cast preserves raw bytes;
+    // serializing a nested binary as 0xFF text would instead load those literal characters.
+    if (source->get_primitive_type() == TYPE_VARBINARY &&
+        is_string_type(target->get_primitive_type())) {
+        return true;
+    }
+    if (source->get_primitive_type() != target->get_primitive_type()) {
+        return false;
+    }
+    switch (source->get_primitive_type()) {
+    case TYPE_ARRAY:
+        return same_load_value_shape(assert_cast<const DataTypeArray&>(*source).get_nested_type(),
+                                     assert_cast<const DataTypeArray&>(*target).get_nested_type());
+    case TYPE_MAP: {
+        const auto& a = assert_cast<const DataTypeMap&>(*source);
+        const auto& b = assert_cast<const DataTypeMap&>(*target);
+        return same_load_value_shape(a.get_key_type(), b.get_key_type()) &&
+               same_load_value_shape(a.get_value_type(), b.get_value_type());
+    }
+    case TYPE_STRUCT: {
+        const auto& a = assert_cast<const DataTypeStruct&>(*source);
+        const auto& b = assert_cast<const DataTypeStruct&>(*target);
+        if (a.get_element_names() != b.get_element_names()) {
+            return false;
+        }
+        for (size_t i = 0; i < a.get_elements().size(); ++i) {
+            if (!same_load_value_shape(a.get_element(i), b.get_element(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return source->equals(*target);
+    }
+}
+
+bool can_bind_typed_load_cast(const DataTypePtr& from, const DataTypePtr& to) {
+    const auto source = remove_nullable(from);
+    const auto target = remove_nullable(to);
+    if (same_load_value_shape(source, target)) {
+        return !is_string_type(target->get_primitive_type()) ||
+               source->get_primitive_type() == TYPE_VARBINARY;
+    }
+    const auto a = source->get_primitive_type();
+    const auto b = target->get_primitive_type();
+    // Enumerate implemented temporal casts. Numeric truncation and BOOL coercion can differ
+    // from parsing the old lexical value, so they deliberately keep the original expression.
+    return (a == TYPE_DATEV2 && b == TYPE_DATETIMEV2) ||
+           (a == TYPE_DATETIMEV2 && b == TYPE_DATEV2) ||
+           (a == TYPE_DATETIMEV2 && b == TYPE_TIMESTAMPTZ) ||
+           (a == TYPE_TIMESTAMPTZ && b == TYPE_DATETIMEV2) ||
+           (a == b && (a == TYPE_DATETIMEV2 || a == TYPE_TIMESTAMPTZ));
+}
+
+bool is_load_json_parser(const std::string& name) {
+    return name == "try_parse_to_variant" || name == "json_parse" || name == "jsonb_parse" ||
+           name == "json_parse_error_to_null" || name == "jsonb_parse_error_to_null" ||
+           name == "json_parse_error_to_value" || name == "jsonb_parse_error_to_value";
+}
+
+// Cache the recursive formatter with the file schema, rather than allocating SerDes per row.
+// Native complex parsers consume prefix escapes; JSON parsers require JSON control escapes.
+struct LoadTextNode {
+    DataTypePtr type;
+    DataTypeSerDeSPtr leaf;
+    std::vector<LoadTextNode> children;
+    Strings names;
+
+    explicit LoadTextNode(DataTypePtr input) : type(std::move(input)) {
+        const auto nested = remove_nullable(type);
+        switch (nested->get_primitive_type()) {
+        case TYPE_ARRAY:
+            children.emplace_back(assert_cast<const DataTypeArray&>(*nested).get_nested_type());
+            break;
+        case TYPE_MAP: {
+            const auto& map = assert_cast<const DataTypeMap&>(*nested);
+            children.emplace_back(map.get_key_type());
+            children.emplace_back(map.get_value_type());
+            break;
+        }
+        case TYPE_STRUCT: {
+            const auto& record = assert_cast<const DataTypeStruct&>(*nested);
+            names = record.get_element_names();
+            for (const auto& field : record.get_elements()) {
+                children.emplace_back(field);
+            }
+            break;
+        }
+        default:
+            leaf = nested->get_serde(2);
+        }
+    }
+
+    static void quoted(BufferWritable& out, StringRef value, bool json) {
+        if (json) {
+            out.write_json_string(value.data, value.size);
+            return;
+        }
+        out.write('"');
+        for (size_t i = 0; i < value.size; ++i) {
+            const char c = value.data[i];
+            if (c == '\\' || c == '"' || c == '\'') {
+                out.write('\\');
+            }
+            out.write(c);
+        }
+        out.write('"');
+    }
+
+    void write(const IColumn& input, size_t row, BufferWritable& out, bool json, bool nested_value,
+               const DataTypeSerDe::FormatOptions& options) const {
+        const IColumn* column = &input;
+        if (type->is_nullable()) {
+            const auto& nullable = assert_cast<const ColumnNullable&>(input);
+            if (nullable.is_null_at(row)) {
+                out.write("null", 4);
+                return;
+            }
+            column = &nullable.get_nested_column();
+        }
+        const auto primitive = remove_nullable(type)->get_primitive_type();
+        if (is_string_type(primitive)) {
+            const auto value = column->get_data_at(row);
+            if (nested_value) {
+                quoted(out, value, json);
+            } else {
+                out.write(value.data, value.size);
+            }
+        } else if (primitive == TYPE_ARRAY) {
+            const auto& array = assert_cast<const ColumnArray&>(*column);
+            out.write('[');
+            const auto begin = array.offset_at(cast_set<ssize_t>(row));
+            for (auto i = begin; i < array.get_offsets()[row]; ++i) {
+                if (i != begin) {
+                    out.write(", ", 2);
+                }
+                children[0].write(array.get_data(), i, out, json, true, options);
+            }
+            out.write(']');
+        } else if (primitive == TYPE_MAP) {
+            const auto& map = assert_cast<const ColumnMap&>(*column);
+            out.write('{');
+            const auto begin = map.offset_at(cast_set<ssize_t>(row));
+            for (auto i = begin; i < map.get_offsets()[row]; ++i) {
+                if (i != begin) {
+                    out.write(", ", 2);
+                }
+                children[0].write(map.get_keys(), i, out, json, true, options);
+                out.write(':');
+                children[1].write(map.get_values(), i, out, json, true, options);
+            }
+            out.write('}');
+        } else if (primitive == TYPE_STRUCT) {
+            const auto& record = assert_cast<const ColumnStruct&>(*column);
+            out.write('{');
+            for (size_t i = 0; i < children.size(); ++i) {
+                if (i != 0) {
+                    out.write(", ", 2);
+                }
+                quoted(out, StringRef(names[i]), json);
+                out.write(':');
+                children[i].write(record.get_column(i), row, out, json, true, options);
+            }
+            out.write('}');
+        } else {
+            // Retain lexical leaf semantics (including temporal strings and numeric BOOLs).
+            // A top-level scalar uses a level-one SerDe, cached separately by the caller.
+            leaf->to_string(*column, row, out, options);
+        }
+    }
+};
+
+} // namespace
+
+struct LoadTableReader::AvroLoadState {
+    struct Source {
+        std::optional<size_t> file_position;
+        DataTypePtr type;
+        std::unique_ptr<LoadTextNode> text;
+        DataTypeSerDeSPtr scalar;
+        bool lexical = false;
+        bool typed = false;
+        bool json = false;
+        size_t typed_position = 0;
+        size_t json_position = 0;
+
+        ColumnPtr render(const ColumnPtr& input, size_t rows, bool use_json,
+                         const DataTypeSerDe::FormatOptions& options) const {
+            auto strings = ColumnString::create();
+            strings->reserve(rows);
+            VectorBufferWriter out(*strings);
+            const auto primitive = remove_nullable(type)->get_primitive_type();
+            const bool complex =
+                    primitive == TYPE_ARRAY || primitive == TYPE_MAP || primitive == TYPE_STRUCT;
+            for (size_t row = 0; row < rows; ++row) {
+                if (!input->is_null_at(row)) {
+                    if (complex) {
+                        text->write(*input, row, out, use_json, false, options);
+                    } else {
+                        const auto& nested = type->is_nullable()
+                                                     ? assert_cast<const ColumnNullable&>(*input)
+                                                               .get_nested_column()
+                                                     : *input;
+                        scalar->to_string(nested, row, out, options);
+                    }
+                }
+                out.commit();
+            }
+            auto nulls = ColumnUInt8::create(rows, 0);
+            if (type->is_nullable()) {
+                const auto& input_nulls =
+                        assert_cast<const ColumnNullable&>(*input).get_null_map_data();
+                nulls->get_data().assign(input_nulls.begin(), input_nulls.end());
+            }
+            return ColumnNullable::create(std::move(strings), std::move(nulls));
+        }
+    };
+    enum class View { LEXICAL, TYPED, JSON };
+    struct Binding {
+        View view = View::LEXICAL;
+        size_t source = 0;
+    };
+    std::vector<Source> sources;
+    std::vector<Binding> bindings;
+    VExprContextSPtrs destinations;
+
+    void require_lexical(const VExprContextSPtr& expr) {
+        std::set<int> positions;
+        expr->root()->collect_slot_column_ids(positions);
+        for (const auto position : positions) {
+            if (position >= 0 && cast_set<size_t>(position) < sources.size()) {
+                sources[position].lexical = true;
+            }
+        }
+    }
+
+    static bool needs_json(const TExprNode& root, const VExprContextSPtr& expr) {
+        const bool json_cast =
+                root.node_type == TExprNodeType::CAST_EXPR &&
+                remove_nullable(expr->root()->data_type())->get_primitive_type() == TYPE_JSONB &&
+                !expr->fn_context(expr->root()->fn_context_index())->string_as_jsonb_string();
+        const bool json_parser = root.node_type == TExprNodeType::FUNCTION_CALL &&
+                                 root.__isset.fn && is_load_json_parser(root.fn.name.function_name);
+        return json_cast || json_parser;
+    }
+
+    Binding choose_binding(const TExpr& tree, const TupleDescriptor& tuple,
+                           const VExprContextSPtr& expr,
+                           const std::map<size_t, VExprContextSPtr>& defaults) {
+        // Only a single direct consumer can be rebound. SET expressions keep the FE's lexical
+        // input contract, e.g. CONCAT(array_source, 'suffix') must still receive VARCHAR.
+        if (tree.nodes.size() != 2 || tree.nodes[0].num_children != 1 ||
+            tree.nodes[1].node_type != TExprNodeType::SLOT_REF) {
+            return {};
+        }
+        const auto slot_id = tree.nodes[1].slot_ref.slot_id;
+        for (size_t position = 0; position < sources.size(); ++position) {
+            if (tuple.slots()[position]->id() != slot_id) {
+                continue;
+            }
+            auto& source = sources[position];
+            // Missing/defaulted values are synthesized in source-tuple coordinates first.
+            if (!source.file_position.has_value() || defaults.contains(position)) {
+                return {};
+            }
+            const auto& root = tree.nodes[0];
+            if (root.node_type == TExprNodeType::CAST_EXPR &&
+                can_bind_typed_load_cast(source.type, expr->root()->data_type())) {
+                source.typed = true;
+                return {.view = View::TYPED, .source = position};
+            }
+            // Complex Avro values need JSON escaping only for actual JSON consumers; native
+            // ARRAY/MAP/STRUCT parsers use the separate lexical view and prefix grammar.
+            if (is_complex_type(remove_nullable(source.type)->get_primitive_type()) &&
+                needs_json(root, expr)) {
+                source.json = true;
+                return {.view = View::JSON, .source = position};
+            }
+            return {};
+        }
+        return {};
+    }
+
+    void assign_positions() {
+        size_t next = sources.size();
+        for (size_t position = 0; position < sources.size(); ++position) {
+            auto& source = sources[position];
+            // Unused inputs still provide the original tuple for defaults and error rows.
+            if (!source.typed) {
+                source.lexical = true;
+            }
+            source.typed_position = source.lexical && source.typed ? next++ : position;
+            if (source.json) {
+                source.json_position = next++;
+            }
+        }
+    }
+
+    Status prepare_destinations(const TupleDescriptor& source_tuple,
+                                const TupleDescriptor& destination_tuple,
+                                const TFileScanRangeParams& scan_params, RuntimeState* runtime,
+                                const RowDescriptor& source_row) {
+        for (size_t i = 0; i < bindings.size(); ++i) {
+            const auto& binding = bindings[i];
+            if (binding.view == View::LEXICAL) {
+                continue;
+            }
+            const auto& source = sources[binding.source];
+            const auto position =
+                    binding.view == View::TYPED ? source.typed_position : source.json_position;
+            const auto type = binding.view == View::TYPED
+                                      ? source.type
+                                      : make_nullable(std::make_shared<DataTypeString>());
+            TExpr root_only;
+            auto root =
+                    scan_params.expr_of_dest_slot.at(destination_tuple.slots()[i]->id()).nodes[0];
+            root.num_children = 0;
+            root_only.nodes.push_back(std::move(root));
+            VExprContextSPtr expr;
+            RETURN_IF_ERROR(VExpr::create_expr_tree(root_only, expr));
+            const auto* slot = source_tuple.slots()[binding.source];
+            expr->root()->add_child(VSlotRef::create_shared(slot->id(), cast_set<int>(position),
+                                                            slot->col_unique_id(), type,
+                                                            slot->col_name()));
+            // Recreate the original root: CAST/TRY_CAST strictness and parser failure policy
+            // belong to the FE expression, independently of the load's strict_mode.
+            RETURN_IF_ERROR(expr->prepare(runtime, source_row));
+            RETURN_IF_ERROR(expr->open(runtime));
+            destinations[i] = std::move(expr);
+        }
+        return Status::OK();
+    }
+};
 
 LoadTableReader::LoadTableReader(TupleDescriptor* source, const TupleDescriptor* destination)
         : _source_tuple(source), _destination_tuple(destination), _source_row(source) {}
@@ -96,10 +450,7 @@ Status LoadTableReader::init(TableReadOptions&& options) {
                               .scanner_profile = options.scanner_profile,
                               .file_slot_descs = &_source_file_slots,
                               .push_down_agg_type = TPushAggOp::NONE,
-                              .condition_cache_digest = 0,
-                              // This wrapper owns the VARCHAR source tuple; preserve that fact
-                              // when rebuilding options instead of inheriting query cast rules.
-                              .is_load_source = true});
+                              .condition_cache_digest = 0});
 }
 
 Status LoadTableReader::_init_source_columns() {
@@ -284,7 +635,8 @@ Status LoadTableReader::_convert(Block* output) {
     for (size_t i = 0; i < _destination_exprs.size(); ++i) {
         const auto* slot = _destination_tuple->slots()[i];
         ColumnPtr column;
-        RETURN_IF_ERROR(_destination_exprs[i]->execute(&_source, column));
+        const auto& expr = _avro_load ? _avro_load->destinations[i] : _destination_exprs[i];
+        RETURN_IF_ERROR(expr->execute(&_source, column));
         column = column->convert_to_full_column_if_const();
         for (size_t row = 0; row < rows; ++row) {
             if (!keep->get_data()[row] || !column->is_null_at(row) ||
@@ -330,13 +682,118 @@ Status LoadTableReader::validate_file_mapping(const TableColumnMapper& mapper) c
     return Status::OK();
 }
 
+Status LoadTableReader::open_reader() {
+    _avro_load.reset();
+    RETURN_IF_ERROR(TableReader::open_reader());
+    if (_format != FileFormat::AVRO) {
+        return Status::OK();
+    }
+    auto state = std::make_unique<AvroLoadState>();
+    const auto count = _source_tuple->slots().size();
+    state->sources.resize(count);
+    state->destinations = _destination_exprs;
+    for (const auto& mapping : _data_reader.column_mapper->mappings()) {
+        auto& source = state->sources[mapping.global_index.value()];
+        if (mapping.file_local_id.has_value()) {
+            source.file_position =
+                    _file_scan_request
+                            ->non_predicate_position(LocalColumnId(*mapping.file_local_id))
+                            .value();
+            source.type = _data_reader.block_template.get_by_position(*source.file_position).type;
+            source.text = std::make_unique<LoadTextNode>(source.type);
+            source.scalar = remove_nullable(source.type)->get_serde();
+        } else {
+            source.lexical = true;
+        }
+    }
+    for (const auto& expr : _pre_filters) {
+        state->require_lexical(expr);
+    }
+    for (const auto& [position, expr] : _source_defaults) {
+        state->sources[position].lexical = true;
+        state->require_lexical(expr);
+    }
+    state->bindings.reserve(_destination_exprs.size());
+    for (size_t i = 0; i < _destination_exprs.size(); ++i) {
+        const auto& tree = _scan_params->expr_of_dest_slot.at(_destination_tuple->slots()[i]->id());
+        const auto binding = state->choose_binding(tree, *_source_tuple, _destination_exprs[i],
+                                                   _source_defaults);
+        if (binding.view == AvroLoadState::View::LEXICAL) {
+            state->require_lexical(_destination_exprs[i]);
+        }
+        state->bindings.push_back(binding);
+    }
+    state->assign_positions();
+    RETURN_IF_ERROR(state->prepare_destinations(*_source_tuple, *_destination_tuple, *_scan_params,
+                                                _runtime_state, _source_row));
+    _avro_load = std::move(state);
+    return Status::OK();
+}
+
+Status LoadTableReader::_materialize_avro_source(size_t rows) {
+    auto zone = cctz::utc_time_zone();
+    DataTypeSerDe::FormatOptions options;
+    // UTC retains distinct instants through lexical SET expressions, including DST folds and
+    // historical session offsets that the destination text parser cannot accept as offsets.
+    options.timezone = &zone;
+    const auto& mappings = _data_reader.column_mapper->mappings();
+    for (size_t position = 0; position < _avro_load->sources.size(); ++position) {
+        const auto& source = _avro_load->sources[position];
+        if (!source.file_position.has_value()) {
+            ColumnPtr column;
+            RETURN_IF_ERROR(_materialize_mapping_column(
+                    mappings[position], &_data_reader.block_template, rows, &column));
+            _source.replace_by_position(position, std::move(column));
+            continue;
+        }
+        const auto input =
+                _data_reader.block_template.get_by_position(*source.file_position).column;
+        if (source.lexical) {
+            _source.replace_by_position(position, source.render(input, rows, false, options));
+        } else {
+            _source.get_by_position(position) = {input, source.type,
+                                                 _source_tuple->slots()[position]->col_name()};
+        }
+    }
+    // Apply source VARCHAR bounds before appending hidden views. Only lexical consumers use
+    // bounded source slots; a pure typed consumer never creates an unused VARCHAR column.
+    for (size_t position = 0; position < mappings.size(); ++position) {
+        if (_avro_load->sources[position].lexical &&
+            _runtime_state->query_options().truncate_char_or_varchar_columns &&
+            _should_truncate_char_or_varchar_column(mappings[position])) {
+            const auto length = assert_cast<const DataTypeString&>(
+                                        *remove_nullable(mappings[position].table_type))
+                                        .len();
+            _truncate_char_or_varchar_column(&_source, position, length);
+        }
+    }
+    for (const auto& source : _avro_load->sources) {
+        if (!source.file_position.has_value()) {
+            continue;
+        }
+        const auto input =
+                _data_reader.block_template.get_by_position(*source.file_position).column;
+        if (source.typed && source.lexical) {
+            _source.insert({input, source.type, "load_typed"});
+        }
+        if (source.json) {
+            _source.insert({source.render(input, rows, true, options),
+                            make_nullable(std::make_shared<DataTypeString>()), "load_json"});
+        }
+    }
+    return Status::OK();
+}
+
 Status LoadTableReader::finalize_chunk(Block* block, size_t physical_rows) {
     _source = Block(_source_tuple->slots(), 0);
-    RETURN_IF_ERROR(TableReader::finalize_chunk(&_source, physical_rows));
+    if (_avro_load) {
+        RETURN_IF_ERROR(_materialize_avro_source(physical_rows));
+    } else {
+        RETURN_IF_ERROR(TableReader::finalize_chunk(&_source, physical_rows));
+    }
     RETURN_IF_ERROR(_materialize_missing_values());
     const auto rows = _source.rows();
-    RETURN_IF_ERROR(
-            VExprContext::filter_block(_pre_filters, &_source, _source_tuple->slots().size()));
+    RETURN_IF_ERROR(VExprContext::filter_block(_pre_filters, &_source, _source.columns()));
     _io_ctx->load_unselected_rows += cast_set<int64_t>(rows - _source.rows());
     if (_source.rows() > 0) {
         RETURN_IF_ERROR(_convert(block));
@@ -384,6 +841,7 @@ Status LoadTableReader::close() {
     _pre_filters.clear();
     _destination_exprs.clear();
     _source_defaults.clear();
+    _avro_load.reset();
     _source.clear();
     _closed = true;
     return Status::OK();

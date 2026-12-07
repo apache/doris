@@ -175,8 +175,6 @@ struct TableReadOptions {
     // Scanner-owned immutable semantics, shared across executable clones and physical splits.
     // Standalone callers may omit it; only readers opting into adaptive sharing request its key.
     std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr;
-    // A file-load source tuple transports values through VARCHAR before destination expressions.
-    bool is_load_source = false;
 };
 
 struct SplitReadOptions {
@@ -312,7 +310,8 @@ public:
             if (*eos) {
                 return Status::OK();
             }
-            if (_io_ctx != nullptr && _io_ctx->should_stop) {
+            // A native decoder can observe LIMIT while expanding a block without more I/O.
+            if (_io_ctx != nullptr && _io_ctx->scan_stopped()) {
                 *eos = true;
                 return Status::OK();
             }
@@ -341,7 +340,8 @@ public:
                 bool pushed_down = false;
                 const auto status = _try_materialize_aggregate_pushdown_rows(block, &pushed_down);
                 if (!status.ok()) {
-                    if (_io_ctx != nullptr && _io_ctx->should_stop &&
+                    // A cooperative stop is normal EOF, including inside count readers.
+                    if (_io_ctx != nullptr && _io_ctx->scan_stopped() &&
                         status.is<ErrorCode::END_OF_FILE>()) {
                         *eos = true;
                         return Status::OK();
@@ -363,7 +363,8 @@ public:
                 RETURN_IF_ERROR(_data_reader.reader->get_block(&_data_reader.block_template,
                                                                &current_rows, &current_eof));
             }
-            const bool stopped_during_read = _io_ctx != nullptr && _io_ctx->should_stop;
+            // A partial read after LIMIT cannot publish a complete condition-cache bitmap.
+            const bool stopped_during_read = _io_ctx != nullptr && _io_ctx->scan_stopped();
             if (current_rows == 0) {
                 if (current_eof) {
                     _current_reader_reached_eof = !stopped_during_read;

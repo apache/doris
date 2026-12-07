@@ -189,6 +189,24 @@ public final class CreateAvroFixtures {
         verify(table, Arrays.asList(2L));
     }
 
+    private static byte[] createVariantLoadFixture() throws Exception {
+        Schema schema = new Schema.Parser().parse("""
+                {"type":"record","name":"variant_load","fields":[
+                  {"name":"id","type":"long"},
+                  {"name":"items","type":{"type":"array","items":"string"}}
+                ]}
+                """);
+        java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+        try (DataFileWriter<GenericData.Record> writer = new DataFileWriter<>(new GenericDatumWriter<>(schema))) {
+            writer.create(schema, output);
+            GenericData.Record row = new GenericData.Record(schema);
+            row.put("id", 1L);
+            row.put("items", Collections.singletonList("O'Reilly"));
+            writer.append(row);
+        }
+        return output.toByteArray();
+    }
+
     private static void createStandalone(Table table, String namespace) throws Exception {
         Schema schema = new Schema.Parser().parse("""
                 {"type":"record","name":"r","fields":[
@@ -229,6 +247,8 @@ public final class CreateAvroFixtures {
                 "s3://warehouse/" + namespace + "/tvf/snappy.avro").newStream()) {
             System.out.println("AVRO_STREAM_BASE64 " + Base64.getEncoder().encodeToString(input.readAllBytes()));
         }
+        System.out.println("AVRO_VARIANT_BASE64 "
+                + Base64.getEncoder().encodeToString(createVariantLoadFixture()));
         System.out.println("AVRO_TVF_READY " + namespace);
     }
 }

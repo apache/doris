@@ -1092,10 +1092,6 @@ Status TableReader::init(TableReadOptions&& options) {
     }
     _system_properties = create_system_properties(_scan_params);
     _mapper_options.mode = TableColumnMappingMode::BY_NAME;
-    // Avro load VARCHAR slots are a transport for typed values, so preserve both nested bytes
-    // and instants. Ordinary display and other formats retain their established representation.
-    _mapper_options.serialize_for_file_load =
-            options.is_load_source && options.format == FileFormat::AVRO;
     _conjuncts = std::move(options.conjuncts);
     _predicate_snapshot = options.predicate_snapshot != nullptr
                                   ? options.predicate_snapshot
@@ -1584,8 +1580,8 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     if (_format == FileFormat::AVRO) {
         *reader = std::make_unique<format::avro::AvroReader>(
                 _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
-                enable_mapping_timestamp_tz, enable_mapping_varbinary, _global_rowid_context,
-                use_hive_avro_semantics(), use_iceberg_avro_semantics());
+                enable_mapping_timestamp_tz, true, _global_rowid_context, use_hive_avro_semantics(),
+                use_iceberg_avro_semantics());
         return Status::OK();
     }
     if (_format == FileFormat::CSV) {

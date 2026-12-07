@@ -20,6 +20,7 @@
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
+#include <snappy-sinksource.h>
 #include <snappy.h>
 #include <zlib.h>
 #define ZSTD_STATIC_LINKING_ONLY
@@ -234,17 +235,43 @@ rapidjson::Document physical_schema_document(
     return document;
 }
 
-void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compatible) {
+void normalize_hive_logical_annotation(rapidjson::Value& schema) {
+    const auto logical = schema.FindMember("logicalType");
+    const auto type = schema.FindMember("type");
+    if (logical == schema.MemberEnd() || !logical->value.IsString() || type == schema.MemberEnd() ||
+        !type->value.IsString()) {
+        return;
+    }
+    const std::string_view name(logical->value.GetString(), logical->value.GetStringLength());
+    const std::string_view physical(type->value.GetString(), type->value.GetStringLength());
+    const auto folded = folded_name(std::string(name));
+    const bool interpreted = (physical == "bytes" && name == "decimal") ||
+                             (physical == "string" && (folded == "char" || folded == "varchar")) ||
+                             (physical == "int" && name == "date") ||
+                             (physical == "long" && name == "timestamp-millis");
+    // Hive 3 reads other annotations through their physical carrier: STRING+uuid is still
+    // STRING, even for non-UUID text. Normalize before both schema discovery and datum decode.
+    // Reader coercion guards have already run; ignored metadata must not select SDK semantics.
+    if (!interpreted) {
+        schema.RemoveMember(logical);
+    }
+}
+
+void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compatible,
+                                    bool hive_compatible) {
     // Visit schema positions only: a union/field/item/value may define a timestamp, whereas
     // defaults and custom metadata objects are not schemas and must retain their own contents.
     if (schema.IsArray()) {
         for (auto& branch : schema.GetArray()) {
-            normalize_format_logical_types(branch, iceberg_compatible);
+            normalize_format_logical_types(branch, iceberg_compatible, hive_compatible);
         }
         return;
     }
     if (!schema.IsObject()) {
         return;
+    }
+    if (hive_compatible) {
+        normalize_hive_logical_annotation(schema);
     }
     const auto map_annotation = schema.FindMember("logicalType");
     // The SDK registry is process-wide. A plain Avro ARRAY<int> annotated with Iceberg's map
@@ -260,7 +287,7 @@ void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compa
         return;
     }
     if (!type->value.IsString()) {
-        normalize_format_logical_types(type->value, iceberg_compatible);
+        normalize_format_logical_types(type->value, iceberg_compatible, hive_compatible);
         return;
     }
     const std::string_view physical_type(type->value.GetString(), type->value.GetStringLength());
@@ -289,7 +316,8 @@ void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compa
                 if (field.IsObject()) {
                     auto field_type = field.FindMember("type");
                     if (field_type != field.MemberEnd()) {
-                        normalize_format_logical_types(field_type->value, iceberg_compatible);
+                        normalize_format_logical_types(field_type->value, iceberg_compatible,
+                                                       hive_compatible);
                     }
                 }
             }
@@ -297,16 +325,17 @@ void normalize_format_logical_types(rapidjson::Value& schema, bool iceberg_compa
     } else if (physical_type == "array" || physical_type == "map") {
         const auto child = schema.FindMember(physical_type == "array" ? "items" : "values");
         if (child != schema.MemberEnd()) {
-            normalize_format_logical_types(child->value, iceberg_compatible);
+            normalize_format_logical_types(child->value, iceberg_compatible, hive_compatible);
         }
     }
 }
 
 ::avro::ValidSchema compile_physical_schema(
         const std::string& json, bool hive_validation = false, bool iceberg_compatible = false,
-        const std::unordered_set<std::string>* required_fields = nullptr) {
+        const std::unordered_set<std::string>* required_fields = nullptr,
+        bool hive_compatible = false) {
     auto document = physical_schema_document(json, hive_validation, required_fields);
-    normalize_format_logical_types(document, iceberg_compatible);
+    normalize_format_logical_types(document, iceberg_compatible, hive_compatible);
     rapidjson::StringBuffer output;
     rapidjson::Writer<rapidjson::StringBuffer> writer(output);
     require(document.Accept(writer), "Cannot serialize Avro physical schema");
@@ -398,8 +427,8 @@ void validate_schema_pair(const ::avro::NodePtr& writer, const ::avro::NodePtr& 
     const auto& from_logical = from->logicalType();
     const auto& to_logical = to->logicalType();
     const auto source = from->type(), target = to->type();
-    // Hive 3 maps FIXED decimal to BINARY and returns its raw bytes. This exception belongs
-    // only to the HMS projection; the actual Avro reader literal must still match the decimal.
+    // Hive 3 exposes FIXED as raw BINARY, including decimal-tagged FIXED. Only the HMS
+    // projection may change its carrier; the reader literal first resolves fullname and width.
     if (normalized_projection && source == ::avro::AVRO_FIXED && target == ::avro::AVRO_BYTES &&
         to_logical.type() == ::avro::LogicalType::NONE &&
         (from_logical.type() == ::avro::LogicalType::NONE ||
@@ -500,6 +529,12 @@ public:
     size_t position() const { return _position; }
     size_t remaining() const { return _file->size() - _position; }
     size_t scratch_bytes() const { return _prefix_buffer.capacity(); }
+    void check_stop() const {
+        // A scanner stopped by LIMIT has reached normal EOF, rather than a query error.
+        if (_context != nullptr && _context->scan_stopped()) {
+            throw Exception(ErrorCode::END_OF_FILE, "Avro scan stopped");
+        }
+    }
     void coalesce_prefix(const AvroContainerReader::Reserve& reserve) {
         reserve(1024 * 1024);
         _prefix_buffer.resize(1024 * 1024);
@@ -518,9 +553,7 @@ public:
         require(size <= remaining(), "Truncated Avro container");
         auto* destination = static_cast<uint8_t*>(output);
         while (size != 0) {
-            if (_context != nullptr && _context->should_stop) {
-                throw Exception(ErrorCode::CANCELLED, "Avro scan cancelled");
-            }
+            check_stop();
             if (_position < _buffer_start || _position >= _buffer_start + _buffer_size) {
                 size_t read = 0;
                 auto* buffer = _prefix_buffer.empty() ? _buffer.data() : _prefix_buffer.data();
@@ -555,6 +588,30 @@ private:
     size_t _buffer_size = 0;
 };
 
+// Snappy consumes source windows while expanding back-references. A bounded Peek makes
+// buffered decode cooperative too; an entire compressed block must not become one CPU step.
+class StoppableSnappySource final : public snappy::Source {
+public:
+    StoppableSnappySource(const uint8_t* data, size_t size, const FileCursor& file)
+            : _data(reinterpret_cast<const char*>(data)), _size(size), _file(file) {}
+    size_t Available() const override { return _size; }
+    const char* Peek(size_t* length) override {
+        _file.check_stop();
+        *length = std::min(_size, size_t(64 * 1024));
+        return _data;
+    }
+    void Skip(size_t count) override {
+        _file.check_stop();
+        _data += count;
+        _size -= count;
+    }
+
+private:
+    const char* _data;
+    size_t _size;
+    const FileCursor& _file;
+};
+
 struct MetadataCursor {
     FileCursor& file;
     size_t end;
@@ -580,6 +637,15 @@ struct AvroContainerReader::Impl {
     Reserve reserve;
     Checkpoint checkpoint;
     Workspace workspace;
+    bool hive_compatible = false;
+    size_t stop_work = 0;
+    void poll_stop() {
+        // NULL items consume no wire bytes, and continuation blocks can contain just one item.
+        // Poll by work as well as by I/O, including while skipping an unselected collection.
+        if ((stop_work++ & 1023) == 0) {
+            file.check_stop();
+        }
+    }
     RuntimeProfile::Counter* decompress_time = nullptr;
     ::avro::ValidSchema schema;
     ::avro::ValidSchema projected_schema;
@@ -639,11 +705,12 @@ struct AvroContainerReader::Impl {
 
     Impl(io::FileReaderSPtr input, std::shared_ptr<io::IOContext> context, Reserve allocation,
          Checkpoint reset, Workspace codec_workspace, RuntimeProfile* profile,
-         bool iceberg_compatible)
+         bool iceberg_compatible, bool hive_semantics)
             : file(std::move(input), std::move(context)),
               reserve(std::move(allocation)),
               checkpoint(std::move(reset)),
-              workspace(std::move(codec_workspace)) {
+              workspace(std::move(codec_workspace)),
+              hive_compatible(hive_semantics) {
         if (profile != nullptr) {
             decompress_time = ADD_CHILD_TIMER_WITH_LEVEL(profile, "AvroDecompressTime",
                                                          "AvroDecodeAndMaterializeTime", 1);
@@ -688,7 +755,8 @@ struct AvroContainerReader::Impl {
         // Cover the preprocessing DOM/output and compiler graph before allocating any of them.
         growth(0, found->second.size(), 32);
         schema_charge = found->second.size() * 32;
-        schema = compile_physical_schema(found->second, false, iceberg_compatible);
+        schema = compile_physical_schema(found->second, false, iceberg_compatible, nullptr,
+                                         hive_compatible);
     }
 
     void growth(size_t capacity, size_t count, size_t item_size = 1) const {
@@ -821,8 +889,8 @@ struct AvroContainerReader::Impl {
                 "Invalid Avro Snappy block");
         grow_buffer(uncompressed, output_size);
         uncompressed.resize(output_size);
-        require(snappy::RawUncompress(reinterpret_cast<const char*>(compressed.data()), length,
-                                      reinterpret_cast<char*>(uncompressed.data())),
+        StoppableSnappySource source(compressed.data(), length, file);
+        require(snappy::RawUncompress(&source, reinterpret_cast<char*>(uncompressed.data())),
                 "Avro Snappy decompression failed");
         uint32_t expected = 0;
         for (size_t i = length; i < compressed.size(); ++i) {
@@ -830,6 +898,7 @@ struct AvroContainerReader::Impl {
         }
         auto actual = crc32(0, nullptr, 0);
         for (size_t offset = 0; offset < uncompressed.size();) {
+            file.check_stop();
             const auto size = std::min(size_t(64 * 1024), uncompressed.size() - offset);
             actual = crc32(actual, uncompressed.data() + offset, static_cast<uInt>(size));
             offset += size;
@@ -838,32 +907,34 @@ struct AvroContainerReader::Impl {
     }
 
     void decompress_zstandard() {
-        // Even a zero-byte Avro datum needs a real compressed frame when a block owns rows.
+        // Read only the frame header for admission; finding its entire compressed extent first
+        // would itself scan an arbitrarily large frame without observing LIMIT.
         require(!compressed.empty(), "Missing Avro Zstandard frame");
         size_t offset = 0;
         while (offset < compressed.size()) {
-            const auto* frame = compressed.data() + offset;
-            const auto frame_size = ZSTD_findFrameCompressedSize(frame, compressed.size() - offset);
-            require(!ZSTD_isError(frame_size), "Invalid Avro Zstandard frame");
-            const auto workspace_bytes = ZSTD_estimateDStreamSize_fromFrame(frame, frame_size);
+            file.check_stop();
+            const auto workspace_bytes = ZSTD_estimateDStreamSize_fromFrame(
+                    compressed.data() + offset, compressed.size() - offset);
             require(!ZSTD_isError(workspace_bytes), "Invalid Avro Zstandard window");
             auto workspace_lease = workspace(workspace_bytes);
             std::unique_ptr<ZSTD_DStream, decltype(&ZSTD_freeDStream)> stream(ZSTD_createDStream(),
                                                                               &ZSTD_freeDStream);
             require(stream != nullptr && !ZSTD_isError(ZSTD_initDStream(stream.get())),
                     "Cannot initialize Avro Zstandard decoder");
-            ZSTD_inBuffer input {frame, frame_size, 0};
             std::array<uint8_t, 64 * 1024> chunk;
             size_t remaining = 1;
-            while (input.pos < input.size || remaining != 0) {
+            while (remaining != 0) {
+                file.check_stop();
+                ZSTD_inBuffer input {compressed.data() + offset,
+                                     std::min(chunk.size(), compressed.size() - offset), 0};
                 ZSTD_outBuffer output {chunk.data(), chunk.size(), 0};
                 remaining = ZSTD_decompressStream(stream.get(), &output, &input);
                 require(!ZSTD_isError(remaining), "Avro Zstandard decompression failed");
+                offset += input.pos;
                 append(chunk.data(), output.pos);
-                require(input.pos != input.size || remaining == 0 || output.pos != 0,
+                require(remaining == 0 || input.pos != 0 || output.pos != 0,
                         "Truncated Avro Zstandard frame");
             }
-            offset += frame_size;
         }
     }
 
@@ -883,9 +954,9 @@ struct AvroContainerReader::Impl {
         size_t offset = 0;
         int result = Z_OK;
         while (result != Z_STREAM_END) {
+            file.check_stop();
             if (stream.avail_in == 0) {
-                const size_t length = std::min<size_t>(std::numeric_limits<uInt>::max(),
-                                                       compressed.size() - offset);
+                const size_t length = std::min(size_t(64 * 1024), compressed.size() - offset);
                 stream.next_in = compressed.data() + offset;
                 stream.avail_in = static_cast<uInt>(length);
                 offset += length;
@@ -937,6 +1008,7 @@ struct AvroContainerReader::Impl {
     // NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
     void read_value(const ::avro::NodePtr& input, ::avro::GenericDatum* datum, bool retained = true,
                     const ::avro::NodePtr* projected_node = nullptr) {
+        poll_stop();
         const auto node = resolved(input);
         switch (node->type()) {
         case ::avro::AVRO_NULL:
@@ -1083,6 +1155,7 @@ struct AvroContainerReader::Impl {
             }
             std::optional<bool> zero_width_child;
             for (int64_t count = read_long(data); count != 0; count = read_long(data)) {
+                poll_stop();
                 std::optional<size_t> block_end;
                 if (count < 0) {
                     require(count != std::numeric_limits<int64_t>::min(),
@@ -1180,10 +1253,11 @@ struct AvroContainerReader::Impl {
 AvroContainerReader::AvroContainerReader(io::FileReaderSPtr file,
                                          std::shared_ptr<io::IOContext> context, Reserve reserve,
                                          Checkpoint checkpoint, Workspace workspace,
-                                         RuntimeProfile* profile, bool iceberg_compatible)
+                                         RuntimeProfile* profile, bool iceberg_compatible,
+                                         bool hive_compatible)
         : _impl(std::make_unique<Impl>(std::move(file), std::move(context), std::move(reserve),
                                        std::move(checkpoint), std::move(workspace), profile,
-                                       iceberg_compatible)) {}
+                                       iceberg_compatible, hive_compatible)) {}
 AvroContainerReader::~AvroContainerReader() = default;
 
 const ::avro::ValidSchema& AvroContainerReader::dataSchema() const {
@@ -1199,7 +1273,8 @@ void AvroContainerReader::validate_read_schema(const std::string& json,
     auto workspace =
             _impl->workspace((json.size() + projected_schema.size()) * 32 + _impl->schema_charge);
     const auto projected =
-            compile_physical_schema(projected_schema.empty() ? json : projected_schema, true);
+            compile_physical_schema(projected_schema.empty() ? json : projected_schema, true, false,
+                                    nullptr, _impl->hive_compatible);
     require(projected.root()->type() == ::avro::AVRO_RECORD,
             "Hive Avro projection must be a record");
     std::unordered_set<std::string> required_fields;
@@ -1212,7 +1287,8 @@ void AvroContainerReader::validate_read_schema(const std::string& json,
     // an HMS STRING ("abcd" remains "abcd"); physical/logical compatibility is checked below.
     const auto reader_schema =
             projected_schema.empty() ? projected
-                                     : compile_physical_schema(json, true, false, &required_fields);
+                                     : compile_physical_schema(json, true, false, &required_fields,
+                                                               _impl->hive_compatible);
     // An implicit Hive foo has a NULL default when the writer only has Foo. Folding this
     // boundary would bind the writer value before the normalized slot mapper can see it.
     validate_schema_pair(_impl->schema.root(), reader_schema.root(), 0, false, false);
@@ -1275,6 +1351,7 @@ void AvroContainerReader::init(const ::avro::ValidSchema& schema, int64_t offset
 
 bool AvroContainerReader::hasMoreBefore(int64_t end) {
     auto& s = *_impl;
+    s.file.check_stop();
     while (s.remaining_rows == 0) {
         require(!s.loaded || s.data.remaining() == 0, "Avro block has trailing values");
         if (s.file.remaining() == 0 || s.file.position() >= static_cast<uint64_t>(end)) {
@@ -1311,12 +1388,14 @@ std::unique_ptr<::avro::GenericDatum> AvroContainerReader::make_datum() {
 
 void AvroContainerReader::read(::avro::GenericDatum& datum) {
     auto& s = *_impl;
+    s.file.check_stop();
     s.read_value(s.schema.root(), &datum);
     --s.remaining_rows;
 }
 
 void AvroContainerReader::skip() {
     auto& s = *_impl;
+    s.file.check_stop();
     s.read_value(s.schema.root(), nullptr);
     --s.remaining_rows;
 }

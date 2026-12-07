@@ -20,6 +20,7 @@
 #include <gen_cpp/Types_types.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -276,6 +277,15 @@ struct IOContext {
     bool is_persistent = false;
     // stop reader when reading, used in some interrupted operations
     bool should_stop = false;
+    // Native CPU loops need an atomic signal that outlives their scanner. Prefer it to the
+    // legacy IO flag when supplied, so LIMIT cannot race a decoder's stop checks.
+    // An explicit default lets designated IOContext aggregates omit this optional token.
+    // NOLINTNEXTLINE(readability-redundant-member-init)
+    std::shared_ptr<const std::atomic_bool> scan_stop_token {};
+    bool scan_stopped() const {
+        return scan_stop_token != nullptr ? scan_stop_token->load(std::memory_order_relaxed)
+                                          : should_stop;
+    }
     int64_t expiration_time = 0;
     const TUniqueId* query_id = nullptr;             // Ref
     FileCacheStatistics* file_cache_stats = nullptr; // Ref

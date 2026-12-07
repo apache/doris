@@ -78,6 +78,25 @@ namespace {
 
 struct AvroTemporalPolicy {
     cctz::time_zone timezone = cctz::utc_time_zone();
+    RuntimeState* state = nullptr;
+    std::shared_ptr<io::IOContext> io_context;
+    mutable size_t stop_work = 0;
+    void check_stop() const {
+        // Query cancellation keeps its error even when a LIMIT stop is also in flight.
+        if (state != nullptr && state->is_cancelled()) {
+            throw Exception(state->cancel_reason());
+        }
+        // LIMIT may stop a buffered row after the last I/O operation already succeeded.
+        if (io_context != nullptr && io_context->scan_stopped()) {
+            throw Exception(ErrorCode::END_OF_FILE, "Avro scan stopped");
+        }
+    }
+    void poll_stop() const {
+        // Materialization and accounting can traverse a large already-decoded collection.
+        if ((stop_work++ & 1023) == 0) {
+            check_stop();
+        }
+    }
     bool hive_compatible = false;
     bool legacy_calendar = false;
     bool ambiguous_calendar = false;
@@ -703,6 +722,7 @@ Status rebase_hybrid_day(int64_t* day) {
 Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& schema,
                     IColumn* output, const DataTypePtr& output_type,
                     const AvroTemporalPolicy& temporal) {
+    temporal.poll_stop();
     if (datum.type() == ::avro::AVRO_NULL) {
         output->insert_default();
         return Status::OK();
@@ -945,7 +965,8 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
     return Status::OK();
 }
 
-size_t datum_scratch_bytes(const ::avro::GenericDatum& datum) {
+size_t datum_scratch_bytes(const ::avro::GenericDatum& datum, const AvroTemporalPolicy& temporal) {
+    temporal.poll_stop();
     // type()/value() unwrap a union, but its std::any-owned wrapper remains allocated.
     const size_t wrapper = datum.isUnion() ? sizeof(::avro::GenericUnion) : 0;
     switch (datum.type()) {
@@ -965,7 +986,7 @@ size_t datum_scratch_bytes(const ::avro::GenericDatum& datum) {
         size_t bytes =
                 wrapper + sizeof(record) + record.fieldCount() * sizeof(::avro::GenericDatum);
         for (size_t i = 0; i < record.fieldCount(); ++i) {
-            bytes += datum_scratch_bytes(record.fieldAt(i));
+            bytes += datum_scratch_bytes(record.fieldAt(i), temporal);
         }
         return bytes;
     }
@@ -974,7 +995,7 @@ size_t datum_scratch_bytes(const ::avro::GenericDatum& datum) {
         size_t bytes = wrapper + sizeof(::avro::GenericArray) +
                        array.capacity() * sizeof(::avro::GenericDatum);
         for (const auto& value : array) {
-            bytes += datum_scratch_bytes(value);
+            bytes += datum_scratch_bytes(value, temporal);
         }
         return bytes;
     }
@@ -983,7 +1004,7 @@ size_t datum_scratch_bytes(const ::avro::GenericDatum& datum) {
         size_t bytes = wrapper + sizeof(::avro::GenericMap) +
                        map.capacity() * sizeof(std::remove_reference_t<decltype(map)>::value_type);
         for (const auto& [key, value] : map) {
-            bytes += key.capacity() + datum_scratch_bytes(value);
+            bytes += key.capacity() + datum_scratch_bytes(value, temporal);
         }
         return bytes;
     }
@@ -1010,6 +1031,7 @@ struct AvroReader::Impl {
 
     static void reserve_callback(void* context, size_t bytes) {
         auto* self = static_cast<Impl*>(context);
+        self->temporal.check_stop();
         if (bytes > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
             throw Exception(ErrorCode::MEM_LIMIT_EXCEEDED, "Avro allocation exceeds Int64");
         }
@@ -1051,7 +1073,7 @@ struct AvroReader::Impl {
     static void checkpoint_callback(void* context, const ::avro::GenericDatum& collection,
                                     bool before) {
         auto* self = static_cast<Impl*>(context);
-        const size_t retained = datum_scratch_bytes(collection);
+        const size_t retained = datum_scratch_bytes(collection, self->temporal);
         if (before) {
             self->collection_scratch_before_reset = retained;
         } else {
@@ -1071,7 +1093,7 @@ struct AvroReader::Impl {
         }
         const size_t retained =
                 schema_scratch + (reader ? reader->scratchBytes() : 0) +
-                (datum ? sizeof(::avro::GenericDatum) + datum_scratch_bytes(*datum) : 0);
+                (datum ? sizeof(::avro::GenericDatum) + datum_scratch_bytes(*datum, temporal) : 0);
         // Replace conservative transient-growth reservations with retained capacities after every
         // record. Retained codec and datum buffers remain charged between batches until close.
         memory_tracker->consume(static_cast<int64_t>(retained) - accounted_scratch);
@@ -1167,6 +1189,8 @@ AvroReader::~AvroReader() {
 }
 
 Status AvroReader::init(RuntimeState* state) {
+    _impl->temporal.state = state;
+    _impl->temporal.io_context = _io_ctx;
     _impl->memory_tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     RETURN_IF_ERROR(FileReader::init(state));
     if (_profile != nullptr) {
@@ -1204,7 +1228,8 @@ Status AvroReader::init(RuntimeState* state) {
                 [this](const ::avro::GenericDatum& datum, bool before) {
                     Impl::checkpoint_callback(_impl.get(), datum, before);
                 },
-                &Impl::reserve_workspace, _profile, _impl->iceberg_compatible);
+                &Impl::reserve_workspace, _profile, _impl->iceberg_compatible,
+                _impl->hive_compatible);
         if (_impl->hive_compatible) {
             RETURN_IF_ERROR(init_hive_temporal_policy(*_impl->reader, *_system_properties,
                                                       &_impl->temporal));
@@ -1348,10 +1373,7 @@ Status AvroReader::get_block(Block* file_block, size_t* rows, bool* eof) {
             SCOPED_TIMER(_impl->decode_materialize_time);
             while (*rows < _impl->batch_size &&
                    (*rows == 0 || file_block->bytes() < _impl->max_block_bytes)) {
-                if (_io_ctx != nullptr && _io_ctx->should_stop) {
-                    _eof = true;
-                    break;
-                }
+                _impl->temporal.check_stop();
                 if (_request->row_ids.has_value() &&
                     _impl->next_requested_row == _request->row_ids->size()) {
                     _eof = true;
@@ -1442,6 +1464,18 @@ Status AvroReader::get_block(Block* file_block, size_t* rows, bool* eof) {
         *eof = _eof && *rows == 0;
         return Status::OK();
     } catch (const doris::Exception& e) {
+        if (_impl->temporal.state != nullptr && _impl->temporal.state->is_cancelled()) {
+            return _impl->temporal.state->cancel_reason();
+        }
+        if (e.to_status().is<ErrorCode::END_OF_FILE>() && _io_ctx != nullptr &&
+            _io_ctx->scan_stopped()) {
+            // A stop can arrive halfway through a nested row. Discard every partially appended
+            // column so no malformed or unequal-length batch escapes as a successful result.
+            file_block->clear_column_data();
+            *rows = 0;
+            _eof = *eof = true;
+            return Status::OK();
+        }
         return e.to_status();
     } catch (const std::bad_alloc&) {
         return Status::MemoryLimitExceeded("Avro allocation failed");

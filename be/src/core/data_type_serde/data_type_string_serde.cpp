@@ -914,13 +914,7 @@ void DataTypeStringSerDeBase<ColumnType>::to_string(const IColumn& column, size_
     const auto& value =
             assert_cast<const ColumnType&, TypeCheckOnRelease::DISABLE>(column).get_data_at(
                     row_num);
-    // A load source string containing a quote/comma must remain one nested element.
-    // Configured prefix escaping preserves raw control/UTF-8 bytes unlike JSON escaping.
-    if (_nesting_level > 1 && options.escape_char != 0) {
-        write_with_escaped_char_to_hive_text(value, bw, options.escape_char, options.need_escape);
-    } else {
-        bw.write(value.data, value.size);
-    }
+    bw.write(value.data, value.size);
     if (_nesting_level > 1) {
         bw.write('"');
     }
@@ -958,8 +952,8 @@ Status DataTypeStringSerDeBase<ColumnType>::from_string(StringRef& str, IColumn&
         auto& target = assert_cast<ColumnType&>(column);
         const size_t begin = target.get_chars().size();
         target.insert_data(slice.data, slice.size);
-        // Several load destinations can share one VARCHAR source. Decode only newly owned
-        // output bytes: unescaping the source in place changes the next destination's input.
+        // Expressions can share the input buffer. Unescape only newly owned output bytes
+        // so another consumer always observes the original input.
         if (options.escape_char != 0 && slice.size != 0) {
             size_t decoded_size = slice.size;
             escape_string(reinterpret_cast<char*>(target.get_chars().data() + begin), &decoded_size,

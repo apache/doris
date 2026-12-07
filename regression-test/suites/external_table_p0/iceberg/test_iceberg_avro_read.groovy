@@ -95,6 +95,9 @@ suite("test_iceberg_avro_read", "p0,external,iceberg,external_docker,external_do
             set 'format', 'avro'
             file streamFile.absolutePath
         }
+        // The later chunked upload cannot validate rows discarded by this fixed-length load.
+        check_sqls_result_equal "SELECT * FROM avro_tvf_import ORDER BY id",
+                "SELECT id,label,amount FROM ${tvf('snappy', 'avro')} ORDER BY id"
         sql "TRUNCATE TABLE avro_tvf_import"
         streamLoad {
             db namespace
@@ -107,6 +110,26 @@ suite("test_iceberg_avro_read", "p0,external,iceberg,external_docker,external_do
         streamFile.delete()
     }
     order_qt_stream_load "SELECT * FROM avro_tvf_import ORDER BY id"
+    sql "DROP TABLE IF EXISTS avro_variant_import"
+    sql """CREATE TABLE avro_variant_import (id BIGINT, items VARIANT)
+        DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')"""
+    String variantData = output.readLines().find { it.startsWith('AVRO_VARIANT_BASE64 ') }.split(' ')[1]
+    File variantFile = File.createTempFile('doris-avro-variant-', '.avro')
+    variantFile.bytes = variantData.decodeBase64()
+    try {
+        streamLoad {
+            db namespace
+            table 'avro_variant_import'
+            set 'format', 'avro'
+            set 'strict_mode', 'false'
+            file variantFile.absolutePath
+        }
+        // A successful non-strict load must store the array, rather than substitute SQL NULL.
+        check_sqls_result_equal "SELECT id,CAST(items AS STRING) FROM avro_variant_import ORDER BY id",
+                """SELECT 1, '["O''Reilly"]'"""
+    } finally {
+        variantFile.delete()
+    }
     for (boolean timestampMapping : [false, true]) {
         sql "DROP CATALOG IF EXISTS ${catalogName}"
         sql """CREATE CATALOG ${catalogName} PROPERTIES (
