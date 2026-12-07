@@ -108,6 +108,8 @@ Status CloudEngineCalcDeleteBitmapTask::execute() {
                     });
             VLOG_DEBUG << "submit TabletCalcDeleteBitmapTask for tablet=" << tablet_id;
             if (!submit_st.ok()) {
+                // Already submitted workers can publish tablet errors before token->wait().
+                std::lock_guard<std::mutex> lck(_mutex);
                 _res = submit_st;
                 break;
             }

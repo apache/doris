@@ -141,6 +141,9 @@ Status StreamLoadExecutor::execute_plan_fragment(
             LOG(WARNING) << "fragment execute failed"
                          << ", err_msg=" << status->to_string() << ", " << ctx->brief();
             ctx->number_loaded_rows = 0;
+            // Publish the execution error before waking the HTTP producer via cancellation.
+            // Otherwise append() can report a secondary pipe-cancelled error first.
+            ctx->status.update(*status);
             // cancel body_sink, make sender known it
             if (ctx->body_sink != nullptr) {
                 ctx->body_sink->cancel(status->to_string());
@@ -173,7 +176,7 @@ Status StreamLoadExecutor::execute_plan_fragment(
 
         if (ctx->need_commit_self && ctx->body_sink != nullptr) {
             if (ctx->body_sink->cancelled() || !status->ok()) {
-                ctx->status = *status;
+                ctx->status.update(*status);
                 this->rollback_txn(ctx.get());
             } else {
                 static_cast<void>(this->commit_txn(ctx.get()));
@@ -293,7 +296,7 @@ Status StreamLoadExecutor::pre_commit_txn(StreamLoadContext* ctx) {
         if (status.is<PUBLISH_TIMEOUT>()) {
             ctx->need_rollback = false;
         }
-        ctx->status = status;
+        ctx->status.update(status);
         return status;
     }
     // precommit success, set need_rollback to false
@@ -386,7 +389,7 @@ Status StreamLoadExecutor::commit_txn(StreamLoadContext* ctx) {
         if (status.is<PUBLISH_TIMEOUT>()) {
             ctx->need_rollback = false;
         }
-        ctx->status = status;
+        ctx->status.update(status);
         return status;
     }
     // commit success, set need_rollback to false
@@ -405,7 +408,7 @@ void StreamLoadExecutor::rollback_txn(StreamLoadContext* ctx) {
     }
     request.__set_tbl(ctx->table);
     request.__set_txnId(ctx->txn_id);
-    request.__set_reason(ctx->status.to_string());
+    request.__set_reason(ctx->status.status().to_string());
     request.__set_tbls(ctx->table_list);
     request.__set_label(ctx->label);
 

@@ -18,8 +18,10 @@
 #include "service/http/action/stream_load.h"
 
 #include <gtest/gtest.h>
+#include <rapidjson/document.h>
 
 #include <memory>
+#include <thread>
 
 #include "common/config.h"
 #include "common/utils.h"
@@ -29,6 +31,7 @@
 #include "event2/http_struct.h"
 #include "evhttp.h"
 #include "load/group_commit/wal/wal_manager.h"
+#include "load/message_body_sink.h"
 #include "load/stream_load/stream_load_context.h"
 #include "load/stream_load/stream_load_executor.h"
 #include "runtime/cluster_info.h"
@@ -261,9 +264,55 @@ TEST_F(StreamLoadTest, HttpStreamMalformedWalIdIsRejected) {
 
     action.on_chunk_data(&req);
 
-    EXPECT_TRUE(ctx->status.is<ErrorCode::INVALID_ARGUMENT>());
+    EXPECT_TRUE(ctx->status.status().is<ErrorCode::INVALID_ARGUMENT>());
     // ctx carries no ExecEnv, so detach it before ~HttpRequest calls free_handler_ctx()
     req.set_handler_ctx(nullptr);
     evhttp_request_free(evhttp_req);
 }
+TEST_F(StreamLoadTest, HandleSuccessDoesNotOverwriteCompletionFailure) {
+    class CompletingSink : public MessageBodySink {
+    public:
+        CompletingSink(StreamLoadAction* action, HttpRequest* req) : _action(action), _req(req) {}
+        Status append(const char*, size_t) override { return Status::OK(); }
+        Status finish() override {
+            // The fragment finishes on another thread while handle() is still in finish().
+            std::thread completion([&] {
+                _action->_on_finish(
+                        std::static_pointer_cast<StreamLoadContext>(_req->handler_ctx()), _req);
+            });
+            completion.join();
+            return Status::OK();
+        }
+
+    private:
+        StreamLoadAction* _action;
+        HttpRequest* _req;
+    };
+
+    auto* evhttp_req = evhttp_request_new(nullptr, nullptr);
+    HttpRequest req(evhttp_req);
+    StreamLoadAction action(ExecEnv::GetInstance());
+    auto ctx = StreamLoadContext::create_shared(ExecEnv::GetInstance());
+    ctx->use_streaming = true;
+    ctx->_finish_send_reply = true; // This test exercises state publication, not HTTP I/O.
+    ctx->load_status_promise.set_value(Status::DataQualityError("invalid input row"));
+    ctx->body_sink = std::make_shared<CompletingSink>(&action, &req);
+    req.set_handler(&action);
+    req.set_handler_ctx(ctx);
+    Defer cleanup {[&] {
+        req.set_handler_ctx(nullptr);
+        evhttp_request_free(evhttp_req);
+    }};
+
+    action.handle(&req);
+    EXPECT_TRUE(ctx->status.status().is<ErrorCode::DATA_QUALITY_ERROR>());
+    EXPECT_EQ(ctx->status.status().msg(), "invalid input row");
+    rapidjson::Document document;
+    document.Parse(ctx->to_json().c_str());
+    ASSERT_FALSE(document.HasParseError());
+    EXPECT_STREQ(document["Status"].GetString(), "Fail");
+    EXPECT_NE(std::string(document["Message"].GetString()).find("invalid input row"),
+              std::string::npos);
+}
+
 } // namespace doris

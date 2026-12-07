@@ -341,7 +341,7 @@ TEST_F(CloudMetaMgrTest, abort_txn_prefers_txn_id_when_label_is_also_present) {
     ctx.db_id = 10001;
     ctx.txn_id = 20002;
     ctx.label = "same_label";
-    ctx.status = Status::InternalError<false>("load failed");
+    ctx.status.update(Status::InternalError<false>("load failed"));
 
     AbortTxnRequest captured_req = get_abort_txn_request(&meta_mgr, ctx);
 
@@ -356,7 +356,7 @@ TEST_F(CloudMetaMgrTest, abort_txn_uses_label_when_txn_id_is_missing) {
     StreamLoadContext ctx(nullptr);
     ctx.db_id = 10001;
     ctx.label = "same_label";
-    ctx.status = Status::InternalError<false>("load failed");
+    ctx.status.update(Status::InternalError<false>("load failed"));
 
     AbortTxnRequest captured_req = get_abort_txn_request(&meta_mgr, ctx);
 

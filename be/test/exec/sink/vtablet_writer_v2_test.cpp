@@ -22,6 +22,7 @@
 
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/config.h"
@@ -585,6 +586,38 @@ TEST_F(TestVTabletWriterV2, quorum_excludes_streams_not_closing_in_current_stage
     incremental_streams_2->streams().front()->_is_closing.store(true);
     unfinished_streams.clear();
     ASSERT_TRUE(writer->_quorum_success(unfinished_streams, need_finish_tablets));
+}
+
+TEST_F(TestVTabletWriterV2, SharedStreamCloseFailureIsVisibleToOtherSinks) {
+    MockRuntimeState state;
+    auto stream_map = std::make_shared<LoadStreamMap>(UniqueId(), src_id, 1, 1, nullptr);
+    auto stream = stream_map->get_or_create(1001)->streams().front();
+    stream->_status = Status::OK();
+    stream->_is_init = true;
+    stream->_is_open = true;
+    // No real BRPC stream exists. Sending CLOSE_LOAD must fail with an invalid stream id.
+    stream->_stream_id = brpc::INVALID_STREAM_ID;
+    Status close_status;
+    std::thread closer([&] { close_status = stream->close_load({}, 0); });
+    for (int i = 0; i < 100; ++i) {
+        bool closed = true;
+        auto status = stream->close_finish_check(&state, &closed);
+        EXPECT_FALSE(closed);
+        EXPECT_TRUE(status.ok() || status.is<ErrorCode::INTERNAL_ERROR>()) << status;
+    }
+    closer.join();
+    ASSERT_FALSE(close_status.ok());
+    bool closed = true;
+    auto status = stream->close_finish_check(&state, &closed);
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(status.code(), close_status.code());
+    EXPECT_EQ(status.msg(), close_status.msg());
+
+    // A shared sink reopening an already-open stream must still see the open result,
+    // rather than another sink's later close error.
+    NodeInfo node_info {};
+    OlapTableSchemaParam schema;
+    EXPECT_TRUE(stream->open(nullptr, node_info, 0, schema, {}, 1, 0, false).ok());
 }
 
 } // namespace doris

@@ -86,6 +86,8 @@ private:
 
     std::atomic_bool _failed = false;
 
+    // Upload workers publish a terminal error; close has its own result after draining them.
+    AtomicStatus _upload_status;
     Status _st;
     size_t _bytes_appended = 0;
 
