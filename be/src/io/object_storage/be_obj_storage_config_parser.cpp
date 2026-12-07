@@ -83,6 +83,7 @@ void apply_be_obj_storage_defaults(ObjStorageClientConfig& client) {
                 if constexpr (std::is_same_v<C, AzureObjStorageConfig>) {
                     settings.retry_too_many_requests = true;
                 } else {
+                    settings.connection.follow_redirects = config::s3_client_follow_redirects;
                     if (!settings.connection.max_connections) {
                         settings.connection.max_connections = 102400;
                     }

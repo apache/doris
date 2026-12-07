@@ -177,6 +177,36 @@ TEST_F(FunctionConstantArgumentTest, regexp_replace_options) {
     EXPECT_EQ(empty_block.get_by_position(4).column->size(), 0);
 }
 
+TEST_F(FunctionConstantArgumentTest, regexp_replace_invalid_rewrite) {
+    auto string_type = std::make_shared<DataTypeString>();
+    auto return_type = make_nullable(string_type);
+    for (const std::string name : {"regexp_replace", "regexp_replace_one"}) {
+        // Invalid escapes, a trailing backslash and a missing capture group must
+        // fail before RE2 can discard the replacement suffix or keep the source.
+        for (const std::string rewrite : {"X\\xY", "X\\", "X\\2Y"}) {
+            for (int shape = 0; shape < 8; ++shape) {
+                SCOPED_TRACE(name + ": " + rewrite + ", shape=" + std::to_string(shape));
+                const std::vector<std::string> values = {"abc", "(b)", rewrite};
+                Block block;
+                std::vector<std::shared_ptr<ConstantExprResult>> constants(3);
+                for (size_t arg = 0; arg < values.size(); ++arg) {
+                    ColumnPtr column = strings({values[arg]});
+                    if (shape & (1 << arg)) {
+                        column = ColumnConst::create(column, 1);
+                        constants[arg] = constant(column);
+                    }
+                    block.insert({column, string_type, std::to_string(arg)});
+                }
+                Status status = execute(name, block, return_type, constants);
+                EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+                EXPECT_NE(status.to_string().find("Invalid regexp replacement string"),
+                          std::string::npos)
+                        << status;
+            }
+        }
+    }
+}
+
 TEST_F(FunctionConstantArgumentTest, regexp_replace_pattern_changes_across_blocks) {
     // A lazy join can pass a probe-side pattern as a physical ColumnConst for one block while the
     // pattern is not a query-level constant, so FE's constant_cols entry for it is nullptr here

@@ -24,6 +24,8 @@
 #include "storage/index/index_writer.h"
 #include "storage/index/inverted/clucene/compaction/util/index_compaction_utils.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 namespace doris {
 
@@ -34,6 +36,9 @@ constexpr static std::string_view dest_dir = "./ut_dir/inverted_index_test";
 constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
 
 class DISABLED_IndexCompactionPerformanceTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         // absolute dir
@@ -52,7 +57,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         Status st = tmp_file_dirs->init();
         EXPECT_TRUE(st.ok()) << st.to_json();
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // storage engine
         doris::EngineOptions options;
@@ -63,13 +68,13 @@ protected:
         ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
 
         // set config
-        config::inverted_index_dict_path =
-                _current_dir + "/be/src/clucene/src/contribs-lib/CLucene/analysis/jieba/dict";
-        config::enable_segcompaction = false;
-        config::enable_ordered_data_compaction = false;
-        config::total_permits_for_compaction_score = 200000;
-        config::inverted_index_ram_dir_enable = true;
-        _origin_string_soft_limit = config::string_type_length_soft_limit_bytes;
+        test::set_config(
+                config::inverted_index_dict_path,
+                _current_dir + "/be/src/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
+        test::set_config(config::enable_segcompaction, false);
+        test::set_config(config::enable_ordered_data_compaction, false);
+        test::set_config(config::total_permits_for_compaction_score, 200000);
+        test::set_config(config::inverted_index_ram_dir_enable, true);
     }
     void TearDown() override {
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_tablet->tablet_path()).ok());
@@ -79,14 +84,6 @@ protected:
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
 
         // restore config
-        config::inverted_index_max_buffered_docs = -1;
-        config::compaction_batch_size = -1;
-        config::inverted_index_compaction_enable = false;
-        config::enable_segcompaction = true;
-        config::enable_ordered_data_compaction = true;
-        config::total_permits_for_compaction_score = 1000000;
-        config::inverted_index_ram_dir_enable = true;
-        config::string_type_length_soft_limit_bytes = _origin_string_soft_limit;
     }
 
     DISABLED_IndexCompactionPerformanceTest() = default;
@@ -215,7 +212,6 @@ private:
     TabletSharedPtr _tablet = nullptr;
     std::string _absolute_dir;
     std::string _current_dir;
-    decltype(config::string_type_length_soft_limit_bytes) _origin_string_soft_limit = 0;
     int64_t _inc_id = 1000;
 };
 

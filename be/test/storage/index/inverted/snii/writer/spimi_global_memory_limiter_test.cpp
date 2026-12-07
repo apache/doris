@@ -35,6 +35,7 @@
 #include "storage/index/inverted/snii/writer/snii_build_memory_tracker.h"
 #include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
 #include "storage/index/inverted/snii/writer/term_posting_test_utils.h"
+#include "testutil/test_config.h"
 #include "util/mem_info.h"
 
 // Checks limiter registration, spill selection, floor and cooldown behavior, and concurrent flag lifetime. Eligible owners handle advisory requests on their next token.
@@ -95,12 +96,6 @@ struct FakeSignals {
     }
 };
 
-// Restores the mutable share percent when a test that moves it finishes.
-struct SharePercentRestore {
-    int32_t saved = doris::config::snii_index_build_max_memory_limit_percent;
-    ~SharePercentRestore() { doris::config::snii_index_build_max_memory_limit_percent = saved; }
-};
-
 // ---- (1) registry bookkeeping ---------------------------------------------
 
 TEST(SniiGlobalMemoryLimiter, RegistryAddRemoveEligibleArena) {
@@ -144,8 +139,7 @@ TEST(SniiGlobalMemoryLimiter, RegistryAddRemoveEligibleArena) {
 // ---- (2) the trigger: SNII's share, then the process backstops --------------
 
 TEST(SniiGlobalMemoryLimiter, ShareIsDerivedFromTheProcessLimit) {
-    SharePercentRestore restore;
-    doris::config::snii_index_build_max_memory_limit_percent = 10;
+    doris::test::set_config(doris::config::snii_index_build_max_memory_limit_percent, 10);
     EXPECT_EQ(calc_process_max_snii_build_memory(100LL * 1024 * kMiB), 10LL * 1024 * kMiB)
             << "the share scales with the BE's process limit instead of being a "
                "fixed budget";
@@ -153,7 +147,7 @@ TEST(SniiGlobalMemoryLimiter, ShareIsDerivedFromTheProcessLimit) {
     EXPECT_EQ(calc_process_max_snii_build_memory(-1), -1)
             << "an unlimited process yields no derivable share";
 
-    doris::config::snii_index_build_max_memory_limit_percent = 0;
+    doris::test::set_config(doris::config::snii_index_build_max_memory_limit_percent, 0);
     EXPECT_EQ(calc_process_max_snii_build_memory(100LL * 1024 * kMiB), 0)
             << "0 percent disables SNII's own share trigger";
 }
@@ -170,8 +164,7 @@ TEST(SniiGlobalMemoryLimiter, DefaultShareIsAMinorityOfTheProcessLimit) {
 }
 
 TEST(SniiGlobalMemoryLimiter, UnlimitedProcessYieldsNoShare) {
-    SharePercentRestore restore;
-    doris::config::snii_index_build_max_memory_limit_percent = 10;
+    doris::test::set_config(doris::config::snii_index_build_max_memory_limit_percent, 10);
     // Doris's "no limit" convention, and the unconfigured-cgroup value that
     // would overflow a percent multiplication.
     EXPECT_EQ(calc_process_max_snii_build_memory(-1), -1);
@@ -183,8 +176,7 @@ TEST(SniiGlobalMemoryLimiter, UnlimitedProcessYieldsNoShare) {
 // floor a small BE starts permanently over its share -- back-pressure that can
 // never be relieved, because one writer alone may hold the threshold.
 TEST(SniiGlobalMemoryLimiter, ShareIsFlooredAgainstThePerWriterSpillThreshold) {
-    SharePercentRestore restore;
-    doris::config::snii_index_build_max_memory_limit_percent = 10;
+    doris::test::set_config(doris::config::snii_index_build_max_memory_limit_percent, 10);
     const auto per_writer_cap =
             static_cast<int64_t>(doris::config::inverted_index_ram_buffer_size * 1024 * 1024);
     // An 8 GiB BE: 10% is 819 MiB, under two writers' own threshold.
@@ -206,23 +198,18 @@ TEST(SniiGlobalMemoryLimiter, ShareIsFlooredAgainstThePerWriterSpillThreshold) {
 // backstop terms come from the HOST. They would mask the share term, so the
 // test skips when the host is itself under memory pressure.
 TEST(SniiGlobalMemoryLimiter, ProductionReaderReDerivesTheShareAndZeroDisablesIt) {
-    SharePercentRestore percent_restore;
     const int64_t saved_mem_limit = doris::MemInfo::mem_limit();
     // Small enough that a modest charge exceeds the share, but the floor tracks
     // the per-writer threshold, so shrink that too for the duration.
-    const double saved_ram_buffer = doris::config::inverted_index_ram_buffer_size;
-    doris::config::inverted_index_ram_buffer_size = 1; // 1 MiB -> 4 MiB floor
-    doris::config::snii_index_build_max_memory_limit_percent = 10;
+    doris::test::set_config(doris::config::inverted_index_ram_buffer_size,
+                            1); // 1 MiB -> 4 MiB floor
+    doris::test::set_config(doris::config::snii_index_build_max_memory_limit_percent, 10);
     doris::MemInfo::set_mem_limit_for_test(80 * kMiB); // 10% = 8 MiB > the 4 MiB floor
 
     struct Restore {
         int64_t mem_limit;
-        double ram_buffer;
-        ~Restore() {
-            doris::MemInfo::set_mem_limit_for_test(mem_limit);
-            doris::config::inverted_index_ram_buffer_size = ram_buffer;
-        }
-    } restore {saved_mem_limit, saved_ram_buffer};
+        ~Restore() { doris::MemInfo::set_mem_limit_for_test(mem_limit); }
+    } restore {saved_mem_limit};
 
     // The share really is re-derived from the live process limit and percent.
     ASSERT_EQ(read_build_memory_signals().build_share_bytes, 8 * kMiB);
@@ -253,7 +240,7 @@ TEST(SniiGlobalMemoryLimiter, ProductionReaderReDerivesTheShareAndZeroDisablesIt
     victim.store(false);
 
     // The admin disables SNII's share mid-load. Nothing re-registers.
-    doris::config::snii_index_build_max_memory_limit_percent = 0;
+    doris::test::set_config(doris::config::snii_index_build_max_memory_limit_percent, 0);
     ASSERT_EQ(read_build_memory_signals().build_share_bytes, 0);
     lim.report(&victim, 20 * kMiB);
     EXPECT_FALSE(victim.load())

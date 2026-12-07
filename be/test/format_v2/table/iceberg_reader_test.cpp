@@ -92,6 +92,7 @@
 #include "storage/segment/condition_cache.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/hash_util.hpp"
@@ -1494,19 +1495,19 @@ class ScopedDebugPoint {
 public:
     explicit ScopedDebugPoint(std::string name)
             : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add(_name);
     }
 
     ScopedDebugPoint(std::string name, std::function<void()> callback)
             : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(_name, std::move(callback));
     }
 
     ~ScopedDebugPoint() {
         DebugPoints::instance()->remove(_name);
-        config::enable_debug_points = _enable_debug_points;
+        test::set_config(config::enable_debug_points, _enable_debug_points);
     }
 
 private:

@@ -24,23 +24,21 @@
 
 #include "common/config.h"
 #include "storage/index/inverted/analysis/tokenizer/pinyin/smart_forest.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2::inverted_index {
 
 class SmartGetWordTest : public ::testing::Test {
 protected:
     std::unique_ptr<SmartForest> forest_;
-    std::string original_dict_path_;
 
     void SetUp() override {
-        original_dict_path_ = config::inverted_index_dict_path;
         const char* doris_home = std::getenv("DORIS_HOME");
-        config::inverted_index_dict_path = std::string(doris_home) + "../../dict";
+        ASSERT_NE(doris_home, nullptr);
+        test::set_config(config::inverted_index_dict_path, std::string(doris_home) + "../../dict");
 
         forest_ = std::make_unique<SmartForest>();
     }
-
-    void TearDown() override { config::inverted_index_dict_path = original_dict_path_; }
 };
 
 // Test basic word matching

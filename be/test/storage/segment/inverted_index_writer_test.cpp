@@ -66,6 +66,8 @@
 #include "storage/segment/column_writer.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/faststring.h"
 #include "util/slice.h"
@@ -158,6 +160,9 @@ public:
 };
 
 class InvertedIndexWriterTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
     using ExpectedDocMap = std::map<std::string, std::vector<int>>;
 
 public:
@@ -390,7 +395,7 @@ public:
             std::cout << "init tmp file dirs error:" << st.to_string() << std::endl;
             return;
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
@@ -399,12 +404,17 @@ public:
         _inverted_index_query_cache = std::unique_ptr<segment_v2::InvertedIndexQueryCache>(
                 InvertedIndexQueryCache::create_global_cache(inverted_index_cache_limit, 1));
 
-        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(
-                _inverted_index_searcher_cache.get());
-        ExecEnv::GetInstance()->_inverted_index_query_cache = _inverted_index_query_cache.get();
+        auto* exec_env = ExecEnv::GetInstance();
+        exec_env->set_inverted_index_searcher_cache(_inverted_index_searcher_cache.get());
+        exec_env->set_inverted_index_query_cache(_inverted_index_query_cache.get());
     }
 
     void TearDown() override {
+        // Later tests can look up both caches through ExecEnv. Restore the
+        // previous pointers before this fixture frees the installed caches.
+        auto* exec_env = ExecEnv::GetInstance();
+        exec_env->set_inverted_index_query_cache(_previous_query_cache);
+        exec_env->set_inverted_index_searcher_cache(_previous_searcher_cache);
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
     }
 
@@ -961,7 +971,8 @@ public:
         bool original_config_value = config::enable_inverted_index_correct_term_write;
 
         // Set the config value for this test
-        config::enable_inverted_index_correct_term_write = enable_correct_term_write;
+        test::set_config(config::enable_inverted_index_correct_term_write,
+                         enable_correct_term_write);
 
         // Create column writer
         std::unique_ptr<IndexColumnWriter> column_writer;
@@ -995,7 +1006,7 @@ public:
         EXPECT_TRUE(status.ok()) << status;
 
         // Restore original config value
-        config::enable_inverted_index_correct_term_write = original_config_value;
+        test::set_config(config::enable_inverted_index_correct_term_write, original_config_value);
 
         // Verify the terms stats
         ExpectedDocMap expected {
@@ -1064,6 +1075,10 @@ public:
 private:
     std::string _current_dir;
     std::string _absolute_dir;
+    InvertedIndexSearcherCache* const _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
+    InvertedIndexQueryCache* const _previous_query_cache =
+            ExecEnv::GetInstance()->get_inverted_index_query_cache();
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
     std::unique_ptr<InvertedIndexQueryCache> _inverted_index_query_cache;
 };
@@ -1199,13 +1214,13 @@ TEST_F(InvertedIndexWriterTest, CompareUnicodeStringWriteResults) {
     std::unique_ptr<IndexColumnWriter> column_writer_enabled, column_writer_disabled;
 
     // Set config to enabled for first writer
-    config::enable_inverted_index_correct_term_write = true;
+    test::set_config(config::enable_inverted_index_correct_term_write, true);
     auto status = IndexColumnWriter::create(field, &column_writer_enabled,
                                             index_file_writer_enabled.get(), &idx_meta);
     EXPECT_TRUE(status.ok()) << status;
 
     // Set config to disabled for second writer
-    config::enable_inverted_index_correct_term_write = false;
+    test::set_config(config::enable_inverted_index_correct_term_write, false);
     status = IndexColumnWriter::create(field, &column_writer_disabled,
                                        index_file_writer_disabled.get(), &idx_meta);
     EXPECT_TRUE(status.ok()) << status;
@@ -1245,7 +1260,7 @@ TEST_F(InvertedIndexWriterTest, CompareUnicodeStringWriteResults) {
     EXPECT_TRUE(status.ok()) << status;
 
     // Restore original config value
-    config::enable_inverted_index_correct_term_write = original_config_value;
+    test::set_config(config::enable_inverted_index_correct_term_write, original_config_value);
 
     // Now query both indexes and compare results
     OlapReaderStatistics stats;
@@ -2234,10 +2249,8 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
                 local_segment_path(kTestDir, rowset_id, seg_id))};
     };
 
-    bool original_skip_norms_for_variant = config::inverted_index_skip_norms_for_variant;
-
     // an analyzed index writes norms wherever it sits, and only "norms" = "false" drops them
-    config::inverted_index_skip_norms_for_variant = false;
+    test::set_config(config::inverted_index_skip_norms_for_variant, false);
 
     create_tokenized_index("plain_column_default", 0, true, "");
     TabletIndex plain_default = make_index_meta("", {});
@@ -2270,7 +2283,7 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
             << "a field_pattern index must write .nrm by default too";
 
     // The config supplies the default for variant paths; an explicit property takes precedence.
-    config::inverted_index_skip_norms_for_variant = true;
+    test::set_config(config::inverted_index_skip_norms_for_variant, true);
 
     create_tokenized_index("variant_subcolumn_skipped", 5, true, "v.s_host");
     TabletIndex subcolumn_skipped = make_index_meta("v.s_host", {});
@@ -2307,8 +2320,6 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
                            {{"norms", "false"}});
     EXPECT_FALSE(check_norms_file_exists(path_prefix("variant_subcolumn_norms_off_config", 10),
                                          &subcolumn_norms_off));
-
-    config::inverted_index_skip_norms_for_variant = original_skip_norms_for_variant;
 }
 
 } // namespace doris::segment_v2

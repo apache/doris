@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 
+#include "common/check.h"
 #include "common/status.h"
 #include "core/field.h"
 #include "cpp/sync_point.h"
@@ -43,6 +44,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 namespace doris::segment_v2 {
 
@@ -53,11 +55,14 @@ public:
     static constexpr const std::string_view tmp_dir = "./ut_dir/segment_corruption_test/tmp";
 
     static void SetUpTestSuite() {
-        // Initialize FileCacheFactory if not already done
-        if (ExecEnv::GetInstance()->file_cache_factory() == nullptr) {
-            _suite_factory = std::make_unique<io::FileCacheFactory>();
-            ExecEnv::GetInstance()->_file_cache_factory = _suite_factory.get();
-        }
+        // A factory of the suite's own, even when ExecEnv already holds one. The cases add a cache
+        // to the factory and TearDown removes every cache in it; with the factory an earlier suite
+        // left installed (the BlockFileCacheTest suites keep a process-lifetime one, with their
+        // caches in it), that removed the other suites' caches, and a case could be handed one of
+        // them by FileCacheFactory::get_by_path(). TearDownTestSuite puts the previous one back.
+        _previous_file_cache_factory = ExecEnv::GetInstance()->file_cache_factory();
+        _suite_factory = std::make_unique<io::FileCacheFactory>();
+        ExecEnv::GetInstance()->_file_cache_factory = _suite_factory.get();
         std::vector<StorePath> paths;
         paths.emplace_back(config::storage_root_path, -1);
 
@@ -66,7 +71,7 @@ public:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _suite_tmp_file_dirs.install(std::move(tmp_file_dirs));
 
         // Initialize InvertedIndexSearcherCache
         if (ExecEnv::GetInstance()->get_inverted_index_searcher_cache() == nullptr) {
@@ -84,19 +89,27 @@ public:
         // background threads from accessing SyncPoint during/after destruction
         SyncPoint::get_instance()->disable_processing();
 
-        auto* factory = io::FileCacheFactory::instance();
-        if (factory != nullptr) {
-            factory->clear_file_caches(true);
-
-            factory->_caches.clear();
-            factory->_path_to_cache.clear();
-        }
+        _suite_factory->clear_file_caches(true);
+        _suite_factory->_caches.clear();
+        _suite_factory->_path_to_cache.clear();
 
         // Give background threads time to stop after cache destruction
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
+        // Put back the factory SetUpTestSuite replaced before destroying the suite's own, so later
+        // tests do not reach it through FileCacheFactory::instance().
+        DORIS_CHECK(ExecEnv::GetInstance()->_file_cache_factory == _suite_factory.get());
+        ExecEnv::GetInstance()->_file_cache_factory = _previous_file_cache_factory;
         _suite_factory.reset(nullptr);
+        if (_inverted_index_searcher_cache != nullptr) {
+            // Uninstall the searcher cache this suite installed before destroying it, so later
+            // tests do not reach it through InvertedIndexSearcherCache::instance().
+            DORIS_CHECK(ExecEnv::GetInstance()->get_inverted_index_searcher_cache() ==
+                        _inverted_index_searcher_cache.get());
+            ExecEnv::GetInstance()->set_inverted_index_searcher_cache(nullptr);
+        }
         _inverted_index_searcher_cache.reset(nullptr);
+        _suite_tmp_file_dirs.restore();
     }
 
     void SetUp() override {
@@ -127,7 +140,7 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         auto* raw = cache.get();
-        auto* factory = io::FileCacheFactory::instance();
+        auto* factory = _suite_factory.get();
         factory->_caches.emplace_back(std::move(cache));
         factory->_path_to_cache[kCacheDir] = raw;
     }
@@ -137,13 +150,9 @@ public:
         // background threads from accessing SyncPoint during/after destruction
         SyncPoint::get_instance()->disable_processing();
 
-        auto* factory = io::FileCacheFactory::instance();
-        if (factory != nullptr) {
-            factory->clear_file_caches(true);
-
-            factory->_caches.clear();
-            factory->_path_to_cache.clear();
-        }
+        _suite_factory->clear_file_caches(true);
+        _suite_factory->_caches.clear();
+        _suite_factory->_path_to_cache.clear();
 
         // Give background threads time to stop after cache destruction
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -262,7 +271,9 @@ protected:
     std::unique_ptr<DataDir> _data_dir;
 
     inline static std::unique_ptr<io::FileCacheFactory> _suite_factory;
+    inline static io::FileCacheFactory* _previous_file_cache_factory = nullptr;
     inline static std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
+    inline static test::ScopedTmpFileDirs _suite_tmp_file_dirs;
 };
 
 // Test that _fs is correctly set when opening segment through CORRUPTION retry path.
@@ -274,8 +285,7 @@ protected:
 // If _fs is nullptr, the inverted index operation will crash.
 TEST_F(SegmentCorruptionTest, TestFsSetInCorruptionRetryPath) {
     auto schema = create_schema_with_inverted_index();
-    RowsetId rowset_id;
-    rowset_id.init(1);
+    const RowsetId rowset_id = _engine->next_rowset_id();
 
     auto path = create_segment_with_inverted_index(schema, 0, rowset_id);
     auto fs = io::global_local_filesystem();
@@ -344,8 +354,7 @@ TEST_F(SegmentCorruptionTest, TestFsSetInCorruptionRetryPath) {
 // 3. Verifying the segment opens successfully after cache-bypass retry
 TEST_F(SegmentCorruptionTest, TestFooterCorruptionTriggersRetry) {
     auto schema = create_schema_with_inverted_index();
-    RowsetId rowset_id;
-    rowset_id.init(3);
+    const RowsetId rowset_id = _engine->next_rowset_id();
 
     auto path = create_segment_with_inverted_index(schema, 0, rowset_id);
     auto fs = io::global_local_filesystem();
@@ -408,8 +417,7 @@ TEST_F(SegmentCorruptionTest, TestFooterCorruptionTriggersRetry) {
 // Test normal segment open path
 TEST_F(SegmentCorruptionTest, TestFsSetInNormalPath) {
     auto schema = create_schema_with_inverted_index();
-    RowsetId rowset_id;
-    rowset_id.init(2);
+    const RowsetId rowset_id = _engine->next_rowset_id();
 
     auto path = create_segment_with_inverted_index(schema, 0, rowset_id);
     auto fs = io::global_local_filesystem();

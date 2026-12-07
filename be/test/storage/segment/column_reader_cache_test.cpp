@@ -46,6 +46,7 @@
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/json/path_in_data.h"
 
@@ -108,8 +109,6 @@ protected:
     }
 
     void SetUp() override {
-        // Set up test configuration
-        config::max_segment_partial_column_cache_size = 3;
         auto fs = io::global_local_filesystem();
         static_cast<void>(fs->delete_directory(kTestDir));
         CHECK(fs->create_directory(kTestDir).ok());
@@ -209,6 +208,11 @@ protected:
     OlapReaderStatistics _stats;
     int _parsed_footer_file_id = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(ColumnReaderCacheTest) {
+    // Set up test configuration
+    config::max_segment_partial_column_cache_size = 3;
+}
 
 // Test basic cache functionality
 TEST_F(ColumnReaderCacheTest, BasicCacheOperations) {
@@ -531,7 +535,7 @@ TEST_F(ColumnReaderCacheTest, ConcurrentReplacementsKeepOneCacheEntry) {
 // Test LRU eviction
 TEST_F(ColumnReaderCacheTest, LRUEviction) {
     // Set cache size to 2
-    config::max_segment_partial_column_cache_size = 2;
+    test::set_config(config::max_segment_partial_column_cache_size, 2);
 
     // Add 3 columns to trigger eviction
     for (int i = 1; i <= 3; ++i) {
@@ -561,7 +565,7 @@ TEST_F(ColumnReaderCacheTest, LRUEviction) {
 
 // Test LRU order maintenance
 TEST_F(ColumnReaderCacheTest, LRUOrderMaintenance) {
-    config::max_segment_partial_column_cache_size = 2;
+    test::set_config(config::max_segment_partial_column_cache_size, 2);
     setup_column_uid_mapping(1, 0);
     setup_column_uid_mapping(2, 1);
 

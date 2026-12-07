@@ -19,11 +19,13 @@ package org.apache.doris.connector.spi.search;
 
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * A search the connector has prepared: what the engine scans, which columns the relation has, and how the engine
@@ -32,6 +34,9 @@ import java.util.Objects;
 public final class ConnectorSearch {
     private final ConnectorTableHandle scanHandle;
     private final List<ConnectorColumn> columns;
+    private final Optional<ConnectorSearchFilter> engineFilter;
+    private final Optional<ConnectorVectorSearch> vectorSearch;
+    private final boolean whereFiltersCandidates;
     private final long topK;
     private final long offset;
     private final ConnectorSearchLazyMaterialization lazyMaterialization;
@@ -41,6 +46,15 @@ public final class ConnectorSearch {
      */
     public ConnectorSearch(ConnectorTableHandle scanHandle, List<ConnectorColumn> columns, long topK, long offset,
             ConnectorSearchLazyMaterialization lazyMaterialization) {
+        this(scanHandle, columns, topK, offset, lazyMaterialization, Optional.empty(), Optional.empty(), true);
+    }
+
+    public ConnectorSearch(ConnectorTableHandle scanHandle, List<ConnectorColumn> columns, long topK, long offset,
+            ConnectorSearchLazyMaterialization lazyMaterialization, Optional<ConnectorSearchFilter> engineFilter,
+            Optional<ConnectorVectorSearch> vectorSearch, boolean whereFiltersCandidates) {
+        this.engineFilter = Objects.requireNonNull(engineFilter, "engineFilter");
+        this.vectorSearch = Objects.requireNonNull(vectorSearch, "vectorSearch");
+        this.whereFiltersCandidates = whereFiltersCandidates;
         this.scanHandle = Objects.requireNonNull(scanHandle, "scanHandle");
         this.columns = Collections.unmodifiableList(new ArrayList<>(columns));
         this.lazyMaterialization = Objects.requireNonNull(lazyMaterialization, "lazyMaterialization");
@@ -81,6 +95,25 @@ public final class ConnectorSearch {
     /** How many of the best rows the search skips; not negative. */
     public long getOffset() {
         return offset;
+    }
+
+    /** Whether a direct TVF WHERE filters per-range candidates before the global merge. */
+    public boolean isWhereFiltersCandidates() {
+        return whereFiltersCandidates;
+    }
+
+    public Optional<ConnectorSearchFilter> getEngineFilter() {
+        return engineFilter;
+    }
+
+    /** An optional native vector request consumed by the existing scan-provider path. */
+    public Optional<ConnectorVectorSearch> getVectorSearch() {
+        return vectorSearch;
+    }
+
+    public ConnectorSearch withVectorSearch(ConnectorVectorSearch search) {
+        return new ConnectorSearch(scanHandle, columns, topK, offset, lazyMaterialization,
+                engineFilter, Optional.of(search), whereFiltersCandidates);
     }
 
     public ConnectorSearchLazyMaterialization getLazyMaterialization() {

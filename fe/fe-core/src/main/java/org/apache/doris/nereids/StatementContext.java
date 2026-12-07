@@ -1594,6 +1594,10 @@ public class StatementContext implements Closeable {
         return relationIdToStatisticsMap;
     }
 
+    public synchronized boolean hasTableLocks() {
+        return !plannerResources.isEmpty();
+    }
+
     /**
      * lock all table collect by TableCollector
      */

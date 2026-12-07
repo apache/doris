@@ -31,6 +31,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -40,10 +41,6 @@ public:
     TestCloudEmptyRowsetCompaction() : _current_version(0) {}
 
     void SetUp() {
-        config::enable_empty_rowset_compaction = true;
-        config::empty_rowset_compaction_min_count = 5;
-        config::empty_rowset_compaction_min_ratio = 0.3;
-
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
                                           TCompressionType::LZ4F));
@@ -213,8 +210,14 @@ protected:
     int64_t _current_version;
 };
 
+DORIS_TEST_SUITE_CONFIG(TestCloudEmptyRowsetCompaction) {
+    config::enable_empty_rowset_compaction = true;
+    config::empty_rowset_compaction_min_count = 5;
+    config::empty_rowset_compaction_min_ratio = 0.3;
+}
+
 TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_disabled) {
-    config::enable_empty_rowset_compaction = false;
+    test::set_config(config::enable_empty_rowset_compaction, false);
 
     CloudSizeBasedCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> candidate_rowsets;
@@ -234,8 +237,8 @@ TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_disabled) {
 }
 
 TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_no_consecutive_empty) {
-    config::empty_rowset_compaction_min_count = 5;
-    config::empty_rowset_compaction_min_ratio = 0.3;
+    test::set_config(config::empty_rowset_compaction_min_count, 5);
+    test::set_config(config::empty_rowset_compaction_min_ratio, 0.3);
 
     CloudSizeBasedCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> candidate_rowsets;
@@ -261,8 +264,8 @@ TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_no_consecuti
 }
 
 TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_consecutive_below_min_count) {
-    config::empty_rowset_compaction_min_count = 5;
-    config::empty_rowset_compaction_min_ratio = 0.3;
+    test::set_config(config::empty_rowset_compaction_min_count, 5);
+    test::set_config(config::empty_rowset_compaction_min_ratio, 0.3);
 
     CloudSizeBasedCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> candidate_rowsets;
@@ -284,8 +287,8 @@ TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_consecutive_
 }
 
 TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_consecutive_below_min_ratio) {
-    config::empty_rowset_compaction_min_count = 5;
-    config::empty_rowset_compaction_min_ratio = 0.3;
+    test::set_config(config::empty_rowset_compaction_min_count, 5);
+    test::set_config(config::empty_rowset_compaction_min_ratio, 0.3);
 
     CloudSizeBasedCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> candidate_rowsets;
@@ -308,8 +311,8 @@ TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_consecutive_
 }
 
 TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_consecutive_meets_criteria) {
-    config::empty_rowset_compaction_min_count = 5;
-    config::empty_rowset_compaction_min_ratio = 0.3;
+    test::set_config(config::empty_rowset_compaction_min_count, 5);
+    test::set_config(config::empty_rowset_compaction_min_ratio, 0.3);
 
     CloudSizeBasedCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> candidate_rowsets;
@@ -359,8 +362,8 @@ TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_consecutive_
 }
 
 TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_multiple_consecutive_groups) {
-    config::empty_rowset_compaction_min_count = 5;
-    config::empty_rowset_compaction_min_ratio = 0.3;
+    test::set_config(config::empty_rowset_compaction_min_count, 5);
+    test::set_config(config::empty_rowset_compaction_min_ratio, 0.3);
 
     CloudSizeBasedCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> candidate_rowsets;
@@ -412,8 +415,8 @@ TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_multiple_con
 }
 
 TEST_F(TestCloudEmptyRowsetCompaction, test_empty_rowset_compaction_version_range_validation) {
-    config::empty_rowset_compaction_min_count = 3;
-    config::empty_rowset_compaction_min_ratio = 0.3;
+    test::set_config(config::empty_rowset_compaction_min_count, 3);
+    test::set_config(config::empty_rowset_compaction_min_ratio, 0.3);
 
     CloudSizeBasedCumulativeCompactionPolicy policy;
     std::vector<RowsetSharedPtr> candidate_rowsets;

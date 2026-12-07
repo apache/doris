@@ -48,7 +48,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 /**
  * Abstract class for all data type in Nereids.
@@ -476,13 +475,8 @@ public abstract class DataType {
             case IPV6: return IPv6Type.INSTANCE;
             case UUID: return UuidType.INSTANCE;
             case VARBINARY: return VarBinaryType.createVarBinaryType(type.getLength());
-            case AGG_STATE: {
-                org.apache.doris.catalog.AggStateType catalogType = ((org.apache.doris.catalog.AggStateType) type);
-                List<DataType> types = catalogType.getSubTypes().stream().map(DataType::fromCatalogType)
-                        .collect(Collectors.toList());
-                return new AggStateType(catalogType.getFunctionName(), types,
-                        catalogType.getSubTypeNullables(), catalogType.getResultIsNullable());
-            }
+            case AGG_STATE:
+                return AggStateType.fromCatalogAggState((org.apache.doris.catalog.AggStateType) type);
             case DECIMALV2: {
                 ScalarType scalarType = (ScalarType) type;
                 int precision = scalarType.getScalarPrecision();
@@ -537,7 +531,8 @@ public abstract class DataType {
                         ((org.apache.doris.catalog.VariantType) type).getEnableVariantDocMode(),
                         ((org.apache.doris.catalog.VariantType) type).getvariantDocMaterializationMinRows(),
                         ((org.apache.doris.catalog.VariantType) type).getVariantDocShardCount(),
-                        ((org.apache.doris.catalog.VariantType) type).getEnableNestedGroup());
+                        ((org.apache.doris.catalog.VariantType) type).getEnableNestedGroup(),
+                        ((org.apache.doris.catalog.VariantType) type).getVariantSerializeType());
             }
             return VariantType.INSTANCE;
         } else {
@@ -788,6 +783,22 @@ public abstract class DataType {
 
     public boolean isVariantType() {
         return this instanceof VariantType;
+    }
+
+    /** Inspect logical types without allocating an equivalent catalog type tree. */
+    public boolean typeContainsUnsupported() {
+        if (this instanceof ArrayType) {
+            return ((ArrayType) this).getItemType().typeContainsUnsupported();
+        } else if (this instanceof MapType) {
+            return ((MapType) this).getKeyType().typeContainsUnsupported()
+                    || ((MapType) this).getValueType().typeContainsUnsupported();
+        } else if (this instanceof StructType) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getDataType().typeContainsUnsupported());
+        } else if (this instanceof AggStateType) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(DataType::typeContainsUnsupported);
+        }
+        return this instanceof UnsupportedType;
     }
 
     /** Inspect logical types, including unresolved signature placeholders, for a FILE leaf. */
