@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.common.Config;
+import org.apache.doris.common.io.Text;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
@@ -33,6 +34,9 @@ import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.persist.CreateTableInfo;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.proto.OlapFile.VariantSerializeTypePB;
 import org.apache.doris.thrift.TVariantSerializeType;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -42,6 +46,11 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 
@@ -68,6 +77,47 @@ public class VariantSerializeTypeDdlTest extends TestWithFeService {
         Assertions.assertEquals(TVariantSerializeType.V2, column.getVariantSerializeType());
         column.setType(((VariantType) column.getType()).withSerializeType(TVariantSerializeType.V1));
         return table;
+    }
+
+    @Test
+    public void testJournalAndTabletSchemaKeepVariantSerializeType() throws Exception {
+        OlapTable table = createTableWithOldColumn("t_journal_variant");
+        alterTableSync("ALTER TABLE t_journal_variant ADD COLUMN new_v " + COUNT_ZERO);
+        CreateTableInfo journal = new CreateTableInfo("variant_serialize_type", 1L, table);
+        for (boolean fieldPresent : new boolean[] {true, false}) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
+                if (fieldPresent) {
+                    journal.write(out);
+                } else {
+                    // Model a journal written before the optional field existed. Remove just
+                    // the V1 marker and leave the separately added V2 column in the same record.
+                    String json = GsonUtils.GSON.toJson(journal);
+                    String v1 = "\"variantSerializeType\":\"V1\"";
+                    Assertions.assertTrue(json.contains(v1));
+                    String oldJson = json.replace("," + v1, "").replace(v1 + ",", "");
+                    Assertions.assertFalse(oldJson.contains(v1));
+                    Text.writeString(out, oldJson);
+                }
+            }
+            try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+                Table restored = CreateTableInfo.read(in).getTable();
+                assertStorageSerializeType(restored.getColumn("v"), TVariantSerializeType.V1,
+                        VariantSerializeTypePB.VARIANT_SERIALIZE_V1);
+                assertStorageSerializeType(restored.getColumn("new_v"), TVariantSerializeType.V2,
+                        VariantSerializeTypePB.VARIANT_SERIALIZE_V2);
+            }
+        }
+    }
+
+    private void assertStorageSerializeType(Column column, TVariantSerializeType thrift,
+            VariantSerializeTypePB proto) throws Exception {
+        Assertions.assertEquals(0, column.getVariantMaxSubcolumnsCount());
+        Assertions.assertEquals(thrift, column.getVariantSerializeType());
+        Assertions.assertEquals(thrift, ColumnToThrift.toThrift(column).getVariantSerializeType());
+        Assertions.assertEquals(proto,
+                ColumnToProtobuf.toPb(column, Collections.emptySet(), Collections.emptyList())
+                        .getVariantSerializeType());
     }
 
     @Test

@@ -69,6 +69,7 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
+#include "storage/compaction/cumulative_compaction.h"
 #include "storage/compaction/full_compaction.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/id_manager.h"
@@ -1797,6 +1798,183 @@ protected:
             }));
         }
         return Status::OK();
+    }
+
+    Status load_variant_segment_fixture(std::string_view fixture, int64_t version, int64_t num_rows,
+                                        RowsetSharedPtr* rowset) {
+        RowsetId id;
+        id.init(12000 + version);
+        const auto path = local_segment_path(_tablet->tablet_path(), id.to_string(), 0);
+        auto fs = io::global_local_filesystem();
+        RETURN_IF_ERROR(fs->copy_path(std::string(fixture), path));
+        int64_t size = 0;
+        RETURN_IF_ERROR(fs->file_size(path, &size));
+
+        auto meta = std::make_shared<RowsetMeta>();
+        meta->set_rowset_id(id);
+        meta->set_rowset_type(BETA_ROWSET);
+        meta->set_rowset_state(VISIBLE);
+        meta->set_version(Version(version, version));
+        meta->set_tablet_id(_tablet->tablet_id());
+        meta->set_tablet_schema_hash(_tablet->schema_hash());
+        meta->set_tablet_uid(_tablet->tablet_uid());
+        meta->set_tablet_schema(_tablet_schema);
+        meta->set_segments_overlap(NONOVERLAPPING);
+        meta->set_num_segments(1);
+        meta->set_num_rows(num_rows);
+        meta->add_segments_file_size({static_cast<size_t>(size)});
+        meta->set_total_disk_size(size);
+        meta->set_data_disk_size(size);
+        meta->set_index_disk_size(0);
+        return RowsetFactory::create_rowset(_tablet_schema, _tablet->tablet_path(), meta, rowset);
+    }
+
+    void init_unsorted_sparse_fixture_tablet(int64_t tablet_id, int max_subcolumns) {
+        TabletSchemaPB schema;
+        schema.set_keys_type(UNIQUE_KEYS);
+        schema.set_num_short_key_columns(1);
+        schema.set_num_rows_per_row_block(1024);
+        schema.set_delete_sign_idx(2);
+        schema.set_version_col_idx(3);
+        auto* key = schema.add_column();
+        construct_column(key, 0, "VARCHAR", "episode_id", 0, true);
+        key->set_length(386);
+        key->set_index_length(36);
+        construct_column(schema.add_column(), 1, "VARIANT", "annotation", max_subcolumns, false,
+                         true);
+        for (const int uid : {2, 3}) {
+            auto* hidden = schema.add_column();
+            construct_column(hidden, uid, uid == 2 ? "TINYINT" : "BIGINT",
+                             uid == 2 ? DELETE_SIGN : VERSION_COL);
+            hidden->set_length(uid == 2 ? 1 : 8);
+            hidden->set_aggregation("REPLACE");
+            hidden->set_default_value("0");
+            hidden->set_visible(false);
+        }
+        _tablet_schema = std::make_shared<TabletSchema>();
+        _tablet_schema->init_from_pb(schema);
+        _tablet_schema->set_storage_format(TABLET_STORAGE_FORMAT_V2);
+        TabletMetaSharedPtr meta(new TabletMeta(_tablet_schema));
+        meta->_tablet_id = tablet_id;
+        meta->set_tablet_uid(TabletUid(tablet_id, 1));
+        meta->set_enable_unique_key_merge_on_write(true);
+        meta->_delete_bitmap = std::make_shared<DeleteBitmap>(tablet_id);
+        meta->set_tablet_state(TABLET_RUNNING);
+        _tablet = std::make_shared<Tablet>(*_engine_ref, meta, _data_dir.get());
+        ASSERT_TRUE(_tablet->init().ok());
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(_tablet->tablet_path()).ok());
+    }
+
+    Status read_reopened_variant_path(const segment_v2::SegmentSharedPtr& segment,
+                                      std::string_view path, std::vector<std::string>* rows,
+                                      int root_ordinal = 0) {
+        const auto& root = _tablet_schema->column(root_ordinal);
+        TabletColumn column = root;
+        if (!path.empty()) {
+            column = TabletColumn();
+            const auto name = fmt::format("{}.{}", root.name_lower_case(), path);
+            column.set_name(name);
+            column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+            column.set_unique_id(-1);
+            column.set_parent_unique_id(root.unique_id());
+            column.set_path_info(PathInData(name));
+            column.set_is_nullable(true);
+        }
+
+        OlapReaderStatistics stats;
+        StorageReadOptions read_options(stats);
+        read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        const auto query_type = DataTypeFactory::instance().create_data_type(column);
+        const auto storage_type = segment->get_data_type_of(column, query_type, read_options);
+        if (storage_type == nullptr) {
+            return Status::InternalError("Variant projection has no storage type for {}", path);
+        }
+        ColumnIteratorUPtr iterator;
+        RETURN_IF_ERROR(segment->new_column_iterator(column, &iterator, &read_options));
+        ColumnIteratorOptions options;
+        options.stats = &stats;
+        options.file_reader = segment->file_reader().get();
+        RETURN_IF_ERROR(iterator->init(options));
+        RETURN_IF_ERROR(iterator->seek_to_ordinal(0));
+        auto result = storage_type->create_column();
+        size_t count = segment->num_rows();
+        RETURN_IF_ERROR(iterator->next_batch(&count, result));
+        rows->clear();
+        for (size_t row = 0; row < count; ++row) {
+            rows->push_back(storage_type->to_string(*result, row));
+        }
+        return Status::OK();
+    }
+
+    void expect_historical_sparse_values(const RowsetSharedPtr& rowset) {
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments).ok());
+        ASSERT_EQ(segments.size(), 1);
+        const std::pair<std::string_view, std::string_view> projections[] {
+                {"a-b", "3"},
+                {"a.c", "1"},
+                {"a.d", "2"},
+                {"a", R"({"c":1,"d":2})"},
+                {"", R"({"a":{"c":1,"d":2},"a-b":3})"}};
+        for (const auto& [path, expected] : projections) {
+            SCOPED_TRACE(path.empty() ? "whole Variant" : path);
+            std::vector<std::string> actual;
+            const auto status = read_reopened_variant_path(segments[0], path, &actual, 1);
+            EXPECT_TRUE(status.ok()) << status;
+            if (status.ok()) {
+                EXPECT_EQ(actual, (std::vector<std::string> {std::string(expected)}));
+            }
+        }
+    }
+
+    void expect_physical_variant_bucket(
+            const ColumnMetaPB& meta, const segment_v2::SegmentSharedPtr& segment,
+            const std::vector<std::vector<std::string>>& expected_keys) {
+        segment_v2::ColumnReaderOptions reader_options;
+        reader_options.tablet_schema = _tablet_schema;
+        std::shared_ptr<segment_v2::ColumnReader> reader;
+        auto status = segment_v2::ColumnReader::create(reader_options, meta, expected_keys.size(),
+                                                       segment->file_reader(), &reader);
+        ASSERT_TRUE(status.ok()) << status;
+        ColumnIteratorUPtr iterator;
+        ASSERT_TRUE(reader->new_iterator(&iterator, nullptr).ok());
+        OlapReaderStatistics stats;
+        ColumnIteratorOptions options;
+        options.stats = &stats;
+        options.file_reader = segment->file_reader().get();
+        ASSERT_TRUE(iterator->init(options).ok());
+        ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
+        auto column = DataTypeFactory::instance().create_data_type(meta)->create_column();
+        size_t count = expected_keys.size();
+        ASSERT_TRUE(iterator->next_batch(&count, column).ok());
+        ASSERT_EQ(count, expected_keys.size());
+        const auto& map = assert_cast<const ColumnMap&>(*column);
+        const auto& keys = assert_cast<const ColumnString&>(map.get_keys());
+        const auto& values = assert_cast<const ColumnString&>(map.get_values());
+        size_t begin = 0;
+        for (size_t row = 0; row < count; ++row) {
+            SCOPED_TRACE(row);
+            const size_t end = map.get_offsets()[row];
+            ASSERT_EQ(end - begin, expected_keys[row].size());
+            for (size_t index = begin; index < end; ++index) {
+                const std::string& key = expected_keys[row][index - begin];
+                EXPECT_EQ(keys.get_data_at(index).to_string(), key);
+                const auto data = values.get_data_at(index);
+                Field value;
+                FieldInfo info;
+                const auto* bytes = reinterpret_cast<const uint8_t*>(data.data);
+                EXPECT_EQ(DataTypeSerDe::deserialize_binary_to_field(bytes, value, info),
+                          bytes + data.size);
+                const std::map<std::string, Int64> expected_values {
+                        {"a.c", 9007199254740993},
+                        {"a-b", 9007199254740994},
+                        {"hot", row == 0 ? 9007199254740995 : 9007199254740998},
+                        {"é", 9007199254740996},
+                        {"中", 9007199254740997}};
+                EXPECT_EQ(value, Field::create_field<TYPE_BIGINT>(expected_values.at(key)));
+            }
+            begin = end;
+        }
     }
 
     Status append_json_batch(ColumnWriter* writer, const std::vector<std::string>& jsons) {
@@ -9460,38 +9638,9 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
 
     constexpr std::string_view FIXTURE =
             "./be/test/storage/test_data/variant/legacy_v1_compaction/segment_0.dat";
-    RowsetId legacy_rowset_id;
-    legacy_rowset_id.init(12002);
-    const std::string legacy_segment_path =
-            local_segment_path(_tablet->tablet_path(), legacy_rowset_id.to_string(), 0);
-    Status status =
-            io::global_local_filesystem()->copy_path(std::string(FIXTURE), legacy_segment_path);
-    ASSERT_TRUE(status.ok()) << status;
-
-    int64_t legacy_segment_size = 0;
-    status = io::global_local_filesystem()->file_size(legacy_segment_path, &legacy_segment_size);
-    ASSERT_TRUE(status.ok()) << status;
-    auto legacy_meta = std::make_shared<RowsetMeta>();
-    legacy_meta->set_rowset_id(legacy_rowset_id);
-    legacy_meta->set_rowset_type(BETA_ROWSET);
-    legacy_meta->set_rowset_state(VISIBLE);
-    legacy_meta->set_tablet_id(_tablet->tablet_id());
-    legacy_meta->set_tablet_schema_hash(_tablet->schema_hash());
-    legacy_meta->set_tablet_uid(_tablet->tablet_uid());
-    legacy_meta->set_version(Version(2, 2));
-    legacy_meta->set_segments_overlap(NONOVERLAPPING);
-    legacy_meta->set_num_segments(1);
-    legacy_meta->set_num_rows(8);
-    legacy_meta->set_tablet_schema(_tablet_schema);
-    legacy_meta->add_segments_file_size({static_cast<size_t>(legacy_segment_size)});
-    legacy_meta->set_total_disk_size(legacy_segment_size);
-    legacy_meta->set_data_disk_size(legacy_segment_size);
-    legacy_meta->set_index_disk_size(0);
-
     RowsetSharedPtr legacy_rowset;
-    ASSERT_TRUE(RowsetFactory::create_rowset(_tablet_schema, _tablet->tablet_path(), legacy_meta,
-                                             &legacy_rowset)
-                        .ok());
+    auto status = load_variant_segment_fixture(FIXTURE, 2, 8, &legacy_rowset);
+    ASSERT_TRUE(status.ok()) << status;
     const std::vector<std::string> expected_legacy_rows {
             R"({"arr":[1,2],"cold_a":"x","hot":1})",
             R"({"arr":[3,null],"cold_b":true,"hot":2})",
@@ -9507,7 +9656,22 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(actual_legacy_rows, expected_legacy_rows);
 
+    const auto current_with_same_input = create_variant_rowset({expected_legacy_rows}, 1);
+    std::vector<std::string> actual_current_rows;
+    status = read_rowset_variant_rows(current_with_same_input, &actual_current_rows);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(actual_current_rows, expected_legacy_rows);
+    EXPECT_EQ(actual_current_rows, actual_legacy_rows);
+
+    SegmentFooterPB legacy_columns;
+    ASSERT_TRUE(read_rowset_metas(legacy_rowset, &legacy_columns).ok());
+    ASSERT_EQ(find_footer_column_meta_by_relative_path(legacy_columns, "cold_c.x"), nullptr);
+    ASSERT_NE(find_footer_column_meta_by_relative_path(legacy_columns, "arr"), nullptr);
+
     const std::vector<std::string> v2_rows {
+            R"({"cold_c":{"x":11},"hot":31})",
+            R"({"cold_c":{"x":12},"hot":32})",
+            R"({"cold_c":{"x":13},"hot":33})",
             R"({"extra":4,"v2":"object"})",
             "11",
             "[12,13]",
@@ -9552,15 +9716,298 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
     ASSERT_TRUE(output_writer->build(output_rowset).ok());
     ASSERT_EQ(output_rowset->num_rows(), expected_legacy_rows.size() + v2_rows.size());
 
-    std::vector<std::string> actual_rows;
-    status = read_rowset_variant_rows(output_rowset, &actual_rows);
+    std::vector<std::string> complete;
+    status = read_rowset_variant_rows(output_rowset, &complete);
     ASSERT_TRUE(status.ok()) << status;
+    auto actual_rows = complete;
     std::vector<std::string> expected_rows = expected_legacy_rows;
     expected_rows.insert(expected_rows.end(), v2_rows.begin(), v2_rows.end());
     std::ranges::sort(actual_rows);
     std::ranges::sort(expected_rows);
     EXPECT_EQ(actual_rows, expected_rows);
+    EXPECT_EQ(output_rowset->version(), Version(2, 3));
+    EXPECT_NE(output_rowset->rowset_id(), legacy_rowset->rowset_id());
+    EXPECT_NE(output_rowset->rowset_id(), v2_rowset->rowset_id());
+
+    SegmentFooterPB output_columns;
+    ASSERT_TRUE(read_rowset_metas(output_rowset, &output_columns).ok());
+    EXPECT_NE(find_footer_column_meta_by_relative_path(output_columns, "cold_c.x"), nullptr);
+    EXPECT_EQ(find_footer_column_meta_by_relative_path(output_columns, "arr"), nullptr);
+
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output_rowset)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::vector<std::string> parents, leaves;
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "cold_c", &parents).ok());
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "cold_c.x", &leaves).ok());
+    ASSERT_EQ(complete.size(), expected_rows.size());
+    ASSERT_EQ(parents.size(), complete.size());
+    ASSERT_EQ(leaves.size(), complete.size());
+    for (size_t row = 0; row < complete.size(); ++row) {
+        SCOPED_TRACE(row);
+        rapidjson::Document whole, parent, leaf;
+        ASSERT_FALSE(whole.Parse(complete[row].c_str()).HasParseError());
+        if (whole.IsObject() && whole.HasMember("cold_c")) {
+            ASSERT_FALSE(parent.Parse(parents[row].c_str()).HasParseError());
+            ASSERT_FALSE(leaf.Parse(leaves[row].c_str()).HasParseError());
+            EXPECT_TRUE(parent == whole["cold_c"]) << parents[row];
+            EXPECT_TRUE(leaf == whole["cold_c"]["x"]) << leaves[row];
+        } else {
+            EXPECT_EQ(parents[row], "NULL");
+            EXPECT_EQ(leaves[row], "NULL");
+        }
+    }
 }
+
+constexpr std::string_view UNSORTED_SPARSE_SEGMENT =
+        "./be/test/storage/test_data/variant/historical_segments/unsorted_sparse.dat";
+
+TEST_F(VariantColumnWriterReaderTest, HistoricalUnsortedSparseSegmentOpensWithOriginalLayout) {
+    ASSERT_NO_FATAL_FAILURE(init_unsorted_sparse_fixture_tablet(13100, 1));
+    RowsetSharedPtr input;
+    auto status = load_variant_segment_fixture(UNSORTED_SPARSE_SEGMENT, 0, 1, &input);
+    ASSERT_TRUE(status.ok()) << status;
+    SegmentFooterPB metas;
+    ASSERT_TRUE(read_rowset_metas(input, &metas).ok());
+    ASSERT_EQ(metas.num_rows(), 1);
+    ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "a.d"), nullptr);
+    EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, "a.c"), nullptr);
+    EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, "a-b"), nullptr);
+}
+
+// Historical sparse rows can violate the sorted-key invariant in the V2 reader.
+TEST_F(VariantColumnWriterReaderTest, DISABLED_HistoricalUnsortedSparseSegmentPreservesPaths) {
+    ASSERT_NO_FATAL_FAILURE(init_unsorted_sparse_fixture_tablet(13100, 1));
+    RowsetSharedPtr input;
+    const auto status = load_variant_segment_fixture(UNSORTED_SPARSE_SEGMENT, 0, 1, &input);
+    ASSERT_TRUE(status.ok()) << status;
+    expect_historical_sparse_values(input);
+}
+
+TEST_F(VariantColumnWriterReaderTest, DISABLED_HistoricalUnsortedSparseSegmentPreservesWholeValue) {
+    ASSERT_NO_FATAL_FAILURE(init_unsorted_sparse_fixture_tablet(13110, 1));
+    RowsetSharedPtr input;
+    const auto status = load_variant_segment_fixture(UNSORTED_SPARSE_SEGMENT, 0, 1, &input);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(input)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::vector<std::string> whole;
+    const auto read = read_reopened_variant_path(segments[0], "", &whole, 1);
+    ASSERT_TRUE(read.ok()) << read;
+    EXPECT_EQ(whole, (std::vector<std::string> {R"({"a":{"c":1,"d":2},"a-b":3})"}));
+}
+
+class HistoricalSparseCompactionTest : public VariantColumnWriterReaderTest,
+                                       public testing::WithParamInterface<int> {};
+
+TEST_P(HistoricalSparseCompactionTest, DISABLED_PreservesValues) {
+    ASSERT_TRUE(_data_dir->init(true).ok());
+    test::set_config(config::enable_ordered_data_compaction, false);
+    test::set_config(config::enable_vertical_compaction, true);
+    test::set_config(config::enable_vertical_compact_variant_subcolumns, true);
+    const int max_subcolumns = GetParam();
+    ASSERT_NO_FATAL_FAILURE(
+            init_unsorted_sparse_fixture_tablet(13100 + max_subcolumns, max_subcolumns));
+    RowsetSharedPtr input;
+    auto status = load_variant_segment_fixture(UNSORTED_SPARSE_SEGMENT, 0, 1, &input);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_TRUE(_tablet->add_rowset(input).ok());
+    for (int pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass);
+        CumulativeCompaction compaction(*_engine_ref, _tablet);
+        compaction._input_rowsets = {input};
+        status = compaction.CompactionMixin::execute_compact();
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& output = compaction._output_rowset;
+        ASSERT_NE(output, nullptr);
+        EXPECT_NE(output->rowset_id(), input->rowset_id());
+        EXPECT_EQ(output->num_rows(), 1);
+        EXPECT_EQ(_tablet->rowset_map().at(Version(0, 0)), output);
+        SegmentFooterPB metas;
+        ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
+        EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, "a.c") != nullptr,
+                  max_subcolumns == 3);
+        expect_historical_sparse_values(output);
+        input = output;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(KeepOrPromote, HistoricalSparseCompactionTest, testing::Values(1, 3),
+                         [](const testing::TestParamInfo<int>& info) {
+                             return info.param == 1 ? "KeepSparse" : "Promote";
+                         });
+
+TEST_F(VariantColumnWriterReaderTest, HistoricalV1DottedSegmentsSurviveV3Compaction) {
+    constexpr std::string_view FIXTURE_DIR =
+            "./be/test/storage/test_data/variant/historical_segments";
+    TabletSchemaPB schema;
+    schema.set_keys_type(DUP_KEYS);
+    schema.set_num_short_key_columns(1);
+    auto* key = schema.add_column();
+    construct_column(key, 0, "INT", "k", 0, true);
+    key->set_length(4);
+    key->set_index_length(4);
+    construct_column(schema.add_column(), 1, "VARIANT", "v", 0, false, true);
+    _tablet_schema = std::make_shared<TabletSchema>();
+    _tablet_schema->init_from_pb(schema);
+    ASSERT_NO_FATAL_FAILURE(init_tablet_from_current_schema(13120, TABLET_STORAGE_FORMAT_V2));
+    std::vector<RowsetSharedPtr> inputs;
+    const std::array fixture_names {"literal_host_name.dat", "nested_host_name.dat",
+                                    "single_part_host_name.dat"};
+    const std::array expected_names {"101", "201", "101"};
+    for (size_t i = 0; i < fixture_names.size(); ++i) {
+        SCOPED_TRACE(fixture_names[i]);
+        RowsetSharedPtr input;
+        auto status = load_variant_segment_fixture(
+                fmt::format("{}/{}", FIXTURE_DIR, fixture_names[i]), i, 1, &input);
+        ASSERT_TRUE(status.ok()) << status;
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(input)->load_segments(&segments).ok());
+        ASSERT_EQ(segments.size(), 1);
+        SegmentFooterPB metas;
+        ASSERT_TRUE(read_rowset_metas(input, &metas).ok());
+        const auto* host_name = find_footer_column_meta_by_relative_path(metas, "host.name");
+        ASSERT_NE(host_name, nullptr);
+        const auto& parts = host_name->column_path_info().path_part_infos();
+        const bool single_part = i == 2;
+        ASSERT_EQ(parts.size(), single_part ? 2 : 3);
+        EXPECT_EQ(parts.Get(0).key(), "v");
+        EXPECT_EQ(parts.Get(1).key(), single_part ? "host.name" : "host");
+        if (!single_part) {
+            EXPECT_EQ(parts.Get(2).key(), "name");
+        }
+        std::vector<std::string> leaf;
+        ASSERT_TRUE(read_reopened_variant_path(segments[0], "host.name", &leaf, 1).ok());
+        EXPECT_EQ(leaf, (std::vector<std::string> {expected_names[i]}));
+        inputs.push_back(std::move(input));
+    }
+    auto target_schema = std::make_shared<TabletSchema>(*_tablet_schema);
+    target_schema->set_storage_format(TABLET_STORAGE_FORMAT_V3);
+    _tablet_schema = std::move(target_schema);
+    RowsetSharedPtr output;
+    auto status = compact_escaped_rowsets(inputs, 1, 23120, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(segments[0]->_get_segment_footer(footer, nullptr).ok());
+    EXPECT_TRUE(footer->has_col_meta_region_start());
+    std::vector<std::string> whole, parents, leaves;
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "", &whole, 1).ok());
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "host", &parents, 1).ok());
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "host.name", &leaves, 1).ok());
+    std::sort(whole.begin(), whole.end());
+    std::sort(parents.begin(), parents.end());
+    std::sort(leaves.begin(), leaves.end());
+    EXPECT_EQ(whole, (std::vector<std::string> {R"({"host":{"name":101},"near":5})",
+                                                R"({"host":{"name":101},"near":5})",
+                                                R"({"host":{"name":201},"near":6})"}));
+    EXPECT_EQ(parents,
+              (std::vector<std::string> {R"({"name":101})", R"({"name":101})", R"({"name":201})"}));
+    EXPECT_EQ(leaves, (std::vector<std::string> {"101", "101", "201"}));
+}
+
+struct MixedCountZeroSchemaCase {
+    bool legacy_first;
+    int old_schema_version;
+    int new_schema_version;
+    VariantSerializeTypePB expected_type;
+};
+
+class MixedCountZeroCompactionTest : public VariantColumnWriterReaderTest,
+                                     public testing::WithParamInterface<MixedCountZeroSchemaCase> {
+};
+
+TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
+    constexpr auto legacy = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
+    constexpr auto current = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    const std::vector<std::string> old_rows {R"({"known":1})"};
+    const std::vector<std::string> new_rows {R"({"known":2,"sparse_only":3})"};
+    const auto& test_case = GetParam();
+    SCOPED_TRACE(testing::Message() << "legacy_first=" << test_case.legacy_first
+                                    << " old_schema_version=" << test_case.old_schema_version
+                                    << " new_schema_version=" << test_case.new_schema_version);
+    ASSERT_TRUE(_data_dir->init(true).ok());
+    test::set_config(config::enable_ordered_data_compaction, false);
+    test::set_config(config::enable_vertical_compaction, true);
+    test::set_config(config::enable_vertical_compact_variant_subcolumns, true);
+    constexpr int64_t tablet_id = 12780;
+    init_variant_tablet(tablet_id, 0);
+    _tablet->tablet_meta()->set_tablet_uid(TabletUid(tablet_id, tablet_id + 1));
+    auto legacy_schema = _tablet_schema;
+    ASSERT_EQ(legacy_schema->column(0).variant_serialize_type(), legacy);
+    legacy_schema->set_schema_version(test_case.old_schema_version);
+    auto old_input = create_variant_rowset({old_rows}, test_case.legacy_first ? 0 : 1);
+    _tablet_schema = std::make_shared<TabletSchema>(*legacy_schema);
+    auto column = legacy_schema->column(0);
+    column.set_variant_serialize_type(current);
+    _tablet_schema->replace_column(0, std::move(column));
+    _tablet_schema->set_schema_version(test_case.new_schema_version);
+    auto new_input = create_variant_rowset({new_rows}, test_case.legacy_first ? 1 : 0);
+    _tablet_schema = legacy_schema;
+
+    SegmentFooterPB metas;
+    ASSERT_TRUE(read_rowset_metas(old_input, &metas).ok());
+    ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "known"), nullptr);
+    ASSERT_TRUE(read_rowset_metas(new_input, &metas).ok());
+    ASSERT_EQ(find_footer_column_meta_by_relative_path(metas, "sparse_only"), nullptr);
+    std::vector<std::string> before;
+    ASSERT_TRUE(read_rowset_variant_rows(new_input, &before).ok());
+    ASSERT_EQ(before, new_rows);
+
+    ASSERT_TRUE(_tablet->add_rowset(old_input).ok());
+    ASSERT_TRUE(_tablet->add_rowset(new_input).ok());
+    FullCompaction compaction(*_engine_ref, _tablet);
+    ASSERT_TRUE(compaction.prepare_compact().ok());
+    ASSERT_EQ(compaction._input_rowsets.size(), 2);
+    EXPECT_EQ(compaction._input_rowsets.front(), test_case.legacy_first ? old_input : new_input);
+    const auto status = compaction.execute_compact();
+    ASSERT_NE(compaction._cur_tablet_schema, nullptr);
+    EXPECT_EQ(compaction._cur_tablet_schema->schema_version(),
+              std::max(test_case.old_schema_version, test_case.new_schema_version));
+    EXPECT_EQ(compaction._cur_tablet_schema->column(0).variant_serialize_type(),
+              test_case.expected_type);
+    if (test_case.expected_type == current) {
+        EXPECT_TRUE(status.is<ErrorCode::INTERNAL_ERROR>()) << status;
+        EXPECT_NE(status.to_string().find("extract"), std::string::npos) << status;
+        EXPECT_EQ(compaction._output_rowset, nullptr);
+        ASSERT_EQ(_tablet->rowset_map().size(), 2);
+        EXPECT_EQ(_tablet->rowset_map().at(old_input->version()), old_input);
+        EXPECT_EQ(_tablet->rowset_map().at(new_input->version()), new_input);
+        std::vector<std::string> old_actual, new_actual;
+        ASSERT_TRUE(read_rowset_variant_rows(old_input, &old_actual).ok());
+        ASSERT_TRUE(read_rowset_variant_rows(new_input, &new_actual).ok());
+        EXPECT_EQ(old_actual, old_rows);
+        EXPECT_EQ(new_actual, new_rows);
+        return;
+    }
+
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(compaction._output_rowset, nullptr);
+    ASSERT_EQ(_tablet->rowset_map().size(), 1);
+    const auto& output = _tablet->rowset_map().at(Version(0, 1));
+    EXPECT_EQ(output, compaction._output_rowset);
+    EXPECT_EQ(output->tablet_schema()->column(0).variant_serialize_type(), legacy);
+    std::vector<std::string> actual;
+    ASSERT_TRUE(read_rowset_variant_rows(output, &actual).ok());
+    std::sort(actual.begin(), actual.end());
+    EXPECT_EQ(actual, (std::vector<std::string> {old_rows[0], new_rows[0]}));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+        V2Target, MixedCountZeroCompactionTest,
+        testing::Values(MixedCountZeroSchemaCase {false, 1, 1, VARIANT_SERIALIZE_V2},
+                        MixedCountZeroSchemaCase {true, 1, 2, VARIANT_SERIALIZE_V2},
+                        MixedCountZeroSchemaCase {false, 1, 2, VARIANT_SERIALIZE_V2}));
+
+// Selecting the V1 schema currently drops the V2 input's sparse-only path.
+INSTANTIATE_TEST_SUITE_P(
+        DISABLED_V1Target, MixedCountZeroCompactionTest,
+        testing::Values(MixedCountZeroSchemaCase {true, 1, 1, VARIANT_SERIALIZE_V1},
+                        MixedCountZeroSchemaCase {true, 2, 1, VARIANT_SERIALIZE_V1},
+                        MixedCountZeroSchemaCase {false, 2, 1, VARIANT_SERIALIZE_V1}));
 
 TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_large_values) {
     // A large VARIANT subcolumn must be flushed in bounded chunks: a single segment-sized
@@ -10344,6 +10791,126 @@ TEST_F(VariantColumnWriterReaderTest, EscapedRowidFetchReadsStorageSpelledSlotPa
             const auto& nullable = assert_cast<const ColumnNullable&>(*result);
             ASSERT_FALSE(nullable.is_null_at(0));
             EXPECT_EQ(variant_json_at(nullable.get_nested_column(), 0), std::to_string(i + 1));
+        }
+    }
+}
+
+TEST_F(VariantColumnWriterReaderTest, ReopenedVariantRowsetLayoutAndValues) {
+    // "hot" wins the single materialized slot. The remaining keys hit all three
+    // buckets, with two keys sharing b2. These are literal golden assignments
+    // for zero-seed SipHash-2-4, independent of the production shard helper.
+    const std::vector<std::string> rows {
+            R"({"a":{"c":9007199254740993},"a-b":9007199254740994,"hot":9007199254740995,"é":9007199254740996,"中":9007199254740997})",
+            R"({"hot":9007199254740998})",
+            "{}",
+    };
+    using BucketRows = std::vector<std::vector<std::string>>;
+    const std::vector<BucketRows> sparse_three {
+            {{"a-b"}, {}, {}}, {{"é"}, {}, {}}, {{"a.c", "中"}, {}, {}}};
+    const std::vector<BucketRows> doc_three {
+            {{"a-b"}, {}, {}}, {{"hot", "é"}, {"hot"}, {}}, {{"a.c", "中"}, {}, {}}};
+    for (const auto format : {TABLET_STORAGE_FORMAT_V2, TABLET_STORAGE_FORMAT_V3}) {
+        for (const bool doc : {false, true}) {
+            for (const int buckets : {1, 3}) {
+                SCOPED_TRACE(testing::Message()
+                             << "format=" << format << " doc=" << doc << " buckets=" << buckets);
+                const int64_t tablet_id = 12700 + 10 * format + 4 * doc + buckets;
+                init_variant_tablet(tablet_id, 1, false, false, doc,
+                                    /*variant_doc_materialization_min_rows=*/doc ? 100 : 0,
+                                    buckets);
+                _tablet_schema->mutable_column_by_uid(1).set_variant_sparse_hash_shard_count(
+                        buckets);
+                init_tablet_from_current_schema(tablet_id, format);
+                const auto rowset = create_variant_rowset({rows}, 1);
+                ASSERT_NE(rowset, nullptr);
+                ASSERT_EQ(rowset->num_segments(), 1);
+                SegmentFooterPB metas;
+                auto status = read_rowset_metas(rowset, &metas);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(metas.num_rows(), rows.size());
+                ASSERT_GT(metas.columns_size(), 0);
+                const auto& root = metas.columns(0);
+                EXPECT_EQ(root.column_id(), 0);
+                EXPECT_EQ(root.unique_id(), 1);
+                EXPECT_EQ(root.type(), static_cast<int>(FieldType::OLAP_FIELD_TYPE_VARIANT));
+                EXPECT_EQ(root.variant_path_encoding(), 0);
+                const auto* hot = find_footer_column_meta_by_relative_path(metas, "hot");
+                if (doc) {
+                    EXPECT_EQ(hot, nullptr);
+                } else {
+                    ASSERT_NE(hot, nullptr);
+                    EXPECT_EQ(hot->type(), static_cast<int>(FieldType::OLAP_FIELD_TYPE_BIGINT));
+                    EXPECT_EQ(hot->encoding(), format == TABLET_STORAGE_FORMAT_V3
+                                                       ? segment_v2::PLAIN_ENCODING
+                                                       : segment_v2::BIT_SHUFFLE);
+                    EXPECT_EQ(hot->num_rows(), rows.size());
+                    EXPECT_EQ(hot->none_null_size(), 2);
+                    EXPECT_EQ(hot->column_path_info().parrent_column_unique_id(), 1);
+                    ASSERT_EQ(hot->column_path_info().path_part_infos_size(), 2);
+                    EXPECT_EQ(hot->column_path_info().path_part_infos(1).key(), "hot");
+                }
+
+                std::vector<segment_v2::SegmentSharedPtr> segments;
+                status = std::static_pointer_cast<BetaRowset>(rowset)->load_segments(&segments);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(segments.size(), 1);
+                std::shared_ptr<SegmentFooterPB> footer;
+                status = segments[0]->_get_segment_footer(footer, nullptr);
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(footer->has_col_meta_region_start(), format == TABLET_STORAGE_FORMAT_V3);
+                std::vector<std::string> actual;
+                status = read_rowset_variant_rows(rowset, &actual);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(actual.size(), rows.size());
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    SCOPED_TRACE(i);
+                    rapidjson::Document value, expected;
+                    ASSERT_FALSE(value.Parse(actual[i].c_str()).HasParseError()) << actual[i];
+                    ASSERT_FALSE(expected.Parse(rows[i].c_str()).HasParseError()) << rows[i];
+                    EXPECT_TRUE(value == expected) << actual[i] << " vs " << rows[i];
+                    if (i == 0) {
+                        ASSERT_TRUE(value.HasMember("a"));
+                        ASSERT_TRUE(value["a"].IsObject());
+                        ASSERT_TRUE(value["a"].HasMember("c"));
+                        ASSERT_TRUE(value["a"]["c"].IsInt64());
+                        EXPECT_EQ(value["a"]["c"].GetInt64(), 9007199254740993);
+                    }
+                }
+
+                const auto path_values = [&](std::string_view path,
+                                             const std::vector<std::string>& expected) {
+                    SCOPED_TRACE(path);
+                    std::vector<std::string> values;
+                    auto path_status = read_reopened_variant_path(segments[0], path, &values);
+                    ASSERT_TRUE(path_status.ok()) << path_status;
+                    EXPECT_EQ(values, expected);
+                };
+                path_values("hot", {"9007199254740995", "9007199254740998", "NULL"});
+                path_values("a.c", {"9007199254740993", "NULL", "NULL"});
+
+                for (int bucket = 0; bucket < buckets; ++bucket) {
+                    SCOPED_TRACE(bucket);
+                    const std::string_view prefix =
+                            doc ? DOC_VALUE_COLUMN_PATH : SPARSE_COLUMN_PATH;
+                    const auto path = buckets > 1 || doc ? fmt::format("{}.b{}", prefix, bucket)
+                                                         : std::string(prefix);
+                    const auto* meta = find_footer_column_meta_by_relative_path(metas, path);
+                    ASSERT_NE(meta, nullptr) << path;
+                    EXPECT_EQ(meta->type(), static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP));
+                    EXPECT_EQ(meta->column_path_info().parrent_column_unique_id(), 1);
+                    // MAP stores key, value and a physical offsets stream.
+                    ASSERT_EQ(meta->children_columns_size(), 3);
+                    BucketRows expected_keys;
+                    if (buckets == 3) {
+                        expected_keys = (doc ? doc_three : sparse_three)[bucket];
+                    } else if (doc) {
+                        expected_keys = {{"a-b", "a.c", "hot", "é", "中"}, {"hot"}, {}};
+                    } else {
+                        expected_keys = {{"a-b", "a.c", "é", "中"}, {}, {}};
+                    }
+                    expect_physical_variant_bucket(*meta, segments[0], expected_keys);
+                }
+            }
         }
     }
 }

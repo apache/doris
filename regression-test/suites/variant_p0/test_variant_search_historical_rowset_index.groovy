@@ -18,10 +18,13 @@
 // CREATE INDEX changes table metadata without building an index for historical rowsets.
 // Write objects explicitly: an ordinary STRING-to-VARIANT cast remains a scalar string,
 // even when its displayed text looks like JSON, and cannot establish a subpath match.
-suite("test_variant_search_historical_rowset_index", "p0") {
+suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
     // Cloud requires this flag and a non-tokenized index for metadata-only creation.
     // A tokenized index uses full schema change and rebuilds the historical rowsets.
     sql "SET enable_add_index_for_new_data = true"
+    sql "SET group_commit = 'off_mode'"
+    sql "SET enable_sql_cache = false"
+    sql "SET enable_query_cache = false"
     sql "SET debug_variant_enable_doc_mode = false"
     sql "SET debug_variant_doc_materialization_min_rows = 0"
     sql "DROP TABLE IF EXISTS test_variant_search_historical_rowset_index"
@@ -138,4 +141,24 @@ suite("test_variant_search_historical_rowset_index", "p0") {
             }
         }
     }
+
+    // Rewrite the unindexed historical rows and the indexed newer rows together.
+    setBeConfigTemporary([enable_ordered_data_compaction: false,
+                          enable_vertical_compaction: true,
+                          enable_vertical_compact_variant_subcolumns: true]) {
+        trigger_and_wait_compaction("test_variant_search_historical_rowset_index", "full")
+    }
+    sql "SET enable_inverted_index_query_cache = false"
+    qt_compacted_variant_matches """
+        SELECT id FROM test_variant_search_historical_rowset_index
+        WHERE SEARCH('v.missing:hit') ORDER BY id
+    """
+    qt_compacted_variant_dsl_not """
+        SELECT id FROM test_variant_search_historical_rowset_index
+        WHERE SEARCH('NOT v.missing:hit') ORDER BY id
+    """
+    qt_compacted_variant_sql_not """
+        SELECT id FROM test_variant_search_historical_rowset_index
+        WHERE NOT SEARCH('v.missing:hit') ORDER BY id
+    """
 }
