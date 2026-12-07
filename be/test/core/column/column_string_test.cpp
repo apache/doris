@@ -192,6 +192,36 @@ TEST_F(ColumnStringTest, is_variable_length) {
     EXPECT_TRUE(col64->is_variable_length());
 }
 
+TEST(ColumnStringStandaloneTest, crc32c_batch_matches_single) {
+    auto check = [](auto column, size_t min_length) {
+        std::vector<uint8_t> nulls;
+        std::vector<uint32_t> seeds;
+        for (size_t i = 0; i < 136; ++i) {
+            std::string value(min_length + i % 34, '\0');
+            for (size_t j = 0; j < value.size(); ++j) {
+                value[j] = static_cast<char>(i * 17 + j * 31);
+            }
+            column->insert_data(value.data(), value.size());
+            nulls.push_back(i % 3 == 0);
+            seeds.push_back(i < 34 ? 0 : static_cast<uint32_t>(i * 2654435761U));
+        }
+        for (bool nullable : {false, true}) {
+            const auto* mask = nullable ? nulls.data() : nullptr;
+            auto actual = seeds;
+            column->update_crc32c_batch(actual.data(), mask);
+            for (size_t i = 0; i < seeds.size(); ++i) {
+                auto expected = seeds[i];
+                column->update_crc32c_single(i, i + 1, expected, mask);
+                ASSERT_EQ(expected, actual[i]) << "row " << i << ", nullable " << nullable;
+            }
+        }
+    };
+    for (size_t min_length : {0, 64}) {
+        check(ColumnString::create(), min_length);
+        check(ColumnString64::create(), min_length);
+    }
+}
+
 TEST(ColumnStringStandaloneTest, insert_range_from_ignore_overflow_to_string64_from_string32) {
     auto src = ColumnString::create();
     src->insert_data("a", 1);
