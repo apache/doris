@@ -289,7 +289,7 @@ public enum ConnectorCapability {
      *
      * <p><b>Scope: catalog-wide only.</b> Like {@link #SUPPORTS_SORT_ORDER}, the table does not exist yet.</p>
      */
-    SUPPORTS_VARBINARY_COLUMN,
+    SUPPORTS_NESTED_VARBINARY_TYPES,
     /**
      * Indicates the connector supports {@code ALTER TABLE} column schema-change DDL, including
      * dotted nested paths (e.g. {@code ADD/DROP/RENAME/MODIFY COLUMN s.b}, {@code arr.element},

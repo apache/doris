@@ -485,7 +485,7 @@ public class CreateTableInfo {
         boolean allowNestedVarbinary = columns.stream().anyMatch(ColumnDefinition::containsNestedVarBinaryType)
                 && targetCatalog instanceof PluginDrivenExternalCatalog
                 && ((PluginDrivenExternalCatalog) targetCatalog)
-                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_VARBINARY_COLUMN);
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES);
         //check datatype: datev1, decimalv2
         for (ColumnDefinition columnDef : columns) {
             columnDef.analyzeType();

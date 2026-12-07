@@ -56,7 +56,7 @@ public class CreateTableVarbinaryGateTest extends TestWithFeService {
             @Override
             public boolean hasConnectorCapability(ConnectorCapability capability) {
                 capabilityChecks.incrementAndGet();
-                return capability == ConnectorCapability.SUPPORTS_VARBINARY_COLUMN && declares.get();
+                return capability == ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES && declares.get();
             }
         };
         Map<String, CatalogIf> byName = Deencapsulation.getField(Env.getCurrentEnv().getCatalogMgr(), "nameToCatalog");

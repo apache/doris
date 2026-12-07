@@ -28,6 +28,7 @@ org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_MVCC_SNAPSHOT
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_NESTED_COLUMN_PRUNE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_NESTED_SPATIAL_TYPES
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_NESTED_VARBINARY_TYPES
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_PARTITION_STATS
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SAMPLE_ANALYZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SCAN_PARAM_OPTIONS
@@ -37,7 +38,6 @@ org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_STORAGE_PREDICA
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SYS_TABLE_NESTED_COLUMN_PRUNE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_TOPN_LAZY_MATERIALIZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_USER_SESSION
-org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VARBINARY_COLUMN
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VIEW
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_WRITE_ONLY_DEFAULTS
 org.apache.doris.connector.spi.ConnectorColumn#equals(java.lang.Object):boolean

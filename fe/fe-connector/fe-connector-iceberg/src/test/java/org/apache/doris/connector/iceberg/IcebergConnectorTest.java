@@ -190,11 +190,11 @@ public class IcebergConnectorTest {
     }
 
     @Test
-    public void declaresVarbinaryColumnCapability() {
+    public void declaresNestedVarbinaryTypesCapability() {
         IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
         Assertions.assertTrue(
-                connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_VARBINARY_COLUMN),
-                "iceberg must declare SUPPORTS_VARBINARY_COLUMN so CREATE TABLE can map VARBINARY to BINARY");
+                connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_NESTED_VARBINARY_TYPES),
+                "iceberg must declare SUPPORTS_NESTED_VARBINARY_TYPES so CREATE TABLE accepts nested VARBINARY");
     }
 
     @Test

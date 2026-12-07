@@ -81,7 +81,7 @@ public class ColumnDefinition {
     private Set<String> generatedColumnsThatReferToThis = new HashSet<>();
     // if add hidden column, must set enableAddHiddenColumn true
     private boolean enableAddHiddenColumn = false;
-    // nested VARBINARY is allowed only when the target connector declares SUPPORTS_VARBINARY_COLUMN
+    // nested VARBINARY is allowed only when the target connector declares SUPPORTS_NESTED_VARBINARY_TYPES
     private boolean allowNestedVarbinary = false;
 
     public ColumnDefinition(String name, DataType type, boolean isKey, AggregateType aggType, boolean isNullable,
