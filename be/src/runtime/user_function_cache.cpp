@@ -42,7 +42,6 @@
 #include "runtime/exec_env.h"
 #include "runtime/plugin/cloud_plugin_downloader.h"
 #include "service/http/http_client.h"
-#include "udf/python/python_server.h"
 #include "util/defer_op.h"
 #include "util/dynamic_util.h"
 #include "util/md5.h"
@@ -578,17 +577,13 @@ void UserFunctionCache::drop_function_cache(int64_t fid) {
             return;
         }
         entry = it->second;
-        // Mark files for deletion -> add tombstone -> remove entry -> remove pool.
+        // Mark files for deletion -> add tombstone -> remove entry.
         entry->should_delete_library.store(true);
         if (entry->type == LibType::PY_ZIP) {
             std::scoped_lock tombstone_lock(_tombstones->mutex);
             _tombstones->entries.emplace(fid, entry.get());
         }
         _entry_map.erase(it);
-    }
-
-    if (entry->type == LibType::PY_ZIP) {
-        PythonServerManager::instance().drop_function(fid);
     }
 }
 

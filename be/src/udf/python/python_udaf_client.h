@@ -172,7 +172,7 @@ public:
      * Overrides base class to destroy the tracked place first
      * @return Status
      */
-    Status close();
+    Status close() override;
 
 #ifdef BE_TEST
     static Status make_udaf_failure_status_for_test(

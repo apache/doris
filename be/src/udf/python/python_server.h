@@ -20,7 +20,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -39,69 +38,40 @@ struct UserFunctionCacheEntry;
 class PythonUDFClient;
 class PythonUDAFClient;
 class PythonUDTFClient;
-
-struct PythonProcessRegistry {
-    void add(const ProcessPtr& process);
-    std::vector<ProcessPtr> snapshot();
-
-private:
-    std::mutex mutex;
-    std::vector<std::weak_ptr<PythonUDFProcess>> processes;
-};
-
-struct PythonIdlePoolQueue {
-    void add_idle(int64_t function_id, int64_t auto_suspend);
-    void remove(int64_t function_id);
-    std::vector<int64_t> get_evictable_functions(int64_t exclude_function_id);
-    std::vector<int64_t> get_auto_suspend_functions();
-
-private:
-    struct Entry {
-        std::list<int64_t>* list = nullptr;
-        std::list<int64_t>::iterator iter {};
-    };
-
-    void _remove_locked(int64_t function_id);
-
-    std::mutex _mutex;
-    std::list<int64_t> _normal_list;
-    std::list<int64_t> _resident_list;
-    std::unordered_map<int64_t, Entry> _index;
-};
+class PythonServerManager;
 
 class PythonFunctionRuntime : public std::enable_shared_from_this<PythonFunctionRuntime> {
 public:
     PythonFunctionRuntime(const PythonUDFMeta& meta, PythonVersion version,
-                          std::shared_ptr<PythonProcessRegistry> process_registry,
-                          std::shared_ptr<UserFunctionCacheEntry> package_cache_entry);
+                          std::shared_ptr<UserFunctionCacheEntry> package_cache_entry,
+                          PythonServerManager* manager = nullptr);
 
-    Status acquire_client(const std::function<void()>& on_became_active = nullptr);
-    void release_client(const std::function<void()>& on_became_idle = nullptr);
-    Status check_package() const;
-    void start_initialization(std::chrono::milliseconds process_pool_init_timeout,
-                              size_t target_pool_size,
-                              std::function<void(size_t)> on_init_failed = nullptr);
-    Status get_process(ProcessPtr* process);
-    size_t reclaim_if_idle(std::chrono::steady_clock::time_point now,
-                           std::vector<ProcessPtr>* detached_processes,
-                           const std::function<void()>& on_suspended = nullptr);
-    size_t suspend_if_idle(std::vector<ProcessPtr>* evicted_processes,
-                           const std::function<void()>& on_suspended = nullptr);
+    int64_t function_id() const { return _function_id; }
+    int32_t pool_size() const { return _pool_size; }
+    int64_t auto_suspend() const { return _auto_suspend; }
+    bool is_uninitialized();
+    bool is_idle();
+
+    Status acquire_client();
+    void release_client();
+    Status acquire_process(ProcessPtr* process);
+    bool begin_initialization(size_t target_pool_size, uint64_t* generation);
+    void launch_init_workers(uint64_t generation, std::chrono::milliseconds init_timeout,
+                             size_t target_pool_size);
+    std::vector<pid_t> snapshot_alive_pids();
+    size_t reclaim_if_idle(std::vector<ProcessPtr>* detached_processes,
+                           std::optional<std::chrono::steady_clock::time_point> now = std::nullopt);
     int repair();
 
     // Stop acquisition and publication; the caller releases processes outside its locks.
-    size_t stop(std::vector<ProcessPtr>* detached_processes,
-                const std::function<void()>& on_stopped = nullptr);
+    size_t stop(std::vector<ProcessPtr>* detached_processes, bool force_detach = false,
+                bool* has_retained_processes = nullptr);
 
 private:
-    friend class PythonServerManager;
-
     enum class PoolState { UNINITIALIZED, INITIALIZING, INITIALIZED, STOPPED };
 
-    Status _wait_for_available_process_locked(std::unique_lock<std::mutex>& lock,
-                                              std::chrono::milliseconds process_pool_init_timeout);
-    size_t _suspend_pool_locked(std::vector<ProcessPtr>* detached_processes,
-                                const std::function<void()>& on_suspended);
+    bool _has_alive_process_locked() const;
+    size_t _detach_processes_locked(std::vector<ProcessPtr>* detached_processes);
     bool _publish_process(ProcessPtr process, size_t index, uint64_t generation);
     bool _select_alive_process_from_pool(ProcessPtr* process);
     void _start_pool_repair();
@@ -117,18 +87,17 @@ private:
 #endif
 
     PythonVersion version;
-    std::shared_ptr<PythonProcessRegistry> process_registry;
-    int64_t function_id = 0;
-    int32_t pool_size = 3;
-    int64_t auto_suspend = PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
+    int64_t _function_id = 0;
+    int32_t _pool_size = 3;
+    int64_t _auto_suspend = PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
     size_t active_clients = 0;
     std::chrono::steady_clock::time_point idle_since = std::chrono::steady_clock::now();
     std::shared_ptr<UserFunctionCacheEntry> package_cache_entry;
+    PythonServerManager* _manager = nullptr;
     std::mutex mutex;
     std::condition_variable cv;
     std::vector<ProcessPtr> processes;
     PoolState state = PoolState::UNINITIALIZED;
-    bool has_available_process = false;
     bool repairing = false;
     // Initialization workers from before idle suspension cannot publish into a reopened pool.
     uint64_t pool_generation = 0;
@@ -156,8 +125,6 @@ public:
                       const PythonUDFMeta& func_meta, std::shared_ptr<T>* client,
                       const std::shared_ptr<arrow::Schema>& data_schema = nullptr);
 
-    void release_client(const std::shared_ptr<PythonFunctionRuntime>& runtime);
-
     Result<std::shared_ptr<PythonFunctionRuntime>> get_runtime(
             const PythonUDFMeta& meta, const PythonVersion& version,
             std::shared_ptr<UserFunctionCacheEntry> package_cache_entry);
@@ -168,18 +135,15 @@ public:
     void shutdown();
 
 private:
-    /**
-     * Start health check background thread when the first function pool is created
-     * Thread periodically reclaims pools, checks process health and refreshes memory stats.
-     */
+    friend class PythonFunctionRuntime;
+
+    struct IdleNode {
+        std::list<int64_t>* list = nullptr;
+        std::list<int64_t>::iterator iter {};
+    };
+
     void _start_health_check_thread();
-
-    // Reclaim pools after auto_suspend seconds without a client (-1 disables idle reclamation).
     void _reclaim_idle_pools(std::chrono::steady_clock::time_point now);
-
-    /**
-     * Check process health and recreate dead processes
-     */
     void _check_and_recreate_processes();
 
     /**
@@ -187,29 +151,32 @@ private:
      * proc_pidinfo())
      */
     Status _read_process_memory(pid_t pid, size_t* rss_bytes);
-
-    /**
-     * Refresh memory statistics for all Python processes
-     */
     void _refresh_memory_stats();
 
-    std::vector<std::shared_ptr<PythonFunctionRuntime>> _snapshot_process_pools();
+    std::vector<std::shared_ptr<PythonFunctionRuntime>> _snapshot_process_pools(
+            bool include_dropped = false);
 
-    static std::optional<size_t> _max_process_limit();
-    Status _ensure_pool_initialized(const std::shared_ptr<PythonFunctionRuntime>& runtime);
-    Status _reserve_and_start_initialization(PythonFunctionRuntime* runtime,
-                                             std::chrono::milliseconds init_timeout);
+    static std::optional<size_t> _get_max_process_num();
+    Status _start_pool_with_limit(PythonFunctionRuntime* runtime,
+                                  std::chrono::milliseconds init_timeout);
+    void _on_pool_active(int64_t function_id);
+    void _on_pool_idle(PythonFunctionRuntime* runtime);
+    void _on_pool_init_failed(int64_t function_id, size_t released);
+    void _release_process_slots(size_t count);
 
-    // Weak references keep dropped-but-active processes visible without keeping them alive.
-    std::shared_ptr<PythonProcessRegistry> _process_registry =
-            std::make_shared<PythonProcessRegistry>();
-    std::shared_ptr<std::atomic<size_t>> _reserved_processes =
-            std::make_shared<std::atomic<size_t>>(0);
-    std::shared_ptr<PythonIdlePoolQueue> _idle_pool_queue = std::make_shared<PythonIdlePoolQueue>();
+    void _add_idle_locked(int64_t function_id, int64_t auto_suspend);
+    void _remove_idle_locked(int64_t function_id);
+    std::vector<int64_t> _get_idle_functions_to_evict_locked(int64_t exclude_function_id) const;
 
-    // function_id -> process_pool
+    // function_id -> process_pool, plus global process limit and idle LRU protected by _pools_mutex.
     std::unordered_map<int64_t, std::shared_ptr<PythonFunctionRuntime>> _process_pools;
-    // Protects the function id -> pool map. DROP also stops the pool under this lock;
+    // Keeps active dropped runtimes observable for memory stats and shutdown without extending life.
+    std::vector<std::weak_ptr<PythonFunctionRuntime>> _dropped_pools;
+    size_t _used_processes = 0;
+    std::list<int64_t> _normal_idle_list;
+    std::list<int64_t> _resident_idle_list;
+    std::unordered_map<int64_t, IdleNode> _idle_map;
+    // Protects _process_pools, _dropped_pools, _used_processes, and idle LRU lists;
     // when taking both locks, acquire this before PythonFunctionRuntime::mutex.
     std::mutex _pools_mutex;
     // Health check background thread

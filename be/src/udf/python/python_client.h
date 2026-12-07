@@ -19,8 +19,6 @@
 
 #include <arrow/status.h>
 
-#include <functional>
-
 #include "arrow/flight/client.h"
 #include "common/status.h"
 #include "format/arrow/arrow_utils.h"
@@ -63,7 +61,11 @@ public:
      * Close connection and cleanup resources
      * @return Status
      */
-    Status close();
+    virtual Status close();
+
+    void attach_runtime(std::shared_ptr<PythonFunctionRuntime> runtime) {
+        _runtime = std::move(runtime);
+    }
 
     /**
      * Handle Arrow Flight error
@@ -108,7 +110,6 @@ protected:
 
     // Released after the stream and process, so idle reclamation cannot interrupt cleanup.
     std::shared_ptr<PythonFunctionRuntime> _runtime;
-    std::function<void()> _on_release;
 
     // Common state
     bool _inited = false;
@@ -118,9 +119,6 @@ protected:
     std::unique_ptr<FlightStreamWriter> _writer;
     std::unique_ptr<FlightStreamReader> _reader;
     ProcessPtr _process;
-
-private:
-    friend class PythonServerManager;
 
     DISALLOW_COPY_AND_ASSIGN(PythonClient);
 };

@@ -62,44 +62,39 @@ protected:
                           const PythonVersion& version, std::vector<ProcessPtr> processes,
                           bool initialized = true) {
         auto runtime = manager.get_runtime(meta, version, nullptr).value();
-        std::scoped_lock lock(runtime->mutex);
+        std::scoped_lock locks(manager._pools_mutex, runtime->mutex);
         if ((runtime->state == PythonFunctionRuntime::PoolState::INITIALIZING ||
              runtime->state == PythonFunctionRuntime::PoolState::INITIALIZED) &&
             !runtime->processes.empty()) {
-            manager._reserved_processes->fetch_sub(runtime->processes.size(),
-                                                   std::memory_order_acq_rel);
-        }
-        for (const auto& process : processes) {
-            if (process) {
-                runtime->process_registry->add(process);
-            }
+            DCHECK_GE(manager._used_processes, runtime->processes.size());
+            manager._used_processes -= runtime->processes.size();
         }
         runtime->processes = std::move(processes);
         if (initialized && !runtime->processes.empty()) {
-            manager._reserved_processes->fetch_add(runtime->processes.size(),
-                                                   std::memory_order_acq_rel);
+            manager._used_processes += runtime->processes.size();
             if (runtime->active_clients == 0) {
-                manager._idle_pool_queue->add_idle(runtime->function_id, runtime->auto_suspend);
+                manager._add_idle_locked(runtime->function_id(), runtime->auto_suspend());
             }
         } else {
-            manager._idle_pool_queue->remove(runtime->function_id);
+            manager._remove_idle_locked(runtime->function_id());
         }
         runtime->state = initialized ? PythonFunctionRuntime::PoolState::INITIALIZED
                                      : PythonFunctionRuntime::PoolState::UNINITIALIZED;
-        runtime->has_available_process = std::ranges::any_of(
-                runtime->processes,
-                [](const ProcessPtr& process) { return process && process->is_alive(); });
     }
 
-    Status acquire_test_client(PythonServerManager& manager,
+    size_t used_process_count(PythonServerManager& manager) {
+        std::scoped_lock lock(manager._pools_mutex);
+        return manager._used_processes;
+    }
+
+    Status acquire_test_client(PythonServerManager&,
                                const std::shared_ptr<PythonFunctionRuntime>& runtime) {
-        return runtime->acquire_client([idle_queue = manager._idle_pool_queue,
-                                        id = runtime->function_id]() { idle_queue->remove(id); });
+        return runtime->acquire_client();
     }
 
-    void release_test_client(PythonServerManager& manager,
+    void release_test_client(PythonServerManager&,
                              const std::shared_ptr<PythonFunctionRuntime>& runtime) {
-        manager.release_client(runtime);
+        runtime->release_client();
     }
 
     std::vector<ProcessPtr> process_pool_snapshot(PythonServerManager& manager,
@@ -145,7 +140,8 @@ protected:
         if (!runtime.has_value()) {
             return runtime;
         }
-        RETURN_IF_ERROR_RESULT(manager._ensure_pool_initialized(runtime.value()));
+        ProcessPtr process;
+        RETURN_IF_ERROR_RESULT(runtime.value()->acquire_process(&process));
         return runtime;
     }
 
@@ -180,14 +176,15 @@ protected:
         auto meta = test_meta(version);
         std::shared_ptr<PythonFunctionRuntime> pool;
         start_pool(mgr, meta, version, &pool);
-        // Model the ProcessPtr retained by PythonClient during an active exchange.
+        // Model an active PythonClient holding a process during an ongoing exchange.
+        ASSERT_TRUE(acquire_test_client(mgr, pool).ok());
         ProcessPtr client_process;
-        ASSERT_TRUE(pool->get_process(&client_process).ok());
+        ASSERT_TRUE(pool->acquire_process(&client_process).ok());
         if (repair) {
             client_process->shutdown();
             client_process.reset();
             mgr._check_and_recreate_processes();
-            ASSERT_TRUE(pool->get_process(&client_process).ok());
+            ASSERT_TRUE(pool->acquire_process(&client_process).ok());
         }
         mgr._refresh_memory_stats();
         ASSERT_GT(mgr._mem_tracker.consumption(), 0);
@@ -200,6 +197,7 @@ protected:
         EXPECT_GT(mgr._mem_tracker.consumption(), 0);
 
         client_process.reset();
+        release_test_client(mgr, pool);
         EXPECT_TRUE(process_lifetime.expired());
         mgr._refresh_memory_stats();
         EXPECT_EQ(mgr._mem_tracker.consumption(), 0);
@@ -312,7 +310,7 @@ protected:
         Status last_status;
         auto deadline = std::chrono::steady_clock::now() + timeout;
         while (std::chrono::steady_clock::now() < deadline) {
-            last_status = runtime->get_process(process);
+            last_status = runtime->acquire_process(process);
             if (last_status.ok()) {
                 return last_status;
             }
@@ -580,7 +578,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedRetriesAfterRuntimeIsRepaired) {
     ASSERT_TRUE(recovered_result.has_value()) << recovered_result.error().to_string();
 
     ProcessPtr process;
-    ASSERT_TRUE(recovered_result.value()->get_process(&process).ok());
+    ASSERT_TRUE(recovered_result.value()->acquire_process(&process).ok());
     ASSERT_NE(process, nullptr);
     EXPECT_TRUE(process->is_alive());
 
@@ -625,7 +623,7 @@ TEST_F(PythonServerTest, GetProcessFromStoppedPoolReturnsUnavailable) {
     mgr.shutdown();
 
     ProcessPtr process;
-    Status status = pool->get_process(&process);
+    Status status = pool->acquire_process(&process);
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(process, nullptr);
     EXPECT_NE(status.to_string().find("stopped"), std::string::npos);
@@ -662,7 +660,7 @@ TEST_F(PythonServerTest, DestructorCleansUpResources) {
         PythonServerManager mgr;
         std::shared_ptr<PythonFunctionRuntime> pool;
         start_pool(mgr, test_meta(version), version, &pool);
-        ASSERT_TRUE(pool->get_process(&process).ok());
+        ASSERT_TRUE(pool->acquire_process(&process).ok());
         ASSERT_NE(process, nullptr);
         ASSERT_TRUE(process->is_alive());
         socket_path = process->get_socket_file_path();
@@ -715,7 +713,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUs
     ASSERT_TRUE(result.has_value()) << result.error().to_string();
 
     ProcessPtr process;
-    EXPECT_TRUE(result.value()->get_process(&process).ok());
+    EXPECT_TRUE(result.value()->acquire_process(&process).ok());
     ASSERT_NE(process, nullptr);
     EXPECT_TRUE(process->is_alive());
 
@@ -762,7 +760,7 @@ TEST_F(PythonServerTest, GetProcessFromInitializedPool) {
     start_pool(mgr, test_meta(version), version, &pool);
 
     ProcessPtr process;
-    Status status = pool->get_process(&process);
+    Status status = pool->acquire_process(&process);
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_NE(process, nullptr);
     EXPECT_TRUE(process->is_alive());
@@ -779,7 +777,7 @@ TEST_F(PythonServerTest, GetProcessRecreatesDeadProcessWhenNoAliveProcess) {
     start_pool(mgr, test_meta(version), version, &pool);
 
     ProcessPtr first_process;
-    ASSERT_TRUE(pool->get_process(&first_process).ok());
+    ASSERT_TRUE(pool->acquire_process(&first_process).ok());
     ASSERT_NE(first_process, nullptr);
     ASSERT_TRUE(first_process->is_alive());
     pid_t first_pid = first_process->get_child_pid();
@@ -814,7 +812,7 @@ TEST_F(PythonServerTest, GetProcessSkipsDeadProcessWhenAliveProcessExists) {
     start_pool(mgr, test_meta(version), version, &pool);
 
     ProcessPtr selected;
-    Status status = pool->get_process(&selected);
+    Status status = pool->acquire_process(&selected);
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_EQ(selected, alive_process);
     auto pool_snapshot = process_pool_snapshot(mgr, test_meta(version).id);
@@ -850,36 +848,39 @@ TEST_F(PythonServerTest, CapsPoolSizeBeforeAllocatingProcessSlots) {
         meta.pool_size = requested;
         auto result = mgr.get_runtime(meta, version, nullptr);
         ASSERT_TRUE(result.has_value()) << result.error().to_string();
-        EXPECT_EQ(std::min(requested, cores), result.value()->pool_size);
+        EXPECT_EQ(std::min(requested, cores), result.value()->pool_size());
         EXPECT_TRUE(result.value()->processes.empty());
     }
 }
 
 TEST_F(PythonServerTest, DefaultAutoSuspendReclaimsAfterFourHoursWithoutClients) {
     PythonServerManager mgr;
-    PythonVersion version("3.9.16", test_dir_, test_dir_ + "/unused_python");
+    auto version = fake_socket_version();
     PythonUDFMeta meta;
+    meta.id = 911;
     ASSERT_EQ(14400, meta.auto_suspend);
-    auto result = mgr.get_runtime(meta, version, nullptr);
-    ASSERT_TRUE(result.has_value());
-    auto pool = result.value();
-    ASSERT_EQ(14400, pool->auto_suspend);
-    ASSERT_TRUE(pool->acquire_client().ok());
-    EXPECT_EQ(std::min(3, CpuInfo::num_cores()), pool->pool_size);
+    std::shared_ptr<PythonFunctionRuntime> pool;
+    start_pool(mgr, meta, version, &pool);
+    ASSERT_EQ(14400, pool->auto_suspend());
+    ASSERT_TRUE(acquire_test_client(mgr, pool).ok());
+    EXPECT_EQ(std::min(3, CpuInfo::num_cores()), pool->pool_size());
     mgr._reclaim_idle_pools(pool->idle_since + std::chrono::hours(5));
     {
         std::scoped_lock lock(mgr._pools_mutex);
         EXPECT_EQ(pool, mgr._process_pools.at(meta.id));
     }
-    pool->release_client();
+    EXPECT_EQ(std::min(3, CpuInfo::num_cores()), used_process_count(mgr));
+    release_test_client(mgr, pool);
     mgr._reclaim_idle_pools(pool->idle_since + std::chrono::seconds(14399));
     {
         std::scoped_lock lock(mgr._pools_mutex);
         EXPECT_EQ(pool, mgr._process_pools.at(meta.id));
     }
+    EXPECT_EQ(std::min(3, CpuInfo::num_cores()), used_process_count(mgr));
     mgr._reclaim_idle_pools(pool->idle_since + std::chrono::seconds(14400));
     EXPECT_EQ(pool, mgr.get_runtime(meta, version, nullptr).value());
     EXPECT_EQ(PythonFunctionRuntime::PoolState::UNINITIALIZED, pool->state);
+    EXPECT_EQ(0, used_process_count(mgr));
 }
 
 TEST_F(PythonServerTest, RejectsAutoSuspendBelowMinusOneBeforeStartingProcesses) {
@@ -905,9 +906,9 @@ TEST_F(PythonServerTest, GetProcessSelectsLeastLoadedProcess) {
     // Keeping the first process shared_ptr raises its use_count, so select the other
     // live process. An implementation that always returns pool[0] fails this assertion.
     ProcessPtr p1, p2;
-    ASSERT_TRUE(init_result.value()->get_process(&p1).ok());
+    ASSERT_TRUE(init_result.value()->acquire_process(&p1).ok());
     ASSERT_NE(p1, nullptr);
-    ASSERT_TRUE(init_result.value()->get_process(&p2).ok());
+    ASSERT_TRUE(init_result.value()->acquire_process(&p2).ok());
     ASSERT_NE(p2, nullptr);
     EXPECT_NE(p1->get_child_pid(), p2->get_child_pid());
 
@@ -923,7 +924,7 @@ TEST_F(PythonServerTest, ShutdownWithRunningProcesses) {
     start_pool(mgr, test_meta(version), version, &pool);
 
     ProcessPtr process;
-    EXPECT_TRUE(pool->get_process(&process).ok());
+    EXPECT_TRUE(pool->acquire_process(&process).ok());
     EXPECT_TRUE(process->is_alive());
 
     mgr.shutdown();
@@ -931,6 +932,7 @@ TEST_F(PythonServerTest, ShutdownWithRunningProcesses) {
 }
 
 TEST_F(PythonServerTest, MultipleVersionPools) {
+    test::set_config(config::max_python_process_num, 4);
     auto version39 = fake_socket_version("3.9.16", "python3.9");
     auto version310 = fake_socket_version("3.10.0", "python3.10");
     test_pool_size_ = 1;
@@ -942,8 +944,8 @@ TEST_F(PythonServerTest, MultipleVersionPools) {
     start_pool(mgr, test_meta(version310), version310, &pool310);
 
     ProcessPtr p39, p310;
-    EXPECT_TRUE(pool39->get_process(&p39).ok());
-    EXPECT_TRUE(pool310->get_process(&p310).ok());
+    EXPECT_TRUE(pool39->acquire_process(&p39).ok());
+    EXPECT_TRUE(pool310->acquire_process(&p310).ok());
     EXPECT_NE(p39->get_child_pid(), p310->get_child_pid());
 
     mgr.shutdown();
@@ -1052,8 +1054,8 @@ TEST_F(PythonServerTest, FunctionsWithSameRuntimeHaveIndependentFixedPools) {
         EXPECT_NE(first_pool[0]->get_child_pid(), process->get_child_pid());
     }
     ProcessPtr first_client, second_client;
-    ASSERT_TRUE(first_runtime->get_process(&first_client).ok());
-    ASSERT_TRUE(second_runtime->get_process(&second_client).ok());
+    ASSERT_TRUE(first_runtime->acquire_process(&first_client).ok());
+    ASSERT_TRUE(second_runtime->acquire_process(&second_client).ok());
     EXPECT_NE(first_client, second_client);
 }
 
@@ -1125,6 +1127,7 @@ TEST_F(PythonServerTest, DroppedPackageRejectsNewClientsAfterPoolRemoval) {
     auto process = create_sleep_process();
     auto pool = mgr.get_runtime(meta, version, entry).value();
     set_process_pool(mgr, meta, version, {process});
+    ASSERT_TRUE(acquire_test_client(mgr, pool).ok());
 
     cache.drop_function_cache(meta.id);
     mgr.drop_function(meta.id);
@@ -1136,13 +1139,15 @@ TEST_F(PythonServerTest, DroppedPackageRejectsNewClientsAfterPoolRemoval) {
     expect_all_client_types_rejected(
             [&](auto* client) { return mgr.get_client(meta, version, client, nullptr, entry); });
     EXPECT_FALSE(mgr._process_pools.contains(meta.id));
-    EXPECT_EQ(0, pool->active_clients);
+    EXPECT_EQ(1, pool->active_clients);
 
     EXPECT_TRUE(process->is_alive());
     mgr.drop_function(meta.id);
 
     std::weak_ptr<PythonUDFProcess> process_lifetime = process;
     process.reset();
+    release_test_client(mgr, pool);
+    EXPECT_EQ(0, pool->active_clients);
     EXPECT_TRUE(process_lifetime.expired());
     EXPECT_TRUE(fs::exists(meta.location));
     pool.reset();
@@ -1196,26 +1201,18 @@ TEST_F(PythonServerTest, DropBetweenPoolRegistrationAndEntryCheckRejectsPool) {
     load_package(cache, meta.id, &meta.location, &entry);
     ASSERT_NE(nullptr, entry);
     auto* sync_point = SyncPoint::get_instance();
-    std::shared_ptr<PythonFunctionRuntime> registered_pool;
-    const std::string point = "PythonFunctionRuntime::check_package:before_check";
+    const std::string point = "PythonServerManager::get_runtime:before_register";
     Defer clear {[&]() {
         sync_point->disable_processing();
         sync_point->clear_call_back(point);
     }};
-    sync_point->set_call_back(point, [&](auto&&) {
-        {
-            std::scoped_lock lock(mgr._pools_mutex);
-            registered_pool = mgr._process_pools.at(meta.id);
-        }
-        cache.drop_function_cache(meta.id);
-    });
+    sync_point->set_call_back(point, [&](auto&&) { cache.drop_function_cache(meta.id); });
     sync_point->enable_processing();
 
     auto result = mgr.get_runtime(meta, version, entry);
     ASSERT_FALSE(result.has_value());
     EXPECT_NE(std::string::npos, result.error().to_string().find("is being deleted"));
     EXPECT_TRUE(mgr._process_pools.empty());
-    EXPECT_EQ(0, registered_pool->active_clients);
 }
 
 TEST_F(PythonServerTest, LastClientClosesDroppedProcessWithoutHealthCheck) {
@@ -1225,16 +1222,19 @@ TEST_F(PythonServerTest, LastClientClosesDroppedProcessWithoutHealthCheck) {
     auto process = create_sleep_process();
     set_process_pool(mgr, meta, version, {process});
     PythonClient client;
-    client._runtime = mgr.get_runtime(meta, version, nullptr).value();
-    ASSERT_TRUE(client._runtime->acquire_client().ok());
+    auto runtime = mgr.get_runtime(meta, version, nullptr).value();
+    client.attach_runtime(runtime);
+    ASSERT_TRUE(runtime->acquire_client().ok());
     client._process = process;
     std::weak_ptr<PythonUDFProcess> process_lifetime = process;
     mgr.drop_function(meta.id);
     EXPECT_TRUE(process->is_alive());
+    EXPECT_EQ(1, used_process_count(mgr));
     process.reset();
     ASSERT_TRUE(client.close().ok());
     EXPECT_TRUE(process_lifetime.expired());
     EXPECT_TRUE(process_pool_snapshot(mgr, meta.id).empty());
+    EXPECT_EQ(0, used_process_count(mgr));
 }
 
 TEST_F(PythonServerTest, ConcurrentDropAndPoolAcquisitionLeaveNoRegisteredPool) {
@@ -1280,6 +1280,8 @@ TEST_F(PythonServerTest, DropDefersProcessCleanupAndDoesNotAffectOtherFunction) 
     auto version = unused_version();
     auto active = create_sleep_process();
     set_process_pool(mgr, make_meta(101), version, {active});
+    auto pool101 = mgr.get_runtime(make_meta(101), version, nullptr).value();
+    ASSERT_TRUE(acquire_test_client(mgr, pool101).ok());
     set_process_pool(mgr, make_meta(102), version, {create_sleep_process()});
     mgr.drop_function(101);
     EXPECT_TRUE(active->is_alive());
@@ -1287,6 +1289,7 @@ TEST_F(PythonServerTest, DropDefersProcessCleanupAndDoesNotAffectOtherFunction) 
     EXPECT_EQ(process_pool_snapshot(mgr, 102).size(), 1);
     std::weak_ptr<PythonUDFProcess> process_lifetime = active;
     active.reset();
+    release_test_client(mgr, pool101);
     EXPECT_TRUE(process_lifetime.expired());
 }
 
@@ -1334,8 +1337,9 @@ TEST_F(PythonServerTest, DropDuringInitializationKeepsPeriodicMemoryAccounting) 
     meta.pool_size = 2;
     auto pool = initialize_runtime(mgr, meta, version);
     ASSERT_TRUE(pool.has_value()) << pool.error().to_string();
+    ASSERT_TRUE(acquire_test_client(mgr, pool.value()).ok());
     ProcessPtr client_process;
-    ASSERT_TRUE(pool.value()->get_process(&client_process).ok());
+    ASSERT_TRUE(pool.value()->acquire_process(&client_process).ok());
     mgr.drop_function(meta.id);
     ASSERT_TRUE(client_process->is_alive());
 
@@ -1345,6 +1349,8 @@ TEST_F(PythonServerTest, DropDuringInitializationKeepsPeriodicMemoryAccounting) 
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     EXPECT_GT(mgr._mem_tracker.consumption(), 0);
+    client_process.reset();
+    release_test_client(mgr, pool.value());
 }
 
 TEST_F(PythonServerTest, ShutdownStopsDroppedClientProcesses) {
@@ -1353,8 +1359,9 @@ TEST_F(PythonServerTest, ShutdownStopsDroppedClientProcesses) {
     auto meta = test_meta(version);
     std::shared_ptr<PythonFunctionRuntime> pool;
     start_pool(mgr, meta, version, &pool);
+    ASSERT_TRUE(acquire_test_client(mgr, pool).ok());
     ProcessPtr client_process;
-    ASSERT_TRUE(pool->get_process(&client_process).ok());
+    ASSERT_TRUE(pool->acquire_process(&client_process).ok());
     mgr.drop_function(meta.id);
     ASSERT_TRUE(client_process->is_alive());
 
@@ -1428,8 +1435,7 @@ TEST_F(PythonServerTest, AutoSuspendClientCloseReleasesUsageWithoutAWriter) {
     PythonClient client;
     auto pool = mgr.get_runtime(meta, version, nullptr).value();
     ASSERT_TRUE(acquire_test_client(mgr, pool).ok());
-    client._runtime = pool;
-    client._on_release = [&]() { mgr.release_client(pool); };
+    client.attach_runtime(pool);
     client._process = process;
     mgr._reclaim_idle_pools(std::chrono::steady_clock::now());
     EXPECT_TRUE(process->is_alive());
@@ -1504,11 +1510,12 @@ TEST_F(PythonServerTest, AutoSuspendMonitorTerminatesAnIdleProcess) {
     set_process_pool(mgr, meta, version, {process});
     // A zero timeout becomes eligible immediately, but reclamation waits for the monitor scan.
     std::this_thread::sleep_for(std::chrono::seconds(2));
-    EXPECT_TRUE(process->is_alive());
+    EXPECT_EQ(1, used_process_count(mgr));
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(40);
-    while (process->is_alive() && std::chrono::steady_clock::now() < deadline) {
+    while (used_process_count(mgr) > 0 && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    EXPECT_EQ(0, used_process_count(mgr));
     EXPECT_FALSE(process->is_alive());
     EXPECT_TRUE(process_pool_snapshot(mgr, meta.id).empty());
 }
@@ -1552,7 +1559,7 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsRepairingPool) {
     pid_t dead_pid = dead_process->get_child_pid();
 
     set_process_pool(mgr, test_meta(version), version, {dead_process});
-    auto pool_result = initialize_runtime(mgr, test_meta(version), version);
+    auto pool_result = mgr.get_runtime(test_meta(version), version, nullptr);
     ASSERT_TRUE(pool_result.has_value()) << pool_result.error().to_string();
     {
         std::lock_guard<std::mutex> lock(pool_result.value()->mutex);
@@ -1667,10 +1674,10 @@ TEST_F(PythonServerTest, MaxPythonProcessNumEvictsLeastRecentlyUsedIdlePool) {
     EXPECT_TRUE(process_pool_snapshot(mgr, 4002).empty());
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4001).size());
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4003).size());
-    EXPECT_EQ(2, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(2, used_process_count(mgr));
 
     mgr.shutdown();
-    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(0, used_process_count(mgr));
 }
 
 TEST_F(PythonServerTest, MaxPythonProcessNumEvictsNormalIdlePoolsBeforeResidentPools) {
@@ -1693,7 +1700,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumEvictsNormalIdlePoolsBeforeResidentP
     EXPECT_EQ(PythonFunctionRuntime::PoolState::UNINITIALIZED, normal_pool->state);
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4051).size());
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4053).size());
-    EXPECT_EQ(2, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(2, used_process_count(mgr));
 
     // When capacity shrinks further, both normal and resident idle pools are evicted as needed.
     test::set_config(config::max_python_process_num, 1);
@@ -1701,10 +1708,10 @@ TEST_F(PythonServerTest, MaxPythonProcessNumEvictsNormalIdlePoolsBeforeResidentP
     EXPECT_FALSE(third_proc->is_alive());
     EXPECT_FALSE(resident_proc->is_alive());
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4054).size());
-    EXPECT_EQ(1, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(1, used_process_count(mgr));
 
     mgr.shutdown();
-    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(0, used_process_count(mgr));
 }
 
 TEST_F(PythonServerTest, MaxPythonProcessNumEvictsIdlePoolWithMinusOneAutoSuspend) {
@@ -1722,7 +1729,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumEvictsIdlePoolWithMinusOneAutoSuspen
     EXPECT_EQ(PythonFunctionRuntime::PoolState::UNINITIALIZED, pool1->state);
     EXPECT_TRUE(process_pool_snapshot(mgr, 4011).empty());
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4012).size());
-    EXPECT_EQ(1, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(1, used_process_count(mgr));
 
     mgr.shutdown();
 }
@@ -1750,7 +1757,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumSkipsActivePoolsAndUsesRemainingCapa
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4021).size());
     EXPECT_TRUE(process_pool_snapshot(mgr, 4022).empty());
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4023).size());
-    EXPECT_EQ(2, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(2, used_process_count(mgr));
 
     release_test_client(mgr, pool1);
     mgr.shutdown();
@@ -1771,13 +1778,13 @@ TEST_F(PythonServerTest, MaxPythonProcessNumRejectsWhenAllPoolsBusyAndRecoversAf
     EXPECT_EQ(ErrorCode::SERVICE_UNAVAILABLE, rejected.error().code());
     EXPECT_NE(std::string::npos, rejected.error().to_string().find("Python process limit (1)"));
     EXPECT_TRUE(proc1->is_alive());
-    EXPECT_EQ(1, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(1, used_process_count(mgr));
 
     release_test_client(mgr, pool1);
     start_pool(mgr, make_meta(4032), version, &pool2);
     EXPECT_FALSE(proc1->is_alive());
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4032).size());
-    EXPECT_EQ(1, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(1, used_process_count(mgr));
 
     mgr.shutdown();
 }
@@ -1789,20 +1796,19 @@ TEST_F(PythonServerTest, MaxPythonProcessNumReleasesQuotaAcrossReclaimDropFailur
 
     auto meta1 = make_meta(4041, 2, 0);
     start_pool(mgr, meta1, version);
-    EXPECT_EQ(std::min(2, CpuInfo::num_cores()),
-              mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(std::min(2, CpuInfo::num_cores()), used_process_count(mgr));
 
     mgr._reclaim_idle_pools(std::chrono::steady_clock::now());
-    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(0, used_process_count(mgr));
 
     start_pool(mgr, meta1, version);
     mgr.drop_function(meta1.id);
-    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(0, used_process_count(mgr));
 
     auto failed = initialize_runtime(mgr, make_meta(4042, 2), unused_version("missing_python"));
     EXPECT_FALSE(failed.has_value());
     ASSERT_TRUE(wait_for_pool_initialization_finished(mgr, 4042, std::chrono::seconds(5)));
-    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(0, used_process_count(mgr));
 
     test::set_config(config::max_python_process_num, -1);
     const size_t cores = static_cast<size_t>(std::max(1, CpuInfo::num_cores()));
@@ -1811,10 +1817,116 @@ TEST_F(PythonServerTest, MaxPythonProcessNumReleasesQuotaAcrossReclaimDropFailur
                          {create_sleep_process()});
     }
     start_pool(mgr, make_meta(4100 + static_cast<int64_t>(cores)), version);
-    EXPECT_EQ(cores + 1, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(cores + 1, used_process_count(mgr));
 
     mgr.shutdown();
-    EXPECT_EQ(0, mgr._reserved_processes->load(std::memory_order_acquire));
+    EXPECT_EQ(0, used_process_count(mgr));
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumKeepsRetainedDroppedProcessChargedUntilExit) {
+    test::set_config(config::max_python_process_num, 1);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    std::shared_ptr<PythonFunctionRuntime> pool1, pool2;
+    start_pool(mgr, make_meta(4061, 1), version, &pool1);
+    ASSERT_TRUE(acquire_test_client(mgr, pool1).ok());
+    ProcessPtr retained_proc;
+    ASSERT_TRUE(pool1->acquire_process(&retained_proc).ok());
+    ASSERT_TRUE(retained_proc->is_alive());
+    std::weak_ptr<PythonUDFProcess> proc_lifetime = retained_proc;
+    EXPECT_EQ(1, used_process_count(mgr));
+
+    mgr.drop_function(4061);
+    EXPECT_TRUE(process_pool_snapshot(mgr, 4061).empty());
+    EXPECT_TRUE(retained_proc->is_alive());
+    EXPECT_EQ(1, used_process_count(mgr));
+
+    auto rejected = initialize_runtime(mgr, make_meta(4062, 1), version);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(ErrorCode::SERVICE_UNAVAILABLE, rejected.error().code());
+    EXPECT_NE(std::string::npos, rejected.error().to_string().find("Python process limit (1)"));
+    EXPECT_TRUE(retained_proc->is_alive());
+    EXPECT_EQ(1, used_process_count(mgr));
+
+    retained_proc.reset();
+    release_test_client(mgr, pool1);
+    EXPECT_TRUE(proc_lifetime.expired());
+    EXPECT_EQ(0, used_process_count(mgr));
+
+    start_pool(mgr, make_meta(4062, 1), version, &pool2);
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4062).size());
+    EXPECT_EQ(1, used_process_count(mgr));
+
+    if (CpuInfo::num_cores() >= 2) {
+        mgr.shutdown();
+        test::set_config(config::max_python_process_num, 2);
+        PythonServerManager mgr2;
+        std::shared_ptr<PythonFunctionRuntime> pool3;
+        start_pool(mgr2, make_meta(4063, 2), version, &pool3);
+        ASSERT_EQ(2, used_process_count(mgr2));
+        ASSERT_TRUE(acquire_test_client(mgr2, pool3).ok());
+        ProcessPtr held_proc;
+        ASSERT_TRUE(pool3->acquire_process(&held_proc).ok());
+        std::weak_ptr<PythonUDFProcess> held_lifetime = held_proc;
+        std::weak_ptr<PythonUDFProcess> unheld_lifetime;
+        {
+            auto procs = process_pool_snapshot(mgr2, 4063);
+            ASSERT_EQ(2, procs.size());
+            unheld_lifetime = (procs[0] == held_proc) ? procs[1] : procs[0];
+        }
+
+        mgr2.drop_function(4063);
+        EXPECT_TRUE(unheld_lifetime.expired());
+        EXPECT_FALSE(held_lifetime.expired());
+        EXPECT_TRUE(held_proc->is_alive());
+        EXPECT_EQ(1, used_process_count(mgr2));
+
+        held_proc.reset();
+        release_test_client(mgr2, pool3);
+        EXPECT_TRUE(held_lifetime.expired());
+        EXPECT_EQ(0, used_process_count(mgr2));
+        mgr2.shutdown();
+    }
+
+    mgr.shutdown();
+    EXPECT_EQ(0, used_process_count(mgr));
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumShutsDownEvictedProcessBeforeStartingReplacement) {
+    test::set_config(config::max_python_process_num, 1);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    std::shared_ptr<PythonFunctionRuntime> pool1, pool2;
+    start_pool(mgr, make_meta(4071, 1), version, &pool1);
+    auto old_proc = process_pool_snapshot(mgr, 4071).front();
+    ASSERT_TRUE(old_proc->is_alive());
+
+    bool callback_ran = false;
+    bool old_alive_before_fork = true;
+    size_t used_before_fork = 0;
+    auto* sync_point = SyncPoint::get_instance();
+    Defer clear_sync_point([sync_point]() {
+        sync_point->disable_processing();
+        sync_point->clear_call_back("PythonUDFProcess::create:before_process_start");
+    });
+    sync_point->set_call_back("PythonUDFProcess::create:before_process_start", [&](auto&&) {
+        callback_ran = true;
+        old_alive_before_fork = old_proc->is_alive();
+        used_before_fork = used_process_count(mgr);
+    });
+    sync_point->enable_processing();
+
+    start_pool(mgr, make_meta(4072, 1), version, &pool2);
+    EXPECT_TRUE(callback_ran);
+    EXPECT_FALSE(old_alive_before_fork);
+    EXPECT_EQ(1, used_before_fork);
+    EXPECT_EQ(1, process_pool_snapshot(mgr, 4072).size());
+    EXPECT_EQ(1, used_process_count(mgr));
+
+    mgr.shutdown();
+    EXPECT_EQ(0, used_process_count(mgr));
 }
 
 } // namespace doris

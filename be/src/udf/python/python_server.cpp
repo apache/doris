@@ -38,7 +38,6 @@
 #include <thread>
 #include <utility>
 
-#include "arrow/flight/client.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
@@ -52,159 +51,152 @@
 
 namespace doris {
 
-void PythonIdlePoolQueue::_remove_locked(int64_t function_id) {
-    auto it = _index.find(function_id);
-    if (it == _index.end()) {
-        return;
-    }
-    it->second.list->erase(it->second.iter);
-    _index.erase(it);
-}
-
-void PythonIdlePoolQueue::add_idle(int64_t function_id, int64_t auto_suspend) {
-    std::scoped_lock lock(_mutex);
-    _remove_locked(function_id);
-    auto& target_list = (auto_suspend < 0) ? _resident_list : _normal_list;
-    target_list.push_back(function_id);
-    _index.emplace(function_id, Entry {&target_list, std::prev(target_list.end())});
-}
-
-void PythonIdlePoolQueue::remove(int64_t function_id) {
-    std::scoped_lock lock(_mutex);
-    _remove_locked(function_id);
-}
-
-std::vector<int64_t> PythonIdlePoolQueue::get_evictable_functions(int64_t exclude_function_id) {
-    std::scoped_lock lock(_mutex);
-    std::vector<int64_t> result;
-    result.reserve(_normal_list.size() + _resident_list.size());
-    for (int64_t id : _normal_list) {
-        if (id != exclude_function_id) {
-            result.push_back(id);
-        }
-    }
-    for (int64_t id : _resident_list) {
-        if (id != exclude_function_id) {
-            result.push_back(id);
-        }
-    }
-    return result;
-}
-
-std::vector<int64_t> PythonIdlePoolQueue::get_auto_suspend_functions() {
-    std::scoped_lock lock(_mutex);
-    return {_normal_list.begin(), _normal_list.end()};
-}
-
 PythonFunctionRuntime::PythonFunctionRuntime(
         const PythonUDFMeta& meta, PythonVersion version,
-        std::shared_ptr<PythonProcessRegistry> process_registry,
-        std::shared_ptr<UserFunctionCacheEntry> package_cache_entry)
+        std::shared_ptr<UserFunctionCacheEntry> package_cache_entry, PythonServerManager* manager)
         : version(std::move(version)),
-          process_registry(std::move(process_registry)),
-          function_id(meta.id),
-          pool_size(std::min(meta.pool_size, CpuInfo::num_cores())),
-          auto_suspend(meta.auto_suspend),
-          package_cache_entry(std::move(package_cache_entry)) {}
+          _function_id(meta.id),
+          _pool_size(std::min(meta.pool_size, std::max(1, CpuInfo::num_cores()))),
+          _auto_suspend(meta.auto_suspend),
+          package_cache_entry(std::move(package_cache_entry)),
+          _manager(manager) {}
 
-Status PythonFunctionRuntime::acquire_client(const std::function<void()>& on_became_active) {
+bool PythonFunctionRuntime::is_uninitialized() {
     std::scoped_lock lock(mutex);
-    // A GROUP BY can request another client after DROP retired this runtime.
-    if (state == PoolState::STOPPED) {
-        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                "Python UDF function {} is being deleted", function_id);
+    return state == PoolState::UNINITIALIZED;
+}
+
+bool PythonFunctionRuntime::is_idle() {
+    std::scoped_lock lock(mutex);
+    return active_clients == 0 &&
+           (state == PoolState::INITIALIZING || state == PoolState::INITIALIZED);
+}
+
+bool PythonFunctionRuntime::_has_alive_process_locked() const {
+    return std::ranges::any_of(
+            processes, [](const ProcessPtr& process) { return process && process->is_alive(); });
+}
+
+size_t PythonFunctionRuntime::_detach_processes_locked(
+        std::vector<ProcessPtr>* detached_processes) {
+    const size_t released = processes.size();
+    for (auto& process : processes) {
+        if (process) {
+            detached_processes->emplace_back(std::move(process));
+        }
     }
-    if (++active_clients == 1 && on_became_active) {
-        on_became_active();
+    processes.clear();
+    return released;
+}
+
+Status PythonFunctionRuntime::acquire_client() {
+    bool became_active = false;
+    {
+        std::scoped_lock lock(mutex);
+        // A GROUP BY can request another client after DROP retired this runtime.
+        if (state == PoolState::STOPPED) {
+            return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                    "Python UDF function {} is being deleted", _function_id);
+        }
+        became_active = (++active_clients == 1);
+    }
+    if (became_active && _manager != nullptr) {
+        _manager->_on_pool_active(_function_id);
     }
     return Status::OK();
 }
 
-void PythonFunctionRuntime::release_client(const std::function<void()>& on_became_idle) {
-    std::scoped_lock lock(mutex);
-    DCHECK_GT(active_clients, 0);
-    if (--active_clients == 0) {
-        idle_since = std::chrono::steady_clock::now();
-        if ((state == PoolState::INITIALIZING || state == PoolState::INITIALIZED) &&
-            on_became_idle) {
-            on_became_idle();
+void PythonFunctionRuntime::release_client() {
+    std::vector<ProcessPtr> processes_to_shutdown;
+    size_t freed = 0;
+    bool became_idle = false;
+    {
+        std::scoped_lock lock(mutex);
+        DCHECK_GT(active_clients, 0);
+        if (--active_clients == 0) {
+            idle_since = std::chrono::steady_clock::now();
+            if (state == PoolState::STOPPED) {
+                freed = _detach_processes_locked(&processes_to_shutdown);
+            } else if (state == PoolState::INITIALIZING || state == PoolState::INITIALIZED) {
+                became_idle = true;
+            }
         }
+    }
+    for (const auto& process : processes_to_shutdown) {
+        process->shutdown();
+    }
+    if (_manager == nullptr) {
+        return;
+    }
+    if (freed > 0) {
+        _manager->_release_process_slots(freed);
+    } else if (became_idle) {
+        _manager->_on_pool_idle(this);
     }
 }
 
-void PythonProcessRegistry::add(const ProcessPtr& process) {
+std::vector<pid_t> PythonFunctionRuntime::snapshot_alive_pids() {
     std::scoped_lock lock(mutex);
-    processes.emplace_back(process);
-}
-
-std::vector<ProcessPtr> PythonProcessRegistry::snapshot() {
-    std::vector<ProcessPtr> snapshot;
-    std::scoped_lock lock(mutex);
-    std::erase_if(processes, [&snapshot](const auto& weak_process) {
-        if (auto process = weak_process.lock()) {
-            snapshot.emplace_back(std::move(process));
-            return false;
+    std::vector<pid_t> pids;
+    pids.reserve(processes.size());
+    for (const auto& process : processes) {
+        if (process && process->is_alive()) {
+            pids.push_back(process->get_child_pid());
         }
-        return true;
-    });
-    return snapshot;
+    }
+    return pids;
 }
 
 Result<std::shared_ptr<PythonFunctionRuntime>> PythonServerManager::get_runtime(
         const PythonUDFMeta& meta, const PythonVersion& version,
         std::shared_ptr<UserFunctionCacheEntry> package_cache_entry) {
-    std::shared_ptr<PythonFunctionRuntime> function_pool;
-    {
-        std::scoped_lock lock(_pools_mutex);
-        // Reject acquisition once manager shutdown has started.
-        if (_shutdown_flag.load(std::memory_order_acquire)) {
-            return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                    "Python server manager is shutting down"));
-        }
-        if (meta.pool_size <= 0) {
-            return ResultError(
-                    Status::InvalidArgument("Python UDF pool_size must be a positive integer"));
-        }
-        if (meta.auto_suspend < -1) {
-            return ResultError(Status::InvalidArgument(
-                    "Python UDF auto_suspend must be -1 or a non-negative integer"));
-        }
-        auto& pool = _process_pools[meta.id];
-        if (!pool) {
-            pool = std::make_shared<PythonFunctionRuntime>(meta, version, _process_registry,
-                                                           std::move(package_cache_entry));
-            _start_health_check_thread();
-        }
-        function_pool = pool;
-    }
-    // Acquire: get entry -> register runtime -> check entry -> initialize/get process.
-    // DROP: add tombstone -> remove cache entry -> stop and remove pool.
-    auto status = function_pool->check_package();
-    if (!status.ok()) {
-        drop_function(meta.id);
-        return ResultError(std::move(status));
-    }
-    return function_pool;
-}
-
-Status PythonFunctionRuntime::check_package() const {
 #ifdef BE_TEST
-    TEST_SYNC_POINT_CALLBACK("PythonFunctionRuntime::check_package:before_check");
+    TEST_SYNC_POINT_CALLBACK("PythonServerManager::get_runtime:before_register");
 #endif
-    // DROP may run between entry acquisition and pool registration.
-    if (package_cache_entry && UserFunctionCache::is_pending_deletion(*package_cache_entry)) {
-        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                "Python UDF function {} is being deleted", function_id);
+    std::scoped_lock lock(_pools_mutex);
+    // Reject acquisition once manager shutdown has started.
+    if (_shutdown_flag.load(std::memory_order_acquire)) {
+        return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Python server manager is shutting down"));
     }
-    return Status::OK();
+    if (meta.pool_size <= 0) {
+        return ResultError(
+                Status::InvalidArgument("Python UDF pool_size must be a positive integer"));
+    }
+    if (meta.auto_suspend < -1) {
+        return ResultError(Status::InvalidArgument(
+                "Python UDF auto_suspend must be -1 or a non-negative integer"));
+    }
+    // Check deletion before inserting so DROP racing with get_runtime never leaves a dead pool.
+    if (package_cache_entry && UserFunctionCache::is_pending_deletion(*package_cache_entry)) {
+        return ResultError(Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Python UDF function {} is being deleted", meta.id));
+    }
+    auto& pool = _process_pools[meta.id];
+    if (!pool) {
+        pool = std::make_shared<PythonFunctionRuntime>(meta, version,
+                                                       std::move(package_cache_entry), this);
+        _start_health_check_thread();
+    }
+    return pool;
 }
 
-std::vector<std::shared_ptr<PythonFunctionRuntime>> PythonServerManager::_snapshot_process_pools() {
+std::vector<std::shared_ptr<PythonFunctionRuntime>> PythonServerManager::_snapshot_process_pools(
+        bool include_dropped) {
     std::scoped_lock lock(_pools_mutex);
     std::vector<std::shared_ptr<PythonFunctionRuntime>> snapshot;
-    snapshot.reserve(_process_pools.size());
+    snapshot.reserve(_process_pools.size() + (include_dropped ? _dropped_pools.size() : 0));
     for (const auto& [function_id, pool] : _process_pools) {
         snapshot.emplace_back(pool);
+    }
+    if (include_dropped) {
+        std::erase_if(_dropped_pools, [&snapshot](const auto& weak_pool) {
+            if (auto pool = weak_pool.lock()) {
+                snapshot.emplace_back(std::move(pool));
+                return false;
+            }
+            return true;
+        });
     }
     return snapshot;
 }
@@ -226,6 +218,71 @@ bool PythonFunctionRuntime::_select_alive_process_from_pool(ProcessPtr* process)
     return true;
 }
 
+void PythonServerManager::_add_idle_locked(int64_t function_id, int64_t auto_suspend) {
+    _remove_idle_locked(function_id);
+    auto& target_list = (auto_suspend < 0) ? _resident_idle_list : _normal_idle_list;
+    target_list.push_back(function_id);
+    _idle_map.emplace(function_id, IdleNode {&target_list, std::prev(target_list.end())});
+}
+
+void PythonServerManager::_remove_idle_locked(int64_t function_id) {
+    auto it = _idle_map.find(function_id);
+    if (it == _idle_map.end()) {
+        return;
+    }
+    it->second.list->erase(it->second.iter);
+    _idle_map.erase(it);
+}
+
+std::vector<int64_t> PythonServerManager::_get_idle_functions_to_evict_locked(
+        int64_t exclude_function_id) const {
+    std::vector<int64_t> result;
+    result.reserve(_normal_idle_list.size() + _resident_idle_list.size());
+    for (int64_t id : _normal_idle_list) {
+        if (id != exclude_function_id) {
+            result.push_back(id);
+        }
+    }
+    for (int64_t id : _resident_idle_list) {
+        if (id != exclude_function_id) {
+            result.push_back(id);
+        }
+    }
+    return result;
+}
+
+void PythonServerManager::_on_pool_active(int64_t function_id) {
+    std::scoped_lock lock(_pools_mutex);
+    _remove_idle_locked(function_id);
+}
+
+void PythonServerManager::_on_pool_idle(PythonFunctionRuntime* runtime) {
+    std::scoped_lock lock(_pools_mutex);
+    if (_shutdown_flag.load(std::memory_order_acquire) ||
+        !_process_pools.contains(runtime->function_id()) || !runtime->is_idle()) {
+        return;
+    }
+    _add_idle_locked(runtime->function_id(), runtime->auto_suspend());
+}
+
+void PythonServerManager::_on_pool_init_failed(int64_t function_id, size_t released) {
+    std::scoped_lock lock(_pools_mutex);
+    _remove_idle_locked(function_id);
+    if (released > 0) {
+        DCHECK_GE(_used_processes, released);
+        _used_processes -= released;
+    }
+}
+
+void PythonServerManager::_release_process_slots(size_t count) {
+    if (count == 0) {
+        return;
+    }
+    std::scoped_lock lock(_pools_mutex);
+    DCHECK_GE(_used_processes, count);
+    _used_processes -= count;
+}
+
 template <typename ClientType>
 Status PythonServerManager::get_client(
         const PythonUDFMeta& func_meta, const PythonVersion& version,
@@ -243,20 +300,16 @@ Status PythonServerManager::get_client(const std::shared_ptr<PythonFunctionRunti
     if (!runtime) {
         return Status::InternalError("Python function runtime is null");
     }
-    RETURN_IF_ERROR(runtime->acquire_client(
-            [idle_queue = _idle_pool_queue, function_id = runtime->function_id]() {
-                idle_queue->remove(function_id);
-            }));
+    RETURN_IF_ERROR(runtime->acquire_client());
     bool acquired = false;
     Defer release_on_failure([&]() {
         if (!acquired) {
-            release_client(runtime);
+            runtime->release_client();
         }
     });
-    RETURN_IF_ERROR(_ensure_pool_initialized(runtime));
 
     ProcessPtr process;
-    RETURN_IF_ERROR(runtime->get_process(&process));
+    RETURN_IF_ERROR(runtime->acquire_process(&process));
 
     if constexpr (std::is_same_v<ClientType, PythonUDAFClient>) {
         RETURN_IF_ERROR(ClientType::create(func_meta, std::move(process), data_schema, client));
@@ -264,28 +317,12 @@ Status PythonServerManager::get_client(const std::shared_ptr<PythonFunctionRunti
         RETURN_IF_ERROR(ClientType::create(func_meta, std::move(process), client));
     }
 
-    (*client)->_runtime = runtime;
-    (*client)->_on_release = [idle_queue = _idle_pool_queue, runtime]() {
-        runtime->release_client([idle_queue, function_id = runtime->function_id,
-                                 auto_suspend = runtime->auto_suspend]() {
-            idle_queue->add_idle(function_id, auto_suspend);
-        });
-    };
+    (*client)->attach_runtime(runtime);
     acquired = true;
     return Status::OK();
 }
 
-void PythonServerManager::release_client(const std::shared_ptr<PythonFunctionRuntime>& runtime) {
-    if (!runtime) {
-        return;
-    }
-    runtime->release_client([idle_queue = _idle_pool_queue, function_id = runtime->function_id,
-                             auto_suspend = runtime->auto_suspend]() {
-        idle_queue->add_idle(function_id, auto_suspend);
-    });
-}
-
-std::optional<size_t> PythonServerManager::_max_process_limit() {
+std::optional<size_t> PythonServerManager::_get_max_process_num() {
     const int32_t limit = config::max_python_process_num;
     if (limit < 0) {
         return std::nullopt;
@@ -296,163 +333,143 @@ std::optional<size_t> PythonServerManager::_max_process_limit() {
     return static_cast<size_t>(limit);
 }
 
-Status PythonServerManager::_ensure_pool_initialized(
-        const std::shared_ptr<PythonFunctionRuntime>& runtime) {
-    auto process_pool_init_timeout = PythonFunctionRuntime::PROCESS_POOL_INIT_TIMEOUT;
-#ifdef BE_TEST
-    TEST_SYNC_POINT_CALLBACK(
-            "PythonFunctionRuntime::_ensure_pool_initialized:process_pool_init_timeout",
-            &process_pool_init_timeout);
-#endif
-
-    bool attempted_init = false;
-    while (true) {
-        {
-            std::unique_lock<std::mutex> lock(runtime->mutex);
-            if (runtime->state == PythonFunctionRuntime::PoolState::INITIALIZED) {
-                return Status::OK();
-            }
-            if (runtime->state == PythonFunctionRuntime::PoolState::STOPPED) {
-                break;
-            }
-            if (runtime->state == PythonFunctionRuntime::PoolState::INITIALIZING) {
-                return runtime->_wait_for_available_process_locked(lock, process_pool_init_timeout);
-            }
-            if (attempted_init) {
-                break;
-            }
-            attempted_init = true;
-        }
-        RETURN_IF_ERROR(
-                _reserve_and_start_initialization(runtime.get(), process_pool_init_timeout));
-    }
-
-    return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-            "Failed to initialize Python process pool for version {}: no process became available "
-            "within {} ms",
-            runtime->version.to_string(), process_pool_init_timeout.count());
-}
-
-Status PythonServerManager::_reserve_and_start_initialization(
-        PythonFunctionRuntime* runtime, std::chrono::milliseconds init_timeout) {
+Status PythonServerManager::_start_pool_with_limit(PythonFunctionRuntime* runtime,
+                                                   std::chrono::milliseconds init_timeout) {
     std::vector<ProcessPtr> evicted_processes;
-    Defer shutdown_evicted([&evicted_processes]() {
-        for (const auto& process : evicted_processes) {
-            if (process) {
-                process->shutdown();
-            }
-        }
-    });
+    size_t evicted_slots = 0;
+    size_t start_size = 0;
+    uint64_t generation = 0;
+    bool started = false;
+    std::optional<size_t> limit;
 
-    std::scoped_lock map_lock(_pools_mutex);
     {
-        std::scoped_lock runtime_lock(runtime->mutex);
-        if (runtime->state != PythonFunctionRuntime::PoolState::UNINITIALIZED) {
+        std::scoped_lock map_lock(_pools_mutex);
+        if (_shutdown_flag.load(std::memory_order_acquire)) {
+            return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                    "Python server manager is shutting down");
+        }
+        if (!runtime->is_uninitialized()) {
             return Status::OK();
         }
-    }
 
-    const std::optional<size_t> limit = _max_process_limit();
-    const size_t desired = limit ? std::min<size_t>(runtime->pool_size, *limit)
-                                 : static_cast<size_t>(runtime->pool_size);
+        limit = _get_max_process_num();
+        const size_t need = limit ? std::min<size_t>(runtime->pool_size(), *limit)
+                                  : static_cast<size_t>(runtime->pool_size());
 
-    if (limit && _reserved_processes->load(std::memory_order_acquire) + desired > *limit) {
-        for (int64_t idle_id : _idle_pool_queue->get_evictable_functions(runtime->function_id)) {
-            if (_reserved_processes->load(std::memory_order_acquire) + desired <= *limit) {
-                break;
+        if (limit && _used_processes + need > *limit) {
+            const size_t to_free = _used_processes + need - *limit;
+            for (int64_t idle_id : _get_idle_functions_to_evict_locked(runtime->function_id())) {
+                if (evicted_slots >= to_free) {
+                    break;
+                }
+                auto iter = _process_pools.find(idle_id);
+                if (iter == _process_pools.end() || !iter->second) {
+                    continue;
+                }
+                const size_t detached = iter->second->reclaim_if_idle(&evicted_processes);
+                if (detached > 0) {
+                    _remove_idle_locked(idle_id);
+                    evicted_slots += detached;
+                    LOG(INFO) << "Evicted idle Python process pool for function " << idle_id
+                              << " (limit=" << *limit << ")";
+                }
             }
-            auto iter = _process_pools.find(idle_id);
-            if (iter == _process_pools.end() || !iter->second) {
-                continue;
-            }
-            const size_t freed = iter->second->suspend_if_idle(
-                    &evicted_processes,
-                    [idle_queue = _idle_pool_queue, idle_id]() { idle_queue->remove(idle_id); });
-            if (freed > 0) {
-                _reserved_processes->fetch_sub(freed, std::memory_order_acq_rel);
-                LOG(INFO) << "Evicted idle Python process pool for function " << idle_id
-                          << " (limit=" << *limit << ")";
+        }
+
+        DCHECK_GE(_used_processes, evicted_slots);
+        const size_t effective_used = _used_processes - evicted_slots;
+        start_size = need;
+        if (limit) {
+            const size_t free_slots = (*limit > effective_used) ? (*limit - effective_used) : 0;
+            start_size = std::min(need, free_slots);
+        }
+        if (start_size > 0 && runtime->begin_initialization(start_size, &generation)) {
+            started = true;
+            _used_processes = effective_used + start_size;
+            if (runtime->is_idle()) {
+                _add_idle_locked(runtime->function_id(), runtime->auto_suspend());
             }
         }
     }
 
-    std::scoped_lock runtime_lock(runtime->mutex);
-    if (runtime->state != PythonFunctionRuntime::PoolState::UNINITIALIZED) {
+    // Shut down evicted processes before launching replacements or returning released slots.
+    for (const auto& process : evicted_processes) {
+        if (process) {
+            process->shutdown();
+        }
+    }
+    if (started) {
+        runtime->launch_init_workers(generation, init_timeout, start_size);
         return Status::OK();
     }
-
-    size_t granted = desired;
-    if (limit) {
-        const size_t used = _reserved_processes->load(std::memory_order_acquire);
-        const size_t available = (*limit > used) ? (*limit - used) : 0;
-        granted = std::min(desired, available);
-        if (granted == 0) {
-            return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                    "Python process limit ({}) reached; all active Python UDF pools are busy",
-                    *limit);
-        }
+    if (evicted_slots > 0) {
+        _release_process_slots(evicted_slots);
     }
-
-    _reserved_processes->fetch_add(granted, std::memory_order_acq_rel);
-    auto reserved_processes = _reserved_processes;
-    auto idle_queue = _idle_pool_queue;
-    const int64_t function_id = runtime->function_id;
-    runtime->start_initialization(
-            init_timeout, granted, [reserved_processes, idle_queue, function_id](size_t released) {
-                if (released > 0) {
-                    reserved_processes->fetch_sub(released, std::memory_order_acq_rel);
-                }
-                idle_queue->remove(function_id);
-            });
-    if (runtime->active_clients == 0) {
-        _idle_pool_queue->add_idle(runtime->function_id, runtime->auto_suspend);
+    if (start_size == 0 && limit) {
+        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Python process limit ({}) reached; all active Python UDF pools are busy", *limit);
     }
     return Status::OK();
 }
 
-void PythonFunctionRuntime::start_initialization(
-        std::chrono::milliseconds process_pool_init_timeout, size_t target_pool_size,
-        std::function<void(size_t)> on_init_failed) {
-    // Called with the pool lock held; workers publish only after the caller starts waiting.
-    const auto generation = ++pool_generation;
+bool PythonFunctionRuntime::begin_initialization(size_t target_pool_size, uint64_t* generation) {
+    std::scoped_lock lock(mutex);
+    if (state != PoolState::UNINITIALIZED) {
+        return false;
+    }
+    *generation = ++pool_generation;
     state = PoolState::INITIALIZING;
-    has_available_process = false;
     processes.assign(target_pool_size, nullptr);
-    auto init_finished_count = std::make_shared<std::atomic<int>>(0);
-#ifdef BE_TEST
-    TEST_SYNC_POINT_CALLBACK("PythonFunctionRuntime::_ensure_pool_initialized:generation_started",
-                             &version, init_finished_count.get());
-#endif
+    return true;
+}
 
-    LOG(INFO) << "Initializing Python process pool for function " << function_id << " with "
+void PythonFunctionRuntime::launch_init_workers(uint64_t generation,
+                                                std::chrono::milliseconds init_timeout,
+                                                size_t target_pool_size) {
+    auto init_finished_count = std::make_shared<std::atomic<int>>(0);
+    {
+        std::scoped_lock lock(mutex);
+        if (state != PoolState::INITIALIZING || pool_generation != generation) {
+            return;
+        }
+#ifdef BE_TEST
+        TEST_SYNC_POINT_CALLBACK(
+                "PythonFunctionRuntime::_ensure_pool_initialized:generation_started", &version,
+                init_finished_count.get());
+#endif
+    }
+
+    LOG(INFO) << "Initializing Python process pool for function " << _function_id << " with "
               << target_pool_size << " processes, runtime=" << version.to_string();
 
     auto self = shared_from_this();
-    std::thread([self, init_finished_count, process_pool_init_timeout, generation, target_pool_size,
-                 on_init_failed = std::move(on_init_failed)]() {
+    std::thread([self, init_finished_count, init_timeout, generation, target_pool_size]() {
         SCOPED_INIT_THREAD_CONTEXT();
-        std::unique_lock<std::mutex> lock(self->mutex);
-        self->cv.wait_for(lock, process_pool_init_timeout,
-                          [&self, init_finished_count, generation, target_pool_size]() {
-                              return self->state != PoolState::INITIALIZING ||
-                                     self->pool_generation != generation ||
-                                     init_finished_count->load(std::memory_order_acquire) >=
-                                             static_cast<int>(target_pool_size);
-                          });
-        if (self->state == PoolState::INITIALIZING && self->pool_generation == generation) {
-            if (self->has_available_process) {
-                self->state = PoolState::INITIALIZED;
-            } else {
-                const size_t released = self->processes.size();
-                self->state = PoolState::UNINITIALIZED;
-                ++self->pool_generation;
-                self->processes.clear();
-                if (on_init_failed) {
-                    on_init_failed(released);
+        size_t released = 0;
+        {
+            std::unique_lock<std::mutex> lock(self->mutex);
+            self->cv.wait_for(lock, init_timeout,
+                              [&self, init_finished_count, generation, target_pool_size]() {
+                                  return self->state != PoolState::INITIALIZING ||
+                                         self->pool_generation != generation ||
+                                         init_finished_count->load(std::memory_order_acquire) >=
+                                                 static_cast<int>(target_pool_size);
+                              });
+            if (self->state == PoolState::INITIALIZING && self->pool_generation == generation) {
+                if (self->_has_alive_process_locked()) {
+                    self->state = PoolState::INITIALIZED;
+                } else {
+                    released = self->processes.size();
+                    self->state = PoolState::UNINITIALIZED;
+                    ++self->pool_generation;
+                    self->processes.clear();
                 }
             }
         }
         self->cv.notify_all();
+        if (released > 0 && self->_manager != nullptr) {
+            self->_manager->_on_pool_init_failed(self->_function_id, released);
+        }
     }).detach();
 
     for (size_t i = 0; i < target_pool_size; ++i) {
@@ -467,7 +484,10 @@ void PythonFunctionRuntime::start_initialization(
                              << target_pool_size << " for version " << self->version.to_string()
                              << ": " << status.to_string();
             }
-            init_finished_count->fetch_add(1, std::memory_order_acq_rel);
+            {
+                std::scoped_lock lock(self->mutex);
+                init_finished_count->fetch_add(1, std::memory_order_acq_rel);
+            }
             self->cv.notify_all();
 #ifdef BE_TEST
             TEST_SYNC_POINT_CALLBACK(
@@ -492,28 +512,11 @@ bool PythonFunctionRuntime::_publish_process(ProcessPtr process, size_t index,
         if (processes[index] && processes[index]->is_alive()) {
             return false;
         }
-        process_registry->add(process);
         process->set_package_cache_entry(package_cache_entry);
         processes[index] = std::move(process);
-        has_available_process = true;
     }
     cv.notify_all();
     return true;
-}
-
-Status PythonFunctionRuntime::_wait_for_available_process_locked(
-        std::unique_lock<std::mutex>& lock, std::chrono::milliseconds process_pool_init_timeout) {
-    // Requests can proceed when the first process is ready, before initialization finishes.
-    cv.wait_for(lock, process_pool_init_timeout,
-                [this]() { return has_available_process || state != PoolState::INITIALIZING; });
-    if (has_available_process) {
-        return Status::OK();
-    }
-    cv.notify_all();
-    return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-            "Failed to initialize Python process pool for version {}: no process became available "
-            "within {} ms",
-            version.to_string(), process_pool_init_timeout.count());
 }
 
 void PythonFunctionRuntime::_start_pool_repair() {
@@ -532,71 +535,77 @@ void PythonFunctionRuntime::_start_pool_repair() {
     }).detach();
 }
 
-Status PythonFunctionRuntime::get_process(ProcessPtr* process) {
-    {
-        std::unique_lock<std::mutex> lock(mutex);
+Status PythonFunctionRuntime::acquire_process(ProcessPtr* process) {
+    auto process_pool_init_timeout = PROCESS_POOL_INIT_TIMEOUT;
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK(
+            "PythonFunctionRuntime::_ensure_pool_initialized:process_pool_init_timeout",
+            &process_pool_init_timeout);
+#endif
 
+    std::unique_lock<std::mutex> lock(mutex);
+    if (state == PoolState::STOPPED) {
+        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Python process pool has stopped for version {}", version.to_string());
+    }
+    if (_select_alive_process_from_pool(process)) [[likely]] {
+        return Status::OK();
+    }
+
+    if (state == PoolState::UNINITIALIZED) {
+        if (_manager == nullptr) {
+            return Status::InternalError("Python server manager is null");
+        }
+        lock.unlock();
+        RETURN_IF_ERROR(_manager->_start_pool_with_limit(this, process_pool_init_timeout));
+        lock.lock();
         if (state == PoolState::STOPPED) {
-            has_available_process = false;
             return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
                     "Python process pool has stopped for version {}", version.to_string());
         }
-
-        if (_select_alive_process_from_pool(process)) [[likely]] {
-            has_available_process = true;
+        if (_select_alive_process_from_pool(process)) {
             return Status::OK();
         }
-        has_available_process = false;
+    }
 
-        if (state == PoolState::INITIALIZING) {
-            cv.wait_for(lock, PROCESS_REPAIR_WAIT_TIMEOUT, [this]() {
-                return std::ranges::any_of(
-                               processes, [](const ProcessPtr& p) { return p && p->is_alive(); }) ||
-                       state != PoolState::INITIALIZING;
-            });
-            if (state == PoolState::STOPPED) {
-                return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                        "Python process pool has stopped for version {}", version.to_string());
-            }
-            if (_select_alive_process_from_pool(process)) {
-                has_available_process = true;
-                return Status::OK();
-            }
-            has_available_process = false;
-            return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                    "Python process pool is initializing but has no available process for version "
-                    "{} after waiting {} ms",
-                    version.to_string(), PROCESS_REPAIR_WAIT_TIMEOUT.count());
-        }
-
-        if (state != PoolState::INITIALIZED) {
-            return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
-                    "Python process pool is not initialized for version {}", version.to_string());
-        }
-
-        if (!repairing) {
-            _start_pool_repair();
-        }
-
-        // Keep the request recoverable in the common case where the Python runtime can fork
-        // normally and only the existing pool entries died. The wait is short so a wedged fork path
-        // still returns SERVICE_UNAVAILABLE promptly.
-        cv.wait_for(lock, PROCESS_REPAIR_WAIT_TIMEOUT, [this]() {
-            return std::ranges::any_of(processes,
-                                       [](const ProcessPtr& p) { return p && p->is_alive(); }) ||
-                   state == PoolState::STOPPED;
+    if (state == PoolState::INITIALIZING) {
+        // Requests can proceed as soon as the first process is published.
+        cv.wait_for(lock, process_pool_init_timeout, [this]() {
+            return _has_alive_process_locked() || state != PoolState::INITIALIZING;
         });
         if (state == PoolState::STOPPED) {
-            has_available_process = false;
             return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
                     "Python process pool has stopped for version {}", version.to_string());
         }
-
         if (_select_alive_process_from_pool(process)) {
-            has_available_process = true;
             return Status::OK();
         }
-        has_available_process = false;
+        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Failed to initialize Python process pool for version {}: no process became "
+                "available within {} ms",
+                version.to_string(), process_pool_init_timeout.count());
+    }
+
+    if (state != PoolState::INITIALIZED) {
+        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Python process pool is not initialized for version {}", version.to_string());
+    }
+
+    if (!repairing) {
+        _start_pool_repair();
+    }
+
+    // Keep the request recoverable in the common case where the Python runtime can fork
+    // normally and only the existing pool entries died. The wait is short so a wedged fork path
+    // still returns SERVICE_UNAVAILABLE promptly.
+    cv.wait_for(lock, PROCESS_REPAIR_WAIT_TIMEOUT,
+                [this]() { return _has_alive_process_locked() || state == PoolState::STOPPED; });
+    if (state == PoolState::STOPPED) {
+        return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
+                "Python process pool has stopped for version {}", version.to_string());
+    }
+    if (_select_alive_process_from_pool(process)) {
+        return Status::OK();
     }
 
     return Status::Error<ErrorCode::SERVICE_UNAVAILABLE>(
@@ -606,87 +615,51 @@ Status PythonFunctionRuntime::get_process(ProcessPtr* process) {
 }
 
 void PythonServerManager::_reclaim_idle_pools(std::chrono::steady_clock::time_point now) {
-    auto auto_suspend_ids = _idle_pool_queue->get_auto_suspend_functions();
-    if (auto_suspend_ids.empty()) {
-        return;
-    }
-    std::vector<std::shared_ptr<PythonFunctionRuntime>> pools;
-    pools.reserve(auto_suspend_ids.size());
+    std::vector<ProcessPtr> processes_to_shutdown;
+    size_t total_freed = 0;
     {
         std::scoped_lock lock(_pools_mutex);
-        for (int64_t id : auto_suspend_ids) {
+        std::vector<int64_t> reclaim_ids(_normal_idle_list.begin(), _normal_idle_list.end());
+        for (int64_t id : reclaim_ids) {
             auto iter = _process_pools.find(id);
-            if (iter != _process_pools.end() && iter->second) {
-                pools.emplace_back(iter->second);
+            if (iter == _process_pools.end() || !iter->second) {
+                _remove_idle_locked(id);
+                continue;
             }
-        }
-    }
-    std::vector<ProcessPtr> processes_to_shutdown;
-    for (const auto& pool : pools) {
-        const size_t freed =
-                pool->reclaim_if_idle(now, &processes_to_shutdown,
-                                      [idle_queue = _idle_pool_queue, id = pool->function_id]() {
-                                          idle_queue->remove(id);
-                                      });
-        if (freed > 0) {
-            _reserved_processes->fetch_sub(freed, std::memory_order_acq_rel);
+            const size_t freed = iter->second->reclaim_if_idle(&processes_to_shutdown, now);
+            if (freed > 0) {
+                _remove_idle_locked(id);
+                total_freed += freed;
+            }
         }
     }
     for (const auto& process : processes_to_shutdown) {
         process->shutdown();
     }
+    _release_process_slots(total_freed);
 }
 
-size_t PythonFunctionRuntime::_suspend_pool_locked(std::vector<ProcessPtr>* detached_processes,
-                                                   const std::function<void()>& on_suspended) {
-    const size_t released = processes.size();
-    ++pool_generation;
-    state = PoolState::UNINITIALIZED;
-    has_available_process = false;
-    repairing = false;
-    for (auto& process : processes) {
-        if (process) {
-            detached_processes->emplace_back(std::move(process));
-        }
-    }
-    processes.clear();
-    if (on_suspended) {
-        on_suspended();
-    }
-    return released;
-}
-
-size_t PythonFunctionRuntime::suspend_if_idle(std::vector<ProcessPtr>* evicted_processes,
-                                              const std::function<void()>& on_suspended) {
+size_t PythonFunctionRuntime::reclaim_if_idle(
+        std::vector<ProcessPtr>* detached_processes,
+        std::optional<std::chrono::steady_clock::time_point> now) {
     size_t released = 0;
     {
         std::scoped_lock lock(mutex);
-        if (active_clients != 0 ||
+        // Skip active or currently repairing pools; an already suspended pool has nothing to reclaim.
+        if (active_clients != 0 || repairing ||
             (state != PoolState::INITIALIZING && state != PoolState::INITIALIZED)) {
             return 0;
         }
-        released = _suspend_pool_locked(evicted_processes, on_suspended);
-    }
-    cv.notify_all();
-    return released;
-}
-
-size_t PythonFunctionRuntime::reclaim_if_idle(std::chrono::steady_clock::time_point now,
-                                              std::vector<ProcessPtr>* detached_processes,
-                                              const std::function<void()>& on_suspended) {
-    size_t released = 0;
-    {
-        std::scoped_lock lock(mutex);
-        // An already suspended runtime has no processes left to reclaim.
-        if (auto_suspend < 0 ||
-            (state != PoolState::INITIALIZING && state != PoolState::INITIALIZED) ||
-            active_clients != 0 ||
-            std::chrono::duration_cast<std::chrono::seconds>(now - idle_since).count() <
-                    auto_suspend) {
+        if (now.has_value() &&
+            (_auto_suspend < 0 ||
+             std::chrono::duration_cast<std::chrono::seconds>(*now - idle_since).count() <
+                     _auto_suspend)) {
             return 0;
         }
         // Keep the query's runtime usable; invalidate workers from the suspended pool.
-        released = _suspend_pool_locked(detached_processes, on_suspended);
+        ++pool_generation;
+        state = PoolState::UNINITIALIZED;
+        released = _detach_processes_locked(detached_processes);
     }
     cv.notify_all();
     return released;
@@ -798,41 +771,44 @@ int PythonFunctionRuntime::_repair_process_pool(uint64_t generation) {
         }
     }
 
-    {
-        std::scoped_lock lock(mutex);
-        auto& pool = processes;
-
-        if (pool_generation == generation && state == PoolState::INITIALIZED) {
-            // Keep empty/dead slots instead of shrinking the vector. Init workers are detached and
-            // publish by original slot index; shrinking here would make a late successful init look
-            // out-of-range and discard a usable process.
-            has_available_process = std::ranges::any_of(
-                    pool, [](const ProcessPtr& process) { return process && process->is_alive(); });
-        }
-    }
+    // Keep empty/dead slots instead of shrinking the vector. Init workers are detached and
+    // publish by original slot index; shrinking here would make a late successful init look
+    // out-of-range and discard a usable process.
     return recreated;
 }
 
-size_t PythonFunctionRuntime::stop(std::vector<ProcessPtr>* detached_processes,
-                                   const std::function<void()>& on_stopped) {
+size_t PythonFunctionRuntime::stop(std::vector<ProcessPtr>* detached_processes, bool force_detach,
+                                   bool* has_retained_processes) {
     size_t released = 0;
+    bool retained = false;
     {
         std::scoped_lock lock(mutex);
-        const bool had_reserved =
-                (state == PoolState::INITIALIZING || state == PoolState::INITIALIZED);
-        released = had_reserved ? processes.size() : 0;
+        const PoolState prev_state = state;
         state = PoolState::STOPPED;
-        has_available_process = false;
         repairing = false;
-        for (auto& process : processes) {
-            if (process) {
-                detached_processes->emplace_back(std::move(process));
+        if (prev_state == PoolState::UNINITIALIZED) {
+            _detach_processes_locked(detached_processes);
+        } else if (force_detach || active_clients == 0) {
+            released = _detach_processes_locked(detached_processes);
+        } else {
+            std::vector<ProcessPtr> active_processes;
+            active_processes.reserve(processes.size());
+            for (auto& process : processes) {
+                if (!process) {
+                    ++released;
+                } else if (process.use_count() == 1) {
+                    ++released;
+                    detached_processes->emplace_back(std::move(process));
+                } else {
+                    active_processes.emplace_back(std::move(process));
+                }
             }
+            processes.swap(active_processes);
+            retained = !processes.empty();
         }
-        processes.clear();
-        if (on_stopped) {
-            on_stopped();
-        }
+    }
+    if (has_retained_processes != nullptr) {
+        *has_retained_processes = retained;
     }
     cv.notify_all();
     return released;
@@ -840,25 +816,29 @@ size_t PythonFunctionRuntime::stop(std::vector<ProcessPtr>* detached_processes,
 
 void PythonServerManager::shutdown() {
     std::vector<std::shared_ptr<PythonFunctionRuntime>> pools_to_shutdown;
+    std::vector<ProcessPtr> processes_to_shutdown;
     {
         std::scoped_lock lock(_pools_mutex);
         _shutdown_flag.store(true, std::memory_order_release);
-        pools_to_shutdown.reserve(_process_pools.size());
+        pools_to_shutdown.reserve(_process_pools.size() + _dropped_pools.size());
         for (auto& [function_id, function_pool] : _process_pools) {
             pools_to_shutdown.emplace_back(std::move(function_pool));
         }
         _process_pools.clear();
-    }
+        for (const auto& weak_pool : _dropped_pools) {
+            if (auto pool = weak_pool.lock()) {
+                pools_to_shutdown.emplace_back(std::move(pool));
+            }
+        }
+        _dropped_pools.clear();
+        _normal_idle_list.clear();
+        _resident_idle_list.clear();
+        _idle_map.clear();
 
-    std::vector<ProcessPtr> retained_processes;
-    for (const auto& function_pool : pools_to_shutdown) {
-        const size_t freed = function_pool->stop(
-                &retained_processes,
-                [idle_queue = _idle_pool_queue, id = function_pool->function_id]() {
-                    idle_queue->remove(id);
-                });
-        if (freed > 0) {
-            _reserved_processes->fetch_sub(freed, std::memory_order_acq_rel);
+        for (const auto& function_pool : pools_to_shutdown) {
+            const size_t freed = function_pool->stop(&processes_to_shutdown, /*force_detach=*/true);
+            DCHECK_GE(_used_processes, freed);
+            _used_processes -= freed;
         }
     }
 
@@ -872,9 +852,7 @@ void PythonServerManager::shutdown() {
         health_check_thread->join();
     }
 
-    // Include processes retained by clients after DROP; shut down outside all pool locks.
-    auto processes_to_shutdown = _process_registry->snapshot();
-    retained_processes.clear();
+    // Shut down processes outside all pool locks.
     for (const auto& process : processes_to_shutdown) {
         process->shutdown();
     }
@@ -919,19 +897,17 @@ Status PythonServerManager::_read_process_memory(pid_t pid, size_t* rss_bytes) {
 void PythonServerManager::_refresh_memory_stats() {
     int64_t total_rss = 0;
 
-    // DROP removes scheduling pools immediately, but active clients can retain their processes.
-    for (const auto& process : _process_registry->snapshot()) {
-        if (!process->is_alive()) {
-            continue;
-        }
-
-        size_t rss_bytes = 0;
-        Status s = _read_process_memory(process->get_child_pid(), &rss_bytes);
-        if (s.ok()) {
-            total_rss += rss_bytes;
-        } else [[unlikely]] {
-            LOG(WARNING) << "Failed to read memory info for Python process (pid="
-                         << process->get_child_pid() << "): " << s.to_string();
+    // DROP keeps active pools in _dropped_pools until their last client releases them.
+    for (const auto& pool : _snapshot_process_pools(/*include_dropped=*/true)) {
+        for (pid_t pid : pool->snapshot_alive_pids()) {
+            size_t rss_bytes = 0;
+            Status s = _read_process_memory(pid, &rss_bytes);
+            if (s.ok()) {
+                total_rss += rss_bytes;
+            } else [[unlikely]] {
+                LOG(WARNING) << "Failed to read memory info for Python process (pid=" << pid
+                             << "): " << s.to_string();
+            }
         }
     }
     _mem_tracker.set_consumption(total_rss);
@@ -947,6 +923,7 @@ void PythonServerManager::_refresh_memory_stats() {
 void PythonServerManager::drop_function(int64_t function_id) {
     std::shared_ptr<PythonFunctionRuntime> pool;
     std::vector<ProcessPtr> processes;
+    size_t freed = 0;
     {
         std::scoped_lock map_lock(_pools_mutex);
         auto iter = _process_pools.find(function_id);
@@ -954,15 +931,18 @@ void PythonServerManager::drop_function(int64_t function_id) {
             return;
         }
         pool = std::move(iter->second);
-        // Stop init/repair -> detach processes -> erase pool -> unlock -> release references.
-        const size_t freed = pool->stop(&processes, [idle_queue = _idle_pool_queue, function_id]() {
-            idle_queue->remove(function_id);
-        });
-        if (freed > 0) {
-            _reserved_processes->fetch_sub(freed, std::memory_order_acq_rel);
-        }
         _process_pools.erase(iter);
+        _remove_idle_locked(function_id);
+        bool has_retained_processes = false;
+        freed = pool->stop(&processes, /*force_detach=*/false, &has_retained_processes);
+        if (has_retained_processes) {
+            _dropped_pools.emplace_back(pool);
+        }
     }
+    for (const auto& process : processes) {
+        process->shutdown();
+    }
+    _release_process_slots(freed);
 }
 
 // Explicit template instantiation for UDF, UDAF and UDTF clients

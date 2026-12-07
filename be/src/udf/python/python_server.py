@@ -1671,33 +1671,6 @@ class FlightServer(flight.FlightServerBase):
             # cannot pop the key between lookup and return.
             return manager
 
-    def _clear_udaf_state_cache_by_function_id(self, function_id: int) -> int:
-        """
-        Clear UDAF managers for a dropped function id.
-
-        DROP FUNCTION cache cleanup is asynchronous. The runtime key still includes
-        function_id for correctness, while this action detaches dropped functions
-        from the manager registry so new exchanges cannot reuse the old UDAF class.
-        """
-        prefix = f"{function_id}:"
-        cleared = 0
-
-        with self.udaf_managers_lock:
-            keys_to_remove = [
-                key for key in self.udaf_state_managers if key.startswith(prefix)
-            ]
-            for key in keys_to_remove:
-                # Do not clear manager.states here. An already-started Flight
-                # exchange may still hold this manager and continue with later
-                # SERIALIZE/FINALIZE/DESTROY calls for its place_ids.
-                self.udaf_state_managers.pop(key, None)
-                cleared += 1
-
-        if cleared:
-            gc.collect()
-
-        return cleared
-
     @staticmethod
     def parse_python_udf_meta(
         descriptor: flight.FlightDescriptor,
@@ -2628,49 +2601,6 @@ class FlightServer(flight.FlightServerBase):
             self._handle_exchange_udtf(python_udf_meta, reader, writer)
         else:
             raise ValueError(f"Unsupported client type: {python_udf_meta.client_type}")
-
-    def do_action(
-        self,
-        context: flight.ServerCallContext,
-        action: flight.Action,
-    ):
-        """
-        Handle Flight actions for cache management.
-
-        Supported actions:
-        - "clear_udaf_state_cache": Clear UDAF runtime state for a dropped function id
-          Body: JSON with "function_id" field
-        """
-        action_type = action.type
-
-        if action_type == "clear_udaf_state_cache":
-            yield from self._handle_clear_udaf_state_cache(action.body.to_pybytes())
-        else:
-            raise flight.FlightUnavailableError(f"Unknown action: {action_type}")
-
-    def _handle_clear_udaf_state_cache(self, body: bytes):
-        """
-        Clear cached UDAF state managers for a dropped function id.
-        """
-        try:
-            params = json.loads(body.decode("utf-8"))
-            function_id = int(params["function_id"])
-
-            cleared_managers = self._clear_udaf_state_cache_by_function_id(function_id)
-
-            result = {
-                "success": True,
-                "cleared_managers": cleared_managers,
-                "function_id": function_id,
-            }
-            yield flight.Result(json.dumps(result).encode("utf-8"))
-
-        except Exception as e:
-            logging.error("clear_udaf_state_cache failed: %s", e)
-            yield flight.Result(json.dumps({
-                "success": False,
-                "error": str(e)
-            }).encode("utf-8"))
 
 class UDAFOperationType(Enum):
     """Enum representing UDAF operation types."""
