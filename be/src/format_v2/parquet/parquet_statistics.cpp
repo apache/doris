@@ -113,19 +113,6 @@ tparquet::Statistics sanitize_native_footer_statistics(const ParquetTypeDescript
         sanitized.min.clear();
         sanitized.max.clear();
     }
-    const auto has_bounds = [](const tparquet::Statistics& value) {
-        return (value.__isset.min_value && !value.min_value.empty()) ||
-               (value.__isset.max_value && !value.max_value.empty()) ||
-               (value.__isset.min && !value.min.empty()) ||
-               (value.__isset.max && !value.max.empty());
-    };
-    // Dropping a partial/unordered DATE bound must not turn contradictory metadata into
-    // an all-NULL proof. For example, null_count=1 plus only min=-719469 still needs decoding.
-    if (type_descriptor.doris_type != nullptr &&
-        remove_nullable(type_descriptor.doris_type)->get_primitive_type() == TYPE_DATEV2 &&
-        has_bounds(statistics) && !has_bounds(sanitized)) {
-        sanitized.__isset.null_count = false;
-    }
     return sanitized;
 }
 
@@ -1089,15 +1076,6 @@ ParquetColumnStatistics ParquetStatisticsUtils::TransformColumnStatistics(
                                            ? &statistics->max_value
                                            : (statistics->__isset.max ? &statistics->max : nullptr);
 
-    if (!has_not_null && remove_nullable(column_schema.type)->get_primitive_type() == TYPE_DATEV2 &&
-        ((statistics->__isset.min && !statistics->min.empty()) ||
-         (statistics->__isset.max && !statistics->max.empty()) ||
-         (statistics->__isset.min_value && !statistics->min_value.empty()) ||
-         (statistics->__isset.max_value && !statistics->max_value.empty()))) {
-        // Even one bound contradicts an all-NULL footer. Preserve that evidence before
-        // the page adapter selects modern bounds or drops an incomplete min/max pair.
-        return result;
-    }
     tparquet::ColumnIndex index;
     index.__set_null_pages({!has_not_null});
     index.__set_null_counts({null_count});
@@ -1986,21 +1964,6 @@ bool set_native_page_boolean_min_max(const tparquet::ColumnIndex& column_index,
     return true;
 }
 
-bool date_all_null_page_is_contradictory(const tparquet::ColumnIndex& column_index,
-                                         const ParquetColumnSchema& column_schema, size_t page_idx,
-                                         int64_t page_rows) {
-    if (remove_nullable(column_schema.type)->get_primitive_type() != TYPE_DATEV2) {
-        return false;
-    }
-    // An all-NULL DATE proof cannot also carry non-null bounds, nor can a required
-    // leaf contain NULLs. Otherwise COUNT or IS NOT NULL can skip an invalid payload.
-    const bool has_bounds = (page_idx < column_index.min_values.size() &&
-                             !column_index.min_values[page_idx].empty()) ||
-                            (page_idx < column_index.max_values.size() &&
-                             !column_index.max_values[page_idx].empty());
-    return has_bounds || (page_rows > 0 && column_schema.max_definition_level == 0);
-}
-
 bool build_native_page_statistics(const tparquet::ColumnIndex& column_index,
                                   const ParquetColumnSchema& column_schema, size_t page_idx,
                                   int64_t page_rows, ParquetColumnStatistics* page_statistics,
@@ -2017,10 +1980,6 @@ bool build_native_page_statistics(const tparquet::ColumnIndex& column_index,
                                                  all_null != (null_count == page_rows)))) {
         // The caller supplies the exact flat page or row-group span. Contradictory optional null
         // metadata must disable pruning instead of turning a partial span into an all-null proof.
-        return false;
-    }
-    if (all_null &&
-        date_all_null_page_is_contradictory(column_index, column_schema, page_idx, page_rows)) {
         return false;
     }
     page_statistics->has_null_count = null_count_trusted;

@@ -497,10 +497,6 @@ Status RemoteDorisFileReader::_materialize_arrow_column(const arrow::RecordBatch
                 block_position.value(), file_block->columns());
     }
     const auto column_name = batch.schema()->field(arrow_column_idx)->name();
-    // Old remote producers emit ambiguous year-zero ordinals. Validate provenance before
-    // mutating this output column; file migration cannot repair a live Flight stream.
-    RETURN_IF_ERROR(
-            validate_remote_doris_date_encoding(*batch.column(arrow_column_idx), *batch.schema()));
     auto columns_guard = file_block->mutate_columns_scoped();
     auto& columns = columns_guard.mutable_columns();
     try {

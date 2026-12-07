@@ -263,20 +263,6 @@ public:
         return false;
     }
 
-    bool writeDate(int32_t v) {
-        if ((first_ && stack_.empty()) || (!stack_.empty() && verifyValueState())) {
-            if (!writeFirstHeader()) {
-                return false;
-            }
-            os_->put((JsonbTypeUnder)JsonbType::T_Date);
-            os_->write((char*)&v, sizeof(int32_t));
-            kvState_ = WS_Value;
-            return true;
-        }
-
-        return false;
-    }
-
     bool writeInt64(int64_t v) {
         if ((first_ && stack_.empty()) || (!stack_.empty() && verifyValueState())) {
             if (!writeFirstHeader()) {

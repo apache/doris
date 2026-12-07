@@ -80,7 +80,7 @@ Status build_root_only_batch(const IColumn& column, size_t row_pos, size_t num_r
                     result->insert_default();
                     continue;
                 }
-                variant_to_jsonb(value, writer, {}, true);
+                variant_to_jsonb(value, writer);
                 result->insert_data(writer.getOutput()->getBuffer(), writer.getOutput()->getSize());
             }
         } catch (const Exception& exception) {

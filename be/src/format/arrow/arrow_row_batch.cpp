@@ -54,22 +54,6 @@
 
 namespace doris {
 
-namespace {
-
-std::shared_ptr<arrow::Schema> doris_arrow_schema(
-        std::vector<std::shared_ptr<arrow::Field>> fields) {
-    const bool has_dates = std::ranges::any_of(
-            fields, [](const auto& field) { return arrow_type_contains_date(*field->type()); });
-    // Legacy Flight strips field metadata; keep DATE provenance on the enclosing schema
-    // so upgraded Remote Doris consumers can distinguish live year-zero encodings.
-    auto metadata = has_dates ? arrow::key_value_metadata({ARROW_DORIS_DATE_ENCODING_KEY},
-                                                          {ARROW_DORIS_DATE_ENCODING})
-                              : nullptr;
-    return arrow::schema(std::move(fields), std::move(metadata));
-}
-
-} // namespace
-
 Status register_arrow_variant_extension() {
     // Remote Flight readers must restore the extension before decoding the result schema.
     static const auto status = [] {
@@ -263,7 +247,7 @@ Status DorisArrowSchemaConvertor::get_arrow_schema_from_block(
                                 type_and_name.type->get_primitive_type());
         fields.push_back(field);
     }
-    *result = doris_arrow_schema(std::move(fields));
+    *result = arrow::schema(std::move(fields));
     return Status::OK();
 }
 
@@ -367,7 +351,7 @@ Status DorisArrowSchemaConvertor::get_arrow_schema_from_expr_ctxs(
                                 root_expr->data_type()->get_primitive_type());
         fields.push_back(std::move(field));
     }
-    *result = doris_arrow_schema(std::move(fields));
+    *result = arrow::schema(std::move(fields));
     return Status::OK();
 }
 

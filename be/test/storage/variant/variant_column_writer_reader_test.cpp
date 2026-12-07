@@ -49,7 +49,6 @@
 #include "core/value/jsonb_value.h"
 #include "core/value/uuid_value.h"
 #include "core/value/variant/variant_assembler.h"
-#include "core/value/variant/variant_assembler_internal.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "exec/common/variant_util.h"
@@ -1863,8 +1862,7 @@ protected:
 
     Status read_variant_path_rows(const SegmentFooterPB& footer, const std::string& file_path,
                                   std::string_view relative_path, FieldType field_type,
-                                  std::vector<std::string>* out_rows,
-                                  ColumnPtr* retained_values = nullptr) {
+                                  std::vector<std::string>* out_rows) {
         io::FileReaderSPtr file_reader;
         RETURN_IF_ERROR(io::global_local_filesystem()->open_file(file_path, &file_reader));
 
@@ -1908,10 +1906,6 @@ protected:
         out_rows->reserve(nrows);
         for (size_t i = 0; i < nrows; ++i) {
             out_rows->push_back(data_type->to_string(*dst, i));
-        }
-        // Retain projected bytes so tests can distinguish a tagged DATE from a JSONB string.
-        if (retained_values != nullptr) {
-            *retained_values = std::move(dst);
         }
         return Status::OK();
     }
@@ -2172,8 +2166,7 @@ protected:
     }
 
     Status read_variant_root_rows(const SegmentFooterPB& footer, const std::string& file_path,
-                                  std::vector<std::optional<std::string>>* out_rows,
-                                  ColumnPtr* retained_values = nullptr) {
+                                  std::vector<std::optional<std::string>>* out_rows) {
         DCHECK(out_rows != nullptr);
         io::FileReaderSPtr file_reader;
         RETURN_IF_ERROR(io::global_local_filesystem()->open_file(file_path, &file_reader));
@@ -2216,10 +2209,6 @@ protected:
             } else {
                 out_rows->emplace_back(variant_json_at(*data, row));
             }
-        }
-        // JSON text cannot distinguish a persisted DATE tag from an accidentally stored string.
-        if (retained_values != nullptr) {
-            *retained_values = std::move(result);
         }
         return Status::OK();
     }
@@ -2436,226 +2425,6 @@ TEST_F(VariantColumnWriterReaderTest, UntypedUuidPathRoundTrip) {
     EXPECT_EQ(actual, (std::vector<std::optional<std::string>> {
                               R"({"u":"00112233-4455-6677-8899-aabbccddeeff"})", "{}",
                               R"({"u":"00112233-4455-6677-8899-aabbccddeeff"})"}));
-}
-
-void expect_nested_date_storage_values(const IColumn& column, const std::vector<int32_t>& days) {
-    const auto& values = assert_cast<const ColumnVariantV2&>(*remove_nullable(column.get_ptr()));
-    ASSERT_EQ(values.size(), days.size());
-    for (size_t row = 0; row < days.size(); ++row) {
-        SCOPED_TRACE(row);
-        VariantRef profile;
-        VariantRef date;
-        ASSERT_TRUE(values.get_value_ref(row).object_find(StringRef("profile"), &profile));
-        ASSERT_TRUE(profile.object_find(StringRef("d"), &date));
-        ASSERT_EQ(date.basic_type(), VariantBasicType::PRIMITIVE);
-        ASSERT_EQ(date.primitive_id(), VariantPrimitiveId::DATE);
-        EXPECT_EQ(date.get_date(), days[row]);
-    }
-}
-
-TEST_F(VariantColumnWriterReaderTest, NestedYearZeroDateTagSurvivesNativeStorage) {
-    init_variant_tablet(10101, 2);
-    const std::vector<int32_t> days {-719528, -719470, -719468, 0, 2932896};
-    VariantBatchBuilder builder;
-    for (const auto day : days) {
-        auto row = builder.begin_row();
-        auto object = row.start_object();
-        object.add_key(StringRef("profile"));
-        auto profile = row.start_object();
-        profile.add_key(StringRef("d"));
-        row.add_date(day);
-        profile.finish();
-        object.finish();
-        row.finish();
-    }
-    auto source = ColumnVariantV2::create();
-    source->insert_encoded_batch(builder.finish_batch());
-    ASSERT_FALSE(source->is_typed());
-    SegmentFooterPB footer;
-    std::string file_path;
-    ASSERT_TRUE(write_variant_segment(source->get_ptr(),
-                                      std::make_shared<DataTypeVariantV2>(2, false), "nested_date",
-                                      &footer, &file_path, 1)
-                        .ok());
-    const auto* meta = find_footer_column_meta_by_relative_path(footer, "profile.d");
-    ASSERT_NE(meta, nullptr);
-    EXPECT_EQ(meta->type(), static_cast<int>(FieldType::OLAP_FIELD_TYPE_DATEV2));
-    std::vector<std::optional<std::string>> json;
-    ColumnPtr stored;
-    ASSERT_TRUE(read_variant_root_rows(footer, file_path, &json, &stored).ok());
-    ASSERT_NO_FATAL_FAILURE(expect_nested_date_storage_values(*stored, days));
-}
-
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): GoogleTest assertions inflate the matrix.
-TEST_F(VariantColumnWriterReaderTest, MixedGregorianLeapDayDateTagsSurviveNativeStorage) {
-    struct Layout {
-        int max_paths;
-        bool doc_mode;
-    };
-    const std::array<Layout, 3> layouts {{{2, false}, {0, false}, {0, true}}};
-    for (size_t layout = 0; layout < layouts.size(); ++layout) {
-        SCOPED_TRACE(layout);
-        TabletSchemaPB schema_pb;
-        schema_pb.set_keys_type(KeysType::DUP_KEYS);
-        construct_column(schema_pb.add_column(), 1, "VARIANT", "v", layouts[layout].max_paths,
-                         false, false, 0, layouts[layout].doc_mode);
-        // V1 interprets a zero path budget as unlimited; V2 actually exercises sparse/doc storage.
-        schema_pb.mutable_column(0)->set_variant_serialize_type(
-                VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
-        _tablet_schema = std::make_shared<TabletSchema>();
-        _tablet_schema->init_from_pb(schema_pb);
-        init_tablet_from_current_schema(10102 + layout);
-        // A JSON comparison cannot distinguish DATE from STRING; inspect the encoded tags after I/O.
-        for (const bool leap_day_first : {false, true}) {
-            for (const size_t first_batch_rows : {size_t {0}, size_t {1}}) {
-                const std::vector<int32_t> days = leap_day_first
-                                                          ? std::vector<int32_t> {-719469, -719470}
-                                                          : std::vector<int32_t> {-719470, -719469};
-                SCOPED_TRACE(leap_day_first);
-                SCOPED_TRACE(first_batch_rows);
-                VariantBatchBuilder builder;
-                for (const auto day : days) {
-                    auto row = builder.begin_row();
-                    auto object = row.start_object();
-                    object.add_key(StringRef("profile"));
-                    auto profile = row.start_object();
-                    profile.add_key(StringRef("d"));
-                    row.add_date(day);
-                    profile.finish();
-                    object.finish();
-                    row.finish();
-                }
-                auto source = ColumnVariantV2::create();
-                source->insert_encoded_batch(builder.finish_batch());
-                SegmentFooterPB footer;
-                std::string file_path;
-                ASSERT_TRUE(write_variant_segment(
-                                    source->get_ptr(),
-                                    std::make_shared<DataTypeVariantV2>(layouts[layout].max_paths,
-                                                                        layouts[layout].doc_mode),
-                                    "mixed_nested_date", &footer, &file_path, first_batch_rows)
-                                    .ok());
-                const auto* meta = find_footer_column_meta_by_relative_path(footer, "profile.d");
-                ASSERT_EQ(meta != nullptr, layouts[layout].max_paths > 0);
-                std::vector<std::optional<std::string>> json;
-                ColumnPtr stored;
-                ASSERT_TRUE(read_variant_root_rows(footer, file_path, &json, &stored).ok());
-                ASSERT_NO_FATAL_FAILURE(expect_nested_date_storage_values(*stored, days));
-                // V2 forbids direct dynamic-subcolumn reads with a zero path budget; those
-                // sparse/doc layouts are validated through root reconstruction above.
-                if (meta != nullptr) {
-                    std::vector<std::string> projected_json;
-                    ColumnPtr projected;
-                    ASSERT_TRUE(read_variant_path_rows(footer, file_path, "profile.d",
-                                                       FieldType::OLAP_FIELD_TYPE_JSONB,
-                                                       &projected_json, &projected)
-                                        .ok());
-                    const auto& values =
-                            assert_cast<const ColumnString&>(*remove_nullable(projected));
-                    ASSERT_EQ(values.size(), days.size());
-                    for (size_t index = 0; index < days.size(); ++index) {
-                        const auto bytes = values.get_data_at(index);
-                        const JsonbValue* value =
-                                JsonbDocument::createValue(bytes.data, bytes.size);
-                        ASSERT_NE(value, nullptr);
-                        ASSERT_TRUE(value->isDate());
-                        EXPECT_EQ(value->unpack<JsonbInt32Val>()->val(), days[index]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-TEST_F(VariantColumnWriterReaderTest, GregorianDateRootAndArraySurviveNativeStorage) {
-    init_variant_tablet(10105, 2);
-    VariantBatchBuilder builder;
-    auto scalar = builder.begin_row();
-    scalar.add_date(-719469);
-    scalar.finish();
-    auto row = builder.begin_row();
-    auto array = row.start_array();
-    row.add_date(-719470);
-    row.add_date(-719469);
-    array.finish();
-    row.finish();
-    auto source = ColumnVariantV2::create();
-    source->insert_encoded_batch(builder.finish_batch());
-    SegmentFooterPB footer;
-    std::string file_path;
-    ASSERT_TRUE(write_variant_segment(source->get_ptr(),
-                                      std::make_shared<DataTypeVariantV2>(2, false), "date_roots",
-                                      &footer, &file_path, 1)
-                        .ok());
-    std::vector<std::optional<std::string>> json;
-    ColumnPtr stored;
-    ASSERT_TRUE(read_variant_root_rows(footer, file_path, &json, &stored).ok());
-    const auto& values = assert_cast<const ColumnVariantV2&>(*remove_nullable(stored));
-    const auto date = values.get_value_ref(0);
-    ASSERT_EQ(date.primitive_id(), VariantPrimitiveId::DATE);
-    EXPECT_EQ(date.get_date(), -719469);
-    const auto dates = values.get_value_ref(1);
-    ASSERT_EQ(dates.basic_type(), VariantBasicType::ARRAY);
-    ASSERT_EQ(dates.array_at(0).primitive_id(), VariantPrimitiveId::DATE);
-    EXPECT_EQ(dates.array_at(0).get_date(), -719470);
-    ASSERT_EQ(dates.array_at(1).primitive_id(), VariantPrimitiveId::DATE);
-    EXPECT_EQ(dates.array_at(1).get_date(), -719469);
-}
-
-TEST(VariantPathBuilderTest, GregorianOnlyLeapDayRemainsAnEncodedFallback) {
-    VariantBatchBuilder values;
-    auto row = values.begin_row();
-    row.add_date(-719469);
-    row.finish();
-    const auto batch = values.finish_batch();
-    segment_v2::VariantPathBuilder path(PathInData("d"));
-    ASSERT_TRUE(path.append(batch.value_at(0), 0).ok());
-    EXPECT_EQ(remove_nullable(path.type())->get_primitive_type(), TYPE_JSONB);
-    const auto& nullable = assert_cast<const ColumnNullable&>(*path.column());
-    const StringRef encoded =
-            assert_cast<const ColumnString&>(nullable.get_nested_column()).get_data_at(0);
-    const JsonbValue* value = JsonbDocument::createValue(encoded.data, encoded.size);
-    ASSERT_NE(value, nullptr);
-    ASSERT_TRUE(value->isDate());
-    EXPECT_EQ(value->unpack<JsonbInt32Val>()->val(), -719469);
-}
-
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): GoogleTest assertions inflate the matrix.
-TEST(VariantPathBuilderTest, MixedDateArrayPromotionPreservesTags) {
-    for (const bool leap_day_first : {false, true}) {
-        const std::array<int32_t, 2> days = leap_day_first
-                                                    ? std::array<int32_t, 2> {-719469, -719470}
-                                                    : std::array<int32_t, 2> {-719470, -719469};
-        VariantBatchBuilder builder;
-        for (const auto day : days) {
-            auto row = builder.begin_row();
-            auto array = row.start_array();
-            row.add_date(day);
-            row.add_null();
-            array.finish();
-            row.finish();
-        }
-        const auto batch = builder.finish_batch();
-        segment_v2::VariantPathBuilder path(PathInData("dates"));
-        ASSERT_TRUE(path.append(batch.value_at(0), 0).ok());
-        ASSERT_TRUE(path.append(batch.value_at(1), 1).ok());
-        // Either Array<JSONB> or a whole JSONB array is a valid fallback layout. Reconstruct
-        // values through the native assembler, then check identity independently of that layout.
-        using namespace segment_v2::variant_v2::variant_assembler_detail;
-        const auto prepared =
-                prepare_materialized_column(path.type(), path.column().get(), days.size());
-        for (size_t index = 0; index < days.size(); ++index) {
-            VariantBatchBuilder restored;
-            auto output = restored.begin_row();
-            ASSERT_TRUE(append_materialized_value(prepared, index, output, 0).ok());
-            output.finish();
-            const auto encoded = restored.finish_batch();
-            const auto value = encoded.value_at(0);
-            ASSERT_EQ(value.basic_type(), VariantBasicType::ARRAY);
-            ASSERT_EQ(value.array_at(0).primitive_id(), VariantPrimitiveId::DATE);
-            EXPECT_EQ(value.array_at(0).get_date(), days[index]);
-        }
-    }
 }
 
 TEST_P(VariantWriterCompatibilityTest, materialized_array_preserves_middle_row_gap) {

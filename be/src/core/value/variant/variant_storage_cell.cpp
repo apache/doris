@@ -168,8 +168,7 @@ Status validate_scalar_cell(BinaryCellCursor& cursor, FieldType field_type, uint
 
 template <typename DateValue>
 int32_t storage_date_days(DateValue value, std::string_view description) {
-    // Mixed legacy-cell batches bypass typed emission but must use the same DATE calendar.
-    return variant_date_epoch_days(value, 0, description);
+    return variant_days_since_epoch(value, 0, description);
 }
 
 template <typename DateTimeValue>

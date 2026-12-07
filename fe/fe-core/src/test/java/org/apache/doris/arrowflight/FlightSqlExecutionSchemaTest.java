@@ -136,31 +136,6 @@ class FlightSqlExecutionSchemaTest extends TestWithFeService {
     }
 
     @Test
-    void dateEncodingMatchesBackendSchemaIncludingNestedDates() throws Exception {
-        flightContext.setThreadLocalInfo();
-        try {
-            for (String expression : List.of("CAST('0000-01-01' AS DATE)",
-                    "ARRAY(CAST('0000-02-28' AS DATE))", "STRUCT(CAST('0000-03-01' AS DATE))",
-                    "MAP(1, CAST('1970-01-01' AS DATE))")) {
-                Schema prepared = FlightSqlQuerySchema.analyze(flightContext, "SELECT " + expression + " AS value");
-                Schema actual = new Schema(prepared.getFields(),
-                        Collections.singletonMap("doris.date.encoding", "proleptic-gregorian-v1"));
-                Assertions.assertEquals(actual.getCustomMetadata(), prepared.getCustomMetadata(), expression);
-                Assertions.assertTrue(FlightSqlQuerySchema.matchesExecutionSchema(prepared, actual,
-                        Collections.singletonList("value")), expression);
-                Schema unknown = new Schema(prepared.getFields(),
-                        Collections.singletonMap("doris.date.encoding", "unknown"));
-                Assertions.assertFalse(FlightSqlQuerySchema.matchesExecutionSchema(prepared, unknown,
-                        Collections.singletonList("value")));
-            }
-            Schema strings = FlightSqlQuerySchema.analyze(flightContext, "SELECT 'text' AS value");
-            Assertions.assertTrue(strings.getCustomMetadata().isEmpty());
-        } finally {
-            connectContext.setThreadLocalInfo();
-        }
-    }
-
-    @Test
     void sameArityRenameIsRejectedDespiteIdenticalWireTypes() {
         Schema schema = schema(Field.nullable("old_name", new ArrowType.Utf8()));
         Assertions.assertFalse(FlightSqlQuerySchema.matchesExecutionSchema(schema, schema,

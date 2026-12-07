@@ -2827,37 +2827,6 @@ TEST(NativeParquetStatisticsTest, DateInteriorLeapDayInvalidatesPhysicalNullStat
     }
 }
 
-TEST(NativeParquetStatisticsTest, DateAllNullProofRequiresConsistentBoundsAndNullability) {
-    format::parquet::ParquetColumnSchema schema;
-    schema.type = make_nullable(std::make_shared<DataTypeDateV2>());
-    schema.type_descriptor.doris_type = schema.type;
-    schema.type_descriptor.physical_type = tparquet::Type::INT32;
-    for (const int16_t definition_level : {int16_t {0}, int16_t {1}}) {
-        schema.max_definition_level = definition_level;
-        for (int bound_kind = 0; bound_kind < 5; ++bound_kind) {
-            tparquet::Statistics stats;
-            stats.__set_null_count(1);
-            const int32_t ordinal = -719469;
-            const std::string bound(reinterpret_cast<const char*>(&ordinal), sizeof(ordinal));
-            if (bound_kind == 1) {
-                stats.__set_min_value(bound);
-                stats.__set_max_value(bound);
-            } else if (bound_kind == 2) {
-                stats.__set_min(bound);
-            } else if (bound_kind == 3) {
-                stats.__set_max_value(bound);
-            } else if (bound_kind == 4) {
-                stats.__set_min_value("");
-                stats.__set_max_value("");
-                stats.__set_max(bound);
-            }
-            const auto decoded = format::parquet::ParquetStatisticsUtils::TransformColumnStatistics(
-                    schema, &stats, 1, nullptr);
-            EXPECT_EQ(definition_level == 1 && bound_kind == 0, decoded.has_null_count);
-        }
-    }
-}
-
 class DateStatisticsPredicate final : public VExpr {
 public:
     explicit DateStatisticsPredicate(bool is_null, int slot = 0)

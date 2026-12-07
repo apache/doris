@@ -195,8 +195,6 @@ enum class JsonbType : char {
     T_Decimal64 = 0x0F,  // DecimalV3 only
     T_Decimal128 = 0x10, // DecimalV3 only
     T_Decimal256 = 0x11, // DecimalV3 only
-    // Raw proleptic-Gregorian epoch days for lossless Variant storage fallback.
-    T_Date = 0x12,
     NUM_TYPES,
 };
 
@@ -237,8 +235,6 @@ inline PrimitiveType get_primitive_type_from_json_type(JsonbType json_type) {
         return TYPE_DECIMAL128I;
     case JsonbType::T_Decimal256:
         return TYPE_DECIMAL256;
-    case JsonbType::T_Date:
-        return TYPE_DATEV2;
     default:
         throw Exception(ErrorCode::INTERNAL_ERROR, "Unsupported JsonbType: {}",
                         static_cast<int>(json_type));
@@ -736,7 +732,6 @@ struct JsonbValue {
     bool isDouble() const { return (type == JsonbType::T_Double); }
     bool isFloat() const { return (type == JsonbType::T_Float); }
     bool isString() const { return (type == JsonbType::T_String); }
-    bool isDate() const { return (type == JsonbType::T_Date); }
     bool isBinary() const { return (type == JsonbType::T_Binary); }
     bool isObject() const { return (type == JsonbType::T_Object); }
     bool isArray() const { return (type == JsonbType::T_Array); }
@@ -775,8 +770,6 @@ struct JsonbValue {
             return "string";
         case JsonbType::T_Binary:
             return "binary";
-        case JsonbType::T_Date:
-            return "date";
         case JsonbType::T_Object:
             return "object";
         case JsonbType::T_Array:
@@ -1384,7 +1377,6 @@ inline unsigned int JsonbValue::numPackedBytes() const {
     case JsonbType::T_Int16: {
         return sizeof(type) + sizeof(int16_t);
     }
-    case JsonbType::T_Date:
     case JsonbType::T_Int32: {
         return sizeof(type) + sizeof(int32_t);
     }
@@ -1431,7 +1423,6 @@ inline unsigned int JsonbValue::numPackedBytes() const {
 
 inline int JsonbValue::numElements() const {
     switch (type) {
-    case JsonbType::T_Date:
     case JsonbType::T_Int8:
     case JsonbType::T_Int16:
     case JsonbType::T_Int32:
@@ -1465,9 +1456,6 @@ inline int JsonbValue::numElements() const {
 
 inline bool JsonbValue::contains(const JsonbValue* rhs) const {
     switch (type) {
-    case JsonbType::T_Date:
-        return rhs->isDate() &&
-               unpack<JsonbInt32Val>()->val() == rhs->unpack<JsonbInt32Val>()->val();
     case JsonbType::T_Int8:
     case JsonbType::T_Int16:
     case JsonbType::T_Int32:

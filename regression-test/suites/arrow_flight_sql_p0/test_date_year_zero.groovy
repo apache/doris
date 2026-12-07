@@ -54,12 +54,10 @@ suite("test_date_year_zero", "arrow_flight_sql") {
     """
 
     // Read through the driver's own rendering rather than getObject(), for the same reason.
-    def fetchStrings = { java.sql.Connection conn, String stmtSql, boolean prepared = true ->
+    def fetchStrings = { java.sql.Connection conn, String stmtSql ->
         def rows = []
-        def statement = prepared ? conn.prepareStatement(stmtSql) : conn.createStatement()
-        statement.withCloseable { st ->
-            def result = prepared ? st.executeQuery() : st.executeQuery(stmtSql)
-            result.withCloseable { rs ->
+        conn.prepareStatement(stmtSql).withCloseable { st ->
+            st.executeQuery().withCloseable { rs ->
                 def columnCount = rs.metaData.columnCount
                 while (rs.next()) {
                     def row = []
@@ -81,16 +79,6 @@ suite("test_date_year_zero", "arrow_flight_sql") {
     // Before the fix, Arrow reported 0000-01-02 for row 1 and 0000-02-29 for row 2.
     assertEquals(viaMysql, viaFlight,
                  "the Arrow and MySQL protocols disagree on the DATE values")
-
-    // Unprepared parallel results must advertise the schema selected on each result BE.
-    // Prepared queries analyze their schema earlier and exercise a different discovery path.
-    def parallelQuery = "SELECT /*+ SET_VAR(enable_parallel_result_sink=true) */ id, d, d_null " +
-                        "FROM test_date_year_zero"
-    def parallelViaFlight = fetchStrings(context.getArrowFlightSqlConnection(),
-                                         "USE ${context.dbName};" + parallelQuery, false)
-    parallelViaFlight.sort { left, right -> left[0].toInteger() <=> right[0].toInteger() }
-    assertEquals(viaMysql, parallelViaFlight,
-                 "unprepared parallel Arrow results disagree with the MySQL DATE values")
 
     // ARRAY<DATE> has no encoding of its own, it delegates each element to the DATE SerDe. The
     // Arrow Flight JDBC driver renders a list<date32> as its raw day counts rather than as dates,

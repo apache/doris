@@ -247,7 +247,7 @@ struct VariantShredder::Impl {
             append_default_root();
             return Status::OK();
         }
-        variant_to_jsonb(value, root_writer, {}, true);
+        variant_to_jsonb(value, root_writer);
         root_values->insert_data(root_writer.getOutput()->getBuffer(),
                                  root_writer.getOutput()->getSize());
         return Status::OK();

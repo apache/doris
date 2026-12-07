@@ -53,7 +53,6 @@
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
-#include "core/value/variant/variant_assembler_internal.h"
 #include "core/value/vdatetime_value.h"
 #include "exec/common/variant_util.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
@@ -123,21 +122,11 @@ const DataTypePtr& nothing_type() {
     return type;
 }
 
-// DATEV2 can be nested inside ARRAY; its existing elements must not become strings when
-// a Gregorian-only date forces that array into JSONB fallback.
-bool contains_date(const DataTypePtr& candidate) {
-    const DataTypePtr base = remove_nullable(candidate);
-    if (const auto* array = typeid_cast<const DataTypeArray*>(base.get())) {
-        return contains_date(array->get_nested_type());
-    }
-    return base->get_primitive_type() == TYPE_DATEV2;
-}
-
 DataTypePtr path_least_common_type(const DataTypePtr& left, const DataTypePtr& right);
 
 bool date_fits_doris_range(int32_t days) {
-    // A year-zero DATE stays typed; only the Gregorian-only 0000-02-29 has no DATEV2 value.
-    return epoch_days_to_daynr(days) != 0;
+    const cctz::civil_day civil = cctz::civil_day(1970, 1, 1) + days;
+    return civil.year() >= 1 && civil.year() <= 9999;
 }
 
 std::pair<int64_t, uint32_t> split_epoch_micros(int64_t micros) {
@@ -400,15 +389,8 @@ DataTypePtr path_least_common_type(const DataTypePtr& left, const DataTypePtr& r
         if (array_dimensions(left) != array_dimensions(right)) {
             return jsonb_type();
         }
-        const DataTypePtr common_element = path_least_common_type(left_array->get_nested_type(),
-                                                                  right_array->get_nested_type());
-        // Promoting Array<DATEV2> to Array<JSONB> uses the ordinary, stringifying CAST.
-        // Keep the whole array in the lossless fallback when a DATE element requires JSONB.
-        if (common_element->get_primitive_type() == TYPE_JSONB &&
-            (contains_date(left) || contains_date(right))) {
-            return jsonb_type();
-        }
-        return std::make_shared<DataTypeArray>(common_element);
+        return std::make_shared<DataTypeArray>(path_least_common_type(
+                left_array->get_nested_type(), right_array->get_nested_type()));
     }
     const PrimitiveType left_primitive = left->get_primitive_type();
     const PrimitiveType right_primitive = right->get_primitive_type();
@@ -604,7 +586,7 @@ void write_path_jsonb(VariantRef value, JsonbWriter* writer) {
     case ValueKind::UUID:
     case ValueKind::JSONB_REF: {
         JsonbWriter nested;
-        variant_to_jsonb(value, nested, {}, true);
+        variant_to_jsonb(value, nested);
         const JsonbValue* nested_value = JsonbDocument::createValue(nested.getOutput()->getBuffer(),
                                                                     nested.getOutput()->getSize());
         require_jsonb_write(writer->writeValue(nested_value), "Variant subtree");
@@ -628,7 +610,7 @@ void append_jsonb(VariantRef value, ColumnString* column) {
         // For a complete subtree the canonical converter can write directly into the output
         // document. ARRAY uses write_path_jsonb() because the legacy path-builder fallback
         // intentionally normalizes integer/decimal children before writing them.
-        variant_to_jsonb(value, writer, {}, true);
+        variant_to_jsonb(value, writer);
         break;
     case ValueKind::INT64:
     case ValueKind::LARGEINT:
@@ -724,13 +706,15 @@ void append_date(VariantRef value, IColumn* target) {
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Cannot append Variant value to DATEV2 path builder");
     }
-    const auto daynr = epoch_days_to_daynr(value.get_date());
-    DateV2Value<DateV2ValueType> converted;
-    // Inference and append must agree, including January/February of year zero.
-    if (daynr == 0 || !converted.get_date_from_daynr(static_cast<uint64_t>(daynr))) {
+    const cctz::civil_day civil = cctz::civil_day(1970, 1, 1) + value.get_date();
+    if (civil.year() < 1 || civil.year() > 9999) {
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Variant date is outside the Doris DATEV2 range");
     }
+    DateV2Value<DateV2ValueType> converted;
+    converted.unchecked_set_time(static_cast<uint16_t>(civil.year()),
+                                 static_cast<uint8_t>(civil.month()),
+                                 static_cast<uint8_t>(civil.day()), 0, 0, 0);
     assert_cast<ColumnDateV2&>(*target).insert_value(converted);
 }
 
@@ -1108,27 +1092,6 @@ struct VariantPathBuilder::Impl {
     }
 
     Status cast_to_type(const DataTypePtr& target, ColumnPtr* promoted) const {
-        // A leap day arriving after DATEV2 values promotes the whole path. Ordinary CAST writes
-        // dates as JSONB strings, so reconstruct the typed DATEs before this storage-only cast.
-        if (target->get_primitive_type() == TYPE_JSONB && contains_date(type)) {
-            using namespace variant_v2::variant_assembler_detail;
-            const auto prepared =
-                    prepare_materialized_column(nullable_type, column.get(), column->size());
-            auto values = make_nullable(jsonb_type())->create_column();
-            auto& nullable = assert_cast<ColumnNullable&>(*values);
-            auto& data = assert_cast<ColumnString&>(nullable.get_nested_column());
-            for (size_t index = 0; index < column->size(); ++index) {
-                VariantBatchBuilder builder;
-                auto row = builder.begin_row();
-                RETURN_IF_ERROR(append_materialized_value(prepared, index, row, 0));
-                row.finish();
-                const auto batch = builder.finish_batch();
-                append_jsonb(batch.value_at(0), &data);
-                nullable.get_null_map_data().push_back(0);
-            }
-            *promoted = std::move(values);
-            return Status::OK();
-        }
         if (target->get_primitive_type() == TYPE_STRING &&
             type->get_primitive_type() == TYPE_ARRAY) {
             RETURN_IF_ERROR(stringify_complex_column(

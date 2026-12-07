@@ -312,9 +312,6 @@ message PFetchArrowDataResult {
 
 message PFetchArrowFlightSchemaRequest {
     optional PUniqueId finst_id = 1;
-    // FE negotiates before publishing tickets; absence is a read-only local/proxy lookup.
-    // Explicit false finalizes compatibility mode for mixed-version result endpoints.
-    optional bool include_doris_date_encoding = 2;
 };
 
 message PFetchArrowFlightSchemaResult {

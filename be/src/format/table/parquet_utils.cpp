@@ -313,21 +313,6 @@ std::string decode_statistics_value(const FieldSchema* schema_field,
     }
 
     auto logical_data_type = remove_nullable(schema_field->data_type);
-    if (physical_type == tparquet::Type::INT32 &&
-        logical_data_type->get_primitive_type() == TYPE_DATEV2) {
-        // parquet_meta reads external Gregorian ordinals too: -719470 is 0000-02-28,
-        // not the 0000-02-27 produced by the legacy converter's MySQL offset dictionary.
-        if (encoded_value.size() != sizeof(int32_t)) {
-            return bytes_to_hex_string(encoded_value);
-        }
-        const auto daynr = epoch_days_to_daynr(unaligned_load<int32_t>(encoded_value.data()));
-        if (daynr == 0) {
-            return bytes_to_hex_string(encoded_value);
-        }
-        DateV2Value<DateV2ValueType> value;
-        DORIS_CHECK(value.get_date_from_daynr(static_cast<uint64_t>(daynr)));
-        return fmt::format("{:04}-{:02}-{:02}", value.year(), value.month(), value.day());
-    }
     auto converter = parquet::PhysicalToLogicalConverter::get_converter(
             schema_field, logical_data_type, logical_data_type, &ctz);
     if (!converter || !converter->support()) {

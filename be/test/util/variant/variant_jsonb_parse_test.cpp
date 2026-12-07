@@ -36,7 +36,6 @@
 #include "common/exception.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_canonical.h"
-#include "util/jsonb_utils.h"
 #include "util/jsonb_writer.h"
 #include "variant_test_utils.h"
 
@@ -527,44 +526,6 @@ TEST(VariantJsonbTest, // NOLINT(readability-function-cognitive-complexity) --
     EXPECT_EQ(jsonb_blob(array->get(19)), "1969-12-31 23:59:59.999999999");
     EXPECT_EQ(jsonb_blob(array->get(20)), "00010203-0405-0607-0809-0a0b0c0d0e0f");
     EXPECT_EQ(jsonb_blob(array->get(21)), "short");
-}
-
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): GoogleTest assertions inflate this metric.
-TEST(VariantJsonbTest, StorageDateFallbackPreservesTagsAndOrdinaryCastContract) {
-    const std::array<int32_t, 7> days {-719529, -719528, -719470, -719469, -719468, 0, 2932897};
-    const std::array<std::string, 7> expected {
-            "\"-0001-12-31\"", "\"0000-01-01\"", "\"0000-02-28\"",  "\"0000-02-29\"",
-            "\"0000-03-01\"",  "\"1970-01-01\"", "\"+10000-01-01\""};
-    for (size_t index = 0; index < days.size(); ++index) {
-        SCOPED_TRACE(days[index]);
-        VariantBatchBuilder builder;
-        auto row = builder.begin_row();
-        row.add_date(days[index]);
-        row.finish();
-        const auto batch = builder.finish_batch();
-        JsonbWriter writer;
-        variant_to_jsonb(batch.value_at(0), writer, {}, true);
-        const auto stored = jsonb_bytes(writer);
-        const JsonbValue* value = JsonbDocument::createValue(stored.data(), stored.size());
-        ASSERT_NE(value, nullptr);
-        EXPECT_TRUE(value->isDate());
-        EXPECT_EQ(value->numElements(), 1);
-        EXPECT_TRUE(value->contains(value));
-        EXPECT_EQ(JsonbToJson::jsonb_to_json_string(stored.data(), stored.size()), expected[index]);
-        const auto restored = encode_jsonb(stored);
-        EXPECT_EQ(restored.ref().primitive_id(), VariantPrimitiveId::DATE);
-        EXPECT_EQ(restored.ref().get_date(), days[index]);
-        for (size_t length = 1; length < stored.size(); ++length) {
-            expect_jsonb_failure_and_aborted(std::string_view(stored).substr(0, length));
-        }
-        variant_to_jsonb(batch.value_at(0), writer);
-        const auto ordinary = encode_jsonb(jsonb_bytes(writer));
-        EXPECT_EQ(ordinary.ref().basic_type(), VariantBasicType::SHORT_STRING);
-        const JsonbValue* string_value = JsonbDocument::createValue(writer.getOutput()->getBuffer(),
-                                                                    writer.getOutput()->getSize());
-        ASSERT_NE(string_value, nullptr);
-        EXPECT_FALSE(value->contains(string_value));
-    }
 }
 
 TEST(VariantJsonbTest, TimestampFallbackUsesSharedTimezoneContract) {

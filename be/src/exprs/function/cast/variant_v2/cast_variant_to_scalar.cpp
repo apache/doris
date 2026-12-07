@@ -164,13 +164,15 @@ void append_decimal(ScalarGroups& groups, size_t row, VariantDecimal value) {
 }
 
 void append_date(ScalarGroups& groups, size_t row, int32_t days_since_epoch) {
-    // Encoded DATEs include year zero, but Gregorian 0000-02-29 has no DATEV2 representation.
-    const auto daynr = epoch_days_to_daynr(days_since_epoch);
-    DateV2Value<DateV2ValueType> value;
-    if (daynr == 0 || !value.get_date_from_daynr(static_cast<uint64_t>(daynr))) {
+    const cctz::civil_day civil = cctz::civil_day(1970, 1, 1) + days_since_epoch;
+    if (civil.year() < 1 || civil.year() > 9999) {
         append_invalid(groups, row);
         return;
     }
+    DateV2Value<DateV2ValueType> value;
+    value.unchecked_set_time(static_cast<uint16_t>(civil.year()),
+                             static_cast<uint8_t>(civil.month()), static_cast<uint8_t>(civil.day()),
+                             0, 0, 0);
     auto& group =
             initialize_group(groups, DATE_GROUP, [] { return std::make_shared<DataTypeDateV2>(); });
     assert_cast<ColumnDateV2&>(*group.values).insert_value(value);

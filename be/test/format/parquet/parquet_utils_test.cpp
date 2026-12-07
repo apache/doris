@@ -24,7 +24,6 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
-#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_number.h"
 #include "core/types.h"
 
@@ -193,32 +192,6 @@ TEST(ParquetUtilsTest, DecodeStatisticsValue) {
     std::string encoded(sizeof(Int32), '\0');
     memcpy(encoded.data(), &value, sizeof(Int32));
     EXPECT_EQ("12345", decode_statistics_value(&field, tparquet::Type::INT32, encoded, tz));
-}
-
-TEST(ParquetUtilsTest, DateStatisticsUseGregorianCalendarAndRejectInvalidBounds) {
-    FieldSchema field;
-    field.name = "d";
-    field.parquet_schema.__set_type(tparquet::Type::INT32);
-    field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
-    field.parquet_schema.__set_converted_type(tparquet::ConvertedType::DATE);
-    field.data_type = std::make_shared<DataTypeDateV2>();
-    field.physical_type = tparquet::Type::INT32;
-    const auto timezone = cctz::utc_time_zone();
-    for (const auto& [ordinal, expected] :
-         std::vector<std::pair<int32_t, std::string>> {{-719528, "0000-01-01"},
-                                                       {-719470, "0000-02-28"},
-                                                       {-719468, "0000-03-01"},
-                                                       {0, "1970-01-01"},
-                                                       {2932896, "9999-12-31"}}) {
-        const std::string encoded(reinterpret_cast<const char*>(&ordinal), sizeof(ordinal));
-        EXPECT_EQ(expected,
-                  decode_statistics_value(&field, tparquet::Type::INT32, encoded, timezone));
-    }
-    for (const int32_t ordinal : {-719529, -719469, 2932897, INT32_MIN, INT32_MAX}) {
-        const std::string encoded(reinterpret_cast<const char*>(&ordinal), sizeof(ordinal));
-        EXPECT_EQ(bytes_to_hex_string(encoded),
-                  decode_statistics_value(&field, tparquet::Type::INT32, encoded, timezone));
-    }
 }
 
 TEST(ParquetUtilsTest, BuildPathMap) {

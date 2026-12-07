@@ -19,7 +19,6 @@
 """Rewrite confirmed legacy Doris DATE32 files into proleptic Gregorian encoding."""
 
 import argparse
-import base64
 import os
 import tempfile
 from pathlib import Path
@@ -97,100 +96,6 @@ def convert_table(table):
     return pa.Table.from_arrays(columns, schema=table.schema)
 
 
-def _leaves(data_type):
-    if pa.types.is_dictionary(data_type):
-        yield from _leaves(data_type.value_type)
-    elif data_type.num_fields:
-        for index in range(data_type.num_fields):
-            yield from _leaves(data_type.field(index).type)
-    else:
-        yield data_type
-
-
-def _orc_contains(data_type, kind, pyorc):
-    if data_type.kind == kind:
-        return True
-    if data_type.kind == pyorc.TypeKind.STRUCT:
-        children = data_type.fields.values()
-    elif data_type.kind == pyorc.TypeKind.LIST:
-        children = (data_type.type,)
-    elif data_type.kind == pyorc.TypeKind.MAP:
-        children = (data_type.key, data_type.value)
-    elif data_type.kind == pyorc.TypeKind.UNION:
-        children = data_type.cont_types
-    else:
-        return False
-    return any(_orc_contains(child, kind, pyorc) for child in children)
-
-
-def _validate_orc_dates(source, schema, pyorc):
-    columns = [index for index, child in enumerate(schema.fields.values())
-               if _orc_contains(child, pyorc.TypeKind.DATE, pyorc)]
-    if not columns:
-        return
-
-    class CheckedDate(pyorc.converters.ORCConverter):
-        @staticmethod
-        def from_orc(days):
-            if days < -719527 or days > 2932896:
-                raise ValueError(f'DATE value outside the legacy Doris range: {days}')
-            return days
-
-    # Arrow narrows SDK int64 DATEs while reading a stripe: 2**32 becomes valid-looking 0.
-    # Validate visible raw values first, streaming only DATE-bearing top-level columns.
-    with source.open('rb') as stream:
-        reader = pyorc.Reader(stream, column_indices=columns,
-                              converters={pyorc.TypeKind.DATE: CheckedDate})
-        for _ in reader:
-            pass
-
-
-def _open_source(source, file_format):
-    if file_format == 'orc':
-        import pyorc
-        # Arrow exposes physical CHAR as UTF8, then writes STRING. Doris trims only CHAR,
-        # so padded CHAR(4) 'x' would change from length 1 to 4 after that round trip.
-        with source.open('rb') as stream:
-            physical_schema = pyorc.Reader(stream).schema
-        # Doris exports are row STRUCTs; Arrow cannot safely map arbitrary ORC root types.
-        if physical_schema.kind != pyorc.TypeKind.STRUCT:
-            raise ValueError('ORC migration requires a STRUCT root schema')
-        if _orc_contains(physical_schema, pyorc.TypeKind.CHAR, pyorc):
-            raise ValueError('ORC CHAR columns cannot be migrated safely with PyArrow')
-        reader = orc.ORCFile(source)
-        # PyArrow materializes ORC timestamps as int64 nanoseconds: 1600-01-01 already
-        # wraps before convert_table can inspect it. No reader option selects a wider unit.
-        if any(pa.types.is_timestamp(leaf) for field in reader.schema
-               for leaf in _leaves(field.type)):
-            raise ValueError('ORC timestamp columns cannot be migrated safely with PyArrow')
-        _validate_orc_dates(source, physical_schema, pyorc)
-        return reader, reader.schema, False
-
-    # The default INT96 -> nanoseconds conversion wraps valid Doris DATETIME values
-    # outside 1677..2262. Microseconds cover the whole Doris DATE/DATETIME year range.
-    reader = parquet.ParquetFile(source, coerce_int96_timestamp_unit='us')
-    int96 = [i for i in range(len(reader.schema))
-             if reader.schema.column(i).physical_type == 'INT96']
-    if not int96:
-        return reader, reader.schema_arrow, False
-    # INT96 itself carries no precision. Doris exports store the original Arrow schema;
-    # require its microsecond-or-coarser contract instead of truncating nanosecond input.
-    metadata = reader.metadata.metadata or {}
-    if b'ARROW:schema' not in metadata:
-        raise ValueError('INT96 migration requires a stored Arrow timestamp schema')
-    schema = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(metadata[b'ARROW:schema'])))
-    leaves = [leaf for field in schema for leaf in _leaves(field.type)]
-    if len(leaves) != len(reader.schema) or any(
-            not pa.types.is_timestamp(leaves[i]) or leaves[i].unit not in ('s', 'ms', 'us')
-            for i in int96):
-        raise ValueError('INT96 migration requires stored microsecond-or-coarser timestamps')
-    # PyArrow selects INT96 for every timestamp at file level. Applying that option to a
-    # mixed INT96/INT64 file would change the other columns' timezone/precision contract.
-    if any(pa.types.is_timestamp(leaf) and i not in int96 for i, leaf in enumerate(leaves)):
-        raise ValueError('Mixed INT96 and INT64 timestamp columns cannot be migrated safely')
-    return reader, schema, True
-
-
 def migrate(source, destination, file_format, confirmed_legacy=False):
     """Write a new file; source provenance must be confirmed by the caller."""
     if not confirmed_legacy:
@@ -201,9 +106,10 @@ def migrate(source, destination, file_format, confirmed_legacy=False):
     if file_format not in ('orc', 'parquet'):
         raise ValueError('Format must be orc or parquet')
     # Convert one stripe/batch at a time to avoid loading the whole data file into memory.
-    reader, schema, use_int96 = _open_source(source, file_format)
+    reader = orc.ORCFile(source) if file_format == 'orc' else parquet.ParquetFile(source)
     chunks = (reader.read_stripe(i) for i in range(reader.nstripes)) if file_format == 'orc' else (
         reader.iter_batches(batch_size=65536))
+    schema = reader.schema if file_format == 'orc' else reader.schema_arrow
     if destination.exists():
         raise FileExistsError(destination)
     # Publish with an exclusive hard link only after the writer succeeds, including its footer.
@@ -214,18 +120,13 @@ def migrate(source, destination, file_format, confirmed_legacy=False):
     try:
         with temporary:
             writer = (orc.ORCWriter(temporary) if file_format == 'orc'
-                      # Keep physical INT96: Doris's timezone override and type inference
-                      # differ for INT64 timestamps even when the stored ticks are identical.
-                      else parquet.ParquetWriter(temporary, schema,
-                                                 use_deprecated_int96_timestamps=use_int96))
+                      else parquet.ParquetWriter(temporary, schema))
             try:
                 written = False
                 for chunk in chunks:
                     table = (pa.Table.from_batches([chunk])
                              if isinstance(chunk, pa.RecordBatch) else chunk)
-                    # Restore the stored unit with a checked cast; a malformed precision contract
-                    # must fail before output publication rather than truncate another column.
-                    converted = convert_table(table).cast(schema)
+                    converted = convert_table(table)
                     if file_format == 'orc':
                         writer.write(converted)
                     else:

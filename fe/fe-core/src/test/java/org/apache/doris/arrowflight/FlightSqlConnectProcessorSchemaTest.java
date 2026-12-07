@@ -24,7 +24,6 @@ import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.proto.InternalService.PFetchArrowFlightSchemaRequest;
 import org.apache.doris.proto.InternalService.PFetchArrowFlightSchemaResult;
 import org.apache.doris.proto.Types.PStatus;
 import org.apache.doris.qe.ConnectContext;
@@ -49,16 +48,12 @@ import java.nio.channels.Channels;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.BiFunction;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class FlightSqlConnectProcessorSchemaTest {
-    private static final String DATE_KEY = "doris.date.encoding";
-    private static final String DATE_ENCODING = "proleptic-gregorian-v1";
-
     private static Field field(String name, ArrowType type, boolean nullable, String marker, Field... children) {
         Map<String, String> metadata = marker == null ? Collections.emptyMap()
                 : Collections.singletonMap("doris_type", marker);
@@ -95,13 +90,9 @@ class FlightSqlConnectProcessorSchemaTest {
     }
 
     private static Schema fetch(List<Type> types, Schema... schemas) throws Exception {
-        return fetch(types, schemas.length, (index, request) -> schemas[index]);
-    }
-
-    private static Schema fetch(List<Type> types, int count,
-            BiFunction<Integer, PFetchArrowFlightSchemaRequest, Schema> provider) throws Exception {
         List<FlightSqlEndpointsLocation> endpoints = new ArrayList<>();
-        for (int i = 0; i < count; i++) {
+        List<CompletableFuture<PFetchArrowFlightSchemaResult>> responses = new ArrayList<>();
+        for (int i = 0; i < schemas.length; i++) {
             ArrayList<Expr> exprs = new ArrayList<>();
             for (Type type : types) {
                 Expr expr = Mockito.mock(Expr.class);
@@ -111,134 +102,24 @@ class FlightSqlConnectProcessorSchemaTest {
             endpoints.add(new FlightSqlEndpointsLocation(new TUniqueId(1, i),
                     new TNetworkAddress("localhost", 10000 + i),
                     new TNetworkAddress("localhost", 11000 + i), exprs));
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            MessageSerializer.serialize(new WriteChannel(Channels.newChannel(bytes)), schemas[i]);
+            responses.add(CompletableFuture.completedFuture(PFetchArrowFlightSchemaResult.newBuilder()
+                    .setStatus(PStatus.newBuilder().setStatusCode(0))
+                    .setSchema(ByteString.copyFrom(bytes.toByteArray())).build()));
         }
         ConnectContext context = Mockito.mock(ConnectContext.class);
         Mockito.when(context.getFlightSqlEndpointsLocations()).thenReturn(endpoints);
         BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        AtomicInteger next = new AtomicInteger();
         Mockito.when(proxy.fetchArrowFlightSchema(Mockito.any(), Mockito.any()))
-                .thenAnswer(invocation -> {
-                    PFetchArrowFlightSchemaRequest request = invocation.getArgument(1);
-                    Schema selected = provider.apply((int) request.getFinstId().getLo(), request);
-                    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-                    MessageSerializer.serialize(new WriteChannel(Channels.newChannel(bytes)), selected);
-                    return CompletableFuture.completedFuture(PFetchArrowFlightSchemaResult.newBuilder()
-                            .setStatus(PStatus.newBuilder().setStatusCode(0))
-                            .setSchema(ByteString.copyFrom(bytes.toByteArray())).build());
-                });
+                .thenAnswer(invocation -> responses.get(next.getAndIncrement()));
         try (MockedStatic<BackendServiceProxy> singleton = Mockito.mockStatic(BackendServiceProxy.class);
                 FlightSqlConnectProcessor processor = new FlightSqlConnectProcessor(context)) {
             singleton.when(BackendServiceProxy::getInstance).thenReturn(proxy);
             processor.fetchArrowFlightSchema(1000);
             return processor.getArrowSchema();
         }
-    }
-
-    private static Schema dateSchema(boolean nested, String encoding) {
-        Field date = field(nested ? "d" : "value", new ArrowType.Date(
-                org.apache.arrow.vector.types.DateUnit.DAY), true, null);
-        Schema plain = nested ? schema(field("value", new ArrowType.Struct(), true, null, date)) : schema(date);
-        if (encoding == null) {
-            return plain;
-        }
-        Map<String, String> metadata = new LinkedHashMap<>(plain.getCustomMetadata());
-        metadata.put(DATE_KEY, encoding);
-        return new Schema(plain.getFields(), metadata);
-    }
-
-    private static final class DateBackend {
-        private final Schema plain;
-        private final boolean supportsNegotiation;
-        private final List<Boolean> policies = new ArrayList<>();
-        private Schema selected;
-        private boolean downgraded;
-
-        private DateBackend(Schema plain, boolean supportsNegotiation) {
-            this.plain = plain;
-            this.supportsNegotiation = supportsNegotiation;
-            this.selected = plain;
-        }
-
-        private Schema fetch(PFetchArrowFlightSchemaRequest request) {
-            policies.add(request.hasIncludeDorisDateEncoding() ? request.getIncludeDorisDateEncoding() : null);
-            if (supportsNegotiation && request.hasIncludeDorisDateEncoding()) {
-                downgraded |= !request.getIncludeDorisDateEncoding();
-                Map<String, String> metadata = new LinkedHashMap<>(plain.getCustomMetadata());
-                if (request.getIncludeDorisDateEncoding() && !downgraded) {
-                    metadata.put(DATE_KEY, DATE_ENCODING);
-                }
-                selected = new Schema(plain.getFields(), metadata);
-            }
-            return selected;
-        }
-    }
-
-    private static Schema fetchDates(boolean nested, DateBackend... backends) throws Exception {
-        Type type = nested ? new StructType(new StructField("d", Type.DATEV2)) : Type.DATEV2;
-        return fetch(Collections.singletonList(type), backends.length,
-                (index, request) -> backends[index].fetch(request));
-    }
-
-    @Test
-    void mixedDateEndpointsNegotiateTheActualCommonStreamSchema() throws Exception {
-        for (boolean nested : new boolean[] {false, true}) {
-            for (boolean oldFirst : new boolean[] {false, true}) {
-                Schema plain = dateSchema(nested, null);
-                DateBackend oldBackend = new DateBackend(plain, false);
-                DateBackend newBackend = new DateBackend(plain, true);
-                DateBackend[] backends = oldFirst ? new DateBackend[] {oldBackend, newBackend}
-                        : new DateBackend[] {newBackend, oldBackend};
-                Assertions.assertEquals(plain, fetchDates(nested, backends));
-                for (DateBackend backend : backends) {
-                    Assertions.assertEquals(Arrays.asList(true, false), backend.policies);
-                    // Tickets must describe each backend's subsequent stream, not a synthetic FE-only schema.
-                    Assertions.assertEquals(plain, backend.selected);
-                }
-            }
-        }
-    }
-
-    @Test
-    void homogeneousDateEndpointsRetainTheirNegotiatedContract() throws Exception {
-        for (boolean upgraded : new boolean[] {false, true}) {
-            for (int count : new int[] {1, 2}) {
-                DateBackend[] backends = new DateBackend[count];
-                Arrays.setAll(backends, i -> new DateBackend(dateSchema(false, null), upgraded));
-                Assertions.assertEquals(dateSchema(false, upgraded ? DATE_ENCODING : null),
-                        fetchDates(false, backends));
-                for (DateBackend backend : backends) {
-                    Assertions.assertEquals(Collections.singletonList(true), backend.policies);
-                }
-            }
-        }
-    }
-
-    @Test
-    void dateFreeEndpointsDoNotNeedFallback() throws Exception {
-        List<Integer> requests = new ArrayList<>();
-        Schema expected = nestedSchema(true);
-        Assertions.assertEquals(expected, fetch(resultTypes(), 2, (index, request) -> {
-            requests.add(index);
-            return nestedSchema(index == 1);
-        }));
-        Assertions.assertEquals(Arrays.asList(0, 1), requests);
-    }
-
-    @Test
-    void dateFallbackStillRejectsUnrelatedMetadataAndFutureEncoding() {
-        Schema plain = dateSchema(false, null);
-        Map<String, String> metadata = new LinkedHashMap<>(plain.getCustomMetadata());
-        metadata.put("other", "incompatible");
-        DateBackend oldBackend = new DateBackend(plain, false);
-        DateBackend newBackend = new DateBackend(new Schema(plain.getFields(), metadata), true);
-        Assertions.assertThrows(RuntimeException.class, () -> fetchDates(false, oldBackend, newBackend));
-        Assertions.assertEquals(Arrays.asList(true, false), newBackend.policies);
-
-        DateBackend future = new DateBackend(dateSchema(false, "future-encoding"), false);
-        DateBackend current = new DateBackend(plain, true);
-        Assertions.assertThrows(RuntimeException.class,
-                () -> fetchDates(false, future, current, new DateBackend(plain, false)));
-        Assertions.assertEquals(Collections.singletonList(true), current.policies);
-        Assertions.assertEquals(Collections.singletonList(true), future.policies);
     }
 
     @Test

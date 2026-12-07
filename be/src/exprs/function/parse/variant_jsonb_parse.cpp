@@ -206,9 +206,6 @@ void collect_jsonb_value(BoundedJsonbCursor& cursor, Builder& builder, uint32_t 
     case JsonbType::T_Int64:
         builder.add_int(cursor.read<int64_t>("int64 value"));
         return;
-    case JsonbType::T_Date:
-        builder.add_date(cursor.read<int32_t>("date epoch days"));
-        return;
     case JsonbType::T_Double:
         builder.add_double(cursor.read<double>("double value"));
         return;
@@ -314,9 +311,8 @@ void write_jsonb_binary(JsonbWriter& writer, StringRef value) {
 
 class VariantToJsonbConverter {
 public:
-    VariantToJsonbConverter(JsonbWriter& writer, const VariantJsonFormatOptions& options,
-                            bool preserve_dates)
-            : _writer(writer), _options(options), _preserve_dates(preserve_dates) {}
+    VariantToJsonbConverter(JsonbWriter& writer, const VariantJsonFormatOptions& options)
+            : _writer(writer), _options(options) {}
 
     void write(VariantRef value, uint32_t depth) {
         const VariantBasicType type = value.basic_type();
@@ -401,12 +397,6 @@ private:
             write_decimal(value.get_decimal());
             return;
         case VariantPrimitiveId::DATE:
-            // Native fallback must distinguish DATE from an equal-looking string, including
-            // 0000-02-29 which has no DATEV2 representation.
-            if (_preserve_dates) {
-                require_jsonb_write(_writer.writeDate(value.get_date()), "date epoch days");
-                return;
-            }
             write_jsonb_string(_writer, variant_json::format_json_date(value.get_date()));
             return;
         case VariantPrimitiveId::TIMESTAMP_MICROS:
@@ -482,7 +472,6 @@ private:
 
     JsonbWriter& _writer;
     const VariantJsonFormatOptions& _options;
-    bool _preserve_dates;
 };
 
 } // namespace
@@ -562,7 +551,7 @@ void jsonb_to_variant(StringRef document, VariantBatchBuilder::Row& row, uint32_
 }
 
 void variant_to_jsonb(VariantRef value, JsonbWriter& writer,
-                      const VariantJsonFormatOptions& options, bool preserve_dates) {
+                      const VariantJsonFormatOptions& options) {
     writer.reset();
     try {
         if (value.metadata.version() != VARIANT_ENCODING_VERSION) {
@@ -571,7 +560,7 @@ void variant_to_jsonb(VariantRef value, JsonbWriter& writer,
         }
         static_cast<void>(value.metadata.dict_size());
         variant_json::require_exact_json_value(value);
-        VariantToJsonbConverter(writer, options, preserve_dates).write(value, 0);
+        VariantToJsonbConverter(writer, options).write(value, 0);
     } catch (...) {
         writer.reset();
         throw;

@@ -44,7 +44,6 @@
 #include <algorithm>
 #include <exception>
 #include <memory>
-#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -957,12 +956,7 @@ void PInternalService::fetch_arrow_flight_schema(google::protobuf::RpcController
             st.to_protobuf(result->mutable_status());
             return;
         }
-        // Proxy readers omit the policy and must retain the schema negotiated by FE.
-        std::optional<bool> include_date_encoding;
-        if (request->has_include_doris_date_encoding()) {
-            include_date_encoding = request->include_doris_date_encoding();
-        }
-        st = buffer->get_schema(&schema, include_date_encoding);
+        st = buffer->get_schema(&schema);
         if (!st.ok()) {
             LOG(WARNING) << "fetch arrow flight schema failed, errmsg=" << st;
             st.to_protobuf(result->mutable_status());

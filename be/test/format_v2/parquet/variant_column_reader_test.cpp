@@ -53,12 +53,10 @@
 #include "core/value/uuid_value.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
-#include "exprs/function/cast/variant_v2/cast_variant_v2.h"
 #include "exprs/function/function_variant_element_v2.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_profile.h"
 #include "runtime/runtime_profile.h"
-#include "runtime/runtime_state.h"
 
 namespace doris::format::parquet {
 namespace {
@@ -1767,34 +1765,7 @@ TEST(VariantColumnReaderTest, ShreddedObjectFieldMayOmitResidualValueColumn) {
     EXPECT_EQ(field.primitive_id(), VariantPrimitiveId::INT64);
 }
 
-void check_nested_variant_date_cast(const ColumnNullable& source) {
-    const auto& variants = assert_cast<const ColumnVariantV2&>(source.get_nested_column());
-    ColumnPtr extracted;
-    ASSERT_TRUE(extract_object_key(variants, source, StringRef("d"), &extracted).ok());
-    const auto& nullable = assert_cast<const ColumnNullable&>(*extracted);
-    auto date_type = std::make_shared<DataTypeDateV2>();
-    ColumnWithTypeAndName input {nullable.get_nested_column_ptr(),
-                                 std::make_shared<DataTypeVariantV2>(), "date_leaf"};
-    ColumnWithTypeAndName result {date_type->create_column(), date_type, "date_result"};
-    RuntimeState state;
-    const auto status = CastWrapper::create_cast_from_variant_v2_wrapper(date_type, {})(
-            &state, input, result, input.column->size(), nullable.get_null_map_data().data());
-    ASSERT_TRUE(status.ok()) << status;
-    const auto& dates = assert_cast<const ColumnNullable&>(*result.column);
-    const auto& values = assert_cast<const ColumnDateV2&>(dates.get_nested_column());
-    const std::array<const char*, 8> expected {"0000-01-01", "0000-02-28", nullptr, "0000-03-01",
-                                               "1970-01-01", "9999-12-31", nullptr, nullptr};
-    ASSERT_EQ(dates.size(), expected.size());
-    for (size_t row = 0; row < expected.size(); ++row) {
-        SCOPED_TRACE(row);
-        EXPECT_EQ(dates.is_null_at(row), expected[row] == nullptr);
-        if (expected[row] != nullptr) {
-            EXPECT_EQ(values.get_data()[row].to_string(), expected[row]);
-        }
-    }
-}
-
-TEST(VariantColumnReaderTest, NestedShreddedAndUnshreddedDateCastsPreserveYearZero) {
+TEST(VariantColumnReaderTest, NestedShreddedDateRetainsRawGregorianDays) {
     const std::vector<int32_t> days {-719528, -719470, -719469, -719468,
                                      0,       2932896, -719529, 2932897};
     auto schema = shredded_named_object_schema("d");
@@ -1819,23 +1790,19 @@ TEST(VariantColumnReaderTest, NestedShreddedAndUnshreddedDateCastsPreserveYearZe
     ASSERT_TRUE(materialize_variant_columns(plan, projected_shredded_int32_object_physical(days),
                                             output)
                         .ok());
-    ASSERT_NO_FATAL_FAILURE(
-            check_nested_variant_date_cast(assert_cast<const ColumnNullable&>(*output)));
-
-    VariantBatchBuilder builder;
-    for (const auto day : days) {
-        auto row = builder.begin_row();
-        auto object = row.start_object();
-        object.add_key(StringRef("d"));
-        row.add_date(day);
-        object.finish();
-        row.finish();
+    const auto& nullable = assert_cast<const ColumnNullable&>(*output);
+    const auto& variants = assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
+    // A partial projection only permits access to its selected leaf, not the entire root object.
+    ColumnPtr extracted;
+    ASSERT_TRUE(extract_object_key(variants, nullable, StringRef("d"), &extracted).ok());
+    const auto& dates = assert_cast<const ColumnVariantV2&>(*remove_nullable(extracted));
+    ASSERT_EQ(dates.size(), days.size());
+    for (size_t index = 0; index < days.size(); ++index) {
+        SCOPED_TRACE(index);
+        const auto date = dates.get_value_ref(index);
+        ASSERT_EQ(date.primitive_id(), VariantPrimitiveId::DATE);
+        EXPECT_EQ(date.get_date(), days[index]);
     }
-    auto encoded = ColumnVariantV2::create();
-    encoded->insert_encoded_batch(builder.finish_batch());
-    const auto nullable =
-            ColumnNullable::create(std::move(encoded), ColumnUInt8::create(days.size(), 0));
-    ASSERT_NO_FATAL_FAILURE(check_nested_variant_date_cast(*nullable));
 }
 
 TEST(VariantColumnReaderTest, ShreddedTypedPathReusesDecodedLeafColumn) {

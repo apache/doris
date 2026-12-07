@@ -17,42 +17,20 @@
 
 #include "exec/sink/writer/varrow_flight_result_writer.h"
 
-#include <arrow/type.h>
-#include <arrow/util/key_value_metadata.h>
 #include <gen_cpp/Data_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/internal_service.pb.h>
 
 #include <utility>
 
-#include "common/check.h"
 #include "core/block/block.h"
 #include "exprs/vexpr_context.h"
-#include "format/arrow/arrow_utils.h"
 #include "runtime/query_context.h"
 #include "runtime/result_block_buffer.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 
 namespace doris {
-namespace {
-
-std::shared_ptr<arrow::Schema> unmarked_date_schema(const std::shared_ptr<arrow::Schema>& schema) {
-    if (schema == nullptr || schema->metadata() == nullptr ||
-        !schema->metadata()->Contains(ARROW_DORIS_DATE_ENCODING_KEY)) {
-        return schema;
-    }
-    // Unknown future encodings must retain provenance rather than masquerade as legacy data.
-    if (schema->metadata()->Get(ARROW_DORIS_DATE_ENCODING_KEY).ValueOrDie() !=
-        ARROW_DORIS_DATE_ENCODING) {
-        return schema;
-    }
-    auto metadata = schema->metadata()->Copy();
-    DORIS_CHECK(metadata->Delete(ARROW_DORIS_DATE_ENCODING_KEY).ok());
-    return schema->WithMetadata(metadata);
-}
-
-} // namespace
 
 void GetArrowResultBatchCtx::on_failure(const Status& status) {
     DCHECK(!status.ok()) << "status is ok, errmsg=" << status;
@@ -103,24 +81,15 @@ Status GetArrowResultBatchCtx::on_data(const std::shared_ptr<Block>& block,
     return Status::OK();
 }
 
-Status ArrowFlightResultBlockBuffer::get_schema(std::shared_ptr<arrow::Schema>* arrow_schema,
-                                                std::optional<bool> include_doris_date_encoding) {
+Status ArrowFlightResultBlockBuffer::get_schema(std::shared_ptr<arrow::Schema>* arrow_schema) {
     std::lock_guard<std::mutex> lock(_lock);
     if (!_status.ok()) {
         return _status;
     }
 
-    if (include_doris_date_encoding.has_value()) {
-        // A delayed capability retry must not re-mark a fallback after FE publishes tickets.
-        _date_encoding_downgraded |= !*include_doris_date_encoding;
-        _public_arrow_schema = *include_doris_date_encoding && !_date_encoding_downgraded
-                                       ? _arrow_schema
-                                       : _unmarked_arrow_schema;
-    }
-
     // normal path end
-    if (_public_arrow_schema != nullptr) {
-        *arrow_schema = _public_arrow_schema;
+    if (_arrow_schema != nullptr) {
+        *arrow_schema = _arrow_schema;
         return Status::OK();
     }
 
@@ -136,8 +105,6 @@ ArrowFlightResultBlockBuffer::ArrowFlightResultBlockBuffer(TUniqueId id, Runtime
                                                            int buffer_size)
         : ResultBlockBuffer<GetArrowResultBatchCtx>(id, state, buffer_size),
           _arrow_schema(std::move(schema)),
-          _unmarked_arrow_schema(unmarked_date_schema(_arrow_schema)),
-          _public_arrow_schema(_unmarked_arrow_schema),
           _profile("ResultBlockBuffer " + print_id(_fragment_id)),
           _timezone_obj(state->timezone_obj()),
           _query_id(state->query_id()),
