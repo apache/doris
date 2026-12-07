@@ -17,6 +17,9 @@
 # under the License.
 
 import copy
+import io
+from contextlib import redirect_stdout
+from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -51,7 +54,7 @@ class RelayTest(unittest.TestCase):
         self.relay = {"number": 42, "action": "synchronize", "head_sha": HEAD, "before": BEFORE}
         self.pr = {"number": 42, "state": "open", "merged": False,
                    "head": {"sha": HEAD, "repo": {"id": 2}, "ref": "contributor-branch"},
-                   "base": {"repo": {"full_name": "apache/doris"}, "sha": BASE}}
+                   "base": {"repo": {"full_name": "apache/doris"}, "ref": "branch-4.1", "sha": BASE}}
         self.associated = [{"number": 42}]
         self.calls = []
 
@@ -72,6 +75,12 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(json.loads(result["head_shas"]), [HEAD, BEFORE])
         self.assertEqual(result["check_large_files"], "true")
         self.assertEqual(len(self.calls), 2)
+
+    def test_master_keeps_review_sync_but_size_warnings_belong_to_code_style(self):
+        self.pr["base"]["ref"] = "master"
+        result = self.resolve()
+        self.assertEqual(result["check_large_files"], "false")
+        self.assertEqual(json.loads(result["head_shas"]), [HEAD, BEFORE])
 
     def test_stale_run_recomputes_live_head_too(self):
         self.pr["head"]["sha"] = CURRENT
@@ -198,12 +207,51 @@ else:
         resolver = (WORKFLOWS / "resolve-pr-event.yml").read_text()
         self.assertIn("run-id: ${{ github.event.workflow_run.id }}", resolver)
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", resolver)
-        for name in ("lfs-warning.yml", "code-review-sync-result.yml"):
-            source = (WORKFLOWS / name).read_text()
-            self.assertNotIn("pull_request_target:", source)
-            self.assertIn("uses: ./.github/workflows/resolve-pr-event.yml", source)
-        source = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        source = (WORKFLOWS / "lfs-warning.yml").read_text()
+        self.assertNotIn("pull_request_target:", source)
+        self.assertIn("uses: ./.github/workflows/resolve-pr-event.yml", source)
+        self.assertIn("if: needs.resolve-event.outputs.check_large_files == 'true'", source)
+        review = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        self.assertNotIn("workflows: [Pull Request Events", review)
         self.assertIn("fromJSON(needs.resolve-event.outputs.head_shas)", source)
+
+
+class CodeStyleLargeFileTest(unittest.TestCase):
+    def run_check(self, files, objects):
+        script = step_script("code-style.yml", "Warn about large added files")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "event").write_text(json.dumps({"pull_request": {}}))
+            (root / "code-style-files.json").write_text(json.dumps({"files": files}))
+            summary = root / "summary"
+            summary.touch()
+            env = {"GITHUB_EVENT_PATH": str(root / "event"), "GITHUB_REPOSITORY": "apache/doris",
+                   "RUNNER_TEMP": directory, "GITHUB_STEP_SUMMARY": str(summary)}
+            response = json.dumps({"data": {"repository": objects}}).encode()
+            with patch.dict(os.environ, env), patch("subprocess.check_output", return_value=response) as gh:
+                with redirect_stdout(io.StringIO()) as log:
+                    exec(compile(script, "Code Style large-file step", "exec"), {})
+                return summary.read_text(), log.getvalue(), gh.call_args_list
+
+    def test_docs_only_additions_warn_strictly_above_one_mib(self):
+        files = [{"status": status, "filename": path, "sha": char * 40}
+                 for status, path, char in [("added", "docs/limit", "a"),
+                                            ("added", "docs/<large>\nfile", "b"),
+                                            ("modified", "existing", "c"), ("renamed", "moved", "d")]]
+        summary, log, calls = self.run_check(files, {
+            "f0": {"__typename": "Blob", "byteSize": 1048576},
+            "f1": {"__typename": "Blob", "byteSize": 1048577}})
+        self.assertEqual(len(calls), 1)
+        query = " ".join(calls[0].args[0])
+        self.assertNotIn("c" * 40, query)
+        self.assertNotIn("d" * 40, query)
+        self.assertNotIn("docs/limit", summary)
+        self.assertIn(r"docs/&lt;large&gt;\nfile", summary)
+        self.assertIn("1,048,577 bytes", summary)
+        self.assertIn("::warning::", log)
+
+    def test_no_additions_need_no_size_request(self):
+        self.assertEqual(self.run_check([], {}), ("", "", []))
 
 
 class LargeFileCommentTest(unittest.TestCase):

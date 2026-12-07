@@ -33,6 +33,7 @@ import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TExternalSearchRequest;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TLanceScanParams;
+import org.apache.doris.thrift.TVectorApproxMode;
 
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -96,6 +97,10 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
     static final String PROP_STORAGE_OPTION_PREFIX = "lance.storage_option.";
     static final String PROP_CATALOG_TYPE = "lance.catalog_type";
     static final String PROP_VERSION = "lance.version";
+    /** Whether the namespace, not the dataset's {@code _versions/}, decides the table's versions. */
+    static final String PROP_MANAGED_VERSIONING = "lance.managed_versioning";
+    /** The branch the scanned version belongs to; absent on the main chain. */
+    static final String PROP_BRANCH = "lance.branch";
     static final String PROP_FRAGMENTS = "lance.fragments";
     /** The serialized Substrait filter, base64; absent when nothing is pushed. */
     static final String PROP_SUBSTRAIT_FILTER = "lance.substrait_filter";
@@ -164,7 +169,16 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
     private List<ConnectorScanRange> planRanges(ConnectorSession session, ConnectorScanRequest request,
             ConnectorTableHandle handle, LanceTableMetadata metadata, LanceMetadataMetrics metrics) {
         if (handle instanceof LanceSearchTableHandle) {
-            return planSearch(session, (LanceSearchTableHandle) handle, metadata, metrics).ranges();
+            LanceSearchTableHandle search = (LanceSearchTableHandle) handle;
+            if (search.getRequest().isSetVectorSearchOptions()
+                    && search.getRequest().getVectorSearchOptions().isSetApproxMode()
+                    && search.getRequest().getVectorSearchOptions().getApproxMode() != TVectorApproxMode.NORMAL
+                    && !request.allBackendsSupport("lance-approx-mode")) {
+                // Old readers ignore the optional wire field. FAST/ACCURATE would then run as NORMAL
+                // on part of a rolling-upgrade cluster and mix different candidate policies.
+                throw new DorisConnectorException("Lance approx_mode requires all candidate backends to support it");
+            }
+            return planSearch(session, search, metadata, metrics).ranges();
         }
         List<ConnectorExpression> conjuncts = LancePredicateConverter.conjuncts(request.getFilter());
         // Any filter, pushed or not, makes the version's row count larger than the result.
@@ -206,6 +220,8 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
         }
         props.put(PROP_CATALOG_TYPE, source.catalogType());
         props.put(PROP_VERSION, String.valueOf(metadata.getVersion()));
+        props.put(PROP_MANAGED_VERSIONING, String.valueOf(metadata.isManagedVersioning()));
+        metadata.getBranch().ifPresent(branch -> props.put(PROP_BRANCH, branch));
         if (tableHandle instanceof LanceSearchTableHandle) {
             LanceSearchTableHandle search = (LanceSearchTableHandle) tableHandle;
             props.put(PROP_SEARCH_REQUEST, encodeSearchRequest(search.splitRequest()));
@@ -263,13 +279,20 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
      */
     @Override
     public void appendExplainInfo(StringBuilder output, String prefix, Map<String, String> nodeProperties) {
+        output.append(prefix).append("lanceCatalogType=").append(nodeProperties.get(PROP_CATALOG_TYPE))
+                .append("\n");
+        if (!LanceSearchPlan.isSearch(nodeProperties)) {
+            output.append(prefix).append("lanceVersion=").append(nodeProperties.get(PROP_VERSION)).append("\n");
+        }
+        output.append(prefix).append("lanceManagedVersioning=").append(nodeProperties.get(PROP_MANAGED_VERSIONING))
+                .append("\n");
+        if (nodeProperties.containsKey(PROP_BRANCH)) {
+            output.append(prefix).append("lanceBranch=").append(nodeProperties.get(PROP_BRANCH)).append("\n");
+        }
         if (LanceSearchPlan.isSearch(nodeProperties)) {
             LanceSearchPlan.appendExplain(output, prefix, nodeProperties, nodeProperties.get(PROP_VERSION));
             return;
         }
-        output.append(prefix).append("lanceCatalogType=").append(nodeProperties.get(PROP_CATALOG_TYPE))
-                .append("\n");
-        output.append(prefix).append("lanceVersion=").append(nodeProperties.get(PROP_VERSION)).append("\n");
         output.append(prefix).append("lanceFragments=").append(nodeProperties.get(PROP_FRAGMENTS)).append("\n");
         LanceScanPlan.appendExplain(output, prefix, nodeProperties);
         // The same condition planScan bounds the ranges by: a limit, and nothing left for Doris to filter.
@@ -402,8 +425,8 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
                 LanceMetadataMetrics metrics) {
             LanceTableHandle table = lanceHandle(handle);
             return LanceStatementScope.sharedMetadata(session, table,
-                    () -> client.loadTableMetadata(table.getDbName(), table.getTableName(), table.getVersion(),
-                            metrics));
+                    () -> client.loadTableMetadata(table.getDbName(), table.getTableName(),
+                            LanceRefSelector.of(table), metrics));
         }
 
         @Override
@@ -411,8 +434,7 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
                 LanceTableMetadata metadata, LanceMetadataMetrics metrics) {
             LanceTableHandle table = lanceHandle(handle);
             return LanceStatementScope.sharedIndexMetadata(session, table, metadata,
-                    () -> client.loadIndexMetadata(table.getDbName(), table.getTableName(), metadata.getVersion(),
-                            metrics));
+                    () -> client.loadIndexMetadata(table.getDbName(), table.getTableName(), metadata, metrics));
         }
 
         /** The options the namespace described the table with. */

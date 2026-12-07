@@ -164,7 +164,7 @@ curl(){ python3 "$FIXTURE_ROOT/status_mock.py" "$@"; }
 
     def test_keywords_match_required_checks(self):
         repo = HELPER.parents[3]
-        required = set(re.findall(r'- (TeamCity/\S+)', (repo / '.asf.yaml').read_text()))
+        required = set(re.findall(r'^\s*- (?:context: )?(TeamCity/\S+)\s*$', (repo / '.asf.yaml').read_text(), re.M))
         result = self.run_shell('for lane in "${!conment_to_context[@]}"; do echo "$lane ${conment_to_context[$lane]}"; done')
         mappings = dict(line.split() for line in result.stdout.splitlines())
         self.assertEqual(set(mappings.values()), required | {'TeamCity/external', 'TeamCity/performance'})
@@ -202,6 +202,17 @@ curl(){ python3 "$FIXTURE_ROOT/status_mock.py" "$@"; }
                         'run debugcompile', 'run debugall', 'run p0 21', 'run p0 0']:
             result, output = self.parse_comment(command, check=False)
             self.assertNotIn('COMMENT_TRIGGER_TYPE=', output)
+
+    def test_workflow_parses_crlf_comments(self):
+        for body, lane, repeat in [('run buildall\r\n', 'buildall', 1), ('run p0 2\r\n\r\n', 'p0', 2)]:
+            with self.subTest(body=body):
+                _, output = self.parse_comment(body)
+                self.assertIn(f'COMMENT_TRIGGER_TYPE={lane}\n', output)
+                self.assertIn(f'COMMENT_REPEAT_TIMES={repeat}\n', output)
+
+        result, output = self.parse_comment('run buildall\r\nextra text', check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('COMMENT_TRIGGER_TYPE=', output)
 
     def test_workflow_plans_lanes_and_scopes_oidc_to_submission(self):
         workflow = (HELPER.parents[3] / '.github/workflows/comment-to-trigger-teamcity.yml').read_text()

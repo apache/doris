@@ -34,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -68,6 +69,7 @@
 #include "storage/storage_policy.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 
 namespace Aws {
 namespace S3 {
@@ -86,20 +88,11 @@ using std::string;
 namespace doris {
 using namespace ErrorCode;
 
-static const uint32_t MAX_PATH_LEN = 1024;
 static const std::string kTestDir = "./data_test/data/beta_rowset_test";
 
 class BetaRowsetTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
-
-        char buffer[MAX_PATH_LEN];
-        EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = std::string(buffer) + "/data_test";
-
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -265,8 +258,7 @@ protected:
         auto read_schema = std::make_shared<ReadSchema>(tablet_schema.columns());
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         RowsetReaderContext context;
         context.read_schema = read_schema;
@@ -335,6 +327,13 @@ protected:
 private:
     std::unique_ptr<DataDir> _data_dir;
 };
+
+DORIS_TEST_SUITE_CONFIG(BetaRowsetTest) {
+    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
 
 class BetaRowsetWriterForTest : public BetaRowsetWriter {
 public:

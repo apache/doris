@@ -19,18 +19,16 @@ import java.util.concurrent.ThreadLocalRandom
 
 suite("hive_on_hms_and_dlf", "p2,external") {
 
-    // DLF 1.0 is no longer an HMS metastore. Check its explicit rejection without cloud
-    // credentials, while retaining the HMS storage and authentication matrix below.
-    sql """DROP CATALOG IF EXISTS hive_dlf_unsupported_catalog"""
+    // DLF metadata credentials are validated without contacting a cloud service.
+    sql """DROP CATALOG IF EXISTS hive_dlf_missing_credentials_catalog"""
     test {
         sql """
-            CREATE CATALOG hive_dlf_unsupported_catalog PROPERTIES (
+            CREATE CATALOG hive_dlf_missing_credentials_catalog PROPERTIES (
                 'type' = 'hms',
                 'hive.metastore.type' = 'dlf'
             )
         """
-        exception "hive.metastore.type = dlf is no longer supported: " +
-                "Alibaba Cloud DLF 1.0 as an HMS thrift metastore has been removed. Supported types: hms."
+        exception "dlf.access_key is required"
     }
 
     // Keep generated identifiers under the FE 64-character limit for long prefixes.
@@ -400,7 +398,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     String s3_sk = context.config.otherConfigs.get("AWSSK")
     String s3_endpoint = "http://s3.ap-east-1.amazonaws.com/"
     String s3_region = "ap-east-1"
-    String s3_parent_path = "selectdb-qa-datalake-test-hk/refactor-test"
+    String s3_parent_path = "${getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
@@ -473,7 +471,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     String gcs_sk = context.config.otherConfigs.get("GCSSk")
     String gcs_endpoint = "storage.googleapis.com"
 
-    String gcs_parent_path = "selectdb-qa-datalake-test";
+    String gcs_parent_path = getConfigOrDefault("GCSS3Bucket", "selectdb-qa-datalake-test");
     String gcs_storage_old_properties = """
               'gs.access_key' = '${gcs_ak}',
               'gs.secret_key' = '${gcs_sk}',

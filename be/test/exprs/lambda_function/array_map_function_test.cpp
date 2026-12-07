@@ -49,6 +49,7 @@
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "testutil/function_utils.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -1293,11 +1294,7 @@ TEST(ArrayMapFunctionTest, FixedLengthInputsUsePreferredBlockSizeBudget) {
     auto array_int_type = std::make_shared<DataTypeArray>(int_type);
     std::vector<size_t> observed_batch_sizes;
 
-    const bool old_enable_adaptive_batch_size = config::enable_adaptive_batch_size;
-    config::enable_adaptive_batch_size = true;
-    Defer restore_adaptive_batch_size {[old_enable_adaptive_batch_size] {
-        config::enable_adaptive_batch_size = old_enable_adaptive_batch_size;
-    }};
+    test::set_config(config::enable_adaptive_batch_size, true);
 
     auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_int_type, 2));
     auto lambda = VLambdaFunctionExpr::create_shared(make_lambda_expr_node(int_type, {"x"}));
