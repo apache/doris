@@ -43,7 +43,6 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.hms.HmsClient;
-import org.apache.doris.insertoverwrite.InsertOverwriteManager;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -63,15 +62,12 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.TransactionState;
-import org.apache.doris.transaction.TransactionStatus;
 import org.apache.doris.tso.MasterTsoProvider;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.AdditionalAnswers;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedConstruction;
@@ -423,74 +419,6 @@ public class InsertIntoTableCommandTableStreamTest extends TestWithFeService {
             for (Map.Entry<Long, Long> entry : expectedTso.entrySet()) {
                 Assertions.assertEquals(entry.getValue(), stream.getStreamUpdate(entry.getKey()).first);
             }
-        } finally {
-            for (Partition partition : baseTable.getPartitions()) {
-                partition.setVisibleVersionAndTime(partition.getVisibleVersion(),
-                        partition.getVisibleVersionTime(), originalTso.get(partition.getId()));
-            }
-            resetQueryContext();
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void testOverwritePreparesRecoveryBeforeStreamCommit(boolean failPreparation) throws Exception {
-        Database db = (Database) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream");
-        OlapTable baseTable = (OlapTable) db.getTableOrMetaException("tbl_stream_base");
-        String streamName = "s_overwrite_prepare_" + failPreparation;
-        createTable("create stream test_stream." + streamName
-                + " on table test_stream.tbl_stream_base properties('show_initial_rows' = 'false')");
-        OlapTableStream stream = (OlapTableStream) db.getTableOrMetaException(streamName);
-        Map<Long, Long> originalTso = new HashMap<>();
-        Map<Long, Long> originalOffsets = new HashMap<>();
-        for (Partition partition : baseTable.getPartitions()) {
-            originalTso.put(partition.getId(), partition.getTso());
-            originalOffsets.put(partition.getId(), stream.getStreamUpdate(partition.getId()).first);
-            partition.setVisibleVersionAndTime(partition.getVisibleVersion(),
-                    partition.getVisibleVersionTime(), partition.getTso() + 1000);
-        }
-        InsertOverwriteManager manager = Mockito.spy(new InsertOverwriteManager());
-        Env env = Mockito.spy(Env.getCurrentEnv());
-        Mockito.doReturn(manager).when(env).getInsertOverwriteManager();
-        AtomicReference<TransactionState> preparedTxn = new AtomicReference<>();
-        AtomicReference<Long> preparedGroup = new AtomicReference<>();
-        Mockito.doAnswer(invocation -> {
-            long txnId = invocation.getArgument(1);
-            TransactionState txn = Env.getCurrentGlobalTransactionMgr().getTransactionState(db.getId(), txnId);
-            Assertions.assertEquals(TransactionStatus.PREPARE, txn.getTransactionStatus());
-            Assertions.assertFalse(txn.getStreamUpdateInfos().isEmpty());
-            preparedTxn.set(txn);
-            preparedGroup.set(invocation.getArgument(0));
-            if (failPreparation) {
-                throw new IllegalStateException("injected recovery preparation failure");
-            }
-            return invocation.callRealMethod();
-        }).when(manager).prepareTaskGroupRecovery(Mockito.anyLong(), Mockito.anyLong(),
-                Mockito.any(OlapTable.class), Mockito.anyBoolean());
-        String sql = "insert overwrite table test_stream.tbl_target partition(*) select * from test_stream."
-                + streamName + " where false";
-        InsertOverwriteTableCommand command = (InsertOverwriteTableCommand) parser.parseSingle(sql);
-        resetQueryContext();
-        connectContext.getState().reset();
-        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
-            mocked.when(Env::getCurrentEnv).thenReturn(env);
-            if (failPreparation) {
-                Exception failure = Assertions.assertThrows(Exception.class,
-                        () -> command.run(connectContext, new StmtExecutor(connectContext, sql)));
-                Assertions.assertTrue(failure.getMessage().contains("injected recovery preparation failure"));
-                Assertions.assertEquals(TransactionStatus.ABORTED, preparedTxn.get().getTransactionStatus());
-            } else {
-                command.run(connectContext, new StmtExecutor(connectContext, sql));
-                Assertions.assertEquals(MysqlStateType.OK, connectContext.getState().getStateType());
-                Assertions.assertNotNull(preparedTxn.get());
-            }
-            for (Partition partition : baseTable.getPartitions()) {
-                Assertions.assertEquals(failPreparation ? originalOffsets.get(partition.getId()) : partition.getTso(),
-                        stream.getStreamUpdate(partition.getId()).first);
-            }
-            Assertions.assertNull(manager.getLock(preparedGroup.get()));
-            Map<?, ?> remainingTasks = Deencapsulation.getField(manager, "tasks");
-            Assertions.assertTrue(remainingTasks.isEmpty());
         } finally {
             for (Partition partition : baseTable.getPartitions()) {
                 partition.setVisibleVersionAndTime(partition.getVisibleVersion(),

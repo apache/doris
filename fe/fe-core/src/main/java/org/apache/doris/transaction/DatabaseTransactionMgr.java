@@ -2506,8 +2506,6 @@ public class DatabaseTransactionMgr {
         }
         // update table stream offset if necessary
         if (!CollectionUtils.isEmpty(transactionState.getStreamUpdateInfos())) {
-            // This COMMIT record also protects temporary overwrite targets until their swap.
-            env.getInsertOverwriteManager().markCommittedTasks(transactionState.getTransactionId());
             updateStreamOffset(transactionState, transactionState.getCommitTime());
             updateIvmSequencePrefix(transactionState, db);
         }

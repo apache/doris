@@ -22,7 +22,6 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.UserException;
@@ -56,7 +55,6 @@ import org.apache.doris.nereids.trees.plans.algebra.TVFRelation;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
-import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor.InsertExecutorListener;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapTableSink;
@@ -536,25 +534,6 @@ public class InsertOverwriteTableCommand extends Command
             ConnectContext ctx, StmtExecutor executor) throws Exception {
         InsertIntoTableCommand insertCommand = new InsertIntoTableCommand(logicalQuery, labelName,
                 Optional.of(insertCtx), Optional.empty(), false, branchName);
-        if (Config.isNotCloudMode() && insertCtx instanceof OlapInsertCommandContext
-                && ((OlapInsertCommandContext) insertCtx).isAutoDetectOverwrite()) {
-            long groupId = ((OlapInsertCommandContext) insertCtx).getOverwriteGroupId();
-            insertCommand.setInsertExecutorListener(new InsertExecutorListener() {
-                @Override
-                public void beforeComplete(AbstractInsertExecutor insertExecutor, StmtExecutor stmtExecutor,
-                        long jobId) throws Exception {
-                    // Remote transactions belong to the destination FE; their IDs cannot be
-                    // recovered through this cluster's transaction manager.
-                    if (insertExecutor instanceof OlapInsertExecutor
-                            && !(insertExecutor instanceof RemoteOlapInsertExecutor)
-                            && !insertExecutor.getStreamUpdateInfos().isEmpty()) {
-                        Env.getCurrentEnv().getInsertOverwriteManager().prepareTaskGroupRecovery(groupId,
-                                insertExecutor.getTxnId(), (OlapTable) insertExecutor.getTable(),
-                                isForceDropPartition());
-                    }
-                }
-            });
-        }
         insertCommand.run(ctx, executor);
         if (ctx.getState().getStateType() == MysqlStateType.ERR) {
             if (insertCtx.hasCommitted()) {

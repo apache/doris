@@ -144,17 +144,6 @@ public class InsertOverwriteUtil {
         return tempPartitionNames;
     }
 
-    /** Keep auto-detect replacement names unique while committed tasks wait for recovery. */
-    public static List<String> generateTempPartitionNames(long groupId, List<Long> partitionIds) {
-        List<String> names = new ArrayList<>(partitionIds.size());
-        for (long partitionId : partitionIds) {
-            // Both IDs are positive longs. Even two 19-digit IDs fit the 50-character limit.
-            // A later group on the same RPC thread must not clean this group's retained data.
-            names.add("iot_temp_g_" + groupId + "_" + partitionId);
-        }
-        return names;
-    }
-
     /**
      * drop temp partitions
      *

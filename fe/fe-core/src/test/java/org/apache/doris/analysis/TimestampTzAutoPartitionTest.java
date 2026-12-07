@@ -32,25 +32,14 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.AutoBucketCalculator;
-import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
-import org.apache.doris.nereids.load.NereidsStreamLoadTask;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
-import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
-import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TCreatePartitionRequest;
 import org.apache.doris.thrift.TCreatePartitionResult;
-import org.apache.doris.thrift.TFileCompressType;
-import org.apache.doris.thrift.TFileFormatType;
-import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNullableStringLiteral;
-import org.apache.doris.thrift.TOlapTablePartitionParam;
 import org.apache.doris.thrift.TStatusCode;
-import org.apache.doris.thrift.TStreamLoadPutRequest;
-import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Range;
@@ -131,62 +120,6 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
             request.addToOriginalPartitionValues(List.of(new TNullableStringLiteral().setValue(value)));
         }
         return request;
-    }
-
-    @ParameterizedTest
-    @ValueSource(ints = {0, 1, 2})
-    void namedInsertTargetsDisableAutomaticExpansion(int target) throws Exception {
-        OlapTable table = create("named_target_" + target, "RANGE (date_trunc(ts, 'day')) "
-                + "(PARTITION other_jan5 VALUES [('2024-01-05 00:00:00+00:00'), "
-                + "('2024-01-06 00:00:00+00:00')))");
-        alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD TEMPORARY PARTITION staging_jan4 "
-                + "VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00'))");
-        String[] targets = {"", " PARTITION(other_jan5)", " TEMPORARY PARTITION(staging_jan4)"};
-        AbstractInsertExecutor executor = PlanChecker.from(connectContext).getInsertExecutor(
-                "INSERT INTO tz_auto." + table.getName() + targets[target]
-                        + " VALUES (1, '2024-01-05 12:00:00+00:00')");
-        OlapTableSink sink = (OlapTableSink) executor.getCoordinator().getFragments().get(0).getSink();
-        Assertions.assertEquals(target == 0, sink.getOlapTablePartitionParam().isEnableAutomaticPartition());
-        if (target != 0) {
-            Assertions.assertEquals(1, sink.getOlapTablePartitionParam().getPartitionsSize());
-            Assertions.assertEquals(table.getPartition(target == 1 ? "other_jan5" : "staging_jan4",
-                    target == 2).getId(), sink.getOlapTablePartitionParam().getPartitions().get(0).getId());
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(ints = {0, 1, 2})
-    void namedLoadTargetsDisableExpansionButWherePruningDoesNot(int target) throws Exception {
-        OlapTable table = create("load_target_" + target, "RANGE (date_trunc(ts, 'day')) "
-                + "(PARTITION other_jan5 VALUES [('2024-01-05 00:00:00+00:00'), "
-                + "('2024-01-06 00:00:00+00:00')), PARTITION other_jan6 VALUES "
-                + "[('2024-01-06 00:00:00+00:00'), ('2024-01-07 00:00:00+00:00')))");
-        alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD TEMPORARY PARTITION staging_jan4 "
-                + "VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00'))");
-        TUniqueId id = new TUniqueId(1, target + 1);
-        TStreamLoadPutRequest request = new TStreamLoadPutRequest().setLoadId(id).setTxnId(3)
-                .setFileType(TFileType.FILE_STREAM).setFormatType(TFileFormatType.FORMAT_CSV_PLAIN)
-                .setCompressType(TFileCompressType.UNKNOWN);
-        if (target == 0) {
-            request.setWhere("ts >= cast('2024-01-05 00:00:00+00:00' as TIMESTAMPTZ(6)) "
-                    + "and ts < cast('2024-01-06 00:00:00+00:00' as TIMESTAMPTZ(6))");
-        } else {
-            request.setPartitions(target == 1 ? "other_jan5" : "staging_jan4").setIsTempPartition(target == 2);
-        }
-        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
-        connectContext.setStatementContext(null);
-        table.readLock();
-        try {
-            TOlapTablePartitionParam partition = new NereidsStreamLoadPlanner(db, table,
-                    NereidsStreamLoadTask.fromTStreamLoadPutRequest(request)).plan(id)
-                    .getFragment().getOutputSink().getOlapTableSink().getPartition();
-            Assertions.assertEquals(target == 0, partition.isEnableAutomaticPartition());
-            Assertions.assertEquals(1, partition.getPartitionsSize());
-            Assertions.assertEquals(table.getPartition(target == 2 ? "staging_jan4" : "other_jan5",
-                    target == 2).getId(), partition.getPartitions().get(0).getId());
-        } finally {
-            table.readUnlock();
-        }
     }
 
     @ParameterizedTest
@@ -283,8 +216,8 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
                         bucketParses.incrementAndGet();
                         return invocation.callRealMethod();
                     });
-            plan = PartitionExprUtil.planAutomaticPartitions(table, new ArrayList<>(request.getPartitionValues()),
-                    table.getPartitionInfo(), request.getOriginalPartitionValues());
+            plan = PartitionExprUtil.planAutomaticPartitions(table, request.getOriginalPartitionValues(),
+                    table.getPartitionInfo());
         }
         Assertions.assertEquals(existing ? 0 : 1, plan.getNewPartitionNames().size());
         if (existing) {
@@ -341,13 +274,11 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         // Measure the one-time index build using this exact metadata iteration order. Its
         // tree insertion cost depends on allocated partition IDs and unrelated test order.
         keyReads.set(0);
-        Assertions.assertTrue(PartitionExprUtil.planAutomaticPartitions(table, new ArrayList<>(),
-                table.getPartitionInfo(), List.of()).getNewPartitionNames().isEmpty());
+        Assertions.assertTrue(PartitionExprUtil.planAutomaticPartitions(table, List.of(), table.getPartitionInfo()).getNewPartitionNames().isEmpty());
         long indexKeyReads = keyReads.get();
         keyReads.set(0);
         PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(table,
-                new ArrayList<>(request.getPartitionValues()), table.getPartitionInfo(),
-                request.getOriginalPartitionValues());
+                request.getOriginalPartitionValues(), table.getPartitionInfo());
         long planningKeyReads = keyReads.get() - indexKeyReads;
         Assertions.assertEquals(gapCount, plan.getNewPartitionNames().size());
         Set<Range<PartitionKey>> actual = new HashSet<>();
@@ -402,8 +333,7 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         TCreatePartitionRequest request = rangeRequest(table, "2024-01-01 00:00:00+00:00",
                 originals.toArray(new String[0]));
         PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(table,
-                new ArrayList<>(request.getPartitionValues()), table.getPartitionInfo(),
-                request.getOriginalPartitionValues());
+                request.getOriginalPartitionValues(), table.getPartitionInfo());
         if (concurrentPublication) {
             // Publish the first planned name before sizing. It must remain in the history,
             // even if that name supplies the diagnostic label for the batch calculation.
@@ -495,13 +425,24 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         }
     }
 
-    @Test
-    void concurrentMixedBoundaryModesUseOneUtcPartition() throws Exception {
-        OlapTable table = create("range_mixed_modes", "RANGE (date_trunc(ts, 'day')) ()");
-        TCreatePartitionRequest legacy = rangeRequest(table, "2024-01-05 00:00:00+08:00",
+    @ParameterizedTest
+    @ValueSource(strings = {"LIST", "RANGE"})
+    void concurrentTimeZonesUseOnePartition(String type) throws Exception {
+        boolean isRange = "RANGE".equals(type);
+        OlapTable table = create("concurrent_time_zones_" + type,
+                isRange ? "RANGE (date_trunc(ts, 'day')) ()" : "LIST (ts) ()");
+        TCreatePartitionRequest shanghai = rangeRequest(table, "2024-01-05 00:00:00+08:00",
                 "2024-01-04 20:00:00+00:00");
         TCreatePartitionRequest utc = rangeRequest(table, "2024-01-04 00:00:00+00:00",
                 "2024-01-04 20:00:00+00:00");
+        if (!isRange) {
+            shanghai.unsetOriginalPartitionValues();
+            utc.unsetOriginalPartitionValues();
+            shanghai.setPartitionValues(List.of(List.of(
+                    new TNullableStringLiteral().setValue("2024-06-17 08:00:00+08:00"))));
+            utc.setPartitionValues(List.of(List.of(
+                    new TNullableStringLiteral().setValue("2024-06-17 00:00:00+00:00"))));
+        }
         CyclicBarrier beforePublication = new CyclicBarrier(2);
         ExecutorService workers = Executors.newFixedThreadPool(2);
         Env env = Mockito.spy(Env.getCurrentEnv());
@@ -512,7 +453,7 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
                 Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
         try {
             List<Future<TCreatePartitionResult>> results = new ArrayList<>();
-            for (TCreatePartitionRequest request : List.of(legacy, utc)) {
+            for (TCreatePartitionRequest request : List.of(shanghai, utc)) {
                 results.add(workers.submit(() -> {
                     try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
                         mocked.when(Env::getCurrentEnv).thenReturn(env);
@@ -520,13 +461,24 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
                     }
                 }));
             }
+            Set<Long> returnedIds = new HashSet<>();
             for (Future<TCreatePartitionResult> pending : results) {
                 TCreatePartitionResult result = pending.get(60, TimeUnit.SECONDS);
                 Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+                Assertions.assertEquals(1, result.getPartitionsSize());
+                returnedIds.add(result.getPartitions().get(0).getId());
             }
             Assertions.assertEquals(1, table.getPartitionNum());
-            Assertions.assertEquals("2024-01-04 00:00:00.000000+00:00",
-                    ranges(table).get(0).lowerEndpoint().getKeys().get(0).getStringValue());
+            Assertions.assertEquals(1, returnedIds.size());
+            if (isRange) {
+                Assertions.assertEquals("2024-01-04 00:00:00.000000+00:00",
+                        ranges(table).get(0).lowerEndpoint().getKeys().get(0).getStringValue());
+            } else {
+                ListPartitionItem item = (ListPartitionItem) table.getPartitionInfo()
+                        .getItem(returnedIds.iterator().next());
+                Assertions.assertEquals("2024-06-17 00:00:00.000000+00:00",
+                        item.getItems().get(0).getKeys().get(0).getStringValue());
+            }
         } finally {
             workers.shutdownNow();
         }
@@ -709,24 +661,6 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         try (MockedStatic<AutoBucketCalculator> calculator = Mockito.mockStatic(AutoBucketCalculator.class)) {
             PartitionExprUtil.planAutomaticPartitions(table, values, table.getPartitionInfo());
             calculator.verifyNoInteractions();
-        }
-    }
-
-    @Test
-    void rangeCalculatesBucketsOnlyForNewGaps() throws Exception {
-        OlapTable table = create("range_gap_buckets", "RANGE (date_trunc(ts, 'day')) (PARTITION middle "
-                + "VALUES [('2024-01-04 08:00:00+00:00'), ('2024-01-04 16:00:00+00:00')))");
-        table.setIsAutoBucket(true);
-        ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
-        values.add(List.of(new TNullableStringLiteral().setValue("2024-01-04 00:00:00+00:00")));
-        try (MockedStatic<AutoBucketCalculator> calculator = Mockito.mockStatic(AutoBucketCalculator.class)) {
-            calculator.when(() -> AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(Mockito.any()))
-                    .thenReturn(1);
-            PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(
-                    table, values, table.getPartitionInfo());
-            Assertions.assertEquals(2, plan.buildAddPartitionOps(table).size());
-            calculator.verify(() -> AutoBucketCalculator.calculateAutoBucketsWithBoundsCheck(Mockito.any()),
-                    Mockito.times(1));
         }
     }
 

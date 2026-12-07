@@ -127,7 +127,7 @@ public class RemoteOlapInsertExecutor extends OlapInsertExecutor {
         RemoteOlapTableSink remoteOlapTableSink = (RemoteOlapTableSink) sink;
         PhysicalOlapTableSink physicalOlapTableSink = (PhysicalOlapTableSink) physicalSink;
         OlapInsertCommandContext olapInsertCtx = (OlapInsertCommandContext) insertCtx.orElse(
-                new OlapInsertCommandContext(physicalOlapTableSink.getPartitionIds().isEmpty()));
+                new OlapInsertCommandContext(true));
 
         boolean isStrictMode = ctx.getSessionVariable().getEnableInsertStrict()
                 && physicalOlapTableSink.isPartialUpdate()

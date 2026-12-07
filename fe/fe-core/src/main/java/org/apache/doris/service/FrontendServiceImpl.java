@@ -4737,33 +4737,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 request.getDbId(), request.getTableId(), request.getTxnId(), request.getPartitionValuesSize(),
                 request.getOriginalPartitionValuesSize());
         LOG.debug("Receive create partition request: {}", request);
-        if (!request.isSetOverwriteGroupId() || !Env.getCurrentEnv().isMaster()) {
-            return createPartitionImpl(request);
-        }
-        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
-        long groupId = request.getOverwriteGroupId();
-        ReentrantLock creationLock = manager.getCreationLock(groupId);
-        if (creationLock == null) {
-            return missingOverwriteGroup(groupId);
-        }
-        creationLock.lock();
-        try {
-            // A failed group can disappear while this request waits for another creator.
-            if (manager.getLock(groupId) == null) {
-                return missingOverwriteGroup(groupId);
-            }
-            return createPartitionImpl(request);
-        } finally {
-            creationLock.unlock();
-        }
-    }
-
-    private TCreatePartitionResult missingOverwriteGroup(long groupId) {
-        return new TCreatePartitionResult().setStatus(new TStatus(TStatusCode.RUNTIME_ERROR)
-                .setErrorMsgs(Lists.newArrayList("cannot find task group " + groupId + ", maybe already failed.")));
-    }
-
-    private TCreatePartitionResult createPartitionImpl(TCreatePartitionRequest request) throws TException {
         long dbId = request.getDbId();
         long txnId = request.getTxnId();
         long tableId = request.getTableId();
@@ -4875,8 +4848,21 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 throw new AnalysisException("TIMESTAMPTZ date_trunc automatic partition creation requires "
                         + "original partition values from an upgraded backend");
             }
-            partitionPlan = PartitionExprUtil.planAutomaticPartitions(olapTable, partitionValues, partitionInfo,
-                    request.getOriginalPartitionValues());
+            if (request.isSetOriginalPartitionValues()) {
+                if (partitionInfo.getType() != PartitionType.RANGE
+                        || !partitionInfo.getPartitionColumns().get(0).getType().isTimeStampTz()
+                        || !"date_trunc".equals(PartitionExprUtil.getFunctionIntervalInfo(
+                                partitionInfo.getPartitionExprs(), partitionInfo.getType()).fnName)) {
+                    throw new AnalysisException("Original partition values require TIMESTAMPTZ date_trunc RANGE");
+                }
+                if (request.getOriginalPartitionValuesSize() != partitionValues.size()
+                        || request.getOriginalPartitionValues().stream().anyMatch(row -> row.size() != 1)) {
+                    throw new AnalysisException("Original partition values must align with single-column RANGE values");
+                }
+            }
+            partitionPlan = PartitionExprUtil.planAutomaticPartitions(olapTable,
+                    request.isSetOriginalPartitionValues() ? request.getOriginalPartitionValues() : partitionValues,
+                    partitionInfo);
         } catch (AnalysisException ex) {
             errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
             result.setStatus(errorStatus);
@@ -4919,29 +4905,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
             try {
-                Optional<Long> createdId = Env.getCurrentEnv().addPartition(
-                        db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
-                if (request.isSetOverwriteGroupId()) {
-                    // Only the Catalog's publishing call owns this partition. A concurrent ADD
-                    // or an earlier sender in this group can have won the same name already.
-                    InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
-                    long groupId = request.getOverwriteGroupId();
-                    ReentrantLock taskLock = manager.getLock(groupId);
-                    if (taskLock == null) {
-                        return missingOverwriteGroup(groupId);
-                    }
-                    taskLock.lock();
-                    try {
-                        // Cancellation may finish while the Catalog is creating tablets. Never
-                        // restore ownership or return write targets for that retired group.
-                        if (manager.getLock(groupId) == null) {
-                            return missingOverwriteGroup(groupId);
-                        }
-                        createdId.ifPresent(id -> manager.recordCreatedPartition(groupId, id));
-                    } finally {
-                        taskLock.unlock();
-                    }
-                }
+                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
             } catch (DdlException e) {
                 LOG.warn(e);
                 errorStatus.setErrorMsgs(
@@ -5108,27 +5072,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         result.setPartitions(partitions);
         result.setTablets(tablets);
 
-        if (request.isSetOverwriteGroupId()) {
-            InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
-            long groupId = request.getOverwriteGroupId();
-            ReentrantLock taskLock = manager.getLock(groupId);
-            if (taskLock == null) {
-                return missingOverwriteGroup(groupId);
-            }
-            taskLock.lock();
-            try {
-                if (manager.getLock(groupId) == null) {
-                    return missingOverwriteGroup(groupId);
-                }
-                result.setPartitionIdsToReplace(partitions.stream()
-                        .map(TOlapTablePartition::getId)
-                        .filter(id -> !manager.isCreatedPartition(groupId, id))
-                        .collect(Collectors.toList()));
-            } finally {
-                taskLock.unlock();
-            }
-        }
-
         // build nodes
         List<TNodeInfo> nodeInfos = Lists.newArrayList();
         SystemInfoService systemInfoService = Env.getCurrentSystemInfo();
@@ -5240,8 +5183,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         InsertOverwriteManager overwriteManager = Env.getCurrentEnv().getInsertOverwriteManager();
         ReentrantLock taskLock = overwriteManager.getLock(taskGroupId);
-        ReentrantLock creationLock = overwriteManager.getCreationLock(taskGroupId);
-        if (taskLock == null || creationLock == null) {
+        if (taskLock == null) {
             errorStatus.setErrorMsgs(Lists
                     .newArrayList(new String("cannot find task group " + taskGroupId + ", maybe already failed.")));
             result.setStatus(errorStatus);
@@ -5254,9 +5196,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         ArrayList<Long> newPartitionIds = new ArrayList<>(); // requested temp partition ids. for [7 8]
         boolean needReplace = false;
         List<PartitionResultSnapshot> partitionSnapshots = new ArrayList<>();
-        // Serialize creators independently of task retirement. Cancellation never waits
-        // for this lock or for the Catalog's tablet-creation acknowledgement.
-        creationLock.lock();
         try {
             taskLock.lock();
             // double check lock. maybe taskLock is not null, but has been removed from the Map. means the task failed.
@@ -5277,39 +5216,19 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 // names for [1 2]. if another txn dropped origin partitions, we will fail here. return the exception.
                 // that's reasonable because we want iot-auto-detect txn has as less impact as possible. so only when we
                 // detected the conflict in this RPC, we will fail the txn. it allows more concurrent transactions.
-                for (int i = 0; i < reqPartitionIds.size(); i++) {
-                    long id = reqPartitionIds.get(i);
-                    // A partition created by this group is an intentional identity result,
-                    // not a pending temporary replacement. Other senders must keep writing it.
-                    if (reqPartitionIds.get(i).equals(resultPartitionIds.get(i))
-                            && !overwriteManager.isCreatedPartition(taskGroupId, id)) {
-                        pendingPartitionIds.add(id);
-                    }
+                List<String> pendingPartitionNames = olapTable.getEqualPartitionNames(reqPartitionIds,
+                                resultPartitionIds);
+                for (String name : pendingPartitionNames) {
+                    pendingPartitionIds.add(olapTable.getPartition(name).getId()); // put [1 2]
                 }
-                List<String> pendingPartitionNames = olapTable.getEqualPartitionNames(
-                        pendingPartitionIds, pendingPartitionIds);
 
                 // names for [7 8]
                 List<String> newTempNames = InsertOverwriteUtil
-                        .generateTempPartitionNames(taskGroupId, pendingPartitionIds);
+                        .generateTempPartitionNames(pendingPartitionNames);
                 // a task means one time insert overwrite
                 long taskId = overwriteManager.registerTask(dbId, tableId, newTempNames);
                 overwriteManager.registerTaskInGroup(taskGroupId, taskId);
-                overwriteManager.startPartitionCreation(taskId);
-                taskLock.unlock();
-                try {
-                    InsertOverwriteUtil.addTempPartitions(olapTable, pendingPartitionNames, newTempNames);
-                } finally {
-                    taskLock.lock();
-                    overwriteManager.finishPartitionCreation(taskId);
-                }
-                // A timeout can retire the group while the Catalog is blocked. The creator
-                // cleans late temporary partitions before returning the retired-group error.
-                if (overwriteManager.getLock(taskGroupId) == null) {
-                    result.setStatus(new TStatus(TStatusCode.RUNTIME_ERROR).setErrorMsgs(Lists.newArrayList(
-                            "cannot find task group " + taskGroupId + ", maybe already failed.")));
-                    return result;
-                }
+                InsertOverwriteUtil.addTempPartitions(olapTable, pendingPartitionNames, newTempNames);
                 // now temp partitions are bumped up and use new names. we get their ids and record them.
                 for (String newPartName : newTempNames) {
                     newPartitionIds.add(olapTable.getPartition(newPartName).getId()); // put [7 8]
@@ -5325,11 +5244,20 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 }
             }
 
-            // Resolve the final group decision, including direct formal targets and temporary IDs.
+            // result: [1 2 5 6], make it [7 8 5 6]
+            int idx = 0;
             if (needReplace) {
-                resultPartitionIds.clear();
-                Preconditions.checkState(!overwriteManager.tryReplacePartitionIds(
-                        taskGroupId, reqPartitionIds, resultPartitionIds));
+                for (int i = 0; i < reqPartitionIds.size(); i++) {
+                    if (reqPartitionIds.get(i).equals(resultPartitionIds.get(i))) {
+                        resultPartitionIds.set(i, newPartitionIds.get(idx++));
+                    }
+                }
+            }
+            if (idx != newPartitionIds.size()) {
+                errorStatus.addToErrorMsgs("changed partition number " + idx + " is not correct");
+                result.setStatus(errorStatus);
+                LOG.warn("send create partition error status: {}", result);
+                return result;
             }
 
             olapTable.readLock();
@@ -5346,7 +5274,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return result;
         } finally {
             taskLock.unlock();
-            creationLock.unlock();
         }
 
         if (LOG.isDebugEnabled()) {

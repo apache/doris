@@ -59,8 +59,6 @@ import org.apache.doris.thrift.TListTableStatusResult;
 import org.apache.doris.thrift.TLoadTxnBeginRequest;
 import org.apache.doris.thrift.TLoadTxnCommitRequest;
 import org.apache.doris.thrift.TLoadTxnRollbackRequest;
-import org.apache.doris.thrift.TMasterAddressRequest;
-import org.apache.doris.thrift.TMasterAddressResult;
 import org.apache.doris.thrift.TMaxComputeBlockIdRequest;
 import org.apache.doris.thrift.TMaxComputeBlockIdResult;
 import org.apache.doris.thrift.TMetadataTableRequestParams;
@@ -133,28 +131,6 @@ public class FrontendServiceImplTest extends TestWithFeService {
                         "db=-42, table=7, txn=9, keys=8192, originals=8192"));
                 Assertions.assertEquals(level == Level.DEBUG, appender.contains(Level.DEBUG, value));
             }
-        }
-    }
-
-    @Test
-    public void testGetMasterAddressRedirectsFollowers() throws Exception {
-        Env currentEnv = Mockito.spy(Env.getCurrentEnv());
-        Mockito.doReturn("master.example").when(currentEnv).getMasterHost();
-        Mockito.doReturn(9020).when(currentEnv).getMasterRpcPort();
-        FrontendServiceImpl service = Mockito.spy(new FrontendServiceImpl(exeEnv));
-        Mockito.doReturn(true).when(service).checkToken("test-token");
-        TMasterAddressRequest request = new TMasterAddressRequest().setToken("test-token");
-        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
-            env.when(Env::getCurrentEnv).thenReturn(currentEnv);
-            Mockito.doReturn(false).when(currentEnv).isMaster();
-            TMasterAddressResult follower = service.getMasterAddress(request);
-            Assertions.assertEquals(TStatusCode.NOT_MASTER, follower.getStatus().getStatusCode());
-            Assertions.assertEquals("master.example", follower.getMasterAddress().hostname);
-
-            Mockito.doReturn(true).when(currentEnv).isMaster();
-            TMasterAddressResult master = service.getMasterAddress(request);
-            Assertions.assertEquals(TStatusCode.OK, master.getStatus().getStatusCode());
-            Assertions.assertEquals(follower.getMasterAddress(), master.getMasterAddress());
         }
     }
 

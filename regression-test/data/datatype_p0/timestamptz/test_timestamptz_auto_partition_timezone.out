@@ -63,9 +63,3 @@ p20240105000000
 -- !gap_partitions --
 3
 
--- !overwrite_counts --
-20002	0	1	20000
-
--- !overwrite_middle --
-20000
-

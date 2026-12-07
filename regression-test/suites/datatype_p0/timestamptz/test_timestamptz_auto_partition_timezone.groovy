@@ -140,35 +140,4 @@ suite("test_timestamptz_auto_partition_timezone") {
         WHERE ts >= CAST('2024-01-04 16:00:00.123456+00:00' AS TIMESTAMPTZ(6)) ORDER BY id"""
     qt_gap_partitions """SELECT COUNT(*) FROM information_schema.partitions
         WHERE table_schema = DATABASE() AND table_name = 'tz_auto_range_gaps'"""
-    sql "DROP TABLE IF EXISTS tz_auto_overwrite"
-    sql """CREATE TABLE tz_auto_overwrite (id INT, ts TIMESTAMPTZ(6) NOT NULL)
-        DUPLICATE KEY(id) AUTO PARTITION BY RANGE (date_trunc(ts, 'day'))
-        (PARTITION middle VALUES [('2024-01-04 08:00:00+00:00'), ('2024-01-04 16:00:00+00:00')),
-         PARTITION untouched VALUES [('2024-01-06 00:00:00+00:00'), ('2024-01-07 00:00:00+00:00')))
-        DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
-    sql """INSERT INTO tz_auto_overwrite VALUES
-        (-1, '2024-01-04 10:00:00+00:00'), (-2, '2024-01-06 10:00:00+00:00')"""
-    def originalBatch = sql("SHOW VARIABLES LIKE 'batch_size'")[0][1]
-    def originalParallel = sql("SHOW VARIABLES LIKE 'parallel_pipeline_task_num'")[0][1]
-    def originalAutoCreate = sql("SHOW VARIABLES LIKE 'enable_auto_create_when_overwrite'")[0][1]
-    try {
-        sql "SET enable_auto_create_when_overwrite = true"
-        sql "SET batch_size = 1024"
-        sql "SET parallel_pipeline_task_num = 1"
-        // Flush missing rows before encountering the old middle partition. Reused
-        // metadata must not mark that old partition as newly created and skip overwrite.
-        sql """INSERT OVERWRITE TABLE tz_auto_overwrite PARTITION(*)
-            SELECT number, CAST(IF(number < 20000, '2024-01-04 02:00:00+00:00',
-                '2024-01-04 10:00:00+00:00') AS TIMESTAMPTZ(6))
-            FROM numbers("number"="20001") ORDER BY number"""
-    } finally {
-        sql "SET batch_size = ${originalBatch}"
-        sql "SET parallel_pipeline_task_num = ${originalParallel}"
-        sql "SET enable_auto_create_when_overwrite = ${originalAutoCreate}"
-    }
-    qt_overwrite_counts """SELECT COUNT(*), SUM(id = -1), SUM(id = -2), MAX(id)
-        FROM tz_auto_overwrite"""
-    order_qt_overwrite_middle """SELECT id FROM tz_auto_overwrite
-        WHERE ts = CAST('2024-01-04 10:00:00+00:00' AS TIMESTAMPTZ(6)) ORDER BY id"""
-
 }

@@ -41,9 +41,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
 import com.google.common.collect.RangeMap;
-import com.google.common.collect.RangeSet;
 import com.google.common.collect.TreeRangeMap;
-import com.google.common.collect.TreeRangeSet;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -120,7 +118,6 @@ public class PartitionExprUtil {
     private static LocalDateTime getRangeEnd(LocalDateTime beginTime, FunctionIntervalInfo intervalInfo) {
         String timeUnit = intervalInfo.timeUnit;
         long interval = intervalInfo.interval;
-        LocalDateTime endTime;
         switch (timeUnit) {
             case "year":
                 return beginTime.plusYears(interval);
@@ -129,30 +126,19 @@ public class PartitionExprUtil {
             case "month":
                 return beginTime.plusMonths(interval);
             case "week":
-                endTime = beginTime.plusDays(interval * 7);
-                break;
+                return beginTime.plusDays(interval * 7);
             case "day":
-                endTime = beginTime.plusDays(interval);
-                break;
+                return beginTime.plusDays(interval);
             case "hour":
-                endTime = beginTime.plusHours(interval);
-                break;
+                return beginTime.plusHours(interval);
             case "minute":
-                endTime = beginTime.plusMinutes(interval);
-                break;
+                return beginTime.plusMinutes(interval);
             case "second":
-                endTime = beginTime.plusSeconds(interval);
-                break;
+                return beginTime.plusSeconds(interval);
             default:
-                return null;
+                break;
         }
-        // Doris year zero is not leap. Java counts Feb 29 even when the result is after it:
-        // Feb 27 + one week must end on Mar 6, not Mar 5.
-        LocalDateTime skippedDay = LocalDateTime.of(0, 2, 29, 0, 0);
-        if (beginTime.isBefore(skippedDay) && !endTime.isBefore(skippedDay)) {
-            endTime = endTime.plusDays(1);
-        }
-        return endTime;
+        return null;
     }
 
     /** Separates metadata reuse from DDL and preserves the expected RANGE bounds until result lookup. */
@@ -226,15 +212,9 @@ public class PartitionExprUtil {
         }
     }
 
-    public static AutoPartitionPlan planAutomaticPartitions(
-            OlapTable olapTable, ArrayList<List<TNullableStringLiteral>> partitionValues, PartitionInfo partitionInfo)
-            throws AnalysisException {
-        return planAutomaticPartitions(olapTable, partitionValues, partitionInfo, null);
-    }
-
+    // TIMESTAMPTZ RANGE values are original instants, not session-local date_trunc results.
     public static AutoPartitionPlan planAutomaticPartitions(OlapTable olapTable,
-            ArrayList<List<TNullableStringLiteral>> partitionValues, PartitionInfo partitionInfo,
-            List<List<TNullableStringLiteral>> originalPartitionValues) throws AnalysisException {
+            List<List<TNullableStringLiteral>> partitionValues, PartitionInfo partitionInfo) throws AnalysisException {
         AutoPartitionPlan result = new AutoPartitionPlan();
         ArrayList<Expr> partitionExprs = partitionInfo.getPartitionExprs();
         PartitionType partitionType = partitionInfo.getType();
@@ -243,22 +223,11 @@ public class PartitionExprUtil {
         boolean hasTimestampTz = partitionColumn.stream().anyMatch(column -> column.getType().isTimeStampTz());
         PartitionLookup lookup = hasTimestampTz ? new PartitionLookup(olapTable, partitionInfo) : null;
         FunctionIntervalInfo intervalInfo = getFunctionIntervalInfo(partitionExprs, partitionType);
-        if (originalPartitionValues != null) {
-            if (!hasTimestampTz || partitionType != PartitionType.RANGE
-                    || !"date_trunc".equals(intervalInfo.fnName)) {
-                throw new AnalysisException("Original partition values require TIMESTAMPTZ date_trunc RANGE");
-            }
-            if (originalPartitionValues.size() != partitionValues.size()
-                    || originalPartitionValues.stream().anyMatch(row -> row.size() != 1)) {
-                throw new AnalysisException("Original partition values must align with single-column RANGE values");
-            }
-        }
+        boolean timestampTzRange = hasTimestampTz && partitionType == PartitionType.RANGE
+                && "date_trunc".equals(intervalInfo.fnName);
         Set<String> filterPartitionValues = new HashSet<String>();
 
-        // Different rows in one bucket can need different gaps. Deduplicate original keys,
-        // not floors, when the writer provides them; old requests retain their boundary semantics.
-        for (List<TNullableStringLiteral> partitionValueList
-                : originalPartitionValues == null ? partitionValues : originalPartitionValues) {
+        for (List<TNullableStringLiteral> partitionValueList : partitionValues) {
             PartitionKeyDesc partitionKeyDesc = null;
             String partitionName = "p";
             ArrayList<String> curPartitionValues = new ArrayList<>();
@@ -282,7 +251,7 @@ public class PartitionExprUtil {
                 // Use the catalog's typed parser: historical offsets such as +08:05:43 are valid.
                 // Equivalent instants and fractional precisions must produce the same LIST name.
                 typedKey = PartitionKey.createListPartitionKey(rawValues, partitionColumn);
-                if (originalPartitionValues != null) {
+                if (timestampTzRange) {
                     // A preceding row can already have planned this bucket. Reuse its interval
                     // before reparsing or formatting bounds for every remaining row in the batch.
                     String coveringName = lookup.ranges.get(typedKey);
@@ -312,7 +281,7 @@ public class PartitionExprUtil {
                 LocalDateTime beginLocalDateTime = beginDateTime instanceof DateLiteral
                         ? ((DateLiteral) beginDateTime).getTimeFormatter()
                         : ((TimeStampNsLiteral) beginDateTime).toLocalDateTime();
-                if (originalPartitionValues != null) {
+                if (timestampTzRange) {
                     // Writers preserve legacy session floors for old FE. Use the original UTC
                     // instant here so all writers resolve the same bucket and ADD name.
                     beginLocalDateTime = timestampTzDateTrunc((DateLiteral) beginDateTime, intervalInfo.timeUnit);
@@ -333,6 +302,13 @@ public class PartitionExprUtil {
                     rangeStart = beginLocalDateTime.minusDays((((DateLiteral) beginDateTime).daynr() + 5) % 7);
                 }
                 LocalDateTime endLocalDateTime = getRangeEnd(rangeStart, intervalInfo);
+                // Java treats year zero as leap; Doris does not. Correct only the new UTC
+                // TIMESTAMPTZ calculation, without changing other automatic partition types.
+                LocalDateTime skippedDay = LocalDateTime.of(0, 2, 29, 0, 0);
+                if (timestampTzRange && rangeStart.isBefore(skippedDay) && !endLocalDateTime.isBefore(skippedDay)
+                        && !List.of("year", "quarter", "month").contains(intervalInfo.timeUnit)) {
+                    endLocalDateTime = endLocalDateTime.plusDays(1);
+                }
                 LiteralExpr endDateTime = beginDateTime instanceof DateLiteral
                         ? new DateLiteral(endLocalDateTime, beginDateTime.getType())
                         : new TimeStampNsLiteral(endLocalDateTime);
@@ -373,15 +349,11 @@ public class PartitionExprUtil {
                 throw new AnalysisException("now only support range and list partition");
             }
 
-            Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
-            if (partitionType == PartitionType.RANGE && partitionColumn.get(0).getType().isTimeStampTz()
-                    && "date_trunc".equalsIgnoreCase(intervalInfo.fnName)) {
-                descriptions = timestampTzRangePartitions(lookup, partitionInfo, partitionName, partitionKeyDesc,
-                        result, originalPartitionValues == null ? null : typedKey);
+            if (timestampTzRange) {
+                planTimestampTzRangePartition(lookup, partitionInfo, partitionName, partitionKeyDesc, result, typedKey);
             } else {
-                descriptions.put(partitionName, partitionKeyDesc);
+                result.descriptions.put(partitionName, partitionKeyDesc);
             }
-            result.descriptions.putAll(descriptions);
         }
         return result;
     }
@@ -481,40 +453,22 @@ public class PartitionExprUtil {
         }
     }
 
-    private static Map<String, PartitionKeyDesc> timestampTzRangePartitions(PartitionLookup lookup,
+    private static void planTimestampTzRangePartition(PartitionLookup lookup,
             PartitionInfo partitionInfo, String canonicalName, PartitionKeyDesc requestedDesc, AutoPartitionPlan plan,
             PartitionKey originalKey)
             throws AnalysisException {
-        Map<String, PartitionKeyDesc> descriptions = Maps.newHashMap();
         List<Column> columns = partitionInfo.getPartitionColumns();
         Range<PartitionKey> requested = Range.closedOpen(
                 PartitionKey.createPartitionKey(requestedDesc.getLowerValues(), columns),
                 PartitionKey.createPartitionKey(requestedDesc.getUpperValues(), columns));
-        Set<Range<PartitionKey>> gaps;
-        if (originalKey != null) {
-            gaps = Collections.singleton(lookup.gapContaining(originalKey, requested));
-        } else {
-            RangeSet<PartitionKey> missing = TreeRangeSet.create();
-            missing.add(requested);
-            for (Map.Entry<Range<PartitionKey>, String> entry
-                    : lookup.ranges.subRangeMap(requested).asMapOfRanges().entrySet()) {
-                missing.remove(entry.getKey());
-                // subRangeMap clips the bounds; validate the original complete range at result lookup.
-                plan.expectedRanges.put(entry.getValue(), lookup.fullRanges.get(entry.getValue()));
-            }
-            gaps = missing.asRanges();
-        }
-        // Consume lookup views before indexing new gaps. Later rows must reuse planned gaps.
-        for (Range<PartitionKey> gap : gaps) {
-            String baseName = gap.equals(requested) ? canonicalName
-                    : "p" + timestampTzBoundaryName(gap.lowerEndpoint())
-                            + "_" + timestampTzBoundaryName(gap.upperEndpoint());
-            String name = lookup.allocateName(baseName);
-            lookup.addRange(name, gap);
-            plan.expectedRanges.put(name, gap);
-            descriptions.put(name, timestampTzRangeDescription(gap));
-        }
-        return descriptions;
+        Range<PartitionKey> gap = lookup.gapContaining(originalKey, requested);
+        String baseName = gap.equals(requested) ? canonicalName
+                : "p" + timestampTzBoundaryName(gap.lowerEndpoint())
+                        + "_" + timestampTzBoundaryName(gap.upperEndpoint());
+        String name = lookup.allocateName(baseName);
+        lookup.addRange(name, gap);
+        plan.expectedRanges.put(name, gap);
+        plan.descriptions.put(name, timestampTzRangeDescription(gap));
     }
 
     private static PartitionKeyDesc timestampTzRangeDescription(Range<PartitionKey> range) {
@@ -550,14 +504,20 @@ public class PartitionExprUtil {
 
     private static PartitionValue getPartitionFromDate(Type partitionColumnType, LiteralExpr dateLiteral)
             throws AnalysisException {
-        LiteralExpr maximum = partitionColumnType.isTimeStampNs()
-                ? new TimeStampNsLiteral(true) : new DateLiteral(partitionColumnType, true);
-        // Only an upper-domain overflow means MAXVALUE. An invalid intermediate date
-        // such as year-zero Feb 29 must never turn a daily partition into an unbounded range.
-        if (dateLiteral.compareLiteral(maximum) > 0) {
-            return PartitionValue.MAX_VALUE;
+        if (partitionColumnType.isTimeStampTz()) {
+            // Only upper-domain overflow is MAXVALUE; an invalid date must not create
+            // an unbounded TIMESTAMPTZ partition.
+            if (dateLiteral.compareLiteral(new DateLiteral(partitionColumnType, true)) > 0) {
+                return PartitionValue.MAX_VALUE;
+            }
+            dateLiteral.checkValueValid();
+        } else {
+            try {
+                dateLiteral.checkValueValid();
+            } catch (AnalysisException e) {
+                return PartitionValue.MAX_VALUE;
+            }
         }
-        dateLiteral.checkValueValid();
 
         if (isMinimumTimeStampNs(dateLiteral) || partitionColumnType.isTimeStampTz()) {
             return new PartitionValue(dateLiteral.getStringValue());
