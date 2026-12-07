@@ -651,7 +651,6 @@ void MetaServiceImpl::start_tablet_job(::google::protobuf::RpcController* contro
     }
 }
 
-
 static bool should_accept_cumulative_point(const std::string& instance_id, int64_t tablet_id,
                                            const TabletCompactionJobPB& compaction,
                                            const TabletCompactionJobPB& recorded_compaction,

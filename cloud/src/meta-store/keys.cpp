@@ -363,7 +363,7 @@ static void encode_mow_tablet_job_prefix(const MowTabletJobInfo& in, std::string
 
 void mow_tablet_job_key(const MowTabletJobInfo& in, std::string* out) {
     encode_mow_tablet_job_prefix(in, out);
-    encode_int64(std::get<2>(in), out);               // initiator
+    encode_int64(std::get<2>(in), out); // initiator
 }
 
 std::pair<std::string, std::string> mow_tablet_job_key_range(const std::string& instance_id,
