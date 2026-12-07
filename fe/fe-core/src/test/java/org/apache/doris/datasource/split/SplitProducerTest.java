@@ -964,8 +964,17 @@ class SplitProducerTest {
 
     private static List<Long> drain(SplitSource source, int batchSize) throws Exception {
         List<Long> result = new ArrayList<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (true) {
-            List<TScanRangeLocations> batch = source.getNextBatch(batchSize);
+            Assertions.assertTrue(System.nanoTime() < deadline, "Split production must reach EOF");
+            List<TScanRangeLocations> batch;
+            try {
+                batch = source.getNextBatch(batchSize);
+            } catch (SplitSource.SplitPendingException pending) {
+                // A long-poll timeout is INCOMPLETE on the real RPC path, not EOF or producer failure.
+                // Keep the same bounded drain deadline so a stalled producer still fails the test.
+                continue;
+            }
             Assertions.assertTrue(batch.size() <= batchSize);
             if (batch.isEmpty()) {
                 return result;
