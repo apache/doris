@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <arrow/type.h>
+#include <arrow/util/key_value_metadata.h>
 #include <brpc/closure_guard.h>
 #include <brpc/controller.h>
 #include <bthread/bthread.h>
@@ -29,6 +31,7 @@
 
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/writer/varrow_flight_result_writer.h"
+#include "format/arrow/arrow_utils.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
 
@@ -73,6 +76,64 @@ private:
     std::function<void()> _close_cb;
     std::function<void()> _data_cb;
 };
+
+TEST_F(ArrowResultBlockBufferTest, LegacySchemaReadDoesNotAdvertiseUnnegotiatedDateEncoding) {
+    MockRuntimeState state;
+    const auto metadata = arrow::key_value_metadata({ARROW_DORIS_DATE_ENCODING_KEY, "unrelated"},
+                                                    {ARROW_DORIS_DATE_ENCODING, "kept"});
+    const auto original = arrow::schema({arrow::field("d", arrow::date32())}, metadata);
+    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, original, 16);
+    std::shared_ptr<arrow::Schema> actual;
+    ASSERT_TRUE(buffer.get_schema(&actual).ok());
+    ASSERT_NE(actual->metadata(), nullptr);
+    EXPECT_FALSE(actual->metadata()->Contains(ARROW_DORIS_DATE_ENCODING_KEY));
+    EXPECT_EQ(actual->metadata()->Get("unrelated").ValueOrDie(), "kept");
+    EXPECT_TRUE(original->metadata()->Contains(ARROW_DORIS_DATE_ENCODING_KEY));
+}
+
+TEST_F(ArrowResultBlockBufferTest, DateSchemaNegotiationPersistsAndCannotUndoFallback) {
+    MockRuntimeState state;
+    const auto field_metadata = arrow::key_value_metadata({"field_key"}, {"field_value"});
+    const auto date = arrow::field("d", arrow::date32(), true, field_metadata);
+    const auto metadata = arrow::key_value_metadata({ARROW_DORIS_DATE_ENCODING_KEY, "other"},
+                                                    {ARROW_DORIS_DATE_ENCODING, "kept"});
+    const auto original = arrow::schema({arrow::field("s", arrow::struct_({date}))}, metadata);
+    ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, original, 16);
+    std::shared_ptr<arrow::Schema> actual;
+    ASSERT_TRUE(buffer.get_schema(&actual, true).ok());
+    EXPECT_TRUE(actual->Equals(*original, true));
+    ASSERT_TRUE(buffer.get_schema(&actual).ok());
+    EXPECT_TRUE(actual->Equals(*original, true));
+    ASSERT_TRUE(buffer.get_schema(&actual, false).ok());
+    EXPECT_FALSE(actual->metadata()->Contains(ARROW_DORIS_DATE_ENCODING_KEY));
+    EXPECT_EQ(actual->metadata()->Get("other").ValueOrDie(), "kept");
+    EXPECT_TRUE(actual->field(0)->Equals(original->field(0), true));
+    const auto fallback = actual;
+    // A delayed true probe cannot invalidate tickets already issued for the common schema.
+    ASSERT_TRUE(buffer.get_schema(&actual, true).ok());
+    EXPECT_TRUE(actual->Equals(*fallback, true));
+    ASSERT_TRUE(buffer.get_schema(&actual).ok());
+    EXPECT_TRUE(actual->Equals(*fallback, true));
+    EXPECT_TRUE(original->metadata()->Contains(ARROW_DORIS_DATE_ENCODING_KEY));
+    buffer.cancel(Status::Cancelled("schema failure"));
+    EXPECT_FALSE(buffer.get_schema(&actual, true).ok());
+}
+
+TEST_F(ArrowResultBlockBufferTest, SchemaNegotiationPreservesUnrelatedAndUnknownContracts) {
+    MockRuntimeState state;
+    for (const auto& metadata :
+         {arrow::key_value_metadata({"other"}, {"kept"}),
+          arrow::key_value_metadata({ARROW_DORIS_DATE_ENCODING_KEY}, {"future-encoding"})}) {
+        const auto original = arrow::schema({arrow::field("v", arrow::int64())}, metadata);
+        ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, original, 16);
+        std::shared_ptr<arrow::Schema> actual;
+        for (const auto policy :
+             {std::optional<bool>(), std::optional<bool>(true), std::optional<bool>(false)}) {
+            ASSERT_TRUE(buffer.get_schema(&actual, policy).ok());
+            EXPECT_TRUE(actual->Equals(*original, true));
+        }
+    }
+}
 
 TEST_F(ArrowResultBlockBufferTest, TestArrowResultBlockBuffer) {
     MockRuntimeState state;

@@ -2166,7 +2166,8 @@ protected:
     }
 
     Status read_variant_root_rows(const SegmentFooterPB& footer, const std::string& file_path,
-                                  std::vector<std::optional<std::string>>* out_rows) {
+                                  std::vector<std::optional<std::string>>* out_rows,
+                                  ColumnPtr* retained_values = nullptr) {
         DCHECK(out_rows != nullptr);
         io::FileReaderSPtr file_reader;
         RETURN_IF_ERROR(io::global_local_filesystem()->open_file(file_path, &file_reader));
@@ -2209,6 +2210,10 @@ protected:
             } else {
                 out_rows->emplace_back(variant_json_at(*data, row));
             }
+        }
+        // JSON text cannot distinguish a persisted DATE tag from an accidentally stored string.
+        if (retained_values != nullptr) {
+            *retained_values = std::move(result);
         }
         return Status::OK();
     }
@@ -2425,6 +2430,65 @@ TEST_F(VariantColumnWriterReaderTest, UntypedUuidPathRoundTrip) {
     EXPECT_EQ(actual, (std::vector<std::optional<std::string>> {
                               R"({"u":"00112233-4455-6677-8899-aabbccddeeff"})", "{}",
                               R"({"u":"00112233-4455-6677-8899-aabbccddeeff"})"}));
+}
+
+void expect_nested_date_storage_values(const IColumn& column, const std::vector<int32_t>& days) {
+    const auto& values = assert_cast<const ColumnVariantV2&>(*remove_nullable(column.get_ptr()));
+    ASSERT_EQ(values.size(), days.size());
+    for (size_t row = 0; row < days.size(); ++row) {
+        SCOPED_TRACE(row);
+        VariantRef profile;
+        VariantRef date;
+        ASSERT_TRUE(values.get_value_ref(row).object_find(StringRef("profile"), &profile));
+        ASSERT_TRUE(profile.object_find(StringRef("d"), &date));
+        ASSERT_EQ(date.basic_type(), VariantBasicType::PRIMITIVE);
+        ASSERT_EQ(date.primitive_id(), VariantPrimitiveId::DATE);
+        EXPECT_EQ(date.get_date(), days[row]);
+    }
+}
+
+TEST_F(VariantColumnWriterReaderTest, NestedYearZeroDateTagSurvivesNativeStorage) {
+    init_variant_tablet(10101, 2);
+    const std::vector<int32_t> days {-719528, -719470, -719468, 0, 2932896};
+    VariantBatchBuilder builder;
+    for (const auto day : days) {
+        auto row = builder.begin_row();
+        auto object = row.start_object();
+        object.add_key(StringRef("profile"));
+        auto profile = row.start_object();
+        profile.add_key(StringRef("d"));
+        row.add_date(day);
+        profile.finish();
+        object.finish();
+        row.finish();
+    }
+    auto source = ColumnVariantV2::create();
+    source->insert_encoded_batch(builder.finish_batch());
+    ASSERT_FALSE(source->is_typed());
+    SegmentFooterPB footer;
+    std::string file_path;
+    ASSERT_TRUE(write_variant_segment(source->get_ptr(),
+                                      std::make_shared<DataTypeVariantV2>(2, false), "nested_date",
+                                      &footer, &file_path, 1)
+                        .ok());
+    const auto* meta = find_footer_column_meta_by_relative_path(footer, "profile.d");
+    ASSERT_NE(meta, nullptr);
+    EXPECT_EQ(meta->type(), static_cast<int>(FieldType::OLAP_FIELD_TYPE_DATEV2));
+    std::vector<std::optional<std::string>> json;
+    ColumnPtr stored;
+    ASSERT_TRUE(read_variant_root_rows(footer, file_path, &json, &stored).ok());
+    ASSERT_NO_FATAL_FAILURE(expect_nested_date_storage_values(*stored, days));
+}
+
+TEST(VariantPathBuilderTest, GregorianOnlyLeapDayRemainsAnEncodedFallback) {
+    VariantBatchBuilder values;
+    auto row = values.begin_row();
+    row.add_date(-719469);
+    row.finish();
+    const auto batch = values.finish_batch();
+    segment_v2::VariantPathBuilder path(PathInData("d"));
+    ASSERT_TRUE(path.append(batch.value_at(0), 0).ok());
+    EXPECT_EQ(remove_nullable(path.type())->get_primitive_type(), TYPE_JSONB);
 }
 
 TEST_P(VariantWriterCompatibilityTest, materialized_array_preserves_middle_row_gap) {

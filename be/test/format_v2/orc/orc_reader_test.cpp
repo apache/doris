@@ -4788,6 +4788,10 @@ protected:
                                       const std::string& match, bool date_predicate = false);
     void check_dictionary_date_filters(const std::string& path, bool lazy, bool date_predicate);
 
+    void check_date_probe_fixture(bool malformed);
+    void check_date_probe_io(const std::string& path, bool project_date,
+                             std::array<size_t, 2>* io_stats);
+
     void check_date_aggregate_counts(const std::string& layout, const std::string& count,
                                      int column_id);
     void check_alternating_date_ranges(int stripe_count);
@@ -13999,6 +14003,78 @@ TEST_F(NewOrcReaderTest, DatePreflightSkipsMalformedIndexInPrunedStripe) {
             VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
     ASSERT_TRUE(reader->open(request).ok());
     EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max, 1);
+}
+
+void omit_preflight_file_date_bounds(const std::string& source, const std::string& destination) {
+    std::ifstream input(source, std::ios::binary | std::ios::ate);
+    ASSERT_TRUE(input.good());
+    const auto size = input.tellg();
+    ASSERT_GT(size, 0);
+    input.seekg(0);
+    std::string data(static_cast<size_t>(size), '\0');
+    input.read(data.data(), size);
+    ASSERT_TRUE(input.good());
+    const auto reader = ::orc::createReader(
+            std::make_unique<MemoryInputStream>(data.data(), data.size()), ::orc::ReaderOptions());
+    const auto footer_end = data.size() - reader->getFilePostscriptLength() - 1;
+    const auto footer_start = footer_end - reader->getFileFooterLength();
+    // Only the file footer's DATE bounds [0,1] (field 7) become unknown field 15.
+    // Stripe statistics, counts, data and malformed unused indexes remain byte-identical.
+    const std::string date_bounds("\x3a\x04\x08\x00\x10\x02", 6);
+    const auto offset = data.find(date_bounds, footer_start);
+    ASSERT_NE(offset, std::string::npos);
+    ASSERT_LE(offset + date_bounds.size(), footer_end);
+    ASSERT_EQ(data.find(date_bounds, offset + 1), std::string::npos);
+    data[offset] = '\x7a';
+    std::ofstream output(destination, std::ios::binary);
+    output.write(data.data(), static_cast<std::streamsize>(data.size()));
+    ASSERT_TRUE(output.good());
+}
+
+void NewOrcReaderTest::check_date_probe_io(const std::string& path, bool project_date,
+                                           std::array<size_t, 2>* io_stats) {
+    RuntimeProfile profile("date_probe_io");
+    io::FileReaderStats stats;
+    auto io_ctx = std::make_shared<io::IOContext>();
+    io_ctx->file_reader_stats = &stats;
+    auto reader = create_reader_for_path(path, &profile, io_ctx);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->predicate_columns = {field_projection(0)};
+    if (project_date) {
+        request->non_predicate_columns = {field_projection(1)};
+    }
+    request->conjuncts = {
+            VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 7))};
+    ASSERT_TRUE(reader->open(request).ok());
+    ASSERT_NE(profile.get_counter("OrcRowReadersCreated"), nullptr);
+    // Both probe evaluators must actually run; a globally safe file would create neither.
+    EXPECT_EQ(profile.get_counter("OrcRowReadersCreated")->value(), project_date ? 2 : 0);
+    EXPECT_EQ(reader->reader_statistics().filtered_row_groups_by_min_max, 1);
+    ASSERT_TRUE(reader->close().ok());
+    *io_stats = {stats.read_calls, stats.read_bytes};
+}
+
+void NewOrcReaderTest::check_date_probe_fixture(bool malformed) {
+    SCOPED_TRACE(malformed);
+    const auto* filename = malformed ? "date_preflight_bad_index.orc" : "date_preflight.orc";
+    const auto source =
+            find_repo_file(std::string("be/test/exec/test_data/orc_scanner/") + filename);
+    const auto path = (_test_dir / filename).string();
+    ASSERT_NO_FATAL_FAILURE(omit_preflight_file_date_bounds(source.string(), path));
+    std::array<std::array<size_t, 2>, 2> io {};
+    for (const bool project_date : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(check_date_probe_io(path, project_date, &io[project_date]));
+    }
+    EXPECT_GT(io[0][0], 0);
+    EXPECT_EQ(io[1], io[0]);
+}
+
+TEST_F(NewOrcReaderTest, DateStripeProbesDoNotReadPrunedIndexesWithoutFileBounds) {
+    for (const bool malformed : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(check_date_probe_fixture(malformed));
+    }
 }
 
 TEST_F(NewOrcReaderTest, DateCountRejectsTruncatedNestedStatistics) {

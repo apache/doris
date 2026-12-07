@@ -96,6 +96,14 @@ type would change values such as `LENGTH(c)`. Use a migration reader/writer
 that retains physical CHAR semantics for these files; ordinary STRING and
 VARCHAR values must not be blanket-trimmed.
 
+Before Arrow reads ORC stripes, the tool makes an additional streaming pass over
+DATE-bearing top-level columns with PyORC. It checks the raw 64-bit DATE ordinals
+against the legacy Doris range, preventing values such as `4294967296` from
+wrapping to a valid-looking 32-bit day. NULL-hidden values are not inspected.
+This pass streams rows, including siblings in selected structs; SDK buffering
+and a single large nested row can still require substantial memory. ORC inputs
+must have a STRUCT root, as Doris exports do.
+
 Keep the original files and record which files were converted. Query the
 new files with the corrected reader, comparing row counts, NULLs, modern
 dates, and the year-zero boundary dates against authoritative source values.
@@ -119,8 +127,17 @@ but visible DATE values in the ambiguous year-zero window are rejected before
 materialization. Unknown encoding markers are also rejected for requested
 DATE columns. NULL containers do not expose their hidden child values.
 
+For ordinary queries, an upgraded FE asks every result BE to select its DATE
+schema contract before publishing tickets. If old and new BEs participate,
+all endpoints use the common unmarked schema; full schema equality is still
+required. New BEs also start unmarked for older FEs. Local and proxied result
+streams retain that selected schema. Modern DATE queries remain available
+during the rollout; Remote Doris year-zero queries require an upgraded FE
+and all result BEs to advertise the marked contract.
+
 Complete each cluster's FE and BE upgrade together before resuming prepared
-queries returning DATE: older FEs do not advertise the new schema marker.
+queries returning DATE. Their schema is analyzed before result endpoints are
+known, so it cannot use ordinary-query negotiation during a mixed upgrade.
 
 Upgrade Remote Doris consumers before their producers. Year-zero queries from
 an upgraded consumer to an old producer fail until the producer is upgraded.

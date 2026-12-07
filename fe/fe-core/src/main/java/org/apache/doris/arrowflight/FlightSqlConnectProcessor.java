@@ -108,10 +108,51 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
     //     handleFieldList(tableName);
     // }
 
+    private static class FetchedSchemas {
+        private Schema first;
+        private Schema mismatch;
+        private FlightSqlEndpointsLocation mismatchEndpoint;
+        private boolean marked;
+        private boolean unmarked;
+        private boolean unknown;
+
+        private void add(Schema schema, FlightSqlEndpointsLocation endpoint) {
+            String encoding = schema.getCustomMetadata().get(FlightSqlSchemaHelper.DORIS_DATE_ENCODING_KEY);
+            marked |= FlightSqlSchemaHelper.DORIS_DATE_ENCODING.equals(encoding);
+            unmarked |= encoding == null;
+            unknown |= encoding != null && !FlightSqlSchemaHelper.DORIS_DATE_ENCODING.equals(encoding);
+            // Keep at most two schemas even for wide queries with many parallel result endpoints.
+            if (first == null) {
+                first = schema;
+            } else if (mismatch == null && !first.equals(schema)) {
+                mismatch = schema;
+                mismatchEndpoint = endpoint;
+            }
+        }
+    }
+
     public void fetchArrowFlightSchema(int timeoutMs) {
         if (ctx.getFlightSqlEndpointsLocations().isEmpty()) {
             throw new RuntimeException("fetch arrow flight schema failed, no FlightSqlEndpointsLocations.");
         }
+        FetchedSchemas schemas = fetchArrowFlightSchemas(timeoutMs, true);
+        if (schemas.marked && schemas.unmarked && !schemas.unknown) {
+            // Old BEs ignore the capability field. Select a real common stream schema on every
+            // endpoint before tickets escape; ignoring metadata only here would misdescribe DoGet.
+            schemas = fetchArrowFlightSchemas(timeoutMs, false);
+        }
+        if (schemas.mismatch != null) {
+            throw new RuntimeException("Read Arrow Flight Schema failed.", new RuntimeException(String.format(
+                    "The schema returned by results BE is different, first schema: %s, "
+                            + "new schema: %s, queryId: %s, backend: %s", schemas.first, schemas.mismatch,
+                    DebugUtil.printId(schemas.mismatchEndpoint.getFinstId()),
+                    schemas.mismatchEndpoint.getResultInternalServiceAddr())));
+        }
+        arrowSchema = schemas.first;
+    }
+
+    private FetchedSchemas fetchArrowFlightSchemas(int timeoutMs, boolean includeDateEncoding) {
+        FetchedSchemas schemas = new FetchedSchemas();
         for (FlightSqlEndpointsLocation endpointLoc : ctx.getFlightSqlEndpointsLocations()) {
             TNetworkAddress address = endpointLoc.getResultInternalServiceAddr();
             TUniqueId tid = endpointLoc.getFinstId();
@@ -119,7 +160,8 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
             Types.PUniqueId queryId = Types.PUniqueId.newBuilder().setHi(tid.hi).setLo(tid.lo).build();
             try {
                 InternalService.PFetchArrowFlightSchemaRequest request
-                        = InternalService.PFetchArrowFlightSchemaRequest.newBuilder().setFinstId(queryId).build();
+                        = InternalService.PFetchArrowFlightSchemaRequest.newBuilder().setFinstId(queryId)
+                                .setIncludeDorisDateEncoding(includeDateEncoding).build();
 
                 Future<InternalService.PFetchArrowFlightSchemaResult> future = BackendServiceProxy.getInstance()
                         .fetchArrowFlightSchema(address, request);
@@ -148,7 +190,6 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
                     try (RootAllocator rootAllocator = new RootAllocator(Integer.MAX_VALUE);
                             ArrowStreamReader arrowStreamReader = new ArrowStreamReader(
                                     new ByteArrayInputStream(pResult.getSchema().toByteArray()), rootAllocator)) {
-                        Schema schema;
                         // SchemaRoot belongs to ArrowStreamReader, it will be released when ArrowStreamReader is closed
                         VectorSchemaRoot root = arrowStreamReader.getVectorSchemaRoot();
                         List<FieldVector> fieldVectors = root.getFieldVectors();
@@ -162,16 +203,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
                             fields.add(FlightSqlSchemaHelper.withDorisTypeMetadata(
                                     root.getSchema().getFields().get(i), resultOutputExprs.get(i).getType()));
                         }
-                        // Compare and advertise the same complete metadata regardless of BE upgrade order.
-                        schema = new Schema(fields, root.getSchema().getCustomMetadata());
-                        if (arrowSchema == null) {
-                            arrowSchema = schema;
-                        } else if (!arrowSchema.equals(schema)) {
-                            throw new RuntimeException(String.format(
-                                    "The schema returned by results BE is different, first schema: %s, "
-                                            + "new schema: %s, queryId: %s，backend: %s", arrowSchema, schema,
-                                    DebugUtil.printId(tid), address));
-                        }
+                        schemas.add(new Schema(fields, root.getSchema().getCustomMetadata()), endpointLoc);
                     } catch (Exception e) {
                         throw new RuntimeException("Read Arrow Flight Schema failed.", e);
                     }
@@ -196,6 +228,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
                         DebugUtil.printId(tid), address), e);
             }
         }
+        return schemas;
     }
 
     @Override

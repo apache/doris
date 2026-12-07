@@ -261,6 +261,49 @@ class LegacyDateMigrationTest(unittest.TestCase):
                     self.assertFalse(output.exists())
                     self.assertFalse(list(Path(directory).glob('.legacy-date-*')))
 
+    def test_orc_wide_raw_date_ordinals_are_rejected_before_arrow_narrowing(self):
+        class RawDate(pyorc.converters.ORCConverter):
+            @staticmethod
+            def to_orc(value):
+                return value
+
+        shapes = [('date', lambda day: day),
+                  ('struct<d:date>', lambda day: (day,)),
+                  ('array<date>', lambda day: [None, day]),
+                  ('map<string,date>', lambda day: {'key': day}),
+                  ('map<date,string>', lambda day: {day: 'value'})]
+        with tempfile.TemporaryDirectory() as directory:
+            for index, (shape, wrap) in enumerate(shapes):
+                for day in [4294967296, -4294967296, 4294247769, 4297900192, -(2**63), 2**63 - 1]:
+                    with self.subTest(shape=shape, day=day):
+                        source = Path(directory) / 'wide-date.orc'
+                        output = Path(directory) / f'converted-{index}-{day}.orc'
+                        with source.open('wb') as stream:
+                            writer = pyorc.Writer(stream, f'struct<v:{shape}>',
+                                                  converters={pyorc.TypeKind.DATE: RawDate})
+                            writer.write((None,))
+                            writer.write((wrap(day),))
+                            writer.close()
+                        before = source.read_bytes()
+                        # The SDK holds int64 days; Arrow can silently wrap these to valid int32 days.
+                        with self.assertRaisesRegex(ValueError, 'DATE.*range'):
+                            migrate(source, output, 'orc', True)
+                        self.assertEqual(before, source.read_bytes())
+                        self.assertFalse(output.exists())
+                        self.assertFalse(list(Path(directory).glob('.legacy-date-*')))
+
+    def test_orc_non_struct_root_is_rejected_before_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, output = Path(directory) / 'source.orc', Path(directory) / 'output.orc'
+            with source.open('wb') as stream:
+                writer = pyorc.Writer(stream, 'array<int>')
+                writer.write([1, 2])
+                writer.close()
+            with self.assertRaisesRegex(ValueError, 'STRUCT root'):
+                migrate(source, output, 'orc', True)
+            self.assertFalse(output.exists())
+            self.assertFalse(list(Path(directory).glob('.legacy-date-*')))
+
     def test_orc_timestamps_are_rejected_before_materialization(self):
         with tempfile.TemporaryDirectory() as directory:
             for nested in [False, True]:

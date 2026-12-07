@@ -15,8 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <arrow/array/array_primitive.h>
 #include <arrow/flight/client.h>
 #include <arrow/flight/sql/server.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/reader.h>
+#include <arrow/util/key_value_metadata.h>
 #include <brpc/server.h>
 #include <gtest/gtest.h>
 #include <thrift/protocol/TBinaryProtocol.h>
@@ -28,7 +32,9 @@
 #include <future>
 #include <thread>
 
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "exec/pipeline/dependency.h"
+#include "format/arrow/arrow_utils.h"
 #include "load/channel/load_stream_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/result_buffer_mgr.h"
@@ -77,6 +83,49 @@ protected:
         ASSERT_TRUE(_buffer->add_batch(&_state, block).ok());
         ASSERT_FALSE(_dep->ready());
     }
+    void fill_date_buffer() {
+        ++_id.lo;
+        _statement->query_id = _id;
+        const auto metadata = arrow::key_value_metadata({ARROW_DORIS_DATE_ENCODING_KEY},
+                                                        {ARROW_DORIS_DATE_ENCODING});
+        const auto schema = arrow::schema({arrow::field("d", arrow::date32())}, metadata);
+        std::shared_ptr<ResultBlockBufferBase> buffer;
+        ASSERT_TRUE(_mgr.create_sender(_id, 16, &buffer, &_state, true, schema).ok());
+        _buffer = std::dynamic_pointer_cast<ArrowFlightResultBlockBuffer>(buffer);
+        _buffer->set_dependency(_state.fragment_instance_id(), _dep);
+        DateV2Value<DateV2ValueType> date;
+        ASSERT_TRUE(date.get_date_from_daynr(epoch_days_to_daynr(0)));
+        auto block = std::make_shared<Block>(ColumnHelper::create_block<DataTypeDateV2>(
+                {date.to_date_int_val(), date.to_date_int_val()}));
+        ASSERT_TRUE(_buffer->add_batch(&_state, block).ok());
+    }
+    static void check_date_batch(ArrowFlightBatchReaderBase& reader,
+                                 const std::shared_ptr<arrow::Schema>& advertised) {
+        EXPECT_TRUE(reader.schema()->Equals(*advertised, true));
+        std::shared_ptr<arrow::RecordBatch> batch;
+        ASSERT_TRUE(reader.ReadNext(&batch).ok());
+        ASSERT_NE(batch, nullptr);
+        ASSERT_TRUE(batch->ValidateFull().ok());
+        EXPECT_TRUE(batch->schema()->Equals(*advertised, true));
+        ASSERT_EQ(batch->num_rows(), 2);
+        ASSERT_EQ(batch->column(0)->type_id(), arrow::Type::DATE32);
+        const auto& dates = static_cast<const arrow::Date32Array&>(*batch->column(0));
+        EXPECT_EQ(dates.Value(0), 0);
+        EXPECT_EQ(dates.Value(1), 0);
+    }
+    void check_local_date_schema(bool include_encoding) {
+        fill_date_buffer();
+        ASSERT_FALSE(HasFatalFailure());
+        std::shared_ptr<arrow::Schema> advertised;
+        ASSERT_TRUE(_buffer->get_schema(&advertised, true).ok());
+        if (!include_encoding) {
+            ASSERT_TRUE(_buffer->get_schema(&advertised, false).ok());
+        }
+        auto result = ArrowFlightBatchLocalReader::Create(_statement);
+        ASSERT_TRUE(result.ok()) << result.status();
+        check_date_batch(**result, advertised);
+        ASSERT_TRUE((*result)->Close().ok());
+    }
     bool registered() {
         std::shared_ptr<ArrowFlightResultBlockBuffer> found;
         return _mgr.find_buffer(_id, found).ok();
@@ -89,6 +138,14 @@ protected:
     std::shared_ptr<Dependency> _dep;
     std::shared_ptr<QueryStatement> _statement;
 };
+
+TEST_F(ArrowFlightCancelTest, LocalDateStreamRetainsNegotiatedEncoding) {
+    check_local_date_schema(true);
+}
+
+TEST_F(ArrowFlightCancelTest, LocalDateStreamRetainsMixedVersionFallback) {
+    check_local_date_schema(false);
+}
 
 TEST_F(ArrowFlightCancelTest, EarlyCloseReleasesBackpressuredBuffer) {
     fill_buffer();
@@ -471,6 +528,46 @@ protected:
         ExecEnv::GetInstance()->_internal_client_cache = _previous_cache;
         ArrowFlightCancelTest::TearDown();
     }
+    void fetch_date_schema(bool include_encoding, std::shared_ptr<arrow::Schema>* schema) {
+        PFetchArrowFlightSchemaRequest request;
+        request.mutable_finst_id()->set_hi(_id.hi);
+        request.mutable_finst_id()->set_lo(_id.lo);
+        request.set_include_doris_date_encoding(include_encoding);
+        PFetchArrowFlightSchemaResult response;
+        brpc::Controller controller;
+        controller.set_timeout_ms(1000);
+        auto stub = _cache.get_client(_statement->result_addr);
+        stub->fetch_arrow_flight_schema(&controller, &request, &response, nullptr);
+        ASSERT_FALSE(controller.Failed()) << controller.ErrorText();
+        ASSERT_TRUE(Status::create(response.status()).ok());
+        auto input = arrow::io::BufferReader::FromString(response.schema());
+        auto decoded = arrow::ipc::RecordBatchStreamReader::Open(input.get());
+        ASSERT_TRUE(decoded.ok()) << decoded.status();
+        *schema = (*decoded)->schema();
+    }
+    void check_remote_date_schema(bool include_encoding) {
+        fill_date_buffer();
+        ASSERT_FALSE(HasFatalFailure());
+        _coordinator->buffer_id = _id;
+        std::shared_ptr<arrow::Schema> advertised;
+        fetch_date_schema(true, &advertised);
+        ASSERT_FALSE(HasFatalFailure());
+        if (!include_encoding) {
+            fetch_date_schema(false, &advertised);
+            ASSERT_FALSE(HasFatalFailure());
+        }
+        std::shared_ptr<arrow::Schema> selected;
+        ASSERT_TRUE(_buffer->get_schema(&selected).ok());
+        ASSERT_TRUE(selected->Equals(*advertised, true));
+        const auto& metadata = advertised->metadata();
+        ASSERT_EQ(metadata != nullptr && metadata->Contains(ARROW_DORIS_DATE_ENCODING_KEY),
+                  include_encoding);
+        // The proxy's schema RPC has no policy: it must preserve the FE's prior negotiation.
+        auto result = ArrowFlightBatchRemoteReader::Create(_statement);
+        ASSERT_TRUE(result.ok()) << result.status();
+        check_date_batch(**result, advertised);
+        ASSERT_TRUE((*result)->Close().ok());
+    }
     BrpcClientCache<PBackendService_Stub> _cache;
     BrpcClientCache<PBackendService_Stub>* _previous_cache = nullptr;
     std::unique_ptr<LoadStreamMgr> _previous_load_mgr;
@@ -490,6 +587,14 @@ protected:
     std::thread _fe_thread;
     std::map<TNetworkAddress, FrontendInfo> _previous_frontends;
 };
+
+TEST_F(ArrowFlightRemoteCancelTest, ProxyDateStreamRetainsNegotiatedEncoding) {
+    check_remote_date_schema(true);
+}
+
+TEST_F(ArrowFlightRemoteCancelTest, ProxyDateStreamRetainsMixedVersionFallback) {
+    check_remote_date_schema(false);
+}
 
 TEST_F(ArrowFlightRemoteCancelTest, CloseReachesResultBackend) {
     fill_buffer();

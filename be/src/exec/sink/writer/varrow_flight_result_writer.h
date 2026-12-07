@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "common/status.h"
 #include "exec/sink/writer/result_writer.h"
 #include "exprs/vexpr_fwd.h"
@@ -67,11 +69,17 @@ public:
     void cancel_query(const Status& reason);
     const TUniqueId& query_id() const { return _query_id; }
     void get_timezone(cctz::time_zone& timezone_obj) { timezone_obj = _timezone_obj; }
-    Status get_schema(std::shared_ptr<arrow::Schema>* arrow_schema);
+    Status get_schema(std::shared_ptr<arrow::Schema>* arrow_schema,
+                      std::optional<bool> include_doris_date_encoding = std::nullopt);
 
 private:
     friend class GetArrowResultBatchCtx;
     const std::shared_ptr<arrow::Schema> _arrow_schema;
+    const std::shared_ptr<arrow::Schema> _unmarked_arrow_schema;
+    // Protected by _lock; old FEs initially see the common schema. Absent policy reads
+    // retain whichever schema the FE negotiated before issuing tickets.
+    std::shared_ptr<arrow::Schema> _public_arrow_schema;
+    bool _date_encoding_downgraded = false;
     // only used for ArrowFlightBatchRemoteReader
     RuntimeProfile _profile;
     RuntimeProfile::Counter* _serialize_batch_ns_timer = nullptr;

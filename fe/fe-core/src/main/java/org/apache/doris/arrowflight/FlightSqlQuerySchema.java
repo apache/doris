@@ -224,7 +224,8 @@ final class FlightSqlQuerySchema {
             // BE adds DATE provenance to the enclosing schema, including nested DATE fields.
             // Prepare must advertise the same contract or unchanged DATE queries fail at execution.
             Map<String, String> metadata = fields.stream().anyMatch(FlightSqlQuerySchema::containsDate)
-                    ? Collections.singletonMap("doris.date.encoding", "proleptic-gregorian-v1")
+                    ? Collections.singletonMap(FlightSqlSchemaHelper.DORIS_DATE_ENCODING_KEY,
+                            FlightSqlSchemaHelper.DORIS_DATE_ENCODING)
                     : Collections.emptyMap();
             return new Schema(fields, metadata);
         } finally {

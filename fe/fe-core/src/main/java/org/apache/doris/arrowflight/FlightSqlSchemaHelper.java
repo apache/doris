@@ -74,6 +74,8 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public class FlightSqlSchemaHelper {
+    public static final String DORIS_DATE_ENCODING_KEY = "doris.date.encoding";
+    public static final String DORIS_DATE_ENCODING = "proleptic-gregorian-v1";
     private static final Logger LOG = LogManager.getLogger(FlightSqlSchemaHelper.class);
     private static final List<String> TABLE_TYPES = Arrays.stream(TableType.values())
             .map(TableType::toMysqlType)

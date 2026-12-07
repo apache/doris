@@ -107,33 +107,63 @@ def _leaves(data_type):
         yield data_type
 
 
+def _orc_contains(data_type, kind, pyorc):
+    if data_type.kind == kind:
+        return True
+    if data_type.kind == pyorc.TypeKind.STRUCT:
+        children = data_type.fields.values()
+    elif data_type.kind == pyorc.TypeKind.LIST:
+        children = (data_type.type,)
+    elif data_type.kind == pyorc.TypeKind.MAP:
+        children = (data_type.key, data_type.value)
+    elif data_type.kind == pyorc.TypeKind.UNION:
+        children = data_type.cont_types
+    else:
+        return False
+    return any(_orc_contains(child, kind, pyorc) for child in children)
+
+
+def _validate_orc_dates(source, schema, pyorc):
+    columns = [index for index, child in enumerate(schema.fields.values())
+               if _orc_contains(child, pyorc.TypeKind.DATE, pyorc)]
+    if not columns:
+        return
+
+    class CheckedDate(pyorc.converters.ORCConverter):
+        @staticmethod
+        def from_orc(days):
+            if days < -719527 or days > 2932896:
+                raise ValueError(f'DATE value outside the legacy Doris range: {days}')
+            return days
+
+    # Arrow narrows SDK int64 DATEs while reading a stripe: 2**32 becomes valid-looking 0.
+    # Validate visible raw values first, streaming only DATE-bearing top-level columns.
+    with source.open('rb') as stream:
+        reader = pyorc.Reader(stream, column_indices=columns,
+                              converters={pyorc.TypeKind.DATE: CheckedDate})
+        for _ in reader:
+            pass
+
+
 def _open_source(source, file_format):
     if file_format == 'orc':
         import pyorc
         # Arrow exposes physical CHAR as UTF8, then writes STRING. Doris trims only CHAR,
         # so padded CHAR(4) 'x' would change from length 1 to 4 after that round trip.
-        def has_char(data_type):
-            if data_type.kind == pyorc.TypeKind.CHAR:
-                return True
-            if data_type.kind == pyorc.TypeKind.STRUCT:
-                return any(has_char(child) for child in data_type.fields.values())
-            if data_type.kind == pyorc.TypeKind.LIST:
-                return has_char(data_type.type)
-            if data_type.kind == pyorc.TypeKind.MAP:
-                return has_char(data_type.key) or has_char(data_type.value)
-            if data_type.kind == pyorc.TypeKind.UNION:
-                return any(has_char(child) for child in data_type.cont_types)
-            return False
-
         with source.open('rb') as stream:
-            if has_char(pyorc.Reader(stream).schema):
-                raise ValueError('ORC CHAR columns cannot be migrated safely with PyArrow')
+            physical_schema = pyorc.Reader(stream).schema
+        # Doris exports are row STRUCTs; Arrow cannot safely map arbitrary ORC root types.
+        if physical_schema.kind != pyorc.TypeKind.STRUCT:
+            raise ValueError('ORC migration requires a STRUCT root schema')
+        if _orc_contains(physical_schema, pyorc.TypeKind.CHAR, pyorc):
+            raise ValueError('ORC CHAR columns cannot be migrated safely with PyArrow')
         reader = orc.ORCFile(source)
         # PyArrow materializes ORC timestamps as int64 nanoseconds: 1600-01-01 already
         # wraps before convert_table can inspect it. No reader option selects a wider unit.
         if any(pa.types.is_timestamp(leaf) for field in reader.schema
                for leaf in _leaves(field.type)):
             raise ValueError('ORC timestamp columns cannot be migrated safely with PyArrow')
+        _validate_orc_dates(source, physical_schema, pyorc)
         return reader, reader.schema, False
 
     # The default INT96 -> nanoseconds conversion wraps valid Doris DATETIME values
