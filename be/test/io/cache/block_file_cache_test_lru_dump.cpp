@@ -29,7 +29,7 @@ namespace doris::io {
 DORIS_TEST_CONFIG(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-    config::file_cache_background_lru_dump_interval_ms = 3000;
+    config::file_cache_background_lru_dump_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_update_cnt_threshold = 0;
     config::file_cache_background_lru_log_replay_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_tail_record_num = 5000000;
@@ -207,8 +207,7 @@ TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     ASSERT_EQ(offsets[3], 400000);
     ASSERT_EQ(offsets[4], 200000);
 
-    std::this_thread::sleep_for(
-            std::chrono::milliseconds(2 * config::file_cache_background_lru_dump_interval_ms));
+    cache.dump_lru_queues(/*force=*/false);
 
 #if 0
     // Verify all 4 dump files
@@ -411,8 +410,9 @@ TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
 DORIS_TEST_CONFIG(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-    config::file_cache_background_lru_dump_interval_ms = 3000;
+    config::file_cache_background_lru_dump_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_update_cnt_threshold = 0;
+    config::file_cache_background_lru_log_replay_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_tail_record_num = 5000000;
 }
 
@@ -473,8 +473,8 @@ TEST_F(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
         blocks.clear();
     }
 
-    std::this_thread::sleep_for(
-            std::chrono::milliseconds(2 * config::file_cache_background_lru_dump_interval_ms));
+    ASSERT_GT(cache.replay_lru_logs_once(), 0);
+    cache.dump_lru_queues(/*force=*/false);
 
     // now we have NORMAL queue dump, let's copy the dump and name it as TTL to create dup
     std::filesystem::path src = cache_base_path / "lru_dump_normal.tail";
