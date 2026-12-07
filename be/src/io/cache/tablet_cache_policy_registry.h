@@ -134,7 +134,7 @@ private:
     // unknown) may move the tablet's blocks in.
     void _bump_versions(const std::optional<TabletCachePolicy>& before,
                         const std::optional<TabletCachePolicy>& after);
-    void _persist(int64_t tablet_id, const std::optional<TabletCachePolicy>& policy);
+    void _persist(int64_t tablet_id);
     // Takes at most `budget` tablets to fetch: the due ones, and the noted ones still unknown.
     // A tablet whose fetch failed recently is dropped instead; it is noted or reported again
     // later. Caller holds _refresh_mutex.

@@ -817,6 +817,49 @@ TEST_F(BlockFileCacheTest, ttl_policy_meta_store_keeps_last_policy_change) {
     EXPECT_EQ(policies[1], (TabletCachePolicy {kChanges, 1000}));
 }
 
+TEST_F(BlockFileCacheTest, ttl_policy_restart_after_overlapping_changes) {
+    const std::string db_path = cache_base_path + "/overlapping_policy_changes";
+    fs::remove_all(db_path);
+    const TabletCachePolicy original {.ttl_seconds = 3600, .ctime = 1000};
+    const TabletCachePolicy updated {.ttl_seconds = 0, .ctime = 1000};
+    {
+        CacheBlockMetaStore store(db_path);
+        TabletCachePolicyRegistry registry;
+        registry.add_store(&store);
+        registry.upsert(3, original);
+
+        auto* sp = SyncPoint::get_instance();
+        sp->enable_processing();
+        Defer disable_sp {[&] { sp->disable_processing(); }};
+        // Let a second writer finish after the first changed memory but before it enqueues.
+        const auto first_thread = std::this_thread::get_id();
+        auto overlap = [&](auto first, auto second) {
+            SyncPoint::CallbackGuard guard;
+            sp->set_call_back(
+                    "TabletCachePolicyRegistry::_persist:before_store_lock",
+                    [&](auto&& args) {
+                        if (std::this_thread::get_id() == first_thread &&
+                            try_any_cast<TabletCachePolicyRegistry*>(args[0]) == &registry) {
+                            std::thread(second).join();
+                        }
+                    },
+                    &guard);
+            first();
+        };
+        overlap([&] { registry.upsert(1, original); }, [&] { registry.upsert(1, updated); });
+        overlap([&] { registry.upsert(2, original); }, [&] { registry.erase(2); });
+        overlap([&] { registry.erase(3); }, [&] { registry.upsert(3, updated); });
+        registry.remove_store(&store);
+    }
+
+    CacheBlockMetaStore reopened(db_path);
+    std::map<int64_t, TabletCachePolicy> policies;
+    reopened.for_each_tablet_policy(
+            [&](int64_t id, const TabletCachePolicy& policy) { policies.emplace(id, policy); });
+    const std::map<int64_t, TabletCachePolicy> expected {{1, updated}, {3, updated}};
+    EXPECT_EQ(policies, expected);
+}
+
 // Clearing the block metadata leaves the tablet policies, written or still pending, alone.
 TEST_F(BlockFileCacheTest, ttl_policy_meta_store_clear_keeps_tablet_policies) {
     if (fs::exists(cache_base_path)) {

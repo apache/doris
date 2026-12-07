@@ -173,9 +173,18 @@ void TabletCachePolicyRegistry::_bump_versions(const std::optional<TabletCachePo
     }
 }
 
-void TabletCachePolicyRegistry::_persist(int64_t tablet_id,
-                                         const std::optional<TabletCachePolicy>& policy) {
-    std::lock_guard lock(_stores_mutex);
+void TabletCachePolicyRegistry::_persist(int64_t tablet_id) {
+    TEST_SYNC_POINT_CALLBACK("TabletCachePolicyRegistry::_persist:before_store_lock", this);
+    std::lock_guard stores_lock(_stores_mutex);
+    // A newer update may already have queued its write. Read the current policy while
+    // holding the lock that orders writes to the stores.
+    std::optional<TabletCachePolicy> policy;
+    {
+        std::shared_lock lock(_mutex);
+        if (auto it = _entries.find(tablet_id); it != _entries.end()) {
+            policy = it->second.policy;
+        }
+    }
     for (auto* store : _stores) {
         if (policy.has_value()) {
             store->put_tablet_policy(tablet_id, *policy);
@@ -209,7 +218,7 @@ void TabletCachePolicyRegistry::upsert(int64_t tablet_id, const TabletCachePolic
         return;
     }
     _bump_versions(before, policy);
-    _persist(tablet_id, policy);
+    _persist(tablet_id);
 }
 
 void TabletCachePolicyRegistry::erase(int64_t tablet_id) {
@@ -222,7 +231,7 @@ void TabletCachePolicyRegistry::erase(int64_t tablet_id) {
         return;
     }
     _bump_versions(before, std::nullopt);
-    _persist(tablet_id, std::nullopt);
+    _persist(tablet_id);
 }
 
 void TabletCachePolicyRegistry::restore(int64_t tablet_id, const TabletCachePolicy& policy) {
@@ -332,7 +341,7 @@ void TabletCachePolicyRegistry::_prune(int64_t now) {
         }
         if (before.has_value()) {
             _bump_versions(before, std::nullopt);
-            _persist(id, std::nullopt);
+            _persist(id);
         }
     }
 }
