@@ -237,19 +237,8 @@ Status LoadStreamStub::open(BrpcClientCache<PBackendService_Stub>* client_cache,
     }
     LOG(INFO) << "open load stream to host=" << node_info.host << ", port=" << node_info.brpc_port
               << ", " << *this;
-    _status = Status::OK();
     _is_open.store(true);
-    return _status;
-}
-
-Status LoadStreamStub::_check_open() {
-    // Successful opens are immutable; only an opening/failed stream needs the mutex.
-    if (_is_open.load()) {
-        return Status::OK();
-    }
-    // open() may still be publishing its result. A successful concurrent open must
-    // let the caller continue sending, rather than return OK without sending data.
-    std::lock_guard<bthread::Mutex> lock(_open_mutex);
+    _status = Status::OK();
     return _status;
 }
 
@@ -257,11 +246,9 @@ Status LoadStreamStub::_check_open() {
 Status LoadStreamStub::append_data(int64_t partition_id, int64_t index_id, int64_t tablet_id,
                                    int32_t segment_id, uint64_t offset, std::span<const Slice> data,
                                    bool segment_eos, FileType file_type) {
-    // Failed opens must still mark the tablet failed; concurrent successful opens may send.
-    auto open_status = _check_open();
-    if (!open_status.ok()) {
-        add_failed_tablet(tablet_id, open_status);
-        return open_status;
+    if (!_is_open.load()) {
+        add_failed_tablet(tablet_id, _status);
+        return _status;
     }
     DBUG_EXECUTE_IF("LoadStreamStub.skip_send_segment", { return Status::OK(); });
     PStreamHeader header;
@@ -281,11 +268,9 @@ Status LoadStreamStub::append_data(int64_t partition_id, int64_t index_id, int64
 // ADD_SEGMENT
 Status LoadStreamStub::add_segment(int64_t partition_id, int64_t index_id, int64_t tablet_id,
                                    int32_t segment_id, const SegmentStatistics& segment_stat) {
-    // Failed opens must still mark the tablet failed; concurrent successful opens may send.
-    auto open_status = _check_open();
-    if (!open_status.ok()) {
-        add_failed_tablet(tablet_id, open_status);
-        return open_status;
+    if (!_is_open.load()) {
+        add_failed_tablet(tablet_id, _status);
+        return _status;
     }
     DBUG_EXECUTE_IF("LoadStreamStub.skip_send_segment", { return Status::OK(); });
     PStreamHeader header;
@@ -303,7 +288,9 @@ Status LoadStreamStub::add_segment(int64_t partition_id, int64_t index_id, int64
 // CLOSE_LOAD
 Status LoadStreamStub::close_load(const std::vector<PTabletID>& tablets_to_commit,
                                   int num_incremental_streams) {
-    RETURN_IF_ERROR(_check_open());
+    if (!_is_open.load()) {
+        return _status;
+    }
     PStreamHeader header;
     *header.mutable_load_id() = _load_id;
     header.set_src_id(_src_id);
@@ -312,11 +299,10 @@ Status LoadStreamStub::close_load(const std::vector<PTabletID>& tablets_to_commi
         *header.add_tablets() = tablet;
     }
     header.set_num_incremental_streams(num_incremental_streams);
-    auto status = _encode_and_send(header);
-    _close_status.update(status);
-    if (!status.ok()) {
-        LOG(WARNING) << "stream " << _stream_id << " close failed: " << status;
-        return status;
+    _status = _encode_and_send(header);
+    if (!_status.ok()) {
+        LOG(WARNING) << "stream " << _stream_id << " close failed: " << _status;
+        return _status;
     }
     _is_closing.store(true);
     return Status::OK();
@@ -324,7 +310,9 @@ Status LoadStreamStub::close_load(const std::vector<PTabletID>& tablets_to_commi
 
 // GET_SCHEMA
 Status LoadStreamStub::get_schema(const std::vector<PTabletID>& tablets) {
-    RETURN_IF_ERROR(_check_open());
+    if (!_is_open.load()) {
+        return _status;
+    }
     PStreamHeader header;
     *header.mutable_load_id() = _load_id;
     header.set_src_id(_src_id);
@@ -345,7 +333,9 @@ Status LoadStreamStub::get_schema(const std::vector<PTabletID>& tablets) {
 
 Status LoadStreamStub::wait_for_schema(int64_t partition_id, int64_t index_id, int64_t tablet_id,
                                        int64_t timeout_ms) {
-    RETURN_IF_ERROR(_check_open());
+    if (!_is_open.load()) {
+        return _status;
+    }
     if (_tablet_schema_for_index->contains(index_id)) {
         return Status::OK();
     }
@@ -388,7 +378,7 @@ Status LoadStreamStub::close_finish_check(RuntimeState* state, bool* is_closed) 
     }
     if (!_is_closing.load()) {
         *is_closed = false;
-        return _close_status.ok() ? Status::OK() : _close_status.status();
+        return _status;
     }
     if (_is_closed.load()) {
         RETURN_IF_ERROR(check_cancel());

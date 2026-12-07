@@ -266,7 +266,6 @@ public:
 private:
     void notify_close_wait();
 
-    Status _check_open();
     Status _encode_and_send(PStreamHeader& header, std::span<const Slice> data = {});
     Status _send_with_buffer(butil::IOBuf& buf, bool sync = false);
     Status _send_with_retry(butil::IOBuf& buf);
@@ -284,10 +283,7 @@ protected:
     brpc::StreamId _stream_id;
     int64_t _src_id = -1; // source backend_id
     int64_t _dst_id = -1; // destination backend_id
-    // Only open() writes _status, under _open_mutex. Shared sinks independently poll
-    // the close error while the last sink sends CLOSE_LOAD.
     Status _status = Status::InternalError<false>("Stream is not open");
-    AtomicStatus _close_status;
     Status _cancel_st;
 
     bthread::Mutex _open_mutex;
