@@ -23,11 +23,8 @@ import java.nio.file.Files
 import java.nio.file.Paths
 
 suite("test_array_export", "export,external") {
-    // save load data in tmp dir.
+    // HDFS downloads reuse this directory when HDFS is enabled.
     def localDataDir = new File(new File(System.getProperty("java.io.tmpdir")), "doris-case"+UUID.randomUUID().toString().replaceAll("-", ""))
-    if (!localDataDir.mkdir()) {
-        throw new IOException("create dir failed: ${localDataDir}")
-    }
 
     def download_from_hdfs= {String label_path ->
         String hdfsFs1 = context.config.otherConfigs.get("hdfsFs")
@@ -142,6 +139,7 @@ suite("test_array_export", "export,external") {
     }
 
     // case1: test "select ...into outfile ...."
+    File csvDownloadDir = Files.createTempDirectory("test_array_export-").toFile()
     try {
         create_test_table.call(tableName)
 
@@ -151,7 +149,7 @@ suite("test_array_export", "export,external") {
         sql """SELECT * FROM ${tableName} ORDER BY k1
                INTO OUTFILE "${storage.uri(prefix)}" FORMAT AS CSV
                PROPERTIES (${storage.storageProperties()})"""
-        List<File> files = storage.downloadFiles(prefix, localDataDir)
+        List<File> files = storage.downloadFiles(prefix, csvDownloadDir)
         assertEquals(1, files.size())
         List<String> outLines = Files.readAllLines(Paths.get(files[0].getAbsolutePath()), StandardCharsets.UTF_8);
         List<String> baseLines = Files.readAllLines(Paths.get("""${context.config.dataPath}/export/test_array_export.out"""), StandardCharsets.UTF_8)
@@ -162,12 +160,16 @@ suite("test_array_export", "export,external") {
             assert outLine.length == baseLine.length
         }
     } finally {
+        csvDownloadDir.deleteDir()
         try_sql("DROP TABLE IF EXISTS ${tableName}")
         storage.deleteFiles(prefix)
     }
     
     
     if (enableHdfs()) {
+        if (!localDataDir.mkdir()) {
+            throw new IOException("create dir failed: ${localDataDir}")
+        }
         def brokerName = getBrokerName()
         def hdfsUser = getHdfsUser()
         def hdfsPasswd = getHdfsPasswd()
@@ -203,7 +205,6 @@ suite("test_array_export", "export,external") {
         } finally {
             try_sql("DROP TABLE IF EXISTS ${tableName}")
         }
+        localDataDir.deleteDir()
     }
-
-    localDataDir.deleteDir()
 }
