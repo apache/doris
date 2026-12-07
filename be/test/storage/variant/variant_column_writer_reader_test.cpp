@@ -10390,7 +10390,7 @@ TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
     constexpr auto legacy = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     constexpr auto current = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
     const std::vector<std::string> old_rows {R"({"known":1})"};
-    const std::vector<std::string> new_rows {R"({"known":2,"sparse_only":3})"};
+    const std::vector<std::string> new_rows {R"({"known":2.5,"sparse_only":3})"};
     const auto& test_case = GetParam();
     SCOPED_TRACE(testing::Message() << "legacy_first=" << test_case.legacy_first
                                     << " old_schema_version=" << test_case.old_schema_version
@@ -10456,8 +10456,19 @@ TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
     const auto& output = _tablet->rowset_map().at(Version(0, 1));
     EXPECT_EQ(output, compaction._output_rowset);
     EXPECT_EQ(output->tablet_schema()->column(0).variant_serialize_type(), legacy);
+    ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
+    ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "sparse_only"), nullptr);
     std::vector<std::string> actual;
     ASSERT_TRUE(read_rowset_variant_rows(output, &actual).ok());
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::vector<std::string> sparse_values;
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "sparse_only", &sparse_values).ok());
+    ASSERT_EQ(sparse_values.size(), actual.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(sparse_values[i], actual[i] == old_rows[0] ? "NULL" : "3");
+    }
     std::sort(actual.begin(), actual.end());
     EXPECT_EQ(actual, (std::vector<std::string> {old_rows[0], new_rows[0]}));
 }
@@ -10468,9 +10479,8 @@ INSTANTIATE_TEST_SUITE_P(
                         MixedCountZeroSchemaCase {true, 1, 2, VARIANT_SERIALIZE_V2},
                         MixedCountZeroSchemaCase {false, 1, 2, VARIANT_SERIALIZE_V2}));
 
-// Selecting the V1 schema currently drops the V2 input's sparse-only path.
 INSTANTIATE_TEST_SUITE_P(
-        DISABLED_V1Target, MixedCountZeroCompactionTest,
+        V1Target, MixedCountZeroCompactionTest,
         testing::Values(MixedCountZeroSchemaCase {true, 1, 1, VARIANT_SERIALIZE_V1},
                         MixedCountZeroSchemaCase {true, 2, 1, VARIANT_SERIALIZE_V1},
                         MixedCountZeroSchemaCase {false, 2, 1, VARIANT_SERIALIZE_V1}));
