@@ -342,6 +342,9 @@ public class StatisticsUtil {
         if (maxFileScannersConcurrency > 0) {
             sessionVariable.maxFileScannersConcurrency = maxFileScannersConcurrency;
         }
+        // Internal metadata queries must read complete row sets irrespective of GLOBAL defaults.
+        sessionVariable.setSqlSelectLimit(Long.MAX_VALUE);
+        sessionVariable.setDefaultOrderByLimit(-1);
         sessionVariable.setQueryTimeoutS(timeoutSeconds);
         sessionVariable.insertTimeoutS = timeoutSeconds;
         sessionVariable.enableFileCache = false;

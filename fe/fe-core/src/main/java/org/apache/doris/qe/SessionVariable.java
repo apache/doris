@@ -4571,6 +4571,14 @@ public class SessionVariable implements Serializable, Writable {
         return defaultOrderByLimit;
     }
 
+    public void setSqlSelectLimit(long limit) {
+        sqlSelectLimit = limit;
+    }
+
+    public void setDefaultOrderByLimit(long limit) {
+        defaultOrderByLimit = limit;
+    }
+
     public int getMaxAllowedPacket() {
         return maxAllowedPacket;
     }

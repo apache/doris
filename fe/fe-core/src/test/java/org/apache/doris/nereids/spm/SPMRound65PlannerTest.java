@@ -18,10 +18,10 @@
 package org.apache.doris.nereids.spm;
 
 import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.properties.SelectHint;
 import org.apache.doris.nereids.properties.SelectHintSetVar;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
@@ -114,30 +114,31 @@ public class SPMRound65PlannerTest {
 
     // ==================== #7: SET_VAR order across CTE blocks ====================
 
-    /**
-     * The definitions of a WITH node are analyzed BEFORE the query consuming them, so a
-     * fresh parse of the caller ends in the CONSUMER's settings. The hint collector used
-     * to visit the main child first and the CTE definitions last, so carrying the hints
-     * onto the replay applied them in the inverted order (replay ended in +08:00).
-     */
+    /** Each CTE producer and its consumer have separate analyzer invocations. */
     @Test
     public void testSetVarHintsCarryInAnalysisOrder() {
-        LogicalPlan caller = parse("WITH c AS (SELECT /*+ SET_VAR(time_zone='+08:00') */ k FROM t)\n"
-                + "SELECT /*+ SET_VAR(time_zone='+00:00') */ from_unixtime(k) FROM c");
-        LogicalPlan replay = parse("SELECT 1");
+        LogicalPlan caller = parse("WITH c AS (SELECT /*+ SET_VAR(time_zone='+08:00') */ k FROM t), "
+                + "d AS (SELECT /*+ SET_VAR(time_zone='+04:00') */ 1 AS n) "
+                + "SELECT /*+ SET_VAR(time_zone='+00:00') */ from_unixtime(k) FROM c CROSS JOIN d");
+        LogicalPlan replay = SPMPlanTreeSupport.stripSetVarHints(caller);
+        LogicalPlan carriedPlan = SPMPlanTreeSupport.attachCallerSetVarHints(replay, caller);
+        Assertions.assertNotNull(carriedPlan);
+        LogicalCTE<?> carried = Assertions.assertInstanceOf(LogicalCTE.class, carriedPlan.child(0));
+        Assertions.assertEquals("+08:00", zoneHint(carried.getAliasQueries().get(0).child(0)));
+        Assertions.assertEquals("+04:00", zoneHint(carried.getAliasQueries().get(1).child(0)));
+        Assertions.assertEquals("+00:00", zoneHint(carried.child(0)));
+        Assertions.assertNull(SPMPlanTreeSupport.attachCallerSetVarHints(parse("SELECT 1"), caller),
+                "inlined replay has no producer boundary");
+        Assertions.assertNull(SPMPlanTreeSupport.attachCallerSetVarHints(
+                parse("WITH d AS (SELECT 1 AS n), c AS (SELECT k FROM t) "
+                        + "SELECT from_unixtime(k) FROM c CROSS JOIN d"), caller),
+                "reordered producers run under different settings");
+    }
 
-        LogicalPlan carried = SPMPlanTreeSupport.attachCallerSetVarHints(replay, caller);
-        Assertions.assertTrue(carried instanceof LogicalSelectHint,
-                "the caller's SET_VAR payloads must be re-attached to the replay");
-        List<String> zones = new ArrayList<>();
-        for (SelectHint hint : ((LogicalSelectHint<?>) carried).getHints()) {
-            if (hint instanceof SelectHintSetVar) {
-                zones.add(((SelectHintSetVar) hint).getParameters().get("time_zone").orElse(null));
-            }
-        }
-        Assertions.assertEquals(List.of("+08:00", "+00:00"), zones,
-                "the CTE definition's settings are applied first, the consuming query's last"
-                        + " (the replay must end in the caller's effective settings)");
+    private String zoneHint(Plan block) {
+        LogicalSelectHint<?> hint = Assertions.assertInstanceOf(LogicalSelectHint.class, block);
+        SelectHintSetVar setVar = Assertions.assertInstanceOf(SelectHintSetVar.class, hint.getHints().get(0));
+        return setVar.getParameters().get("time_zone").orElseThrow();
     }
 
     // ==================== #14: the last join input's known label prefix ====================

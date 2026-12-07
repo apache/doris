@@ -319,6 +319,11 @@ public class SPMPlanner {
                     continue;
                 }
                 LogicalPlan withCallerHints = SPMPlanTreeSupport.attachCallerSetVarHints(replay, matchPlan);
+                if (withCallerHints == null) {
+                    LOG.info("SPM tryRewritePlan: baseline {} skipped: SET_VAR analysis boundary changed",
+                            candidate.getId());
+                    continue;
+                }
                 if (!SPMContextFunctions.replayResolvesToBuiltins(withCallerHints, ctx)) {
                     // Do not use this frozen row's cached raw tree either: the persisted
                     // fingerprint describes the originally rendered builtin resolution.
@@ -389,9 +394,15 @@ public class SPMPlanner {
                         replayContracts.order());
                 continue;
             }
+            LogicalPlan withCallerHints = SPMPlanTreeSupport.attachCallerSetVarHints(replay, matchPlan);
+            if (withCallerHints == null) {
+                LOG.info("SPM tryRewritePlan: baseline {} skipped: SET_VAR analysis boundary changed",
+                        candidate.getId());
+                continue;
+            }
             usedBaselineId = candidate.getId();
             usedBaseline = candidate;
-            return SPMPlanTreeSupport.attachCallerSetVarHints(replay, matchPlan);
+            return withCallerHints;
         }
         return null;
     }
@@ -1074,6 +1085,11 @@ public class SPMPlanner {
                     + " carry (dropping it would read the base table instead of the pinned"
                     + " index); keeping the user planSql so the rewrite replays the"
                     + " parameterized tree, whose analysis re-applies the pin");
+            return false;
+        }
+        if (SPMPlanTreeSupport.hasCteSetVarHints(bindPlan)) {
+            LOG.info("SPM freeze skipped: SET_VAR hints cross CTE analysis boundaries;"
+                    + " keeping the parameterized tree that preserves those boundaries");
             return false;
         }
         if (SPMPlanTreeSupport.requiresSessionSensitiveReplay(bindPlan, parameterizedBind)

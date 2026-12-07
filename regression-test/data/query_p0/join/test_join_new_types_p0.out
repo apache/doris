@@ -78,3 +78,18 @@
 -- !cross_mark_assert_pass --
 1	true
 
+-- !cross_mark_leading_native --
+1
+
+-- !cross_mark_leading_hint --
+1
+
+-- !cross_mark_parent_rf_off --
+
+-- !cross_mark_parent_rf_on --
+
+-- !cross_mark_parent_rf_empty_build --
+1	false
+
+-- !cross_mark_parent_rf_null_safe --
+

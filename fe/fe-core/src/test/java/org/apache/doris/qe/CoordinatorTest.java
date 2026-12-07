@@ -20,6 +20,7 @@ package org.apache.doris.qe;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.cloud.catalog.CloudEnvFactory;
+import org.apache.doris.cloud.rpc.VersionReadDeadline;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
@@ -33,6 +34,8 @@ import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.runtime.MultiFragmentsPipelineTask;
 import org.apache.doris.qe.runtime.PipelineExecutionTask;
 import org.apache.doris.qe.runtime.SingleFragmentPipelineTask;
+import org.apache.doris.resource.workloadgroup.QueryQueue;
+import org.apache.doris.resource.workloadgroup.QueueToken;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TPipelineFragmentParams;
@@ -179,6 +182,41 @@ public class CoordinatorTest extends TestWithFeService {
         Assertions.assertDoesNotThrow(coordinator::close);
 
         Mockito.verify(remainingScan).stop();
+    }
+
+    @Test
+    public void testForegroundReadDeadlineBoundsActualQueueAdmission() throws Exception {
+        ConnectContext context = createDefaultCtx();
+        context.getSessionVariable().setQueryTimeoutS(10);
+        NereidsPlanner planner = plan("select * from test.tbl", context);
+        QueryQueue queue = Mockito.spy(new QueryQueue(0L, 1, 2, 10000));
+        QueueToken blocker = queue.getToken(1);
+        Assertions.assertTrue(blocker.isReadyToRun());
+        Coordinator coordinator = VersionReadDeadline.withReadDeadline(System.currentTimeMillis() + 800,
+                () -> new Coordinator(context, planner, null));
+        try {
+            long started = System.nanoTime();
+            UserException timeout = Assertions.assertThrows(UserException.class,
+                    () -> coordinator.admitToQueue(queue, 1));
+            Assertions.assertTrue(timeout.getMessage().contains("query queue timeout, timeout:"),
+                    timeout.getMessage());
+            Assertions.assertTrue(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                    System.nanoTime() - started) < 2000, "admission must not wait for the whole query timeout");
+            Mockito.verify(queue, Mockito.times(2)).getToken(1);
+            Assertions.assertNotNull(coordinator.getQueueToken());
+        } finally {
+            if (coordinator.getQueueToken() != null) {
+                queue.releaseAndNotify(coordinator.getQueueToken());
+            }
+            queue.releaseAndNotify(blocker);
+        }
+
+        Mockito.clearInvocations(queue);
+        Coordinator expired = VersionReadDeadline.withReadDeadline(System.currentTimeMillis() - 1,
+                () -> new Coordinator(context, planner, null));
+        Assertions.assertThrows(UserException.class, () -> expired.admitToQueue(queue, 1));
+        Mockito.verify(queue, Mockito.never()).getToken(Mockito.anyInt());
+        Assertions.assertNull(expired.getQueueToken());
     }
 
     @Test

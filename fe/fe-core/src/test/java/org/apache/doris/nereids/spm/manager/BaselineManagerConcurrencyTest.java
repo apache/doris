@@ -91,6 +91,7 @@ public class BaselineManagerConcurrencyTest {
         private final Map<Long, List<BaselinePlan>> rows = new ConcurrentHashMap<>();
         /** When set, every INSERT fails BEFORE committing (an ambiguous write). */
         private boolean failInsert;
+        private long failedInsertUpdateTime;
         /** When set, the FIRST by-id probe blocks on it until released. */
         private CountDownLatch probeEntered;
         private CountDownLatch probeRelease;
@@ -298,6 +299,7 @@ public class BaselineManagerConcurrencyTest {
         @Override
         public void insert(BaselinePlan plan) {
             if (failInsert) {
+                failedInsertUpdateTime = plan.getUpdateTime();
                 throw new RuntimeException("internal statement timed out after 10s");
             }
             rows.compute(plan.getId(), (id, current) -> {
@@ -2857,7 +2859,8 @@ public class BaselineManagerConcurrencyTest {
             Assertions.assertThrows(RuntimeException.class, () -> manager.dropBaseline(id));
             store.failMutationClockBump = false;
             Assertions.assertFalse(store.rows.get(id).isEmpty(), "DELETE was never dispatched");
-            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, id),
+                    "an undispatched delete must not install a new absence fence");
             release.countDown();
             refresh.join(5000);
             Assertions.assertFalse(refresh.isAlive());
@@ -3090,6 +3093,8 @@ public class BaselineManagerConcurrencyTest {
                     "an unobserved status must never be published");
             Assertions.assertEquals(0, store.rows.getOrDefault(BaselineStatus.DISABLED, 0),
                     "the failed flip must leave the durable state alone: " + store.rows);
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, id),
+                    "a proven zero-row write must not leave a provisional fence");
         } finally {
             doubles.statusProtocolStore = null;
             BaselineManagerTestAccess.clear(manager);
@@ -3453,7 +3458,7 @@ public class BaselineManagerConcurrencyTest {
             // the committed DISABLED row publishes: the fence resolves and the flip shows
             BaselinePlan committed = old.copyPersistedScalars();
             committed.setStatus(BaselineStatus.DISABLED);
-            committed.setUpdateTime(old.getUpdateTime() + 1000L);
+            committed.setUpdateTime(store.failedInsertUpdateTime);
             manager.applyRefreshedBaselines(Map.of(id, committed));
             Assertions.assertEquals(BaselineStatus.DISABLED, manager.getBaseline(id).getStatus(),
                     "the visible outcome is applied");

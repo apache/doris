@@ -17,9 +17,11 @@
 
 package org.apache.doris.nereids.trees.plans;
 
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
 
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class MarkJoinTest extends TestWithFeService {
@@ -78,6 +80,15 @@ public class MarkJoinTest extends TestWithFeService {
                 + "\"storage_format\" = \"V2\",\n"
                 + "\"disable_auto_compaction\" = \"false\"\n"
                 + ");");
+    }
+
+    @Test
+    public void testLeadingCannotReconstructCrossMarkJoin() {
+        PlanChecker checker = PlanChecker.from(connectContext).analyze(
+                "SELECT /*+ LEADING(l r) */ l.c3 FROM test_sq_dj1 l CROSS MARK JOIN test_sq_dj2 r MARK_SLOT m");
+        Assertions.assertTrue(checker.getCascadesContext().getHintMap().get("Leading").isUnUsed());
+        Assertions.assertTrue(checker.getPlan().anyMatch(
+                p -> p instanceof LogicalJoin && ((LogicalJoin<?, ?>) p).isMarkJoin()));
     }
 
     // grouping sets

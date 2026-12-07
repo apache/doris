@@ -4879,27 +4879,123 @@ public final class SPMPlanTreeSupport {
         return label != null && consumedKeys.contains(label);
     }
 
+    /** Whether the caller has SET_VAR assignments and the tree has a separate CTE analysis stage. */
+    public static boolean hasCteSetVarHints(Plan plan) {
+        if (cteCount(plan) == 0) {
+            return false;
+        }
+        List<SelectHint> hints = new ArrayList<>();
+        collectSetVarHintsInAnalysisOrder(plan, hints,
+                Collections.newSetFromMap(new IdentityHashMap<>()), false);
+        return !hints.isEmpty();
+    }
+
+    private static int cteCount(Plan plan) {
+        int[] count = {0};
+        walkPlans(plan, node -> {
+            if (node instanceof LogicalCTE) {
+                count[0]++;
+            }
+        });
+        return count[0];
+    }
+
     /**
-     * Attaches the matched caller's SET_VAR hints at the replay root. The replay must already have its
-     * captured SET_VAR hints removed by stripSetVarHints. Hint equality is checked against bindSql, whereas
-     * the replay comes from planSql, whose hints may differ or have been consumed during capture.
+     * Restores caller settings after stripping captured assignments. Ordinary hints belong to the
+     * same analyzer invocation, but AnalyzeCTE analyzes each producer and the consuming query
+     * independently BEFORE the outer hint-elimination pass. Flattening across those boundaries
+     * gives an early producer the last producer's settings.
      *
-     * SET_VAR changes statement-wide session variables. Collecting hints from every caller block retains
-     * their assignments after SPM replaces the original tree. Planning applies these assignments again;
-     * statement cleanup restores the original session values.
-     *
-     * Preserve planning order, including CTE definitions before the consuming query, so repeated assignments
-     * of one variable have the same final value as ordinary planning. Plan-selection hints stay on the replay.
+     * Return null when the replay has no provably corresponding analysis boundary. In particular,
+     * a rendered plan that inlines or renames a hinted WITH cannot safely move its hints to the root.
      */
     public static LogicalPlan attachCallerSetVarHints(LogicalPlan replay, LogicalPlan caller) {
-        List<SelectHint> setVars = new ArrayList<>();
-        collectSetVarHintsInAnalysisOrder(caller, setVars,
-                Collections.newSetFromMap(new IdentityHashMap<>()));
-        if (setVars.isEmpty()) {
+        List<SelectHint> all = new ArrayList<>();
+        collectSetVarHintsInAnalysisOrder(caller, all,
+                Collections.newSetFromMap(new IdentityHashMap<>()), false);
+        if (all.isEmpty()) {
             return replay;
         }
-        return new LogicalSelectHint<>(com.google.common.collect.ImmutableList.copyOf(setVars),
-                replay);
+        return (LogicalPlan) attachAnalysisRegionHints(replay, caller);
+    }
+
+    private static Plan attachAnalysisRegionHints(Plan replay, Plan caller) {
+        List<SelectHint> local = new ArrayList<>();
+        collectSetVarHintsInAnalysisOrder(caller, local,
+                Collections.newSetFromMap(new IdentityHashMap<>()), true);
+        Plan placed = restoreCteAnalysisBoundaries(replay, caller);
+        if (placed == null || local.isEmpty()) {
+            return placed;
+        }
+        return new LogicalSelectHint<>(ImmutableList.copyOf(local), placed);
+    }
+
+    /** Rebuild only paths containing a CTE; non-CTE regions may use their ordinary optimized shape. */
+    private static Plan restoreCteAnalysisBoundaries(Plan replay, Plan caller) {
+        int callerCount = cteCount(caller);
+        int replayCount = cteCount(replay);
+        if (callerCount != replayCount) {
+            return null;
+        }
+        if (callerCount == 0) {
+            return replay;
+        }
+        if (caller instanceof LogicalSelectHint) {
+            return restoreCteAnalysisBoundaries(replay, caller.child(0));
+        }
+        if (replay instanceof LogicalSelectHint) {
+            Plan child = restoreCteAnalysisBoundaries(replay.child(0), caller);
+            return child == null ? null : replay.withChildren(ImmutableList.of(child));
+        }
+        if (caller.getClass() != replay.getClass() || caller.children().size() != replay.children().size()) {
+            return null;
+        }
+        if (caller instanceof LogicalCTE) {
+            LogicalCTE<?> source = (LogicalCTE<?>) caller;
+            LogicalCTE<?> target = (LogicalCTE<?>) replay;
+            List<LogicalSubQueryAlias<Plan>> sourceAliases = source.getAliasQueries();
+            List<LogicalSubQueryAlias<Plan>> targetAliases = target.getAliasQueries();
+            // Recursive CTEs analyze anchor and recursive members separately as well.
+            if (source.isRecursive() || target.isRecursive() || sourceAliases.size() != targetAliases.size()) {
+                return null;
+            }
+            List<LogicalSubQueryAlias<Plan>> aliases = new ArrayList<>();
+            for (int i = 0; i < sourceAliases.size(); i++) {
+                LogicalSubQueryAlias<Plan> from = sourceAliases.get(i);
+                LogicalSubQueryAlias<Plan> to = targetAliases.get(i);
+                if (!from.getAlias().equalsIgnoreCase(to.getAlias())) {
+                    return null;
+                }
+                Plan body = attachAnalysisRegionHints(to.child(0), from.child(0));
+                if (body == null) {
+                    return null;
+                }
+                aliases.add(to.withChildren(ImmutableList.of(body)));
+            }
+            Plan main = attachAnalysisRegionHints(target.child(0), source.child(0));
+            return main == null ? null : new LogicalCTE<>(target.isRecursive(), aliases, main);
+        }
+        if (caller instanceof LogicalSubQueryAlias
+                && !((LogicalSubQueryAlias<?>) caller).getAlias()
+                        .equalsIgnoreCase(((LogicalSubQueryAlias<?>) replay).getAlias())) {
+            return null;
+        }
+        // A CTE inside an expression-owned subquery is not a normal plan child. Do not
+        // guess at its correspondence when the replay changes expression structure.
+        int callerChildren = caller.children().stream().mapToInt(SPMPlanTreeSupport::cteCount).sum();
+        int replayChildren = replay.children().stream().mapToInt(SPMPlanTreeSupport::cteCount).sum();
+        if (callerChildren != callerCount || replayChildren != replayCount) {
+            return null;
+        }
+        List<Plan> children = new ArrayList<>(replay.children().size());
+        for (int i = 0; i < replay.children().size(); i++) {
+            Plan child = restoreCteAnalysisBoundaries(replay.child(i), caller.child(i));
+            if (child == null) {
+                return null;
+            }
+            children.add(child);
+        }
+        return replay.withChildren(children);
     }
 
     /**
@@ -4911,8 +5007,8 @@ public final class SPMPlanTreeSupport {
      * extraPlan and an expression child) visited once.
      */
     private static void collectSetVarHintsInAnalysisOrder(Plan plan, List<SelectHint> out,
-            Set<Plan> visited) {
-        if (plan == null || !visited.add(plan)) {
+            Set<Plan> visited, boolean stopAtCte) {
+        if (plan == null || (stopAtCte && plan instanceof LogicalCTE) || !visited.add(plan)) {
             return;
         }
         if (plan instanceof LogicalSelectHint) {
@@ -4925,35 +5021,35 @@ public final class SPMPlanTreeSupport {
         List<? extends Plan> definitions = plan instanceof LogicalCTE
                 ? plan.extraPlans() : Collections.emptyList();
         for (Plan definition : definitions) {
-            collectSetVarHintsInAnalysisOrder(definition, out, visited);
+            collectSetVarHintsInAnalysisOrder(definition, out, visited, stopAtCte);
         }
         for (Plan child : plan.children()) {
-            collectSetVarHintsInAnalysisOrder(child, out, visited);
+            collectSetVarHintsInAnalysisOrder(child, out, visited, stopAtCte);
         }
         if (!(plan instanceof LogicalCTE)) {
             for (Plan extra : plan.extraPlans()) {
-                collectSetVarHintsInAnalysisOrder(extra, out, visited);
+                collectSetVarHintsInAnalysisOrder(extra, out, visited, stopAtCte);
             }
         }
         for (Expression expression : plan.getExpressions()) {
-            collectSetVarHintsInExpression(expression, out, visited);
+            collectSetVarHintsInExpression(expression, out, visited, stopAtCte);
         }
     }
 
     /** The expression-side recursion of collectSetVarHintsInAnalysisOrder (see walkPlans). */
     private static void collectSetVarHintsInExpression(Expression expression,
-            List<SelectHint> out, Set<Plan> visited) {
+            List<SelectHint> out, Set<Plan> visited, boolean stopAtCte) {
         if (expression instanceof SubqueryExpr) {
             collectSetVarHintsInAnalysisOrder(
-                    ((SubqueryExpr) expression).getQueryPlan(), out, visited);
+                    ((SubqueryExpr) expression).getQueryPlan(), out, visited, stopAtCte);
         }
         if (expression instanceof UnboundStar) {
             for (NamedExpression replaced : ((UnboundStar) expression).getReplacedAlias()) {
-                collectSetVarHintsInExpression(replaced, out, visited);
+                collectSetVarHintsInExpression(replaced, out, visited, stopAtCte);
             }
         }
         for (Expression child : expression.children()) {
-            collectSetVarHintsInExpression(child, out, visited);
+            collectSetVarHintsInExpression(child, out, visited, stopAtCte);
         }
     }
 

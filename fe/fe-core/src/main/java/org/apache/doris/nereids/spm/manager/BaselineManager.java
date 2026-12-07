@@ -1200,6 +1200,9 @@ public class BaselineManager {
          * the expected status. An absence fence requires absence.
          */
         boolean isSatisfiedBy(BaselinePlan row) {
+            if (expectedStatus == null && row == null) {
+                return true;
+            }
             PendingMutationFence effective = effectiveAt(System.currentTimeMillis());
             if (effective != this) {
                 return effective.isSatisfiedBy(row);
@@ -1207,10 +1210,7 @@ public class BaselineManager {
             if (confirmedLowerBound != null && !confirmedLowerBound.isSatisfiedBy(row)) {
                 return false;
             }
-            if (expectedStatus == null) {
-                return row == null;
-            }
-            if (row == null) {
+            if (expectedStatus == null || row == null) {
                 return false;
             }
             return attemptedUpdateTimeMicros > 0
@@ -2596,7 +2596,7 @@ public class BaselineManager {
             try {
                 persistDeleteByIdentity(removed);
             } catch (RuntimeException e) {
-                if (!NO_LONGER_MASTER.equals(e.getMessage())) {
+                if (!isUndispatchedDelete(e)) {
                     // The DELETE may have COMMITTED while its publication lags every
                     // immediate probe: the row the user just asked to
                     // delete must stop matching NOW, and the fence keeps a later daemon
@@ -2816,15 +2816,17 @@ public class BaselineManager {
         for (BaselinePlan row : durable) {
             retainDropKeyCleanup(row);
         }
+        boolean deletedAny = false;
         try {
             for (BaselinePlan row : durable) {
                 persistDeleteByIdentity(row);
+                deletedAny = true;
                 // This identity's DELETE committed even if a later incarnation's delete fails.
                 noteDroppedSeqState(row);
                 oweDropTombstone(id, row);
             }
         } catch (RuntimeException e) {
-            if (!NO_LONGER_MASTER.equals(e.getMessage())) {
+            if (deletedAny || !isUndispatchedDelete(e)) {
                 // A failed delete can have committed with delayed visibility. Retain absence fences for these
                 // identities and defer tombstones until a read confirms absence; a pre-commit failure must not
                 // become an irrevocable DROP marker.
@@ -3443,15 +3445,7 @@ public class BaselineManager {
                 // dispatched (see beginRowMutation): nothing changed, there is no ambiguous
                 // outcome to reconcile, and no fence may be kept for a statement that never
                 // ran - recording one would mask the id for the fence's whole bound.
-                if (dispatchFence != null) {
-                    if (priorFence == null) {
-                        pendingMutationFences.remove(id, dispatchFence);
-                    } else {
-                        // A previously committed status may still be unreadable. The
-                        // failed retry must not remove that earlier publication barrier.
-                        pendingMutationFences.replace(id, dispatchFence, priorFence);
-                    }
-                }
+                restoreDispatchFence(id, dispatchFence, priorFence);
                 throw e;
             } catch (UnconfirmedVisibleException e) {
                 // The conditional INSERT WROTE the new-status row (the affected-row count /
@@ -3483,6 +3477,8 @@ public class BaselineManager {
                 throw e;
             }
             if (!insertWritten) {
+                // A known zero-row write cannot leave its provisional timestamp as a fence.
+                restoreDispatchFence(id, dispatchFence, priorFence);
                 // The conditional statement matched no previous-status row, so it reported
                 // SQL OK while writing NOTHING (a concurrent DROP or status flip won the
                 // race - the concurrent-write scenario). The requested status may still
@@ -3497,9 +3493,10 @@ public class BaselineManager {
                     requireNoContradictingStatusFence(id, status);
                     // A count-only substituted persistence seam has no stored token.
                     long committedTime = concurrent.winner == null ? 0 : concurrent.winner.getUpdateTime();
-                    if (plan.getStatus() != status) {
-                        publishStatus(plan, status, committedTime);
+                    if (concurrent.winner != null) {
+                        requireReadableAdoptedStatus(concurrent.winner);
                     }
+                    publishStatusAndFence(plan, status, committedTime);
                     LOG.warn("SPM status update of baseline {}: the requested status is already"
                             + " durable (a concurrent flip won the race); reporting success", id);
                     return committedTime;
@@ -3541,6 +3538,17 @@ public class BaselineManager {
             }
             publishStatusAndFence(plan, status, newUpdateTime);
             return newUpdateTime;
+        }
+    }
+
+    /** Restores only the provisional fence owned by a write that is proven not to have changed rows. */
+    private void restoreDispatchFence(long id, PendingMutationFence dispatchFence, PendingMutationFence priorFence) {
+        if (dispatchFence != null) {
+            if (priorFence == null) {
+                pendingMutationFences.remove(id, dispatchFence);
+            } else {
+                pendingMutationFences.replace(id, dispatchFence, priorFence);
+            }
         }
     }
 
@@ -5933,8 +5941,9 @@ public class BaselineManager {
      */
     private void recordPendingAbsenceFence(BaselinePlan removed) {
         pendingMutationFences.compute(removed.getId(), (id, prior) ->
-                prior != null && prior.confirmed && prior.droppedIdentity != null ? prior
-                        : new PendingMutationFence(null, System.currentTimeMillis(), 0, removed));
+                prior != null && prior.confirmed && prior.expectedStatus == null ? prior
+                        : new PendingMutationFence(null, System.currentTimeMillis(), 0, removed)
+                                .retainingConfirmedStatus(prior));
     }
 
     /**
@@ -6012,12 +6021,16 @@ public class BaselineManager {
         for (Map.Entry<Long, PendingMutationFence> entry : pendingMutationFences.entrySet()) {
             long id = entry.getKey();
             PendingMutationFence fence = entry.getValue();
-            PendingMutationFence effective = fence.effectiveAt(now);
-            if (effective != fence) {
-                pendingMutationFences.replace(id, fence, effective);
-                fence = effective;
-            }
             BaselinePlan row = persisted.get(id);
+            // A proven absence still settles an ambiguous DROP. If it is present after
+            // expiry, restore the previously confirmed status instead of unmasking T1.
+            if (row != null || fence.expectedStatus != null) {
+                PendingMutationFence effective = fence.effectiveAt(now);
+                if (effective != fence) {
+                    pendingMutationFences.replace(id, fence, effective);
+                    fence = effective;
+                }
+            }
             if (fence.droppedIdentity != null && (fence.confirmed || fence.isSatisfiedBy(row))) {
                 // Even after confirmation, this snapshot may contain a later status INSERT.
                 boolean durable = tryConfirmObservedDrop(id, fence);
@@ -9504,6 +9517,10 @@ public class BaselineManager {
         }
     }
 
+    private static boolean isUndispatchedDelete(RuntimeException failure) {
+        return failure instanceof MutationWindowUnavailableException || NO_LONGER_MASTER.equals(failure.getMessage());
+    }
+
     private void persistDeleteByIdentity(BaselinePlan p) {
         // The repair deletes can be dispatched by a demoted master (an in-flight command
         // or a stale-cache reconciliation runs its own read first): deleting AFTER the
@@ -9516,8 +9533,17 @@ public class BaselineManager {
         // Open the mutation window BEFORE the delete and close it AFTER (see
         // beginRowMutation): a strict failure fails the DROP, so a delete that may have
         // committed is never preceded by a missing window.
-        int writeBudgetSeconds = identityDeleteBudgetSeconds(p);
-        long mutation = beginRowMutation(writeBudgetSeconds);
+        final int writeBudgetSeconds;
+        final long mutation;
+        try {
+            writeBudgetSeconds = identityDeleteBudgetSeconds(p);
+            mutation = beginRowMutation(writeBudgetSeconds);
+        } catch (MutationWindowUnavailableException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw new MutationWindowUnavailableException("SPM cannot open delete mutation window: "
+                    + e.getMessage(), e);
+        }
         boolean windowHeld = false;
         try {
             // DISPATCH-time re-checks, the same two the status DELETE runs:

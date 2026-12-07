@@ -209,12 +209,9 @@ suite("test_spm_r65_review", "spm") {
 
     // ==================== #7: SET_VAR order across CTE blocks ====================
     // the hint literals need escaped quotes inside the CREATE's own quoted strings.
-    // The rewrite path DECLINES statements carrying session-affecting SET_VAR hints (it
-    // must not execute the captured payload while rewriting), so no hit is asserted here:
-    // the ORDERING of the carried hints is pinned by
-    // SPMRound65PlannerTest#testSetVarHintsCarryInAnalysisOrder (carrySetVarHints), and
-    // this case keeps the SQL shape replayable end to end with the caller's effective
-    // zone (00:00, the consuming query's assignment).
+    // The producer and consumer hints retain their own analysis boundaries in raw replay.
+    // SPMRound65PlannerTest#testSetVarHintsCarryInAnalysisOrder pins the placement, while
+    // this query checks the final consuming query's effective zone (00:00).
     String tzSql = "WITH c AS (SELECT /*+ SET_VAR(time_zone=\\'+08:00\\') */ k FROM spm_r65b_tz)" +
             " SELECT /*+ SET_VAR(time_zone=\\'+00:00\\') */ from_unixtime(k) AS t FROM c"
     // the CAPTURE still has to succeed (the stored SET_VAR payload must not leak into

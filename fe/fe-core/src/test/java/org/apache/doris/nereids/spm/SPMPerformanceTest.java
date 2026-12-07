@@ -155,6 +155,7 @@ public class SPMPerformanceTest {
         try (MockedStatic<SPMPlanTreeSupport> support = Mockito.mockStatic(SPMPlanTreeSupport.class)) {
             Assertions.assertTrue(SPMPlanner.canFreezeBeforeOptimization(null, plan, plan));
             support.verify(() -> SPMPlanTreeSupport.pinsExplicitIndex(plan));
+            support.verify(() -> SPMPlanTreeSupport.hasCteSetVarHints(plan));
             support.verify(() -> SPMPlanTreeSupport.requiresSessionSensitiveReplay(plan, plan));
             support.verify(() -> SPMPlanTreeSupport.referencesView(null, plan));
             support.verify(() -> SPMPlanTreeSupport.<RuntimeException>walkPlans(Mockito.eq(plan), Mockito.any()));

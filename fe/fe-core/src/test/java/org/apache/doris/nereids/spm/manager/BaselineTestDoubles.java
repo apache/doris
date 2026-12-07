@@ -218,6 +218,7 @@ public final class BaselineTestDoubles {
         public LongSupplier seqTailRead;
         public LongFunction<List<BaselinePlan>> byHashReader;
         public LongFunction<List<BaselinePlan>> byIdReader;
+        public java.util.function.Consumer<BaselinePlan> identityDelete;
         /**
          * The TIMED by-hash reader (round-63): observes the statement timeout the
          * matching-path cache miss threads through (the remaining rewrite budget).
@@ -268,7 +269,7 @@ public final class BaselineTestDoubles {
         /** Mirrors the old seams: the store is the durable layer wherever one is scripted. */
         private boolean anyHookInstalled() {
             return statusProtocolStore != null || idAllocatorStore != null
-                    || mutationClockStore != null || hwmRecordRead != null
+                    || mutationClockStore != null || identityDelete != null || hwmRecordRead != null
                     || seqTailRead != null || byHashReader != null || byIdReader != null
                     || snapshotReader != null || visibilityProbe != null;
         }
@@ -444,7 +445,9 @@ public final class BaselineTestDoubles {
 
         @Override
         public void deleteByIdentity(BaselinePlan plan) {
-            if (idAllocatorStore != null) {
+            if (identityDelete != null) {
+                identityDelete.accept(plan);
+            } else if (idAllocatorStore != null) {
                 idAllocatorStore.deleteByIdentity(plan);
             }
         }

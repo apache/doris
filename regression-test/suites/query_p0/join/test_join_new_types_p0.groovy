@@ -197,4 +197,41 @@ suite("test_join_new_types_p0", "p0") {
         INNER JOIN ASSERT_ROWS (SELECT x FROM t_mark_asserted) a ON r.c < a.x
     """
     sql "SET disable_join_reorder=false"
+
+    // LEADING must not replace the mark join with an ordinary CROSS JOIN.
+    // Do not project m: otherwise losing its slot can fail analysis instead of losing rows.
+    sql "DROP TABLE IF EXISTS t_mark_empty_leading"
+    sql """CREATE TABLE t_mark_empty_leading(c INT) DUPLICATE KEY(c)
+        DISTRIBUTED BY HASH(c) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    order_qt_cross_mark_leading_native """
+        SELECT l.a FROM t_mark_where_l l CROSS MARK JOIN t_mark_empty_leading r MARK_SLOT m
+    """
+    order_qt_cross_mark_leading_hint """
+        SELECT /*+ LEADING(l r) */ l.a FROM t_mark_where_l l
+            CROSS MARK JOIN t_mark_empty_leading r MARK_SLOT m
+    """
+
+    // Runtime filters from the fixed parent hash join must not make the marked build empty.
+    sql "SET disable_join_reorder=true"
+    sql "SET enable_runtime_filter_prune=false"
+    sql "SET runtime_filter_mode=OFF"
+    order_qt_cross_mark_parent_rf_off """
+        SELECT l.a,m FROM t_mark_where_l l CROSS MARK JOIN t_mark_not_null r MARK_SLOT m
+            INNER JOIN [BROADCAST] t_mark_asserted s ON COALESCE(r.c,0)=s.x
+    """
+    sql "SET runtime_filter_mode=GLOBAL"
+    order_qt_cross_mark_parent_rf_on """
+        SELECT l.a,m FROM t_mark_where_l l CROSS MARK JOIN t_mark_not_null r MARK_SLOT m
+            INNER JOIN [BROADCAST] t_mark_asserted s ON COALESCE(r.c,0)=s.x
+    """
+    order_qt_cross_mark_parent_rf_empty_build """
+        SELECT l.a,m FROM t_mark_where_l l CROSS MARK JOIN t_mark_empty_leading r MARK_SLOT m
+            INNER JOIN [BROADCAST] t_mark_asserted s ON COALESCE(r.c,0)=s.x
+    """
+    sql "INSERT INTO t_mark_asserted VALUES(NULL)"
+    order_qt_cross_mark_parent_rf_null_safe """
+        SELECT l.a,m FROM t_mark_where_l l CROSS MARK JOIN t_mark_not_null r MARK_SLOT m
+            INNER JOIN [BROADCAST] t_mark_asserted s ON r.c <=> s.x
+    """
+    sql "SET disable_join_reorder=false"
 }

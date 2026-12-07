@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.cloud.rpc.VersionReadDeadline;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.TimeUtils;
@@ -442,6 +443,21 @@ public class CoordinatorContext {
                 .map(plan -> plan.getInstanceJobs().size())
                 .reduce(Integer::sum)
                 .get();
+    }
+
+    /** Remaining admission budget for a foreground internal read, in milliseconds. */
+    int queueTimeoutMillis() throws UserException {
+        long queryTimeout = queryOptions.getExecutionTimeout() * 1000L;
+        if (readDeadline != Long.MAX_VALUE) {
+            long remaining = readDeadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                throw new UserException("query queue timeout: foreground read deadline expired");
+            }
+            // QueueToken treats non-positive timeouts as its default wait; never pass
+            // one when the caller supplied an absolute deadline.
+            queryTimeout = queryTimeout > 0 ? Math.min(queryTimeout, remaining) : remaining;
+        }
+        return (int) Math.min(Integer.MAX_VALUE, queryTimeout);
     }
 
     private long computeTimeoutDeadline() {

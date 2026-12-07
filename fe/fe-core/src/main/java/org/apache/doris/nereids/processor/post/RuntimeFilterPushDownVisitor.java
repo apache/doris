@@ -283,7 +283,8 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
             EqualPredicate equal = (EqualPredicate) ((AbstractPhysicalJoin<?, ?>) ctx.builderNode)
                     .getHashJoinConjuncts().get(ctx.exprOrder);
             if (equal instanceof NullSafeEqual) {
-                if (join.getJoinType().isOuterJoin()) {
+                if (join.getJoinType().isOuterJoin()
+                        || (join.getJoinType().isCrossJoin() && join.isMarkJoin())) {
                     return false;
                 }
             }
@@ -375,7 +376,8 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
             EqualPredicate equal = (EqualPredicate) ((AbstractPhysicalJoin<?, ?>) ctx.builderNode)
                     .getHashJoinConjuncts().get(ctx.exprOrder);
             if (equal instanceof NullSafeEqual) {
-                if (join.getJoinType().isOuterJoin()) {
+                if (join.getJoinType().isOuterJoin()
+                        || (join.getJoinType().isCrossJoin() && join.isMarkJoin())) {
                     return false;
                 }
             }
@@ -396,7 +398,7 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
 
     private boolean canPushThroughJoinChild(AbstractPhysicalJoin<? extends Plan, ? extends Plan> join,
             boolean isLeftChild, PushDownContext ctx) {
-        if (join.equals(ctx.builderNode) || !isNullGeneratingChild(join.getJoinType(), isLeftChild)) {
+        if (join.equals(ctx.builderNode) || !isNullGeneratingChild(join, isLeftChild)) {
             return true;
         }
         // A runtime filter is still safe on the null-generating side if generated NULL rows
@@ -405,14 +407,16 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
         return isNullPropagating(ctx.probeExpr);
     }
 
-    private boolean isNullGeneratingChild(JoinType joinType, boolean isLeftChild) {
+    private boolean isNullGeneratingChild(AbstractPhysicalJoin<?, ?> join, boolean isLeftChild) {
+        JoinType joinType = join.getJoinType();
         if (joinType.isFullOuterJoin()) {
             return true;
         }
         if (isLeftChild) {
             return joinType.isRightOuterJoin() || joinType.isAsofRightOuterJoin();
         }
-        return joinType.isLeftOuterJoin() || joinType.isAsofLeftOuterJoin();
+        return joinType.isLeftOuterJoin() || joinType.isAsofLeftOuterJoin()
+                || (joinType.isCrossJoin() && join.isMarkJoin());
     }
 
     private boolean isNullPropagating(Expression expression) {

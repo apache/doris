@@ -214,6 +214,7 @@ public class BaselineManagerMutationClockTest {
 
         /** Runs right AFTER a written conditional INSERT (e.g. to model a later flip). */
         private Runnable insertHook;
+        private Runnable zeroWriteHook;
 
         private boolean delayCleanup;
         private Runnable publishCleanup;
@@ -241,6 +242,10 @@ public class BaselineManagerMutationClockTest {
         public boolean insertIfPreviousPresent(BaselinePlan plan, BaselineStatus previousStatus) {
             if (insertFailure != null) {
                 throw insertFailure;
+            }
+            if (zeroWriteHook != null) {
+                zeroWriteHook.run();
+                return false;
             }
             boolean written = BaselineTestDoubles.StatusProtocolStore.super
                     .insertIfPreviousPresent(plan, previousStatus);
@@ -594,6 +599,115 @@ public class BaselineManagerMutationClockTest {
             doubles.mutationClockStore = null;
             doubles.statusProtocolStore = null;
             doubles.visibilityProbe = null;
+            BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"visibility", "slot", "append", "ambiguous", "cold-ambiguous", "cold-slot"})
+    public void testFailedDropRetainsEarlierCommittedStatus(String phase) {
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        MutationClockSimulator clock = new MutationClockSimulator();
+        StatusStoreSimulator store = new StatusStoreSimulator();
+        try {
+            long id = manager.createBaseline(baseline("d-drop-retry", "p-drop-retry"));
+            doubles.statusProtocolStore = store;
+            doubles.mutationClockStore = clock;
+            store.rows.put(BaselineStatus.ENABLED, 1);
+            BaselinePlan old = baseline("d-drop-retry", "p-drop-retry");
+            old.setId(id);
+            doubles.seedDurableRow(old);
+            doubles.visibilityProbe = (probeId, status) -> false;
+            long committed = manager.updateStatusAndGetUpdateTime(id, BaselineStatus.DISABLED);
+            Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id));
+            clock.rows.replaceAll(row -> new MutationClockSimulator.ClockRow(row.watermark(), row.tick(),
+                    row.pending(), System.currentTimeMillis() - OPEN_WINDOW_MAX_AGE_MILLIS - 1000, row.owner()));
+            doubles.byIdReader = ignored -> List.of(old);
+            if (phase.startsWith("cold-")) {
+                BaselineManagerTestAccess.evictRowFromCacheOnly(manager, id);
+            }
+            java.util.concurrent.atomic.AtomicInteger deletes = new java.util.concurrent.atomic.AtomicInteger();
+            doubles.identityDelete = ignored -> {
+                deletes.incrementAndGet();
+                throw new IllegalStateException("delete timeout");
+            };
+            String expectedError;
+            if (phase.endsWith("slot")) {
+                clock.slotFailure = new IllegalStateException("slot read failed");
+                expectedError = "slot read failed";
+            } else if ("append".equals(phase)) {
+                clock.appendFailure = new IllegalStateException("marker append failed");
+                expectedError = "marker append failed";
+            } else if ("visibility".equals(phase)) {
+                clock.makeWindowsInvisible(100);
+                expectedError = "not READABLE";
+            } else {
+                expectedError = "delete timeout";
+            }
+            RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                    () -> manager.dropBaseline(id));
+            Assertions.assertTrue(failure.getMessage().contains(expectedError), failure.getMessage());
+            clock.slotFailure = null;
+            clock.appendFailure = null;
+            if (phase.endsWith("ambiguous")) {
+                Assertions.assertEquals(1, deletes.get());
+                Assertions.assertFalse(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id));
+                BaselineManagerTestAccess.expirePendingMutationFence(manager, id);
+            } else {
+                Assertions.assertEquals(0, deletes.get());
+                Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id));
+            }
+            manager.applyRefreshedBaselines(Map.of(id, old));
+            Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id));
+            Assertions.assertTrue(manager.findCandidateBaselines("d-drop-retry", 7L).isEmpty());
+            BaselinePlan visible = old.copyPersistedScalars();
+            visible.setStatus(BaselineStatus.DISABLED);
+            visible.setUpdateTime(committed);
+            manager.applyRefreshedBaselines(Map.of(id, visible));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+        } finally {
+            doubles.byIdReader = null;
+            doubles.identityDelete = null;
+            doubles.mutationClockStore = null;
+            doubles.statusProtocolStore = null;
+            doubles.visibilityProbe = null;
+            BaselineManagerTestAccess.clear(manager);
+        }
+    }
+
+    @Test
+    public void testZeroRowRetryUsesActualCommittedStatusTimestamp() {
+        manager = newManager();
+        BaselineManagerTestAccess.clear(manager);
+        MutationClockSimulator clock = new MutationClockSimulator();
+        StatusStoreSimulator store = new StatusStoreSimulator();
+        try {
+            BaselinePlan old = baseline("d-zero-retry", "p-zero-retry");
+            old.setStatus(BaselineStatus.DISABLED);
+            long id = manager.createBaseline(old);
+            old.setUpdateTime(1000L);
+            BaselinePlan winner = old.copyPersistedScalars();
+            winner.setStatus(BaselineStatus.ENABLED);
+            winner.setUpdateTime(2000L);
+            doubles.statusProtocolStore = store;
+            doubles.mutationClockStore = clock;
+            store.rows.put(BaselineStatus.DISABLED, 1);
+            doubles.byIdReader = ignored -> List.of(old);
+            store.zeroWriteHook = () -> {
+                store.rows.clear();
+                store.rows.put(BaselineStatus.ENABLED, 1);
+                doubles.byIdReader = ignored -> List.of(winner);
+            };
+            Assertions.assertEquals(2000L, manager.updateStatusAndGetUpdateTime(id, BaselineStatus.ENABLED));
+            Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id));
+            manager.applyRefreshedBaselines(Map.of(id, winner));
+            Assertions.assertFalse(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+            Assertions.assertEquals(1, manager.findCandidateBaselines("d-zero-retry", 7L).size());
+        } finally {
+            doubles.byIdReader = null;
+            doubles.mutationClockStore = null;
+            doubles.statusProtocolStore = null;
             BaselineManagerTestAccess.clear(manager);
         }
     }
