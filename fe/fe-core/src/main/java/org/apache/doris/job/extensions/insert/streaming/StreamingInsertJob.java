@@ -592,7 +592,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
                 String offsetProperty = alterJobCommand.getProperties().get(StreamingJobProperties.OFFSET_PROPERTY);
                 if (StringUtils.isNotEmpty(offsetProperty)) {
                     Offset offset = validateOffset(offsetProperty);
-                    if (Config.isCloudMode()) {
+                    if (Config.isCloudMode() && isTvfJob()) {
                         resetCloudProgress(offset);
                     }
                     offsetProvider.updateOffset(offset);
@@ -1639,6 +1639,10 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     }
 
     public void replayOnCloudMode() throws JobException {
+        // FROM-TO jobs recover progress from FE checkpoints.
+        if (!isTvfJob()) {
+            return;
+        }
         Cloud.GetStreamingTaskCommitAttachRequest.Builder builder =
                 Cloud.GetStreamingTaskCommitAttachRequest.newBuilder()
                         .setRequestIp(FrontendOptions.getLocalHostAddressCached());
