@@ -297,9 +297,7 @@ protected:
                                       uint32_t max_rows_per_segment,
                                       RowsetWriterContext* rowset_writer_context) {
         static int64_t inc_id = 1000;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        rowset_writer_context->rowset_id = rowset_id;
+        rowset_writer_context->rowset_id = engine_ref->next_rowset_id();
         rowset_writer_context->rowset_type = BETA_ROWSET;
         rowset_writer_context->data_dir = _data_dir.get();
         rowset_writer_context->rowset_state = VISIBLE;

@@ -45,8 +45,7 @@ protected:
     MowKeyProbe make_probe(const TabletSchemaSPtr& schema, const TabletSharedPtr& tablet,
                            const std::shared_ptr<MowContext>& mow, MowKeyProbe::Policy policy,
                            uint32_t writing_segment_id = 0) {
-        RowsetId writing_rowset_id;
-        writing_rowset_id.init(kWritingRowsetId);
+        const auto writing_rowset_id = this->writing_rowset_id();
         return MowKeyProbe {tablet.get(), schema.get(),      schema->has_sequence_col(),
                             mow,          writing_rowset_id, writing_segment_id,
                             policy};
@@ -81,11 +80,7 @@ protected:
                                             row_id);
     }
 
-    static RowsetId writing_rowset_id() {
-        RowsetId rsid;
-        rsid.init(kWritingRowsetId);
-        return rsid;
-    }
+    RowsetId writing_rowset_id() const { return fixture_rowset_id(kWritingRowsetId); }
 };
 
 // A key that no rowset holds: brand-new row, nothing marked, and the caller is told to fill

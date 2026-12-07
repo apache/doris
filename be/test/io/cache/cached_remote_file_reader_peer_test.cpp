@@ -140,7 +140,8 @@ BlockFileCache* create_peer_test_cache(const fs::path& cache_path, size_t block_
     CHECK(st.ok()) << st;
     auto* cache = FileCacheFactory::instance()->_path_to_cache[cache_base_path];
     CHECK(cache != nullptr) << cache_base_path;
-    wait_until_cache_ready(*cache);
+    const auto ready = wait_until_cache_ready(*cache);
+    CHECK(ready) << ready.message();
     return cache;
 }
 
