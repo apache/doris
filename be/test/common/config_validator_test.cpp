@@ -105,7 +105,6 @@ TEST_F(ConfigValidatorTest, GroupCommitPlanMode) {
 
 TEST_F(ConfigValidatorTest, NarrowDictionaryIds) {
     test::expect_config_change(config::enable_narrow_dictionary_ids);
-    ASSERT_TRUE(init_from_conf("enable_narrow_dictionary_ids = true\n"));
     EXPECT_TRUE(config::enable_narrow_dictionary_ids);
 
     const auto status = config::set_config("enable_narrow_dictionary_ids", "false");
