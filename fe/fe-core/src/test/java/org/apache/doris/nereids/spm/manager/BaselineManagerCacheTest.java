@@ -43,6 +43,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -313,7 +314,7 @@ public class BaselineManagerCacheTest {
         manager.loadFromInternalTable();
         Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L).size());
 
-        for (boolean publishNewer : List.of(false, true)) {
+        for (String publicationOrder : List.of("none", "old", "newer")) {
             CountDownLatch readStarted = new CountDownLatch(1);
             CountDownLatch finishRead = new CountDownLatch(1);
             store.byHashReader = hash -> {
@@ -330,15 +331,20 @@ public class BaselineManagerCacheTest {
                 Assertions.assertTrue(readStarted.await(5, TimeUnit.SECONDS));
                 publication.lock();
                 try {
+                    // The old publication certifies V1 just before the remote write;
+                    // the newer publication certifies V2 after it. Both advance the generation.
+                    if ("old".equals(publicationOrder)) {
+                        manager.refreshFromInternalTable();
+                    }
                     version.incrementAndGet();
-                    if (publishNewer) {
-                        manager.applyRefreshedBaselines(snapshot);
+                    if ("newer".equals(publicationOrder)) {
+                        manager.refreshFromInternalTable();
                     }
                     finishRead.countDown();
                     Assertions.assertTrue(lookup.get(2, TimeUnit.SECONDS).isEmpty(),
                             "the error path must not wait for the held publication lock");
-                    Assertions.assertEquals(publishNewer, manager.hasBaselines(),
-                            "only the generation that observed the conflict is suspended");
+                    Assertions.assertEquals("newer".equals(publicationOrder), manager.hasBaselines(),
+                            "a publication must cover the observed version, not just advance generation");
                 } finally {
                     publication.unlock();
                 }
@@ -350,6 +356,71 @@ public class BaselineManagerCacheTest {
             manager.refreshFromInternalTable();
             Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L).size());
         }
+    }
+
+    @Test
+    public void testWarmCacheDeadlineDuringSnapshotMerge() throws Exception {
+        enableCloudFixture();
+        BaselinePlan hot = cloudRow(101L, "hot", 11L, BaselineStatus.ENABLED);
+        BaselinePlan other = cloudRow(102L, "other", 12L, BaselineStatus.ENABLED);
+        store.snapshotReader = () -> Map.of(101L, hot, 102L, other);
+        store.byHashReader = hash -> hash == 11L ? List.of(hot) : List.of(other);
+        BaselineManagerTestAccess.prepareLoad(manager);
+        manager.loadFromInternalTable();
+        Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L).size());
+        Assertions.assertEquals(1, manager.findCandidateBaselines("other", 12L).size());
+
+        CountDownLatch hashing = new CountDownLatch(1);
+        CountDownLatch finishHashing = new CountDownLatch(1);
+        CountDownLatch merging = new CountDownLatch(1);
+        CountDownLatch finishMerge = new CountDownLatch(1);
+        ReentrantLock cacheLock = BaselineManagerTestAccess.cacheLock(manager);
+        ReentrantReadWriteLock.WriteLock writeLock = BaselineManagerTestAccess.stateWriteLock(manager);
+        BaselinePlan fresh = Mockito.spy(other.copyPersistedScalars());
+        AtomicBoolean firstHash = new AtomicBoolean(true);
+        AtomicBoolean firstMerge = new AtomicBoolean(true);
+        Mockito.doAnswer(invocation -> {
+            if (writeLock.isHeldByCurrentThread()) {
+                if (!cacheLock.isHeldByCurrentThread() && firstHash.compareAndSet(true, false)) {
+                    hashing.countDown();
+                    awaitLatch(finishHashing);
+                } else if (cacheLock.isHeldByCurrentThread() && firstMerge.compareAndSet(true, false)) {
+                    merging.countDown();
+                    awaitLatch(finishMerge);
+                }
+            }
+            return invocation.callRealMethod();
+        }).when(fresh).getQueryId();
+
+        long version = manager.getStateVersion();
+        FutureTask<Boolean> publish = new FutureTask<>(() ->
+                manager.applyRefreshedSnapshotIfUnchanged(version, Map.of(101L, hot, 102L, fresh)));
+        Thread publisher = new Thread(publish, "spm-cache-merge-deadline");
+        publisher.start();
+        Thread lookupThread = null;
+        try {
+            Assertions.assertTrue(hashing.await(5, TimeUnit.SECONDS),
+                    "whole-store signatures must be prepared outside the cache lock");
+            Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L,
+                    System.currentTimeMillis() + 1000).size(), "signature preparation must not block a hot hit");
+            finishHashing.countDown();
+            Assertions.assertTrue(merging.await(5, TimeUnit.SECONDS));
+            FutureTask<List<BaselinePlan>> lookup = new FutureTask<>(() ->
+                    manager.findCandidateBaselines("hot", 11L, System.currentTimeMillis() + 100));
+            lookupThread = new Thread(lookup, "spm-cache-merge-hot-lookup");
+            lookupThread.start();
+            Assertions.assertTrue(lookup.get(2, TimeUnit.SECONDS).isEmpty(),
+                    "a short-budget lookup must return before the held cache merge ends");
+        } finally {
+            finishHashing.countDown();
+            finishMerge.countDown();
+            publisher.join(10000);
+            if (lookupThread != null) {
+                lookupThread.join(10000);
+            }
+        }
+        Assertions.assertTrue(publish.get(5, TimeUnit.SECONDS));
+        Assertions.assertEquals(1, manager.findCandidateBaselines("hot", 11L).size());
     }
 
     @Test

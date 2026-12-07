@@ -89,7 +89,7 @@ public class PushDownJoinOnAssertNumRows extends OneRewriteRuleFactory {
         // 1. right is LogicalAssertNumRows or LogicalProject->LogicalAssertNumRows
         // 2. left is join or project->join
         // 3. only one join condition.
-        if (!topJoin.getJoinType().isInnerOrCrossJoin()) {
+        if (!topJoin.getJoinType().isInnerOrCrossJoin() || topJoin.isMarkJoin()) {
             return false;
         }
         LogicalJoin<?, ?> bottomJoin;
@@ -106,7 +106,8 @@ public class PushDownJoinOnAssertNumRows extends OneRewriteRuleFactory {
             return false;
         }
 
-        if (!bottomJoin.getJoinType().isInnerOrCrossJoin()) {
+        // Reassociation can empty the CROSS MARK build and manufacture a false-mark row.
+        if (!bottomJoin.getJoinType().isInnerOrCrossJoin() || bottomJoin.isMarkJoin()) {
             return false;
         }
 

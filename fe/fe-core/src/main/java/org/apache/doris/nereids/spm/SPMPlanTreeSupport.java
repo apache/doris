@@ -2924,11 +2924,15 @@ public final class SPMPlanTreeSupport {
         }
         if (expression instanceof UnboundSlot) {
             List<String> parts = ((UnboundSlot) expression).getNameParts();
-            if (parts.size() == 1) {
+            // The binder tries catalog.db.table.column, db.table.column, table.column,
+            // then column before traversing the remaining struct/map/variant field path.
+            // Retain the possible column prefixes, not just the final two identifiers.
+            if (!parts.isEmpty()) {
                 out.add(List.of(parts.get(0).toLowerCase(Locale.ROOT)));
-            } else if (parts.size() > 1) {
-                out.add(List.of(parts.get(parts.size() - 2).toLowerCase(Locale.ROOT),
-                        parts.get(parts.size() - 1).toLowerCase(Locale.ROOT)));
+                for (int i = 1; i < Math.min(4, parts.size()); i++) {
+                    out.add(List.of(parts.get(i - 1).toLowerCase(Locale.ROOT),
+                            parts.get(i).toLowerCase(Locale.ROOT)));
+                }
             }
         }
         if (expression instanceof UnboundStar) {

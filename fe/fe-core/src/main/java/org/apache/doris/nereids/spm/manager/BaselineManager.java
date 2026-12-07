@@ -76,6 +76,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -1128,6 +1129,8 @@ public class BaselineManager {
          * the write is presumed lost and the persisted state wins again.
          */
         private final boolean confirmed;
+        // An ambiguous retry may expire, but cannot erase an earlier proven status.
+        private final PendingMutationFence confirmedLowerBound;
 
         PendingMutationFence(BaselineStatus expectedStatus, long sinceMillis,
                 long attemptedUpdateTimeMicros) {
@@ -1142,11 +1145,43 @@ public class BaselineManager {
         PendingMutationFence(BaselineStatus expectedStatus, long sinceMillis,
                 long attemptedUpdateTimeMicros, BaselinePlan droppedIdentity,
                 boolean confirmed) {
+            this(expectedStatus, sinceMillis, attemptedUpdateTimeMicros, droppedIdentity, confirmed, null);
+        }
+
+        private PendingMutationFence(BaselineStatus expectedStatus, long sinceMillis,
+                long attemptedUpdateTimeMicros, BaselinePlan droppedIdentity,
+                boolean confirmed, PendingMutationFence confirmedLowerBound) {
             this.expectedStatus = expectedStatus;
             this.sinceMillis = sinceMillis;
             this.attemptedUpdateTimeMicros = attemptedUpdateTimeMicros;
             this.droppedIdentity = droppedIdentity;
             this.confirmed = confirmed;
+            this.confirmedLowerBound = confirmedLowerBound;
+        }
+
+        PendingMutationFence confirmedStatus() {
+            return confirmed && expectedStatus != null ? this : confirmedLowerBound;
+        }
+
+        PendingMutationFence retainingConfirmedStatus(PendingMutationFence previous) {
+            PendingMutationFence lower = previous == null ? null : previous.confirmedStatus();
+            if (lower == null) {
+                return this;
+            }
+            if (confirmedLowerBound != null
+                    && confirmedLowerBound.attemptedUpdateTimeMicros > lower.attemptedUpdateTimeMicros) {
+                lower = confirmedLowerBound;
+            }
+            return new PendingMutationFence(expectedStatus, sinceMillis, attemptedUpdateTimeMicros,
+                    droppedIdentity, confirmed, lower);
+        }
+
+        PendingMutationFence effectiveAt(long nowMillis) {
+            return confirmedLowerBound != null && isAttemptExpired(nowMillis) ? confirmedLowerBound : this;
+        }
+
+        private boolean isAttemptExpired(long nowMillis) {
+            return !confirmed && nowMillis - sinceMillis > PENDING_MUTATION_FENCE_MILLIS;
         }
 
         /**
@@ -1156,7 +1191,7 @@ public class BaselineManager {
          * unreadable past every bound).
          */
         boolean isExpired(long nowMillis) {
-            return !confirmed && nowMillis - sinceMillis > PENDING_MUTATION_FENCE_MILLIS;
+            return confirmedLowerBound == null && isAttemptExpired(nowMillis);
         }
 
         /**
@@ -1165,6 +1200,13 @@ public class BaselineManager {
          * the expected status. An absence fence requires absence.
          */
         boolean isSatisfiedBy(BaselinePlan row) {
+            PendingMutationFence effective = effectiveAt(System.currentTimeMillis());
+            if (effective != this) {
+                return effective.isSatisfiedBy(row);
+            }
+            if (confirmedLowerBound != null && !confirmedLowerBound.isSatisfiedBy(row)) {
+                return false;
+            }
             if (expectedStatus == null) {
                 return row == null;
             }
@@ -1183,10 +1225,11 @@ public class BaselineManager {
      * foreground consistency failure can fence replay without waiting on publication.
      * Only publishing a complete stable snapshot clears suspension.
      */
-    private record StoreEpoch(long generation, long version, boolean suspended) {
+    private record StoreEpoch(long generation, long version, boolean suspended, Map<Long, Long> cloudVersions) {
     }
 
-    private final AtomicReference<StoreEpoch> storeEpoch = new AtomicReference<>(new StoreEpoch(0, 0, false));
+    private final AtomicReference<StoreEpoch> storeEpoch = new AtomicReference<>(
+            new StoreEpoch(0, 0, false, null));
 
     // A confirmed management read can itself settle fences and advance stateVersion / storeGeneration.
     // Only an authoritative invalidation (e.g. promotion) supersedes that reader under writerLock.
@@ -1280,11 +1323,12 @@ public class BaselineManager {
      * entry is DEEP (its transient parameterized trees are built): publishes carry them by
      * construction and the snapshot merge rebuilds them before a row enters an entry (see
      * deepenPersistedRow) - a row without trees must never serve a match / rewrite. All
-     * methods are synchronized on the cache itself: the matching path touches only this
-     * lock (never stateLock), and every caller that also holds stateLock acquires it BEFORE
-     * this one (stateLock -> cache order, never the reverse).
+     * cache operations use a dedicated lock so the foreground can respect its rewrite deadline.
+     * Callers also holding stateLock acquire it BEFORE this one (stateLock -> cache order,
+     * never the reverse).
      */
     private final class BaselineRowCache {
+        private final ReentrantLock lock = new ReentrantLock();
         private final LinkedHashMap<Long, LinkedHashMap<Long, BaselinePlan>> entries =
                 new LinkedHashMap<>(16, 0.75f, true);
 
@@ -1292,19 +1336,36 @@ public class BaselineManager {
         private final Map<Long, Long> rowIndex = new HashMap<>();
 
         /** The complete rows of one hash, or null on a miss. */
-        synchronized List<BaselinePlan> getComplete(long hash) {
-            LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
-            return rows == null ? null : new ArrayList<>(rows.values());
+        List<BaselinePlan> getComplete(long hash) {
+            return getComplete(hash, Long.MAX_VALUE);
+        }
+
+        /** Timeout returns an empty result (not a miss that would start a durable read). */
+        List<BaselinePlan> getComplete(long hash, long deadlineMillis) {
+            if (!tryMatchingLock(lock, deadlineMillis)) {
+                return List.of();
+            }
+            try {
+                LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
+                return rows == null ? null : new ArrayList<>(rows.values());
+            } finally {
+                lock.unlock();
+            }
         }
 
         /** One row by id (the reverse index avoids walking the entries). */
-        synchronized BaselinePlan getById(long id) {
-            Long hash = rowIndex.get(id);
-            if (hash == null) {
-                return null;
+        BaselinePlan getById(long id) {
+            lock.lock();
+            try {
+                Long hash = rowIndex.get(id);
+                if (hash == null) {
+                    return null;
+                }
+                LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
+                return rows == null ? null : rows.get(id);
+            } finally {
+                lock.unlock();
             }
-            LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
-            return rows == null ? null : rows.get(id);
         }
 
         /**
@@ -1313,50 +1374,68 @@ public class BaselineManager {
          * (see deepenRefreshedRowsOutsideLocks). Nothing is mutated and no I/O happens under
          * the monitor.
          */
-        synchronized Map<Long, BaselinePlan> cachedRowRefs(Collection<Long> ids) {
-            Map<Long, BaselinePlan> found = new HashMap<>();
-            for (Long id : ids) {
-                Long hash = rowIndex.get(id);
-                if (hash == null) {
-                    continue;
+        Map<Long, BaselinePlan> cachedRowRefs(Set<Long> ids) {
+            lock.lock();
+            try {
+                Map<Long, BaselinePlan> found = new HashMap<>();
+                for (Map.Entry<Long, Long> indexed : rowIndex.entrySet()) {
+                    Long id = indexed.getKey();
+                    if (!ids.contains(id)) {
+                        continue;
+                    }
+                    LinkedHashMap<Long, BaselinePlan> rows = entries.get(indexed.getValue());
+                    BaselinePlan row = rows == null ? null : rows.get(id);
+                    if (row != null) {
+                        found.put(id, row);
+                    }
                 }
-                LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
-                BaselinePlan row = rows == null ? null : rows.get(id);
-                if (row != null) {
-                    found.put(id, row);
-                }
+                return found;
+            } finally {
+                lock.unlock();
             }
-            return found;
         }
 
         /** Replaces one hash's entry with a COMPLETE row set. */
-        synchronized void putComplete(long hash, List<BaselinePlan> rows) {
-            removeEntry(hash);
-            LinkedHashMap<Long, BaselinePlan> map = new LinkedHashMap<>();
-            for (BaselinePlan row : rows) {
-                map.put(row.getId(), row);
-                rowIndex.put(row.getId(), hash);
+        boolean putComplete(long hash, List<BaselinePlan> rows, long deadlineMillis) {
+            if (!tryMatchingLock(lock, deadlineMillis)) {
+                return false;
             }
-            entries.put(hash, map);
-            evictIfNeeded();
+            try {
+                removeEntry(hash);
+                LinkedHashMap<Long, BaselinePlan> map = new LinkedHashMap<>();
+                for (BaselinePlan row : rows) {
+                    map.put(row.getId(), row);
+                    rowIndex.put(row.getId(), hash);
+                }
+                entries.put(hash, map);
+                evictIfNeeded();
+                return true;
+            } finally {
+                lock.unlock();
+            }
         }
 
         /** Inserts / replaces ONE row of an EXISTING complete entry (no-op on a miss). */
-        synchronized void insertIfPresent(long hash, BaselinePlan row) {
-            LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
-            if (rows == null) {
-                return;
+        void insertIfPresent(long hash, BaselinePlan row) {
+            lock.lock();
+            try {
+                LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
+                if (rows == null) {
+                    return;
+                }
+                Long oldHash = rowIndex.get(row.getId());
+                if (oldHash != null && oldHash != hash) {
+                    removeRowLocked(oldHash, row.getId());
+                }
+                rows = entries.get(hash);
+                if (rows == null) {
+                    return; // the removal above emptied the entry (single-row set)
+                }
+                rows.put(row.getId(), row);
+                rowIndex.put(row.getId(), hash);
+            } finally {
+                lock.unlock();
             }
-            Long oldHash = rowIndex.get(row.getId());
-            if (oldHash != null && oldHash != hash) {
-                removeRowLocked(oldHash, row.getId());
-            }
-            rows = entries.get(hash);
-            if (rows == null) {
-                return; // the removal above emptied the entry (single-row set)
-            }
-            rows.put(row.getId(), row);
-            rowIndex.put(row.getId(), hash);
         }
 
         /**
@@ -1364,30 +1443,40 @@ public class BaselineManager {
          * keeps every published row here (see the class javadoc), so a one-row entry IS
          * the complete set there.
          */
-        synchronized void insertOrCreate(long hash, BaselinePlan row) {
-            LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
-            if (rows == null) {
-                rows = new LinkedHashMap<>();
-                entries.put(hash, rows);
+        void insertOrCreate(long hash, BaselinePlan row) {
+            lock.lock();
+            try {
+                LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
+                if (rows == null) {
+                    rows = new LinkedHashMap<>();
+                    entries.put(hash, rows);
+                }
+                rows.put(row.getId(), row);
+                rowIndex.put(row.getId(), hash);
+            } finally {
+                lock.unlock();
             }
-            rows.put(row.getId(), row);
-            rowIndex.put(row.getId(), hash);
         }
 
         /** Removes one row; returns the hash it lived under, or null when not cached. */
-        synchronized Long removeRow(long id) {
-            Long hash = rowIndex.remove(id);
-            if (hash == null) {
-                return null;
-            }
-            LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
-            if (rows != null) {
-                rows.remove(id);
-                if (rows.isEmpty()) {
-                    entries.remove(hash);
+        Long removeRow(long id) {
+            lock.lock();
+            try {
+                Long hash = rowIndex.remove(id);
+                if (hash == null) {
+                    return null;
                 }
+                LinkedHashMap<Long, BaselinePlan> rows = entries.get(hash);
+                if (rows != null) {
+                    rows.remove(id);
+                    if (rows.isEmpty()) {
+                        entries.remove(hash);
+                    }
+                }
+                return hash;
+            } finally {
+                lock.unlock();
             }
-            return hash;
         }
 
         private void removeRowLocked(long hash, long id) {
@@ -1402,10 +1491,15 @@ public class BaselineManager {
         }
 
         /** Evicts a whole bucket: removing only a status-changing row would leave an incomplete bucket. */
-        synchronized void evictHashForRow(long id) {
-            Long hash = rowIndex.get(id);
-            if (hash != null) {
-                removeEntry(hash);
+        void evictHashForRow(long id) {
+            lock.lock();
+            try {
+                Long hash = rowIndex.get(id);
+                if (hash != null) {
+                    removeEntry(hash);
+                }
+            } finally {
+                lock.unlock();
             }
         }
 
@@ -1418,21 +1512,36 @@ public class BaselineManager {
             }
         }
 
-        synchronized boolean hasHash(long hash) {
-            return entries.containsKey(hash);
-        }
-
-        synchronized List<BaselinePlan> allRows() {
-            List<BaselinePlan> all = new ArrayList<>();
-            for (LinkedHashMap<Long, BaselinePlan> rows : entries.values()) {
-                all.addAll(rows.values());
+        boolean hasHash(long hash) {
+            lock.lock();
+            try {
+                return entries.containsKey(hash);
+            } finally {
+                lock.unlock();
             }
-            return all;
         }
 
-        synchronized void clear() {
-            entries.clear();
-            rowIndex.clear();
+        List<BaselinePlan> allRows() {
+            lock.lock();
+            try {
+                List<BaselinePlan> all = new ArrayList<>();
+                for (LinkedHashMap<Long, BaselinePlan> rows : entries.values()) {
+                    all.addAll(rows.values());
+                }
+                return all;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void clear() {
+            lock.lock();
+            try {
+                entries.clear();
+                rowIndex.clear();
+            } finally {
+                lock.unlock();
+            }
         }
 
         /**
@@ -1442,8 +1551,8 @@ public class BaselineManager {
          * are adopted - see mergeEntry). When warmAll (the in-memory store), every
          * snapshot hash gets an entry, mirroring the former full map.
          *
-         * The DURABLE content signature of every snapshot hash is compared here as well, so the
-         * caller receives ONE changed-hash set covering hashes with no cached bucket too (see
+         * The DURABLE content signature of every snapshot hash is compared before taking
+         * the cache lock, so the caller receives ONE changed-hash set covering cold hashes (see
          * ApplyResult). The caller MUST hold stateLock.writeLock: the signature table is
          * read and replaced in this critical section, and it has to stay consistent with the
          * knownHashes the same caller publishes.
@@ -1452,45 +1561,9 @@ public class BaselineManager {
          * Parameter warmAll: whether hashes without an entry are warmed (the in-memory store)
          * Returns: the changed hashes, the cache-internal changes and the cached row count
          */
-        synchronized ApplyResult applySnapshot(Map<Long, List<BaselinePlan>> byHash,
-                boolean warmAll) {
-            int cacheRowsChanged = 0;
-            Set<Long> cacheChangedHashes = new HashSet<>();
-            // collect the vanished hashes FIRST: merging below may add / remove inner rows,
-            // and mutating while an entries-iterator is live is not allowed
-            List<Long> vanished = null;
-            for (Map.Entry<Long, LinkedHashMap<Long, BaselinePlan>> entry : entries.entrySet()) {
-                if (!byHash.containsKey(entry.getKey())) {
-                    if (vanished == null) {
-                        vanished = new ArrayList<>();
-                    }
-                    vanished.add(entry.getKey());
-                }
-            }
-            if (vanished != null) {
-                for (Long hash : vanished) {
-                    removeEntry(hash);
-                    cacheRowsChanged++;
-                    cacheChangedHashes.add(hash);
-                }
-            }
-            for (Map.Entry<Long, List<BaselinePlan>> e : byHash.entrySet()) {
-                if (entries.containsKey(e.getKey())) {
-                    int merged = mergeEntry(e.getKey(), e.getValue());
-                    if (merged > 0) {
-                        cacheRowsChanged += merged;
-                        cacheChangedHashes.add(e.getKey());
-                    }
-                } else if (warmAll) {
-                    putCompleteLocked(e.getKey(), e.getValue());
-                    cacheRowsChanged += e.getValue().size();
-                    cacheChangedHashes.add(e.getKey());
-                }
-            }
-            evictIfNeeded();
-
-            // Include cold hashes in change accounting without retaining their rows. Signatures are only
-            // change detectors; storeGeneration protects publication even when their values collide.
+        ApplyResult applySnapshot(Map<Long, List<BaselinePlan>> byHash, boolean warmAll) {
+            // Signature computation covers ALL durable rows, including the cold ones.
+            // stateLock serializes signature publication, but warm lookups need only lock.
             Set<Long> changedHashes = new HashSet<>();
             Map<Long, Long> nextSignatures = new HashMap<>();
             for (Map.Entry<Long, List<BaselinePlan>> entry : byHash.entrySet()) {
@@ -1501,10 +1574,40 @@ public class BaselineManager {
                     changedHashes.add(entry.getKey());
                 }
             }
-            knownHashSignatures = nextSignatures;
-
-            changedHashes.addAll(cacheChangedHashes);
-            return new ApplyResult(changedHashes, cacheRowsChanged);
+            lock.lock();
+            try {
+                int cacheRowsChanged = 0;
+                // Only visit cached buckets (except in the test/in-memory store). Copy
+                // the keys because mergeEntry may remove the bucket or change LRU order.
+                for (Long hash : new ArrayList<>(entries.keySet())) {
+                    List<BaselinePlan> fresh = byHash.get(hash);
+                    if (fresh == null) {
+                        removeEntry(hash);
+                        cacheRowsChanged++;
+                        changedHashes.add(hash);
+                    } else {
+                        int merged = mergeEntry(hash, fresh);
+                        if (merged > 0) {
+                            cacheRowsChanged += merged;
+                            changedHashes.add(hash);
+                        }
+                    }
+                }
+                if (warmAll) {
+                    for (Map.Entry<Long, List<BaselinePlan>> entry : byHash.entrySet()) {
+                        if (!entries.containsKey(entry.getKey())) {
+                            putCompleteLocked(entry.getKey(), entry.getValue());
+                            cacheRowsChanged += entry.getValue().size();
+                            changedHashes.add(entry.getKey());
+                        }
+                    }
+                }
+                evictIfNeeded();
+                knownHashSignatures = nextSignatures;
+                return new ApplyResult(changedHashes, cacheRowsChanged);
+            } finally {
+                lock.unlock();
+            }
         }
 
         private void putCompleteLocked(long hash, List<BaselinePlan> rows) {
@@ -3329,9 +3432,10 @@ public class BaselineManager {
                 // Installed after the leadership check (a rejected ALTER never ran and must
                 // not mask the id) and BEFORE the statement is dispatched; the outcome below
                 // replaces / removes the entry.
+                priorFence = pendingMutationFences.get(id);
                 dispatchFence = new PendingMutationFence(status,
-                        System.currentTimeMillis(), newUpdateTime);
-                priorFence = pendingMutationFences.put(id, dispatchFence);
+                        System.currentTimeMillis(), newUpdateTime).retainingConfirmedStatus(priorFence);
+                pendingMutationFences.put(id, dispatchFence);
                 insertWritten = persistTransitionInsert(durablePlan, previousStatus,
                         newestStoredMicros);
             } catch (MutationWindowUnavailableException e) {
@@ -3829,6 +3933,11 @@ public class BaselineManager {
         if (winner == null || winner.getStatus() == plan.getStatus()) {
             return;
         }
+        PendingMutationFence fence = pendingMutationFences.get(id);
+        if (fence != null && fence.confirmedStatus() != null && !fence.confirmedStatus().isSatisfiedBy(winner)) {
+            // The point read may still predate an earlier proven write.
+            return;
+        }
         publishStatus(plan, winner.getStatus(), winner.getUpdateTime());
         LOG.warn("SPM status update of baseline {} failed; reconciled the cache with the"
                 + " durable winner ({})", id, winner.getStatus());
@@ -4040,7 +4149,7 @@ public class BaselineManager {
      * miss of a DIFFERENT hash is not affected (the marker is per hash).
      */
     private List<BaselinePlan> completeRowsForHash(long hash, long deadlineMillis) {
-        List<BaselinePlan> cached = baselineCache.getComplete(hash);
+        List<BaselinePlan> cached = baselineCache.getComplete(hash, deadlineMillis);
         if (cached != null) {
             return cached;
         }
@@ -4074,7 +4183,7 @@ public class BaselineManager {
         try {
             // The in-flight load may have completed between the probe at the top and the
             // marker: re-check before reading (a just-published entry serves directly).
-            List<BaselinePlan> raced = baselineCache.getComplete(hash);
+            List<BaselinePlan> raced = baselineCache.getComplete(hash, deadlineMillis);
             if (raced != null) {
                 return raced;
             }
@@ -4086,9 +4195,11 @@ public class BaselineManager {
                 LOG.warn("SPM cannot load the baselines of one bindSql for matching (the query"
                         + " runs without SPM): {}", e.getMessage());
                 Throwable cause = Util.getRootCause(e);
-                if (!(cause instanceof RewriteDeadlineExpiredException || cause instanceof VersionReadTimeoutException)
-                        && System.currentTimeMillis() < deadlineMillis) {
-                    suspendCloudReplay(generationBefore);
+                if (cause instanceof CloudVersionMismatchException
+                        || (!(cause instanceof RewriteDeadlineExpiredException
+                                || cause instanceof VersionReadTimeoutException)
+                                && System.currentTimeMillis() < deadlineMillis)) {
+                    suspendCloudReplay(generationBefore, e);
                 }
                 return List.of();
             }
@@ -4108,8 +4219,8 @@ public class BaselineManager {
                     // must stop short-circuiting the hash index (a refresh or a local publish
                     // re-adds it)
                     dropHash(hash);
-                } else {
-                    baselineCache.putComplete(hash, rows);
+                } else if (!baselineCache.putComplete(hash, rows, deadlineMillis)) {
+                    return List.of();
                 }
             } finally {
                 stateLock.writeLock().unlock();
@@ -4247,7 +4358,7 @@ public class BaselineManager {
             long epochAtRead = invalidationEpoch;
             syncJournalWithMaster(ConnectContext.get());
             final long versionAtRead = storeEpoch.get().version;
-            final Map<Long, BaselinePlan> snapshot;
+            final ConfirmedSnapshot snapshot;
             try {
                 snapshot = readPersistedSnapshot(epochAtRead);
             } catch (Throwable t) {
@@ -4257,7 +4368,8 @@ public class BaselineManager {
             }
             // Publish the confirmed read even on a cold cache. The background load can need
             // writerLock to settle DROP fences, so do not wait for its load slot here.
-            return sortedRows(applyRefreshedBaselines(snapshot, true, epochAtRead, versionAtRead).values());
+            return sortedRows(applyRefreshedBaselines(snapshot.rows, true, epochAtRead, versionAtRead,
+                    snapshot.cloudVersions).values());
         }
     }
 
@@ -4280,7 +4392,7 @@ public class BaselineManager {
                 final long epochAtRead = invalidationEpoch;
                 final Map<Long, BaselinePlan> snapshotRead;
                 try {
-                    snapshotRead = readPersistedSnapshot(epochAtRead);
+                    snapshotRead = readPersistedSnapshot(epochAtRead).rows;
                 } catch (Throwable t) {
                     throw new IllegalStateException("SPM baseline rows cannot be read"
                             + " (SHOW must not report a stale table); please retry later: "
@@ -4364,31 +4476,62 @@ public class BaselineManager {
     }
 
     private void verifyCloudVersions(Map<Long, Long> before, long deadlineMillis) {
-        if (before != null && !before.equals(persistence.readCloudVersions(deadlineMillis))) {
-            throw new IllegalStateException("SPM Cloud internal table versions changed during the read; retry");
+        if (before != null) {
+            Map<Long, Long> after = persistence.readCloudVersions(deadlineMillis);
+            if (!before.equals(after)) {
+                throw new CloudVersionMismatchException(after);
+            }
+        }
+    }
+
+    private static final class CloudVersionMismatchException extends IllegalStateException {
+        private final Map<Long, Long> observedVersions;
+
+        CloudVersionMismatchException(Map<Long, Long> observedVersions) {
+            super("SPM Cloud internal table versions changed during the read; retry");
+            this.observedVersions = Map.copyOf(observedVersions);
         }
     }
 
     void advanceStoreGeneration() {
-        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation + 1, epoch.version, epoch.suspended));
+        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation + 1, epoch.version,
+                epoch.suspended, epoch.cloudVersions));
     }
 
     void advanceStateVersion() {
-        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation, epoch.version + 1, epoch.suspended));
+        storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation, epoch.version + 1,
+                epoch.suspended, epoch.cloudVersions));
     }
 
-    private void publishStoreSnapshot(long versionAtRead) {
+    private void publishStoreSnapshot(long versionAtRead, Map<Long, Long> cloudVersions) {
         // A foreground mismatch may suspend replay after the final validation and
         // while the snapshot is being merged. An older snapshot cannot clear it.
+        Map<Long, Long> certified = cloudVersions == null ? null : Map.copyOf(cloudVersions);
         storeEpoch.updateAndGet(epoch -> new StoreEpoch(epoch.generation + 1, epoch.version + 1,
-                epoch.suspended && epoch.version != versionAtRead));
+                epoch.suspended && epoch.version != versionAtRead, certified));
     }
 
-    private void suspendCloudReplay(long generationAtRead) {
-        if (persistence.usesCloudVersions()) {
-            storeEpoch.updateAndGet(epoch -> epoch.generation == generationAtRead && !epoch.suspended
-                    ? new StoreEpoch(epoch.generation + 1, epoch.version + 1, true) : epoch);
+    private void suspendCloudReplay(long generationAtRead, Throwable failure) {
+        if (!persistence.usesCloudVersions()) {
+            return;
         }
+        Throwable cause = Util.getRootCause(failure);
+        Map<Long, Long> observed = cause instanceof CloudVersionMismatchException
+                ? ((CloudVersionMismatchException) cause).observedVersions : null;
+        storeEpoch.updateAndGet(epoch -> {
+            // A late probe may observe a version newer than a snapshot published after
+            // the probe started. Generation alone cannot dismiss that positive evidence.
+            // For failures without version evidence, retain the old generation fence.
+            boolean stale = observed == null ? epoch.generation == generationAtRead
+                    : !coversCloudVersions(epoch.cloudVersions, observed);
+            return stale && (!epoch.suspended || observed != null)
+                    ? new StoreEpoch(epoch.generation + 1, epoch.version + 1, true, epoch.cloudVersions) : epoch;
+        });
+    }
+
+    private static boolean coversCloudVersions(Map<Long, Long> certified, Map<Long, Long> observed) {
+        return certified != null && certified.keySet().equals(observed.keySet())
+                && observed.entrySet().stream().allMatch(entry -> certified.get(entry.getKey()) >= entry.getValue());
     }
 
     /** The live implementation half of BaselinePersistence.readRowsByHash(long, int). */
@@ -4489,7 +4632,7 @@ public class BaselineManager {
             } catch (Throwable t) {
                 LOG.warn("SPM load baselines from internal table failed (will retry lazily): {}",
                         t.getMessage());
-                suspendCloudReplay(generationAtRead);
+                suspendCloudReplay(generationAtRead, t);
                 return null;
             }
             synchronized (writerLock) {
@@ -4502,7 +4645,7 @@ public class BaselineManager {
                 } catch (Throwable t) {
                     LOG.warn("SPM load baselines from internal table failed (will retry lazily): {}",
                             t.getMessage());
-                    suspendCloudReplay(generationAtRead);
+                    suspendCloudReplay(generationAtRead, t);
                     return null;
                 }
                 // Converge the same-key twins of a handoff BEFORE the snapshot is settled /
@@ -4534,7 +4677,8 @@ public class BaselineManager {
                                 + " snapshot was being read (will retry against the current table)");
                         return null;
                     }
-                    Map<Long, BaselinePlan> visible = publishLoadedSnapshot(snapshot, settledFences, versionAtRead);
+                    Map<Long, BaselinePlan> visible = publishLoadedSnapshot(snapshot, settledFences, versionAtRead,
+                            raw.cloudVersions);
                     loaded = true;
                     return visible;
                 } finally {
@@ -4675,7 +4819,7 @@ public class BaselineManager {
      * the scalars only.
      */
     private Map<Long, BaselinePlan> publishLoadedSnapshot(Map<Long, BaselinePlan> loadedPlans, Set<Long> fenced,
-            long versionAtRead) {
+            long versionAtRead, Map<Long, Long> cloudVersions) {
         // Pending mutation fences mask contradicting rows here as well: a
         // reload after an invalidation must not republish a row whose dropped / disabled
         // outcome is still owed.
@@ -4706,7 +4850,7 @@ public class BaselineManager {
         if (maxId >= idGenerator.get()) {
             idGenerator.set(maxId + 1);
         }
-        publishStoreSnapshot(versionAtRead);
+        publishStoreSnapshot(versionAtRead, cloudVersions);
         LOG.info("SPM loaded {} baselines from internal table", loadedPlans.size());
         return loadedPlans;
     }
@@ -4756,7 +4900,7 @@ public class BaselineManager {
             raw = readRawRefreshSnapshot();
         } catch (Throwable t) {
             LOG.warn("SPM baseline refresh read failed (will retry next cycle): {}", t.getMessage());
-            suspendCloudReplay(generationAtRead);
+            suspendCloudReplay(generationAtRead, t);
             return;
         }
         // Only the REPAIR half of the read (the tombstone match and its best-effort delete)
@@ -4776,7 +4920,7 @@ public class BaselineManager {
                 snapshot = resolveRefreshSnapshot(raw);
             } catch (Throwable t) {
                 LOG.warn("SPM baseline refresh read failed (will retry next cycle): {}", t.getMessage());
-                suspendCloudReplay(generationAtRead);
+                suspendCloudReplay(generationAtRead, t);
                 return;
             }
             // The version guard is what makes a snapshot read without the writer lock
@@ -4788,7 +4932,7 @@ public class BaselineManager {
             //   mutation has not published yet - applied first and then overwritten by the
             //   mutation's own (newer) publication.
             // Matching queries never take writerLock; cold reads use stateLock for publication validation.
-            if (!applyRefreshedSnapshotIfUnchanged(versionAtRead, snapshot)) {
+            if (!applyRefreshedSnapshotIfUnchanged(versionAtRead, snapshot, raw.cloudVersions)) {
                 LOG.debug("SPM baseline refresh skipped: local state changed while reading");
             }
         }
@@ -5231,7 +5375,8 @@ public class BaselineManager {
             for (int attempt = 0; ; attempt++) {
                 final long versionAtRead = storeEpoch.get().version;
                 try {
-                    Map<Long, BaselinePlan> snapshot = readPersistedSnapshot(epochAtRead);
+                    ConfirmedSnapshot confirmed = readPersistedSnapshot(epochAtRead);
+                    Map<Long, BaselinePlan> snapshot = confirmed.rows;
                     boolean terminalDrop = expected != null && expected.getStatus() != null
                             && !snapshot.containsKey(expected.getId())
                             && readDroppedIdentitiesDurable(Set.of(expected.getId()))
@@ -5249,7 +5394,7 @@ public class BaselineManager {
                                 recordForwardedDdlFence(expected);
                             }
                         }
-                        applyRefreshedBaselines(snapshot, true, epochAtRead, versionAtRead);
+                        applyRefreshedBaselines(snapshot, true, epochAtRead, versionAtRead, confirmed.cloudVersions);
                         return;
                     }
                 } catch (Throwable t) {
@@ -5315,6 +5460,11 @@ public class BaselineManager {
      */
     public boolean applyRefreshedSnapshotIfUnchanged(long versionAtRead,
             Map<Long, BaselinePlan> persisted) {
+        return applyRefreshedSnapshotIfUnchanged(versionAtRead, persisted, null);
+    }
+
+    private boolean applyRefreshedSnapshotIfUnchanged(long versionAtRead,
+            Map<Long, BaselinePlan> persisted, Map<Long, Long> cloudVersions) {
         synchronized (writerLock) {
             // A rejected snapshot must not settle a fence or write a repair tombstone.
             if (getStateVersion() != versionAtRead) {
@@ -5332,7 +5482,7 @@ public class BaselineManager {
                 if (storeEpoch.get().version != versionAtRead) {
                     return false;
                 }
-                applyRefreshedBaselinesLocked(persisted, fenced, versionAtRead);
+                applyRefreshedBaselinesLocked(persisted, fenced, versionAtRead, cloudVersions);
                 return true;
             } finally {
                 stateLock.writeLock().unlock();
@@ -5370,13 +5520,13 @@ public class BaselineManager {
      */
     public Map<Long, BaselinePlan> applyRefreshedBaselines(Map<Long, BaselinePlan> persisted) {
         synchronized (writerLock) {
-            return applyRefreshedBaselines(persisted, false, invalidationEpoch, storeEpoch.get().version);
+            return applyRefreshedBaselines(persisted, false, invalidationEpoch, storeEpoch.get().version, null);
         }
     }
 
     /** A confirmed management snapshot can also initialize the store while a background load is pending. */
     private Map<Long, BaselinePlan> applyRefreshedBaselines(Map<Long, BaselinePlan> persisted, boolean initialize,
-            long epochAtRead, long versionAtRead) {
+            long epochAtRead, long versionAtRead, Map<Long, Long> cloudVersions) {
         checkSnapshotEpoch(epochAtRead);
         // Converge the same-key twins outside the lock (the repair I/O must not run under
         // the state lock; see collapseDuplicateKeyRows), then settle the fence obligations
@@ -5391,11 +5541,12 @@ public class BaselineManager {
                 throw new IllegalStateException("SPM baseline snapshot was superseded; please retry later");
             }
             if (initialize && !loaded) {
-                Map<Long, BaselinePlan> visible = publishLoadedSnapshot(persisted, fenced, versionAtRead);
+                Map<Long, BaselinePlan> visible = publishLoadedSnapshot(persisted, fenced, versionAtRead,
+                        cloudVersions);
                 loaded = true;
                 return visible;
             }
-            return applyRefreshedBaselinesLocked(persisted, fenced, versionAtRead);
+            return applyRefreshedBaselinesLocked(persisted, fenced, versionAtRead, cloudVersions);
         } finally {
             stateLock.writeLock().unlock();
         }
@@ -5562,7 +5713,7 @@ public class BaselineManager {
 
     /** Applies a snapshot; the caller must hold the write lock (see refreshFromInternalTable). */
     private Map<Long, BaselinePlan> applyRefreshedBaselinesLocked(Map<Long, BaselinePlan> persisted,
-            Set<Long> fenced, long versionAtRead) {
+            Set<Long> fenced, long versionAtRead, Map<Long, Long> cloudVersions) {
         // Never merge two rows of one key into the cache (see collapseDuplicateKeyRows;
         // the durable repair ran before the lock).
         Map<Long, BaselinePlan> visible = visibleSnapshotRows(persisted, fenced);
@@ -5600,7 +5751,7 @@ public class BaselineManager {
         if (maxId >= idGenerator.get()) {
             idGenerator.set(maxId + 1);
         }
-        publishStoreSnapshot(versionAtRead);
+        publishStoreSnapshot(versionAtRead, cloudVersions);
         if (added > 0 || removed > 0 || !applied.changedHashes.isEmpty()) {
             LOG.info("SPM baseline refresh applied: added={}, removed={}, changedHashes={},"
                     + " cacheRowsChanged={}, knownHashes={}", added, removed,
@@ -5621,8 +5772,8 @@ public class BaselineManager {
      */
     private void recordPendingMutationFence(long id, BaselineStatus expectedStatus,
             long attemptedUpdateTimeMicros) {
-        pendingMutationFences.put(id, new PendingMutationFence(expectedStatus,
-                System.currentTimeMillis(), attemptedUpdateTimeMicros));
+        pendingMutationFences.compute(id, (key, previous) -> new PendingMutationFence(expectedStatus,
+                System.currentTimeMillis(), attemptedUpdateTimeMicros).retainingConfirmedStatus(previous));
     }
 
     /**
@@ -5644,9 +5795,15 @@ public class BaselineManager {
             if (previous.expectedStatus == null && (previous.confirmed || previous.droppedIdentity != null)) {
                 return previous;
             }
-            if (current.expectedStatus != null && previous.confirmed
-                    && previous.attemptedUpdateTimeMicros > current.attemptedUpdateTimeMicros) {
-                return previous;
+            if (current.expectedStatus != null) {
+                PendingMutationFence lower = previous.confirmedStatus();
+                if (lower != null && lower.attemptedUpdateTimeMicros > current.attemptedUpdateTimeMicros) {
+                    current = lower;
+                }
+                if (!previous.confirmed && previous.expectedStatus != null
+                        && previous.attemptedUpdateTimeMicros > current.attemptedUpdateTimeMicros) {
+                    return previous.retainingConfirmedStatus(current);
+                }
             }
             return current;
         });
@@ -5699,6 +5856,9 @@ public class BaselineManager {
     private void requireNoContradictingStatusFence(long id, BaselineStatus requested,
             long plannedUpdateTimeMicros) {
         PendingMutationFence fence = pendingMutationFences.get(id);
+        if (fence != null) {
+            fence = fence.effectiveAt(System.currentTimeMillis());
+        }
         if (fence != null && fence.expectedStatus != requested
                 && plannedUpdateTimeMicros <= fence.attemptedUpdateTimeMicros) {
             throw new IllegalStateException("SPM cannot confirm the durable status of"
@@ -5852,6 +6012,11 @@ public class BaselineManager {
         for (Map.Entry<Long, PendingMutationFence> entry : pendingMutationFences.entrySet()) {
             long id = entry.getKey();
             PendingMutationFence fence = entry.getValue();
+            PendingMutationFence effective = fence.effectiveAt(now);
+            if (effective != fence) {
+                pendingMutationFences.replace(id, fence, effective);
+                fence = effective;
+            }
             BaselinePlan row = persisted.get(id);
             if (fence.droppedIdentity != null && (fence.confirmed || fence.isSatisfiedBy(row))) {
                 // Even after confirmation, this snapshot may contain a later status INSERT.
@@ -7823,7 +7988,10 @@ public class BaselineManager {
         }
     }
 
-    private Map<Long, BaselinePlan> readPersistedSnapshot(long epochAtRead) throws Exception {
+    private record ConfirmedSnapshot(Map<Long, BaselinePlan> rows, Map<Long, Long> cloudVersions) {
+    }
+
+    private ConfirmedSnapshot readPersistedSnapshot(long epochAtRead) throws Exception {
         long generationAtRead = storeEpoch.get().generation;
         try {
             checkSnapshotEpoch(epochAtRead);
@@ -7831,10 +7999,10 @@ public class BaselineManager {
             checkSnapshotEpoch(epochAtRead);
             Map<Long, BaselinePlan> snapshot = resolveRefreshSnapshot(raw);
             checkSnapshotEpoch(epochAtRead);
-            return snapshot;
+            return new ConfirmedSnapshot(snapshot, raw.cloudVersions);
         } catch (Exception e) {
             if (invalidationEpoch == epochAtRead) {
-                suspendCloudReplay(generationAtRead);
+                suspendCloudReplay(generationAtRead, e);
             }
             throw e;
         }

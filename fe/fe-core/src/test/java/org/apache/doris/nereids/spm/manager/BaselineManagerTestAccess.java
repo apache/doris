@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -227,16 +228,29 @@ public final class BaselineManagerTestAccess {
         }
     }
 
+    public static ReentrantLock cacheLock(BaselineManager manager) {
+        Object cache = get(manager, "baselineCache");
+        try {
+            Field lock = cache.getClass().getDeclaredField("lock");
+            lock.setAccessible(true);
+            return (ReentrantLock) lock.get(cache);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     public static int cachedHashCount(BaselineManager manager) {
         Object cache = get(manager, "baselineCache");
-        synchronized (cache) {
-            try {
-                Field entries = cache.getClass().getDeclaredField("entries");
-                entries.setAccessible(true);
-                return ((Map<?, ?>) entries.get(cache)).size();
-            } catch (ReflectiveOperationException e) {
-                throw new IllegalStateException(e);
-            }
+        ReentrantLock lock = cacheLock(manager);
+        lock.lock();
+        try {
+            Field entries = cache.getClass().getDeclaredField("entries");
+            entries.setAccessible(true);
+            return ((Map<?, ?>) entries.get(cache)).size();
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException(e);
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -310,6 +324,21 @@ public final class BaselineManagerTestAccess {
                 } catch (ReflectiveOperationException e) {
                     throw new IllegalStateException(e);
                 }
+            }
+        }
+    }
+
+    /** Age only the unconfirmed retry, leaving the confirmed lower bound intact. */
+    public static void expirePendingMutationFence(BaselineManager manager, long id) {
+        synchronized (writerLock(manager)) {
+            Object fence = ((Map<?, ?>) get(manager, "pendingMutationFences")).get(id);
+            try {
+                Field since = fence.getClass().getDeclaredField("sinceMillis");
+                since.setAccessible(true);
+                since.setLong(fence, System.currentTimeMillis()
+                        - ((Number) staticValue("PENDING_MUTATION_FENCE_MILLIS")).longValue() - 1000L);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
             }
         }
     }

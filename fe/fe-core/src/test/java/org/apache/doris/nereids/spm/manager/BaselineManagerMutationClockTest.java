@@ -525,7 +525,7 @@ public class BaselineManagerMutationClockTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"visibility", "slot", "append"})
+    @ValueSource(strings = {"visibility", "slot", "append", "dispatched"})
     public void testFailedSameStatusRetryRetainsEarlierCommittedFence(String phase) {
         manager = newManager();
         BaselineManagerTestAccess.clear(manager);
@@ -556,6 +556,9 @@ public class BaselineManagerMutationClockTest {
             } else if ("append".equals(phase)) {
                 clock.appendFailure = new IllegalStateException("marker append failed");
                 expectedError = "marker append failed";
+            } else if ("dispatched".equals(phase)) {
+                store.insertFailure = new RuntimeException("statement timeout");
+                expectedError = "may still have COMMITTED";
             } else {
                 clock.makeWindowsInvisible(100);
                 expectedError = "not READABLE";
@@ -566,12 +569,19 @@ public class BaselineManagerMutationClockTest {
             Assertions.assertTrue(failure.getMessage().contains(expectedError), failure.getMessage());
             clock.slotFailure = null;
             clock.appendFailure = null;
-            Assertions.assertEquals(dispatched, store.operations.size(), "retry never dispatched a row write");
-            Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id),
-                    "a pre-dispatch failure must retain the earlier committed fence");
+            if ("dispatched".equals(phase)) {
+                Assertions.assertFalse(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id));
+                Assertions.assertTrue(manager.findCandidateBaselines("d-retry-fence", 7L).isEmpty(),
+                        "the retry must not publish the pre-commit ENABLED row");
+                BaselineManagerTestAccess.expirePendingMutationFence(manager, id);
+            } else {
+                Assertions.assertEquals(dispatched, store.operations.size(), "retry never dispatched a row write");
+                Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id),
+                        "a pre-dispatch failure must retain the earlier committed fence");
+            }
 
             manager.applyRefreshedBaselines(Map.of(id, old));
-            Assertions.assertTrue(BaselineManagerTestAccess.hasPendingMutationFence(manager, id));
+            Assertions.assertTrue(BaselineManagerTestAccess.isPendingMutationFenceConfirmed(manager, id));
             Assertions.assertTrue(manager.findCandidateBaselines("d-retry-fence", 7L).isEmpty());
             BaselinePlan visible = old.copyPersistedScalars();
             visible.setStatus(BaselineStatus.DISABLED);

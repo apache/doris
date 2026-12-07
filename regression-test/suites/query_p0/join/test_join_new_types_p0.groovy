@@ -163,4 +163,38 @@ suite("test_join_new_types_p0", "p0") {
             CROSS MARK JOIN (SELECT * FROM t_mark_where_r WHERE c > 0) r MARK_SLOT m
         WHERE r.c IS NULL
     """
+
+    // An empty CROSS MARK build is null-extended even if the source column is NOT NULL.
+    sql "DROP TABLE IF EXISTS t_mark_not_null"
+    sql """CREATE TABLE t_mark_not_null(c INT NOT NULL) DUPLICATE KEY(c)
+        DISTRIBUTED BY HASH(c) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql "INSERT INTO t_mark_not_null VALUES(-1)"
+    order_qt_cross_mark_not_null_build """
+        SELECT l.a, r.c, m FROM t_mark_where_l l
+            CROSS MARK JOIN (SELECT c FROM t_mark_not_null WHERE c > 0) r MARK_SLOT m
+    """
+    order_qt_cross_mark_not_null_where """
+        SELECT l.a, r.c, m FROM t_mark_where_l l
+            CROSS MARK JOIN (SELECT c FROM t_mark_not_null WHERE c > 0) r MARK_SLOT m
+        WHERE r.c IS NULL
+    """
+    order_qt_cross_mark_not_null_nonempty """
+        SELECT l.a, r.c, m FROM t_mark_where_l l CROSS MARK JOIN t_mark_not_null r MARK_SLOT m
+    """
+
+    // ASSERT_ROWS reassociation must not turn an empty inner-join result into a false mark.
+    sql "DROP TABLE IF EXISTS t_mark_asserted"
+    sql """CREATE TABLE t_mark_asserted(x INT) DUPLICATE KEY(x)
+        DISTRIBUTED BY HASH(x) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql "INSERT INTO t_mark_asserted VALUES(0)"
+    sql "SET disable_join_reorder=true"
+    order_qt_cross_mark_assert_reject """
+        SELECT l.a, m FROM t_mark_where_l l CROSS MARK JOIN t_mark_not_null r MARK_SLOT m
+        INNER JOIN ASSERT_ROWS (SELECT x FROM t_mark_asserted) a ON r.c > a.x
+    """
+    order_qt_cross_mark_assert_pass """
+        SELECT l.a, m FROM t_mark_where_l l CROSS MARK JOIN t_mark_not_null r MARK_SLOT m
+        INNER JOIN ASSERT_ROWS (SELECT x FROM t_mark_asserted) a ON r.c < a.x
+    """
+    sql "SET disable_join_reorder=false"
 }

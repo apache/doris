@@ -64,3 +64,17 @@
 -- !cross_mark_where_null --
 1	false
 
+-- !cross_mark_not_null_build --
+1	\N	false
+
+-- !cross_mark_not_null_where --
+1	\N	false
+
+-- !cross_mark_not_null_nonempty --
+1	-1	true
+
+-- !cross_mark_assert_reject --
+
+-- !cross_mark_assert_pass --
+1	true
+

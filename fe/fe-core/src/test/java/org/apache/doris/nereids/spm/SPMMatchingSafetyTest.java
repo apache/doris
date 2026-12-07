@@ -1659,6 +1659,21 @@ public class SPMMatchingSafetyTest {
     }
 
     @Test
+    public void testNestedFieldConsumesDerivedOutputLabel() throws Exception {
+        for (String reference : List.of("s.`struct(k + 1)`.col1", "`struct(k + 1)`.col1")) {
+            String bind = "SELECT s.id FROM (SELECT id, struct(k + 1) FROM t INDEX t) s WHERE "
+                    + reference + " > 2";
+            Assertions.assertTrue(matchesParameterized(bind, bind), bind);
+            Assertions.assertFalse(matchesParameterized(bind, bind.replace("id, struct(k + 1)",
+                    "id, struct(k + 2)")), bind);
+            String stable = bind.replace("id, struct(k + 1)", "id, struct(k + 1) AS x")
+                    .replace("`struct(k + 1)`", "x");
+            Assertions.assertTrue(matchesParameterized(stable, stable.replace("id, struct(k + 1)",
+                    "id, struct(k + 2)")), stable);
+        }
+    }
+
+    @Test
     public void testRawStarCannotExposeCapturedDerivedLabel() {
         String bind = "SELECT s.* FROM (SELECT id, k + 1 FROM t INDEX t) s";
         String caller = bind.replace("k + 1", "k + 2");
