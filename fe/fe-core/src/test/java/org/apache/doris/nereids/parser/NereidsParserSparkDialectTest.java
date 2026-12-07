@@ -37,7 +37,7 @@ import org.apache.doris.plugin.dialect.EmbeddedDialectConverterPlugin;
 import org.apache.doris.plugin.dialect.HttpDialectConverterPlugin;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.SessionVariable;
-import org.apache.doris.sqlparser.spark.SparkSqlParser;
+import org.apache.doris.sqlparser.spark.SparkDispatchClassifier;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -206,8 +206,9 @@ public class NereidsParserSparkDialectTest {
         IllegalStateException cause = new IllegalStateException("internal parser bug");
         NereidsParser parser = parserWithNativeFallback(SQL);
         try (TestLogAppender appender = TestLogAppender.attach(EmbeddedDialectConverterPlugin.class, Level.WARN);
-                MockedStatic<SparkSqlParser> parserMock = Mockito.mockStatic(SparkSqlParser.class)) {
-            parserMock.when(() -> SparkSqlParser.parse(SQL)).thenThrow(cause);
+                MockedStatic<SparkDispatchClassifier> classifierMock =
+                        Mockito.mockStatic(SparkDispatchClassifier.class)) {
+            classifierMock.when(() -> SparkDispatchClassifier.classifyAndParse(SQL)).thenThrow(cause);
 
             DialectConverterErrorException actual = Assertions.assertThrowsExactly(
                     DialectConverterErrorException.class, () -> parseSpark(parser, SQL, true));
@@ -299,11 +300,14 @@ public class NereidsParserSparkDialectTest {
                 "INSERT OVERWRITE TABLE t VALUES (1), (2)",
                 "INSERT OVERWRITE TABLE t VALUES (1),(2);",
                 "INSERT OVERWRITE LOCAL DIRECTORY '/tmp/t' SELECT * FROM s",
-                "INSERT INTO t REPLACE WHERE a > 1",
                 "WITH c AS (SELECT 1) INSERT INTO t VALUES (1)",
                 "WITH c AS (SELECT 1) INSERT INTO t VALUES (1), (2)",
                 "WITH c (a) AS (SELECT 1) INSERT INTO t VALUES (1)",
                 "WITH c (a, b) AS (SELECT 1, 2) INSERT INTO t VALUES (1), (2)",
+                "WITH c AS (SELECT 1) DELETE FROM t USING c WHERE t.id = c.id",
+                "WITH c (a) AS (SELECT 1) UPDATE t SET a = c.a FROM c WHERE t.id = c.id",
+                "WITH c AS (SELECT 1) INSERT INTO t WITH LABEL l1 VALUES (1)",
+                "EXPLAIN VERBOSE INSERT INTO t VALUES (1)",
                 "INSERT INTO `select from` VALUES (1)",
                 "SET a=1; SET b=2",
                 "USE db; INSERT INTO t VALUES (1); SHOW TABLES",
@@ -340,6 +344,8 @@ public class NereidsParserSparkDialectTest {
                 "FROM t SELECT a",
                 "TABLE t",
                 "INSERT INTO t SELECT * FROM s",
+                "INSERT INTO db.user SELECT * FROM s",
+                "INSERT OVERWRITE TABLE user SELECT * FROM s",
                 "INSERT INTO TABLE t SELECT * FROM s",
                 "INSERT INTO t WITH c AS (SELECT 1) SELECT * FROM c",
                 "INSERT INTO t (SELECT 1)",
@@ -361,15 +367,12 @@ public class NereidsParserSparkDialectTest {
                 "WITH c (a) AS (SELECT 1) INSERT INTO t SELECT * FROM c",
                 "INSERT INTO t IF NOT EXISTS VALUES (1)",
                 "INSERT INTO t IF NOT EXISTS SELECT * FROM s",
+                "INSERT INTO t REPLACE WHERE a > 1 SELECT * FROM s",
                 "EXPLAIN SELECT 1",
                 "explain select a from t",
                 "EXPLAIN EXTENDED SELECT a FROM t",
                 "SELECT 1;",
                 "SELECT 1;;",
-                // Multi-statement payloads whose segments all parse in Spark grammar reach the
-                // converter's unsupported-conversion boundary; the routing contract (never
-                // native) is what these rows assert.
-                "SET a=1; SET b=2; SELECT 1",
                 "SELECT ';'",
                 "SELECT ') ; ('",
                 "SELECT '/* not a comment */'",
@@ -396,6 +399,14 @@ public class NereidsParserSparkDialectTest {
                 "SELECT 1; SELECT 2",
                 "SELECT 1;; SELECT 2",
                 "USE db; SELECT 1",
+                "SET a=1; SET b=2; SELECT 1",
+                "INSERT INTO t REPLACE WHERE a > 1",
+                "INSERT INTO t SELECT a FROM s LIMIT 1, 2",
+                "INSERT INTO t SELECT (1",
+                "EXPLAIN INSERT INTO t SELECT (1",
+                "EXPLAIN VERBOSE SELECT 1",
+                "EXPLAIN PARSED PLAN SELECT 1",
+                "EXPLAIN EXPLAIN SELECT (1",
                 "EXPLAIN /* SELECT 1",
                 "SHOW /*",
                 "SELECT 1 /* unclosed",
@@ -522,6 +533,23 @@ public class NereidsParserSparkDialectTest {
         Mockito.verifyNoInteractions(converter);
         Mockito.verify(parser).parseSQL(SQL);
         Assertions.assertEquals(0L, counterValue(MetricRepo.COUNTER_DIALECT_UNSUPPORTED, SPARK_LABEL));
+    }
+
+    @Test
+    public void throwingHandlesViaSqlRewriteContinuesToNextPluginAndFallback() {
+        DialectConverterPlugin brokenRewritePlugin = Mockito.mock(DialectConverterPlugin.class);
+        Mockito.when(brokenRewritePlugin.handlesViaSqlRewrite(Mockito.any(SessionVariable.class)))
+                .thenThrow(new RuntimeException("handlesViaSqlRewrite failure"));
+        List<StatementBase> converted = ImmutableList.of(Mockito.mock(StatementBase.class));
+        DialectConverterPlugin fallbackPlugin = resultPlugin(converted);
+        NereidsParser parser = parserWithNativeFallback(SQL);
+
+        List<StatementBase> statements = parseWithPlugins(parser, Dialect.SPARK,
+                ImmutableList.of(brokenRewritePlugin, fallbackPlugin, httpPlugin, embeddedPlugin));
+
+        Assertions.assertSame(converted, statements);
+        Mockito.verify(fallbackPlugin).parseSqlWithDialect(Mockito.eq(SQL), Mockito.any(SessionVariable.class));
+        Mockito.verify(parser, Mockito.never()).parseSQL(SQL);
     }
 
     @Test

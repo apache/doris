@@ -249,10 +249,10 @@ public class NereidsParser {
         PluginMgr pluginMgr = Env.getCurrentEnv().getPluginMgr();
         List<DialectConverterPlugin> plugins = pluginMgr.getActiveDialectPluginList(sqlDialect);
         for (DialectConverterPlugin plugin : plugins) {
-            if (plugin.handlesViaSqlRewrite(sessionVariable)) {
-                break;
-            }
             try {
+                if (plugin.handlesViaSqlRewrite(sessionVariable)) {
+                    break;
+                }
                 List<StatementBase> statementBases = plugin.parseSqlWithDialect(sql, sessionVariable);
                 if (CollectionUtils.isNotEmpty(statementBases)) {
                     return statementBases;

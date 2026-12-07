@@ -83,9 +83,9 @@ public class SqlDialectHelper {
                     if (StringUtils.isNotEmpty(convertedSql)) {
                         return new ConversionResult(convertedSql, true);
                     }
-                } catch (Throwable throwable) {
+                } catch (Exception exception) {
                     LOG.warn("Convert sql with dialect {} failed, plugin: {}, sql: {}, use origin sql.",
-                            sqlDialect, plugin.getClass().getSimpleName(), originStmt, throwable);
+                            sqlDialect, plugin.getClass().getSimpleName(), originStmt, exception);
                 }
             }
         }
