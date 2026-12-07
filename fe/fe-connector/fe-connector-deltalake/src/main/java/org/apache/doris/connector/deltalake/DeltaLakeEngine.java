@@ -24,6 +24,7 @@ import io.delta.kernel.engine.ParquetHandler;
 /** Default Kernel services with connector-owned Parquet publication and cleanup. */
 class DeltaLakeEngine extends DefaultEngine {
     private final ParquetHandler parquet;
+    private final DeltaLakeFileIO fileIO;
 
     static DeltaLakeEngine create(DeltaLakeFileIO io) {
         return new DeltaLakeEngine(io);
@@ -31,7 +32,12 @@ class DeltaLakeEngine extends DefaultEngine {
 
     DeltaLakeEngine(DeltaLakeFileIO io) {
         super(io);
+        fileIO = io;
         parquet = new DeltaLakeParquetHandler(io);
+    }
+
+    DeltaLakeFileIO fileIO() {
+        return fileIO;
     }
 
     @Override

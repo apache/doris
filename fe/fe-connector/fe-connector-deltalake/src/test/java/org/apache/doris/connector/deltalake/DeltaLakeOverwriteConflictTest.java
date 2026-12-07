@@ -20,6 +20,7 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
@@ -119,6 +120,99 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
         return connector.getScanPlanProvider(pinned).planScan(session,
                 ConnectorScanRequest.builder(pinned, List.copyOf(metadata.getColumnHandles(session, pinned).values()))
                         .build());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    void crossCatalogAndAliasOverwritePreservesExternalAppend(boolean readFirst, boolean alias) throws Exception {
+        checkCrossCatalogOverwrite(readFirst, alias, new TestingConnectorSession(QUERY).getStatementScope());
+    }
+
+    // The local host integration probe also runs this exact regression with ConnectorStatementScopeImpl.
+    void checkCrossCatalogOverwrite(boolean readFirst, boolean alias, ConnectorStatementScope scope) throws Exception {
+        try (Connector destination = selfOverwriteConnector();
+                Connector source = alias ? destination : new DeltaLakeConnectorProvider().create(
+                        Map.of("warehouse", warehouse.toString()), new RecordingConnectorContext() {
+                            @Override
+                            public long getCatalogId() {
+                                return 41;
+                            }
+                        });
+                ConnectorMetadata reads = source.getMetadata(null);
+                ConnectorMetadata writes = destination.getMetadata(null);
+                var tx = new DeltaLakeConnectorTransaction(1, runtime, QUERY)) {
+            Snapshot base = seed();
+            if (alias) {
+                Files.createSymbolicLink(warehouse.resolve("db/alias"), Path.of("t"));
+            }
+            var cached = (DeltaLakeTableHandle) reads.getTableHandle(new TestingConnectorSession("warm"),
+                    "db", alias ? "alias" : "t").orElseThrow();
+            Assertions.assertEquals(1, cached.getVersion());
+            try (var external = txn(base, OTHER)) {
+                file(external, OTHER, 1, "a");
+                external.commit();
+            }
+            var readSession = sharedSession(alias ? 42 : 41, scope, tx);
+            var writeSession = sharedSession(42, scope, tx);
+            var readHandle = reads.getTableHandle(readSession, "db", alias ? "alias" : "t").orElseThrow();
+            String target = "t";
+            ConnectorMvccSnapshot pin = readFirst ? reads.beginQuerySnapshot(readSession, readHandle).orElseThrow()
+                    : null;
+            var targetHandle = writes.getTableHandle(writeSession, "db", target).orElseThrow();
+            var provider = destination.getWritePlanProvider(targetHandle);
+            var request = new OverwriteRequest(targetHandle,
+                    provider.getWriteColumns(writeSession, targetHandle, Optional.empty()).orElseThrow(),
+                    provider.getWriteMetadataIdentity(writeSession, targetHandle), Map.of());
+            if (!readFirst) {
+                pin = reads.beginQuerySnapshot(readSession, readHandle).orElseThrow();
+            }
+            var ranges = scan(source, reads, readSession, readHandle, pin);
+            provider.planWrite(writeSession, request);
+            int sequence = 0;
+            for (var range : ranges) {
+                file(tx, QUERY, ++sequence, range.getPartitionValues().get("p"));
+            }
+            if (readFirst) {
+                var failure = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
+                Assertions.assertTrue(failure.getMessage().contains("conflicts with OVERWRITE"), failure::getMessage);
+                Assertions.assertEquals(2, latest().getVersion());
+                Assertions.assertEquals(Set.of(name(SEED, 1), name(SEED, 2), name(OTHER, 1)), activeNames());
+                Assertions.assertTrue(request.getBoundWriteMetadataIdentity().contains(":1:"));
+            } else {
+                tx.commit();
+                Assertions.assertEquals(3, activeNames().size(), "Cross-catalog overwrite lost B: read v"
+                        + pin.getSnapshotId() + ", writer " + request.getBoundWriteMetadataIdentity()
+                        + ", removed " + actions(3, "remove").size() + ", active " + activeNames());
+                Assertions.assertEquals(2, pin.getSnapshotId());
+                Assertions.assertEquals(3, ranges.size());
+                Assertions.assertEquals(3, actions(3, "remove").size());
+                var refreshed = (DeltaLakeTableHandle) reads.getTableHandle(new TestingConnectorSession("fresh"),
+                        "db", alias ? "alias" : "t").orElseThrow();
+                Assertions.assertEquals(3, refreshed.getVersion());
+            }
+        } finally {
+            scope.closeAll();
+        }
+    }
+
+    private TestingConnectorSession sharedSession(long catalogId, ConnectorStatementScope scope,
+            DeltaLakeConnectorTransaction tx) {
+        return new TestingConnectorSession(QUERY) {
+            @Override
+            public long getCatalogId() {
+                return catalogId;
+            }
+
+            @Override
+            public ConnectorStatementScope getStatementScope() {
+                return scope;
+            }
+
+            @Override
+            public Optional<ConnectorTransaction> getCurrentTransaction() {
+                return Optional.of(tx);
+            }
+        };
     }
 
     @ParameterizedTest

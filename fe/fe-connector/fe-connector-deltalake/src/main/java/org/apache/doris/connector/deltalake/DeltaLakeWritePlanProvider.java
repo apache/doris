@@ -101,7 +101,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         try {
             // The shared snapshot may have been chosen by a read, which never validates write registration.
             runtime.execute(() -> writablePath(table, runtime));
-            Snapshot snapshot = DeltaLakeStatementScope.dataSnapshot(session, table,
+            Snapshot snapshot = DeltaLakeStatementScope.dataSnapshot(session, table, runtime,
                     () -> runtime.execute(() -> table.reference().load(runtime.engine(table.reference()),
                             runtime.resolver, table.getDatabase(), table.getTable(), Optional.empty())));
             if (!table.getTableId().equals(DeltaKernelCompat.tableId(snapshot))) {

@@ -484,14 +484,22 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     public Optional<ConnectorMvccSnapshot> beginQuerySnapshot(ConnectorSession session, ConnectorTableHandle handle) {
         DeltaLakeTableHandle delta = (DeltaLakeTableHandle) handle;
         if (delta.kind() == DeltaLakeTableKind.DATA) {
-            Snapshot snapshot = DeltaLakeStatementScope.dataSnapshot(session, delta,
-                    () -> runtime.execute(() -> delta.snapshot(runtime)));
-            DeltaLakeTableHandle aligned = delta.withSnapshot(snapshot);
-            // Register after the shared load has completed: statement-scope loaders cannot nest.
-            DeltaLakeTableHandle pinned = DeltaLakeStatementScope.atVersion(session, aligned,
-                    aligned.getVersion(), () -> aligned);
-            pinned.verifySnapshotTableId(aligned.getSnapshotTableId());
-            return pinSnapshot(pinned);
+            try {
+                Snapshot snapshot = DeltaLakeStatementScope.dataSnapshot(session, delta, runtime,
+                        () -> runtime.execute(() -> delta.snapshot(runtime)));
+                DeltaLakeTableHandle aligned = delta.withSnapshot(snapshot);
+                if (snapshot.getVersion() != delta.getVersion()) {
+                    metaCache.invalidateTable(delta.getDatabase(), delta.getTable());
+                }
+                // Register after the shared load has completed: statement-scope loaders cannot nest.
+                DeltaLakeTableHandle pinned = DeltaLakeStatementScope.atVersion(session, aligned,
+                        aligned.getVersion(), () -> aligned);
+                pinned.verifySnapshotTableId(aligned.getSnapshotTableId());
+                return pinSnapshot(pinned);
+            } catch (RuntimeException failure) {
+                metaCache.invalidateTable(delta.getDatabase(), delta.getTable());
+                throw failure;
+            }
         }
         return pinSnapshot(delta);
     }

@@ -21,6 +21,7 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.metastore.deltalake.uc.UnityCatalogProperties;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -702,6 +703,65 @@ class DeltaLakeUnityCatalogWriteTest {
             Assertions.assertEquals("Delta INSERT exhausted 10 retries", error.getMessage());
             Assertions.assertEquals(11, catalogVersion.get());
             Assertions.assertFalse(Files.exists(warehouse.resolve("table/part-00000-a-b-c-d-1.c000.snappy.parquet")));
+        }
+    }
+
+    @Test
+    void crossCatalogCoordinateLoadsUnbackfilledManagedVersionWithTheCallersOwnClient() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var owner = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
+                var caller = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext() {
+                    @Override
+                    public long getCatalogId() {
+                        return 43;
+                    }
+                });
+                var ownerMetadata = owner.getMetadata(null);
+                var callerMetadata = caller.getMetadata(null)) {
+            var ownerSession = new TestingConnectorSession("cross-catalog");
+            ConnectorStatementScope scope = ownerSession.getStatementScope();
+            var callerSession = new TestingConnectorSession("cross-catalog") {
+                @Override
+                public long getCatalogId() {
+                    return 43;
+                }
+
+                @Override
+                public ConnectorStatementScope getStatementScope() {
+                    return scope;
+                }
+            };
+            try {
+                var first = ownerMetadata.getTableHandle(new TestingConnectorSession("warm-owner"),
+                        "db", "t").orElseThrow();
+                var second = callerMetadata.getTableHandle(new TestingConnectorSession("warm-caller"),
+                        "db", "t").orElseThrow();
+                appendManaged(owner, 1, false, true);
+                Assertions.assertEquals(1, catalogVersion.get());
+                Assertions.assertFalse(Files.exists(logFile(1)));
+                String identity = owner.getWritePlanProvider(first).getWriteMetadataIdentity(ownerSession, first);
+                Assertions.assertTrue(identity.contains(":1:"));
+                int requestsBefore = requests.size();
+                failManagedRead.set(true);
+                Assertions.assertThrows(RuntimeException.class,
+                        () -> callerMetadata.beginQuerySnapshot(callerSession, second));
+                Assertions.assertFalse(failManagedRead.get(), "the caller must use its own managed client");
+                Assertions.assertTrue(requests.size() > requestsBefore);
+                var refreshed = (DeltaLakeTableHandle) callerMetadata.getTableHandle(
+                        new TestingConnectorSession("after-failed-load"), "db", "t").orElseThrow();
+                Assertions.assertEquals(1, refreshed.getVersion(), "failed alignment must invalidate cached v0");
+                var pin = callerMetadata.beginQuerySnapshot(callerSession, second).orElseThrow();
+                Assertions.assertEquals(1, pin.getSnapshotId());
+                var aligned = (DeltaLakeTableHandle) callerMetadata.applySnapshot(callerSession, second, pin);
+                var ownerPin = ownerMetadata.beginQuerySnapshot(ownerSession, first).orElseThrow();
+                var ownerAligned = (DeltaLakeTableHandle) ownerMetadata.applySnapshot(ownerSession, first, ownerPin);
+                Assertions.assertNotSame(ownerAligned.snapshot(null, null), aligned.snapshot(null, null));
+                Assertions.assertFalse(Files.exists(logFile(1)), "reading must preserve the staged-commit path");
+            } finally {
+                scope.closeAll();
+            }
         }
     }
 

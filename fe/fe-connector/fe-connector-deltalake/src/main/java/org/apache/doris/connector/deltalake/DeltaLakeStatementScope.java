@@ -19,13 +19,17 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
 import io.delta.kernel.Snapshot;
 
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 final class DeltaLakeStatementScope {
@@ -50,10 +54,68 @@ final class DeltaLakeStatementScope {
     private DeltaLakeStatementScope() {
     }
 
-    static Snapshot dataSnapshot(ConnectorSession session, DeltaLakeTableHandle handle, Supplier<Snapshot> loader) {
-        // Ordinary reads and writes choose one base. Explicit historical reads have separate coordinates.
-        return ConnectorStatementScopes.resolveInStatement(session, DATA_SNAPSHOT_NAMESPACE,
-                handle.getDatabase(), handle.getTable(), loader);
+    private record Coordinate(String tableId, long version) {
+        void verify(DeltaLakeTableHandle handle) {
+            if (!tableId.equals(handle.getTableId())) {
+                throw new DorisConnectorException(
+                        "Delta table was recreated during the statement: " + handle.getPath());
+            }
+        }
+
+        void verify(Snapshot snapshot) {
+            if (!tableId.equals(DeltaKernelCompat.tableId(snapshot)) || version != snapshot.getVersion()) {
+                throw new DorisConnectorException("Delta Lake loaded snapshot differs from the statement coordinate");
+            }
+        }
+    }
+
+    private record LocalTable(long catalogId, String database, String table, String path,
+            String registrationId, boolean managed) {
+        LocalTable(ConnectorSession session, DeltaLakeTableHandle handle) {
+            this(session.getCatalogId(), handle.getDatabase(), handle.getTable(), handle.getPath(),
+                    handle.reference().registrationId, handle.reference().managed);
+        }
+    }
+
+    private static final class DataSnapshots {
+        // Only immutable coordinates cross catalogs. Kernel objects retain the caller's own engine/registration.
+        private final Map<String, Coordinate> coordinates = new ConcurrentHashMap<>();
+        private final Map<LocalTable, String> locations = new ConcurrentHashMap<>();
+        private final Map<LocalTable, Snapshot> local = new ConcurrentHashMap<>();
+
+        Snapshot resolve(ConnectorSession session, DeltaLakeTableHandle handle,
+                DeltaLakeRuntime runtime, Supplier<Snapshot> loader) {
+            LocalTable caller = new LocalTable(session, handle);
+            String location = locations.computeIfAbsent(caller,
+                    ignored -> DeltaLakePhysicalLocation.of(handle.reference(), runtime));
+            Coordinate coordinate = coordinates.computeIfAbsent(location, ignored -> {
+                Snapshot first = loader.get();
+                Coordinate selected = new Coordinate(DeltaKernelCompat.tableId(first), first.getVersion());
+                selected.verify(handle);
+                // Publish the owner's local instance before making its coordinate visible to other callers.
+                local.put(caller, first);
+                return selected;
+            });
+            coordinate.verify(handle);
+            return local.computeIfAbsent(caller, ignored -> {
+                Snapshot snapshot = runtime.execute(() -> handle.reference().load(runtime.engine(handle.reference()),
+                        runtime.resolver, handle.getDatabase(), handle.getTable(), Optional.of(coordinate.version())));
+                coordinate.verify(snapshot);
+                return snapshot;
+            });
+        }
+    }
+
+    static Snapshot dataSnapshot(ConnectorSession session, DeltaLakeTableHandle handle, DeltaLakeRuntime runtime,
+            Supplier<Snapshot> loader) {
+        if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
+            return loader.get();
+        }
+        // The host scope loader only creates an empty memo. IO and the private maps run after it returns;
+        // no host ConcurrentHashMap computation can re-enter the statement scope (including VERSION_NAMESPACE).
+        DataSnapshots memo = session.getStatementScope().computeIfAbsent(
+                DATA_SNAPSHOT_NAMESPACE + ":" + session.getQueryId(), DataSnapshots::new);
+        return memo.resolve(session, handle, runtime, loader);
     }
 
     static Optional<DeltaLakeTableHandle> resolve(ConnectorSession session, String database, String table,
