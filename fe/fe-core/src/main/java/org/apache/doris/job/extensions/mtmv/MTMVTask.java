@@ -1995,17 +1995,14 @@ public class MTMVTask extends AbstractTask {
             LOG.debug("mtmv task get writeLock end, taskId: {}", super.getTaskId());
         }
         try {
-            try {
-                Env.getCurrentEnv().getMtmvService().beginRefresh(mtmvId);
-                super.runTask();
-            } finally {
-                changed = Env.getCurrentEnv().getMtmvService().finishRefresh(mtmvId);
-                job.writeUnlock();
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("mtmv task release writeLock, taskId: {}", super.getTaskId());
-                }
-            }
+            Env.getCurrentEnv().getMtmvService().beginRefresh(mtmvId);
+            super.runTask();
         } finally {
+            changed = Env.getCurrentEnv().getMtmvService().finishRefresh(mtmvId);
+            job.writeUnlock();
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("mtmv task release writeLock, taskId: {}", super.getTaskId());
+            }
             if (changed) {
                 Env.getCurrentEnv().getMtmvService().triggerOnCommitAfterRefresh(dbId, mtmvId);
             }
