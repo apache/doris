@@ -27,6 +27,7 @@
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
 #include "exec/runtime_filter/runtime_filter_consumer.h"
+#include "exec/runtime_filter/runtime_filter_merger.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exprs/vslot_ref.h"
@@ -101,7 +102,6 @@ TEST_F(RuntimeFilterProducerHelperCrossTest,
         ASSERT_TRUE(helper1.init(_runtime_states[1].get(), {ctx}, {desc}).ok());
         std::shared_ptr<RuntimeFilterConsumer> c0, c1;
         ASSERT_TRUE(_runtime_states[0]->register_consumer_runtime_filter(desc, true, 0, &c0).ok());
-        desc.__set_force_local_merge(true);
         ASSERT_TRUE(_runtime_states[1]->register_consumer_runtime_filter(desc, false, 0, &c1).ok());
         auto wrapper = helper1._producers[0]->wrapper();
         Blocks blocks = {Block({{ColumnHelper::create_column<DataTypeInt32>({5, 6}),
@@ -124,6 +124,39 @@ TEST_F(RuntimeFilterProducerHelperCrossTest,
         EXPECT_EQ(context, nullptr);
         ++id;
     }
+}
+
+TEST_F(RuntimeFilterProducerHelperCrossTest, force_local_merge_preserves_query_registration) {
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_type(TRuntimeFilterType::MIN_MAX)
+                        .set_is_broadcast_join(true)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    desc.__set_force_local_merge(true);
+    VExprContextSPtr ctx;
+    ASSERT_TRUE(VExpr::create_expr_tree(TRuntimeFilterDescBuilder::get_default_expr(), ctx).ok());
+    assert_cast<VSlotRef*>(ctx->root().get())->_column_id = 0;
+    RuntimeFilterProducerHelperCross builder, follower;
+    ASSERT_TRUE(builder.init(_runtime_states[0].get(), {ctx}, {desc}).ok());
+    ASSERT_TRUE(follower.init(_runtime_states[1].get(), {ctx}, {desc}).ok());
+    std::shared_ptr<RuntimeFilterConsumer> c0, c1;
+    ASSERT_TRUE(_runtime_states[0]->register_consumer_runtime_filter(desc, false, 0, &c0).ok());
+    ASSERT_TRUE(_runtime_states[1]->register_consumer_runtime_filter(desc, false, 0, &c1).ok());
+    EXPECT_EQ(_query_ctx->runtime_filter_mgr()->get_consume_filters(0).size(), 2);
+    EXPECT_TRUE(_local_mgrs[0]->get_consume_filters(0).empty());
+    EXPECT_TRUE(_local_mgrs[1]->get_consume_filters(0).empty());
+    std::shared_ptr<LocalMergeContext> context;
+    ASSERT_TRUE(_query_ctx->runtime_filter_mgr()->get_local_merge_context(0, 0, &context).ok());
+    ASSERT_NE(context, nullptr);
+    EXPECT_EQ(context->merger->get_expected_producer_num(), 2);
+    Blocks blocks = {Block({{ColumnHelper::create_column<DataTypeInt32>({2, 3}),
+                             std::make_shared<DataTypeInt32>(), "k"}})};
+    ASSERT_TRUE(builder.process(_runtime_states[0].get(), blocks).ok());
+    EXPECT_EQ(c0->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+    EXPECT_EQ(c1->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+    ASSERT_TRUE(follower.process(_runtime_states[1].get(), blocks).ok());
+    EXPECT_EQ(c0->_rf_state, RuntimeFilterConsumer::State::READY);
+    EXPECT_EQ(c1->_rf_state, RuntimeFilterConsumer::State::READY);
 }
 
 } // namespace doris

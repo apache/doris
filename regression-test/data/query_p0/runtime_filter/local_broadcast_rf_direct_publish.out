@@ -671,3 +671,163 @@
 -- !gather_nlj_min_false_GLOBAL --
 3	30
 99	90
+
+-- !union_semi_true_true_true_true_OFF --
+2
+2
+3
+
+-- !union_semi_true_true_true_true_LOCAL --
+2
+2
+3
+
+-- !union_semi_true_true_true_false_OFF --
+2
+2
+3
+
+-- !union_semi_true_true_true_false_LOCAL --
+2
+2
+3
+
+-- !union_semi_true_true_false_true_OFF --
+2
+2
+3
+
+-- !union_semi_true_true_false_true_LOCAL --
+2
+2
+3
+
+-- !union_semi_true_true_false_false_OFF --
+2
+2
+3
+
+-- !union_semi_true_true_false_false_LOCAL --
+2
+2
+3
+
+-- !union_semi_true_false_true_true_OFF --
+2
+2
+3
+
+-- !union_semi_true_false_true_true_LOCAL --
+2
+2
+3
+
+-- !union_semi_true_false_true_false_OFF --
+2
+2
+3
+
+-- !union_semi_true_false_true_false_LOCAL --
+2
+2
+3
+
+-- !union_semi_true_false_false_true_OFF --
+2
+2
+3
+
+-- !union_semi_true_false_false_true_LOCAL --
+2
+2
+3
+
+-- !union_semi_true_false_false_false_OFF --
+2
+2
+3
+
+-- !union_semi_true_false_false_false_LOCAL --
+2
+2
+3
+
+-- !union_semi_false_true_true_true_OFF --
+2
+2
+3
+
+-- !union_semi_false_true_true_true_LOCAL --
+2
+2
+3
+
+-- !union_semi_false_true_true_false_OFF --
+2
+2
+3
+
+-- !union_semi_false_true_true_false_LOCAL --
+2
+2
+3
+
+-- !union_semi_false_true_false_true_OFF --
+2
+2
+3
+
+-- !union_semi_false_true_false_true_LOCAL --
+2
+2
+3
+
+-- !union_semi_false_true_false_false_OFF --
+2
+2
+3
+
+-- !union_semi_false_true_false_false_LOCAL --
+2
+2
+3
+
+-- !union_semi_false_false_true_true_OFF --
+2
+2
+3
+
+-- !union_semi_false_false_true_true_LOCAL --
+2
+2
+3
+
+-- !union_semi_false_false_true_false_OFF --
+2
+2
+3
+
+-- !union_semi_false_false_true_false_LOCAL --
+2
+2
+3
+
+-- !union_semi_false_false_false_true_OFF --
+2
+2
+3
+
+-- !union_semi_false_false_false_true_LOCAL --
+2
+2
+3
+
+-- !union_semi_false_false_false_false_OFF --
+2
+2
+3
+
+-- !union_semi_false_false_false_false_LOCAL --
+2
+2
+3

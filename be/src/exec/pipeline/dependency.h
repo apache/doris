@@ -678,11 +678,10 @@ struct HashJoinSharedState : public JoinSharedState {
     // which has a shared hash table in it.
     std::vector<std::shared_ptr<JoinDataVariants>> hash_table_variant_vector;
 
-    // whether left semi join could directly return
-    // if runtime filters contains local in filter, we can make sure all input rows are matched
-    // local filter will always be applied, and in filter could guarantee precise filtering
-    // ATTN: we should disable always_true logic for in filter when we set this flag
-    bool left_semi_direct_return = false;
+    // One decision per hash-table instance, not one per shared hash table: a serial scan's
+    // filter may cover one instance but not another. Never use vector<bool> here (shared bits).
+    // close() sets the flag after disabling IN always-true logic; probe reads it concurrently.
+    std::vector<std::atomic_bool> left_semi_direct_return;
 
     // ASOF JOIN specific fields
     // Whether the inequality is >= or > (true) vs <= or < (false)

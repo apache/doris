@@ -19,6 +19,8 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
+
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_merger.h"
 #include "exec/runtime_filter/runtime_filter_wrapper.h"
@@ -34,6 +36,24 @@ Status RuntimeFilterProducer::_send_to_remote_targets(RuntimeState* state,
     RETURN_IF_ERROR(state->global_runtime_filter_mgr()->get_merge_addr(&addr));
     return merger_filter->_push_to_remote(state, &addr);
 };
+
+std::shared_ptr<RuntimeFilterWrapper> RuntimeFilterProducer::detect_local_in_filter(
+        RuntimeState* state) {
+    std::unique_lock<std::recursive_mutex> l(_rmtx);
+    if (_need_do_merge(state)) {
+        return nullptr;
+    }
+    const auto consumers =
+            state->local_runtime_filter_mgr()->get_consume_filters(_wrapper->filter_id());
+    // Publication locality is not probe-row coverage. A serial scan below UNION ALL can
+    // filter its rows while a separate constant branch still supplies 99 to the join.
+    // Retain hash probing for newly instance-local targets and instances without a local scan.
+    if (consumers.empty() || std::any_of(consumers.begin(), consumers.end(),
+                                         [](const auto& c) { return c->_need_local_merge; })) {
+        return nullptr;
+    }
+    return _wrapper->is_ready_in_filter() ? _wrapper : nullptr;
+}
 
 Status RuntimeFilterProducer::_send_to_local_targets(RuntimeState* state, RuntimeFilter* source,
                                                      bool global) {

@@ -113,4 +113,26 @@ suite("local_broadcast_rf_direct_publish") {
         }
     }
 
+    // The constant UNION branch is not filtered at the regular scan's RF target.
+    sql "SET runtime_filter_type=1"
+    for (def planner : [true, false]) {
+        sql "SET enable_local_shuffle_planner=${planner}"
+        for (def shared : [true, false]) {
+            sql "SET enable_share_hash_table_for_broadcast_join=${shared}"
+            for (def passthrough : [true, false]) {
+                sql "SET enable_broadcast_join_force_passthrough=${passthrough}"
+                for (def serial : [true, false]) {
+                    sql "SET force_to_local_shuffle=${serial}"
+                    for (def mode : ["OFF", "LOCAL"]) {
+                        sql "SET runtime_filter_mode=${mode}"
+                        "order_qt_union_semi_${planner}_${shared}_${passthrough}_${serial}_${mode}" """
+                            SELECT p.k FROM (SELECT k FROM rf_bb_probe UNION ALL SELECT 99) p
+                            LEFT SEMI JOIN [broadcast] rf_bb_build b ON p.k=b.k
+                        """
+                    }
+                }
+            }
+        }
+    }
+
 }

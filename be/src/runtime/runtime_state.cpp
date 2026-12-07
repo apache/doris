@@ -700,9 +700,11 @@ Status RuntimeState::register_producer_runtime_filter(
         DORIS_CHECK(pfc);
         (*producer_filter)->set_stage(pfc->rec_cte_stage());
     }
-    // Each local broadcast instance has a complete build-side filter. For example, a shared
-    // hash-table follower can publish before the builder without waiting for other producers.
-    if (desc.is_broadcast_join && !desc.has_remote_targets) {
+    // A complete local broadcast filter need not wait for the last shared-build follower.
+    // Force-merged targets can be behind a local exchange (e.g. a scan below UNION), so keep
+    // their original registration on both sides rather than implying probe-row coverage.
+    if (desc.is_broadcast_join && !desc.has_remote_targets &&
+        !(desc.__isset.force_local_merge && desc.force_local_merge)) {
         return Status::OK();
     }
     RETURN_IF_ERROR(global_runtime_filter_mgr()->register_local_merge_producer_filter(
@@ -714,13 +716,16 @@ Status RuntimeState::register_consumer_runtime_filter(
         const TRuntimeFilterDesc& desc, bool need_local_merge, int node_id,
         std::shared_ptr<RuntimeFilterConsumer>* consumer_filter) {
     _registered_runtime_filter_ids.insert(desc.filter_id);
-    // A local exchange does not make a complete broadcast filter partial. Keep even serial
-    // scans and force_local_merge targets in this instance, so another producer cannot delay it.
-    bool need_merge = !(desc.is_broadcast_join && !desc.has_remote_targets) &&
+    // Match producer registration: force-merged targets must retain the query-level route.
+    // Serial scans can still receive a complete filter locally, but that does not prove that
+    // every probe row passed its predicate (e.g. UNION ALL can generate a constant separately).
+    bool need_merge = !(desc.is_broadcast_join && !desc.has_remote_targets &&
+                        !(desc.__isset.force_local_merge && desc.force_local_merge)) &&
                       (desc.has_remote_targets || need_local_merge ||
                        (desc.__isset.force_local_merge && desc.force_local_merge));
     RuntimeFilterMgr* mgr = need_merge ? global_runtime_filter_mgr() : local_runtime_filter_mgr();
     RETURN_IF_ERROR(mgr->register_consumer_filter(this, desc, node_id, consumer_filter));
+    (*consumer_filter)->set_need_local_merge(need_local_merge);
     // Stamp the consumer with the current recursive CTE stage so that incoming publish RPCs
     // from old rounds are detected and discarded.
     // PFC must still be alive: this runs inside a pipeline task, so the execution context

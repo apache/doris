@@ -25,6 +25,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <memory>
@@ -116,6 +117,7 @@ public:
         bool is_broadcast_join {false};
         bool null_safe_equal {false};
         bool has_other_join_conjuncts {false};
+        bool follower_direct_return {false};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -268,6 +270,14 @@ public:
 
             st = sink_operator->close(shared_runtime_state.get(), st);
             ASSERT_TRUE(st.ok()) << "close failed: " << st.to_string();
+        }
+
+        if (join_params.follower_direct_return) {
+            ASSERT_TRUE(join_params.is_broadcast_join);
+            // A different instance has a fully covered exact-IN target; this probe still
+            // receives unfiltered rows and must not inherit that instance's decision.
+            shared_state->cast<HashJoinSharedState>()->left_semi_direct_return[1].store(
+                    true, std::memory_order_release);
         }
 
         auto source_operator =
@@ -806,6 +816,22 @@ TEST_F(HashJoinProbeOperatorTest, LeftSemiJoin) {
     check_column_values(
             *sorted_block.get_by_position(1).column,
             {Field::create_field<TYPE_STRING>("c"), Field::create_field<TYPE_STRING>("d")});
+}
+
+TEST_F(HashJoinProbeOperatorTest, LeftSemiJoinDoesNotInheritFollowerDirectReturn) {
+    auto sink_block = ColumnHelper::create_block<DataTypeInt32>({2, 3});
+    auto probe_block = ColumnHelper::create_block<DataTypeInt32>({2, 3, 99});
+    std::vector<Block> build_blocks = {sink_block};
+    std::vector<Block> probe_blocks = {probe_block};
+    Block output_block;
+    run_test({.join_op_type = TJoinOp::LEFT_SEMI_JOIN,
+              .is_broadcast_join = true,
+              .follower_direct_return = true},
+             {TPrimitiveType::INT}, {false}, {false}, build_blocks, probe_blocks, output_block);
+    auto sorted_block = sort_block_by_columns(output_block);
+    ASSERT_EQ(sorted_block.rows(), 2);
+    check_column_values(*sorted_block.get_by_position(0).column,
+                        {Field::create_field<TYPE_INT>(2), Field::create_field<TYPE_INT>(3)});
 }
 
 TEST_F(HashJoinProbeOperatorTest, LeftSemiJoinEmptyBuildSide) {
