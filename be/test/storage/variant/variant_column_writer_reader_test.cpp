@@ -37,6 +37,7 @@
 #include "core/column/column_vector.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -297,6 +298,57 @@ TEST(VariantPathBuilderTest, PromotesValuesAndMaterializesMissingRows) {
             EXPECT_DOUBLE_EQ(data[row], *expected[row]);
         }
     }
+}
+
+TEST(VariantPathBuilderTest, DeclaredDatetimeBatchHonorsTargetScale) {
+    VariantBatchBuilder input;
+    auto row = input.begin_row();
+    row.add_timestamp_micros(123600, false);
+    row.finish();
+    auto values = input.finish_batch();
+
+    segment_v2::VariantPathBuilder builder(PathInData("dt"));
+    const auto target = std::make_shared<DataTypeDateTimeV2>(3);
+    ASSERT_TRUE(builder.bind_declared_type(target).ok());
+    ASSERT_TRUE(builder.append(values.value_at(0), 0).ok());
+    ASSERT_TRUE(builder.flush_declared().ok());
+    ASSERT_EQ(builder.column()->size(), 1);
+    const auto& column = assert_cast<const ColumnNullable&>(*builder.column());
+    const auto& datetimes = assert_cast<const ColumnDateTimeV2&>(column.get_nested_column());
+    EXPECT_EQ(datetimes.get_element(0).microsecond(), 124000);
+}
+
+TEST(VariantPathBuilderTest, DeclaredIntegerArrayKeepsDirectPathAndChecksRange) {
+    DataTypeVariantV2SerDe serde;
+    DataTypeSerDe::FormatOptions options;
+    auto source = ColumnVariantV2::create();
+    for (std::string_view text : {"[1,2]", R"([127,128,"3"])"}) {
+        Slice slice(text.data(), text.size());
+        ASSERT_TRUE(serde.deserialize_one_cell_from_json(*source, slice, options).ok());
+    }
+    const auto input = source->read_view();
+
+    segment_v2::VariantPathBuilder builder(PathInData("a"));
+    const auto target =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt8>()));
+    ASSERT_TRUE(builder.bind_declared_type(target).ok());
+    ASSERT_TRUE(builder.append(input.value_at(0), 0).ok());
+    EXPECT_EQ(builder.non_null_rows(), 1) << "in-range integer arrays bypass CAST";
+    ASSERT_TRUE(builder.append(input.value_at(1), 1).ok());
+    ASSERT_TRUE(builder.flush_declared().ok());
+
+    ASSERT_EQ(builder.column()->size(), 2);
+    const auto& rows = assert_cast<const ColumnNullable&>(*builder.column());
+    const auto& array = assert_cast<const ColumnArray&>(rows.get_nested_column());
+    EXPECT_EQ(array.get_offsets()[0], 2);
+    EXPECT_EQ(array.get_offsets()[1], 5);
+    const auto& elements = assert_cast<const ColumnNullable&>(array.get_data());
+    const auto& integers = assert_cast<const ColumnInt8&>(elements.get_nested_column());
+    EXPECT_EQ(integers.get_element(0), 1);
+    EXPECT_EQ(integers.get_element(1), 2);
+    EXPECT_EQ(integers.get_element(2), 127);
+    EXPECT_TRUE(elements.is_null_at(3));
+    EXPECT_EQ(integers.get_element(4), 3);
 }
 
 TEST(VariantPathBuilderTest, MemoryFailureBypassesJsonbFallback) {
@@ -1641,12 +1693,16 @@ class VariantColumnWriterReaderTest : public testing::Test {
 public:
     // Parent VARIANT column with an extracted VARIANT subcolumn `v.payload`, i.e. the layout
     // VariantSubcolumnWriter is responsible for.
-    void init_extracted_variant_schema(int64_t tablet_id) {
+    void init_extracted_variant_schema(int64_t tablet_id, const TabletColumn* declared = nullptr) {
         TabletSchemaPB schema_pb;
         schema_pb.set_keys_type(KeysType::DUP_KEYS);
         construct_column(schema_pb.add_column(), 1, "VARIANT", "v", 1);
         _tablet_schema = std::make_shared<TabletSchema>();
         _tablet_schema->init_from_pb(schema_pb);
+        if (declared != nullptr) {
+            TabletColumn declared_path(*declared);
+            _tablet_schema->mutable_column_by_uid(1).add_sub_column(declared_path);
+        }
         const TabletColumn& parent_column = _tablet_schema->column_by_uid(1);
         TabletColumn extracted_column;
         extracted_column.set_name(parent_column.name_lower_case() + ".payload");
@@ -9661,6 +9717,44 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_large
     EXPECT_EQ(chunked_rows, ref_rows);
     EXPECT_EQ(chunked_rows.front(), ref_rows.front());
     EXPECT_EQ(chunked_rows.back(), ref_rows.back());
+}
+
+TEST_F(VariantColumnWriterReaderTest, DeclaredV2SubcolumnKeepsValidIpAcrossChunks) {
+    ColumnPB path_pb;
+    path_pb.set_unique_id(-1);
+    path_pb.set_name("payload");
+    path_pb.set_type("IPV4");
+    path_pb.set_is_nullable(true);
+    path_pb.set_pattern_type(PatternTypePB::MATCH_NAME);
+    TabletColumn declared;
+    declared.init_from_pb(path_pb);
+    init_extracted_variant_schema(11411, &declared);
+
+    const std::vector<std::string> jsons {R"("127.0.0.1")", "2130706433", R"("192.0.2.1")", "null",
+                                          R"("bad")"};
+    ColumnPtr source;
+    DataTypePtr source_type;
+    ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, jsons, 0, false, {}, &source,
+                                             &source_type)
+                        .ok());
+
+    struct ChunkGuard {
+        ChunkGuard() { VariantSubcolumnWriter::set_chunk_values_for_test(1); }
+        ~ChunkGuard() { VariantSubcolumnWriter::set_chunk_values_for_test(0); }
+    } guard;
+    const std::vector<std::string> expected {"127.0.0.1", "NULL", "192.0.2.1", "NULL", "NULL"};
+    for (const size_t batch_rows : {size_t(1), jsons.size()}) {
+        SegmentFooterPB footer;
+        std::string file_path;
+        ASSERT_TRUE(write_extracted_variant_segment(source, source_type,
+                                                    "declared_ip_" + std::to_string(batch_rows),
+                                                    &footer, &file_path, 0, batch_rows)
+                            .ok());
+        EXPECT_EQ(footer.columns(0).type(), static_cast<int>(FieldType::OLAP_FIELD_TYPE_IPV4));
+        std::vector<std::string> rows;
+        ASSERT_TRUE(read_extracted_variant_rows(footer, file_path, &rows).ok());
+        EXPECT_EQ(rows, expected);
+    }
 }
 
 TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_type_promotion) {

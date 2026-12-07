@@ -357,7 +357,8 @@ void classify_value(FunctionContext* context, ScalarGroups& groups, size_t row, 
 Status execute_non_strict_scalar_cast(FunctionContext* context, const ColumnPtr& source,
                                       const DataTypePtr& source_type,
                                       const DataTypePtr& target_type, const char* source_name,
-                                      size_t rows, ColumnPtr* output) {
+                                      size_t rows, ColumnPtr* output,
+                                      UnsupportedCast unsupported = UnsupportedCast::ERROR) {
     if (context == nullptr) {
         return Status::InternalError("Variant V2 scalar CAST requires a FunctionContext");
     }
@@ -370,7 +371,9 @@ Status execute_non_strict_scalar_cast(FunctionContext* context, const ColumnPtr&
             prepare_unpack_dictionaries(cast_context.get(), source_type, nullable_target);
     Status status = wrapper(cast_context.get(), temporary, {0}, 1, rows, nullptr);
     if (!status.ok()) {
-        if (status.is<ErrorCode::INVALID_ARGUMENT>()) {
+        if (status.is<ErrorCode::INVALID_ARGUMENT>() ||
+            (unsupported == UnsupportedCast::NULL_VALUE &&
+             status.is<ErrorCode::UNSUPPORTED_CAST>())) {
             *output = make_all_null_column(target_type, rows);
             return Status::OK();
         }
@@ -381,13 +384,16 @@ Status execute_non_strict_scalar_cast(FunctionContext* context, const ColumnPtr&
 }
 
 Status execute_concrete_cast(FunctionContext* context, const ScalarGroup& group,
-                             const DataTypePtr& target_type, ColumnPtr* output) {
+                             const DataTypePtr& target_type, ColumnPtr* output,
+                             UnsupportedCast unsupported) {
     return execute_non_strict_scalar_cast(context, group.values->get_ptr(), group.type, target_type,
-                                          "variant-v2-group", group.source_rows.size(), output);
+                                          "variant-v2-group", group.source_rows.size(), output,
+                                          unsupported);
 }
 
 Status assemble_groups(FunctionContext* context, const ScalarGroups& groups,
-                       const DataTypePtr& target_type, size_t rows, ColumnPtr* output) {
+                       const DataTypePtr& target_type, size_t rows, ColumnPtr* output,
+                       UnsupportedCast unsupported = UnsupportedCast::ERROR) {
     const ScalarGroup* only_group = nullptr;
     size_t only_group_index = 0;
     for (size_t index = 0; index < groups.size(); ++index) {
@@ -406,7 +412,7 @@ Status assemble_groups(FunctionContext* context, const ScalarGroups& groups,
             *output = make_all_null_column(target_type, rows);
             return Status::OK();
         }
-        return execute_concrete_cast(context, *only_group, target_type, output);
+        return execute_concrete_cast(context, *only_group, target_type, output, unsupported);
     }
 
     MutableColumnPtr nested = target_type->create_column();
@@ -425,7 +431,8 @@ Status assemble_groups(FunctionContext* context, const ScalarGroups& groups,
         if (index == INVALID_GROUP) {
             cast_result = make_all_null_column(target_type, group.source_rows.size());
         } else {
-            RETURN_IF_ERROR(execute_concrete_cast(context, group, target_type, &cast_result));
+            RETURN_IF_ERROR(
+                    execute_concrete_cast(context, group, target_type, &cast_result, unsupported));
         }
         const auto& nullable = assert_cast<const ColumnNullable&>(*cast_result);
         nested->insert_range_from(nullable.get_nested_column(), 0, group.source_rows.size());
@@ -525,7 +532,7 @@ Status cast_typed_variant_to_scalar(FunctionContext* context, const ColumnVarian
 
 Status cast_variant_refs_to_scalar(FunctionContext* context, std::span<const VariantRef> values,
                                    const DataTypePtr& target_type, ForcedNulls forced_nulls,
-                                   ColumnPtr* output) {
+                                   ColumnPtr* output, UnsupportedCast unsupported) {
     if (!forced_nulls.empty() && forced_nulls.size() != values.size()) {
         return Status::InternalError("Variant V2 CAST null map has {} rows, expected {}",
                                      forced_nulls.size(), values.size());
@@ -535,7 +542,7 @@ Status cast_variant_refs_to_scalar(FunctionContext* context, std::span<const Var
         classify_value(context, groups, row, values[row], target_type->get_primitive_type(),
                        !forced_nulls.empty() && forced_nulls[row] != 0);
     }
-    return assemble_groups(context, groups, target_type, values.size(), output);
+    return assemble_groups(context, groups, target_type, values.size(), output, unsupported);
 }
 
 Status cast_encoded_variant_to_scalar(FunctionContext* context, const ColumnVariantV2& source,
@@ -606,4 +613,22 @@ Status apply_forced_nulls(ColumnPtr column, ForcedNulls forced_nulls, ColumnPtr*
     return Status::OK();
 }
 
+Status cast_variant_refs_for_storage(std::span<const VariantRef> values,
+                                     const DataTypePtr& target_type, ColumnPtr* output) {
+    RuntimeState state;
+    auto context = FunctionContext::create_context(&state, {}, {});
+    try {
+        switch (target_type->get_primitive_type()) {
+        case TYPE_STRING:
+            return cast_variant_refs_to_string(context.get(), values, {}, output);
+        case TYPE_ARRAY:
+            return cast_variant_refs_to_array(context.get(), values, target_type, output);
+        default:
+            return cast_variant_refs_to_scalar(context.get(), values, target_type, {}, output,
+                                               UnsupportedCast::NULL_VALUE);
+        }
+    } catch (const Exception& exception) {
+        return exception.to_status();
+    }
+}
 } // namespace doris::CastWrapper::variant_v2_internal

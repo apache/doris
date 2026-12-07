@@ -381,7 +381,14 @@ public:
 protected:
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        return wrapper_function(context, block, arguments, result, input_rows_count, nullptr);
+        Status status =
+                wrapper_function(context, block, arguments, result, input_rows_count, nullptr);
+        if (status.is<ErrorCode::UNSUPPORTED_CAST>()) {
+            // Keep the existing SQL CAST error code. Internal callers can distinguish a
+            // missing kernel from other execution failures before crossing this boundary.
+            status.set_code(ErrorCode::RUNTIME_ERROR);
+        }
+        return status;
     }
 
     bool use_default_implementation_for_nulls() const override { return false; }

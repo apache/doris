@@ -134,16 +134,26 @@ struct VariantShredder::Impl {
         if (state != State::FAILED) {
             failure = std::move(status);
             state = State::FAILED;
+            // A failed append is terminal. Release references before its input view expires.
+            for (auto& path : paths) {
+                if (path.builder) {
+                    path.builder->discard_declared();
+                }
+            }
+            pending_paths.clear();
         }
         return failure;
     }
 
-    VariantPathBuilder* get_or_create_builder(PathIndex path_index) {
-        PathState& path_state = paths[path_index];
-        if (!path_state.builder.has_value()) {
-            path_state.builder.emplace(path_state.path, rows);
+    DataTypePtr find_declared_type(const PathInData& path) const {
+        TabletSchema::SubColumnInfo info;
+        if (options.tablet_schema != nullptr &&
+            variant_util::generate_sub_column_info(*options.tablet_schema,
+                                                   options.parent_column_unique_id, path.get_path(),
+                                                   &info)) {
+            return DataTypeFactory::instance().create_data_type(info.column);
         }
-        return &*path_state.builder;
+        return nullptr;
     }
 
     Status validate_doc_path(PathIndex path_index) const {
@@ -166,7 +176,28 @@ struct VariantShredder::Impl {
         }
         path_state.last_row_marker = row_marker;
         DCHECK(!value.is_null());
-        return get_or_create_builder(path_index)->append(value, row);
+        if (!path_state.builder.has_value()) {
+            path_state.builder.emplace(path_state.path, rows);
+            if (options.physical_layout == VariantShredderPhysicalLayout::ORDINARY) {
+                if (auto type = find_declared_type(path_state.path)) {
+                    RETURN_IF_ERROR(path_state.builder->bind_declared_type(type));
+                }
+            }
+        }
+        bool queued = false;
+        RETURN_IF_ERROR(path_state.builder->append(value, row, {}, &queued));
+        if (queued) {
+            pending_paths.push_back(path_index);
+        }
+        return Status::OK();
+    }
+
+    Status flush_declared_paths() {
+        for (PathIndex index : pending_paths) {
+            RETURN_IF_ERROR(paths[index].builder->flush_declared());
+        }
+        pending_paths.clear();
+        return Status::OK();
     }
 
     // Pack two uint32 values into one key without allocating a pair object for every transition.
@@ -268,23 +299,19 @@ struct VariantShredder::Impl {
                 continue;
             }
             VariantPathBuilder* builder = &*path.builder;
-            bool is_typed_path = false;
-            DataTypePtr storage_type;
-            if (options.tablet_schema != nullptr) {
-                TabletSchema::SubColumnInfo info;
-                is_typed_path = variant_util::generate_sub_column_info(
-                        *options.tablet_schema, options.parent_column_unique_id,
-                        builder->path().get_path(), &info);
-                if (is_typed_path) {
-                    storage_type = DataTypeFactory::instance().create_data_type(info.column);
-                }
-            }
+            const DataTypePtr storage_type =
+                    builder->is_declared()
+                            ? builder->type()
+                            : (options.physical_layout == VariantShredderPhysicalLayout::DOC
+                                       ? find_declared_type(path.path)
+                                       : nullptr);
+            const bool is_typed_path = storage_type != nullptr;
             if (builder->non_null_rows() == 0) {
                 if (!is_typed_path || options.typed_paths_to_sparse) {
                     continue;
                 }
                 RETURN_IF_ERROR(builder->convert_to(storage_type));
-            } else {
+            } else if (!builder->is_declared()) {
                 RETURN_IF_ERROR(builder->convert_to(
                         normalize_variant_path_integer_widths(builder->type())));
             }
@@ -296,7 +323,7 @@ struct VariantShredder::Impl {
             candidate_builders->push_back(builder);
             candidates->push_back(VariantPathSelectionCandidate {.builder = builder,
                                                                  .is_typed_path = is_typed_path});
-            storage_types->push_back(std::move(storage_type));
+            storage_types->push_back(storage_type);
         }
         return Status::OK();
     }
@@ -600,11 +627,7 @@ struct VariantShredder::Impl {
 
     Status finish_ordinary(const DorisVector<VariantPathSelectionCandidate>& candidates,
                            const DorisVector<VariantPathBuilder*>& candidate_builders,
-                           const DorisVector<DataTypePtr>& storage_types,
                            VariantShreddedColumns* result) {
-        DorisVector<size_t> all(candidate_builders.size());
-        std::iota(all.begin(), all.end(), 0);
-        RETURN_IF_ERROR(convert_typed_candidates(all, candidate_builders, storage_types));
         const VariantPathSelection selection = select_variant_paths(
                 candidates, options.max_subcolumns_count, options.typed_paths_to_sparse);
         publish_root(result);
@@ -643,7 +666,7 @@ struct VariantShredder::Impl {
         if (options.physical_layout == VariantShredderPhysicalLayout::DOC) {
             RETURN_IF_ERROR(finish_doc(candidate_builders, storage_types, result));
         } else {
-            RETURN_IF_ERROR(finish_ordinary(candidates, candidate_builders, storage_types, result));
+            RETURN_IF_ERROR(finish_ordinary(candidates, candidate_builders, result));
         }
         return Status::OK();
     }
@@ -654,6 +677,7 @@ struct VariantShredder::Impl {
     size_t rows = 0;
     std::unordered_map<PathInData, PathIndex, PathInData::Hash> path_indices = {{PathInData(), 0}};
     DorisVector<PathState> paths;
+    DorisVector<PathIndex> pending_paths;
     ColumnString::MutablePtr root_values = ColumnString::create();
     JsonbWriter root_writer;
 #if defined(BE_TEST) && !defined(BE_BENCHMARK)
@@ -726,7 +750,8 @@ Status VariantShredder::append(const ColumnVariantV2::ReadView& view, size_t beg
             }
             ++_impl->rows;
         }
-        return Status::OK();
+        Status status = _impl->flush_declared_paths();
+        return status.ok() ? status : _impl->fail(std::move(status));
     } catch (const Exception& exception) {
         return _impl->fail(exception.to_status());
     }
@@ -755,6 +780,7 @@ Status VariantShredder::finish(VariantShreddedColumns* output) {
 size_t VariantShredder::byte_size() const {
     size_t size = sizeof(Impl);
     size += _impl->path_indices.bucket_count() * sizeof(void*);
+    size += _impl->pending_paths.capacity() * sizeof(Impl::PathIndex);
     for (const auto& [path, index] : _impl->path_indices) {
         static_cast<void>(index);
         size += sizeof(std::pair<const PathInData, Impl::PathIndex>) + path_allocated_bytes(path);

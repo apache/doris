@@ -189,7 +189,7 @@ public:
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count,
                         const NullMap::value_type* null_map = nullptr) const override {
-        return Status::RuntimeError(
+        return Status::Error<ErrorCode::UNSUPPORTED_CAST>(
                 "not support  {} ",
                 cast_mode_type_to_string(CastMode, block.get_by_position(arguments[0]).type,
                                          block.get_by_position(result).type));

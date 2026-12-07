@@ -55,6 +55,7 @@
 #include "core/value/uuid_value.h"
 #include "core/value/vdatetime_value.h"
 #include "exec/common/variant_util.h"
+#include "exprs/function/cast/variant_v2/cast_variant_v2_internal.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
 #ifdef BE_TEST
 #include "util/debug_points.h"
@@ -466,6 +467,7 @@ bool try_rescale_decimal_value(VariantRef value, const DataTypePtr& target_type,
     return *result >= -max_value && *result <= max_value;
 }
 
+template <bool Declared = false>
 bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     const ValueKind kind = value_kind(value);
     switch (target_type->get_primitive_type()) {
@@ -487,7 +489,8 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     case TYPE_FLOAT:
         return kind == ValueKind::FLOAT;
     case TYPE_DOUBLE:
-        return kind == ValueKind::DOUBLE || kind == ValueKind::FLOAT || kind == ValueKind::INT64;
+        return kind == ValueKind::DOUBLE ||
+               (!Declared && (kind == ValueKind::FLOAT || kind == ValueKind::INT64));
     case TYPE_DECIMAL128I: {
         __int128 converted = 0;
         return try_rescale_decimal_value(value, target_type, &converted);
@@ -495,7 +498,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     case TYPE_DATEV2:
         return kind == ValueKind::DATE && date_fits_doris_range(value.get_date());
     case TYPE_DATETIMEV2:
-        return kind == ValueKind::TIMESTAMP_NTZ &&
+        return kind == ValueKind::TIMESTAMP_NTZ && (!Declared || target_type->get_scale() == 6) &&
                timestamp_fits_doris_range(value.get_timestamp_ntz_micros());
     case TYPE_TIMESTAMP_NS: {
         if (kind == ValueKind::TIMESTAMP_NTZ_NANOS) {
@@ -507,7 +510,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
                                        TimeStampNsValue::NANOS_PER_MICROSECOND, &nanos);
     }
     case TYPE_TIMESTAMPTZ:
-        return kind == ValueKind::TIMESTAMP_TZ &&
+        return kind == ValueKind::TIMESTAMP_TZ && (!Declared || target_type->get_scale() == 6) &&
                timestamp_fits_doris_range(value.get_timestamp_micros());
     case TYPE_STRING:
         return kind == ValueKind::STRING;
@@ -524,7 +527,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
         const uint32_t count = value.num_elements();
         for (uint32_t index = 0; index < count; ++index) {
             const VariantRef element = value.array_at(index);
-            if (!element.is_null() && !value_is_representable(element, element_type)) {
+            if (!element.is_null() && !value_is_representable<Declared>(element, element_type)) {
                 return false;
             }
         }
@@ -1094,6 +1097,13 @@ struct VariantPathBuilder::Impl {
         return Status::OK();
     }
 
+    void append_direct(VariantRef value, uint32_t row) {
+        auto& nullable = assert_cast<ColumnNullable&>(*column);
+        append_value(value, type, &nullable.get_nested_column());
+        nullable.get_null_map_data().push_back(0);
+        rowids.push_back(row);
+    }
+
     Status cast_to_type(const DataTypePtr& target, ColumnPtr* promoted) const {
         if (target->get_primitive_type() == TYPE_STRING &&
             type->get_primitive_type() == TYPE_ARRAY) {
@@ -1177,6 +1187,12 @@ struct VariantPathBuilder::Impl {
     MutableColumnPtr column;
     DorisVector<uint32_t> rowids;
     size_t logical_rows = 0;
+    struct PendingValue {
+        VariantRef value;
+        uint32_t row;
+        bool direct;
+    };
+    std::unique_ptr<DorisVector<PendingValue>> declared;
 #ifdef BE_TEST
     size_t promotions = 0;
 #endif
@@ -1192,7 +1208,7 @@ VariantPathBuilder::VariantPathBuilder(VariantPathBuilder&&) noexcept = default;
 VariantPathBuilder& VariantPathBuilder::operator=(VariantPathBuilder&&) noexcept = default;
 
 Status VariantPathBuilder::append(VariantRef value, size_t row,
-                                  const InferredPromotion& on_promotion) {
+                                  const InferredPromotion& on_promotion, bool* queued) {
     try {
         const ScalarPhysical physical = scalar_physical(value);
         if (physical.kind == ScalarPhysicalKind::NULL_VALUE) {
@@ -1206,6 +1222,26 @@ Status VariantPathBuilder::append(VariantRef value, size_t row,
         if (row > std::numeric_limits<uint32_t>::max()) {
             return Status::InvalidArgument("Variant path builder {} row {} exceeds uint32 limit",
                                            _impl->path.get_path(), row);
+        }
+        if (_impl->declared) {
+            auto& pending = *_impl->declared;
+            const bool direct = value_is_representable<true>(value, _impl->type);
+            _impl->logical_rows = row + 1;
+            const auto rowid = static_cast<uint32_t>(row);
+            if (pending.empty() && direct) {
+                _impl->append_direct(value, rowid);
+                return Status::OK();
+            }
+            const bool first = pending.empty();
+            pending.push_back({value, rowid, direct});
+            constexpr size_t max_pending_values = 4096;
+            if (pending.size() == max_pending_values) {
+                return flush_declared();
+            }
+            if (queued != nullptr && first) {
+                *queued = true;
+            }
+            return Status::OK();
         }
         _impl->logical_rows = row;
 
@@ -1273,6 +1309,58 @@ Status VariantPathBuilder::complete_rows(size_t rows) {
     return Status::OK();
 }
 
+Status VariantPathBuilder::flush_declared() {
+    auto& path = *_impl;
+    if (!path.declared || path.declared->empty()) {
+        return Status::OK();
+    }
+    auto pending = std::exchange(*path.declared, {});
+    try {
+        DorisVector<VariantRef> needs_cast;
+        for (const auto& entry : pending) {
+            if (!entry.direct) {
+                needs_cast.push_back(entry.value);
+            }
+        }
+        ColumnPtr converted;
+        RETURN_IF_ERROR(CastWrapper::variant_v2_internal::cast_variant_refs_for_storage(
+                {needs_cast.data(), needs_cast.size()}, path.type, &converted));
+        DORIS_CHECK_EQ(converted->size(), needs_cast.size());
+        const auto& nullable = assert_cast<const ColumnNullable&>(*converted);
+        size_t converted_row = 0;
+        for (const auto& entry : pending) {
+            if (entry.direct) {
+                path.append_direct(entry.value, entry.row);
+                continue;
+            }
+            if (!nullable.is_null_at(converted_row)) {
+                path.column->insert_from(nullable, converted_row);
+                path.rowids.push_back(entry.row);
+            }
+            ++converted_row;
+        }
+        return Status::OK();
+    } catch (const Exception& exception) {
+        return exception.to_status();
+    }
+}
+
+void VariantPathBuilder::discard_declared() {
+    if (_impl->declared) {
+        *_impl->declared = {};
+    }
+}
+
+Status VariantPathBuilder::bind_declared_type(const DataTypePtr& storage_type) {
+    DORIS_CHECK(!_impl->column);
+    _impl->declared = std::make_unique<DorisVector<Impl::PendingValue>>();
+    return _impl->initialize(storage_type);
+}
+
+bool VariantPathBuilder::is_declared() const {
+    return _impl->declared != nullptr;
+}
+
 Status VariantPathBuilder::convert_to(const DataTypePtr& storage_type, bool filter_cast_nulls) {
     if (!_impl->column) {
         return _impl->initialize(storage_type);
@@ -1334,7 +1422,10 @@ size_t VariantPathBuilder::stable_scalar_append_count() const {
 size_t VariantPathBuilder::byte_size() const {
     return sizeof(Impl) + path_allocated_bytes(_impl->path) +
            _impl->rowids.capacity() * sizeof(uint32_t) +
-           (_impl->column ? _impl->column->allocated_bytes() : 0);
+           (_impl->column ? _impl->column->allocated_bytes() : 0) +
+           (_impl->declared ? sizeof(*_impl->declared) +
+                                      _impl->declared->capacity() * sizeof(Impl::PendingValue)
+                            : 0);
 }
 
 #ifdef BE_TEST

@@ -34,6 +34,11 @@ namespace CastWrapper::variant_v2_internal {
 
 using ForcedNulls = std::span<const NullMap::value_type>;
 
+enum class UnsupportedCast { ERROR, NULL_VALUE };
+
+Status cast_variant_refs_for_storage(std::span<const VariantRef> values,
+                                     const DataTypePtr& target_type, ColumnPtr* output);
+
 VariantJsonFormatOptions variant_json_options(FunctionContext* context);
 
 bool is_supported_scalar_source(const DataTypePtr& type);
@@ -51,7 +56,8 @@ Status cast_typed_variant_to_scalar(FunctionContext* context, const ColumnVarian
                                     ForcedNulls forced_nulls, ColumnPtr* output);
 Status cast_variant_refs_to_scalar(FunctionContext* context, std::span<const VariantRef> values,
                                    const DataTypePtr& target_type, ForcedNulls forced_nulls,
-                                   ColumnPtr* output);
+                                   ColumnPtr* output,
+                                   UnsupportedCast unsupported = UnsupportedCast::ERROR);
 Status cast_encoded_variant_to_scalar(FunctionContext* context, const ColumnVariantV2& source,
                                       const DataTypePtr& target_type, size_t rows,
                                       ForcedNulls forced_nulls, ColumnPtr* output);
@@ -61,6 +67,8 @@ Status cast_variant_values_to_scalar(FunctionContext* context, const ColumnVaria
 Status cast_variant_to_array(FunctionContext* context, const ColumnVariantV2& source,
                              const DataTypePtr& target_type, size_t rows, ForcedNulls forced_nulls,
                              ColumnPtr* output);
+Status cast_variant_refs_to_array(FunctionContext* context, std::span<const VariantRef> values,
+                                  const DataTypePtr& target_type, ColumnPtr* output);
 Status cast_variant_to_string(FunctionContext* context, const ColumnVariantV2& source, size_t rows,
                               ForcedNulls forced_nulls, ColumnPtr* output);
 Status cast_variant_refs_to_string(FunctionContext* context, std::span<const VariantRef> values,
