@@ -50,6 +50,7 @@
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "testutil/function_utils.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -60,7 +61,7 @@ class ScopedSketchAllocationFailure {
 public:
     explicit ScopedSketchAllocationFailure(size_t fail_at)
             : _old_enabled(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(
                 "datasketches_hll.before_allocate", std::function<void()>([this, fail_at] {
                     ++calls;
@@ -73,7 +74,7 @@ public:
 
     ~ScopedSketchAllocationFailure() {
         DebugPoints::instance()->remove("datasketches_hll.before_allocate");
-        config::enable_debug_points = _old_enabled;
+        test::set_config(config::enable_debug_points, _old_enabled);
     }
 
     size_t calls = 0;
@@ -419,8 +420,7 @@ TEST_F(FunctionDataSketchesHllDownsampleTest, InvalidSketchIncludingFastPath) {
 
 TEST_F(FunctionDataSketchesHllDownsampleTest, AllocationFailureKeepsErrorCode) {
     auto bytes = sketch_bytes(12, datasketches::HLL_8, 1000);
-    const auto old = config::mem_alloc_fault_probability;
-    config::mem_alloc_fault_probability = 1;
+    test::set_config(config::mem_alloc_fault_probability, 1);
     ++enable_thread_catch_bad_alloc;
     try {
         static_cast<void>(datasketches_hll::deserialize(StringRef(bytes), "downsample"));
@@ -429,7 +429,6 @@ TEST_F(FunctionDataSketchesHllDownsampleTest, AllocationFailureKeepsErrorCode) {
         EXPECT_EQ(e.code(), ErrorCode::MEM_ALLOC_FAILED);
     }
     --enable_thread_catch_bad_alloc;
-    config::mem_alloc_fault_probability = old;
 }
 
 TEST_F(FunctionDataSketchesHllDownsampleTest, RejectAuxMapsOnHll6AndHll8) {

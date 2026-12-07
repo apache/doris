@@ -25,7 +25,7 @@
 #include "io/cache/block_file_cache.h"
 #include "io/cache/file_block.h"
 #include "io/cache/file_cache_common.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 using ::testing::_;
 using ::testing::Return;
@@ -47,16 +47,15 @@ public:
     FileBlockCell* add_cell(const UInt128Wrapper& hash, const CacheContext& ctx, size_t offset,
                             size_t size, FileBlock::State state,
                             std::lock_guard<std::mutex>& lock) {
-        static std::unordered_set<std::string> added_entries;
         std::string key = hash.to_string() + ":" + std::to_string(offset);
 
-        if (added_entries.find(key) != added_entries.end()) {
+        if (_added_entries.find(key) != _added_entries.end()) {
             std::cerr << "Error: Duplicate entry detected for hash: " << key << std::endl;
             EXPECT_TRUE(false);
             return nullptr;
         }
 
-        added_entries.insert(key);
+        _added_entries.insert(key);
         dst_queue->add(hash, offset, size, lock);
         return nullptr;
     }
@@ -65,6 +64,9 @@ public:
 
 private:
     std::mutex _mutex;
+    // The entries restored into this cache, to catch a restore that adds one twice. Each test
+    // restores into a cache of its own, so a test that runs again starts empty.
+    std::unordered_set<std::string> _added_entries;
     struct {
         std::string _cache_base_path;
     } _mgr;
@@ -130,13 +132,11 @@ TEST_F(CacheLRUDumperTest, test_remove_lru_dump_files) {
     }
 }
 
-TEST_F(CacheLRUDumperTest, test_dump_and_restore_queue) {
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    Defer defer {[old_tail_record_num] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-    }};
+DORIS_TEST_CONFIG(CacheLRUDumperTest, test_dump_and_restore_queue) {
     config::file_cache_background_lru_dump_tail_record_num = 5000000;
+}
 
+TEST_F(CacheLRUDumperTest, test_dump_and_restore_queue) {
     LRUQueue src_queue;
     std::string queue_name = "normal";
 
@@ -166,13 +166,11 @@ TEST_F(CacheLRUDumperTest, test_dump_and_restore_queue) {
     }
 }
 
-TEST_F(CacheLRUDumperTest, test_parse_multiple_groups_without_mutating_repeated_fields) {
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    Defer defer {[old_tail_record_num] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-    }};
+DORIS_TEST_CONFIG(CacheLRUDumperTest, test_parse_multiple_groups_without_mutating_repeated_fields) {
     config::file_cache_background_lru_dump_tail_record_num = 10001;
+}
 
+TEST_F(CacheLRUDumperTest, test_parse_multiple_groups_without_mutating_repeated_fields) {
     LRUQueue src_queue;
     std::string queue_name = "normal";
     std::lock_guard<std::mutex> lock(_mutex);
@@ -208,22 +206,17 @@ TEST_F(CacheLRUDumperTest, test_parse_multiple_groups_without_mutating_repeated_
     EXPECT_EQ(dumper->_parse_entry_index, 1);
 }
 
-TEST_F(CacheLRUDumperTest, test_lru_log_record_disabled_keeps_existing_backlog) {
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    const auto old_queue_limit = config::file_cache_background_lru_log_queue_max_size;
-    Defer defer {[old_tail_record_num, old_queue_limit] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-        config::file_cache_background_lru_log_queue_max_size = old_queue_limit;
-    }};
-
+DORIS_TEST_CONFIG(CacheLRUDumperTest, test_lru_log_record_disabled_keeps_existing_backlog) {
     config::file_cache_background_lru_dump_tail_record_num = 2;
     config::file_cache_background_lru_log_queue_max_size = 10;
+}
 
+TEST_F(CacheLRUDumperTest, test_lru_log_record_disabled_keeps_existing_backlog) {
     UInt128Wrapper hash(123456789ULL);
     recorder->record_queue_event(FileCacheType::NORMAL, CacheLRULogType::ADD, hash, 0, 4096);
     ASSERT_EQ(recorder->lru_log_queue_size(FileCacheType::NORMAL), 1);
 
-    config::file_cache_background_lru_dump_tail_record_num = 0;
+    test::set_config(config::file_cache_background_lru_dump_tail_record_num, 0);
     recorder->record_queue_event(FileCacheType::NORMAL, CacheLRULogType::ADD, hash, 4096, 4096);
 
     EXPECT_EQ(recorder->lru_log_queue_size(FileCacheType::NORMAL), 1);
@@ -232,17 +225,12 @@ TEST_F(CacheLRUDumperTest, test_lru_log_record_disabled_keeps_existing_backlog) 
     EXPECT_EQ(recorder->get_shadow_queue(FileCacheType::NORMAL).get_elements_num_unsafe(), 1);
 }
 
-TEST_F(CacheLRUDumperTest, test_lru_log_record_queue_hard_cap) {
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    const auto old_queue_limit = config::file_cache_background_lru_log_queue_max_size;
-    Defer defer {[old_tail_record_num, old_queue_limit] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-        config::file_cache_background_lru_log_queue_max_size = old_queue_limit;
-    }};
-
+DORIS_TEST_CONFIG(CacheLRUDumperTest, test_lru_log_record_queue_hard_cap) {
     config::file_cache_background_lru_dump_tail_record_num = 100;
     config::file_cache_background_lru_log_queue_max_size = 2;
+}
 
+TEST_F(CacheLRUDumperTest, test_lru_log_record_queue_hard_cap) {
     UInt128Wrapper hash(987654321ULL);
     recorder->record_queue_event(FileCacheType::INDEX, CacheLRULogType::ADD, hash, 0, 4096);
     recorder->record_queue_event(FileCacheType::INDEX, CacheLRULogType::ADD, hash, 4096, 4096);
@@ -255,17 +243,12 @@ TEST_F(CacheLRUDumperTest, test_lru_log_record_queue_hard_cap) {
     EXPECT_EQ(recorder->get_shadow_queue(FileCacheType::INDEX).get_elements_num_unsafe(), 2);
 }
 
-TEST_F(CacheLRUDumperTest, test_shadow_queue_keeps_tail_when_replay_exceeds_limit) {
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    const auto old_queue_limit = config::file_cache_background_lru_log_queue_max_size;
-    Defer defer {[old_tail_record_num, old_queue_limit] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-        config::file_cache_background_lru_log_queue_max_size = old_queue_limit;
-    }};
-
+DORIS_TEST_CONFIG(CacheLRUDumperTest, test_shadow_queue_keeps_tail_when_replay_exceeds_limit) {
     config::file_cache_background_lru_dump_tail_record_num = 3;
     config::file_cache_background_lru_log_queue_max_size = 10;
+}
 
+TEST_F(CacheLRUDumperTest, test_shadow_queue_keeps_tail_when_replay_exceeds_limit) {
     UInt128Wrapper hash(112233ULL);
     for (size_t offset = 0; offset < 5; ++offset) {
         recorder->record_queue_event(FileCacheType::NORMAL, CacheLRULogType::ADD, hash, offset,
@@ -285,17 +268,12 @@ TEST_F(CacheLRUDumperTest, test_shadow_queue_keeps_tail_when_replay_exceeds_limi
     EXPECT_EQ(offsets, std::vector<size_t>({2, 3, 4}));
 }
 
-TEST_F(CacheLRUDumperTest, test_remove_event_trims_existing_oversized_shadow_queue) {
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    const auto old_queue_limit = config::file_cache_background_lru_log_queue_max_size;
-    Defer defer {[old_tail_record_num, old_queue_limit] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-        config::file_cache_background_lru_log_queue_max_size = old_queue_limit;
-    }};
-
+DORIS_TEST_CONFIG(CacheLRUDumperTest, test_remove_event_trims_existing_oversized_shadow_queue) {
     config::file_cache_background_lru_dump_tail_record_num = 2;
     config::file_cache_background_lru_log_queue_max_size = 10;
+}
 
+TEST_F(CacheLRUDumperTest, test_remove_event_trims_existing_oversized_shadow_queue) {
     UInt128Wrapper hash(556677ULL);
     {
         std::lock_guard lru_log_lock(recorder->_mutex_lru_log);
@@ -317,17 +295,12 @@ TEST_F(CacheLRUDumperTest, test_remove_event_trims_existing_oversized_shadow_que
     EXPECT_EQ(offsets, std::vector<size_t>({1, 2}));
 }
 
-TEST_F(CacheLRUDumperTest, test_replay_publishes_shadow_queue_metric) {
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    const auto old_queue_limit = config::file_cache_background_lru_log_queue_max_size;
-    Defer defer {[old_tail_record_num, old_queue_limit] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-        config::file_cache_background_lru_log_queue_max_size = old_queue_limit;
-    }};
-
+DORIS_TEST_CONFIG(CacheLRUDumperTest, test_replay_publishes_shadow_queue_metric) {
     config::file_cache_background_lru_dump_tail_record_num = 100;
     config::file_cache_background_lru_log_queue_max_size = 100;
+}
 
+TEST_F(CacheLRUDumperTest, test_replay_publishes_shadow_queue_metric) {
     UInt128Wrapper hash(556677ULL);
     for (size_t offset = 0; offset < 5; ++offset) {
         recorder->record_queue_event(FileCacheType::NORMAL, CacheLRULogType::ADD, hash, offset,
@@ -342,17 +315,12 @@ TEST_F(CacheLRUDumperTest, test_replay_publishes_shadow_queue_metric) {
     EXPECT_EQ(stats["lru_recorder_normal_shadow_queue_curr_elements"], 5);
 }
 
-TEST_F(CacheLRUDumperTest, test_remove_event_still_obeys_replay_queue_cap) {
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    const auto old_queue_limit = config::file_cache_background_lru_log_queue_max_size;
-    Defer defer {[old_tail_record_num, old_queue_limit] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-        config::file_cache_background_lru_log_queue_max_size = old_queue_limit;
-    }};
-
+DORIS_TEST_CONFIG(CacheLRUDumperTest, test_remove_event_still_obeys_replay_queue_cap) {
     config::file_cache_background_lru_dump_tail_record_num = 100;
     config::file_cache_background_lru_log_queue_max_size = 1;
+}
 
+TEST_F(CacheLRUDumperTest, test_remove_event_still_obeys_replay_queue_cap) {
     UInt128Wrapper hash(445566ULL);
     recorder->record_queue_event(FileCacheType::INDEX, CacheLRULogType::ADD, hash, 0, 4096);
     recorder->record_queue_event(FileCacheType::INDEX, CacheLRULogType::REMOVE, hash, 0, 4096);

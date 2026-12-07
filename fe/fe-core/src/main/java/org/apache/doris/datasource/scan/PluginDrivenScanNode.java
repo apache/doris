@@ -21,7 +21,9 @@ import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
+import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
@@ -29,6 +31,7 @@ import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.StructType;
@@ -39,6 +42,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.Counter;
 import org.apache.doris.common.profile.RuntimeProfile;
 import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -60,6 +64,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanProfile;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.datasource.ExternalTable;
@@ -99,6 +104,7 @@ import org.apache.doris.thrift.TFileTextScanRangeParams;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.TUnit;
+import org.apache.doris.thrift.TVectorSearchParams;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -211,6 +217,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // (keyed by catalogId); cached here as well so the per-method resolvers don't re-hit the scope map.
     // Volatile mirrors resolvedScanProvider — keeps an off-path metadata() read race-free.
     private volatile ConnectorMetadata cachedMetadata;
+
+    // The columns Top-N lazy materialization fetches after this scan; see setTopnLazyMaterializedColumns.
+    private List<String> topnLazyMaterializedColumns = Collections.emptyList();
 
     // COUNT(*) providers can promise metadata-only execution before planning, but TABLESAMPLE and
     // routing decisions may invalidate that promise. Keep these plans synchronous and fence their
@@ -394,6 +403,17 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
         return scanProvider == null || onPluginClassLoader(
                 scanProvider, scanProvider::applyColumnDefaultsOnRead);
+    }
+
+    private ConnectorVectorSearch vectorSearch;
+    private List<Expr> vectorPrefilter = Collections.emptyList();
+
+    public void setVectorSearch(ConnectorVectorSearch vectorSearch) {
+        this.vectorSearch = vectorSearch;
+    }
+
+    public void setVectorPrefilter(List<Expr> prefilter) {
+        this.vectorPrefilter = prefilter;
     }
 
     /**
@@ -660,6 +680,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     @Override
     public String getNodeExplainString(String prefix, TExplainLevel detailLevel) {
         StringBuilder output = new StringBuilder();
+        if (vectorSearch != null) {
+            TVectorSearchParams vector =
+                    vectorSearch.getRequest().getSearchQuery().getVectorSearch();
+            output.append(prefix).append("annSortColumnName=").append(vector.getColumn())
+                    .append(", annSortLimit=").append(vector.getTopK())
+                    .append(", annMetric=").append(vector.getMetric()).append("\n");
+        }
         if (currentHandle instanceof PassthroughQueryTableHandle) {
             output.append(prefix).append("TABLE VALUE FUNCTION\n");
             String query = ((PassthroughQueryTableHandle) currentHandle).getQuery();
@@ -672,8 +699,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             // Surface the backing connector/catalog type (e.g. es, jdbc, max_compute) so the
             // generic node name does not hide which connector this scan delegates to. Reuses the
             // same getDatabase().getCatalog() chain getNameWithFullQualifiers() already walks here.
+            // A file table function whose format a plugin reads (s3(... "format" = <name>)) has no
+            // database: its connector belongs to no catalog, and its session is named after the format.
+            DatabaseIf<?> database = desc.getTable().getDatabase();
             output.append(prefix).append("CONNECTOR: ")
-                    .append(desc.getTable().getDatabase().getCatalog().getType()).append("\n");
+                    .append(database != null ? database.getCatalog().getType() : connectorSession.getCatalogName())
+                    .append("\n");
             if (query != null) {
                 output.append(prefix).append("QUERY: ").append(query).append("\n");
             }
@@ -865,6 +896,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * A connector with no scan provider (no scan capability) contributes no special columns ({@code DEFAULT}).
      */
     ConnectorColumnCategory classifyColumnByConnector(String columnName) {
+        if (vectorSearch != null && vectorSearch.getDistanceColumn().equalsIgnoreCase(columnName)) {
+            return ConnectorColumnCategory.SYNTHESIZED;
+        }
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
         if (scanProvider == null) {
             return ConnectorColumnCategory.DEFAULT;
@@ -892,7 +926,15 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         Set<String> columns = onPluginClassLoader(scanProvider,
                 () -> scanProvider.getMustReadColumns(connectorSession, currentHandle));
-        return columns == null ? Collections.emptySet() : columns;
+        Set<String> required = columns == null ? new HashSet<>() : new HashSet<>(columns);
+        if (vectorSearch != null) {
+            for (Expr predicate : vectorPrefilter) {
+                List<SlotRef> slots = new ArrayList<>();
+                predicate.collect(SlotRef.class, slots);
+                slots.forEach(slot -> required.add(slot.getColumnName()));
+            }
+        }
+        return required;
     }
 
     /**
@@ -1321,7 +1363,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         ConnectContext context = ConnectContext.get();
         StatementContext statement = context == null ? null : context.getStatementContext();
+        // The table of a file table function whose format a plugin reads is no catalog table, and no partition
+        // view of it was warmed before the locks.
         if (statement != null && statement.hasAnyPlanReadLockTable()
+                && desc.getTable() instanceof PluginDrivenExternalTable
                 && ((PluginDrivenExternalTable) desc.getTable()).supportsConnectorPartitionPruning()
                 && getQueryTableSnapshot() == null && getScanParams() == null
                 && statement.getExternalTablePreloadInfo(desc.getTable().getId())
@@ -1533,7 +1578,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         if (snapshot.isPresent() && snapshot.get() instanceof PluginDrivenMvccSnapshot) {
             List<Column> boundColumns = new ArrayList<>();
             for (SlotDescriptor slot : desc.getSlots()) {
-                if (slot.getColumn() != null) {
+                if (slot.getColumn() != null && (vectorSearch == null
+                        || !vectorSearch.getDistanceColumn().equalsIgnoreCase(slot.getColumn().getName()))) {
                     boundColumns.add(slot.getColumn());
                 }
             }
@@ -1660,14 +1706,24 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * pruned to the requested columns must rebuild it over the full schema (legacy
      * {@code IcebergScanNode.createScanRangeLocations} {@code haveTopnLazyMatCol} parity). A no-op for
      * every non-lazy-mat scan and for every connector whose {@link ConnectorMetadata#applyTopnLazyMaterialization}
-     * is the default (handle unchanged), so it is byte-identical for normal reads.
+     * is the default (handle unchanged), so it is byte-identical for normal reads. The connector is also told
+     * which columns the second phase fetches ({@link #setTopnLazyMaterializedColumns}).
      */
     private void pinTopnLazyMaterialize() {
         if (!hasTopnLazyMaterializeSlot(desc.getSlots())) {
             return;
         }
         ConnectorMetadata metadata = metadata();
-        currentHandle = metadata.applyTopnLazyMaterialization(connectorSession, currentHandle);
+        currentHandle = metadata.applyTopnLazyMaterialization(connectorSession, currentHandle,
+                topnLazyMaterializedColumns);
+    }
+
+    /**
+     * The columns, by name, that Top-N lazy materialization fetches by row id after this scan instead of reading
+     * them here; set by the translator for a lazily materialized scan before the scan node initializes.
+     */
+    public void setTopnLazyMaterializedColumns(List<String> columns) {
+        this.topnLazyMaterializedColumns = Collections.unmodifiableList(new ArrayList<>(columns));
     }
 
     /**
@@ -1944,11 +2000,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         boolean countPushdown = isTableLevelCountStarPushdown() && !applySample;
         ConnectorScanRequest request = ConnectorScanRequest.builder(currentHandle, columns)
                 .filter(remainingFilter)
+                .vectorSearch(Optional.ofNullable(vectorSearch))
                 .limit(sourceLimit)
                 .requiredPartitions(requiredPartitions)
                 .partitionsPrunedToEmpty(partitionsPrunedToEmpty)
                 .countPushdown(countPushdown)
-                .coarseSplitSize(coarseSplitSizeForBeRefinement())
+                // Sampling selects FE ranges, so coarsening here would enlarge the sample itself.
+                .coarseSplitSize(applySample ? -1 : coarseSplitSizeForBeRefinement())
                 .aggregatePushdown(getPushDownAggNoGroupingOp() != TPushAggOp.NONE)
                 .backendCapabilities(commonBackendCapabilities(backendPolicy.getBackends()))
                 // EXPLAIN plans the scan for real -- that is where its inputSplitNum comes from -- so a
@@ -2080,16 +2138,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     /** Capabilities supported by every backend eligible for this scan. */
-    static Set<String> commonBackendCapabilities(Iterable<Backend> backends) {
-        Set<String> common = null;
-        for (Backend backend : backends) {
-            if (common == null) {
-                common = new HashSet<>(backend.getConnectorCapabilities());
-            } else {
-                common.retainAll(backend.getConnectorCapabilities());
-            }
-        }
-        return common == null ? Collections.emptySet() : common;
+    public static Set<String> commonBackendCapabilities(Iterable<Backend> backends) {
+        return ConnectorBackendCapabilities.intersect(backends);
     }
 
     /**
@@ -2170,6 +2220,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     private boolean computeBatchMode() {
+        if (vectorSearch != null) {
+            return false;
+        }
         // The query-level switch governs both partition batching and connector streaming. Check it
         // before probing the provider, which may access remote metadata to estimate file counts.
         if (!sessionVariable.getEnableExternalTableBatchMode()) {
@@ -2609,6 +2662,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     @Override
+    protected boolean supportsFeSplitRefinement(FileSplit split) {
+        ConnectorScanRange range = ((PluginDrivenSplit) split).getConnectorScanRange();
+        return range.supportsBeSplitRefinement() && range.getPushDownRowCount() < 0
+                && ("parquet".equals(range.getFileFormat()) || "orc".equals(range.getFileFormat()));
+    }
+
+    @Override
     protected void setScanParams(TFileRangeDesc rangeDesc, Split split) {
         if (!(split instanceof PluginDrivenSplit)) {
             return;
@@ -2621,7 +2681,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
         // Delegate format-specific Thrift construction to the connector SPI
         scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
-        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET) {
+        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET_PME) {
+            // Some old readers inspect only shared params; a per-range marker alone is insufficient.
+            params.setFormatType(TFileFormatType.FORMAT_PARQUET_PME);
+        }
+        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET
+                || rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET_PME) {
             // Mixed JNI/native scans must retain the Parquet contract after subsequent non-Parquet ranges.
             params.setContainsNativeParquet(true);
         }
@@ -2668,6 +2733,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             injectPushdownFacts(scanProps, limit, conjuncts.isEmpty());
             onPluginClassLoader(scanProvider, () -> {
                 scanProvider.populateScanLevelParams(params, scanProps);
+                if (vectorSearch != null) {
+                    scanProvider.populateVectorSearchParams(params, vectorSearch,
+                            (vectorSearch.isTableFunction() ? vectorPrefilter : conjuncts).stream()
+                                    .map(ExprToThriftVisitor::treeToThrift)
+                                    .collect(Collectors.toList()));
+                }
                 return null;
             });
         }

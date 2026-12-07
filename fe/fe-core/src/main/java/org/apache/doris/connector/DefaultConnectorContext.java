@@ -22,9 +22,11 @@ import org.apache.doris.catalog.FsBroker;
 import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.EnvUtils;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.Version;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.connector.cache.ConnectorCacheOwner;
 import org.apache.doris.connector.cache.MetaCacheCleanup;
@@ -32,8 +34,11 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorBrokerAddress;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorHttpSecurityHook;
+import org.apache.doris.connector.spi.ConnectorProvider;
+import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.credentials.CredentialUtils;
@@ -46,6 +51,8 @@ import org.apache.doris.filesystem.Location;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.fs.SpiSwitchingFileSystem;
 import org.apache.doris.kerberos.ExecutionAuthenticator;
+import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.rpc.NativeFileEncryptionSupport;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.BackendService;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -195,6 +202,19 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
     }
 
     @Override
+    public void recordWriteEvent(String event) {
+        if (MetricRepo.isInit) {
+            MetricRepo.COUNTER_CONNECTOR_WRITE_EVENTS
+                    .getOrAdd(event).increase(1L);
+        }
+    }
+
+    @Override
+    public boolean isDebugPointEnabled(String name) {
+        return DebugPointUtil.isEnable(name);
+    }
+
+    @Override
     public Map<String, String> getEnvironment() {
         return environment;
     }
@@ -243,7 +263,18 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         // Returns null when no provider matches the type (or the plugin manager is not initialized); the
         // gateway caller null-checks and fails loud with its own (connector-specific) message — fe-core stays
         // connector-agnostic and does no property parsing here.
-        return cacheOwner.create(() -> ConnectorFactory.createConnector(catalogType, properties, this));
+        return cacheOwner.create(() -> {
+            // Sibling properties can arrive from table metadata after the gateway's CREATE/ALTER checks.
+            // Validate before provider.create, which may initialize a driver-loading connector.
+            ConnectorSecuritySurface surface = ConnectorFactory.findProvider(catalogType, properties)
+                    .map(ConnectorProvider::securitySurface).orElse(ConnectorSecuritySurface.EMPTY);
+            try {
+                DefaultConnectorValidationContext.validateJdbcDriverUrls(surface, properties);
+            } catch (DdlException e) {
+                throw new DorisConnectorException(e.getMessage(), e);
+            }
+            return ConnectorFactory.createConnector(catalogType, properties, this);
+        });
     }
 
     @Override
@@ -253,6 +284,11 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
         } catch (Exception e) {
             throw new RuntimeException("JDBC URL security check failed: " + e.getMessage(), e);
         }
+    }
+
+    @Override
+    public boolean supportsNativeFileEncryption() {
+        return NativeFileEncryptionSupport.supported();
     }
 
     @Override
@@ -267,13 +303,10 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
 
     @Override
     public Map<String, String> vendStorageCredentials(Map<String, String> rawVendedCredentials) {
-        // Map the per-table vended token to the BE-facing AWS_* properties. Fail-soft (empty) on any
-        // error, matching the legacy provider, so a malformed token degrades gracefully rather than
-        // killing the scan. The outer try also covers getBackendPropertiesFromStorageMap so the
-        // fail-soft boundary is byte-identical to the pre-refactor method; buildVendedStorageMap shares
-        // the typed-map build with normalizeStorageUri (single source of truth — no drift).
+        // Explicit null GCS OAuth fields must escape the legacy fail-soft boundary, or an empty overlay
+        // would keep the catalog's base identity. Other storage normalization retains its existing behavior.
+        Map<StorageTypeId, StorageAdapter> map = buildVendedStorageMap(rawVendedCredentials);
         try {
-            Map<StorageTypeId, StorageAdapter> map = buildVendedStorageMap(rawVendedCredentials);
             return map == null ? Collections.emptyMap()
                     : CredentialUtils.getBackendPropertiesFromStorageMap(map);
         } catch (Exception e) {
@@ -290,13 +323,16 @@ public class DefaultConnectorContext implements ConnectorContext, ConnectorStora
      * ({@link #vendStorageCredentials}) and the URI normalization ({@link #normalizeStorageUri(String,
      * Map)}) derive the SAME credentials from the SAME token — no drift. Returns {@code null} when the
      * token is null/empty, yields no cloud-storage props, or normalization throws — replicating the
-     * legacy "return null → fall back to the base/static map" contract.
+     * legacy "return null → fall back to the base/static map" contract, except explicit null GCS
+     * OAuth fields, which fail before filtering can erase their presence.
      */
     private Map<StorageTypeId, StorageAdapter> buildVendedStorageMap(
             Map<String, String> rawVendedCredentials) {
         if (rawVendedCredentials == null || rawVendedCredentials.isEmpty()) {
             return null;
         }
+        // Null filtering must not turn an explicitly unusable table credential into a missing credential.
+        CredentialUtils.validateVendedCredentialPresence(rawVendedCredentials);
         try {
             Map<String, String> filtered = CredentialUtils.filterCloudStorageProperties(rawVendedCredentials);
             if (filtered.isEmpty()) {

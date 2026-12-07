@@ -16,7 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Report generator for `build.sh --compile-bench` runs.
+"""Report generator for `build.sh --compile-bench` and `run-be-ut.sh --compile-bench` runs.
 
 Generate a report for one run (done automatically at the end of a bench build,
 can be re-run manually at any time):
@@ -48,9 +48,22 @@ TOP_TEMPLATES = 20
 TOP_TAIL = 10
 WIDTH = 78
 
-# be/<build dir>/<mirrored source dir>/CMakeFiles/<target>.dir/Unity/unity_<n>_cxx.cxx
+# be/<build dir>/<mirrored source dir>/CMakeFiles/<target>.dir/Unity/unity_<group>_cxx.cxx
+# The build dir is be/build_<type>[_compile_bench] or, for the unit tests,
+# be/ut_build_<type>[_compile_bench].
 UNITY_SOURCE_RE = re.compile(
-    r"^be/build[^/]*/(.+?)/CMakeFiles/[^/]+\.dir/Unity/unity_\d+_c(?:xx)?\.c(?:xx)?$")
+    r"^be/(?:ut_)?build[^/]*/(.+?)/CMakeFiles/[^/]+\.dir/Unity/unity_[^/]+_c(?:xx)?\.c(?:xx)?$")
+
+# Source roots whose sub-directories are the interesting grouping level.
+SOURCE_ROOTS = ("be/src", "be/test")
+
+# Coarse areas for the "Compile time by area" section, first match wins.
+# common/ is the C++ code the BE shares with cloud.
+AREAS = ("be/src", "be/test", "common", "contrib", "gensrc")
+
+# A source inside the BE build tree itself: generated code, e.g. the openblas
+# kernels that contrib's own CMake writes under be/<build dir>/openblas/.
+BUILD_TREE_RE = re.compile(r"^be/(?:ut_)?build[^/]*/(.+)$")
 
 
 def section(title):
@@ -187,17 +200,71 @@ def unity_source_dir(rel_src):
     return "be/" + match.group(1) if match else None
 
 
+def source_root(rel_dir):
+    """The SOURCE_ROOTS entry rel_dir lives under, or "" for anything else."""
+    for root in SOURCE_ROOTS:
+        if rel_dir == root or rel_dir.startswith(root + "/"):
+            return root
+    return ""
+
+
 def group_keys(rel_src):
     """Return (level1, level2) directory grouping keys for a doris_home-relative source."""
     rel_dir = unity_source_dir(rel_src) or os.path.dirname(rel_src)
-    if rel_dir.startswith("be/src"):
-        prefix, rest = "be/src", rel_dir[len("be/src"):].strip("/")
-    else:
-        prefix, rest = "", rel_dir
+    prefix = source_root(rel_dir)
+    rest = rel_dir[len(prefix):].strip("/") if prefix else rel_dir
     parts = [p for p in rest.split("/") if p]
     level1 = "/".join([prefix] + parts[:1]) if prefix else ("/".join(parts[:1]) or ".")
     level2 = "/".join([prefix] + parts[:2]) if prefix else ("/".join(parts[:2]) or ".")
     return level1 or ".", level2 or "."
+
+
+def area_of(rel_src):
+    """Coarse area of a doris_home-relative source: an AREAS entry or "other".
+
+    A generated unity TU counts for the module it batches, so the be/src
+    total includes the unity batches that live in the build tree. Any other
+    source generated in the build tree outside its src/ and test/ mirrors
+    belongs to a bundled third-party project (contrib's openblas generates
+    some two thousand kernel sources there).
+    """
+    rel = unity_source_dir(rel_src) or rel_src
+    for area in AREAS:
+        if rel == area or rel.startswith(area + "/"):
+            return area
+    match = BUILD_TREE_RE.match(rel_src)
+    if match and not match.group(1).startswith(("src/", "test/")):
+        return "contrib"
+    return "other"
+
+
+def post_link_seconds(links, ninja_edges, build_dir):
+    """Map each link record's output to the time its ninja edge spent after the link.
+
+    CMake chains POST_BUILD commands onto the link edge (for doris_be_test on
+    macOS: dsymutil + llvm-strip), but the linker launcher only times the link
+    itself. The difference between the edge's duration in .ninja_log and the
+    timed link is what those steps cost. Links without a matching edge (no
+    ninja log, or an interrupted build) are left out.
+    """
+    by_basename = defaultdict(list)
+    for output in ninja_edges:
+        by_basename[os.path.basename(output)].append(output)
+    result = {}
+    for record in links:
+        out = record.get("out")
+        if not out:
+            continue
+        path = out if os.path.isabs(out) else os.path.join(record.get("cwd") or "", out)
+        key = os.path.relpath(path, build_dir) if build_dir else out
+        if key not in ninja_edges:
+            candidates = by_basename.get(os.path.basename(out), [])
+            if len(candidates) != 1:
+                continue
+            key = candidates[0]
+        start_ms, end_ms = ninja_edges[key]
+        result[out] = max(0.0, (end_ms - start_ms) / 1000.0 - record["wall_s"])
+    return result
 
 
 def load_time_traces(compiles, meta, build_dir):
@@ -288,9 +355,10 @@ def build_report(run_dir, build_dir, top_n, build_status):
         meta.get("run_id", os.path.basename(run_dir.rstrip("/")))))
     out("=" * 78)
     out(" build status : {}".format(build_status))
-    for key in ("date_utc", "git_branch", "git_commit", "uname", "ncpu", "parallel",
+    for key in ("flavor", "date_utc", "git_branch", "git_commit", "uname", "ncpu", "parallel",
                 "build_type", "generator", "toolchain", "cxx_version", "enable_pch",
-                "time_trace", "build_dir"):
+                "enable_be_ut_pch", "enable_be_ut_unity", "enable_unity_build",
+                "dev_debug_info", "time_trace", "build_dir"):
         if key in meta:
             out(" {:<13}: {}".format(key, meta[key]))
 
@@ -334,15 +402,35 @@ def build_report(run_dir, build_dir, top_n, build_status):
         hungriest = max(compiles, key=lambda r: r.get("maxrss_mb", 0))
         out(" largest TU peak rss           : {:.0f} MB  ({})".format(
             hungriest.get("maxrss_mb", 0), rel_path(hungriest.get("src"), meta)))
+    post_link = post_link_seconds(links, ninja_edges, build_dir)
     for link in sorted(links, key=lambda r: r["wall_s"], reverse=True)[:5]:
-        out(" link {:<24} : {}  peak rss {:.0f} MB".format(
+        post_s = post_link.get(link.get("out"))
+        out(" link {:<24} : {}  peak rss {:.0f} MB{}".format(
             os.path.basename(link.get("out") or "?"),
-            fmt_dur(link["wall_s"]), link.get("maxrss_mb", 0)))
+            fmt_dur(link["wall_s"]), link.get("maxrss_mb", 0),
+            "  + post-link steps {}".format(fmt_dur(post_s)) if post_s else ""))
     if failed:
         out(" FAILED commands               : {}".format(len(failed)))
         for record in failed[:10]:
             out("   rc={:<4} {}".format(
                 record.get("rc"), rel_path(record.get("src") or record.get("out"), meta)))
+
+    # ---- Areas: be/src vs be/test vs bundled third-party ------------------
+    areas = defaultdict(lambda: [0, 0.0, 0.0])
+    for record in compiles:
+        entry = areas[area_of(rel_path(record.get("src") or record.get("out") or "?", meta))]
+        entry[0] += 1
+        entry[1] += record["wall_s"]
+        entry[2] += record["user_s"] + record["sys_s"]
+    if compiles:
+        out("")
+        out(section("Compile time by area"))
+        out(" {:>6} {:>9} {:>9} {:>7}  {}".format("count", "wall-sum", "cpu-sum", "wall%", "area"))
+        for area, (count, wall, cpu) in sorted(areas.items(), key=lambda kv: kv[1][1],
+                                               reverse=True):
+            out(" {:>6} {:>9} {:>9} {:>6.1f}%  {}".format(
+                count, fmt_dur(wall), fmt_dur(cpu),
+                100.0 * wall / sum_wall if sum_wall else 0.0, area))
 
     # ---- Top slow TUs -------------------------------------------------------
     out("")
@@ -435,6 +523,20 @@ def build_report(run_dir, build_dir, top_n, build_status):
             "sum_tu_cpu_s": round(sum_cpu, 1),
             "build_phase_s": round(build_phase_s, 1) if build_phase_s else None,
         },
+        "areas": {
+            area: {"compile_units": count, "sum_tu_wall_s": round(wall, 1),
+                   "sum_tu_cpu_s": round(cpu, 1)}
+            for area, (count, wall, cpu) in areas.items()
+        },
+        "links": {
+            os.path.basename(r.get("out") or "?"): {
+                "wall_s": r["wall_s"],
+                "maxrss_mb": r.get("maxrss_mb", 0),
+                "post_link_s": round(post_link[r.get("out")], 1)
+                if r.get("out") in post_link else None,
+            }
+            for r in links
+        },
         "files": {
             rel_path(r.get("src") or r.get("out"), meta): {
                 "wall_s": r["wall_s"],
@@ -501,6 +603,38 @@ def cmd_compare(args):
             fmt_dur(old_s) if old_s is not None else "-",
             fmt_dur(new_s) if new_s is not None else "-",
             delta))
+
+    # Summaries written before these sections existed simply lack the keys.
+    old_areas, new_areas = old.get("areas", {}), new.get("areas", {})
+    if old_areas or new_areas:
+        print("")
+        print(section("Compile time by area (sum of TU wall)"))
+        print(" {:<24} {:>9} {:>9} {:>9}".format("area", "old", "new", "delta"))
+        for name in sorted(set(old_areas) | set(new_areas)):
+            old_s = old_areas.get(name, {}).get("sum_tu_wall_s")
+            new_s = new_areas.get(name, {}).get("sum_tu_wall_s")
+            delta = "" if old_s is None or new_s is None else "{:+.1f}s".format(new_s - old_s)
+            print(" {:<24} {:>9} {:>9} {:>9}".format(
+                name,
+                fmt_dur(old_s) if old_s is not None else "-",
+                fmt_dur(new_s) if new_s is not None else "-",
+                delta))
+    old_links, new_links = old.get("links", {}), new.get("links", {})
+    if old_links or new_links:
+        print("")
+        print(section("Links (link wall + post-link steps)"))
+        print(" {:<24} {:>19} {:>19}".format("output", "old", "new"))
+        for name in sorted(set(old_links) | set(new_links)):
+            cells = []
+            for links in (old_links, new_links):
+                link = links.get(name)
+                if link is None:
+                    cells.append("-")
+                else:
+                    post = link.get("post_link_s")
+                    cells.append(fmt_dur(link["wall_s"]) +
+                                 (" + " + fmt_dur(post) if post is not None else ""))
+            print(" {:<24} {:>19} {:>19}".format(name, cells[0], cells[1]))
 
     old_files, new_files = old.get("files", {}), new.get("files", {})
     both = set(old_files) & set(new_files)

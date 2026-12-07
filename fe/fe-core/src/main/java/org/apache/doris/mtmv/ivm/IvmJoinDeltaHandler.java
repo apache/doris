@@ -120,12 +120,23 @@ class IvmJoinDeltaHandler {
     Optional<IvmDeltaRewriteResult> rewriteJoin(LogicalJoin<? extends Plan, ? extends Plan> join,
             IvmDeltaRewriteVisitor visitor, IvmIncrRefreshContext context) {
         IvmDeltaRewriteState rewriteState = visitor.getRewriteState();
+        // For INNER/CROSS JOIN, (deltaL JOIN R_pre) U (L_post JOIN deltaR) is algebraically
+        // equivalent to (L_pre JOIN deltaR) U (deltaL JOIN R_post), provided the pre-snapshot
+        // branch receives the smaller sequence range and the post-snapshot branch receives the
+        // larger sequence range. Decide orientation before recursing into children and visit the
+        // pre-snapshot branch's delta child first so sequence numbers are assigned in the exact
+        // order required by both detail (MOW) and aggregate MVs. Outer joins depend on fixed
+        // pre/post pairing and stay on the default orientation.
+        int firstChildIndex = (!join.getJoinType().isOuterJoin()
+                && rewriteState.preferPostSnapshotOnRight(join.left(), join.right())) ? 1 : 0;
         List<IvmDeltaRewriteResult> contributions = Lists.newArrayListWithExpectedSize(2);
-        for (int i = 0; i < join.children().size(); i++) {
-            Optional<IvmDeltaRewriteResult> delta = join.child(i).accept(visitor, context);
-            if (delta.isPresent()) {
-                contributions.add(rewriteJoinContribution(join, i == 0,
-                        rebindDeltaToSource(join.child(i), delta.get()), rewriteState));
+        for (int deltaChildIndex : new int[] {firstChildIndex, 1 - firstChildIndex}) {
+            Plan deltaSource = join.child(deltaChildIndex);
+            Optional<IvmDeltaRewriteResult> childDelta = deltaSource.accept(visitor, context);
+            if (childDelta.isPresent()) {
+                contributions.add(rewriteJoinContribution(join, deltaChildIndex == 0,
+                        rebindDeltaToSource(deltaSource, childDelta.get()), rewriteState,
+                        deltaChildIndex == firstChildIndex));
             }
         }
         return helper.combineDeltaResults(contributions, join.getOutput());
@@ -147,7 +158,8 @@ class IvmJoinDeltaHandler {
     }
 
     private IvmDeltaRewriteResult rewriteJoinContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
-            boolean deltaOnLeft, IvmDeltaRewriteResult delta, IvmDeltaRewriteState rewriteState) {
+            boolean deltaOnLeft, IvmDeltaRewriteResult delta, IvmDeltaRewriteState rewriteState,
+            boolean usePreSnapshotForInner) {
         if (join.getJoinType().isOuterJoin()) {
             SideInput leftInput = deltaOnLeft
                     ? sideInput(join.left(), delta.plan)
@@ -157,21 +169,32 @@ class IvmJoinDeltaHandler {
                     : sideInput(join.right(), delta.plan);
             return rewriteOuterContribution(join, deltaOnLeft, delta, leftInput, rightInput, rewriteState);
         } else if (deltaOnLeft) {
-            Pair<Plan, Map<Slot, Slot>> rightPreSnapshot = helper.preSnapshot(join.right(), rewriteState);
-            return rewriteInnerJoinContribution(join, delta.plan,
+            Pair<Plan, Map<Slot, Slot>> rightSnapshot = usePreSnapshotForInner
+                    ? helper.preSnapshot(join.right(), rewriteState)
+                    : helper.postSnapshot(join.right(), rewriteState);
+            return rewriteInnerJoinContribution(join, true, delta.plan,
                     helper.mapBusinessOutputs(join.left().getOutput(), delta.plan.getOutput()),
-                    rightPreSnapshot.first, rightPreSnapshot.second, delta);
+                    rightSnapshot.first, rightSnapshot.second, delta, rewriteState);
         } else {
-            Pair<Plan, Map<Slot, Slot>> leftPostSnapshot = helper.postSnapshot(join.left(), rewriteState);
-            return rewriteInnerJoinContribution(join, leftPostSnapshot.first,
-                    helper.mapBusinessOutputs(join.left().getOutput(), leftPostSnapshot.first.getOutput()), delta.plan,
-                    helper.mapBusinessOutputs(join.right().getOutput(), delta.plan.getOutput()), delta);
+            Pair<Plan, Map<Slot, Slot>> leftSnapshot = usePreSnapshotForInner
+                    ? helper.preSnapshot(join.left(), rewriteState)
+                    : helper.postSnapshot(join.left(), rewriteState);
+            return rewriteInnerJoinContribution(join, false, leftSnapshot.first,
+                    helper.mapBusinessOutputs(join.left().getOutput(), leftSnapshot.first.getOutput()), delta.plan,
+                    helper.mapBusinessOutputs(join.right().getOutput(), delta.plan.getOutput()), delta, rewriteState);
         }
     }
 
     private IvmDeltaRewriteResult rewriteOuterContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
             boolean deltaOnLeft, IvmDeltaRewriteResult delta, SideInput leftInput, SideInput rightInput,
             IvmDeltaRewriteState rewriteState) {
+        // Keep the current OUTER and repair ANTI join directions for now.
+        // 1. With join reordering enabled, SemiJoinCommute can turn RIGHT joins back into LEFT joins
+        //    and recover broadcast of a small snapshot.
+        // 2. With join reordering disabled, turning a LEFT equi-join into a RIGHT join removes the
+        //    small snapshot broadcast option and can require shuffle.
+        // 3. If simplification removes the cross-input equality while the RIGHT direction is retained,
+        //    the nested-loop join gathers both inputs. LEFT OUTER can still run in parallel.
         boolean preservedSideDelta = (deltaOnLeft && join.getJoinType().isLeftOuterJoin())
                 || (!deltaOnLeft && join.getJoinType().isRightOuterJoin());
         if (preservedSideDelta) {
@@ -183,15 +206,16 @@ class IvmJoinDeltaHandler {
     }
 
     private IvmDeltaRewriteResult rewriteInnerJoinContribution(LogicalJoin<? extends Plan, ? extends Plan> join,
-            Plan leftPlan, Map<Slot, Slot> leftMapping, Plan rightPlan, Map<Slot, Slot> rightMapping,
-            IvmDeltaRewriteResult delta) {
+            boolean deltaOnLeft, Plan leftPlan, Map<Slot, Slot> leftMapping,
+            Plan rightPlan, Map<Slot, Slot> rightMapping, IvmDeltaRewriteResult delta,
+            IvmDeltaRewriteState rewriteState) {
         Map<Slot, Slot> slotMapping = new HashMap<>(leftMapping);
         slotMapping.putAll(rightMapping);
         helper.mapJoinConjunctInputs(join, leftPlan, rightPlan, slotMapping);
-        LogicalJoin<Plan, Plan> rewrittenJoin = new LogicalJoin<>(join.getJoinType(),
+        LogicalJoin<?, ?> rewrittenJoin = helper.withDeltaOnRight(new LogicalJoin<>(join.getJoinType(),
                 ExpressionUtils.replace(join.getHashJoinConjuncts(), slotMapping),
                 ExpressionUtils.replace(join.getOtherJoinConjuncts(), slotMapping), join.getDistributeHint(),
-                leftPlan, rightPlan, JoinReorderContext.EMPTY);
+                leftPlan, rightPlan, JoinReorderContext.EMPTY), deltaOnLeft, rewriteState);
         Slot dmlFactorSlot = helper.findSlotByName(rewrittenJoin.getOutput(), Column.IVM_DML_FACTOR_COL);
         Slot sequenceSlot = helper.findSlotByName(rewrittenJoin.getOutput(), Column.SEQUENCE_COL);
         IvmDeltaRewriteResult joinResult = new IvmDeltaRewriteResult(rewrittenJoin,
@@ -295,10 +319,11 @@ class IvmJoinDeltaHandler {
                 : JoinType.INNER_JOIN;
         Map<Slot, Slot> slotMapping = new HashMap<>(deltaContext.leftInput.mapping);
         slotMapping.putAll(deltaContext.rightInput.mapping);
-        LogicalJoin<Plan, Plan> newJoin = new LogicalJoin<>(joinType,
+        LogicalJoin<?, ?> newJoin = helper.withDeltaOnRight(new LogicalJoin<>(joinType,
                 ExpressionUtils.replace(join.getHashJoinConjuncts(), slotMapping),
                 ExpressionUtils.replace(join.getOtherJoinConjuncts(), slotMapping), join.getDistributeHint(),
-                deltaContext.leftInput.plan, deltaContext.rightInput.plan, JoinReorderContext.EMPTY);
+                deltaContext.leftInput.plan, deltaContext.rightInput.plan, JoinReorderContext.EMPTY),
+                deltaContext.isDeltaOnLeft, deltaContext.rewriteState);
         // The joined-row branch changes the join type, so its output slots/schema are not the same as the
         // original outer join output. Project it back before unioning with the repair branches.
         return projectJoinContribution(join,
@@ -667,6 +692,7 @@ class IvmJoinDeltaHandler {
         LogicalJoin<Plan, Plan> antiJoin = new LogicalJoin<>(JoinType.LEFT_ANTI_JOIN,
                 antiConjuncts.build(), ImmutableList.of(), join.getDistributeHint(),
                 affectedKeys, nullSideSnapshot.first, JoinReorderContext.EMPTY);
+        antiJoin.getJoinReorderContext().markIvmNullRepairAntiJoin();
 
         return projectNullSideRepairEvent(deltaContext, antiJoin, deltaKeys.keySlots, dmlFactor);
     }

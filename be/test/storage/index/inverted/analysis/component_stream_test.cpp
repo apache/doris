@@ -50,11 +50,14 @@
 #include "storage/index/inverted/analysis/tokenizer/basic/basic_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/english/english_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/icu/icu_tokenizer.h"
+#include "storage/index/inverted/analysis/tokenizer/jieba/jieba_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/ngram/gram_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/ngram/ngram_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/pinyin/pinyin_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/standard/standard_tokenizer.h"
+#include "storage/index/inverted/analysis/tokenizer/standard/uax29_tokenizer.h"
 #include "storage/index/inverted/analysis/tokenizer/tokenizer_factory.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2::inverted_index {
@@ -90,9 +93,9 @@ std::vector<std::string> contract_texts() {
 class DictPathScope {
 public:
     DictPathScope() : _saved(config::inverted_index_dict_path) {
-        config::inverted_index_dict_path = "./be/dict";
+        test::set_config(config::inverted_index_dict_path, "./be/dict");
     }
-    ~DictPathScope() { config::inverted_index_dict_path = _saved; }
+    ~DictPathScope() { test::set_config(config::inverted_index_dict_path, _saved); }
 
 private:
     const std::string _saved;
@@ -283,6 +286,30 @@ TEST(ComponentStreamTest, EnglishTokenizerKeepsNoRowSizedScratch) {
     }
 }
 
+TEST(ComponentStreamTest, JiebaTokenizerReleasesItsCopyAndWordList) {
+    const JiebaTokenizerFactory factory(
+            false, true, "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
+    expect_text_stream_contract([&] { return factory.create(); }, contract_texts());
+    auto tokenizer = factory.create();
+    auto& jieba = as<JiebaTokenizer>(*tokenizer);
+    expect_released_at_next_row(*tokenizer, repeat_to("我们 ", kLongRowBytes), "short", true, [&] {
+        return jieba._value.capacity() + jieba._words.capacity() * sizeof(std::string_view) +
+               jieba._scratch.reserved_bytes();
+    });
+}
+
+TEST(ComponentStreamTest, Uax29TokenizerReleasesItsLoweredCopy) {
+    for (bool lowercase : {true, false}) {
+        SCOPED_TRACE(lowercase);
+        expect_text_stream_contract(
+                [lowercase] { return std::make_unique<Uax29Tokenizer>(lowercase, true); },
+                contract_texts());
+        Uax29Tokenizer standard(lowercase, true);
+        expect_released_at_next_row(standard, repeat_to("Ab ", kLongRowBytes), "short", lowercase,
+                                    [&] { return lowercase ? standard._lowered.capacity() : 0; });
+    }
+}
+
 TEST(ComponentStreamTest, ICUTokenizerReleasesItsCopyOfTheValue) {
     DictPathScope dict_path;
     Components components;
@@ -296,6 +323,9 @@ TEST(ComponentStreamTest, ICUTokenizerReleasesItsCopyOfTheValue) {
 }
 
 TEST(ComponentStreamTest, PinyinTokenizerReleasesItsCandidates) {
+    // Each 13-byte unit adds at least three candidates and three first letters. This still
+    // grows the candidate list past 1 MiB and the first-letter buffer past 64 KiB.
+    constexpr size_t kPinyinLongRowBytes = 384 * 1024;
     DictPathScope dict_path;
     Components components;
     const Settings joined({{"keep_joined_full_pinyin", "true"}, {"keep_original", "true"}});
@@ -305,7 +335,7 @@ TEST(ComponentStreamTest, PinyinTokenizerReleasesItsCandidates) {
         auto tokenizer = components.tokenizer("pinyin", settings);
         auto& pinyin = as<PinyinTokenizer>(*tokenizer);
         expect_released_at_next_row(
-                *tokenizer, repeat_to("刘德华 ab ", kLongRowBytes), "short", true, [&] {
+                *tokenizer, repeat_to("刘德华 ab ", kPinyinLongRowBytes), "short", true, [&] {
                     size_t bytes = pinyin.candidate_.capacity() * sizeof(TermItem) +
                                    pinyin.terms_filter_.bucket_count() * sizeof(void*) +
                                    pinyin.first_letters_.capacity() +
@@ -333,15 +363,12 @@ TEST(ComponentStreamTest, IKTokenizerReleasesItsWords) {
         auto& ik = as<IKTokenizer>(*tokenizer);
         expect_released_at_next_row(
                 *tokenizer, repeat_to("中华人民共和国 ab ", kLongRowBytes), "short", true, [&] {
-                    size_t bytes = ik.tokens_.capacity() * sizeof(std::string) +
-                                   ik.ik_segmenter_->arena_.size() +
-                                   ik.ik_segmenter_->context_->segment_buff_.capacity() +
-                                   ik.ik_segmenter_->context_->typed_runes_.capacity() *
-                                           sizeof(CharacterUtil::TypedRune);
-                    for (const std::string& text : ik.tokens_) {
-                        bytes += text.capacity();
-                    }
-                    return bytes;
+                    return ik.words_.capacity() * sizeof(IKTokenizer::Word) +
+                           ik.words_bytes_.capacity() + ik.ik_segmenter_->arena_.size() +
+                           ik.ik_segmenter_->context_->segment_buff_.capacity() +
+                           ik.ik_segmenter_->context_->typed_runes_.capacity() *
+                                   sizeof(CharacterUtil::TypedRune) +
+                           ik.ik_segmenter_->context_->results_.capacity() * sizeof(Lexeme);
                 });
     }
 }
@@ -351,16 +378,16 @@ std::unique_ptr<TextTokenStream> whole_value(Components& components) {
     return components.tokenizer("empty");
 }
 
-TEST(ComponentStreamTest, LowerCaseFilterReleasesItsScratch) {
+TEST(ComponentStreamTest, LowerCaseFilterKeepsNothingOfItsOwn) {
     Components components;
     expect_text_stream_contract(
             [&] { return components.filter("lowercase", components.tokenizer("standard")); },
             contract_texts());
     auto stream = components.filter("lowercase", whole_value(components));
     auto& lower = as<LowerCaseFilter>(*stream);
-    expect_released_at_next_row(*stream, repeat_to("ÄBC", kLongRowBytes), "short", true, [&] {
-        return lower._lower_term.capacity() + per_token_filter_bytes(lower);
-    });
+    // A lowercased term goes to the batch, which the consumer owns.
+    expect_released_at_next_row(*stream, repeat_to("ÄBC", kLongRowBytes), "short", false,
+                                [&] { return lower._in->reserved_bytes(); });
 }
 
 TEST(ComponentStreamTest, ASCIIFoldingFilterReleasesItsScratch) {
@@ -374,12 +401,21 @@ TEST(ComponentStreamTest, ASCIIFoldingFilterReleasesItsScratch) {
                                              settings);
                 },
                 contract_texts());
-        auto stream = components.filter("asciifolding", whole_value(components), settings);
-        auto& folding = as<ASCIIFoldingFilter>(*stream);
-        expect_released_at_next_row(*stream, repeat_to("café", kLongRowBytes), "short", true, [&] {
-            return folding._output.capacity() + per_token_filter_bytes(folding);
-        });
     }
+    // Without preserve_original the filter folds into its scratch and copies the folded term into
+    // the batch; with it, a per-token filter keeps its input batch as well.
+    auto stream = components.filter("asciifolding", whole_value(components),
+                                    settings_of({{"preserve_original", "false"}}));
+    auto& folding = as<ASCIIFoldingFilter>(*stream);
+    expect_released_at_next_row(*stream, repeat_to("café", kLongRowBytes), "short", true, [&] {
+        return folding._output.capacity() + folding._in->reserved_bytes();
+    });
+    auto preserving = components.filter("asciifolding", whole_value(components),
+                                        settings_of({{"preserve_original", "true"}}));
+    auto& preserve = as<ASCIIFoldingPreserveOriginalFilter>(*preserving);
+    expect_released_at_next_row(*preserving, repeat_to("café", kLongRowBytes), "short", true, [&] {
+        return preserve._output.capacity() + per_token_filter_bytes(preserve);
+    });
 }
 
 TEST(ComponentStreamTest, ICUNormalizerFilterReleasesItsScratch) {
@@ -391,7 +427,7 @@ TEST(ComponentStreamTest, ICUNormalizerFilterReleasesItsScratch) {
     auto& normalizer = as<ICUNormalizerFilter>(*stream);
     // NFKC_CF folds case, so the normalized token is as long as the row.
     expect_released_at_next_row(*stream, repeat_to("ABc", kLongRowBytes), "short", true, [&] {
-        return normalizer._output_buffer.capacity() + per_token_filter_bytes(normalizer);
+        return normalizer._output_buffer.capacity() + normalizer._in->reserved_bytes();
     });
 }
 
@@ -423,6 +459,8 @@ TEST(ComponentStreamTest, WordDelimiterFilterReleasesItsParts) {
 }
 
 TEST(ComponentStreamTest, PinyinFilterReleasesItsCandidates) {
+    // The repeated row still grows the candidate list beyond the release assertion.
+    constexpr size_t kPinyinFilterLongRowBytes = 384 * 1024;
     DictPathScope dict_path;
     Components components;
     expect_text_stream_contract(
@@ -430,19 +468,21 @@ TEST(ComponentStreamTest, PinyinFilterReleasesItsCandidates) {
             contract_texts());
     auto stream = components.filter("pinyin", whole_value(components));
     auto& pinyin = as<PinyinFilter>(*stream);
-    expect_released_at_next_row(*stream, repeat_to("刘德华ab", kLongRowBytes), "short", true, [&] {
-        size_t bytes = pinyin.candidate_.capacity() * sizeof(TermItem) +
-                       pinyin.terms_filter_.bucket_count() * sizeof(void*) +
-                       pinyin.first_letters_.capacity() + pinyin.full_pinyin_letters_.capacity() +
-                       pinyin.current_source_.capacity() + pinyin.current_token_text_.capacity();
-        for (const TermItem& item : pinyin.candidate_) {
-            bytes += item.term.capacity();
-        }
-        for (const std::string& key : pinyin.terms_filter_) {
-            bytes += sizeof(std::string) + key.capacity();
-        }
-        return bytes + per_token_filter_bytes(pinyin);
-    });
+    expect_released_at_next_row(
+            *stream, repeat_to("刘德华ab", kPinyinFilterLongRowBytes), "short", true, [&] {
+                size_t bytes =
+                        pinyin.candidate_.capacity() * sizeof(TermItem) +
+                        pinyin.terms_filter_.bucket_count() * sizeof(void*) +
+                        pinyin.first_letters_.capacity() + pinyin.full_pinyin_letters_.capacity() +
+                        pinyin.current_source_.capacity() + pinyin.current_token_text_.capacity();
+                for (const TermItem& item : pinyin.candidate_) {
+                    bytes += item.term.capacity();
+                }
+                for (const std::string& key : pinyin.terms_filter_) {
+                    bytes += sizeof(std::string) + key.capacity();
+                }
+                return bytes + per_token_filter_bytes(pinyin);
+            });
 }
 
 TEST(ComponentStreamTest, EmptyTokenFilterIsItsInput) {

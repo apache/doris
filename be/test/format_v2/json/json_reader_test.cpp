@@ -21,11 +21,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -47,6 +49,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/value/jsonb_value.h"
 #include "cpp/obj-storage/client/obj_storage_client_factory.h"
+#include "cpp/sync_point.h"
 #include "exec/scan/scanner.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -59,6 +62,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -262,7 +266,8 @@ struct ReadResult {
     bool eof = false;
     size_t second_rows = 0;
     bool second_eof = false;
-    size_t document_buffer_size = 0;
+    bool document_in_padding_buffer = false;
+    size_t padding_buffer_size = 0;
     int64_t rejected_rows = 0;
     std::map<LocalColumnId, std::vector<uint8_t>> missing_fields;
     std::vector<ColumnDefinition> schema;
@@ -310,7 +315,8 @@ ReadResult read_once(const std::string& file_name, const std::string& content,
 
     result.block = make_block(result.schema, requested_local_ids);
     result.status = reader.get_block(&result.block, &result.rows, &result.eof);
-    result.document_buffer_size = reader.TEST_document_buffer_size();
+    result.document_in_padding_buffer = reader.TEST_document_in_padding_buffer();
+    result.padding_buffer_size = reader.TEST_padding_buffer_size();
     result.rejected_rows = io_ctx->load_filtered_rows;
     result.missing_fields = reader.missing_fields();
     if (result.status.ok() && read_twice) {
@@ -558,6 +564,13 @@ TEST_F(JsonReaderSplitTest, FourRangesPreserveEveryRecord) {
 // Cover line scans, whole-document scans, and schema probes through the same S3 reader lifecycle.
 class JsonReaderPrefetchTest : public testing::TestWithParam<int> {
 protected:
+    // Each copy out of the prefetch buffer pauses this long. A copy of this small fixture takes
+    // less than one tick of the clock on some platforms (1 us on macOS) and would count as 0.
+    static constexpr auto kCopyPause = std::chrono::milliseconds(2);
+    // At least half of it must show in CopyTime: the pause and the timer use different clocks.
+    static constexpr int64_t kMinCopyTimeNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(kCopyPause).count() / 2;
+
     static void read_rows(JsonReader& reader, RuntimeState& state) {
         ASSERT_TRUE(reader.init(&state).ok());
         std::vector<ColumnDefinition> schema;
@@ -596,6 +609,7 @@ protected:
             EXPECT_GT(counter->value(), 0) << name;
             snapshots.emplace_back(counter, counter->value());
         }
+        EXPECT_GE(profile.get_counter("CopyTime")->value(), kMinCopyTimeNs);
         ASSERT_TRUE(reader.close().ok());
         for (const auto& [counter, collected] : snapshots) {
             EXPECT_EQ(counter->value(), collected);
@@ -606,11 +620,17 @@ protected:
 TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
     auto* env = ExecEnv::GetInstance();
     auto saved_pool = std::move(env->_buffered_reader_prefetch_thread_pool);
-    const auto saved_in_memory_size = config::in_memory_file_size;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard copy_guard;
+    sync_point->set_call_back(
+            "PrefetchBuffer::read_buffer:copy",
+            [](auto&&) { std::this_thread::sleep_for(kCopyPause); }, &copy_guard);
+    sync_point->enable_processing();
     Defer restore([&] {
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
         env->_buffered_reader_prefetch_thread_pool.reset();
         env->_buffered_reader_prefetch_thread_pool = std::move(saved_pool);
-        config::in_memory_file_size = saved_in_memory_size;
         ObjStorageClientFactory::instance().clear_client_creator_for_test();
     });
     ASSERT_TRUE(ThreadPoolBuilder("JsonPrefetchTest")
@@ -619,7 +639,7 @@ TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
                         .build(&env->_buffered_reader_prefetch_thread_pool)
                         .ok());
     // A small fixture must still use prefetch rather than the in-memory S3 optimization.
-    config::in_memory_file_size = 0;
+    test::set_config(config::in_memory_file_size, 0);
     auto client = std::make_shared<JsonPrefetchS3Client>();
     ObjStorageClientFactory::instance().set_client_creator_for_test(
             [client](const ObjStorageClientConfig&) { return client; });
@@ -687,7 +707,10 @@ TEST(JsonReaderTest, ReadsRequestedColumnsInFileScanRequestOrder) {
     ASSERT_TRUE(result.second_status.ok()) << result.second_status.to_string();
     EXPECT_EQ(result.second_rows, 0);
     EXPECT_TRUE(result.second_eof);
-    EXPECT_EQ(result.document_buffer_size, 0);
+    EXPECT_FALSE(result.document_in_padding_buffer);
+    // The buffer fits the longest line instead of a fixed 8 MB.
+    EXPECT_EQ(result.padding_buffer_size,
+              std::string_view(R"({"id":1,"name":"alice"})").size() + simdjson::SIMDJSON_PADDING);
 }
 
 TEST(JsonReaderTest, HiveColumnLookupIsCaseInsensitiveWithoutNormalizedKeys) {
@@ -716,6 +739,10 @@ TEST(JsonReaderTest, ReadsSingleDocumentOuterArray) {
     EXPECT_EQ(nullable_string_at(*result.block.get_by_position(1).column, 0), "carol");
     EXPECT_EQ(nullable_int_at(*result.block.get_by_position(0).column, 1), 4);
     EXPECT_EQ(nullable_string_at(*result.block.get_by_position(1).column, 1), "dave");
+    EXPECT_TRUE(result.document_in_padding_buffer);
+    EXPECT_EQ(result.padding_buffer_size,
+              std::string_view(R"([{"id":3,"name":"carol"},{"id":4,"name":"dave"}])").size() +
+                      simdjson::SIMDJSON_PADDING);
 }
 
 TEST(JsonReaderTest, ReadsJsonRootByLine) {

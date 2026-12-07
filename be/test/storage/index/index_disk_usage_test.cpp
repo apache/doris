@@ -41,6 +41,9 @@
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
+#include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -99,6 +102,9 @@ TEST(IndexDiskUsageClassifyTest, BkdFilesMarkBkdStructure) {
 }
 
 class IndexDiskUsageCollectorTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     struct IndexSpec {
         TabletIndex index;
@@ -118,7 +124,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         st = tmp_file_dirs->init();
         ASSERT_TRUE(st.ok()) << st;
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {
@@ -698,6 +704,49 @@ TEST_F(IndexDiskUsageCollectorTest, CollectSniiDocsOnlyHasNoPositions) {
     EXPECT_GT(text->posting_bytes, 0);
 }
 
+// Sparse norms count toward the index that owns them, as dense norms do, so the container keeps
+// only its own bytes whichever form the norms take.
+TEST_F(IndexDiskUsageCollectorTest, CollectSniiAttributesSparseNormsToTheIndex) {
+    // Six rows of text among forty NULL rows, so the sparse norms are far smaller than the dense.
+    auto feed_text_among_nulls = [](IndexColumnWriter* writer) {
+        feed_text(writer);
+        ASSERT_TRUE(writer->add_nulls(40).ok());
+        feed_text(writer);
+    };
+    auto collect = [&](bool sparse, const std::string& rowset_id) {
+        const bool debug_points_were_enabled = config::enable_debug_points;
+        test::set_config(config::enable_debug_points, !sparse);
+        DebugPoints::instance()->clear();
+        if (!sparse) {
+            DebugPoints::instance()->add("LogicalIndexWriter::build_norms_section.dense_norms");
+        }
+        auto schema = create_schema();
+        std::vector<IndexSpec> specs {
+                {.index = text_index(1, true), .column_index = 1, .feed = feed_text_among_nulls}};
+        const std::string prefix =
+                write_segment(InvertedIndexStorageFormatPB::SNII, rowset_id, schema, &specs);
+        DebugPoints::instance()->clear();
+        test::set_config(config::enable_debug_points, debug_points_were_enabled);
+        return collect_snii(prefix, schema, /*position_detail=*/false);
+    };
+
+    const auto dense = collect(/*sparse=*/false, "rs_snii_dense_norms");
+    const auto sparse = collect(/*sparse=*/true, "rs_snii_sparse_norms");
+    const IndexDiskUsageRecord* dense_text = find_record(dense, 1, IndexDiskUsageStructure::kTerm);
+    const IndexDiskUsageRecord* sparse_text =
+            find_record(sparse, 1, IndexDiskUsageStructure::kTerm);
+    const IndexDiskUsageRecord* dense_container =
+            find_record(dense, -1, IndexDiskUsageStructure::kContainer);
+    const IndexDiskUsageRecord* sparse_container =
+            find_record(sparse, -1, IndexDiskUsageStructure::kContainer);
+    ASSERT_NE(dense_text, nullptr);
+    ASSERT_NE(sparse_text, nullptr);
+    ASSERT_NE(dense_container, nullptr);
+    ASSERT_NE(sparse_container, nullptr);
+    EXPECT_LT(sparse_text->stats_bytes, dense_text->stats_bytes);
+    EXPECT_EQ(sparse_container->total_bytes, dense_container->total_bytes);
+}
+
 TEST_F(IndexDiskUsageCollectorTest, CollectSniiPositionDetail) {
     auto schema = create_schema();
     TabletIndex index = text_index(1, true);
@@ -868,9 +917,7 @@ TEST_F(IndexDiskUsageCollectorTest, CollectUsesPersistedV1IndexFileSize) {
 
 TEST_F(IndexDiskUsageCollectorTest, CollectSniiPositionDetailChecksCancellationPerBlock) {
     // Small dictionary blocks make the position scan cross many blocks.
-    const int32_t saved_block_bytes = config::snii_target_dict_block_bytes;
-    config::snii_target_dict_block_bytes = 256;
-    Defer restore_block_bytes {[&] { config::snii_target_dict_block_bytes = saved_block_bytes; }};
+    test::set_config(config::snii_target_dict_block_bytes, 256);
     auto schema = create_schema();
     std::vector<IndexSpec> specs {
             {.index = text_index(1, true), .column_index = 1, .feed = feed_many_text}};

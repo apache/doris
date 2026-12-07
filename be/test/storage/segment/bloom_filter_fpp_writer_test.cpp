@@ -34,6 +34,7 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris::segment_v2 {
@@ -47,14 +48,14 @@ class ScopedBloomFilterFppDebugPoint {
 public:
     explicit ScopedBloomFilterFppDebugPoint(double expected_fpp)
             : _old_enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_params(std::string(kBloomFilterCreateDebugPoint),
                                                  {{"fpp", std::to_string(expected_fpp)}});
     }
 
     ~ScopedBloomFilterFppDebugPoint() {
         DebugPoints::instance()->remove(std::string(kBloomFilterCreateDebugPoint));
-        config::enable_debug_points = _old_enable_debug_points;
+        test::set_config(config::enable_debug_points, _old_enable_debug_points);
     }
 
 private:
@@ -213,7 +214,6 @@ protected:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         DebugPoints::instance()->remove(std::string(kBloomFilterCreateDebugPoint));
         DebugPoints::instance()->clear();
-        config::enable_debug_points = false;
     }
 };
 

@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -61,6 +62,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 class OlapMeta;
@@ -68,7 +70,6 @@ class OlapMeta;
 // This is DeltaWriter unit test which used by streaming load.
 // And also it should take schema change into account after streaming load.
 
-static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* engine_ref = nullptr;
 
 static std::shared_ptr<ReadSchema> create_full_schema(const TabletSchemaSPtr& tablet_schema) {
@@ -83,9 +84,6 @@ static std::shared_ptr<ReadSchema> create_full_schema(const TabletSchemaSPtr& ta
 }
 
 static void set_up() {
-    char buffer[MAX_PATH_LEN];
-    EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-    config::storage_root_path = std::string(buffer) + "/data_test";
     auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
     ASSERT_TRUE(st.ok()) << st;
     st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -98,7 +96,6 @@ static void set_up() {
     auto engine = std::make_unique<StorageEngine>(options);
     engine_ref = engine.get();
     Status s = engine->open();
-    ASSERT_TRUE(s.ok()) << s;
     ASSERT_TRUE(s.ok()) << s;
 
     ExecEnv* exec_env = doris::ExecEnv::GetInstance();
@@ -234,13 +231,18 @@ class TestDeltaWriterClusterKey : public ::testing::Test {
 public:
     TestDeltaWriterClusterKey() {}
     ~TestDeltaWriterClusterKey() {}
-    static void SetUpTestSuite() {
-        config::min_file_descriptor_number = 100;
-        set_up();
-    }
+    static void SetUpTestSuite() { set_up(); }
 
     static void TearDownTestSuite() { tear_down(); }
 };
+
+// The suite's storage engine (set_up()) lives in ./data_test. No file cache is set up here, so it is
+// off: with it on, dropping a tablet looks one up in Rowset::clear_cache().
+DORIS_TEST_SUITE_CONFIG(TestDeltaWriterClusterKey) {
+    config::enable_file_cache = false;
+    config::min_file_descriptor_number = 100;
+    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+}
 
 TEST_F(TestDeltaWriterClusterKey, vec_sequence_col) {
     std::unique_ptr<RuntimeProfile> profile = std::make_unique<RuntimeProfile>("CreateTablet");
