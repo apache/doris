@@ -46,6 +46,11 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
         this.catalogFileIO = catalogFileIO;
     }
 
+    /** Includes SDK REST operations returned by vendor and delegated-session catalogs. */
+    public static boolean isRestTableOperations(TableOperations operations) {
+        return operations instanceof RESTTableOperations;
+    }
+
     @Override
     protected RESTTableOperations newTableOps(RESTClient client, String path,
             Supplier<Map<String, String>> readHeaders, Supplier<Map<String, String>> mutationHeaders,
