@@ -87,12 +87,6 @@ public:
     // tablet) for file_cache_tablet_policy_refresh_interval_s. Only cached tablets are fetched.
     // Never waits for a fetch.
     void report_cached_tablets(const std::vector<int64_t>& tablet_ids);
-    // Fetches due policies, at most `budget` of them, and forgets the policies of tablets that
-    // no cache path reported and nothing refreshed for twice the refresh interval. A fetch that
-    // fails ends the round and puts that tablet off for a while, so that an unavailable meta
-    // service is not asked again and again; a tablet found dropped is put off for the refresh
-    // interval. Run every second by the background refresh.
-    void refresh(size_t budget);
 
     // The background refresh runs while at least one cache is open, so that it never outlives
     // what it fetches for. The fetches are remote calls; they never hold up a cache path.
@@ -147,6 +141,12 @@ private:
     std::vector<int64_t> _take_due(int64_t now, size_t budget);
     // Forgets the policies nobody needs any more. Caller holds _refresh_mutex.
     void _prune(int64_t now);
+    // Fetches due policies, at most `budget` of them, and forgets the policies of tablets that
+    // no cache path reported and nothing refreshed for twice the refresh interval. A fetch that
+    // fails ends the round and puts that tablet off for a while, so that an unavailable meta
+    // service is not asked again and again; a tablet found dropped is put off for the refresh
+    // interval. Run every second by the background refresh.
+    void _refresh(size_t budget);
     void _refresh_loop();
 
     mutable std::shared_mutex _mutex;

@@ -627,7 +627,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_first_start_judges_by_written_deadlines) {
         *policy = {tablet_id == 2 ? 3600 : 0, now};
         return Status::OK();
     });
-    registry->refresh(10);
+    registry->_refresh(10);
     EXPECT_EQ(registry->deadline(1), 0);
     EXPECT_EQ(registry->deadline(2), now + 3600);
     sweep_all(cache, now);

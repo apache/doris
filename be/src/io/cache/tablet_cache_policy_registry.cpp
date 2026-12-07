@@ -337,7 +337,7 @@ void TabletCachePolicyRegistry::_prune(int64_t now) {
     }
 }
 
-void TabletCachePolicyRegistry::refresh(size_t budget) {
+void TabletCachePolicyRegistry::_refresh(size_t budget) {
     std::lock_guard refresh_lock(_refresh_mutex);
     const int64_t now = UnixSeconds();
     const std::vector<int64_t> batch = _take_due(now, budget);
@@ -409,7 +409,7 @@ void TabletCachePolicyRegistry::_refresh_loop() {
                 return;
             }
         }
-        refresh(static_cast<size_t>(config::file_cache_tablet_policy_refresh_batch));
+        _refresh(static_cast<size_t>(config::file_cache_tablet_policy_refresh_batch));
     }
 }
 

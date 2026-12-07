@@ -162,7 +162,7 @@ TEST_F(TabletCachePolicyRegistryTest, refresh_fetches_noted_unknown_tablets) {
     // Looking a tablet up notes it; tablet 2 no longer exists.
     EXPECT_FALSE(_registry.is_protected(1, 0, now));
     EXPECT_FALSE(_registry.is_protected(2, 0, now));
-    _registry.refresh(100);
+    _registry._refresh(100);
 
     EXPECT_EQ(_registry.deadline(1), now + 3600);
     EXPECT_TRUE(_registry.is_protected(1, 0, now));
@@ -173,13 +173,13 @@ TEST_F(TabletCachePolicyRegistryTest, refresh_fetches_noted_unknown_tablets) {
     _fetched.clear();
     EXPECT_FALSE(_registry.is_protected(2, 0, now));
     _registry.report_cached_tablets({2});
-    _registry.refresh(100);
+    _registry._refresh(100);
     EXPECT_TRUE(_fetched.empty());
     EXPECT_GE(_registry._retry_at.at(2), now + config::file_cache_tablet_policy_refresh_interval_s);
 
     _registry._retry_at[2] = now;
     _registry.report_cached_tablets({2});
-    _registry.refresh(100);
+    _registry._refresh(100);
     EXPECT_EQ(_fetched, (std::vector<int64_t> {2}));
 }
 
@@ -194,7 +194,7 @@ TEST_F(TabletCachePolicyRegistryTest, failed_fetch_ends_round_and_backs_off) {
         }
         _registry.note_tablet(id);
     }
-    _registry.refresh(100);
+    _registry._refresh(100);
     auto failed = std::find(_fetched.begin(), _fetched.end(), 1);
     ASSERT_NE(failed, _fetched.end());
     EXPECT_EQ(failed + 1, _fetched.end());
@@ -202,7 +202,7 @@ TEST_F(TabletCachePolicyRegistryTest, failed_fetch_ends_round_and_backs_off) {
 
     // The rest is fetched by the next round; tablet 1 is not, even when noted again.
     _registry.note_tablet(1);
-    _registry.refresh(100);
+    _registry._refresh(100);
     EXPECT_EQ(std::count(_fetched.begin(), _fetched.end(), 1), 1);
     for (int64_t id = 2; id <= 5; ++id) {
         EXPECT_EQ(_registry.deadline(id), 0) << id;
@@ -223,7 +223,7 @@ TEST_F(TabletCachePolicyRegistryTest, report_does_not_wait_for_fetch) {
         return Status::OK();
     });
     _registry.note_tablet(1);
-    std::thread refresher([&] { _registry.refresh(1); });
+    std::thread refresher([&] { _registry._refresh(1); });
     while (!fetching) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -233,7 +233,7 @@ TEST_F(TabletCachePolicyRegistryTest, report_does_not_wait_for_fetch) {
     refresher.join();
     reported.wait();
 
-    _registry.refresh(100);
+    _registry._refresh(100);
     EXPECT_EQ(_registry.deadline(1), 0);
     EXPECT_EQ(_registry.deadline(2), 0);
 }
@@ -258,10 +258,10 @@ TEST_F(TabletCachePolicyRegistryTest, refresh_respects_budget) {
         _remote[id] = TabletCachePolicy {0, 1000};
         _registry.note_tablet(id);
     }
-    _registry.refresh(4);
+    _registry._refresh(4);
     EXPECT_EQ(_fetched.size(), 4);
     EXPECT_EQ(_registry.size(), 4);
-    _registry.refresh(100);
+    _registry._refresh(100);
     EXPECT_EQ(_fetched.size(), 10);
     EXPECT_EQ(_registry.size(), 10);
 }
@@ -276,12 +276,12 @@ TEST_F(TabletCachePolicyRegistryTest, refresh_fetches_reported_due_policies) {
     _registry.upsert(2, {0, now});
 
     // Nothing is fetched for a tablet no cache path holds.
-    _registry.refresh(100);
+    _registry._refresh(100);
     EXPECT_TRUE(_fetched.empty());
 
     // Reported: tablet 1 is due, tablet 2 was just confirmed, tablet 3 is unknown.
     _registry.report_cached_tablets({1, 2, 3});
-    _registry.refresh(100);
+    _registry._refresh(100);
     std::sort(_fetched.begin(), _fetched.end());
     EXPECT_EQ(_fetched, (std::vector<int64_t> {1, 3}));
     EXPECT_EQ(_registry.deadline(1), now + 100);
@@ -296,7 +296,7 @@ TEST_F(TabletCachePolicyRegistryTest, refresh_forgets_unused_policies) {
         entry.refreshed_at_s = 0;
         entry.reported_at_s = 0;
     }
-    _registry.refresh(100);
+    _registry._refresh(100);
     EXPECT_FALSE(_registry.deadline(1).has_value());
     EXPECT_FALSE(_registry.deadline(2).has_value());
 }
@@ -315,7 +315,7 @@ TEST_F(TabletCachePolicyRegistryTest, prune_keeps_policies_between_reports) {
     };
     age(1, 100);
     age(2, 1000);
-    _registry.refresh(0);
+    _registry._refresh(0);
     EXPECT_TRUE(_registry.deadline(1).has_value());
     EXPECT_FALSE(_registry.deadline(2).has_value());
 }
@@ -344,7 +344,7 @@ TEST_F(TabletCachePolicyRegistryTest, prune_keeps_policy_refreshed_meanwhile) {
                 _registry.upsert(1, {100, 1000});
             },
             &guard);
-    _registry.refresh(0);
+    _registry._refresh(0);
     EXPECT_EQ(_registry.deadline(1), 1100);
     EXPECT_FALSE(_registry.deadline(2).has_value());
 }
@@ -357,7 +357,7 @@ TEST_F(TabletCachePolicyRegistryTest, repeated_notes_are_kept_once) {
         _registry.note_tablet(2);
     }
     EXPECT_EQ(_registry._noted.size(), 2);
-    _registry.refresh(100);
+    _registry._refresh(100);
     std::sort(_fetched.begin(), _fetched.end());
     EXPECT_EQ(_fetched, (std::vector<int64_t> {1, 2}));
     EXPECT_EQ(_registry.deadline(1), 0);
