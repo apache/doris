@@ -1862,6 +1862,8 @@ Status CompactionMixin::modify_rowsets() {
             location_map->clear();
         }
 
+        TEST_SYNC_POINT_CALLBACK("CompactionMixin::modify_rowsets:before_mow_update", this);
+
         {
             std::lock_guard<std::mutex> wrlock_(tablet()->get_rowset_update_lock());
             std::lock_guard wrlock(_tablet->get_header_lock());

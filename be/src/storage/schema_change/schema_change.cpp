@@ -38,6 +38,7 @@
 #include "common/logging.h"
 #include "common/signal_handler.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
@@ -1014,6 +1015,7 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
     std::vector<uint32_t> cluster_key_idxes;
 
     DBUG_EXECUTE_IF("SchemaChangeJob::_do_process_alter_tablet.block", DBUG_BLOCK);
+    TEST_SYNC_POINT_CALLBACK("SchemaChangeJob:before_capture_versions", this);
 
     // begin to find deltas to convert from base tablet to new tablet so that
     // obtain base tablet and new tablet's push lock and header write lock to prevent loading data
@@ -1146,6 +1148,7 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
         } while (false);
     }
 
+    TEST_SYNC_POINT_CALLBACK("SchemaChangeJob:after_capture_versions", this);
     do {
         if (!res) {
             break;
@@ -1665,6 +1668,7 @@ Status SchemaChangeJob::_calc_delete_bitmap_for_mow_table(int64_t alter_version)
         std::lock_guard rwlock(_new_tablet->get_rowset_update_lock());
         std::shared_lock rlock(_new_tablet->get_header_lock());
         RETURN_IF_ERROR(Tablet::update_delete_bitmap_without_lock(_new_tablet, rowset_ptr));
+        TEST_SYNC_POINT_RETURN_WITH_VALUE("SchemaChangeJob:after_catchup_rowset", Status::OK(), this);
     }
 
     // step 3
