@@ -455,6 +455,8 @@ Status ScalarColumnWriter::init() {
     PageBuilderOptions opts;
     opts.data_page_size = _opts.data_page_size;
     opts.dict_page_size = _opts.dict_page_size;
+    opts.enable_narrow_dictionary_ids =
+            _encoding_info->encoding() == DICT_ENCODING && config::enable_narrow_dictionary_ids;
     // V3 segments store the dictionary word page (and the dict-overflow fallback plain page)
     // with the V3 binary plain layout; pre-V3 segments keep V1.
     opts.dict_binary_plain_encoding =
