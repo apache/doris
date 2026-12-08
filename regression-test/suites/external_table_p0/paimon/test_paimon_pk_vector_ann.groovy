@@ -671,6 +671,54 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
         // -------------------------------------------------------- inner product
         compareTopN("ann_ip", true, 5)
 
+        // Keep one indexed state pinned while a PK upsert changes the nearest vector on main.
+        // Reusing id=7's exact vector for id=8 makes snapshot mistakes observable without ANN ties.
+        String historicalSnapshot = spark_paimon("""select max(snapshot_id)
+                from paimon.${database}.`ann_l2_single\$snapshots`""")[0][0].toString()
+        String historicalTimestamp = spark_paimon("""select unix_millis(cast(
+                convert_timezone('UTC', current_timezone(), commit_time) as timestamp))
+                from paimon.${database}.`ann_l2_single\$snapshots`
+                where snapshot_id = ${historicalSnapshot}""")[0][0].toString()
+        spark_paimon_multi """
+            CALL paimon.sys.create_tag(table => '${database}.ann_l2_single',
+                tag => 'vector_before_update', snapshot => ${historicalSnapshot});
+            CALL paimon.sys.create_branch('${database}.ann_l2_single',
+                'vector_history', 'vector_before_update');
+            INSERT INTO paimon.${database}.ann_l2_single
+            SELECT CAST(7 AS BIGINT), CAST(0 AS INT), array_repeat(CAST(1000 AS FLOAT), 16)
+            UNION ALL
+            SELECT CAST(8 AS BIGINT), CAST(1 AS INT),
+                   transform(sequence(0, 15),
+                       i -> CAST(((7 * 17 + i * 13) % 521 - 260) AS FLOAT) / 260.0);
+            CALL paimon.sys.compact(table => '${database}.ann_l2_single', compact_strategy => 'full');
+        """
+        sql "REFRESH TABLE ann_l2_single"
+        [["latest", ""], ["version", ", 'version'='${historicalSnapshot}'"],
+         ["timestamp", ", 'timestamp'='${historicalTimestamp}'"],
+         ["tag", ", 'tag'='vector_before_update'"],
+         ["branch", ", 'branch'='vector_history'"]].each { selector ->
+            for (boolean useIndex : [true, false]) {
+                String query = """select id from ${tvf("ann_l2_single", "l2", 1,
+                        ", 'use_index'='${useIndex}'" + selector[1])} order by _distance, id"""
+                "qt_vector_snapshot_${selector[0]}_${useIndex ? 'indexed' : 'exact'}" query
+                String snapshotQueryId = sql("select last_query_id()")[0][0].toString()
+                profileAction.getProfile(snapshotQueryId, ["PaimonRustReader", "Profile Completion State: COMPLETE"])
+            }
+        }
+        qt_updated_exact_source_versions """select count(*), count(distinct id),
+                sum(if(id = 7 and _distance < 1000000, 1, 0)),
+                sum(if(id = 8 and abs(_distance) < 0.001, 1, 0))
+                from ${tvf("ann_l2_single", "l2", rows + 1, ", 'use_index'='false'")}"""
+        // Top-1 alone could hide a stale zero-distance posting behind a tie with id=8.
+        qt_updated_indexed_source_versions """select count(*),
+                sum(if(id = 7, 1, 0)), sum(if(id = 8, 1, 0))
+                from ${tvf("ann_l2_single", "l2", 5, ", 'use_index'='true'")}"""
+        test {
+            sql """select * from full_text_search('table'='${catalogName}.${database}.ann_l2_single',
+                    'column'='tag', 'query'='paimon', 'top_k'='1')"""
+            exception "Paimon supports only vector_search"
+        }
+
         // Rebuild the indexed source after deleting the exact nearest row. Neither FAST
         // nor exact search may resurrect a row removed from the current snapshot.
         spark_paimon_multi """

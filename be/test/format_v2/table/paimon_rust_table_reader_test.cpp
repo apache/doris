@@ -255,6 +255,79 @@ TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): keep one reader's abort/reopen lifecycle together.
+TEST_F(PaimonRustTableReaderTest, FailedOpenAndPartialBatchAbortDoNotContaminateTheNextSplit) {
+    const auto fixture = std::filesystem::path("be/test/exec/test_data/paimon_rust_batch_size");
+    const auto read_file = [](const std::filesystem::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    };
+    auto split = read_file(fixture / "split.bin");
+    const auto placeholder = split.find("__BUCKET__");
+    ASSERT_NE(placeholder, std::string::npos);
+    ASSERT_GE(placeholder, 2);
+    const auto bucket = std::filesystem::canonical(fixture / "bucket-0").string();
+    ASSERT_LT(bucket.size(), 65536);
+    const std::string length = {static_cast<char>(bucket.size() >> 8),
+                                static_cast<char>(bucket.size() & 0xff)};
+    split.replace(placeholder - 2, 2 + std::string("__BUCKET__").size(), length + bucket);
+    std::string encoded;
+    base64_encode(split, &encoded);
+    _scan_params.paimon_table_desc.__set_table_path(std::filesystem::canonical(fixture).string());
+    _scan_params.paimon_table_desc.__set_schema_json(read_file(fixture / "schema/schema-0"));
+
+    PaimonRustTableReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {_projected_column},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = &_scan_params,
+                             .io_ctx = nullptr,
+                             .runtime_state = _runtime_state.get(),
+                             .scanner_profile = nullptr})
+                        .ok());
+    SplitReadOptions options;
+    options.current_range = make_rust_range();
+    options.current_split_format = FileFormat::JNI;
+    options.all_runtime_filters_applied = true;
+    ASSERT_FALSE(reader.prepare_split(options).ok());
+    ASSERT_TRUE(reader.abort_split().ok());
+    options.current_range.table_format_params.paimon_params.__set_paimon_split(encoded);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    // The stream was opened with three rows per batch. Consume only one so abort
+    // must release an imported batch whose unread rows belong to the old split.
+    reader.set_batch_size(1);
+    Block block({ColumnWithTypeAndName(_projected_column.type->create_column(),
+                                       _projected_column.type, "k")});
+    bool eos = false;
+    ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    ASSERT_EQ(block.rows(), 1);
+    ASSERT_FALSE(eos);
+    ASSERT_NE(reader._pending_record_batch, nullptr);
+    ASSERT_EQ(reader._pending_record_batch_offset, 1);
+    ASSERT_TRUE(reader.abort_split().ok());
+    ASSERT_EQ(reader._pending_record_batch, nullptr);
+    ASSERT_EQ(reader._pending_record_batch_offset, 0);
+    ASSERT_TRUE(reader.abort_split().ok());
+
+    reader.set_batch_size(7);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    size_t total = 0;
+    eos = false;
+    while (!eos) {
+        ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+        ASSERT_LE(block.rows(), 7);
+        const auto& keys = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        for (size_t row = 0; row < block.rows(); ++row) {
+            ASSERT_FALSE(keys.is_null_at(row));
+            EXPECT_EQ(keys.get_nested_column().get_int(row), total + row);
+        }
+        total += block.rows();
+    }
+    EXPECT_EQ(total, 65);
+    ASSERT_TRUE(reader.close().ok());
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST_F(PaimonRustTableReaderTest, ValidatesVectorSplit) {
     PaimonRustTableReader reader;
     reader.TEST_set_scan_params(&_scan_params);

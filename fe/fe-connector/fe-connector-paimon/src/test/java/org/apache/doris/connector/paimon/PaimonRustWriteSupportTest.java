@@ -152,6 +152,11 @@ public class PaimonRustWriteSupportTest {
         AppendOnlyFileStoreTable nested = table("file:/tmp/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.ARRAY(DataTypes.INT())));
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(nested, columns, Collections.emptyMap()));
+        // VECTOR uses a fixed-size Arrow list and cannot use the scalar Rust writer contract.
+        AppendOnlyFileStoreTable vector = table("file:/tmp/rust-writer-test",
+                DataTypes.FIELD(0, "id", DataTypes.VECTOR(2, DataTypes.FLOAT()).notNull()));
+        Assertions.assertEquals("column_type:VECTOR",
+                PaimonRustWriteSupport.unsupportedReason(vector, columns, Collections.emptyMap()).orElse("supported"));
         AppendOnlyFileStoreTable nanos = table("file:/tmp/rust-writer-test",
                 DataTypes.FIELD(0, "id", DataTypes.TIMESTAMP(9)));
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(nanos, columns, Collections.emptyMap()));
@@ -208,6 +213,42 @@ public class PaimonRustWriteSupportTest {
         table.options().put("target-file-size", "1 mb");
         Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table,
                 Collections.singletonList("id"), Collections.emptyMap()));
+    }
+
+    @Test
+    public void testGlobalIndexOptionsRequireJniWithoutChangingThePlainTable() {
+        for (String key : Arrays.asList("global-index.enabled", "global-index.search-mode",
+                "global-index.query-in-reader.enabled", "global-index.filter.refine-from-data")) {
+            AppendOnlyFileStoreTable table = table("file:/tmp/rust-index-writer-test",
+                    DataTypes.FIELD(0, "id", DataTypes.INT()));
+            List<String> columns = Collections.singletonList("id");
+            Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            table.options().put(key, key.endsWith("search-mode") ? "full" : "true");
+            Assertions.assertEquals("table_option:" + key,
+                    PaimonRustWriteSupport.unsupportedReason(table, columns, Collections.emptyMap()).orElse("supported"));
+            table.options().remove(key);
+            Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        }
+    }
+
+    @Test
+    public void testTrackingEvolutionAndDeletionVectorFlagsRequireJniOnlyWhenEnabled() {
+        for (String key : Arrays.asList("row-tracking.enabled", "data-evolution.enabled",
+                "deletion-vectors.enabled")) {
+            AppendOnlyFileStoreTable table = table("file:/tmp/rust-tracking-writer-test",
+                    DataTypes.FIELD(0, "id", DataTypes.INT()));
+            List<String> columns = Collections.singletonList("id");
+            for (String enabled : Arrays.asList("true", "TRUE")) {
+                table.options().put(key, enabled);
+                Assertions.assertEquals("table_option:" + key,
+                        PaimonRustWriteSupport.unsupportedReason(table, columns,
+                                Collections.emptyMap()).orElse("supported"));
+            }
+            table.options().put(key, "false");
+            Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()), key);
+            table.options().remove(key);
+            Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()), key);
+        }
     }
 
     @Test

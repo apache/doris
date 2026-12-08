@@ -21,6 +21,42 @@
 all_null	8
 mixed	5
 
+-- !vector_snapshot_latest_indexed --
+8
+
+-- !vector_snapshot_latest_exact --
+8
+
+-- !vector_snapshot_version_indexed --
+7
+
+-- !vector_snapshot_version_exact --
+7
+
+-- !vector_snapshot_timestamp_indexed --
+7
+
+-- !vector_snapshot_timestamp_exact --
+7
+
+-- !vector_snapshot_tag_indexed --
+7
+
+-- !vector_snapshot_tag_exact --
+7
+
+-- !vector_snapshot_branch_indexed --
+7
+
+-- !vector_snapshot_branch_exact --
+7
+
+-- !updated_exact_source_versions --
+512	512	0	1
+
+-- !updated_indexed_source_versions --
+5	0	1
+
 -- !deleted_source --
 0
 
