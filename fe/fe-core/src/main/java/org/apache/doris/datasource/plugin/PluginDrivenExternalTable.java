@@ -46,6 +46,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorFilterConstraint;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
+import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest;
@@ -171,6 +172,32 @@ public class PluginDrivenExternalTable extends ExternalTable {
     /** A synthetic system relation repairs the shared source identity rather than its transient name. */
     protected PluginDrivenExternalTable lookupRepairSource() {
         return this;
+    }
+
+    /**
+     * Runs a connector scan-plan call with the thread-context classloader pinned to the connector
+     * plugin's own loader, restoring it afterward.
+     *
+     * <p>Plugin connectors run isolated under a child-first classloader, while fe-core ships some of
+     * the same third-party libraries (e.g. iceberg) on the parent 'app' loader. Such libraries resolve
+     * helper classes by name through the TCCL — iceberg-aws's {@code HttpClientProperties} loads
+     * {@code ApacheHttpClientConfigurations} via {@code DynMethods}, whose default loader IS the TCCL.
+     * Under the query thread's default ('app') TCCL that reflective load returns the parent copy and
+     * {@link ClassCastException}s against the child-loaded plugin copy. Pinning the TCCL to the
+     * provider's loader keeps every reflective load on the plugin side — the same split-brain guard
+     * {@code IcebergConnector.buildCatalogAuthenticated} applies on the catalog path. Keyed off the
+     * provider's own classloader, so it is connector-agnostic and a no-op for connectors that are not
+     * classloader-isolated. Must wrap the call on the thread that runs it: the streaming split paths
+     * execute on a pool thread that does not inherit the caller's TCCL.
+     */
+    public static <T> T onPluginClassLoader(ConnectorScanPlanProvider provider, Supplier<T> body) {
+        ClassLoader previous = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(provider.getClass().getClassLoader());
+            return body.get();
+        } finally {
+            Thread.currentThread().setContextClassLoader(previous);
+        }
     }
 
     /** Capture before resolving a handle, then retain through every provider read made with that handle. */

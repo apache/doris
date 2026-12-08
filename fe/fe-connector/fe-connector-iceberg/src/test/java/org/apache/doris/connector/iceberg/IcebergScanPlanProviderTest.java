@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorFunctionCall;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorNot;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
@@ -1876,6 +1877,34 @@ public class IcebergScanPlanProviderTest {
                 ConnectorScanRequest.builder(new IcebergTableHandle("db1", "pt"), Collections.emptyList())
                 .build());
         Assertions.assertEquals(2, all.size());
+    }
+
+    @Test
+    public void residualDayOfWeekReadsFilesOutsideTheRequiredPartition() {
+        Schema schema = new Schema(NestedField.required(1, "dt", Types.DateType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("dt").build();
+        Table table = createTable("days", schema, spec);
+        Map<String, Long> rowsByPath = new HashMap<>();
+        AppendFiles append = table.newAppend();
+        for (int day = 1; day <= 3; day++) {
+            String path = "s3://b/db/days/" + day + ".parquet";
+            long rows = day == 1 ? 1 : 1000;
+            rowsByPath.put(path, rows);
+            append.appendFile(DataFiles.builder(spec).withPath(path).withFileSizeInBytes(1024).withRecordCount(rows)
+                    .withPartitionPath("dt=2024-01-0" + day).build());
+        }
+        append.commit();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        ConnectorType integer = ConnectorType.of("INT");
+        ConnectorExpression predicate = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorFunctionCall("dayofweek", integer,
+                        Collections.singletonList(new ConnectorColumnRef("dt", ConnectorType.of("DATE")))),
+                new ConnectorLiteral(integer, 2));
+        List<ConnectorScanRange> planned = provider.planScan(null, scanOf(new IcebergTableHandle("db1", "days"))
+                .filter(Optional.of(predicate)).requiredPartitions(Collections.singletonList("dt=2024-01-01")).build());
+        Assertions.assertEquals(3, planned.size());
+        Assertions.assertEquals(2001, planned.stream().mapToLong(range -> rowsByPath.get(range.getPath().get())).sum());
     }
 
     @Test

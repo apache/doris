@@ -1027,30 +1027,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         return schema.stream().filter(Column::isVisible).collect(Collectors.toList());
     }
 
-    /**
-     * Runs a connector scan-plan call with the thread-context classloader pinned to the connector
-     * plugin's own loader, restoring it afterward.
-     *
-     * <p>Plugin connectors run isolated under a child-first classloader, while fe-core ships some of
-     * the same third-party libraries (e.g. iceberg) on the parent 'app' loader. Such libraries resolve
-     * helper classes by name through the TCCL — iceberg-aws's {@code HttpClientProperties} loads
-     * {@code ApacheHttpClientConfigurations} via {@code DynMethods}, whose default loader IS the TCCL.
-     * Under the query thread's default ('app') TCCL that reflective load returns the parent copy and
-     * {@link ClassCastException}s against the child-loaded plugin copy. Pinning the TCCL to the
-     * provider's loader keeps every reflective load on the plugin side — the same split-brain guard
-     * {@code IcebergConnector.buildCatalogAuthenticated} applies on the catalog path. Keyed off the
-     * provider's own classloader, so it is connector-agnostic and a no-op for connectors that are not
-     * classloader-isolated. Must wrap the call on the thread that runs it: the streaming split paths
-     * execute on a pool thread that does not inherit the caller's TCCL.
-     */
     private static <T> T onPluginClassLoader(ConnectorScanPlanProvider provider, Supplier<T> body) {
-        ClassLoader previous = Thread.currentThread().getContextClassLoader();
-        try {
-            Thread.currentThread().setContextClassLoader(provider.getClass().getClassLoader());
-            return body.get();
-        } finally {
-            Thread.currentThread().setContextClassLoader(previous);
-        }
+        return PluginDrivenExternalTable.onPluginClassLoader(provider, body);
     }
 
     /**

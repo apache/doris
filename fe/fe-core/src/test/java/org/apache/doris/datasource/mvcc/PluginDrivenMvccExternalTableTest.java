@@ -52,6 +52,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
+import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
@@ -91,6 +92,8 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -128,6 +131,60 @@ public class PluginDrivenMvccExternalTableTest {
     private static final long PINNED_SNAPSHOT_ID = 4242L;
     private static final long TS_2024_01_01 = 1_700_000_000_000L;
     private static final long TS_2024_02_02 = 1_800_000_000_000L;
+
+    @Test
+    public void testRangeRowCountsTrackTheConvertedGeneration() {
+        ConnectorMvccPartition first = new ConnectorMvccPartition("p1",
+                Collections.singletonList("2024-01-01"), Collections.singletonList("2024-01-02"), 555, 1);
+        Fixture f = Fixture.rangeView(rangeView(first));
+        Connector connector = ((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector();
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        Mockito.when(connector.getScanPlanProvider(f.pinnedHandle)).thenReturn(provider);
+        PluginDrivenMvccSnapshot before = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        SelectedPartitions selected = new SelectedPartitions(1, before.getNameToPartitionItem(), true);
+        Assertions.assertEquals(OptionalLong.of(1),
+                before.getSelectedPartitionRowCount(selected, Collections.emptySet()));
+
+        ConnectorMvccPartition second = new ConnectorMvccPartition("p1",
+                first.getLowerBound(), first.getUpperBound(), first.getFreshnessValue(), 7);
+        Mockito.when(f.metadata.getMvccPartitionView(f.session, f.pinnedHandle))
+                .thenReturn(Optional.of(rangeView(second)));
+        PluginDrivenMvccSnapshot after = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        Assertions.assertNotSame(before.getNameToPartitionItem(), after.getNameToPartitionItem());
+        Assertions.assertEquals(OptionalLong.of(1),
+                before.getSelectedPartitionRowCount(selected, Collections.emptySet()));
+        Assertions.assertEquals(OptionalLong.of(7),
+                after.getSelectedPartitionRowCount(selected, Collections.emptySet()));
+    }
+
+    @Test
+    public void predicateDrivenRangeProviderDoesNotPromiseFilePruning() throws Exception {
+        ConnectorMvccPartition first = new ConnectorMvccPartition("p1",
+                Collections.singletonList("2024-01-01"), Collections.singletonList("2024-01-02"), 555, 1);
+        Fixture f = Fixture.rangeView(rangeView(first));
+        Connector connector = ((PluginDrivenExternalCatalog) f.table.getCatalog()).getConnector();
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        Mockito.when(connector.getScanPlanProvider(f.pinnedHandle)).thenReturn(provider);
+        Mockito.when(provider.ignorePartitionPruneShortCircuit()).thenAnswer(invocation -> {
+            Assertions.assertSame(provider.getClass().getClassLoader(), Thread.currentThread().getContextClassLoader());
+            return true;
+        });
+        Thread thread = Thread.currentThread();
+        ClassLoader original = thread.getContextClassLoader();
+        PluginDrivenMvccSnapshot pin;
+        try (URLClassLoader caller = new URLClassLoader(new URL[0], original)) {
+            thread.setContextClassLoader(caller);
+            pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(Optional.empty(), Optional.empty());
+            Mockito.verify(provider).ignorePartitionPruneShortCircuit();
+            Assertions.assertSame(caller, thread.getContextClassLoader());
+        } finally {
+            thread.setContextClassLoader(original);
+        }
+        SelectedPartitions empty = new SelectedPartitions(1, Collections.emptyMap(), true);
+        Assertions.assertEquals(OptionalLong.empty(), pin.getSelectedPartitionRowCount(empty, Collections.emptySet()));
+    }
 
     @Test
     public void transformedBinaryPartitionTypesPreserveCounts() {
