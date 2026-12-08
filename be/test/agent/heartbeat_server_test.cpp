@@ -103,28 +103,39 @@ TEST(HeartbeatServerTest, RejectsStaleEpochAfterMasterSelection) {
     address.__set_port(9020);
     master.__set_network_address(address);
     master.__set_token("cluster_secret");
-    master.__set_auth_token("token-a");
+    TInternalToken token_a;
+    token_a.__set_token_id("T1");
+    token_a.__set_token("token-a");
+    TInternalToken token_b;
+    token_b.__set_token_id("T2");
+    token_b.__set_token("token-b");
+    master.__set_tokens({token_a, token_b});
+    master.__set_active_signing_token_id("T2");
+    master.__set_auth_token("token-b");
     master.__set_http_port(8030);
     THeartbeatResult result;
     server.heartbeat(result, master);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    auto stale = master;
 
     // Same-address restart advances the epoch; equal-epoch heartbeats still succeed.
     master.__set_epoch(11);
-    master.__set_auth_token("token-b");
+    master.__set_tokens({token_a});
+    master.__set_active_signing_token_id("T1");
+    master.__set_auth_token("token-a");
     server.heartbeat(result, master);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
     server.heartbeat(result, master);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
 
-    auto stale = master;
-    stale.__set_epoch(10);
-    stale.__set_auth_token("token-a");
+    // The outer heartbeat check must prevent an old snapshot from restoring the evicted T2.
     stale.__set_http_port(8031);
     server.heartbeat(result, stale);
     EXPECT_EQ(TStatusCode::INVALID_ARGUMENT, result.status.status_code);
     EXPECT_EQ(8030, cluster.master_fe_http_port);
-    EXPECT_EQ("token-b", cluster.get_auth_token());
+    EXPECT_EQ("token-a", cluster.get_auth_token());
+    EXPECT_FALSE(cluster.auth_token_manager.check_auth_token("token-b"));
+    EXPECT_FALSE(cluster.auth_token_manager.get_token("T2").has_value());
 
     // A different address still requires a strictly higher epoch.
     address.__set_hostname("master-b");

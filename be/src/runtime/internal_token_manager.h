@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -43,7 +42,6 @@ private:
     std::unordered_map<std::string, std::string> _tokens;
     std::string _curr_auth_token;
     std::string _last_auth_token;
-    int64_t _epoch = -1;
     bool _has_snapshot = false;
 };
 

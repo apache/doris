@@ -26,9 +26,6 @@ namespace doris {
 
 Status InternalTokenManager::update(const TMasterInfo& master_info) {
     std::lock_guard lock(_mutex);
-    if (master_info.epoch < _epoch) {
-        return Status::InvalidArgument("Stale Master epoch for internal tokens");
-    }
     const bool has_tokens = master_info.__isset.tokens;
     const bool has_active = master_info.__isset.active_signing_token_id;
     if (!has_tokens && !has_active) {
@@ -45,7 +42,6 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
                 _curr_auth_token = master_info.auth_token;
             }
         }
-        _epoch = master_info.epoch;
         return Status::OK();
     }
     if (!has_tokens || !has_active || !master_info.__isset.auth_token ||
@@ -76,13 +72,12 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
         active == tokens.end() || active->second != master_info.auth_token) {
         return Status::InvalidArgument("Invalid active internal token");
     }
-    // Within one epoch, install snapshots in processing order. A delayed preparation
+    // Install snapshots in processing order. A delayed preparation
     // heartbeat may restore the previous active token or an evicted token; a later
     // heartbeat carrying the Master's current snapshot repairs that state.
     _tokens = std::move(tokens);
     _curr_auth_token = master_info.auth_token;
     _last_auth_token.clear();
-    _epoch = master_info.epoch;
     _has_snapshot = true;
     return Status::OK();
 }

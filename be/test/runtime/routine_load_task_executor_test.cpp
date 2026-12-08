@@ -84,7 +84,6 @@ TEST_F(RoutineLoadTaskExecutorTest, LegacyTaskUsesHeartbeatToken) {
     config::max_routine_load_thread_pool_size = 1;
     Defer restore_config {[&] { config::max_routine_load_thread_pool_size = original_pool_size; }};
     TMasterInfo heartbeat;
-    heartbeat.__set_epoch(1);
     heartbeat.__set_auth_token("routine-load-token");
     ASSERT_TRUE(_env->cluster_info()->auth_token_manager.update(heartbeat).ok());
     RoutineLoadTaskExecutor executor(_env);
