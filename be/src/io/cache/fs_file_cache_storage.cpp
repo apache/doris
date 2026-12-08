@@ -88,6 +88,13 @@ void remove_directory_if_empty(const std::shared_ptr<LocalFileSystem>& fs, const
         LOG_WARNING("failed to remove cache directory {}", dir).error(st);
     }
 }
+
+// Whether a file named `file_name`, in a key directory with `expiration_time`, is the file blocks
+// at `offset` are written to (<hash>_0/<offset>), as opposed to a tmp file or a file in an old
+// layout (another expiration directory, or a cache type suffix).
+bool is_block_file(uint64_t expiration_time, const std::string& file_name, size_t offset) {
+    return expiration_time == 0 && file_name == std::to_string(offset);
+}
 } // namespace
 
 struct BatchLoadArgs {
@@ -841,9 +848,22 @@ void FSFileCacheStorage::load_cache_info_into_memory_from_fs(BlockFileCache* mgr
             }
             // if the file is tmp, it means it is the old file and it should be removed
             if (!args.is_tmp) {
-                mgr->add_cell(args.hash, args.ctx, args.offset, args.size,
-                              FileBlock::State::DOWNLOADED, cache_lock);
-                return;
+                if (!mgr->_pending_storage_removes.contains(args.hash, args.offset)) {
+                    mgr->add_cell(args.hash, args.ctx, args.offset, args.size,
+                                  FileBlock::State::DOWNLOADED, cache_lock);
+                    return;
+                }
+                // The block at this position was evicted and its removal is still pending, so
+                // the record is not cached again. The removal deletes the block file and the
+                // file under the evicted block's own old-layout name; a file left at the
+                // position under any other old-layout name would stay on disk with no cell to
+                // evict it, so it is removed here. The block file is left to the removal: once
+                // that has run, a new block may already be written to the same path.
+                if (is_block_file(args.ctx.expiration_time,
+                                  std::filesystem::path(args.offset_path).filename().native(),
+                                  args.offset)) {
+                    return;
+                }
             }
             std::error_code ec;
             std::filesystem::remove(args.offset_path, ec);
@@ -1844,10 +1864,9 @@ void FSFileCacheStorage::cleanup_leaked_files(BlockFileCache* mgr, size_t metada
                         // Only the block file itself is at risk: a new block is written to that
                         // one path, so a tmp file or a file in an old layout at the position is
                         // still an orphan to remove.
-                        const bool is_block_file =
-                                expiration == 0 &&
-                                offset_it->path().filename().native() == std::to_string(offset);
-                        if (is_block_file && mgr->_pending_storage_removes.contains(hash, offset)) {
+                        if (is_block_file(static_cast<uint64_t>(expiration),
+                                          offset_it->path().filename().native(), offset) &&
+                            mgr->_pending_storage_removes.contains(hash, offset)) {
                             continue;
                         }
 

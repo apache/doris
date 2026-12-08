@@ -341,6 +341,51 @@ TEST_F(BlockFileCacheTest, evict_io_batch_load_skips_record_pending_removal) {
     EXPECT_EQ(block->range().size(), kBlockSize);
 }
 
+// The startup filesystem loader at a position whose removal is pending, in a file that has
+// another block cached: the evicted block is not cached again and its block file is left to the
+// removal, while a tmp file and a file in an old layout there, which the removal does not delete,
+// are deleted. Positions without a pending removal load as usual.
+TEST_F(BlockFileCacheTest, evict_io_fs_load_cleans_position_pending_removal) {
+    auto base = evict_io_cache_path("fs_load_pending");
+    fs::remove_all(base);
+    fs::create_directories(base);
+    Defer cleanup {[&] { fs::remove_all(base); }};
+
+    auto settings = normal_only_settings(10 * kBlockSize, kBlockSize);
+    settings.index_queue_size = 10 * kBlockSize;
+    settings.index_queue_elements = 10;
+    BlockFileCache cache(base, settings);
+    ASSERT_TRUE(cache.initialize());
+    wait_until_cache_ready(cache);
+
+    auto key = BlockFileCache::hash("evict_io_fs_load_pending");
+    insert_block(cache, key, kBlockSize, kBlockSize);
+    auto key_dir = fs::path(block_path(base, key, 0)).parent_path();
+    auto write_file = [&](const std::string& name) {
+        std::ofstream out(key_dir / name);
+        out << std::string(kBlockSize, 'x');
+    };
+    write_file("0");
+    write_file("0_idx");
+    write_file("0_tmp");
+    write_file(std::to_string(2 * kBlockSize) + "_idx");
+
+    auto* storage = dynamic_cast<FSFileCacheStorage*>(cache._storage.get());
+    ASSERT_NE(storage, nullptr);
+    cache._pending_storage_removes.mark(normal_key(key, 0),
+                                        cache._storage_sync_remove_latency_us.get());
+    storage->load_cache_info_into_memory_from_fs(&cache);
+
+    EXPECT_TRUE(fs::exists(key_dir / "0"));
+    EXPECT_FALSE(fs::exists(key_dir / "0_idx"));
+    EXPECT_FALSE(fs::exists(key_dir / "0_tmp"));
+    EXPECT_TRUE(fs::exists(key_dir / (std::to_string(2 * kBlockSize) + "_idx")));
+    std::lock_guard cache_lock(cache._mutex);
+    EXPECT_FALSE(cache._files[key].contains(0));
+    EXPECT_TRUE(cache._files[key].contains(kBlockSize));
+    EXPECT_TRUE(cache._files[key].contains(2 * kBlockSize));
+}
+
 // A synchronous removal whose position another thread (a replacement block's downloader, or GC)
 // is already removing waits for that owner, so the file is gone when it returns. Driven through
 // remove_if_cached, whose lock scope runs the removal after the cache lock is released.

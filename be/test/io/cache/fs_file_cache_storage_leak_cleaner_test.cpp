@@ -678,6 +678,11 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_file_pending_removal) {
     auto old_layout_path =
             FSFileCacheStorage::get_path_in_local_cache_v2(key_dir, 4, FileCacheType::INDEX);
     create_regular_file(old_layout_path, 'i');
+    // Same file name as the block file, in the old layout's directory of another expiration time.
+    auto old_key_dir = storage.get_path_in_local_cache_v2(hash, 100);
+    fs::create_directories(old_key_dir);
+    auto old_dir_path = FSFileCacheStorage::get_path_in_local_cache_v3(old_key_dir, 4, false);
+    create_regular_file(old_dir_path, 'o');
 
     FileCacheKey key {};
     key.hash = hash;
@@ -691,6 +696,7 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_file_pending_removal) {
     EXPECT_TRUE(fs::exists(evicted_path));
     EXPECT_FALSE(fs::exists(tmp_path));
     EXPECT_FALSE(fs::exists(old_layout_path));
+    EXPECT_FALSE(fs::exists(old_dir_path));
 
     PendingStorageRemoves::Removal removal;
     ASSERT_TRUE(mgr._pending_storage_removes.claim(hash, 4, &removal));
