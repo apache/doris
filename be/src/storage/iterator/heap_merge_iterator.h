@@ -119,8 +119,6 @@ private:
         }
     };
 
-    // The row limit of the next output Block, see the class comment.
-    size_t _output_row_limit() const;
     // Copy `rows` rows of `child`, from its current row on, to the output `columns`.
     static void _copy_rows(MutableColumns* columns, const Child& child, size_t rows);
     // Give the empty output `columns` the rows of `child`'s Block without copying them: they swap
@@ -134,6 +132,8 @@ private:
 
     // From init():
     BlockBatchLimit _batch_limit;
+    // The row limit of every output Block.
+    size_t _output_rows = 0;
     RuntimeState* _runtime_state = nullptr;
     // Where the time of reading the children's Blocks goes (block_fetch_ns).
     OlapReaderStatistics* _stats = nullptr;

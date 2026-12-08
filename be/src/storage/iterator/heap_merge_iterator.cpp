@@ -85,6 +85,14 @@ Status VHeapMergeIterator::init(const StorageReadOptions& opts) {
         _children[index].block = _read_schema->create_read_block();
         RETURN_IF_ERROR(_push_back_to_heap(cast_set<uint32_t>(index)));
     }
+    // The row limit of every output Block, once from the first Block of every child.
+    size_t bytes = 0;
+    size_t rows = 0;
+    for (const Child& child : _children) {
+        bytes += child.block.bytes();
+        rows += child.block.rows();
+    }
+    _output_rows = rows == 0 ? _batch_limit.max_rows() : _batch_limit.row_limit(bytes, rows);
     return Status::OK();
 }
 
@@ -154,20 +162,6 @@ size_t VHeapMergeIterator::_rows_before_next_child(uint32_t child, size_t limit)
     return rows;
 }
 
-size_t VHeapMergeIterator::_output_row_limit() const {
-    if (_batch_limit.preferred_bytes() == 0) [[unlikely]] {
-        return _batch_limit.max_rows();
-    }
-    // A child that is done holds an empty Block.
-    size_t bytes = 0;
-    size_t rows = 0;
-    for (const Child& child : _children) {
-        bytes += child.block.bytes();
-        rows += child.block.rows();
-    }
-    return _batch_limit.row_limit(bytes, rows);
-}
-
 void VHeapMergeIterator::_copy_rows(MutableColumns* columns, const Child& child, size_t rows) {
     for (size_t col_idx = 0; col_idx < columns->size(); ++col_idx) {
         const IColumn& source = *child.block.get_by_position(col_idx).column;
@@ -194,7 +188,7 @@ Status VHeapMergeIterator::next_batch(Block* block) {
     if (_heap.empty()) {
         return Status::EndOfFile("no more rows to merge");
     }
-    const size_t max_rows = _output_row_limit();
+    const size_t max_rows = _output_rows;
     size_t output_rows = 0;
     auto columns_guard = block->mutate_columns_scoped();
     auto& columns = columns_guard.mutable_columns();
