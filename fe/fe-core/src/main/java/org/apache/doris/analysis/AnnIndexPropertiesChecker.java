@@ -30,12 +30,6 @@ public class AnnIndexPropertiesChecker {
     public static final int DEFAULT_IVF_CLUSTER_ROWS = 384;
     public static final int MIN_IVF_CLUSTER_ROWS = 1;
     public static final int MAX_IVF_CLUSTER_ROWS = 1 << 16;
-    // ivf_max_nlist caps the nlist derived from ivf_cluster_rows, bounding k-means and centroid memory
-    // for very large segments. Persisted with ivf_cluster_rows for the same reason.
-    public static final String IVF_MAX_NLIST = "ivf_max_nlist";
-    public static final int DEFAULT_IVF_MAX_NLIST = 1 << 16;
-    public static final int MIN_IVF_MAX_NLIST = 1;
-    public static final int MAX_IVF_MAX_NLIST = 1 << 16;
 
     public static void checkProperties(Map<String, String> properties) {
         String type = null;
@@ -46,7 +40,6 @@ public class AnnIndexPropertiesChecker {
         int numSubQuantizers = 0;
         int nlist = 0;
         int clusterRows = 0;
-        int maxNlist = 0;
         for (String key : properties.keySet()) {
             switch (key) {
                 case "index_type":
@@ -164,19 +157,6 @@ public class AnnIndexPropertiesChecker {
                                 + MIN_IVF_CLUSTER_ROWS + ", " + MAX_IVF_CLUSTER_ROWS + "], got: " + clusterRowsStr);
                     }
                     break;
-                case IVF_MAX_NLIST:
-                    String maxNlistStr = properties.get(key);
-                    try {
-                        maxNlist = Integer.parseInt(maxNlistStr);
-                    } catch (NumberFormatException e) {
-                        throw new AnalysisException(
-                                "ivf_max_nlist of ann index must be a positive integer, got: " + maxNlistStr);
-                    }
-                    if (maxNlist < MIN_IVF_MAX_NLIST || maxNlist > MAX_IVF_MAX_NLIST) {
-                        throw new AnalysisException("ivf_max_nlist of ann index must be in ["
-                                + MIN_IVF_MAX_NLIST + ", " + MAX_IVF_MAX_NLIST + "], got: " + maxNlistStr);
-                    }
-                    break;
                 default:
                     throw new AnalysisException("unknown ann index property: " + key);
             }
@@ -192,17 +172,9 @@ public class AnnIndexPropertiesChecker {
             throw new AnalysisException(
                     "nlist and ivf_cluster_rows of ann index are mutually exclusive, specify only one");
         }
-        if (maxNlist > 0 && !isIvf) {
-            throw new AnalysisException("ivf_max_nlist is only supported for ivf/ivf_on_disk type");
-        }
-        if (isIvf && nlist > 0 && maxNlist > 0) {
-            throw new AnalysisException(
-                    "nlist and ivf_max_nlist of ann index are mutually exclusive, specify only one");
-        }
         if (isIvf && nlist == 0) {
             // properties is the definition's own mutable copy that becomes the catalog Index properties
             properties.putIfAbsent(IVF_CLUSTER_ROWS, String.valueOf(DEFAULT_IVF_CLUSTER_ROWS));
-            properties.putIfAbsent(IVF_MAX_NLIST, String.valueOf(DEFAULT_IVF_MAX_NLIST));
         }
 
         if (type == null) {
