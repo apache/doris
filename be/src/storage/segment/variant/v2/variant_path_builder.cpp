@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -35,6 +36,7 @@
 #include "core/column/column_nothing.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
@@ -53,9 +55,12 @@
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
+#include "core/value/variant/variant_batch_builder.h"
 #include "core/value/vdatetime_value.h"
 #include "exec/common/variant_util.h"
+#include "exprs/function/cast/variant_v2/cast_variant_v2_internal.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
+#include "runtime/runtime_state.h"
 #include "storage/segment/variant/v2/variant_shredder.h"
 #ifdef BE_TEST
 #include "util/debug_points.h"
@@ -467,6 +472,7 @@ bool try_rescale_decimal_value(VariantRef value, const DataTypePtr& target_type,
     return *result >= -max_value && *result <= max_value;
 }
 
+template <bool Declared = false>
 bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     const ValueKind kind = value_kind(value);
     switch (target_type->get_primitive_type()) {
@@ -488,7 +494,8 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     case TYPE_FLOAT:
         return kind == ValueKind::FLOAT;
     case TYPE_DOUBLE:
-        return kind == ValueKind::DOUBLE || kind == ValueKind::FLOAT || kind == ValueKind::INT64;
+        return kind == ValueKind::DOUBLE ||
+               (!Declared && (kind == ValueKind::FLOAT || kind == ValueKind::INT64));
     case TYPE_DECIMAL128I: {
         __int128 converted = 0;
         return try_rescale_decimal_value(value, target_type, &converted);
@@ -496,7 +503,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
     case TYPE_DATEV2:
         return kind == ValueKind::DATE && date_fits_doris_range(value.get_date());
     case TYPE_DATETIMEV2:
-        return kind == ValueKind::TIMESTAMP_NTZ &&
+        return kind == ValueKind::TIMESTAMP_NTZ && (!Declared || target_type->get_scale() == 6) &&
                timestamp_fits_doris_range(value.get_timestamp_ntz_micros());
     case TYPE_TIMESTAMP_NS: {
         if (kind == ValueKind::TIMESTAMP_NTZ_NANOS) {
@@ -508,7 +515,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
                                        TimeStampNsValue::NANOS_PER_MICROSECOND, &nanos);
     }
     case TYPE_TIMESTAMPTZ:
-        return kind == ValueKind::TIMESTAMP_TZ &&
+        return kind == ValueKind::TIMESTAMP_TZ && (!Declared || target_type->get_scale() == 6) &&
                timestamp_fits_doris_range(value.get_timestamp_micros());
     case TYPE_STRING:
         return kind == ValueKind::STRING;
@@ -525,7 +532,7 @@ bool value_is_representable(VariantRef value, const DataTypePtr& target_type) {
         const uint32_t count = value.num_elements();
         for (uint32_t index = 0; index < count; ++index) {
             const VariantRef element = value.array_at(index);
-            if (!element.is_null() && !value_is_representable(element, element_type)) {
+            if (!element.is_null() && !value_is_representable<Declared>(element, element_type)) {
                 return false;
             }
         }
@@ -1045,6 +1052,172 @@ bool cast_introduced_null(const IColumn& source, const IColumn& target) {
     return false;
 }
 
+namespace variant_cast = CastWrapper::variant_v2_internal;
+
+bool missing_cast_kernel(const Status& status, const DataTypePtr& target) {
+    // The generic CAST fallback in cast_base.h uses RUNTIME_ERROR, as do real execution
+    // failures. Recognize the fallback's diagnostic for this target on the write path.
+    return status.is<ErrorCode::RUNTIME_ERROR>() &&
+           status.msg().starts_with("not support  NonStrictMode: from ") &&
+           status.msg().ends_with(fmt::format(" cast to {} ", target->get_name()));
+}
+
+Status cast_declared_scalar(RuntimeState* state, std::span<const VariantRef> values,
+                            const DataTypePtr& target, ColumnPtr* output) {
+    auto status = variant_cast::cast_variant_refs_to_scalar(state, values, target, {}, output);
+    if (!missing_cast_kernel(status, target)) {
+        return status;
+    }
+
+    // Retry by physical type after a missing kernel so other groups can still be converted.
+    struct Group {
+        DorisVector<VariantRef> values;
+        DorisVector<size_t> rows;
+    };
+    std::map<std::pair<VariantBasicType, VariantPrimitiveId>, Group> groups;
+    for (size_t row = 0; row < values.size(); ++row) {
+        const auto basic_type = values[row].basic_type();
+        const auto primitive = basic_type == VariantBasicType::PRIMITIVE
+                                       ? values[row].primitive_id()
+                                       : VariantPrimitiveId::NULL_VALUE;
+        auto& group = groups[{basic_type, primitive}];
+        group.values.push_back(values[row]);
+        group.rows.push_back(row);
+    }
+
+    auto result = make_nullable(target)->create_column();
+    result->reserve(values.size());
+    IColumn::Permutation permutation(values.size());
+    for (const auto& [key, group] : groups) {
+        const size_t offset = result->size();
+        ColumnPtr converted;
+        status = variant_cast::cast_variant_refs_to_scalar(state, group.values, target, {},
+                                                           &converted);
+        if (missing_cast_kernel(status, target)) {
+            result->insert_many_defaults(group.values.size());
+        } else {
+            RETURN_IF_ERROR(status);
+            result->insert_range_from(*converted, 0, group.values.size());
+        }
+        for (size_t index = 0; index < group.rows.size(); ++index) {
+            permutation[group.rows[index]] = offset + index;
+        }
+    }
+    *output = result->permute(permutation, values.size());
+    return Status::OK();
+}
+
+bool declared_array_dimensions_match(VariantRef value, const DataTypePtr& target) {
+    if (value.is_null()) {
+        return true;
+    }
+    const auto* array = typeid_cast<const DataTypeArray*>(target.get());
+    if (array == nullptr) {
+        return target->get_primitive_type() == TYPE_VARIANT ||
+               value.basic_type() != VariantBasicType::ARRAY;
+    }
+    if (value.basic_type() != VariantBasicType::ARRAY) {
+        return false;
+    }
+    const auto& element_type = array_element_type(*array);
+    const auto elements = value.num_elements();
+    for (uint32_t index = 0; index < elements; ++index) {
+        if (!declared_array_dimensions_match(value.array_at(index), element_type)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Status cast_declared_values(RuntimeState* state, std::span<const VariantRef> values,
+                            const DataTypePtr& type, bool array_element, ColumnPtr* output);
+
+Status cast_declared_array(RuntimeState* state, std::span<const VariantRef> values,
+                           const DataTypePtr& type, bool root, ColumnPtr* output) {
+    const auto& element_type = array_element_type(assert_cast<const DataTypeArray&>(*type));
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->reserve(values.size());
+    auto nulls = ColumnUInt8::create(values.size(), 0);
+    DorisVector<VariantRef> elements;
+    DorisVector<VariantRef> strings;
+    DorisVector<size_t> string_rows;
+    for (size_t row = 0; row < values.size(); ++row) {
+        const auto value = values[row];
+        if (value.basic_type() == VariantBasicType::ARRAY &&
+            (!root || declared_array_dimensions_match(value, type))) {
+            const auto count = value.num_elements();
+            for (uint32_t index = 0; index < count; ++index) {
+                elements.push_back(value.array_at(index));
+            }
+        } else {
+            nulls->get_data()[row] = 1;
+            const auto physical = scalar_physical(value);
+            if (root && (physical.kind == ScalarPhysicalKind::SHORT_STRING ||
+                         physical.primitive_id == VariantPrimitiveId::STRING)) {
+                strings.push_back(value);
+                string_rows.push_back(row);
+            }
+        }
+        offsets->get_data().push_back(elements.size());
+    }
+
+    ColumnPtr converted;
+    RETURN_IF_ERROR(cast_declared_values(state, elements, element_type, true, &converted));
+    auto array = ColumnArray::create(IColumn::mutate(std::move(converted)), std::move(offsets));
+    auto native = ColumnNullable::create(std::move(array), std::move(nulls));
+    if (strings.empty()) {
+        *output = std::move(native);
+        return Status::OK();
+    }
+
+    ColumnPtr parsed;
+    RETURN_IF_ERROR(cast_declared_scalar(state, strings, type, &parsed));
+    auto result = make_nullable(type)->create_column();
+    result->reserve(values.size());
+    size_t string_index = 0;
+    for (size_t row = 0; row < values.size(); ++row) {
+        if (string_index < string_rows.size() && string_rows[string_index] == row) {
+            result->insert_from(*parsed, string_index++);
+        } else {
+            result->insert_from(*native, row);
+        }
+    }
+    *output = std::move(result);
+    return Status::OK();
+}
+
+Status cast_declared_values(RuntimeState* state, std::span<const VariantRef> values,
+                            const DataTypePtr& type, bool array_element, ColumnPtr* output) {
+    const auto primitive = type->get_primitive_type();
+    if (primitive == TYPE_ARRAY) {
+        return cast_declared_array(state, values, type, !array_element, output);
+    }
+    if (primitive == TYPE_STRING ||
+        (array_element && (primitive == TYPE_CHAR || primitive == TYPE_VARCHAR))) {
+        return variant_cast::cast_variant_refs_to_string(state, values, {}, output);
+    }
+    if (array_element && !variant_cast::is_supported_scalar_target(type)) {
+        if (primitive == TYPE_JSONB) {
+            return variant_cast::cast_variant_refs_to_jsonb(state, values, {}, output);
+        }
+        if (primitive == TYPE_VARIANT) {
+            VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
+            for (const auto value : values) {
+                auto row = builder.begin_row();
+                row.add_value(value);
+                row.finish();
+            }
+            auto column = ColumnVariantV2::create();
+            column->insert_encoded_batch(builder.finish_batch());
+            *output = make_nullable(std::move(column));
+            return Status::OK();
+        }
+        *output = variant_cast::make_all_null_column(type, values.size());
+        return Status::OK();
+    }
+    return cast_declared_scalar(state, values, type, output);
+}
+
 } // namespace
 
 DataTypePtr variant_path_least_common_type(const DataTypePtr& left, const DataTypePtr& right) {
@@ -1089,6 +1262,13 @@ struct VariantPathBuilder::Impl {
         column = nullable_type->create_column();
         binary_serde.reset();
         return Status::OK();
+    }
+
+    void append_direct(VariantRef value, uint32_t row) {
+        auto& nullable = assert_cast<ColumnNullable&>(*column);
+        append_value(value, type, &nullable.get_nested_column());
+        nullable.get_null_map_data().push_back(0);
+        rowids.push_back(row);
     }
 
     Status cast_to_type(const DataTypePtr& target, ColumnPtr* promoted) const {
@@ -1174,6 +1354,12 @@ struct VariantPathBuilder::Impl {
     MutableColumnPtr column;
     DorisVector<uint32_t> rowids;
     size_t logical_rows = 0;
+    struct PendingValue {
+        VariantRef value;
+        uint32_t row;
+        bool direct;
+    };
+    std::unique_ptr<DorisVector<PendingValue>> declared;
 #ifdef BE_TEST
     size_t promotions = 0;
 #endif
@@ -1189,7 +1375,7 @@ VariantPathBuilder::VariantPathBuilder(VariantPathBuilder&&) noexcept = default;
 VariantPathBuilder& VariantPathBuilder::operator=(VariantPathBuilder&&) noexcept = default;
 
 Status VariantPathBuilder::append(VariantRef value, size_t row,
-                                  const InferredPromotion& on_promotion) {
+                                  const InferredPromotion& on_promotion, bool* queued) {
     try {
         const ScalarPhysical physical = scalar_physical(value);
         if (physical.kind == ScalarPhysicalKind::NULL_VALUE) {
@@ -1203,6 +1389,26 @@ Status VariantPathBuilder::append(VariantRef value, size_t row,
         if (row > std::numeric_limits<uint32_t>::max()) {
             return Status::InvalidArgument("Variant path builder {} row {} exceeds uint32 limit",
                                            _impl->path.get_path(), row);
+        }
+        if (_impl->declared) {
+            auto& pending = *_impl->declared;
+            const bool direct = value_is_representable<true>(value, _impl->type);
+            _impl->logical_rows = row + 1;
+            const auto rowid = static_cast<uint32_t>(row);
+            if (pending.empty() && direct) {
+                _impl->append_direct(value, rowid);
+                return Status::OK();
+            }
+            const bool first = pending.empty();
+            pending.push_back({value, rowid, direct});
+            constexpr size_t max_pending_values = 4096;
+            if (pending.size() == max_pending_values) {
+                return flush_declared();
+            }
+            if (queued != nullptr && first) {
+                *queued = true;
+            }
+            return Status::OK();
         }
         _impl->logical_rows = row;
 
@@ -1270,6 +1476,58 @@ Status VariantPathBuilder::complete_rows(size_t rows) {
     return Status::OK();
 }
 
+Status VariantPathBuilder::flush_declared() {
+    auto& path = *_impl;
+    if (!path.declared || path.declared->empty()) {
+        return Status::OK();
+    }
+    auto pending = std::exchange(*path.declared, {});
+    try {
+        DorisVector<VariantRef> needs_cast;
+        for (const auto& entry : pending) {
+            if (!entry.direct) {
+                needs_cast.push_back(entry.value);
+            }
+        }
+        ColumnPtr converted;
+        RuntimeState state;
+        RETURN_IF_ERROR(cast_declared_values(&state, needs_cast, path.type, false, &converted));
+        DORIS_CHECK_EQ(converted->size(), needs_cast.size());
+        const auto& nullable = assert_cast<const ColumnNullable&>(*converted);
+        size_t converted_row = 0;
+        for (const auto& entry : pending) {
+            if (entry.direct) {
+                path.append_direct(entry.value, entry.row);
+                continue;
+            }
+            if (!nullable.is_null_at(converted_row)) {
+                path.column->insert_from(nullable, converted_row);
+                path.rowids.push_back(entry.row);
+            }
+            ++converted_row;
+        }
+        return Status::OK();
+    } catch (const Exception& exception) {
+        return exception.to_status();
+    }
+}
+
+void VariantPathBuilder::discard_declared() {
+    if (_impl->declared) {
+        *_impl->declared = {};
+    }
+}
+
+Status VariantPathBuilder::bind_declared_type(const DataTypePtr& storage_type) {
+    DORIS_CHECK(!_impl->column);
+    _impl->declared = std::make_unique<DorisVector<Impl::PendingValue>>();
+    return _impl->initialize(storage_type);
+}
+
+bool VariantPathBuilder::is_declared() const {
+    return _impl->declared != nullptr;
+}
+
 Status VariantPathBuilder::convert_to(const DataTypePtr& storage_type, bool filter_cast_nulls) {
     if (!_impl->column) {
         return _impl->initialize(storage_type);
@@ -1331,7 +1589,10 @@ size_t VariantPathBuilder::stable_scalar_append_count() const {
 size_t VariantPathBuilder::byte_size() const {
     return sizeof(Impl) + path_allocated_bytes(_impl->path) +
            _impl->rowids.capacity() * sizeof(uint32_t) +
-           (_impl->column ? _impl->column->allocated_bytes() : 0);
+           (_impl->column ? _impl->column->allocated_bytes() : 0) +
+           (_impl->declared ? sizeof(*_impl->declared) +
+                                      _impl->declared->capacity() * sizeof(Impl::PendingValue)
+                            : 0);
 }
 
 #ifdef BE_TEST

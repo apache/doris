@@ -67,8 +67,15 @@ public:
     VariantPathBuilder(const VariantPathBuilder&) = delete;
     VariantPathBuilder& operator=(const VariantPathBuilder&) = delete;
 
-    Status append(VariantRef value, size_t row, const InferredPromotion& on_promotion = {});
+    // Declared paths may borrow a value until flush_declared() in the same input batch.
+    // queued is set when a path first needs flushing.
+    Status append(VariantRef value, size_t row, const InferredPromotion& on_promotion = {},
+                  bool* queued = nullptr);
+    Status flush_declared();
+    void discard_declared();
     Status complete_rows(size_t rows);
+    Status bind_declared_type(const DataTypePtr& storage_type);
+    bool is_declared() const;
     // Inferred conversions preserve values through JSONB fallback; explicit storage coercion
     // retains the default cast-null filtering.
     Status convert_to(const DataTypePtr& storage_type, bool filter_cast_nulls = true);
