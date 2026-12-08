@@ -12373,8 +12373,9 @@ TEST_F(NewOrcReaderTest, ReadProjectedNestedStructChildFromHiveOrcFixture) {
     ASSERT_TRUE(std::filesystem::exists(archive)) << archive;
     const auto extract_dir = _test_dir / "orc_nested_types";
     std::filesystem::create_directories(extract_dir);
+    // Restoring archived ownership requires CAP_CHOWN, which isolated test containers lack.
     const std::string extract_cmd =
-            "tar -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
+            "tar --no-same-owner -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
     ASSERT_EQ(std::system(extract_cmd.c_str()), 0);
     const auto file_path =
             extract_dir /
@@ -12436,8 +12437,9 @@ TEST_F(NewOrcReaderTest, ReadLazyProjectedNestedStructChildFromHiveOrcFixture) {
     ASSERT_TRUE(std::filesystem::exists(archive)) << archive;
     const auto extract_dir = _test_dir / "lazy_orc_nested_types";
     std::filesystem::create_directories(extract_dir);
+    // Restoring archived ownership requires CAP_CHOWN, which isolated test containers lack.
     const std::string extract_cmd =
-            "tar -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
+            "tar --no-same-owner -xzf '" + archive.string() + "' -C '" + extract_dir.string() + "'";
     ASSERT_EQ(std::system(extract_cmd.c_str()), 0);
     const auto file_path =
             extract_dir /
