@@ -2593,7 +2593,8 @@ public class StmtExecutor {
             return stmt;
         }
         try {
-            return NeedAuditEncryption.maskSql(stmt, true);
+            long sqlMode = statementContext.getParsedSqlMode(SqlModeHelper.getEffectiveSqlMode());
+            return SqlModeHelper.withSqlMode(sqlMode, () -> NeedAuditEncryption.maskSql(stmt, true));
         } catch (Exception e) {
             // Logging must not leak plaintext or change command behavior when masking fails.
             LOG.warn("failed to mask statement for FE logging ({})", e.getClass().getSimpleName());

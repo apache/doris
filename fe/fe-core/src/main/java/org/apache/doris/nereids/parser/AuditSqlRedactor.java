@@ -25,20 +25,27 @@ import org.apache.doris.nereids.DorisParserBaseVisitor;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
 
-import com.google.common.collect.ImmutableMap;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.Token;
 
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 
-/** Collects credential ranges from command syntax, including property lists nested inside other clauses. */
+/** Collects credential ranges from SQL syntax, including property lists nested inside other clauses. */
 public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
+    private static final Pattern CREDENTIAL_CLAUSE = Pattern.compile(
+            "PROPERTY|IDENTIFIED|PASSWORD|ENCRYPTKEY|LOCATION|PLUGIN|OUTFILE",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+
     private final TreeMap<Pair<Integer, Integer>, String> replacements = new TreeMap<>(new Pair.PairComparator<>());
+    private final boolean normalizeProperties;
     private boolean hasCredentials;
 
-    private AuditSqlRedactor() {
+    private AuditSqlRedactor(boolean normalizeProperties) {
+        this.normalizeProperties = normalizeProperties;
     }
 
     /** SQL safe for the audit event, with the credential flag used to suppress unsafe error details. */
@@ -47,41 +54,119 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
 
     /** Collect credential ranges from the parsed statement and apply them to the original SQL. */
     public static RedactedCommand redactCommand(String sql, boolean normalizeProperties) {
+        return redact(sql, normalizeProperties, false);
+    }
+
+    /** Mask a packet that can contain multiple statements. */
+    public static RedactedCommand redactStatements(String sql, boolean normalizeProperties) {
+        return redact(sql, normalizeProperties, true);
+    }
+
+    /** Fast precheck for already parsed SQL. Unknown or invalid SQL must go through the parser. */
+    public static boolean mayContainCredentials(String sql) {
+        // propertyItem requires an equals sign and is enclosed in parentheses, except for SET PROPERTY.
+        // The remaining credential forms require one of the keywords above (PASSWORD also covers LDAP_ADMIN_PASSWORD).
+        return sql != null && ((sql.indexOf('=') >= 0 && sql.indexOf('(') >= 0)
+                || CREDENTIAL_CLAUSE.matcher(sql).find());
+    }
+
+    private static RedactedCommand redact(String sql, boolean normalizeProperties, boolean multiStatement) {
         if (sql == null || sql.isEmpty()) {
             return new RedactedCommand(sql, false);
         }
-        AuditSqlRedactor redactor = new AuditSqlRedactor();
-        ParserRuleContext tree = NereidsParser.toAst(sql, DorisParser::singleStatement);
-        if (normalizeProperties) {
-            // Keep existing audit formatting when the command has a property-list renderer.
-            try {
-                new LogicalPlanBuilderForEncryption(ImmutableMap.of(), redactor.replacements).visit(tree);
-            } catch (RuntimeException e) {
-                // A syntax walk also works for commands that cannot be rebuilt in the audit context.
-                redactor.replacements.clear();
-            }
-        }
+        AuditSqlRedactor redactor = new AuditSqlRedactor(normalizeProperties);
+        ParserRuleContext tree = NereidsParser.toAst(sql,
+                multiStatement ? DorisParser::multiStatements : DorisParser::singleStatement);
         redactor.visit(tree);
-        return new RedactedCommand(BaseViewInfo.rewriteSql(redactor.replacements, sql), redactor.hasCredentials);
+        String rendered = redactor.replacements.isEmpty() ? sql : BaseViewInfo.rewriteSql(redactor.replacements, sql);
+        return new RedactedCommand(rendered, redactor.hasCredentials);
+    }
+
+    @Override
+    public Void visitPropertyItemList(DorisParser.PropertyItemListContext ctx) {
+        if (!normalizeProperties || !usesNormalizedPropertyList(ctx)
+                || ctx.properties.stream().anyMatch(AuditSqlRedactor::hasPropertyPlaceholder)) {
+            return visitChildren(ctx);
+        }
+
+        // Render established audit property lists directly from syntax. Consuming the whole list here
+        // also prevents overlapping per-value replacements and avoids rebuilding an execution plan.
+        Map<String, String> properties = new LinkedHashMap<>();
+        for (DorisParser.PropertyItemContext item : ctx.properties) {
+            String key = LogicalPlanBuilder.decodePropertyKey(item.key);
+            String value = LogicalPlanBuilder.decodePropertyValue(item.value);
+            String masked = maskProperty(key, value);
+            properties.put(key, masked == null ? value : masked);
+            hasCredentials |= masked != null;
+        }
+        String rendered = new DatasourcePrintableMap<>(properties, "=", true, false).toString();
+        replace(ctx.start, ctx.stop, rendered);
+        return null;
+    }
+
+    private static boolean usesNormalizedPropertyList(DorisParser.PropertyItemListContext ctx) {
+        ParserRuleContext parent = ctx.getParent();
+        if (parent instanceof DorisParser.PropertyClauseContext) {
+            parent = parent.getParent();
+            return parent instanceof DorisParser.OutFileClauseContext
+                    || parent instanceof DorisParser.CreateCatalogContext
+                    || parent instanceof DorisParser.StorageBackendContext
+                    || parent instanceof DorisParser.AlterRepositoryContext
+                    || parent instanceof DorisParser.CreateTableContext
+                    || parent instanceof DorisParser.CreateStorageVaultContext
+                    || parent instanceof DorisParser.AlterStorageVaultContext
+                    || parent instanceof DorisParser.CreateAuthenticationIntegrationContext
+                    || parent instanceof DorisParser.AlterAuthenticationIntegrationPropertiesContext
+                    || parent instanceof DorisParser.CreateResourceContext
+                    || parent instanceof DorisParser.AlterResourceContext;
+        }
+        return parent instanceof DorisParser.WithRemoteStorageSystemContext
+                || parent instanceof DorisParser.AlterCatalogPropertiesContext
+                || parent instanceof DorisParser.TableValuedFunctionContext
+                || (parent instanceof DorisParser.JobFromToClauseContext
+                        && ((DorisParser.JobFromToClauseContext) parent).sourceProperties == ctx);
     }
 
     @Override
     public Void visitPropertyItem(DorisParser.PropertyItemContext ctx) {
-        if (ctx.key.constant() instanceof DorisParser.PlaceholderContext
-                || ctx.value.constant() instanceof DorisParser.PlaceholderContext) {
+        if (hasPropertyPlaceholder(ctx)) {
             // The template alone cannot determine whether a bound property contains a credential.
-            replace(ctx.value.start, ctx.value.stop, DatasourcePrintableMap.PASSWORD_MASK);
+            maskPropertyValue(ctx, DatasourcePrintableMap.PASSWORD_MASK);
             return null;
         }
         String key = LogicalPlanBuilder.decodePropertyKey(ctx.key);
         String value = LogicalPlanBuilder.decodePropertyValue(ctx.value);
-        boolean sensitive = isAdditionalCredentialProperty(key) || DatasourcePrintableMap.HIDDEN_KEY.contains(key);
-        String masked = sensitive ? DatasourcePrintableMap.PASSWORD_MASK
-                : DatasourcePrintableMap.redactProperty(key, value);
-        if (sensitive || !masked.equals(value)) {
-            replace(ctx.value.start, ctx.value.stop, masked);
+        String masked = maskProperty(key, value);
+        if (masked != null) {
+            maskPropertyValue(ctx, masked);
         }
         return null;
+    }
+
+    private static boolean hasPropertyPlaceholder(DorisParser.PropertyItemContext ctx) {
+        return ctx.key.constant() instanceof DorisParser.PlaceholderContext
+                || ctx.value.constant() instanceof DorisParser.PlaceholderContext;
+    }
+
+    private static String maskProperty(String key, String value) {
+        if (isAdditionalCredentialProperty(key) || DatasourcePrintableMap.HIDDEN_KEY.contains(key)) {
+            return DatasourcePrintableMap.PASSWORD_MASK;
+        }
+        String masked = DatasourcePrintableMap.redactProperty(key, value);
+        if (!masked.equals(value)) {
+            return masked;
+        }
+        return DatasourcePrintableMap.PASSWORD_MASK.equals(value) && DatasourcePrintableMap.isSensitiveKey(key)
+                ? masked : null;
+    }
+
+    private void maskPropertyValue(DorisParser.PropertyItemContext ctx, String masked) {
+        String literal = SqlLiteralUtils.quoteStringLiteral(masked);
+        if (DatasourcePrintableMap.PASSWORD_MASK.equals(masked) && ctx.value.start.getText().startsWith("'")) {
+            literal = "'*XXX'";
+        }
+        hasCredentials = true;
+        replace(ctx.value.start, ctx.value.stop, literal);
     }
 
     static boolean isAdditionalCredentialProperty(String key) {
@@ -95,26 +180,28 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
     @Override
     public Void visitGrantUserIdentify(DorisParser.GrantUserIdentifyContext ctx) {
         if (ctx.pwd != null) {
-            mask(ctx.pwd);
+            maskPassword(ctx.pwd);
         }
         return null;
     }
 
     @Override
     public Void visitSetPassword(DorisParser.SetPasswordContext ctx) {
-        mask(ctx.pwd);
+        maskPassword(ctx.pwd);
         return null;
     }
 
     @Override
     public Void visitSetLdapAdminPassword(DorisParser.SetLdapAdminPasswordContext ctx) {
-        mask(ctx.pwd);
+        maskPassword(ctx.pwd);
         return null;
     }
 
     @Override
     public Void visitCreateEncryptkey(DorisParser.CreateEncryptkeyContext ctx) {
-        mask(ctx.STRING_LITERAL().getSymbol());
+        Token token = ctx.STRING_LITERAL().getSymbol();
+        hasCredentials = true;
+        replace(token, token, SqlLiteralUtils.quoteStringLiteral(DatasourcePrintableMap.PASSWORD_MASK));
         return null;
     }
 
@@ -130,25 +217,31 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
         return visitChildren(ctx);
     }
 
+    @Override
+    public Void visitOutFileClause(DorisParser.OutFileClauseContext ctx) {
+        if (ctx.filePath instanceof DorisParser.StringLiteralContext) {
+            DorisParser.StringLiteralContext path = (DorisParser.StringLiteralContext) ctx.filePath;
+            redactLocation(path.STRING_LITERAL().getSymbol());
+        }
+        return visitChildren(ctx);
+    }
+
     private void redactLocation(Token location) {
         String value = decode(location.getText());
         String masked = DatasourcePrintableMap.redactProperty("location", value);
         if (!value.equals(masked)) {
-            replace(location, location, masked);
+            hasCredentials = true;
+            replace(location, location, SqlLiteralUtils.quoteStringLiteral(masked));
         }
     }
 
     private void replace(Token first, Token last, String value) {
-        hasCredentials = true;
-        Pair<Integer, Integer> range = Pair.of(first.getStartIndex(), last.getStopIndex());
-        Map.Entry<Pair<Integer, Integer>, String> enclosing = replacements.ceilingEntry(range);
-        if (enclosing == null || enclosing.getKey().first > range.first) {
-            replacements.put(range, SqlLiteralUtils.quoteStringLiteral(value));
-        }
+        replacements.put(Pair.of(first.getStartIndex(), last.getStopIndex()), value);
     }
 
-    private void mask(Token token) {
-        replace(token, token, DatasourcePrintableMap.PASSWORD_MASK);
+    private void maskPassword(Token token) {
+        hasCredentials = true;
+        replace(token, token, "'*XXX'");
     }
 
     private static String decode(String token) {

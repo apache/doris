@@ -27,6 +27,7 @@ import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.plugin.audit.AuditLoader;
 import org.apache.doris.plugin.audit.AuditLogBuilder;
@@ -143,6 +144,10 @@ public class AuditLogHelperTest {
     })
     public void testCommandCredentialsMaskedInBothAuditSinks(String template) {
         assertCredentialMaskedInBothSinks(template);
+        String sql = template.replace("<credential>", PLACEHOLDER);
+        String feLogSql = NeedAuditEncryption.maskSql(sql, true);
+        Assertions.assertFalse(feLogSql.contains(PLACEHOLDER));
+        Assertions.assertTrue(feLogSql.contains("*XXX"));
     }
 
     @Test
@@ -161,6 +166,43 @@ public class AuditLogHelperTest {
         String sql = "CREATE ROLE audit_role COMMENT 'public note'";
         AuditEvent event = successfulCommandEvent(sql);
         Assertions.assertEquals(sql, event.stmt);
+    }
+
+    @Test
+    public void testNonPreparedAuditUsesOriginalLexerMode() {
+        String sql = "SET sql_mode = 'NO_BACKSLASH_ESCAPES', @note = concat('a\\'b')";
+        LogicalPlanAdapter statement = SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT,
+                () -> (LogicalPlanAdapter) new NereidsParser().parseSQL(sql).get(0));
+        ConnectContext ctx = createMockContext(false, false);
+        ctx.getState().setOk();
+
+        SqlModeHelper.withSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, () -> {
+            Assertions.assertEquals(sql, captureAuditEvent(ctx, sql, statement).stmt);
+            Assertions.assertEquals(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, SqlModeHelper.getEffectiveSqlMode());
+            return null;
+        });
+    }
+
+    @Test
+    public void testAuditPreservesUnplannedMultiStatementTextAndError() {
+        String sql = "SET @note = 'public; note'; SHOW DATABASES";
+        ConnectContext ctx = createMockContext(false, false);
+        ctx.getState().setError("ordinary diagnostic");
+
+        AuditEvent event = captureAuditEvent(ctx, sql, null);
+        Assertions.assertEquals(sql, event.stmt);
+        Assertions.assertEquals("ordinary diagnostic", event.errorMessage);
+    }
+
+    @Test
+    public void testNonCommandAuditSuppressesErrorDetailsForCredentialProperties() {
+        String sql = "SELECT * FROM S3('s3.access_key' = '*XXX')";
+        LogicalPlanAdapter statement = (LogicalPlanAdapter) new NereidsParser().parseSQL(sql).get(0);
+        ConnectContext ctx = createMockContext(true, false);
+        ctx.getState().setError("source unavailable");
+
+        AuditEvent event = captureAuditEvent(ctx, sql, statement);
+        Assertions.assertEquals("Statement failed (credential details redacted)", event.errorMessage);
     }
 
     @Test

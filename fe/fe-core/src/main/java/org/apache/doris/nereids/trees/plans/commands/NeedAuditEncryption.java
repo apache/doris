@@ -17,11 +17,7 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
-import org.apache.doris.common.Pair;
-import org.apache.doris.nereids.parser.NereidsParser;
-import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
-
-import java.util.TreeMap;
+import org.apache.doris.nereids.parser.AuditSqlRedactor;
 
 /**
  * NeedAuditEncryption
@@ -41,9 +37,6 @@ public interface NeedAuditEncryption {
 
     /** Apply audit masking rules, optionally retaining source formatting for FE logs. */
     static String maskSql(String sql, boolean preserveFormatting) {
-        TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
-        NereidsParser parser = new NereidsParser();
-        parser.parseForEncryption(sql, indexInSqlToString, preserveFormatting);
-        return BaseViewInfo.rewriteSql(indexInSqlToString, sql);
+        return AuditSqlRedactor.redactStatements(sql, !preserveFormatting).sql();
     }
 }
