@@ -1797,6 +1797,47 @@ protected:
         return Status::OK();
     }
 
+    Status read_reopened_variant_path(const segment_v2::SegmentSharedPtr& segment,
+                                      std::string_view path, std::vector<std::string>* rows,
+                                      int root_ordinal = 0) {
+        const auto& root = _tablet_schema->column(root_ordinal);
+        TabletColumn column = root;
+        if (!path.empty()) {
+            column = TabletColumn();
+            const auto name = fmt::format("{}.{}", root.name_lower_case(), path);
+            column.set_name(name);
+            column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+            column.set_unique_id(-1);
+            column.set_parent_unique_id(root.unique_id());
+            column.set_path_info(PathInData(name));
+            column.set_is_nullable(true);
+        }
+
+        OlapReaderStatistics stats;
+        StorageReadOptions read_options(stats);
+        read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        const auto query_type = DataTypeFactory::instance().create_data_type(column);
+        const auto storage_type = segment->get_data_type_of(column, query_type, read_options);
+        if (storage_type == nullptr) {
+            return Status::InternalError("Variant projection has no storage type for {}", path);
+        }
+        ColumnIteratorUPtr iterator;
+        RETURN_IF_ERROR(segment->new_column_iterator(column, &iterator, &read_options));
+        ColumnIteratorOptions options;
+        options.stats = &stats;
+        options.file_reader = segment->file_reader().get();
+        RETURN_IF_ERROR(iterator->init(options));
+        RETURN_IF_ERROR(iterator->seek_to_ordinal(0));
+        auto result = storage_type->create_column();
+        size_t count = segment->num_rows();
+        RETURN_IF_ERROR(iterator->next_batch(&count, result));
+        rows->clear();
+        for (size_t row = 0; row < count; ++row) {
+            rows->push_back(storage_type->to_string(*result, row));
+        }
+        return Status::OK();
+    }
+
     Status append_json_batch(ColumnWriter* writer, const std::vector<std::string>& jsons) {
         if (writer == nullptr) {
             return Status::InvalidArgument("writer is null");
@@ -2790,6 +2831,75 @@ TEST_F(VariantColumnWriterReaderTest, test_write_column_variant_v2_typed_state) 
     ASSERT_TRUE(read_status.ok()) << read_status;
     const std::vector<std::optional<std::string>> expected {"11", "{}", "33"};
     EXPECT_EQ(actual, expected);
+}
+
+TEST_F(VariantColumnWriterReaderTest, LargeSparsePathSetSurvivesVerticalRewrite) {
+    constexpr int rows_per_input = 40;
+    constexpr int keys_per_row = 256;
+    constexpr int shard_count = 3;
+    constexpr int stats_limit = 16;
+    constexpr int64_t tablet_id = 13222;
+    auto key_at = [](int index) { return fmt::format("cold_{:05}", index); };
+    std::vector<std::string> expected_rows;
+    for (int row = 0; row < 2 * rows_per_input; ++row) {
+        std::string json = "{";
+        for (int offset = 0; offset < keys_per_row; ++offset) {
+            const int index = row * keys_per_row + offset;
+            json += fmt::format(R"("{}":{},)", key_at(index), index);
+        }
+        json += fmt::format(R"("hot":{}}})", row);
+        expected_rows.push_back(std::move(json));
+    }
+
+    init_variant_tablet(tablet_id, 1);
+    auto& column = _tablet_schema->mutable_column_by_uid(1);
+    column.set_variant_sparse_hash_shard_count(shard_count);
+    column.set_variant_max_sparse_column_statistics_size(stats_limit);
+    ASSERT_NO_FATAL_FAILURE(init_tablet_from_current_schema(tablet_id, TABLET_STORAGE_FORMAT_V3));
+    const auto middle = expected_rows.begin() + rows_per_input;
+    const auto first = create_variant_rowset({{expected_rows.begin(), middle}}, 1);
+    const auto second = create_variant_rowset({{middle, expected_rows.end()}}, 2);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    RowsetSharedPtr output;
+    const auto status = compact_escaped_rowsets({first, second}, 1, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->num_rows(), expected_rows.size());
+
+    SegmentFooterPB metas;
+    ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
+    EXPECT_NE(find_footer_column_meta_by_relative_path(metas, "hot"), nullptr);
+    const int last = 2 * rows_per_input * keys_per_row - 1;
+    const auto last_key = key_at(last);
+    EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, last_key), nullptr);
+    for (int bucket = 0; bucket < shard_count; ++bucket) {
+        const auto* meta = find_footer_column_meta_by_relative_path(
+                metas, fmt::format("{}.b{}", SPARSE_COLUMN_PATH, bucket));
+        ASSERT_NE(meta, nullptr);
+        const auto& counts = meta->variant_statistics().sparse_column_non_null_size();
+        EXPECT_EQ(counts.size(), stats_limit);
+        EXPECT_EQ(counts.count(last_key), 0);
+    }
+
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(segments[0]->_get_segment_footer(footer, nullptr).ok());
+    EXPECT_TRUE(footer->has_col_meta_region_start());
+    std::vector<std::string> whole, exact;
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "", &whole).ok());
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], last_key, &exact).ok());
+    ASSERT_EQ(whole.size(), expected_rows.size());
+    ASSERT_EQ(exact.size(), expected_rows.size());
+    std::sort(whole.begin(), whole.end());
+    for (size_t row = 0; row < expected_rows.size(); ++row) {
+        SCOPED_TRACE(row);
+        EXPECT_EQ(whole[row], expected_rows[row]);
+    }
+    EXPECT_EQ(std::count(exact.begin(), exact.end(), std::to_string(last)), 1);
+    EXPECT_EQ(std::count(exact.begin(), exact.end(), "NULL"), expected_rows.size() - 1);
 }
 
 TEST_F(VariantColumnWriterReaderTest, test_write_column_variant_v2_high_cardinality_is_linear) {
