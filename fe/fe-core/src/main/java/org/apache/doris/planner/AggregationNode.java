@@ -541,7 +541,7 @@ public class AggregationNode extends PlanNode {
         }
 
         List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
-        if (aggregates.isEmpty() || !aggregates.stream().allMatch(AggregationNode::isReorderableCount)
+        if (aggregates.isEmpty() || !aggregates.stream().allMatch(AggregationNode::isBlockDistributionAggregate)
                 || !(scan.getTableIf() instanceof PluginDrivenExternalTable)
                 || !((PluginDrivenExternalTable) scan.getTableIf()).getBlockAggregationSnapshot().isPresent()) {
             return false;
@@ -556,11 +556,19 @@ public class AggregationNode extends PlanNode {
         return Double.isFinite(rows) && rows >= minRows;
     }
 
-    private static boolean isReorderableCount(FunctionCallExpr call) {
+    private static boolean isBlockDistributionAggregate(FunctionCallExpr call) {
         Function fn = call.getFn();
-        return fn != null && fn.getBinaryType() == Function.BinaryType.BUILTIN
-                && "count".equals(call.getFnName().getFunction())
-                && !call.getParams().isDistinct() && call.getOrderByElements().isEmpty();
+        if (fn == null || fn.getBinaryType() != Function.BinaryType.BUILTIN
+                || call.getParams().isDistinct() || !call.getOrderByElements().isEmpty()) {
+            return false;
+        }
+        String name = call.getFnName().getFunction();
+        if ("count".equals(name)) {
+            return true;
+        }
+        return ("sum".equals(name) || "avg".equals(name)) && call.getChildren().size() == 1
+                && call.getChild(0).getType().isDecimalV3()
+                && call.getChild(0).getType().getPrecision() <= 38;
     }
 
     private boolean canUseDistinctStreamingAgg(SessionVariable sessionVariable) {
