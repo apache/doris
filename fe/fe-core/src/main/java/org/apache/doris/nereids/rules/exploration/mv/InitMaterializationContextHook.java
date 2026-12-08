@@ -288,14 +288,6 @@ public class InitMaterializationContextHook implements PlannerHook {
                                     olapTable.getQualifiedName());
                             continue;
                         }
-                        if (meta.getDefineStmt() != null
-                                && !SessionVarGuardRewriter.isCreationSessionKnown(meta.getSessionVariables())) {
-                            // Old persisted SQL may fold away a time-zone dependency before guards are added.
-                            // Synthesized rollup SQL is based on physical columns, not a stored expression.
-                            LOG.warn("skip sync materialized view {} of {} for rewrite: unknown creation time zone",
-                                    indexName, olapTable.getQualifiedName());
-                            continue;
-                        }
                         Optional<String> querySql =
                                 new NereidsParser().parseForSyncMv(createMvSql);
                         if (!querySql.isPresent()) {
@@ -320,7 +312,12 @@ public class InitMaterializationContextHook implements PlannerHook {
                                 currentVars, meta.getSessionVariables());
                         MTMVCache mtmvCache = MTMVCache.from(querySql.get(),
                                 basicMvContext, true,
-                                false, cascadesContext.getConnectContext(), guardMask);
+                                false, cascadesContext.getConnectContext(), guardMask,
+                                meta.getDefineStmt() != null
+                                        && !SessionVarGuardRewriter.isCreationSessionKnown(meta.getSessionVariables()));
+                        if (mtmvCache == null) {
+                            continue;
+                        }
                         if (!cascadesContext.getStatementContext().isNeedPreMvRewrite()) {
                             contexts.add(new SyncMaterializationContext(
                                     mtmvCache.getAllRulesRewrittenPlanAndStructInfo().key(),

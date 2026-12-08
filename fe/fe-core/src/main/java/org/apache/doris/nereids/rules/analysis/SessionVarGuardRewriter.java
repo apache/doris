@@ -821,8 +821,9 @@ public class SessionVarGuardRewriter extends ExpressionRewrite {
         }
         // Offset-bearing character input is rendered in the session calendar. Parsing serialized
         // arrays, maps and structs forwards the same session zone to their leaf deserializers.
+        // VARIANT string payloads dispatch to the same casts with the same runtime session zone.
         // Direct DATE casts only extract calendar date (the DATE parser ignores the offset).
-        if (from.isStringType() && containsCatalogType(to,
+        if ((from.isStringType() || from.isVariantType()) && containsCatalogType(to,
                 type -> type.isDatetime() || type.isDatetimeV2() || type.isTimeStampNs())) {
             return true;
         }

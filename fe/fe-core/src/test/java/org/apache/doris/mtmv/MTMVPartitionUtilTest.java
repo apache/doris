@@ -282,6 +282,21 @@ public class MTMVPartitionUtilTest {
     }
 
     @Test
+    public void testGeneratePartitionNameKeepsHashNamespaceSeparate() {
+        PartitionKeyDesc longDesc = PartitionKeyDesc.createIn(List.of(
+                List.of(new PartitionValue("A".repeat(60)))));
+        PartitionKeyDesc shortDesc = PartitionKeyDesc.createIn(List.of(
+                List.of(new PartitionValue("AAAAAAAAAAAAAAAAAAAAAAAAAAAA4378c3ef798feccd"))));
+        String longName = MTMVPartitionUtil.generatePartitionName(longDesc);
+        String shortName = MTMVPartitionUtil.generatePartitionName(shortDesc);
+        Assertions.assertEquals("p_AAAAAAAAAAAAAAAAAAAAAAAAAAAA4378c3ef798feccd", shortName);
+        Assertions.assertNotEquals(shortName, longName);
+        Assertions.assertTrue(longName.startsWith("ph_"));
+        Assertions.assertTrue(longName.length() <= 50);
+        Assertions.assertEquals(longName, MTMVPartitionUtil.generatePartitionName(longDesc));
+    }
+
+    @Test
     public void testGeneratePartitionNameFromDateTimeV2Range() throws AnalysisException {
         List<Column> columns = Lists.newArrayList(
                 new Column("ts", ScalarType.createDatetimeV2Type(6)));

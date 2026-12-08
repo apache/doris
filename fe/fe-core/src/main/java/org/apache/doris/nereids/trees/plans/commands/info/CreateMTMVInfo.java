@@ -473,6 +473,10 @@ public class CreateMTMVInfo extends CreateTableInfo {
      */
     private void preparePlanSessionVariables(ConnectContext ctx, AnalyzeQueryState creationState)
             throws UserException {
+        // A typed offset-bearing TIMESTAMP literal can lose its zone dependency during parsing.
+        // All new definitions persist the creation zone, so require compatible peers even when
+        // the analyzed plan contains no recognizable time-zone-sensitive expression.
+        SessionVarGuardRewriter.checkClusterSupportsPlanTimeZoneFence();
         String utcTimeZone = TimeUtils.getUTCTimeZone().getID();
         // A time_zone pinned by a SET_VAR hint inside the definition is applied while the definition is
         // analyzed and re-applied on every later parse (refresh command and rewrite cache), so it - not the
@@ -487,7 +491,6 @@ public class CreateMTMVInfo extends CreateTableInfo {
         }
         String effectiveTimeZone = utcPartition ? utcTimeZone : hintedTimeZone;
         if (effectiveTimeZone != null) {
-            SessionVarGuardRewriter.checkClusterSupportsPlanTimeZoneFence();
             // Even if the original parser captured the hinted zone, it visited SELECT expressions before
             // applying SET_VAR. Typed offset-bearing TIMESTAMP literals can already have been converted
             // in the caller's zone. Reparse and rederive the schema in the effective refresh zone.
@@ -506,11 +509,6 @@ public class CreateMTMVInfo extends CreateTableInfo {
             Map<String, String> effectiveSessionVariables = Maps.newHashMap(sessionVariables);
             effectiveSessionVariables.put(SessionVariable.TIME_ZONE, effectiveTimeZone);
             this.sessionVariables = effectiveSessionVariables;
-            return;
-        }
-        if (SessionVarGuardRewriter.containsTimeZoneSensitiveExpression(analyzedPlan)) {
-            // The rewrite cache of such an MV carries time-zone guards, which only a fenced FE can interpret.
-            SessionVarGuardRewriter.checkClusterSupportsPlanTimeZoneFence();
         }
     }
 

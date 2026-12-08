@@ -19,6 +19,7 @@ package org.apache.doris.nereids.mv;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
@@ -36,11 +37,11 @@ import org.apache.doris.mtmv.MTMVService;
 import org.apache.doris.mtmv.MTMVStatus;
 import org.apache.doris.mtmv.ivm.IvmInfo;
 import org.apache.doris.nereids.CascadesContext;
-import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.SessionVarGuardRewriter;
 import org.apache.doris.nereids.rules.exploration.mv.AsyncMaterializationContext;
 import org.apache.doris.nereids.rules.exploration.mv.MaterializationContext;
 import org.apache.doris.nereids.rules.exploration.mv.PreMaterializedViewRewriter.PreRewriteStrategy;
+import org.apache.doris.nereids.rules.exploration.mv.SyncMaterializationContext;
 import org.apache.doris.nereids.sqltest.SqlTestBase;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -306,12 +307,92 @@ public class MTMVCacheTest extends SqlTestBase {
             setPrivateField(mtmv, "sessionVariables", ImmutableMap.of(SessionVariable.SQL_MODE, "0"));
             for (String zone : ImmutableList.of("UTC", "+08:00")) {
                 connectContext.getSessionVariable().setTimeZone(zone);
-                AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
-                        () -> mtmv.getOrGenerateCache(connectContext));
-                Assertions.assertTrue(exception.getMessage().contains("unknown creation time zone"));
+                Assertions.assertNull(mtmv.getOrGenerateCache(connectContext));
             }
         } finally {
             connectContext.getSessionVariable().setTimeZone(previousZone);
+        }
+    }
+
+    @Test
+    void testLegacyPlainProjectionCanRewrite() throws Exception {
+        String previousZone = connectContext.getSessionVariable().getTimeZone();
+        try {
+            createMvByNereids("create materialized view legacy_plain_mv BUILD DEFERRED "
+                    + "REFRESH COMPLETE ON MANUAL DISTRIBUTED BY RANDOM BUCKETS 1 "
+                    + "PROPERTIES ('replication_num' = '1') as select id, score from T1");
+            MTMV mtmv = (MTMV) Env.getCurrentInternalCatalog()
+                    .getDbOrAnalysisException(connectContext.getDatabase())
+                    .getTableOrAnalysisException("legacy_plain_mv");
+            setPrivateField(mtmv, "sessionVariables", ImmutableMap.of(SessionVariable.SQL_MODE, "0"));
+            mtmv.invalidateRewriteCache();
+            for (String zone : ImmutableList.of("UTC", "+08:00")) {
+                connectContext.getSessionVariable().setTimeZone(zone);
+                MTMVCache cache = mtmv.getOrGenerateCache(connectContext);
+                Assertions.assertNotNull(cache);
+                Assertions.assertFalse(findGuardExpr(cache.getOriginalFinalPlan()).isPresent());
+            }
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(previousZone);
+        }
+    }
+
+    @Test
+    void testLegacySyncAggregateRemainsRewriteCandidate() throws Exception {
+        createTable("create table legacy_sync_base (id int, v bigint) duplicate key(id) "
+                + "distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        createMv("create materialized view legacy_sync_sum as "
+                + "select id as mv_id, sum(v) as total from legacy_sync_base group by id");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog()
+                .getDbOrAnalysisException(connectContext.getDatabase())
+                .getTableOrAnalysisException("legacy_sync_base");
+        setPrivateField(table.getIndexMetaByIndexId(table.getIndexIdByName("legacy_sync_sum")),
+                "sessionVariables", ImmutableMap.of(SessionVariable.SQL_MODE, "0"));
+        String previousZone = connectContext.getSessionVariable().getTimeZone();
+        try {
+            connectContext.getSessionVariable().setTimeZone("+08:00");
+            connectContext.getState().setIsQuery(true);
+            CascadesContext context = createCascadesContext(
+                    "select id as mv_id, sum(v) as total from legacy_sync_base group by id", connectContext);
+            PlanChecker.from(context).analyze().rewrite().optimize();
+            Assertions.assertTrue(context.getMaterializationContexts().stream()
+                    .filter(SyncMaterializationContext.class::isInstance)
+                    .anyMatch(candidate -> candidate.generateMaterializationIdentifier().contains("legacy_sync_sum")));
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(previousZone);
+        }
+    }
+
+    @Test
+    void testLegacyCacheProofBeforeFoldingAndViewExpansion() throws Exception {
+        createView("create view legacy_zone_view as select id, "
+                + "TIMESTAMP '2024-01-01 00:00:00+00:00' as dt from T1");
+        try {
+            for (String definition : ImmutableList.of(
+                    "select id, score from T1",
+                    "select * from T1",
+                    "select id, sum(score) as total from T1 group by id",
+                    "select count(*) as c from T1",
+                    "select id, TIMESTAMP '2024-01-01 00:00:00+00:00' as dt from T1",
+                    "select id, dt from legacy_zone_view",
+                    "select * replace (hour_from_unixtime(1704067200) as score) from T1",
+                    "select id from T1 where id < hour_from_unixtime(1704067200)")) {
+                ConnectContext cacheContext = MTMVPlanUtil.createBasicMvContext(connectContext,
+                        MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE,
+                        ImmutableMap.of(SessionVariable.SQL_MODE, "0"));
+                cacheContext.setThreadLocalInfo();
+                MTMVCache cache = MTMVCache.from(definition, cacheContext, false, true, connectContext,
+                        SessionVarGuardRewriter.GUARD_TIME_ZONE, true);
+                if (definition.contains(" TIMESTAMP ") || definition.contains("legacy_zone_view")
+                        || definition.contains("hour_from_unixtime")) {
+                    Assertions.assertNull(cache, definition);
+                } else {
+                    Assertions.assertNotNull(cache, definition);
+                }
+            }
+        } finally {
+            connectContext.setThreadLocalInfo();
+            dropView("drop view if exists legacy_zone_view");
         }
     }
 

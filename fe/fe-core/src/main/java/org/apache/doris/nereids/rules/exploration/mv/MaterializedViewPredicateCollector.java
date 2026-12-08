@@ -83,7 +83,7 @@ public final class MaterializedViewPredicateCollector extends PullUpPredicates {
                 LOG.warn("Cannot derive output predicates for materialized view {}", mtmv.getName(), exception);
                 return ImmutableSet.of();
             }
-            if (cache.getOutputPredicates().isEmpty()) {
+            if (cache == null || cache.getOutputPredicates().isEmpty()) {
                 return ImmutableSet.of();
             }
             return ImmutableSet.copyOf(ExpressionUtils.replace(cache.getOutputPredicates(),

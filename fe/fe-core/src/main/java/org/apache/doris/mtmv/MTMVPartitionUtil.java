@@ -74,6 +74,7 @@ public class MTMVPartitionUtil {
     private static final Logger LOG = LogManager.getLogger(MTMVPartitionUtil.class);
     private static final Pattern PARTITION_NAME_PATTERN = Pattern.compile("[^a-zA-Z0-9,]");
     private static final String PARTITION_NAME_PREFIX = "p_";
+    private static final String PARTITION_NAME_HASH_PREFIX = "ph_";
     // A genuine-NULL list value and a literal 'NULL' string both render to the text "NULL" once
     // PartitionKeyDesc quotes every value and PARTITION_NAME_PATTERN strips the quotes, so a column holding
     // both would generate two partitions named p_NULL and fail the uniqueness check. Null-bearing partitions
@@ -510,7 +511,9 @@ public class MTMVPartitionUtil {
             // same name. A 64-bit SHA-256 truncation makes two distinct long descriptions mapping to the same
             // physical name (and silently dropping/losing a partition) practically impossible, which a 32-bit
             // Objects.hash could not guarantee.
-            partitionName = partitionName.substring(0, 30) + sha256HexDigest(descSql);
+            // Keep hashed names in a namespace disjoint from both short-name prefixes.
+            partitionName = PARTITION_NAME_HASH_PREFIX + partitionName.substring(0, 30)
+                    + sha256HexDigest(descSql);
         }
         return partitionName;
     }

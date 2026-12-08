@@ -35,6 +35,7 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.StructField;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.VariantType;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService.HostInfo;
@@ -344,6 +345,13 @@ public class SessionVarGuardStoredExprTest {
         // The direct DATE parser extracts calendar fields from the input without converting the offset.
         Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
                 new CastExpr(ScalarType.createDateV2Type(), source, true)));
+        source.setType(new VariantType());
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(dateTime, source, true)));
+        Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(Type.TIMESTAMP_NS, source, true)));
+        Assertions.assertFalse(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
+                new CastExpr(Type.INT, source, true)));
         source.setType(ArrayType.create(Type.STRING));
         Assertions.assertTrue(SessionVarGuardRewriter.isTimeZoneSensitiveStoredExpr(
                 new CastExpr(ArrayType.create(dateTime), source, true)));

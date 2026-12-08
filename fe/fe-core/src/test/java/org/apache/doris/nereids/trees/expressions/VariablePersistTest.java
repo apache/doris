@@ -70,6 +70,7 @@ import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.UuidType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.SessionVariable;
@@ -762,6 +763,7 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
         SlotReference date = new SlotReference("d", DateV2Type.INSTANCE);
         SlotReference str = new SlotReference("s", StringType.INSTANCE);
         SlotReference uuid = new SlotReference("u", UuidType.INSTANCE);
+        SlotReference variant = new SlotReference("v", VariantType.INSTANCE);
         SlotReference time = new SlotReference("duration", TimeV2Type.SYSTEM_DEFAULT);
         SlotReference strings = new SlotReference("arr", ArrayType.of(StringType.INSTANCE));
         SlotReference map = new SlotReference("m", MapType.of(StringType.INSTANCE, StringType.INSTANCE));
@@ -775,6 +777,7 @@ public class VariablePersistTest extends ExpressionRewriteTestHelper {
                 new UuidV7ToDateTime(uuid), new DateTimeToUuidV7(dt),
                 new Cast(time, DateTimeV2Type.SYSTEM_DEFAULT), new Cast(time, DateV2Type.INSTANCE),
                 new Cast(str, DateTimeV2Type.SYSTEM_DEFAULT), new Cast(str, TimeStampNsType.INSTANCE),
+                new Cast(variant, DateTimeV2Type.SYSTEM_DEFAULT), new Cast(variant, TimeStampNsType.INSTANCE),
                 new Cast(str, ArrayType.of(DateTimeV2Type.SYSTEM_DEFAULT)),
                 new Cast(str, MapType.of(StringType.INSTANCE, DateTimeV2Type.SYSTEM_DEFAULT)),
                 new Cast(str, new StructType(ImmutableList.of(new StructField("a",

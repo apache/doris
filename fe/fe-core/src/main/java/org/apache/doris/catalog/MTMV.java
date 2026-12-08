@@ -780,6 +780,7 @@ public class MTMV extends OlapTable {
     /**
      * Called when in query; should use one connection context for the query.
      * Returns the rewrite cache matching the current session variables, rebuilding it on demand.
+     * Returns null for a legacy definition whose creation time zone cannot be proven irrelevant.
      */
     public MTMVCache getOrGenerateCache(ConnectContext connectionContext) throws
             org.apache.doris.nereids.exceptions.AnalysisException {
@@ -810,6 +811,9 @@ public class MTMV extends OlapTable {
                 return cached;
             }
             MTMVCache generated = createRewriteCache(connectionContext, false, guardMask);
+            if (generated == null) {
+                return null;
+            }
             readMvLock();
             try {
                 if (cacheGeneration != rewriteCacheGeneration) {
@@ -1714,18 +1718,13 @@ public class MTMV extends OlapTable {
         checkRewriteSessionReadable();
         return MTMVCache.from(this.getQuerySql(),
                 MTMVPlanUtil.createMTMVContext(this, MTMVPlanUtil.DISABLE_RULES_WHEN_GENERATE_MTMV_CACHE),
-                true, needLock, currentContext, guardMask);
+                true, needLock, currentContext, guardMask,
+                !SessionVarGuardRewriter.isCreationSessionKnown(sessionVariables));
     }
 
     private void checkRewriteSessionReadable() {
         SessionVarGuardRewriter.checkPlanSessionVarFenceReadable("materialized view '" + getName() + "'",
                 sessionVariables);
-        // Legacy definitions may fold zone-dependent expressions to ordinary literals before cache guards
-        // are added. No cache (even a guarded one) can establish the zone of the existing materialization.
-        if (!SessionVarGuardRewriter.isCreationSessionKnown(sessionVariables)) {
-            throw new org.apache.doris.nereids.exceptions.AnalysisException("materialized view " + getName()
-                    + " has an unknown creation time zone and cannot be used for rewrite. Recreate it first.");
-        }
     }
 
     /**

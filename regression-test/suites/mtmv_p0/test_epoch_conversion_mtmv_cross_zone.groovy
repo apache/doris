@@ -30,7 +30,8 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
             u UUID,
             offset_string STRING,
             offset_array ARRAY<STRING>,
-            serialized_array STRING
+            serialized_array STRING,
+            variant_text STRING
         )
         DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -45,7 +46,8 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         (1, '2024-01-01 00:00:00', '2024-01-01', '2024-01-01 00:00:00',
          1704067200, 1704067200000, 1704067200000000,
          CAST('018cc251f40070008000000000000000' AS UUID), '2023-12-31 20:00:00+00:00',
-         ['2023-12-31 20:00:00+00:00'], '["2023-12-31 20:00:00+00:00"]')
+         ['2023-12-31 20:00:00+00:00'], '["2023-12-31 20:00:00+00:00"]',
+         '"2024-01-01 00:00:00+00:00"')
     """
     sql "SET time_zone = '+08:00'"
     sql """
@@ -53,7 +55,8 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         (2, '2024-01-01 00:00:00', '2024-01-01', '2024-01-01 00:00:00',
          1704067200, 1704067200000, 1704067200000000,
          CAST('018cc251f40070008000000000000000' AS UUID), '2023-12-31 20:00:00+00:00',
-         ['2023-12-31 20:00:00+00:00'], '["2023-12-31 20:00:00+00:00"]')
+         ['2023-12-31 20:00:00+00:00'], '["2023-12-31 20:00:00+00:00"]',
+         '"2024-01-01 00:00:00+00:00"')
     """
     sql "SYNC"
 
@@ -70,6 +73,7 @@ suite("test_epoch_conversion_mtmv_cross_zone", "mtmv") {
         microsecond_timestamp: 'microsecond_timestamp(dt)',
         uuid_local: 'uuid_v7_to_datetime(u)',
         cast_datetime: 'cast(offset_string as DATETIME(6))',
+        cast_variant_datetime: 'cast(parse_to_variant(variant_text) as DATETIME(6))',
         cast_date: 'cast(offset_string as DATE)',
         cast_array: 'cast(offset_array as ARRAY<DATETIME(6)>)',
         cast_serialized_array: 'cast(serialized_array as ARRAY<DATETIME(6)>)',

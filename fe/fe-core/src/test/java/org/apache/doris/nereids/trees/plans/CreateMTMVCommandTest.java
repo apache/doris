@@ -37,6 +37,7 @@ import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.analysis.SessionVarGuardRewriter;
 import org.apache.doris.nereids.trees.plans.commands.AlterMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
@@ -54,6 +55,7 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
@@ -321,6 +323,31 @@ public class CreateMTMVCommandTest extends TestWithFeService {
 
     private String ivmStreamName(Database db, long mvId, String baseTableName) throws Exception {
         return IvmUtil.streamName(mvId, db.getTableOrMetaException(baseTableName).getFullQualifiers());
+    }
+
+    @Test
+    public void testTypedTimestampLiteralRequiresCompatibleFrontends() throws Exception {
+        createTable("create table test.mtmv_typed_timestamp_base (id int, dt datetime) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String sql = "CREATE MATERIALIZED VIEW mtmv_typed_timestamp BUILD DEFERRED REFRESH COMPLETE ON MANUAL "
+                + "DISTRIBUTED BY RANDOM BUCKETS 1 PROPERTIES ('replication_num' = '1') AS "
+                + "SELECT count(*) AS c FROM mtmv_typed_timestamp_base "
+                + "WHERE dt >= TIMESTAMP '2024-01-01 00:00:00+00:00'";
+        String oldZone = connectContext.getSessionVariable().getTimeZone();
+        try {
+            connectContext.getSessionVariable().setTimeZone("+08:00");
+            Assertions.assertNotNull(getPartitionTableInfo(sql));
+            try (MockedStatic<SessionVarGuardRewriter> guard = Mockito.mockStatic(
+                    SessionVarGuardRewriter.class, Mockito.CALLS_REAL_METHODS)) {
+                guard.when(SessionVarGuardRewriter::checkClusterSupportsPlanTimeZoneFence)
+                        .thenThrow(new AnalysisException("Upgrade all frontends first"));
+                AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                        () -> getPartitionTableInfo(sql));
+                Assertions.assertTrue(exception.getMessage().contains("Upgrade all frontends first"));
+            }
+        } finally {
+            connectContext.getSessionVariable().setTimeZone(oldZone);
+        }
     }
 
     @Test

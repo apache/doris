@@ -212,6 +212,7 @@ suite("test_generated_column_timestamptz_timezone","ddl") {
         for (def definition : [
                 'g DATETIME(6) GENERATED ALWAYS AS (s)',
                 'g DATETIME(6) GENERATED ALWAYS AS (cast(s as DATETIME(6)))',
+                'g DATETIME(6) GENERATED ALWAYS AS (cast(parse_to_variant(s) as DATETIME(6)))',
                 'g ARRAY<DATETIME(6)> GENERATED ALWAYS AS (arr)',
                 'g ARRAY<DATETIME(6)> GENERATED ALWAYS AS (cast(s as ARRAY<DATETIME(6)>))',
                 'g ARRAY<DATETIME(6)> GENERATED ALWAYS AS (s)',
