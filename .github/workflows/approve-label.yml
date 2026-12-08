@@ -32,6 +32,9 @@ jobs:
 
   label-when-approved:
     name: "Label when approved"
+    if: >-
+      github.event.workflow_run.event == 'pull_request_review' &&
+      github.event.workflow_run.path == '.github/workflows/approve-label-trigger.yml'
     runs-on: ubuntu-slim
     steps:
       - name: "Resolve the pull request of the triggering review run"
@@ -40,14 +43,56 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          PR_NUM="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
-          if [[ -z "${PR_NUM}" ]]; then
-            HEAD_SHA="$(jq -r '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")"
-            PR_NUM="$(gh api "repos/$GITHUB_REPOSITORY/commits/${HEAD_SHA}/pulls" --jq '.[0].number // empty' 2>/dev/null || true)"
-          fi
-          if [[ -z "${PR_NUM}" ]]; then
-            echo "::error::Unable to resolve the pull request for this workflow run."
-            exit 1
+          # Treat the PR workflow's title as a lookup hint. Verify the review's
+          # PR against the repository and run before reading live approvals.
+          title=$(jq -r '.workflow_run.display_title' "$GITHUB_EVENT_PATH")
+          branch=$(jq -er '.workflow_run.head_branch' "$GITHUB_EVENT_PATH")
+          sha=$(jq -er '.workflow_run.head_sha' "$GITHUB_EVENT_PATH")
+          linked=$(jq -c --argjson repo "$GITHUB_REPOSITORY_ID" '
+            [.workflow_run.pull_requests[]? | select(.base.repo.id == $repo) | .number] | unique' "$GITHUB_EVENT_PATH")
+          if [[ $title =~ ^Review\ ([A-Za-z0-9_=-]+)\ on\ PR\ ([1-9][0-9]*)$ ]]; then
+            review_id=${BASH_REMATCH[1]}
+            number=${BASH_REMATCH[2]}
+            PR_NUM=$(gh api graphql -f id="$review_id" -f query='
+              query($id: ID!) {
+                node(id: $id) { ... on PullRequestReview {
+                  commit { oid }
+                  pullRequest { number headRefName headRefOid repository { nameWithOwner } }
+                }}
+              }' | jq -er --arg repo "$GITHUB_REPOSITORY" --arg branch "$branch" \
+                --arg sha "$sha" --arg number "$number" --argjson linked "$linked" '
+                .data.node as $review | $review.pullRequest |
+                if .repository.nameWithOwner == $repo and (.number | tostring) == $number
+                   and .headRefName == $branch and (
+                     if ($linked | length) > 0 then ($linked | index($review.pullRequest.number)) != null
+                     else .headRefOid == $sha or $review.commit.oid == $sha end)
+                then .number else error("Review does not match the triggering run") end')
+          else
+            # Older base branches and in-flight runs do not carry a review ID.
+            PR_NUM=$(jq -r 'if length == 1 then .[0] elif length > 1 then error("Ambiguous linked PRs")
+                            else empty end' <<< "$linked")
+            if [[ -z $PR_NUM ]]; then
+              PR_NUM=$(gh api graphql --paginate -f owner="${GITHUB_REPOSITORY%/*}" \
+                -f repo="${GITHUB_REPOSITORY#*/}" -f branch="$branch" -f query='
+                query($owner: String!, $repo: String!, $branch: String!, $endCursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequests(headRefName: $branch, first: 100, after: $endCursor) {
+                      nodes { number headRefOid } pageInfo { hasNextPage endCursor }
+                    }
+                  }
+                }' | jq -ser --arg sha "$sha" '
+                  [.[].data.repository.pullRequests.nodes[] | select(.headRefOid == $sha) | .number] |
+                  if length == 1 then .[0] elif length > 1 then error("Ambiguous PR branch and SHA")
+                  else "" end')
+            fi
+            if [[ -z $PR_NUM ]]; then
+              # A legacy PR may have advanced since the review. GitHub can
+              # still associate the original commit with that PR.
+              PR_NUM=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$sha/pulls?per_page=100" |
+                jq -ser --arg branch "$branch" --argjson repo "$GITHUB_REPOSITORY_ID" '
+                  [.[][] | select(.base.repo.id == $repo and .head.ref == $branch) | .number] | unique |
+                  if length == 1 then .[0] else error("Cannot uniquely resolve the reviewed PR") end')
+            fi
           fi
           echo "pr=${PR_NUM}" >> "$GITHUB_OUTPUT"
 
