@@ -794,15 +794,6 @@ Status FSFileCacheStorage::parse_filename_suffix_to_cache_type(
 bool FSFileCacheStorage::handle_already_loaded_block(
         BlockFileCache* mgr, const UInt128Wrapper& hash, size_t offset, size_t new_size,
         int64_t tablet_id, std::lock_guard<std::mutex>& cache_lock) const {
-    // A record at a position whose removal is still pending describes the evicted block, not the
-    // cell that may already be cached there again: a reader can reserve a new EMPTY block at that
-    // position while the evicted file is still being removed. Reconciling that block with the
-    // evicted block's size would shrink the range its downloader is about to fill, so the record
-    // is dropped here, as add_cell() drops it when no cell is cached at the position.
-    if (mgr->_pending_storage_removes.contains(hash, offset)) {
-        return true;
-    }
-
     auto file_it = mgr->_files.find(hash);
     if (file_it == mgr->_files.end()) {
         return false;
@@ -811,6 +802,16 @@ bool FSFileCacheStorage::handle_already_loaded_block(
     auto cell_it = file_it->second.find(offset);
     if (cell_it == file_it->second.end()) {
         return false;
+    }
+
+    // A record at a position whose removal is still pending describes the evicted block, not the
+    // cell cached there now: a reader can reserve a new EMPTY block at that position while the
+    // evicted file is still being removed. Reconciling that block with the evicted block's size
+    // would shrink the range its downloader is about to fill, so the record is dropped. Without
+    // a cell the caller goes on as usual: add_cell() drops the evicted block's record, and a
+    // leftover tmp file is still deleted.
+    if (mgr->_pending_storage_removes.contains(hash, offset)) {
+        return true;
     }
 
     auto block = cell_it->second.file_block;
@@ -1840,7 +1841,13 @@ void FSFileCacheStorage::cleanup_leaked_files(BlockFileCache* mgr, size_t metada
                         // file looks orphaned until the pending removal runs. That removal deletes
                         // it; queueing it here as well could delete the file of a block that is
                         // downloaded to the same position before the queued batch is removed.
-                        if (mgr->_pending_storage_removes.contains(hash, offset)) {
+                        // Only the block file itself is at risk: a new block is written to that
+                        // one path, so a tmp file or a file in an old layout at the position is
+                        // still an orphan to remove.
+                        const bool is_block_file =
+                                expiration == 0 &&
+                                offset_it->path().filename().native() == std::to_string(offset);
+                        if (is_block_file && mgr->_pending_storage_removes.contains(hash, offset)) {
                             continue;
                         }
 

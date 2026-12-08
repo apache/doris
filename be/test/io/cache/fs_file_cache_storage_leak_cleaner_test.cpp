@@ -671,6 +671,13 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_file_pending_removal) {
     fs::create_directories(key_dir);
     auto evicted_path = FSFileCacheStorage::get_path_in_local_cache_v3(key_dir, 4, false);
     create_regular_file(evicted_path, 'e');
+    // Only the block file is left to the pending removal: a tmp file and a file in the old
+    // layout at the same position are orphans the removal does not delete.
+    auto tmp_path = FSFileCacheStorage::get_path_in_local_cache_v3(key_dir, 4, true);
+    create_regular_file(tmp_path, 't');
+    auto old_layout_path =
+            FSFileCacheStorage::get_path_in_local_cache_v2(key_dir, 4, FileCacheType::INDEX);
+    create_regular_file(old_layout_path, 'i');
 
     FileCacheKey key {};
     key.hash = hash;
@@ -682,6 +689,8 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_file_pending_removal) {
 
     storage.cleanup_leaked_files(&mgr, 0);
     EXPECT_TRUE(fs::exists(evicted_path));
+    EXPECT_FALSE(fs::exists(tmp_path));
+    EXPECT_FALSE(fs::exists(old_layout_path));
 
     PendingStorageRemoves::Removal removal;
     ASSERT_TRUE(mgr._pending_storage_removes.claim(hash, 4, &removal));

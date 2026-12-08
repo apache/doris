@@ -315,16 +315,23 @@ TEST_F(BlockFileCacheTest, evict_io_batch_load_skips_record_pending_removal) {
     ReadStatistics rstats;
     context.stats = &rstats;
     context.cache_type = FileCacheType::NORMAL;
+    auto* storage = dynamic_cast<FSFileCacheStorage*>(cache._storage.get());
+    ASSERT_NE(storage, nullptr);
+    cache._pending_storage_removes.mark(normal_key(key, 0),
+                                        cache._storage_sync_remove_latency_us.get());
+    {
+        // No cell at the position: the record is not handled here, so the loader still gets to
+        // delete a leftover tmp file, and add_cell() drops the evicted block's record.
+        SCOPED_CACHE_LOCK(cache._mutex, (&cache));
+        EXPECT_FALSE(storage->handle_already_loaded_block(&cache, key, 0, kBlockSize / 2, 0,
+                                                          cache_lock));
+    }
+
     // The replacement block: reserved and held, not downloaded yet.
     auto holder = cache.get_or_set(key, 0, kBlockSize, context);
     ASSERT_EQ(holder.file_blocks.size(), 1);
     auto block = holder.file_blocks.front();
     ASSERT_EQ(block->state(), FileBlock::State::EMPTY);
-
-    auto* storage = dynamic_cast<FSFileCacheStorage*>(cache._storage.get());
-    ASSERT_NE(storage, nullptr);
-    cache._pending_storage_removes.mark(normal_key(key, 0),
-                                        cache._storage_sync_remove_latency_us.get());
     {
         SCOPED_CACHE_LOCK(cache._mutex, (&cache));
         // The evicted block was half the size of the block reserved in its place.
