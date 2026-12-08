@@ -202,7 +202,7 @@ Status AesGcmFileReader::_check_stop(const io::IOContext* io_ctx) const {
     if (_state != nullptr && _state->is_cancelled()) {
         return _state->cancel_reason();
     }
-    if (io_ctx != nullptr && io_ctx->scan_stopped()) {
+    if (io_ctx != nullptr && io_ctx->should_stop) {
         return Status::EndOfFile("Encrypted file scan stopped");
     }
     return Status::OK();

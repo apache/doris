@@ -25,7 +25,6 @@
 #include <parquet/arrow/writer.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -1317,36 +1316,6 @@ TEST(IcebergDeleteFileReaderHelperTest, LocalUriPositionDeletesOpenWithS3OutputP
         EXPECT_EQ(visitor.total_rows, 2);
         EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {0, 2}));
     }
-}
-
-TEST(IcebergDeleteFileReaderHelperTest, CooperativeStopDoesNotCompleteAnAvroDeleteRewrite) {
-    RuntimeProfile profile("stopped_avro_rewrite");
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    IcebergDeleteFileIOContext context(&state);
-    auto token = std::make_shared<std::atomic_bool>(false);
-    context.io_ctx.scan_stop_token = token;
-    TFileScanRangeParams params;
-    params.__set_file_type(TFileType::FILE_LOCAL);
-    TIcebergDeleteFileDesc file;
-    file.__set_path(
-            "./be/test/format_v2/avro/test_data/iceberg_timestamps/iceberg_position_deletes.avro");
-    file.__set_file_format(TFileFormatType::FORMAT_AVRO);
-    auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
-    options.batch_size = 1;
-    class StopAfterFirstPosition : public IcebergPositionDeleteVisitor {
-    public:
-        explicit StopAfterFirstPosition(std::atomic_bool& stopped) : token(stopped) {}
-        Status visit(const std::string&, int64_t) override {
-            ++rows;
-            token.store(true);
-            return Status::OK();
-        }
-        std::atomic_bool& token;
-        size_t rows = 0;
-    } visitor(*token);
-    const auto status = read_iceberg_position_delete_file(file, options, &visitor);
-    EXPECT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
-    EXPECT_EQ(visitor.rows, 1);
 }
 
 TEST(IcebergDeleteFileReaderHelperTest, IcebergAvroUnprojectedCivilNanosRowPreservesPositions) {

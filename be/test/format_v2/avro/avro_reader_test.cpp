@@ -927,26 +927,6 @@ private:
     bool _closed = false;
 };
 
-TEST_F(AvroReaderTest, AtomicScannerStopReturnsCleanEof) {
-    write_ids(::avro::NULL_CODEC);
-    auto input = reader();
-    ASSERT_TRUE(initialize(input.get()).ok());
-    auto request = std::make_shared<FileScanRequest>();
-    auto block = block_for({0, ROW_POSITION_COLUMN_ID}, request.get());
-    ASSERT_TRUE(input->open(request).ok());
-    auto stop = std::make_shared<std::atomic_bool>(false);
-    input->_io_ctx->scan_stop_token = stop;
-    stop->store(true, std::memory_order_relaxed);
-    size_t rows = 42;
-    bool eof = false;
-    const auto status = input->get_block(&block, &rows, &eof);
-    ASSERT_TRUE(status.ok()) << status;
-    EXPECT_TRUE(eof);
-    EXPECT_EQ(rows, 0);
-    EXPECT_EQ(block.rows(), 0);
-    EXPECT_TRUE(input->close().ok());
-}
-
 TEST_F(AvroReaderTest, QueryCancellationRetainsItsErrorStatus) {
     write_ids(::avro::NULL_CODEC);
     auto input = reader();
@@ -961,93 +941,6 @@ TEST_F(AvroReaderTest, QueryCancellationRetainsItsErrorStatus) {
     EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
     EXPECT_NE(status.to_string().find("injected Avro query cancellation"), std::string::npos);
     EXPECT_TRUE(input->close().ok());
-}
-
-TEST_F(AvroReaderTest, ContainerStopInterruptsCompressedExpansion) {
-    const auto shape = ::avro::compileJsonSchemaFromString(
-            R"({"type":"record","name":"r","fields":[{"name":"v","type":"string"}]})");
-    for (const auto codec : {::avro::DEFLATE_CODEC, ::avro::ZSTD_CODEC}) {
-        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), shape, 16 * 1024 * 1024,
-                                                            codec);
-        ::avro::GenericDatum datum(shape);
-        datum.value<::avro::GenericRecord>().fieldAt(0) =
-                ::avro::GenericDatum(std::string(8 * 1024 * 1024, 'x'));
-        writer.write(datum);
-        writer.close();
-        auto physical = reader();
-        ASSERT_TRUE(initialize(physical.get()).ok());
-        auto context = std::make_shared<io::IOContext>();
-        bool expanding = false;
-        size_t admitted = 0;
-        AvroContainerReader input(
-                physical->_tracing_file_reader, context,
-                [&](size_t bytes) {
-                    if (expanding && bytes >= 64 * 1024) {
-                        admitted += bytes;
-                        context->should_stop = true;
-                    }
-                },
-                [](const ::avro::GenericDatum&, bool) {},
-                [](size_t) { return std::shared_ptr<void> {}; }, nullptr);
-        expanding = true;
-        try {
-            (void)input.hasMoreBefore(std::numeric_limits<int64_t>::max());
-            FAIL() << "Expansion ignored the scanner stop signal";
-        } catch (const Exception& e) {
-            EXPECT_TRUE(e.to_status().is<ErrorCode::END_OF_FILE>()) << e.to_status();
-        }
-        EXPECT_LT(admitted, 1024 * 1024);
-        EXPECT_TRUE(physical->close().ok());
-    }
-}
-
-TEST_F(AvroReaderTest, ContainerStopInterruptsBufferedCollectionReadAndSkip) {
-    const std::string json = R"({"type":"record","name":"r","fields":[{"name":"v",
-      "type":{"type":"array","items":"null"}}]})";
-    // A positive block of 4096 NULL items has no item payload to trigger another file read.
-    write_header_json(json, std::vector<uint8_t> {0x80, 0x40, 0});
-    auto physical = reader();
-    ASSERT_TRUE(initialize(physical.get()).ok());
-    for (const bool skip : {false, true}) {
-        auto context = std::make_shared<io::IOContext>();
-        bool decoding = false;
-        AvroContainerReader input(
-                physical->_tracing_file_reader, context, [](size_t) {},
-                [&](const ::avro::GenericDatum&, bool before) {
-                    // Stop after read() entered, while resetting the buffered array. Checking
-                    // only at the public entry point would still decode all 4096 NULL items.
-                    if (decoding && !before) {
-                        context->should_stop = true;
-                    }
-                },
-                [](size_t) { return std::shared_ptr<void> {}; }, nullptr);
-        const auto offset = input.position();
-        input.init(input.dataSchema(), offset);
-        ASSERT_TRUE(input.hasMoreBefore(std::numeric_limits<int64_t>::max()));
-        auto datum = input.make_datum();
-        decoding = true;
-        context->should_stop = skip;
-        try {
-            if (skip) {
-                input.skip();
-            } else {
-                input.read(*datum);
-            }
-            FAIL() << "Buffered collection ignored the scanner stop signal";
-        } catch (const Exception& e) {
-            EXPECT_TRUE(e.to_status().is<ErrorCode::END_OF_FILE>()) << e.to_status();
-        }
-        if (!skip) {
-            EXPECT_TRUE(context->scan_stopped());
-            EXPECT_LT(datum->value<::avro::GenericRecord>()
-                              .fieldAt(0)
-                              .value<::avro::GenericArray>()
-                              .value()
-                              .size(),
-                      1024);
-        }
-    }
-    EXPECT_TRUE(physical->close().ok());
 }
 
 TEST_F(AvroReaderTest, VirtualLargeFilePrefixReadsRespectRangeStartBudget) {

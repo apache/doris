@@ -147,23 +147,6 @@ TEST(FileScannerV2Test, EncryptedAvroDispatchKeepsOcfRanges) {
     EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
 }
 
-TEST(FileScannerV2Test, StopTokenSurvivesScannerAndIoContextCopies) {
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    RuntimeProfile profile("stop_token");
-    std::shared_ptr<io::IOContext> copied;
-    {
-        FileScannerV2 scanner(&state, &profile, nullptr);
-        scanner._split_source =
-                std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {}, 1);
-        ASSERT_TRUE(scanner._init_io_ctx().ok());
-        copied = std::make_shared<io::IOContext>(*scanner._io_ctx);
-        EXPECT_FALSE(copied->scan_stopped());
-        scanner.try_stop();
-        EXPECT_TRUE(copied->scan_stopped());
-    }
-    EXPECT_TRUE(copied->scan_stopped());
-}
-
 TEST(FileScannerV2Test, CountStarPlaceholderIsNotASemanticProjection) {
     EXPECT_TRUE(ScanLocalStateBase::is_count_star_pushdown(TPushAggOp::type::COUNT,
                                                            std::vector<int32_t> {}));
@@ -336,7 +319,8 @@ protected:
 
     Status read_array_load(const std::vector<std::string>& values, bool repeat_source,
                            Block* output, const DataTypePtr& destination_type = nullptr,
-                           bool strict = true, const std::string& json_parser = {}) {
+                           bool strict = true, const std::string& json_parser = {},
+                           bool try_cast = false, bool outer_cast = false) {
         const auto path = (temp.path() / "strings.avro").string();
         const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
           "fields":[{"name":"instant","type":{"type":"array","items":"string"}},
@@ -360,10 +344,13 @@ protected:
         const DataTypes types {
                 selected_type,
                 repeat_source ? selected_type : make_nullable(std::make_shared<DataTypeString>())};
-        return read_load_destinations(
-                path, types,
-                {.repeat_source = repeat_source, .strict = strict, .json_parser = json_parser},
-                output);
+        return read_load_destinations(path, types,
+                                      {.repeat_source = repeat_source,
+                                       .strict = strict,
+                                       .json_parser = json_parser,
+                                       .try_cast = try_cast,
+                                       .outer_cast = outer_cast},
+                                      output);
     }
 
     struct LoadDestinationOptions {
@@ -375,6 +362,8 @@ protected:
         std::string json_parser {};
         bool fe_null_defaults = false;
         bool parser_fallback = false;
+        bool try_cast = false;
+        bool outer_cast = false;
     };
 
     static void share_load_source(TFileScanRangeParams* params, const DataTypes& types,
@@ -448,6 +437,28 @@ protected:
             params.expr_of_dest_slot[3] = params.expr_of_dest_slot.at(2);
             params.dest_sid_to_src_sid_without_trans[3] = 0;
         }
+        if (options.try_cast) {
+            auto& node = params.expr_of_dest_slot.at(2).nodes[0];
+            node.__set_node_type(TExprNodeType::TRY_CAST_EXPR);
+            node.__set_is_cast_nullable(true);
+            node.__set_opcode(TExprOpcode::TRY_CAST);
+        }
+        if (options.outer_cast) {
+            auto& expression = params.expr_of_dest_slot.at(2);
+            if (remove_nullable(destination_types[0])->get_primitive_type() == TYPE_VARIANT) {
+                // FE's explicit parser returns a generic VARIANT before the sink applies column properties.
+                const auto parsed_type =
+                        make_nullable(std::make_shared<DataTypeVariant>())->to_thrift();
+                expression.nodes[0].__set_type(parsed_type);
+                expression.nodes[0].fn.__set_ret_type(parsed_type);
+            }
+            TExprNode cast;
+            cast.__set_node_type(TExprNodeType::CAST_EXPR);
+            cast.__set_type(destination_types[0]->to_thrift());
+            cast.__set_is_nullable(true);
+            cast.__set_num_children(1);
+            expression.nodes.insert(expression.nodes.begin(), std::move(cast));
+        }
         if (options.erase_direct_mapping) {
             params.dest_sid_to_src_sid_without_trans.clear();
         }
@@ -484,6 +495,40 @@ protected:
             RETURN_IF_ERROR(scanner._table_reader->get_block(second_output, &eof));
         }
         return Status::OK();
+    }
+
+    void check_try_cast_binary_view(const std::string& path, const DataTypePtr& type, bool strict,
+                                    bool outer_cast) {
+        Block output;
+        Block null_output;
+        const auto status = read_load_destinations(
+                path, {type, make_nullable(std::make_shared<DataTypeString>())},
+                {.varbinary = true, .strict = strict, .try_cast = true, .outer_cast = outer_cast},
+                &output, &null_output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        if (remove_nullable(type)->get_primitive_type() == TYPE_ARRAY) {
+            ASSERT_NO_FATAL_FAILURE(expect_nullable_string_array(
+                    (*output.get_by_position(0).column)[0], {std::string("\xab\0", 2), ""}));
+        } else {
+            EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 0), R"(["0xAB00","0x"])");
+        }
+        ASSERT_EQ(null_output.rows(), 1);
+        EXPECT_TRUE(null_output.get_by_position(0).column->is_null_at(0));
+    }
+
+    void check_explicit_variant_parser(bool strict, bool outer_cast) {
+        const auto variant = make_nullable(std::make_shared<DataTypeVariant>(2048));
+        Block output;
+        const auto status =
+                read_array_load({"O'Reilly", std::string("a\0\n\"b", 5)}, false, &output, variant,
+                                strict, "parse_to_variant", false, outer_cast);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        EXPECT_EQ(variant->to_string(*output.get_by_position(0).column, 0),
+                  R"(["O'Reilly","a\u0000\n\"b"])");
     }
 
     void check_complex_source_null_default(const std::string& path, const DataTypePtr& type,
@@ -767,6 +812,58 @@ TEST_F(AvroLoadSourceTest, JsonbDestinationCastPreservesNestedStrings) {
     ASSERT_NO_FATAL_FAILURE(check_jsonb_array_load(""));
 }
 
+TEST_F(AvroLoadSourceTest, ExplicitStrictVariantParserUsesJsonView) {
+    for (const bool strict : {false, true}) {
+        for (const bool outer_cast : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(check_explicit_variant_parser(strict, outer_cast));
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, TryCastPreservesNestedBinaryAndJsonViews) {
+    const auto path = (temp.path() / "try_cast.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(R"({"type":"record","name":"r",
+      "fields":[{"name":"instant","type":["null",{"type":"array","items":"bytes"}]},
+        {"name":"payload","type":"string"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        for (const bool null_value : {false, true}) {
+            ::avro::GenericDatum datum(schema);
+            auto& source = datum.value<::avro::GenericRecord>().fieldAt(0);
+            source.selectBranch(null_value ? 0 : 1);
+            if (!null_value) {
+                auto& values = source.value<::avro::GenericArray>().value();
+                values.emplace_back(std::vector<uint8_t> {0xab, 0});
+                values.emplace_back(std::vector<uint8_t> {});
+            }
+            writer.write(datum);
+        }
+        writer.close();
+    }
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    const auto array = make_nullable(std::make_shared<DataTypeArray>(text));
+    const auto json = make_nullable(std::make_shared<DataTypeJsonb>());
+    for (const bool strict : {false, true}) {
+        for (const auto& type : DataTypes {array, json}) {
+            for (const bool outer_cast : {false, true}) {
+                ASSERT_NO_FATAL_FAILURE(check_try_cast_binary_view(path, type, strict, outer_cast));
+            }
+        }
+    }
+}
+
+TEST_F(AvroLoadSourceTest, TryCastJsonUsesJsonViewForNestedStrings) {
+    const auto json = make_nullable(std::make_shared<DataTypeJsonb>());
+    for (const bool strict : {false, true}) {
+        Block output;
+        const auto status = read_array_load({"O'Reilly"}, false, &output, json, strict, {}, true);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        EXPECT_EQ(json->to_string(*output.get_by_position(0).column, 0), R"(["O'Reilly"])");
+    }
+}
+
 TEST_F(AvroLoadSourceTest, JsonbErrorToNullParserPreservesNestedStrings) {
     ASSERT_NO_FATAL_FAILURE(check_jsonb_array_load("jsonb_parse_error_to_null"));
 }
@@ -865,16 +962,21 @@ TEST_F(AvroLoadSourceTest, JsonParserRetainsItsSecondArgumentWhenTheSourceIsRebo
         writer.write(datum);
         writer.close();
     }
-    Block output;
     const auto type = make_nullable(std::make_shared<DataTypeJsonb>());
-    const auto status = read_load_destinations(
-            path, {type, make_nullable(std::make_shared<DataTypeString>())},
-            {.strict = false, .json_parser = "json_parse_error_to_value", .parser_fallback = true},
-            &output);
-    ASSERT_TRUE(status.ok()) << status;
-    ASSERT_EQ(output.rows(), 1);
-    ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
-    EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 0), R"(["O'Reilly"])");
+    for (const bool outer_cast : {false, true}) {
+        Block output;
+        const auto status = read_load_destinations(
+                path, {type, make_nullable(std::make_shared<DataTypeString>())},
+                {.strict = false,
+                 .json_parser = "json_parse_error_to_value",
+                 .parser_fallback = true,
+                 .outer_cast = outer_cast},
+                &output);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(output.rows(), 1);
+        ASSERT_FALSE(output.get_by_position(0).column->is_null_at(0));
+        EXPECT_EQ(type->to_string(*output.get_by_position(0).column, 0), R"(["O'Reilly"])");
+    }
 }
 
 TEST_F(AvroLoadSourceTest, SafeWideningOfASiblingRetainsNestedBinaryBytes) {

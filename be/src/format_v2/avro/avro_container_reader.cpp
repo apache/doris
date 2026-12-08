@@ -20,7 +20,6 @@
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
-#include <snappy-sinksource.h>
 #include <snappy.h>
 #include <zlib.h>
 #define ZSTD_STATIC_LINKING_ONLY
@@ -535,12 +534,6 @@ public:
     size_t position() const { return _position; }
     size_t remaining() const { return _file->size() - _position; }
     size_t scratch_bytes() const { return _prefix_buffer.capacity(); }
-    void check_stop() const {
-        // A scanner stopped by LIMIT has reached normal EOF, rather than a query error.
-        if (_context != nullptr && _context->scan_stopped()) {
-            throw Exception(ErrorCode::END_OF_FILE, "Avro scan stopped");
-        }
-    }
     void coalesce_prefix(const AvroContainerReader::Reserve& reserve) {
         reserve(1024 * 1024);
         _prefix_buffer.resize(1024 * 1024);
@@ -559,7 +552,9 @@ public:
         require(size <= remaining(), "Truncated Avro container");
         auto* destination = static_cast<uint8_t*>(output);
         while (size != 0) {
-            check_stop();
+            if (_context != nullptr && _context->should_stop) {
+                throw Exception(ErrorCode::CANCELLED, "Avro scan cancelled");
+            }
             if (_position < _buffer_start || _position >= _buffer_start + _buffer_size) {
                 size_t read = 0;
                 auto* buffer = _prefix_buffer.empty() ? _buffer.data() : _prefix_buffer.data();
@@ -594,30 +589,6 @@ private:
     size_t _buffer_size = 0;
 };
 
-// Snappy consumes source windows while expanding back-references. A bounded Peek makes
-// buffered decode cooperative too; an entire compressed block must not become one CPU step.
-class StoppableSnappySource final : public snappy::Source {
-public:
-    StoppableSnappySource(const uint8_t* data, size_t size, const FileCursor& file)
-            : _data(reinterpret_cast<const char*>(data)), _size(size), _file(file) {}
-    size_t Available() const override { return _size; }
-    const char* Peek(size_t* length) override {
-        _file.check_stop();
-        *length = std::min(_size, size_t(64 * 1024));
-        return _data;
-    }
-    void Skip(size_t count) override {
-        _file.check_stop();
-        _data += count;
-        _size -= count;
-    }
-
-private:
-    const char* _data;
-    size_t _size;
-    const FileCursor& _file;
-};
-
 struct MetadataCursor {
     FileCursor& file;
     size_t end;
@@ -644,14 +615,6 @@ struct AvroContainerReader::Impl {
     Checkpoint checkpoint;
     Workspace workspace;
     bool hive_compatible = false;
-    size_t stop_work = 0;
-    void poll_stop() {
-        // NULL items consume no wire bytes, and continuation blocks can contain just one item.
-        // Poll by work as well as by I/O, including while skipping an unselected collection.
-        if ((stop_work++ & 1023) == 0) {
-            file.check_stop();
-        }
-    }
     RuntimeProfile::Counter* decompress_time = nullptr;
     ::avro::ValidSchema schema;
     ::avro::ValidSchema projected_schema;
@@ -895,8 +858,8 @@ struct AvroContainerReader::Impl {
                 "Invalid Avro Snappy block");
         grow_buffer(uncompressed, output_size);
         uncompressed.resize(output_size);
-        StoppableSnappySource source(compressed.data(), length, file);
-        require(snappy::RawUncompress(&source, reinterpret_cast<char*>(uncompressed.data())),
+        require(snappy::RawUncompress(reinterpret_cast<const char*>(compressed.data()), length,
+                                      reinterpret_cast<char*>(uncompressed.data())),
                 "Avro Snappy decompression failed");
         uint32_t expected = 0;
         for (size_t i = length; i < compressed.size(); ++i) {
@@ -904,7 +867,6 @@ struct AvroContainerReader::Impl {
         }
         auto actual = crc32(0, nullptr, 0);
         for (size_t offset = 0; offset < uncompressed.size();) {
-            file.check_stop();
             const auto size = std::min(size_t(64 * 1024), uncompressed.size() - offset);
             actual = crc32(actual, uncompressed.data() + offset, static_cast<uInt>(size));
             offset += size;
@@ -913,34 +875,32 @@ struct AvroContainerReader::Impl {
     }
 
     void decompress_zstandard() {
-        // Read only the frame header for admission; finding its entire compressed extent first
-        // would itself scan an arbitrarily large frame without observing LIMIT.
+        // Even a zero-byte Avro datum needs a real compressed frame when a block owns rows.
         require(!compressed.empty(), "Missing Avro Zstandard frame");
         size_t offset = 0;
         while (offset < compressed.size()) {
-            file.check_stop();
-            const auto workspace_bytes = ZSTD_estimateDStreamSize_fromFrame(
-                    compressed.data() + offset, compressed.size() - offset);
+            const auto* frame = compressed.data() + offset;
+            const auto frame_size = ZSTD_findFrameCompressedSize(frame, compressed.size() - offset);
+            require(!ZSTD_isError(frame_size), "Invalid Avro Zstandard frame");
+            const auto workspace_bytes = ZSTD_estimateDStreamSize_fromFrame(frame, frame_size);
             require(!ZSTD_isError(workspace_bytes), "Invalid Avro Zstandard window");
             auto workspace_lease = workspace(workspace_bytes);
             std::unique_ptr<ZSTD_DStream, decltype(&ZSTD_freeDStream)> stream(ZSTD_createDStream(),
                                                                               &ZSTD_freeDStream);
             require(stream != nullptr && !ZSTD_isError(ZSTD_initDStream(stream.get())),
                     "Cannot initialize Avro Zstandard decoder");
+            ZSTD_inBuffer input {frame, frame_size, 0};
             std::array<uint8_t, 64 * 1024> chunk;
             size_t remaining = 1;
-            while (remaining != 0) {
-                file.check_stop();
-                ZSTD_inBuffer input {compressed.data() + offset,
-                                     std::min(chunk.size(), compressed.size() - offset), 0};
+            while (input.pos < input.size || remaining != 0) {
                 ZSTD_outBuffer output {chunk.data(), chunk.size(), 0};
                 remaining = ZSTD_decompressStream(stream.get(), &output, &input);
                 require(!ZSTD_isError(remaining), "Avro Zstandard decompression failed");
-                offset += input.pos;
                 append(chunk.data(), output.pos);
-                require(remaining == 0 || input.pos != 0 || output.pos != 0,
+                require(input.pos != input.size || remaining == 0 || output.pos != 0,
                         "Truncated Avro Zstandard frame");
             }
+            offset += frame_size;
         }
     }
 
@@ -960,9 +920,9 @@ struct AvroContainerReader::Impl {
         size_t offset = 0;
         int result = Z_OK;
         while (result != Z_STREAM_END) {
-            file.check_stop();
             if (stream.avail_in == 0) {
-                const size_t length = std::min(size_t(64 * 1024), compressed.size() - offset);
+                const size_t length = std::min<size_t>(std::numeric_limits<uInt>::max(),
+                                                       compressed.size() - offset);
                 stream.next_in = compressed.data() + offset;
                 stream.avail_in = static_cast<uInt>(length);
                 offset += length;
@@ -1014,7 +974,6 @@ struct AvroContainerReader::Impl {
     // NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
     void read_value(const ::avro::NodePtr& input, ::avro::GenericDatum* datum, bool retained = true,
                     const ::avro::NodePtr* projected_node = nullptr) {
-        poll_stop();
         const auto node = resolved(input);
         switch (node->type()) {
         case ::avro::AVRO_NULL:
@@ -1161,7 +1120,6 @@ struct AvroContainerReader::Impl {
             }
             std::optional<bool> zero_width_child;
             for (int64_t count = read_long(data); count != 0; count = read_long(data)) {
-                poll_stop();
                 std::optional<size_t> block_end;
                 if (count < 0) {
                     require(count != std::numeric_limits<int64_t>::min(),
@@ -1357,7 +1315,6 @@ void AvroContainerReader::init(const ::avro::ValidSchema& schema, int64_t offset
 
 bool AvroContainerReader::hasMoreBefore(int64_t end) {
     auto& s = *_impl;
-    s.file.check_stop();
     while (s.remaining_rows == 0) {
         require(!s.loaded || s.data.remaining() == 0, "Avro block has trailing values");
         if (s.file.remaining() == 0 || s.file.position() >= static_cast<uint64_t>(end)) {
@@ -1394,14 +1351,12 @@ std::unique_ptr<::avro::GenericDatum> AvroContainerReader::make_datum() {
 
 void AvroContainerReader::read(::avro::GenericDatum& datum) {
     auto& s = *_impl;
-    s.file.check_stop();
     s.read_value(s.schema.root(), &datum);
     --s.remaining_rows;
 }
 
 void AvroContainerReader::skip() {
     auto& s = *_impl;
-    s.file.check_stop();
     s.read_value(s.schema.root(), nullptr);
     --s.remaining_rows;
 }

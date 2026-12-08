@@ -67,6 +67,39 @@ suite("test_stream_load_avro_read", "p0") {
         }
     }
 
+    for (boolean strict : [false, true]) {
+        for (boolean chunked : [false, true]) {
+            sql "DROP TABLE IF EXISTS avro_load_explicit_views"
+            sql """CREATE TABLE avro_load_explicit_views
+                (id BIGINT, parsed VARIANT, typed_bytes ARRAY<STRING>, invalid BIGINT)
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')"""
+            // Explicit parsers need JSON escapes; TRY_CAST must keep raw bytes and error-to-NULL semantics.
+            streamLoad {
+                table 'avro_load_explicit_views'
+                set 'format', 'avro'
+                set 'strict_mode', strict.toString()
+                set 'columns', 'id,items,array_bytes,fixed_tokens,nested_record,map_tokens,' +
+                    'parsed=parse_to_variant(items),typed_bytes=try_cast(array_bytes AS ARRAY<STRING>),' +
+                    'invalid=try_cast(items AS BIGINT)'
+                if (chunked) {
+                    inputStream new ByteArrayInputStream(fixture.bytes)
+                } else {
+                    file fixture.absolutePath
+                }
+                check { result, exception, startTime, endTime ->
+                    if (exception != null) { throw exception }
+                    def response = new JsonSlurper().parseText(result)
+                    assertEquals('Success', response.Status)
+                    assertEquals(2, response.NumberLoadedRows)
+                    assertEquals(0, response.NumberFilteredRows)
+                }
+            }
+            "order_qt_explicit_views_${strict}_${chunked}" """SELECT id, CAST(parsed AS STRING),
+                HEX(typed_bytes[1]), HEX(typed_bytes[2]), invalid
+                FROM avro_load_explicit_views ORDER BY id"""
+        }
+    }
+
     File reviewFixture = new File(context.config.dataPath, "load_p0/stream_load/avro/review_views.avro")
     for (boolean strict : [false, true]) {
         for (boolean chunked : [false, true]) {

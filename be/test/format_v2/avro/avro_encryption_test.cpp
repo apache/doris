@@ -195,21 +195,15 @@ TEST_F(AvroEncryptionTest, EncryptedRowsAndSchemaDoNotRequireProfiling) {
     }
 }
 
-TEST_F(AvroEncryptionTest, StoppedAndCancelledReadsCannotUseAuthenticatedCacheHits) {
+TEST_F(AvroEncryptionTest, CancelledReadsCannotUseAuthenticatedCacheHits) {
     const auto path = std::string(test::AVRO_ENCRYPTION_FIXTURES) + "data.avro";
     const auto key = test::avro_encryption_key(16, 0, "avro-data");
     std::vector<int32_t> ids;
     std::vector<int64_t> positions;
     auto status = read(path, key, &ids, &positions);
     ASSERT_TRUE(status.ok()) << status;
-    auto stopped = std::make_shared<std::atomic_bool>(true);
-    io_ctx->scan_stop_token = stopped;
     ids.clear();
     positions.clear();
-    status = read(path, key, &ids, &positions);
-    EXPECT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
-    EXPECT_TRUE(ids.empty());
-    // Query cancellation keeps its original error even when LIMIT has already requested a stop.
     state.cancel(Status::Cancelled("injected encrypted Avro cancellation"));
     status = read(path, key, &ids, &positions);
     EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;

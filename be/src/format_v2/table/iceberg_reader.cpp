@@ -2601,16 +2601,7 @@ Status IcebergTableReader::_read_position_delete_file(const TIcebergDeleteFileDe
         Block block = build_position_delete_block(*file_path_field, *pos_field);
         size_t read_rows = 0;
         RETURN_IF_ERROR(reader->get_block(&block, &read_rows, &eof));
-        // Avro can turn a LIMIT stop into OK/EOF. Never publish an interrupted prefix to the
-        // shared delete cache, where another scanner would treat omitted positions as live rows.
-        if (_runtime_state->is_cancelled()) {
-            return _runtime_state->cancel_reason();
-        }
-        if (delete_io_ctx->io_ctx.scan_stopped()) {
-            return Status::EndOfFile("Iceberg position delete scan stopped");
-        }
         RETURN_IF_ERROR(collector->collect(block, read_rows));
-        DBUG_EXECUTE_IF("IcebergTableReader.delete_file.after_batch", DBUG_RUN_CALLBACK());
     }
     return reader->close();
 }
@@ -2621,7 +2612,7 @@ Status IcebergTableReader::_init_position_delete_rows(
     TFileScanRangeParams delete_scan_params =
             _scan_params == nullptr ? TFileScanRangeParams() : *_scan_params;
     format::DeleteRows position_delete_rows;
-    IcebergDeleteFileIOContext delete_io_ctx(_runtime_state, _io_ctx.get());
+    IcebergDeleteFileIOContext delete_io_ctx(_runtime_state);
     for (const auto& delete_file : delete_files) {
         Status read_status = Status::OK();
         auto load_rows = [&]() -> std::shared_ptr<PositionDeleteRowsCollector::PositionDeleteFile> {
@@ -2689,7 +2680,7 @@ Status IcebergTableReader::_init_equality_delete_predicates(
     DORIS_CHECK(_split_cache != nullptr);
     TFileScanRangeParams delete_scan_params =
             _scan_params == nullptr ? TFileScanRangeParams() : *_scan_params;
-    IcebergDeleteFileIOContext delete_io_ctx(_runtime_state, _io_ctx.get());
+    IcebergDeleteFileIOContext delete_io_ctx(_runtime_state);
     for (const auto& delete_file : delete_files) {
         RETURN_IF_ERROR(
                 _read_equality_delete_file(delete_file, delete_scan_params, &delete_io_ctx));
@@ -2791,7 +2782,7 @@ Status IcebergTableReader::_prepare_equality_delete_read(
 Status IcebergTableReader::_read_equality_delete_keys(
         format::FileReader& reader, const std::vector<EqualityDeleteColumnPath>& delete_paths,
         const Block& file_block_template, const std::vector<VExprContextSPtr>& key_exprs,
-        const io::IOContext& io_ctx, EqualityDeleteFilter* result) {
+        EqualityDeleteFilter* result) {
     Block delete_block_template;
     for (size_t index = 0; index < delete_paths.size(); ++index) {
         const auto* field = delete_paths[index].back();
@@ -2804,14 +2795,6 @@ Status IcebergTableReader::_read_equality_delete_keys(
         Block block = file_block_template.clone_empty();
         size_t read_rows = 0;
         RETURN_IF_ERROR(reader.get_block(&block, &read_rows, &eof));
-        // A stopped Avro read can succeed with EOF. Cache only keys from a complete delete file;
-        // cancellation keeps its error even when the scanner's LIMIT signal is also set.
-        if (_runtime_state->is_cancelled()) {
-            return _runtime_state->cancel_reason();
-        }
-        if (io_ctx.scan_stopped()) {
-            return Status::EndOfFile("Iceberg equality delete scan stopped");
-        }
         if (read_rows > 0) {
             Block key_block;
             for (const auto& context : key_exprs) {
@@ -2821,7 +2804,6 @@ Status IcebergTableReader::_read_equality_delete_keys(
             }
             RETURN_IF_ERROR(mutable_delete_block.merge(key_block));
         }
-        DBUG_EXECUTE_IF("IcebergTableReader.delete_file.after_batch", DBUG_RUN_CALLBACK());
     }
     RETURN_IF_ERROR(reader.close());
     result->delete_block = mutable_delete_block.to_block();
@@ -2865,7 +2847,7 @@ Status IcebergTableReader::_load_equality_delete_file(const TIcebergDeleteFileDe
     RETURN_IF_ERROR(reader->open(request));
 
     return _read_equality_delete_keys(*reader, delete_paths, file_block_template, key_exprs,
-                                      delete_io_ctx->io_ctx, result);
+                                      result);
 }
 
 Status IcebergTableReader::_read_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,

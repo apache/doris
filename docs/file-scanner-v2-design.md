@@ -120,8 +120,8 @@ description remains the canonical physical resource, while the original range re
 A native file opens in fixed phases: discover its schema, declare a `TableFileMappingPlan`, let
 `TableColumnMapper` construct the authoritative mapping/request, add table dependencies and reconcile
 the mapping, then open the decoder and prepare the output materializer. Load consumers provide a
-materializer without replacing opening or cleanup. EOF, abort and cooperative stop all use the same
-physical close protocol; incomplete scans never publish condition-cache entries.
+materializer without replacing opening or cleanup. EOF and abort use the physical close protocol;
+incomplete scans never publish condition-cache entries.
 
 Raw binary output for an annotated spatial field is an explicit file-local binding in
 `FileScanRequest`. The mapper resolves its table field once. The Parquet adapter validates that

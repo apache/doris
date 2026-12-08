@@ -1556,22 +1556,18 @@ Status NativeTableReader::create_next_reader(bool* eos) {
         st = _data_reader.reader->init(_runtime_state);
     }
     if (!st.ok()) {
-        if (_io_ctx != nullptr && _io_ctx->scan_stopped() && st.is<ErrorCode::END_OF_FILE>()) {
-            // Init/open can own prefetch work even when cancellation returns EOF. Destruction
-            // alone does not run the physical reader's close protocol.
-            RETURN_IF_ERROR(close_current_reader());
+        if (_io_ctx != nullptr && _io_ctx->should_stop && st.is<ErrorCode::END_OF_FILE>()) {
             *eos = true;
+            _data_reader.reader.reset();
             return Status::OK();
         }
         return st;
     }
     st = open_reader();
     if (!st.ok()) {
-        if (_io_ctx != nullptr && _io_ctx->scan_stopped() && st.is<ErrorCode::END_OF_FILE>()) {
-            // Init/open can own prefetch work even when cancellation returns EOF. Destruction
-            // alone does not run the physical reader's close protocol.
-            RETURN_IF_ERROR(close_current_reader());
+        if (_io_ctx != nullptr && _io_ctx->should_stop && st.is<ErrorCode::END_OF_FILE>()) {
             *eos = true;
+            _data_reader.reader.reset();
             return Status::OK();
         }
         return st;
@@ -2203,11 +2199,7 @@ Status NativeTableReader::_prepare_native_batch(Block* block, bool* eos, bool* p
     if (*eos) {
         return Status::OK();
     }
-    if (_io_ctx != nullptr && _io_ctx->scan_stopped()) {
-        // LIMIT may arrive between calls; release prefetch and discard the incomplete bitmap.
-        if (_data_reader.reader != nullptr) {
-            RETURN_IF_ERROR(close_current_reader());
-        }
+    if (_io_ctx != nullptr && _io_ctx->should_stop) {
         *eos = true;
         return Status::OK();
     }
@@ -2258,9 +2250,7 @@ Status NativeTableReader::_try_aggregate_batch(Block* block, bool* eos, bool* pr
     SCOPED_TIMER(_profile.pushdown_agg_timer);
     const auto status = _try_materialize_aggregate_pushdown_rows(block, produced);
     if (!status.ok()) {
-        // An interrupted aggregate still owns a reader; complete normal stop cleanup once.
-        if (_io_ctx != nullptr && _io_ctx->scan_stopped() && status.is<ErrorCode::END_OF_FILE>()) {
-            RETURN_IF_ERROR(close_current_reader());
+        if (_io_ctx != nullptr && _io_ctx->should_stop && status.is<ErrorCode::END_OF_FILE>()) {
             *eos = true;
             *produced = true;
             return Status::OK();
@@ -2282,8 +2272,7 @@ Status NativeTableReader::_read_native_batch(Block* block, bool* has_rows) {
         RETURN_IF_ERROR(_data_reader.reader->get_block(&_data_reader.block_template, &current_rows,
                                                        &current_eof));
     }
-    // A partial read after LIMIT cannot publish a complete condition-cache bitmap.
-    const bool stopped_during_read = _io_ctx != nullptr && _io_ctx->scan_stopped();
+    const bool stopped_during_read = _io_ctx != nullptr && _io_ctx->should_stop;
     if (current_rows == 0) {
         if (current_eof) {
             _current_reader_reached_eof = !stopped_during_read;

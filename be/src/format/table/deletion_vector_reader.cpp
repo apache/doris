@@ -190,11 +190,11 @@ Status DeletionVectorReader::_open_encryption() {
 }
 
 Status DeletionVectorReader::_read_fully(size_t offset, Slice result) {
-    if (UNLIKELY(_parent_io_ctx && _parent_io_ctx->scan_stopped())) {
+    if (UNLIKELY(_parent_io_ctx && _parent_io_ctx->should_stop)) {
         return Status::EndOfFile("stop read.");
     }
     if (_io_ctx != nullptr) {
-        _io_ctx->should_stop = _parent_io_ctx->scan_stopped();
+        _io_ctx->should_stop = _parent_io_ctx->should_stop;
     }
     size_t bytes_read = 0;
     RETURN_IF_ERROR(missing_file_as_error(
@@ -207,7 +207,7 @@ Status DeletionVectorReader::_read_fully(size_t offset, Slice result) {
 }
 
 Status DeletionVectorReader::_create_file_reader() {
-    if (UNLIKELY(_parent_io_ctx && _parent_io_ctx->scan_stopped())) {
+    if (UNLIKELY(_parent_io_ctx && _parent_io_ctx->should_stop)) {
         return Status::EndOfFile("stop read.");
     }
 

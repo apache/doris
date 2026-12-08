@@ -38,7 +38,7 @@ class RuntimeProfile;
 class RuntimeState;
 
 struct IcebergDeleteFileIOContext {
-    explicit IcebergDeleteFileIOContext(RuntimeState* state, const io::IOContext* parent = nullptr);
+    explicit IcebergDeleteFileIOContext(RuntimeState* state);
 
     io::FileCacheStatistics file_cache_stats;
     io::FileReaderStats file_reader_stats;

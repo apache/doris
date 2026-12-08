@@ -194,7 +194,7 @@ protected:
     // produced=true means this call is complete without reading another physical batch.
     Status _prepare_native_batch(Block* block, bool* eos, bool* produced);
     // Attempt the current file metadata aggregate once. A successful synthetic batch bypasses
-    // physical decoding; cooperative EOF still runs native cleanup.
+    // physical decoding.
     Status _try_aggregate_batch(Block* block, bool* eos, bool* produced);
     // Read one physical batch, materialize its output, then close on file EOF. Empty filtered
     // batches leave progression to get_block(); the last nonempty batch precedes terminal EOF.

@@ -112,10 +112,17 @@ bool can_bind_typed_load_cast(const DataTypePtr& from, const DataTypePtr& to) {
            (a == b && (a == TYPE_DATETIMEV2 || a == TYPE_TIMESTAMPTZ));
 }
 
+bool is_load_cast(TExprNodeType::type type) {
+    // Both cast nodes consume the same value views while retaining their own failure policy.
+    return type == TExprNodeType::CAST_EXPR || type == TExprNodeType::TRY_CAST_EXPR;
+}
+
 bool is_load_json_parser(const std::string& name) {
-    return name == "try_parse_to_variant" || name == "json_parse" || name == "jsonb_parse" ||
-           name == "json_parse_error_to_null" || name == "jsonb_parse_error_to_null" ||
-           name == "json_parse_error_to_value" || name == "jsonb_parse_error_to_value";
+    // Explicit strict VARIANT parsing needs JSON escapes just like the implicit nullable parser.
+    return name == "parse_to_variant" || name == "try_parse_to_variant" || name == "json_parse" ||
+           name == "jsonb_parse" || name == "json_parse_error_to_null" ||
+           name == "jsonb_parse_error_to_null" || name == "json_parse_error_to_value" ||
+           name == "jsonb_parse_error_to_value";
 }
 
 // Cache the recursive formatter with the file schema, rather than allocating SerDes per row.
@@ -305,7 +312,15 @@ struct LoadTableReader::AvroLoadState {
     struct Binding {
         View view = View::LEXICAL;
         size_t source = 0;
+        size_t argument_depth = 1;
     };
+    static VExprSPtr consumer(const VExprContextSPtr& expr, const Binding& binding) {
+        auto result = expr->root();
+        for (size_t depth = 1; depth < binding.argument_depth; ++depth) {
+            result = result->children()[0];
+        }
+        return result;
+    }
     std::vector<Source> sources;
     std::vector<Binding> bindings;
     VExprContextSPtrs destinations;
@@ -320,11 +335,12 @@ struct LoadTableReader::AvroLoadState {
         }
     }
 
-    static bool needs_json(const TExprNode& root, const VExprContextSPtr& expr) {
+    static bool needs_json(const TExprNode& root, const VExprContextSPtr& expr,
+                           const VExprSPtr& consumer) {
         const bool json_cast =
-                root.node_type == TExprNodeType::CAST_EXPR &&
-                remove_nullable(expr->root()->data_type())->get_primitive_type() == TYPE_JSONB &&
-                !expr->fn_context(expr->root()->fn_context_index())->string_as_jsonb_string();
+                is_load_cast(root.node_type) &&
+                remove_nullable(consumer->data_type())->get_primitive_type() == TYPE_JSONB &&
+                !expr->fn_context(consumer->fn_context_index())->string_as_jsonb_string();
         const bool json_parser = root.node_type == TExprNodeType::FUNCTION_CALL &&
                                  root.__isset.fn && is_load_json_parser(root.fn.name.function_name);
         return json_cast || json_parser;
@@ -332,14 +348,28 @@ struct LoadTableReader::AvroLoadState {
 
     Binding choose_binding(const TExpr& tree, const TupleDescriptor& tuple,
                            const VExprContextSPtr& expr) {
-        // Rebind only a direct first argument. JSON error-to-value parsers retain their fallback
-        // subtree; SET expressions such as CONCAT(array_source, 'suffix') stay lexical.
-        if (tree.nodes.size() < 2 ||
-            (tree.nodes[0].num_children != 1 && !needs_json(tree.nodes[0], expr)) ||
-            tree.nodes[1].node_type != TExprNodeType::SLOT_REF) {
+        if (tree.nodes.size() < 2) {
             return {};
         }
-        const auto slot_id = tree.nodes[1].slot_ref.slot_id;
+        size_t node = 0;
+        auto input_consumer = expr->root();
+        // The sink can cast a parser's generic VARIANT to the column's properties. Retain
+        // every outer cast and select the actual source consumer below that unary chain.
+        while (node + 1 < tree.nodes.size() && is_load_cast(tree.nodes[node].node_type) &&
+               tree.nodes[node].num_children == 1 &&
+               tree.nodes[node + 1].node_type != TExprNodeType::SLOT_REF) {
+            ++node;
+            input_consumer = input_consumer->children()[0];
+        }
+        const auto& root = tree.nodes[node];
+        // Rebind only the consumer's direct first argument. Preserve parser fallback subtrees;
+        // arbitrary SET expressions such as CONCAT(array_source, 'suffix') remain lexical.
+        if (node + 1 == tree.nodes.size() ||
+            (root.num_children != 1 && !needs_json(root, expr, input_consumer)) ||
+            tree.nodes[node + 1].node_type != TExprNodeType::SLOT_REF) {
+            return {};
+        }
+        const auto slot_id = tree.nodes[node + 1].slot_ref.slot_id;
         for (size_t position = 0; position < sources.size(); ++position) {
             if (tuple.slots()[position]->id() != slot_id) {
                 continue;
@@ -350,18 +380,17 @@ struct LoadTableReader::AvroLoadState {
             if (!source.file_position.has_value()) {
                 return {};
             }
-            const auto& root = tree.nodes[0];
-            if (root.node_type == TExprNodeType::CAST_EXPR &&
-                can_bind_typed_load_cast(source.type, expr->root()->data_type())) {
+            if (is_load_cast(root.node_type) &&
+                can_bind_typed_load_cast(source.type, input_consumer->data_type())) {
                 source.typed = true;
-                return {.view = View::TYPED, .source = position};
+                return {.view = View::TYPED, .source = position, .argument_depth = node + 1};
             }
             // Complex Avro values need JSON escaping only for actual JSON consumers; native
             // ARRAY/MAP/STRUCT parsers use the separate lexical view and prefix grammar.
             if (is_complex_type(remove_nullable(source.type)->get_primitive_type()) &&
-                needs_json(root, expr)) {
+                needs_json(root, expr, input_consumer)) {
                 source.json = true;
-                return {.view = View::JSON, .source = position};
+                return {.view = View::JSON, .source = position, .argument_depth = node + 1};
             }
             return {};
         }
@@ -402,11 +431,12 @@ struct LoadTableReader::AvroLoadState {
             RETURN_IF_ERROR(VExpr::create_expr_tree(
                     scan_params.expr_of_dest_slot.at(destination_tuple.slots()[i]->id()), expr));
             const auto* slot = source_tuple.slots()[binding.source];
-            auto children = expr->root()->children();
+            auto input_consumer = consumer(expr, binding);
+            auto children = input_consumer->children();
             children[0] = VSlotRef::create_shared(slot->id(), cast_set<int>(position),
                                                   slot->col_unique_id(), type, slot->col_name());
             // Replacing only the source preserves every original fallback expression and policy.
-            expr->root()->set_children(std::move(children));
+            input_consumer->set_children(std::move(children));
             // Recreate the original root: CAST/TRY_CAST strictness and parser failure policy
             // belong to the FE expression, independently of the load's strict_mode.
             RETURN_IF_ERROR(expr->prepare(runtime, source_row));
@@ -750,7 +780,8 @@ Status LoadTableReader::prepare_output_materializer() {
         const auto binding = state->choose_binding(tree, *_source_tuple, _destination_exprs[i]);
         // A parser's fallback may refer to another source (or the same source lexically).
         if (binding.view == AvroLoadState::View::JSON) {
-            const auto& children = _destination_exprs[i]->root()->children();
+            const auto& children =
+                    AvroLoadState::consumer(_destination_exprs[i], binding)->children();
             for (size_t child = 1; child < children.size(); ++child) {
                 state->require_lexical(VExprContext::create_shared(children[child]));
             }

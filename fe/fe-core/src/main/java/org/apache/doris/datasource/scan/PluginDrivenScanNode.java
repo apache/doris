@@ -2418,7 +2418,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         pinMvccSnapshot();
         pinRewriteFileScope();
         queryFinishCleanup.bind(resolveScanProvider());
+        // Streaming sources enforce the same file-format admission as eager planning.
         return ConnectorScanRequest.builder(currentHandle, columns).filter(remainingFilter)
+                .backendCapabilities(commonBackendCapabilities(backendPolicy.getBackends()))
                 .countStarOnly(isTableLevelCountStarPushdown() && conjuncts.isEmpty())
                 .coarseSplitSize(isTableLevelCountStarPushdown() ? -1 : coarseSplitSizeForBeRefinement())
                 .scanContext(splitAssignment.getScanContext()).build();

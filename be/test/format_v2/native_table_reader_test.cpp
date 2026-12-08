@@ -26,7 +26,6 @@
 #include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -1516,9 +1515,6 @@ struct FakeFileReaderState {
     size_t condition_cache_num_granules = 0;
     bool eof_with_first_batch = true;
     bool inject_delete_conjunct = false;
-    std::shared_ptr<std::atomic_bool> stop_token;
-    bool stop_during_init = false;
-    bool stop_during_open = false;
     bool stop_during_aggregate = false;
     bool stop_during_read = false;
     bool not_found_during_init = false;
@@ -1553,14 +1549,6 @@ public:
             std::this_thread::sleep_for(_state->lifecycle_delay);
         }
         ++_state->init_count;
-        if (_state->stop_during_init) {
-            if (_state->stop_token) {
-                _state->stop_token->store(true);
-            } else {
-                _state->io_ctx->should_stop = true;
-            }
-            return Status::EndOfFile("cooperative stop during init");
-        }
 
         if (_state->not_found_during_init) {
             return Status::NotFound("fake table reader input is missing");
@@ -1589,14 +1577,6 @@ public:
             return Status::NotSupported("fake unsupported projection requires a placeholder");
         }
         ++_state->open_count;
-        if (_state->stop_during_open) {
-            if (_state->stop_token) {
-                _state->stop_token->store(true);
-            } else {
-                _state->io_ctx->should_stop = true;
-            }
-            return Status::EndOfFile("cooperative stop during open");
-        }
 
         _returned_batch = false;
         return Status::OK();
@@ -2682,78 +2662,6 @@ TEST(NativeTableReaderTest, OrcPhysicalSplitsUseFeTargetSize) {
     EXPECT_EQ(children[1].format_split_id_end, 4);
 }
 
-TEST(NativeTableReaderTest, CooperativeStopDuringOpenClosesPartialReaderThroughInterface) {
-    for (const bool stop_init : {false, true}) {
-        const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
-        auto column = make_table_column(0, "id", std::make_shared<DataTypeInt32>());
-        std::vector<ColumnDefinition> projected {column};
-        set_name_identifiers(&projected);
-        RuntimeState state {TQueryOptions(), TQueryGlobals()};
-        auto io = std::make_shared<io::IOContext>();
-        auto fake = std::make_shared<FakeFileReaderState>();
-        fake->io_ctx = io;
-        fake->stop_during_init = stop_init;
-        fake->stop_during_open = !stop_init;
-        std::unique_ptr<ITableReader> reader =
-                std::make_unique<FakeTableReader>(std::vector<ColumnDefinition> {file}, fake);
-        ASSERT_TRUE(reader->init({.projected_columns = projected,
-                                  .conjuncts = {},
-                                  .format = FileFormat::PARQUET,
-                                  .scan_params = nullptr,
-                                  .io_ctx = io,
-                                  .runtime_state = &state,
-                                  .scanner_profile = nullptr})
-                            .ok());
-        SplitReadOptions split;
-        split.current_range.__set_path("partial-reader");
-        ASSERT_TRUE(reader->prepare_split(split).ok());
-        auto block = build_table_block(projected);
-        bool eof = false;
-        ASSERT_TRUE(reader->get_block(&block, &eof).ok());
-        EXPECT_TRUE(eof);
-        EXPECT_EQ(fake->close_count, 1);
-        ASSERT_TRUE(reader->close().ok());
-        EXPECT_EQ(fake->close_count, 1);
-    }
-}
-
-TEST(NativeTableReaderTest, CooperativeAtomicStopClosesPartialReaderThroughInterface) {
-    for (const bool stop_init : {false, true}) {
-        const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
-        auto column = make_table_column(0, "id", std::make_shared<DataTypeInt32>());
-        std::vector<ColumnDefinition> projected {column};
-        set_name_identifiers(&projected);
-        RuntimeState state {TQueryOptions(), TQueryGlobals()};
-        auto io = std::make_shared<io::IOContext>();
-        auto fake = std::make_shared<FakeFileReaderState>();
-        fake->io_ctx = io;
-        fake->stop_token = std::make_shared<std::atomic_bool>(false);
-        io->scan_stop_token = fake->stop_token;
-        fake->stop_during_init = stop_init;
-        fake->stop_during_open = !stop_init;
-        std::unique_ptr<ITableReader> reader =
-                std::make_unique<FakeTableReader>(std::vector<ColumnDefinition> {file}, fake);
-        ASSERT_TRUE(reader->init({.projected_columns = projected,
-                                  .conjuncts = {},
-                                  .format = FileFormat::PARQUET,
-                                  .scan_params = nullptr,
-                                  .io_ctx = io,
-                                  .runtime_state = &state,
-                                  .scanner_profile = nullptr})
-                            .ok());
-        SplitReadOptions split;
-        split.current_range.__set_path("partial-reader");
-        ASSERT_TRUE(reader->prepare_split(split).ok());
-        auto block = build_table_block(projected);
-        bool eof = false;
-        ASSERT_TRUE(reader->get_block(&block, &eof).ok());
-        EXPECT_TRUE(eof);
-        EXPECT_EQ(fake->close_count, 1);
-        ASSERT_TRUE(reader->close().ok());
-        EXPECT_EQ(fake->close_count, 1);
-    }
-}
-
 TEST(NativeTableReaderTest, PrepareSplitProfilesPreviousReaderTeardown) {
     const auto file = make_file_column(0, "id", std::make_shared<DataTypeInt32>());
     std::vector<ColumnDefinition> projected {
@@ -3764,7 +3672,8 @@ TEST(NativeTableReaderTest, PushDownCountStopConvertsAggregateEndOfFileToEos) {
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
     EXPECT_TRUE(eos);
     EXPECT_EQ(block.rows(), 0);
-    EXPECT_EQ(fake_state->close_count, 1);
+    // The legacy stop path leaves cleanup to the scanner's explicit close phase.
+    EXPECT_EQ(fake_state->close_count, 0);
     ASSERT_TRUE(reader.close().ok());
     EXPECT_EQ(fake_state->close_count, 1);
 }

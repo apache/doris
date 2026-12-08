@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <atomic>
 #include <list>
 #include <map>
 #include <memory>
@@ -237,7 +236,6 @@ private:
         std::string canonical_name;
     };
 
-    std::shared_ptr<std::atomic_bool> _scan_stop_token = std::make_shared<std::atomic_bool>(false);
     const TFileScanRangeParams* _params = nullptr;
     std::shared_ptr<SplitSourceConnector> _split_source;
     bool _first_scan_range = false;

@@ -248,7 +248,7 @@ private:
                                       const std::vector<EqualityDeleteColumnPath>& delete_paths,
                                       const Block& file_block_template,
                                       const std::vector<VExprContextSPtr>& key_exprs,
-                                      const io::IOContext& io_ctx, EqualityDeleteFilter* result);
+                                      EqualityDeleteFilter* result);
     Status _load_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
                                       const TFileScanRangeParams& scan_params,
                                       IcebergDeleteFileIOContext* delete_io_ctx,
