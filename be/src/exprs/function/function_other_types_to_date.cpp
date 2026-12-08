@@ -563,31 +563,20 @@ private:
         auto& res = result_column.get_data();
         for (size_t i = 0; i < input_rows_count; ++i) {
             auto dt = data[i];
-            // TimestampTz truncation uses the session zone.
-            // Other date values use
-            // their civil representation directly; nano values may additionally fail when the
-            // truncated result is outside the signed epoch-nanosecond range.
             if constexpr (PType == TYPE_TIMESTAMPTZ) {
-                DateV2Value<DateTimeV2ValueType> local_dt;
-                const int preferred_offset = dt.convert_utc_to_local(timezone, local_dt);
-                // The session projection can leave the supported date domain, e.g. UTC
-                // year 0 with a negative offset. New FE uses the original UTC instant;
-                // keep a representable placeholder floor for these automatic requests.
-                if (is_auto_partition_boundary && !local_dt.is_valid_date()) {
+                // Automatic partitions use UTC buckets. For example, 01:00Z belongs to
+                // [00:00Z, next 00:00Z) even when the writer uses Asia/Shanghai.
+                if (is_auto_partition_boundary) {
                     dt.template datetime_trunc<Unit>();
                 } else {
+                    DateV2Value<DateTimeV2ValueType> local_dt;
+                    const int preferred_offset = dt.convert_utc_to_local(timezone, local_dt);
                     local_dt.template datetime_trunc<Unit>();
                     if constexpr (Unit == TimeUnit::SECOND || Unit == TimeUnit::MINUTE ||
                                   Unit == TimeUnit::HOUR) {
                         dt.convert_local_to_utc(timezone, local_dt, preferred_offset);
                     } else {
                         dt.convert_local_to_utc(timezone, local_dt);
-                    }
-                    // A valid local floor can still convert to an invalid UTC date:
-                    // year 0 Jan 1 at +08:00 or Gregorian year 0 Feb 29, for example.
-                    if (is_auto_partition_boundary && !dt.is_valid_date()) {
-                        dt = data[i];
-                        dt.template datetime_trunc<Unit>();
                     }
                 }
             } else {

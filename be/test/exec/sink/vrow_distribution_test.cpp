@@ -234,7 +234,7 @@ Block _timestamp_tz_block(std::initializer_list<TimestampTzValue> values) {
     return Block({{std::move(column), std::make_shared<DataTypeTimeStampTz>(6), "c1"}});
 }
 
-TEST(VRowDistributionTest, TimestampTzListPreservesLegacyRequestText) {
+TEST(VRowDistributionTest, TimestampTzListSerializesSessionOffset) {
     for (bool remote : {false, true}) {
         OperatorContext ctx;
         ctx.state.set_timezone("Asia/Shanghai");
@@ -269,7 +269,7 @@ TEST(VRowDistributionTest, TimestampTzListPreservesLegacyRequestText) {
     }
 }
 
-TEST(VRowDistributionTest, TimestampTzRangeRequestsPreserveLegacyFloorAndOriginalInstant) {
+TEST(VRowDistributionTest, TimestampTzRangeRequestsUseUtcFloor) {
     for (bool remote : {false, true}) {
         OperatorContext ctx;
         ctx.state.set_timezone("Asia/Shanghai");
@@ -303,7 +303,7 @@ TEST(VRowDistributionTest, TimestampTzRangeRequestsPreserveLegacyFloorAndOrigina
                 h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
         ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
         EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
-                  "2024-01-04 16:00:00.000000+00:00");
+                  "2024-01-04 00:00:00.000000+00:00");
     }
 }
 
@@ -349,13 +349,10 @@ TEST(VRowDistributionTest, TimestampTzRangeProjectsOnlyMissingRows) {
     ASSERT_TRUE(h->row_distribution.generate_rows_distribution(input, converted, rows, count).ok());
     EXPECT_EQ(evaluated_rows, 2);
     ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 2);
-    for (const auto& value : h->row_distribution._partitions_need_create) {
-        EXPECT_EQ(value[0].value, "2024-01-04 16:00:00.000000+00:00");
-    }
-    EXPECT_EQ(h->row_distribution._original_partition_values[0][0].value,
-              "2024-01-04 20:00:00.000000+00:00");
-    EXPECT_EQ(h->row_distribution._original_partition_values[1][0].value,
-              "2024-01-05 04:00:00.000000+00:00");
+    EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
+              "2024-01-04 00:00:00.000000+00:00");
+    EXPECT_EQ(h->row_distribution._partitions_need_create[1][0].value,
+              "2024-01-05 00:00:00.000000+00:00");
     ASSERT_EQ(h->row_distribution._batching_block->rows(), 2);
 
     auto created = partition.partitions[0];
@@ -425,15 +422,12 @@ TEST(VRowDistributionTest, TimestampTzRejectedRowsDoNotRequestPartitions) {
             EXPECT_EQ(rows[0].row_ids, (DorisVector<uint32_t> {0}));
             EXPECT_EQ(h->row_distribution._partitions_need_create.size(),
                       valid_missing_row ? 1 : 0);
-            EXPECT_EQ(h->row_distribution._original_partition_values.size(),
-                      valid_missing_row ? 1 : 0);
             EXPECT_EQ(h->row_distribution._batching_block->rows(), valid_missing_row ? 1 : 0);
             EXPECT_EQ(evaluated_rows, valid_missing_row ? 1 : 0);
             EXPECT_EQ(count, 2);
             if (valid_missing_row) {
-                ASSERT_EQ(h->row_distribution._original_partition_values.size(), 1);
-                EXPECT_EQ(h->row_distribution._original_partition_values[0][0].value,
-                          "2024-01-05 02:00:00.000000+00:00");
+                EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
+                          "2024-01-05 00:00:00.000000+00:00");
             }
         }
     }
@@ -535,13 +529,11 @@ TEST(VRowDistributionTest, TimestampTzMissingProjectionPreservesNullableRowSelec
     auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 3);
-    ASSERT_EQ(h->row_distribution._original_partition_values.size(), 3);
     for (size_t i = 0; i < 3; ++i) {
         EXPECT_EQ(h->row_distribution._partitions_need_create[i][0].is_null, i == 1);
-        EXPECT_EQ(h->row_distribution._original_partition_values[i][0].is_null, i == 1);
     }
-    EXPECT_EQ(h->row_distribution._original_partition_values[2][0].value,
-              "2024-01-05 04:00:00.000000+00:00");
+    EXPECT_EQ(h->row_distribution._partitions_need_create[2][0].value,
+              "2024-01-05 00:00:00.000000+00:00");
 }
 
 TEST(VRowDistributionTest, TimestampTzRangeSerializesYearZeroBoundary) {
@@ -574,11 +566,11 @@ TEST(VRowDistributionTest, TimestampTzRangeSerializesYearZeroBoundary) {
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
         EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
-                  "0000-01-01 08:00:00.000000+00:00");
+                  "0000-01-01 00:00:00.000000+00:00");
     }
 }
 
-TEST(VRowDistributionTest, TimestampTzRangeRequestsKeepOriginalRowsWithinEachBatch) {
+TEST(VRowDistributionTest, TimestampTzRangeRequestsDeduplicateUtcBuckets) {
     for (bool remote : {false, true}) {
         OperatorContext ctx;
         ctx.state.set_timezone("Asia/Shanghai");
@@ -600,27 +592,22 @@ TEST(VRowDistributionTest, TimestampTzRangeRequestsKeepOriginalRowsWithinEachBat
         auto h = _build_vrow_distribution_harness(ctx, schema, partition,
                                                   sink_test_utils::build_location_param(), tuple_id,
                                                   1, &_noop_create_partition_callback, nullptr);
-        auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 1, 0, 0, 0),
-                                          make_timestamptz(2024, 1, 4, 2, 0, 0, 0),
-                                          make_timestamptz(2024, 1, 4, 1, 0, 0, 0)});
+        int batch = 0;
         std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =
                 [&](TCreatePartitionRequest* request, TCreatePartitionResult* result) {
-                    EXPECT_TRUE(request->__isset.original_partition_values);
-                    ASSERT_EQ(request->original_partition_values.size(), 2);
-                    ASSERT_EQ(request->partitionValues.size(), 2);
-                    EXPECT_EQ(request->original_partition_values[0][0].value,
-                              "2024-01-04 01:00:00.000000+00:00");
-                    EXPECT_EQ(request->original_partition_values[1][0].value,
-                              "2024-01-04 02:00:00.000000+00:00");
-                    for (const auto& row : request->partitionValues) {
-                        EXPECT_EQ(row[0].value, "2024-01-03 16:00:00.000000+00:00");
-                    }
+                    ASSERT_EQ(request->partitionValues.size(), 1);
+                    EXPECT_EQ(request->partitionValues[0][0].value,
+                              batch == 0 ? "2024-01-04 00:00:00.000000+00:00"
+                                         : "2024-01-05 00:00:00.000000+00:00");
                     result->status.__set_status_code(TStatusCode::OK);
                 };
         test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(
                 "VRowDistribution.automatic_create_partition.inject_result", create);
-        for (int batch = 0; batch < 2; ++batch) {
+        for (; batch < 2; ++batch) {
+            auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4 + batch, 1, 0, 0, 0),
+                                              make_timestamptz(2024, 1, 4 + batch, 2, 0, 0, 0),
+                                              make_timestamptz(2024, 1, 4 + batch, 1, 0, 0, 0)});
             std::shared_ptr<Block> converted;
             std::vector<RowPartTabletIds> rows;
             int64_t count = input.rows();
@@ -634,44 +621,6 @@ TEST(VRowDistributionTest, TimestampTzRangeRequestsKeepOriginalRowsWithinEachBat
         DebugPoints::instance()->remove(
                 "VRowDistribution.automatic_create_partition.inject_result");
         test::set_config(config::enable_debug_points, false);
-    }
-}
-
-TEST(VRowDistributionTest, TimestampTzLegacyAndOriginalRoutingSelectDifferentPartitions) {
-    for (bool legacy_projection : {true, false}) {
-        OperatorContext ctx;
-        ctx.state.set_timezone("UTC");
-        TOlapTableSchemaParam schema;
-        TTupleId tuple_id = 0;
-        int64_t index_id = 0;
-        _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
-        auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
-                                                                     schema.slot_descs[0].id);
-        partition.partitions[0].__set_start_keys(
-                {_timestamp_tz_literal("2024-01-03 16:00:00+00:00")});
-        partition.partitions[0].__set_end_keys(
-                {_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
-        partition.partitions[1].__set_start_keys(
-                {_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
-        partition.partitions[1].__set_end_keys(
-                {_timestamp_tz_literal("2024-01-05 16:00:00+00:00")});
-        partition.__set_partition_function_exprs(
-                {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
-        auto h = _build_vrow_distribution_harness(
-                ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1);
-        // Model the old writer with the retained projection branch. Both paths find an
-        // existing partition, so an FE RPC cannot coordinate this routing cutover.
-        h->row_distribution._is_timestamptz_auto_range = !legacy_projection;
-        auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 20, 0, 0, 0)});
-        std::shared_ptr<Block> converted;
-        std::vector<RowPartTabletIds> rows;
-        int64_t count = input.rows();
-        auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
-        ASSERT_TRUE(status.ok()) << status;
-        ASSERT_EQ(rows.size(), 1);
-        ASSERT_EQ(rows[0].partition_ids.size(), 1);
-        EXPECT_EQ(rows[0].partition_ids[0], partition.partitions[legacy_projection ? 0 : 1].id);
-        EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
     }
 }
 
@@ -740,7 +689,7 @@ TEST(VRowDistributionTest, RemoteMasterUtcBoundaryContainsDstFallbackRow) {
     partition.__set_master_address(remote);
     auto h = _build_vrow_distribution_harness(ctx, schema, partition,
                                               sink_test_utils::build_location_param(), tuple_id, 1);
-    // Nov 3 23:30 EST is Nov 4 04:30 UTC. The legacy local floor plus one UTC day
+    // Nov 3 23:30 EST is Nov 4 04:30 UTC. The session-local floor plus one UTC day
     // ends at Nov 4 04:00 UTC, so it cannot contain this row after the fall-back.
     auto input = _timestamp_tz_block({make_timestamptz(2024, 11, 4, 4, 30, 0, 0)});
     std::shared_ptr<Block> converted;
@@ -750,7 +699,7 @@ TEST(VRowDistributionTest, RemoteMasterUtcBoundaryContainsDstFallbackRow) {
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
     EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
-              "2024-11-03 04:00:00.000000+00:00");
+              "2024-11-04 00:00:00.000000+00:00");
     test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->clear();
     std::function<void(TCreatePartitionRequest*, TCreatePartitionResult*)> create =

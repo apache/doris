@@ -18,6 +18,7 @@
 #include <cctz/time_zone.h>
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -41,8 +42,8 @@ namespace doris {
 namespace {
 
 void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue expected,
-                      TimestampTzValue input_value = make_timestamptz(2024, 1, 4, 1, 0, 0,
-                                                                      123456)) {
+                      TimestampTzValue input_value = make_timestamptz(2024, 1, 4, 1, 0, 0, 123456),
+                      const char* time_unit = "day") {
     const auto type = std::make_shared<DataTypeTimeStampTz>(6);
     const auto unit_type = std::make_shared<DataTypeString>();
     SCOPED_TRACE(zone);
@@ -50,7 +51,7 @@ void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue
     auto input = ColumnTimeStampTz::create();
     input->insert_value(input_value);
     auto unit = ColumnString::create();
-    unit->insert_data("day", 3);
+    unit->insert_data(time_unit, std::strlen(time_unit));
     Block block({{std::move(input), type, "input"},
                  {ColumnConst::create(std::move(unit), 1), unit_type, "unit"},
                  {nullptr, type, "result"}});
@@ -74,7 +75,7 @@ void check_date_trunc(const char* zone, bool partition_context, TimestampTzValue
 
 } // namespace
 
-TEST(DateTruncPartitionTest, TimestampTzPreservesSessionFloorForOrdinaryAndPartitionExpressions) {
+TEST(DateTruncPartitionTest, TimestampTzUsesUtcOnlyForPartitionExpressions) {
     const auto utc_midnight = make_timestamptz(2024, 1, 4, 0, 0, 0, 0);
     const std::vector<std::pair<const char*, TimestampTzValue>> cases = {
             {"UTC", utc_midnight},
@@ -83,12 +84,19 @@ TEST(DateTruncPartitionTest, TimestampTzPreservesSessionFloorForOrdinaryAndParti
             {"America/New_York", make_timestamptz(2024, 1, 3, 5, 0, 0, 0)}};
     for (const auto& [zone, local_midnight] : cases) {
         check_date_trunc(zone, false, local_midnight);
-        check_date_trunc(zone, true, local_midnight);
+        check_date_trunc(zone, true, utc_midnight);
     }
 }
 
-TEST(DateTruncPartitionTest, TimestampTzAutomaticBoundaryPreservesLegacyInstant) {
-    check_date_trunc("Asia/Shanghai", true, make_timestamptz(2024, 1, 3, 16, 0, 0, 0));
+TEST(DateTruncPartitionTest, TimestampTzAutomaticWeekUsesDorisCalendar) {
+    for (const auto* zone : {"Etc/GMT-8", "Etc/GMT+8"}) {
+        check_date_trunc(zone, true, make_timestamptz(0, 1, 1, 0, 0, 0, 0),
+                         make_timestamptz(0, 1, 1, 12, 0, 0, 0), "week");
+        check_date_trunc(zone, true, make_timestamptz(0, 1, 2, 0, 0, 0, 0),
+                         make_timestamptz(0, 1, 2, 12, 0, 0, 0), "week");
+        check_date_trunc(zone, true, make_timestamptz(0, 2, 27, 0, 0, 0, 0),
+                         make_timestamptz(0, 3, 1, 12, 0, 0, 0), "week");
+    }
 }
 
 TEST(DateTruncPartitionTest, TimestampTzAutomaticFloorStaysWithinDateDomain) {
@@ -101,7 +109,7 @@ TEST(DateTruncPartitionTest, TimestampTzAutomaticFloorStaysWithinDateDomain) {
         check_date_trunc(zone, true, make_timestamptz(0, 3, 1, 0, 0, 0, 0),
                          make_timestamptz(0, 3, 1, 1, 0, 0, 0));
     }
-    check_date_trunc("Etc/GMT-8", true, make_timestamptz(2024, 1, 4, 16, 0, 0, 0),
+    check_date_trunc("Etc/GMT-8", true, make_timestamptz(2024, 1, 4, 0, 0, 0, 0),
                      make_timestamptz(2024, 1, 4, 20, 0, 0, 0));
 }
 

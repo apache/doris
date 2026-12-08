@@ -19,8 +19,8 @@ under the License.
 
 # Find TIMESTAMPTZ AUTO LIST partitions by name
 
-For existing AUTO RANGE tables, follow the
-[upgrade procedure](timestamptz-auto-partition-upgrade.md) before resuming writes.
+Read the [compatibility policy](timestamptz-auto-partition-upgrade.md) before
+upgrading existing TIMESTAMPTZ AUTO PARTITION tables.
 
 New AUTO LIST partitions use UTC text for each TIMESTAMPTZ partition column.
 The text includes the column's fractional-second precision and the `+00:00`
@@ -80,7 +80,7 @@ Do not change the string value to make the names match. Use
 function retains its existing string-encoding behavior.
 
 The function generates a candidate name. It does not resolve a key against the
-catalog. A partition can keep an older or manually assigned name. A name collision
+catalog. A partition can have a manually assigned name. A name collision
 can also cause FE to assign a suffix such as `_1`. The function cannot infer these
 names from values alone, even with UTC input. Use `SHOW PARTITIONS FROM table_name`
 and inspect the partition values when the table contains such names.

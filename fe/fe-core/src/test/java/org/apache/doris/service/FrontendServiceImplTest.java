@@ -118,9 +118,7 @@ public class FrontendServiceImplTest extends TestWithFeService {
     public void testCreatePartitionLogsCountsWithoutInfoPayload() throws Exception {
         String value = "2024-01-04 00:00:00.123456+00:00";
         TCreatePartitionRequest request = new TCreatePartitionRequest().setDbId(-42).setTableId(7).setTxnId(9)
-                .setPartitionValues(Collections.nCopies(8192, List.of(new TNullableStringLiteral().setValue(value))))
-                .setOriginalPartitionValues(
-                        Collections.nCopies(8192, List.of(new TNullableStringLiteral().setValue(value))));
+                .setPartitionValues(Collections.nCopies(8192, List.of(new TNullableStringLiteral().setValue(value))));
         FrontendServiceImpl service = new FrontendServiceImpl(exeEnv);
         for (Level level : List.of(Level.INFO, Level.DEBUG)) {
             try (TestLogAppender appender = TestLogAppender.attach(FrontendServiceImpl.class, level)) {
@@ -128,7 +126,7 @@ public class FrontendServiceImplTest extends TestWithFeService {
                 Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
                 Assertions.assertFalse(appender.contains(Level.INFO, value));
                 Assertions.assertTrue(appender.contains(Level.INFO,
-                        "db=-42, table=7, txn=9, keys=8192, originals=8192"));
+                        "db=-42, table=7, txn=9, keys=8192"));
                 Assertions.assertEquals(level == Level.DEBUG, appender.contains(Level.DEBUG, value));
             }
         }
@@ -736,30 +734,20 @@ public class FrontendServiceImplTest extends TestWithFeService {
     }
 
     @Test
-    public void testTimestampTzCreateRejectsLegacyFloorBeforeCreatingGap() throws Exception {
-        createTable("CREATE TABLE test.partition_timestamptz_legacy_writer (id INT, ts TIMESTAMPTZ NOT NULL) "
+    public void testTimestampTzCreateUsesUtcFloorRequest() throws Exception {
+        createTable("CREATE TABLE test.partition_timestamptz_utc_writer (id INT, ts TIMESTAMPTZ NOT NULL) "
                 + "DUPLICATE KEY(id) AUTO PARTITION BY RANGE (date_trunc(ts, 'day')) "
                 + "(PARTITION p_existing VALUES [('2024-01-04 00:00:00+00:00'), "
                 + "('2024-01-05 00:00:00+00:00'))) "
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1')");
         Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
-        OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_timestamptz_legacy_writer");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_timestamptz_utc_writer");
         long existingId = table.getPartition("p_existing").getId();
-        // Shanghai's day floor for 2024-01-04 01:00 UTC precedes the existing UTC partition.
-        TCreatePartitionRequest request = createPartitionRequest(db, table, "2024-01-03 16:00:00+00:00");
-        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
-        TCreatePartitionResult legacy = impl.createPartition(request);
-        Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, legacy.getStatus().getStatusCode());
-        Assertions.assertTrue(legacy.getStatus().getErrorMsgs().get(0).contains("original partition values"));
-        Assertions.assertEquals(1, table.getPartitionNum());
-        Assertions.assertEquals(existingId, table.getPartition("p_existing").getId());
-
-        request.setOriginalPartitionValues(
-                createPartitionRequest(db, table, "2024-01-04 01:00:00+00:00").getPartitionValues());
-        TCreatePartitionResult upgraded = impl.createPartition(request);
-        Assertions.assertEquals(TStatusCode.OK, upgraded.getStatus().getStatusCode());
-        Assertions.assertEquals(1, upgraded.getPartitionsSize());
-        Assertions.assertEquals(existingId, upgraded.getPartitions().get(0).getId());
+        TCreatePartitionResult result = new FrontendServiceImpl(exeEnv).createPartition(
+                createPartitionRequest(db, table, "2024-01-04 00:00:00+00:00"));
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
+        Assertions.assertEquals(1, result.getPartitionsSize());
+        Assertions.assertEquals(existingId, result.getPartitions().get(0).getId());
         Assertions.assertEquals(1, table.getPartitionNum());
     }
 

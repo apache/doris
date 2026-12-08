@@ -4736,9 +4736,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TCreatePartitionResult createPartition(TCreatePartitionRequest request) throws TException {
-        LOG.info("Receive create partition request: db={}, table={}, txn={}, keys={}, originals={}",
-                request.getDbId(), request.getTableId(), request.getTxnId(), request.getPartitionValuesSize(),
-                request.getOriginalPartitionValuesSize());
+        LOG.info("Receive create partition request: db={}, table={}, txn={}, keys={}",
+                request.getDbId(), request.getTableId(), request.getTxnId(), request.getPartitionValuesSize());
         LOG.debug("Receive create partition request: {}", request);
         long dbId = request.getDbId();
         long txnId = request.getTxnId();
@@ -4840,35 +4839,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             partitionValues.add(request.partitionValues.get(i));
         }
-        try {
-            if (!request.isSetOriginalPartitionValues() && partitionInfo.getType() == PartitionType.RANGE
-                    && partitionInfo.getPartitionColumns().get(0).getType().isTimeStampTz()
-                    && "date_trunc".equals(PartitionExprUtil.getFunctionIntervalInfo(
-                            partitionInfo.getPartitionExprs(), partitionInfo.getType()).fnName)) {
-                // A legacy remote writer routes by its session-local floor. A gap that contains
-                // that floor can exclude the original instant, so it cannot consume split ranges.
-                throw new AnalysisException("TIMESTAMPTZ date_trunc automatic partition creation requires "
-                        + "original partition values from an upgraded backend");
-            }
-            if (request.isSetOriginalPartitionValues()) {
-                if (partitionInfo.getType() != PartitionType.RANGE
-                        || !partitionInfo.getPartitionColumns().get(0).getType().isTimeStampTz()
-                        || !"date_trunc".equals(PartitionExprUtil.getFunctionIntervalInfo(
-                                partitionInfo.getPartitionExprs(), partitionInfo.getType()).fnName)) {
-                    throw new AnalysisException("Original partition values require TIMESTAMPTZ date_trunc RANGE");
-                }
-                if (request.getOriginalPartitionValuesSize() != partitionValues.size()
-                        || request.getOriginalPartitionValues().stream().anyMatch(row -> row.size() != 1)) {
-                    throw new AnalysisException("Original partition values must align with single-column RANGE values");
-                }
-            }
-        } catch (AnalysisException ex) {
-            errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
-            result.setStatus(errorStatus);
-            LOG.warn("send create partition error status: {}", result);
-            return result;
-        }
-
         // build partition & tablets
         List<TTabletLocation> tablets = new ArrayList<>();
         List<TOlapTablePartition> partitions = Lists.newArrayList();
@@ -4882,7 +4852,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<PartitionResultSnapshot> partitionSnapshots;
         try {
             partitionSnapshots = createAutomaticPartitionSnapshots(db, olapTable,
-                    request.isSetOriginalPartitionValues() ? request.getOriginalPartitionValues() : partitionValues,
+                    partitionValues,
                     partitionInfo, loadToSingleTablet, enableAdaptiveRandomBucket);
         } catch (UserException ex) {
             errorStatus.setErrorMsgs(Lists.newArrayList(ex.getMessage()));
@@ -5395,7 +5365,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                         if (ex instanceof RangeUtils.RangeOverlapException conflict
                                 && plan.hasExpectedRange(operation.getSingeRangePartitionDesc().getPartitionName(),
                                         conflict.getRange())) {
-                            // Concurrent DDL occupied part of this planned range before ADD completed.
+                            // Concurrent DDL may have published this UTC bucket under another name.
                             throw new PartitionExprUtil.AutoPartitionConflictException(ex.getMessage(), ex);
                         }
                         LOG.warn(ex);

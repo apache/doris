@@ -181,7 +181,7 @@ private:
 
     Status _save_missing_values(const Block& input_block,
                                 std::vector<std::vector<std::string>>& col_strs, int col_size,
-                                Block* block, const std::vector<uint32_t>& filter,
+                                const std::vector<uint32_t>& filter,
                                 const std::vector<const NullMap*>& col_null_maps);
 
     void _get_tablet_ids(Block* block, int32_t index_idx, std::vector<int64_t>& tablet_ids);
@@ -239,7 +239,6 @@ private:
     // for auto partitions
     bool _is_timestamptz_auto_range = false;
     std::vector<std::vector<TNullableStringLiteral>> _partitions_need_create;
-    std::vector<std::vector<TNullableStringLiteral>> _original_partition_values;
     size_t _batching_rows = 0, _batching_bytes = 0;
     std::unordered_set<std::vector<TNullableStringLiteral>, NullableStringListHash> _deduper;
 

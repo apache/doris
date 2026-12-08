@@ -37,11 +37,8 @@ import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.thrift.TNullableStringLiteral;
 
 import com.google.common.base.Objects;
-import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
-import com.google.common.collect.RangeMap;
-import com.google.common.collect.TreeRangeMap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -236,7 +233,7 @@ public class PartitionExprUtil {
         }
     }
 
-    // TIMESTAMPTZ RANGE values are original instants, not session-local date_trunc results.
+    // TIMESTAMPTZ date_trunc RANGE requests carry UTC floors, independent of the writer session.
     public static AutoPartitionPlan planAutomaticPartitions(OlapTable olapTable,
             List<List<TNullableStringLiteral>> partitionValues, PartitionInfo partitionInfo) throws AnalysisException {
         AutoPartitionPlan result = new AutoPartitionPlan();
@@ -275,15 +272,7 @@ public class PartitionExprUtil {
                 // Use the catalog's typed parser: historical offsets such as +08:05:43 are valid.
                 // Equivalent instants and fractional precisions must produce the same LIST name.
                 typedKey = PartitionKey.createListPartitionKey(rawValues, partitionColumn);
-                if (timestampTzRange) {
-                    // A preceding row can already have planned this bucket. Reuse its interval
-                    // before reparsing or formatting bounds for every remaining row in the batch.
-                    String coveringName = lookup.ranges.get(typedKey);
-                    if (coveringName != null) {
-                        result.expectedRanges.put(coveringName, lookup.fullRanges.get(coveringName));
-                        continue;
-                    }
-                } else if (partitionType == PartitionType.LIST) {
+                if (partitionType == PartitionType.LIST) {
                     String existingName = lookup.listNames.get(typedKey);
                     if (existingName != null) {
                         result.expectedListKeys.computeIfAbsent(existingName, key -> new HashSet<>()).add(typedKey);
@@ -312,12 +301,6 @@ public class PartitionExprUtil {
                 LocalDateTime beginLocalDateTime = beginDateTime instanceof DateLiteral
                         ? ((DateLiteral) beginDateTime).getTimeFormatter()
                         : ((TimeStampNsLiteral) beginDateTime).toLocalDateTime();
-                if (timestampTzRange) {
-                    // Writers preserve legacy session floors for old FE. Use the original UTC
-                    // instant here so all writers resolve the same bucket and ADD name.
-                    beginLocalDateTime = timestampTzDateTrunc((DateLiteral) beginDateTime, intervalInfo.timeUnit);
-                    beginDateTime = new DateLiteral(beginLocalDateTime, partitionColumnType);
-                }
                 partitionName += String.format(DATETIME_NAME_FORMATTER,
                         beginLocalDateTime.getYear(), beginLocalDateTime.getMonthValue(),
                         beginLocalDateTime.getDayOfMonth(), beginLocalDateTime.getHour(),
@@ -373,7 +356,7 @@ public class PartitionExprUtil {
             }
 
             if (timestampTzRange) {
-                planTimestampTzRangePartition(lookup, partitionInfo, partitionName, partitionKeyDesc, result, typedKey);
+                planTimestampTzRangePartition(lookup, partitionInfo, partitionName, partitionKeyDesc, result);
             } else {
                 result.descriptions.put(partitionName, partitionKeyDesc);
             }
@@ -416,8 +399,7 @@ public class PartitionExprUtil {
     /** One request-local index; Catalog still checks uniqueness under its publication write lock. */
     private static class PartitionLookup {
         private final Map<PartitionKey, String> listNames = Maps.newHashMap();
-        private final RangeMap<PartitionKey, String> ranges = TreeRangeMap.create();
-        private final Map<String, Range<PartitionKey>> fullRanges = Maps.newHashMap();
+        private final Map<Range<PartitionKey>, String> rangeNames = Maps.newHashMap();
         private final Set<String> occupiedNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         private final Map<String, Integer> nextSuffixByPrefix = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
 
@@ -434,33 +416,12 @@ public class PartitionExprUtil {
                             listNames.put(key, name);
                         }
                     } else {
-                        addRange(name, ((RangePartitionItem) entry.getValue()).getItems());
+                        rangeNames.put(((RangePartitionItem) entry.getValue()).getItems(), name);
                     }
                 }
             } finally {
                 table.readUnlock();
             }
-        }
-
-        void addRange(String name, Range<PartitionKey> range) {
-            ranges.put(range, name);
-            fullRanges.put(name, range);
-        }
-
-        // The key is uncovered. Seek its neighbors without scanning the rest of the bucket.
-        Range<PartitionKey> gapContaining(PartitionKey key, Range<PartitionKey> bucket) {
-            Range<PartitionKey> gap = bucket;
-            Range<PartitionKey> before = Iterables.getFirst(ranges.subRangeMap(Range.lessThan(key))
-                    .asDescendingMapOfRanges().keySet(), null);
-            if (before != null) {
-                gap = gap.intersection(Range.atLeast(before.upperEndpoint()));
-            }
-            Range<PartitionKey> after = Iterables.getFirst(ranges.subRangeMap(Range.atLeast(key))
-                    .asMapOfRanges().keySet(), null);
-            if (after != null) {
-                gap = gap.intersection(Range.lessThan(after.lowerEndpoint()));
-            }
-            return gap;
         }
 
         String allocateName(String baseName) {
@@ -492,43 +453,21 @@ public class PartitionExprUtil {
     }
 
     private static void planTimestampTzRangePartition(PartitionLookup lookup,
-            PartitionInfo partitionInfo, String canonicalName, PartitionKeyDesc requestedDesc, AutoPartitionPlan plan,
-            PartitionKey originalKey)
+            PartitionInfo partitionInfo, String canonicalName, PartitionKeyDesc requestedDesc, AutoPartitionPlan plan)
             throws AnalysisException {
         List<Column> columns = partitionInfo.getPartitionColumns();
         Range<PartitionKey> requested = Range.closedOpen(
                 PartitionKey.createPartitionKey(requestedDesc.getLowerValues(), columns),
                 PartitionKey.createPartitionKey(requestedDesc.getUpperValues(), columns));
-        Range<PartitionKey> gap = lookup.gapContaining(originalKey, requested);
-        String baseName = gap.equals(requested) ? canonicalName
-                : "p" + timestampTzBoundaryName(gap.lowerEndpoint())
-                        + "_" + timestampTzBoundaryName(gap.upperEndpoint());
-        String name = lookup.allocateName(baseName);
-        lookup.addRange(name, gap);
-        plan.expectedRanges.put(name, gap);
-        plan.descriptions.put(name, timestampTzRangeDescription(gap));
-    }
-
-    private static PartitionKeyDesc timestampTzRangeDescription(Range<PartitionKey> range) {
-        return PartitionKeyDesc.createFixed(
-                Collections.singletonList(timestampTzPartitionValue(range.lowerEndpoint())),
-                Collections.singletonList(timestampTzPartitionValue(range.upperEndpoint())));
-    }
-
-    private static PartitionValue timestampTzPartitionValue(PartitionKey key) {
-        return key.isMaxValue() ? PartitionValue.MAX_VALUE
-                : new PartitionValue(key.getKeys().get(0).getStringValue());
-    }
-
-    private static String timestampTzBoundaryName(PartitionKey key) {
-        if (key.isMaxValue()) {
-            return "max";
+        String name = lookup.rangeNames.get(requested);
+        if (name == null) {
+            // Reuse only a complete UTC bucket. A partial range that contains its floor
+            // can exclude other rows in the bucket; catalog ADD must reject that overlap.
+            name = lookup.allocateName(canonicalName);
+            lookup.rangeNames.put(requested, name);
+            plan.descriptions.put(name, requestedDesc);
         }
-        DateLiteral literal = (DateLiteral) key.getKeys().get(0);
-        LocalDateTime dateTime = literal.getTimeFormatter();
-        return String.format("%04d%02d%02d%02d%02d%02d%06d", dateTime.getYear(), dateTime.getMonthValue(),
-                dateTime.getDayOfMonth(), dateTime.getHour(), dateTime.getMinute(), dateTime.getSecond(),
-                literal.getMicrosecond());
+        plan.expectedRanges.put(name, requested);
     }
 
     private static PartitionKeyDesc createPartitionKeyDescWithRange(LiteralExpr beginDateTime,
@@ -608,22 +547,6 @@ public class PartitionExprUtil {
             default:
                 throw new AnalysisException("Unsupported date_trunc time unit: " + timeUnit);
         }
-    }
-
-    private static LocalDateTime timestampTzDateTrunc(DateLiteral value, String timeUnit) throws AnalysisException {
-        LocalDateTime utc = value.getTimeFormatter();
-        LocalDateTime floor = "week".equals(timeUnit)
-                ? utc.minusDays((value.daynr() + 5) % 7).withHour(0).withMinute(0).withSecond(0).withNano(0)
-                : dateTrunc(utc, timeUnit);
-        // Java subtraction crosses Feb 29 in year zero. Doris March 1 belongs to
-        // the week starting Feb 27, not the Java result Feb 28.
-        LocalDateTime march = LocalDateTime.of(0, 3, 1, 0, 0);
-        if ("week".equals(timeUnit) && !utc.isBefore(march) && floor.isBefore(march)) {
-            floor = floor.minusDays(1);
-        }
-        // Doris year zero is not leap, and its first week starts at the type's lower bound.
-        LocalDateTime minimum = LocalDateTime.of(0, 1, 1, 0, 0);
-        return floor.isBefore(minimum) ? minimum : floor;
     }
 
     private static String getFormatPartitionValue(String value) {

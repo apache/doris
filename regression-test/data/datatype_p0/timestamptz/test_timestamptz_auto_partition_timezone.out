@@ -12,11 +12,11 @@
 -- !list_partitions --
 5
 
--- !list_legacy --
+-- !list_manual --
 1	2024-06-17 00:00:00.000000+00:00
 
--- !list_legacy_name --
-old_shanghai
+-- !list_manual_name --
+manual_name
 
 -- !range_values --
 1	2024-01-04 01:00:00.000000+00:00
@@ -32,34 +32,36 @@ old_shanghai
 p20240104000000
 p20240105000000
 
--- !legacy_values --
+-- !partial_values --
 1	2024-01-04 01:00:00.000000+00:00
-2	2024-01-04 20:00:00.000000+00:00
 
--- !legacy_pruned --
-2	2024-01-04 20:00:00.000000+00:00
+-- !partial_pruned --
 
--- !legacy_original --
+-- !partial_partitions --
 1
 
--- !legacy_partitions --
+-- !non_utc_rows --
+0
+
+-- !non_utc_partitions --
+1
+
+-- !week_boundary_values --
+1	0000-01-01 12:00:00.000000+00:00
+2	0000-01-02 12:00:00.000000+00:00
+3	0000-03-01 12:00:00.000000+00:00
+
+-- !week_boundary_names --
+p00000101000000
+p00000102000000
+p00000227000000
+
+-- !week_first --
+1
+
+-- !week_second --
 2
 
--- !gap_values --
-1	2024-01-04 02:00:00.000000+00:00
-2	2024-01-04 08:00:00.123456+00:00
-3	2024-01-04 16:00:00.123455+00:00
-4	2024-01-04 16:00:00.123456+00:00
-5	2024-01-04 20:00:00.000000+00:00
-
--- !gap_middle --
-2
-3
-
--- !gap_pruned --
-4
-5
-
--- !gap_partitions --
+-- !week_march --
 3
 

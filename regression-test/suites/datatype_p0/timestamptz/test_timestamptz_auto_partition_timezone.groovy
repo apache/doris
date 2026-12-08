@@ -78,15 +78,15 @@ suite("test_timestamptz_auto_partition_timezone") {
     qt_list_partitions """SELECT COUNT(*) FROM information_schema.partitions
         WHERE table_schema = DATABASE() AND table_name = 'tz_auto_list'"""
 
-    sql "DROP TABLE IF EXISTS tz_auto_list_legacy"
-    sql """CREATE TABLE tz_auto_list_legacy (id INT, ts TIMESTAMPTZ(6) NOT NULL)
+    sql "DROP TABLE IF EXISTS tz_auto_list_manual"
+    sql """CREATE TABLE tz_auto_list_manual (id INT, ts TIMESTAMPTZ(6) NOT NULL)
         DUPLICATE KEY(id) AUTO PARTITION BY LIST (ts)
-        (PARTITION old_shanghai VALUES IN ('2024-06-17 08:00:00+08:00'))
+        (PARTITION manual_name VALUES IN ('2024-06-17 08:00:00+08:00'))
         DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
-    sql "INSERT INTO tz_auto_list_legacy VALUES (1, '2024-06-17 00:00:00+00:00')"
-    order_qt_list_legacy "SELECT id, ts FROM tz_auto_list_legacy ORDER BY id"
-    order_qt_list_legacy_name """SELECT partition_name FROM information_schema.partitions
-        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_list_legacy' ORDER BY partition_name"""
+    sql "INSERT INTO tz_auto_list_manual VALUES (1, '2024-06-17 00:00:00+00:00')"
+    order_qt_list_manual "SELECT id, ts FROM tz_auto_list_manual ORDER BY id"
+    order_qt_list_manual_name """SELECT partition_name FROM information_schema.partitions
+        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_list_manual' ORDER BY partition_name"""
 
     sql "DROP TABLE IF EXISTS tz_auto_range"
     sql """CREATE TABLE tz_auto_range (id INT, ts TIMESTAMPTZ(6) NOT NULL)
@@ -106,38 +106,50 @@ suite("test_timestamptz_auto_partition_timezone") {
     order_qt_range_names """SELECT partition_name FROM information_schema.partitions
         WHERE table_schema = DATABASE() AND table_name = 'tz_auto_range' ORDER BY partition_name"""
 
-    // Preserve a range created by the old Shanghai boundary rule. Routing must use
-    // the original instant: the UTC floor of row 2 falls inside old_shanghai, but row 2 does not.
-    sql "DROP TABLE IF EXISTS tz_auto_range_legacy"
-    sql """CREATE TABLE tz_auto_range_legacy (id INT, ts TIMESTAMPTZ(6) NOT NULL)
+    // A partial range must not be extended or silently reused as a complete UTC day.
+    sql "DROP TABLE IF EXISTS tz_auto_range_partial"
+    sql """CREATE TABLE tz_auto_range_partial (id INT, ts TIMESTAMPTZ(6) NOT NULL)
         DUPLICATE KEY(id) AUTO PARTITION BY RANGE (date_trunc(ts, 'day'))
-        (PARTITION old_shanghai VALUES [('2024-01-03 16:00:00+00:00'), ('2024-01-04 16:00:00+00:00')))
+        (PARTITION partial VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-04 16:00:00+00:00')))
         DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
-    sql """INSERT INTO tz_auto_range_legacy VALUES
-        (1, '2024-01-04 01:00:00+00:00'), (2, '2024-01-04 20:00:00+00:00')"""
-    order_qt_legacy_values "SELECT id, ts FROM tz_auto_range_legacy ORDER BY id"
-    order_qt_legacy_pruned """SELECT id, ts FROM tz_auto_range_legacy
+    sql "INSERT INTO tz_auto_range_partial VALUES (1, '2024-01-04 01:00:00+00:00')"
+    test {
+        sql "INSERT INTO tz_auto_range_partial VALUES (2, '2024-01-04 20:00:00+00:00')"
+        exception "is intersected"
+    }
+    order_qt_partial_values "SELECT id, ts FROM tz_auto_range_partial ORDER BY id"
+    order_qt_partial_pruned """SELECT id FROM tz_auto_range_partial
         WHERE ts >= CAST('2024-01-04 16:00:00+00:00' AS TIMESTAMPTZ(6)) ORDER BY id"""
-    order_qt_legacy_original "SELECT id FROM tz_auto_range_legacy PARTITION(old_shanghai) ORDER BY id"
-    qt_legacy_partitions """SELECT COUNT(*) FROM information_schema.partitions
-        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_range_legacy'"""
+    qt_partial_partitions """SELECT COUNT(*) FROM information_schema.partitions
+        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_range_partial'"""
 
-    // One missing UTC bucket can represent rows in two different gaps. Preserve
-    // subsecond boundaries while creating both gaps in the same createPartition RPC.
-    sql "DROP TABLE IF EXISTS tz_auto_range_gaps"
-    sql """CREATE TABLE tz_auto_range_gaps (id INT, ts TIMESTAMPTZ(6) NOT NULL)
+    sql "DROP TABLE IF EXISTS tz_auto_range_non_utc"
+    sql """CREATE TABLE tz_auto_range_non_utc (id INT, ts TIMESTAMPTZ(6) NOT NULL)
         DUPLICATE KEY(id) AUTO PARTITION BY RANGE (date_trunc(ts, 'day'))
-        (PARTITION middle VALUES [('2024-01-04 08:00:00.123456+00:00'),
-                                  ('2024-01-04 16:00:00.123456+00:00')))
+        (PARTITION non_utc VALUES [('2024-01-03 16:00:00+00:00'), ('2024-01-04 16:00:00+00:00')))
         DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
-    sql """INSERT INTO tz_auto_range_gaps VALUES
-        (1, '2024-01-04 02:00:00+00:00'), (2, '2024-01-04 08:00:00.123456+00:00'),
-        (3, '2024-01-04 16:00:00.123455+00:00'), (4, '2024-01-04 16:00:00.123456+00:00'),
-        (5, '2024-01-04 20:00:00+00:00')"""
-    order_qt_gap_values "SELECT id, ts FROM tz_auto_range_gaps ORDER BY id"
-    order_qt_gap_middle "SELECT id FROM tz_auto_range_gaps PARTITION(middle) ORDER BY id"
-    order_qt_gap_pruned """SELECT id FROM tz_auto_range_gaps
-        WHERE ts >= CAST('2024-01-04 16:00:00.123456+00:00' AS TIMESTAMPTZ(6)) ORDER BY id"""
-    qt_gap_partitions """SELECT COUNT(*) FROM information_schema.partitions
-        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_range_gaps'"""
+    test {
+        sql "INSERT INTO tz_auto_range_non_utc VALUES (1, '2024-01-04 20:00:00+00:00')"
+        exception "is intersected"
+    }
+    qt_non_utc_rows "SELECT COUNT(*) FROM tz_auto_range_non_utc"
+    qt_non_utc_partitions """SELECT COUNT(*) FROM information_schema.partitions
+        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_range_non_utc'"""
+
+    sql "DROP TABLE IF EXISTS tz_auto_week_boundary"
+    sql """CREATE TABLE tz_auto_week_boundary (id INT, ts TIMESTAMPTZ(6) NOT NULL)
+        DUPLICATE KEY(id) AUTO PARTITION BY RANGE (date_trunc(ts, 'week')) ()
+        DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
+    sql "SET time_zone = '-08:00'"
+    sql """INSERT INTO tz_auto_week_boundary VALUES
+        (1, '0000-01-01 12:00:00+00:00'), (2, '0000-01-02 12:00:00+00:00'),
+        (3, '0000-03-01 12:00:00+00:00')"""
+    sql "SET time_zone = '+00:00'"
+    order_qt_week_boundary_values "SELECT id, ts FROM tz_auto_week_boundary ORDER BY id"
+    order_qt_week_boundary_names """SELECT partition_name FROM information_schema.partitions
+        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_week_boundary' ORDER BY partition_name"""
+    order_qt_week_first "SELECT id FROM tz_auto_week_boundary PARTITION(p00000101000000) ORDER BY id"
+    order_qt_week_second "SELECT id FROM tz_auto_week_boundary PARTITION(p00000102000000) ORDER BY id"
+    order_qt_week_march "SELECT id FROM tz_auto_week_boundary PARTITION(p00000227000000) ORDER BY id"
+
 }

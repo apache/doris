@@ -1466,9 +1466,6 @@ struct TCreatePartitionRequest {
     8: optional bool load_to_single_tablet = false
     // Whether the caller's table sink is using adaptive random bucket routing.
     9: optional bool enable_adaptive_random_bucket = false
-    // Original keys for TIMESTAMPTZ date_trunc RANGE requests, aligned with partitionValues.
-    // Keep projected values above for old Masters; upgraded Masters derive UTC buckets from these keys.
-    10: optional list<list<Exprs.TNullableStringLiteral>> original_partition_values
 }
 
 struct TCreatePartitionResult {

@@ -26,7 +26,6 @@
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <tuple>
 
 #include "common/cast_set.h"
 #include "common/logging.h"
@@ -56,23 +55,12 @@ std::pair<VExprContextSPtrs, VExprSPtrs> VRowDistribution::_get_partition_functi
 Status VRowDistribution::_save_missing_values(
         const Block& input_block,
         std::vector<std::vector<std::string>>& col_strs, // non-const ref for move
-        int col_size, Block* block, const std::vector<uint32_t>& filter,
+        int col_size, const std::vector<uint32_t>& filter,
         const std::vector<const NullMap*>& col_null_maps) {
     // de-duplication for new partitions but save all rows.
     RETURN_IF_ERROR(
             _batching_block->add_rows(&input_block, filter.data(), filter.data() + filter.size()));
     std::vector<TNullableStringLiteral> cur_row_values;
-    std::vector<TNullableStringLiteral> original_values;
-    const auto utc = cctz::utc_time_zone();
-    auto original_format = DataTypeSerDe::get_default_format_options();
-    original_format.timezone = &utc;
-    const ColumnWithTypeAndName* original = nullptr;
-    ColumnPtr original_column;
-    bool original_is_const = false;
-    if (_is_timestamptz_auto_range) {
-        original = &block->get_by_position(_vpartition->get_partition_keys()[0]);
-        std::tie(original_column, original_is_const) = unpack_if_const(original->column);
-    }
     for (int row = 0; row < col_strs[0].size(); ++row) {
         cur_row_values.clear();
         for (int col = 0; col < col_size; ++col) {
@@ -80,7 +68,7 @@ Status VRowDistribution::_save_missing_values(
             // OlapTableBlockConvertor::_validate_data() materializes destination slots so won't be const.
             const auto* null_map = col_null_maps[col]; // null map for this col
             // TIMESTAMPTZ floors contain only the selected missing rows. Other projections
-            // still use the full block; original keys below always use source row indexes.
+            // still use the full block.
             auto projection_row = _is_timestamptz_auto_range ? row : filter[row];
             node.__set_is_null((null_map && (*null_map)[projection_row])
                                        ? true
@@ -90,23 +78,8 @@ Status VRowDistribution::_save_missing_values(
             }
             cur_row_values.push_back(node);
         }
-        const auto* dedup_values = &cur_row_values;
-        if (_is_timestamptz_auto_range) {
-            // Different rows in one bucket can need different gaps. Keep each original key
-            // together with its legacy floor so an old Master can still process the request.
-            original_values = cur_row_values;
-            if (!original_values[0].is_null) {
-                original_values[0].__set_value(original->type->to_string(
-                        *original_column, index_check_const(filter[row], original_is_const),
-                        original_format));
-            }
-            dedup_values = &original_values;
-        }
-        if (_deduper.insert(*dedup_values).second) {
+        if (_deduper.insert(cur_row_values).second) {
             _partitions_need_create.emplace_back(cur_row_values);
-            if (_is_timestamptz_auto_range) {
-                _original_partition_values.emplace_back(original_values);
-            }
         }
     }
 
@@ -122,11 +95,6 @@ Status VRowDistribution::_save_missing_values(
 
 void VRowDistribution::clear_batching_stats() {
     _partitions_need_create.clear();
-    _original_partition_values.clear();
-    if (_is_timestamptz_auto_range) {
-        // Raw keys can be distinct for every row; retain them only for this request batch.
-        _deduper.clear();
-    }
     _batching_rows = 0;
     _batching_bytes = 0;
 }
@@ -146,9 +114,6 @@ Status VRowDistribution::automatic_create_partition() {
     request.__set_db_id(_vpartition->db_id());
     request.__set_table_id(_vpartition->table_id());
     request.__set_partitionValues(_partitions_need_create);
-    if (_is_timestamptz_auto_range) {
-        request.__set_original_partition_values(_original_partition_values);
-    }
     request.__set_be_endpoint(be_endpoint);
     request.__set_load_to_single_tablet(_tablet_finder->is_find_tablet_every_sink());
     request.__set_enable_adaptive_random_bucket(_tablet_finder->is_adaptive_random_bucket());
@@ -459,13 +424,13 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     auto format_options = DataTypeSerDe::get_default_format_options();
     // UTC year-zero midnight would become year -1 in -08:00 and fail serialization.
     const auto utc = cctz::utc_time_zone();
-    // Preserve legacy floor instants for old FE, regardless of Master changes after open.
-    // New FE derives UTC buckets from original_partition_values. LIST keeps its legacy text.
+    // Serialize UTC RANGE floors with an explicit UTC offset. LIST values retain the
+    // session offset and FE resolves their typed instant.
     format_options.timezone = _is_timestamptz_auto_range ? &utc : &_state->timezone_obj();
 
     ColumnPtr selected_projection;
     if (_is_timestamptz_auto_range) {
-        // Routing uses original instants. Evaluate legacy floors only for rows that need an
+        // Routing uses original instants. Evaluate UTC floors only for rows that need an
         // RPC, e.g. two missing rows in an otherwise covered 8192-row block, never on replay.
         DORIS_CHECK(part_exprs.size() == 1);
         Selector selector(_missing_map.data(), _missing_map.data() + _missing_map.size());
@@ -498,8 +463,8 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     size_t old_bt_rows = _batching_rows;
     size_t old_bt_bytes = _batching_bytes;
 
-    RETURN_IF_ERROR(_save_missing_values(input_block, col_strs, part_col_num, block, _missing_map,
-                                         col_null_maps));
+    RETURN_IF_ERROR(
+            _save_missing_values(input_block, col_strs, part_col_num, _missing_map, col_null_maps));
 
     size_t new_bt_rows = _batching_block->rows();
     size_t new_bt_bytes = _batching_block->bytes();
@@ -646,7 +611,7 @@ Status VRowDistribution::generate_rows_distribution(
         DORIS_CHECK(part_funcs.size() == 1);
         // Persisted bounds and pruning describe original instants. A Jan 4 20:00Z row
         // cannot use a range ending at 16:00Z merely because its day floor fits it.
-        // Missing rows calculate their legacy request floors later in _deal_missing_map.
+        // Missing rows calculate their UTC request floors later in _deal_missing_map.
         _vpartition->set_transformed_slots({});
     } else if (_vpartition->is_projection_partition()) {
         // calc the start value of missing partition ranges.
