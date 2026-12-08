@@ -18,10 +18,13 @@
 // CREATE INDEX changes table metadata without building an index for historical rowsets.
 // Write objects explicitly: an ordinary STRING-to-VARIANT cast remains a scalar string,
 // even when its displayed text looks like JSON, and cannot establish a subpath match.
-suite("test_variant_search_historical_rowset_index", "p0") {
+suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
     // Cloud requires this flag and a non-tokenized index for metadata-only creation.
     // A tokenized index uses full schema change and rebuilds the historical rowsets.
     sql "SET enable_add_index_for_new_data = true"
+    sql "SET group_commit = 'off_mode'"
+    sql "SET enable_sql_cache = false"
+    sql "SET enable_query_cache = false"
     sql "SET debug_variant_enable_doc_mode = false"
     sql "SET debug_variant_doc_materialization_min_rows = 0"
     sql "DROP TABLE IF EXISTS test_variant_search_historical_rowset_index"
@@ -29,7 +32,8 @@ suite("test_variant_search_historical_rowset_index", "p0") {
         CREATE TABLE test_variant_search_historical_rowset_index (
             id INT,
             title TEXT,
-            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "2048")>,
+            v VARIANT<PROPERTIES("variant_max_subcolumns_count"="1", "variant_sparse_hash_shard_count"="3",
+                "variant_enable_nested_group"="false")>,
             INDEX idx_title(title) USING INVERTED
                 PROPERTIES("parser"="unicode", "support_phrase"="true")
         ) DUPLICATE KEY(id)
@@ -41,7 +45,7 @@ suite("test_variant_search_historical_rowset_index", "p0") {
         )
     """
     sql """INSERT INTO test_variant_search_historical_rowset_index VALUES
-        (1, 'miss', parse_to_variant('{"missing":"hit"}')),
+        (1, 'miss', parse_to_variant('{"missing":"hit","rare":"needle"}')),
         (2, 'hit', parse_to_variant('{}')),
         (3, 'miss', parse_to_variant('{"missing":"miss"}')),
         (4, 'hit', parse_to_variant('{"missing":"hit"}'))"""
@@ -94,7 +98,7 @@ suite("test_variant_search_historical_rowset_index", "p0") {
     checkUnavailable()
 
     sql """INSERT INTO test_variant_search_historical_rowset_index VALUES
-        (5, 'miss', parse_to_variant('{"missing":"hit"}')),
+        (5, 'miss', parse_to_variant('{"missing":"hit","rare":"needle"}')),
         (6, 'miss', parse_to_variant('{"missing":"miss"}'))"""
     sql "SYNC"
     qt_mixed_values """
@@ -138,4 +142,51 @@ suite("test_variant_search_historical_rowset_index", "p0") {
             }
         }
     }
+
+    def checkSparse = { phase ->
+        sql "SET describe_extend_variant_column=true"
+        def fields = sql("DESC test_variant_search_historical_rowset_index").collect { it[0] }
+        assertTrue(fields.contains("v.missing"), fields.toString())
+        assertFalse(fields.contains("v.rare"), fields.toString())
+        quickTest("${phase}_sparse_reference", """
+            SELECT id FROM test_variant_search_historical_rowset_index
+            WHERE CAST(v['rare'] AS STRING) = 'needle' ORDER BY id
+        """)
+        test {
+            sql """SELECT id FROM test_variant_search_historical_rowset_index
+                   WHERE SEARCH('v.rare:needle') ORDER BY id"""
+            exception "SEARCH index unavailable for Variant field 'v.rare'"
+        }
+        sql "SET enable_match_without_inverted_index=true"
+        for (def useIndex : [true, false]) {
+            sql "SET enable_inverted_index_query=${useIndex}"
+            quickTest("${phase}_sparse_match_${useIndex}", """
+                SELECT id FROM test_variant_search_historical_rowset_index
+                WHERE CAST(v['rare'] AS STRING) MATCH_ANY 'needle' ORDER BY id
+            """)
+        }
+        sql "SET enable_inverted_index_query=true"
+    }
+    checkSparse("mixed")
+
+    // Rewrite the unindexed historical rows and the indexed newer rows together.
+    setBeConfigTemporary([enable_ordered_data_compaction: false,
+                          enable_vertical_compaction: true,
+                          enable_vertical_compact_variant_subcolumns: true]) {
+        trigger_and_wait_compaction("test_variant_search_historical_rowset_index", "full")
+    }
+    sql "SET enable_inverted_index_query_cache = false"
+    qt_compacted_variant_matches """
+        SELECT id FROM test_variant_search_historical_rowset_index
+        WHERE SEARCH('v.missing:hit') ORDER BY id
+    """
+    qt_compacted_variant_dsl_not """
+        SELECT id FROM test_variant_search_historical_rowset_index
+        WHERE SEARCH('NOT v.missing:hit') ORDER BY id
+    """
+    qt_compacted_variant_sql_not """
+        SELECT id FROM test_variant_search_historical_rowset_index
+        WHERE NOT SEARCH('v.missing:hit') ORDER BY id
+    """
+    checkSparse("compacted")
 }
