@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <latch>
 #include <memory>
 #include <optional>
@@ -67,6 +68,7 @@
 #include "storage/index/inverted/snii/format/sampled_term_index.h"
 #include "storage/index/inverted/snii/io/local_file.h"
 #include "storage/index/inverted/snii/query/bm25_scorer.h"
+#include "storage/index/inverted/snii/snii_container_test_util.h"
 #include "storage/index/inverted/snii/snii_doris_adapter.h"
 #include "storage/index/inverted/snii/snii_prx_profile.h"
 #include "storage/index/inverted/snii/snii_query_oracle.h"
@@ -329,6 +331,32 @@ Status write_nullable_phrase_segment(std::string_view index_path_prefix, bool ha
     return local_file.finalize();
 }
 
+Status write_index_file(std::string_view index_path_prefix, const std::vector<uint8_t>& image) {
+    doris::snii::io::LocalFileWriter local_file;
+    RETURN_IF_ERROR(local_file.open(
+            InvertedIndexDescriptor::get_index_file_path_v2(std::string(index_path_prefix))));
+    RETURN_IF_ERROR(local_file.append(doris::snii::Slice(image.data(), image.size())));
+    return local_file.finalize();
+}
+
+// Rewrites the metadata of the index file under `index_path_prefix` with valid checksums, placing
+// `appended` where the metadata groups began.
+Status rewrite_index_file_metadata(
+        std::string_view index_path_prefix,
+        const std::function<void(std::vector<TextIndexMetadata>*)>& change,
+        const std::vector<uint8_t>& appended = {}) {
+    std::vector<uint8_t> image;
+    {
+        doris::snii::io::LocalFileReader local_file;
+        RETURN_IF_ERROR(local_file.open(
+                InvertedIndexDescriptor::get_index_file_path_v2(std::string(index_path_prefix))));
+        RETURN_IF_ERROR(local_file.read_at(0, static_cast<size_t>(local_file.size()), &image));
+    }
+    std::vector<uint8_t> rewritten;
+    RETURN_IF_ERROR(rewrite_metadata(image, change, &rewritten, appended));
+    return write_index_file(index_path_prefix, rewritten);
+}
+
 class FixedCollectionStatistics final : public CollectionStatistics {
 public:
     float get_or_calculate_idf(const std::wstring& field_name, const std::wstring& term) override {
@@ -534,9 +562,9 @@ Status build_corrupt_df_logical_index(const CorruptDfSpec& spec, CorruptDfLogica
         RETURN_IF_ERROR(out->file->append(null_frame.view()));
     }
     RETURN_IF_ERROR(out->file->finalize());
-    return doris::snii::reader::LogicalIndexReader::open(out->file.get(), core_frame.view(),
-                                                         sampled_frame.view(),
-                                                         directory_frame.view(), &out->reader);
+    return doris::snii::reader::LogicalIndexReader::open(
+            out->file.get(), core_frame.view(), sampled_frame.view(), directory_frame.view(),
+            /*sections_end=*/out->file->size(), &out->reader);
 }
 
 // A reader for the corruption fixtures. The corrupt logical index is handed to
@@ -809,6 +837,109 @@ TEST_F(SniiIndexReaderCountFallback, FunctionMatchCacheHitLoadsNullFromSelectedR
     EXPECT_EQ(cache_hit.stats.inverted_index_query_cache_hit, 1);
     EXPECT_EQ(searcher_opens.load(std::memory_order_relaxed), 1);
     EXPECT_TRUE(has_cached_null_bitmap(_meta, opened));
+}
+
+// The NULL rows must agree with the Core statistics and lie in the document domain before they are
+// cached: IS NULL and every NOT form of a MATCH answer from them. Each case keeps all checksums
+// valid; the fixture has 4 rows and NULL row 1.
+TEST_F(SniiIndexReaderCountFallback, NullBitmapDisagreeingWithCoreIsCorruptedAndNotCached) {
+    using Groups = std::vector<TextIndexMetadata>;
+    doris::snii::format::NullBitmapWriter outside_domain;
+    outside_domain.add_null(1);
+    outside_domain.add_null(9);
+    doris::snii::ByteSink outside_domain_frame;
+    ASSERT_NO_FATAL_FAILURE(
+            assert_ok(outside_domain.finish(/*doc_count=*/4, &outside_domain_frame)));
+
+    struct Case {
+        const char* name;
+        std::function<void(Groups*)> change;
+        std::vector<uint8_t> appended;
+    };
+    const std::vector<Case> cases {
+            {.name = "more_nulls_than_the_bitmap",
+             .change = [](Groups* groups) { groups->front().core.stats.null_count = 2; },
+             .appended = {}},
+            {.name = "more_rows_than_the_bitmap",
+             .change =
+                     [](Groups* groups) {
+                         groups->front().core.stats.doc_count = 5;
+                         groups->front().core.stats.indexed_doc_count = 5;
+                     },
+             .appended = {}},
+            {.name = "null_row_outside_the_domain",
+             .change =
+                     [&](Groups* groups) {
+                         // The appended frame starts where the metadata groups began.
+                         doris::snii::format::CoreMetadata& core = groups->front().core;
+                         core.stats.null_count = 2;
+                         core.section_refs.null_bitmap = {
+                                 .offset = groups->front().entry.core_metadata.offset,
+                                 .length = outside_domain_frame.size()};
+                     },
+             .appended = outside_domain_frame.buffer()},
+            {.name = "null_rows_without_a_bitmap",
+             .change =
+                     [](Groups* groups) {
+                         doris::snii::format::CoreMetadata& core = groups->front().core;
+                         core.section_refs.null_bitmap = {};
+                     },
+             .appended = {}},
+    };
+    for (const Case& c : cases) {
+        const std::string path = std::string(kTestDir) + "/" + c.name;
+        ASSERT_NO_FATAL_FAILURE(assert_ok(write_nullable_phrase_segment(path, /*has_null=*/true)));
+        ASSERT_NO_FATAL_FAILURE(assert_ok(rewrite_index_file_metadata(path, c.change, c.appended)));
+        OpenedSniiIndex opened;
+        ASSERT_NO_FATAL_FAILURE(assert_ok(open_snii_index(&_meta, path, &opened)));
+        QueryExecutionContext execution(/*enable_query_cache=*/true);
+        InvertedIndexQueryCacheHandle handle;
+
+        const Status status = opened.index_reader->read_null_bitmap(execution.context, &handle);
+
+        EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << c.name << ": " << status;
+        EXPECT_FALSE(has_cached_null_bitmap(_meta, opened)) << c.name;
+    }
+}
+
+// A posting whose windows hold more rows than its df fails the query before its rows reach the
+// query cache, so the segment iterator evaluates the predicate row by row instead.
+TEST_F(SniiIndexReaderCountFallback, PostingHoldingMoreRowsThanDfFailsBeforeTheQueryCache) {
+    constexpr uint32_t kRows = 4000;
+    std::vector<PostingDoc> docs = docs_with_one_position(0, kRows, 0);
+    docs.erase(docs.begin() + 1500);
+    doris::snii::writer::SniiIndexInput input;
+    input.index_id = kIndexId;
+    input.index_suffix = "";
+    input.config = doris::snii::format::IndexConfig::kDocsPositions;
+    input.doc_count = kRows;
+    input.terms = {make_term("gap", std::move(docs))};
+    MemoryFile memory_file;
+    doris::snii::writer::SniiCompoundWriter compound(&memory_file);
+    ASSERT_NO_FATAL_FAILURE(assert_ok(compound.add_logical_index(input)));
+    ASSERT_NO_FATAL_FAILURE(assert_ok(compound.finish()));
+    std::vector<uint8_t> image = memory_file.data();
+    ASSERT_NO_FATAL_FAILURE(assert_ok(raise_sparse_window_doc_count(&image, kIndexId, "", "gap")));
+    const std::string path = std::string(kTestDir) + "/raised_window_doc_count";
+    ASSERT_NO_FATAL_FAILURE(assert_ok(write_index_file(path, image)));
+    OpenedSniiIndex opened;
+    ASSERT_NO_FATAL_FAILURE(assert_ok(open_snii_index(&_meta, path, &opened)));
+
+    for (const InvertedIndexQueryType query_type :
+         {InvertedIndexQueryType::MATCH_ANY_QUERY, InvertedIndexQueryType::MATCH_PHRASE_QUERY}) {
+        QueryExecutionContext execution(/*enable_query_cache=*/true);
+        const Field query_value = Field::create_field<TYPE_STRING>(std::string("gap"));
+        std::shared_ptr<roaring::Roaring> bitmap;
+        const Status status = opened.index_reader->query(execution.context, "content", query_value,
+                                                         query_type, bitmap);
+
+        EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << query_type_to_string(query_type) << ": " << status << "; rows "
+                << (bitmap == nullptr ? 0 : bitmap->cardinality());
+        EXPECT_EQ(execution.stats.inverted_index_query_cache_insert, 0)
+                << query_type_to_string(query_type);
+    }
 }
 
 TEST_F(SniiIndexReaderCountFallback, PublicPhraseQueryLeaderRecordsPrxWork) {

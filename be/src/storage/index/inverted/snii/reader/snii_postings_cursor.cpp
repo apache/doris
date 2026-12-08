@@ -285,6 +285,7 @@ Status SniiPostingsCursor::_read_prelude() {
         if (_wants_prx() && !prelude->has_prx()) {
             return posting_corrupted("snii postings: positions requested but prelude has none");
         }
+        RETURN_IF_ERROR(check_window_directory(*prelude, _entry, _idx.stats().doc_count));
         _prelude = std::move(prelude);
         _window_count = _prelude->n_windows();
         _windows.assign(_window_count, WindowBytes {});
@@ -591,9 +592,7 @@ Status SniiPostingsCursor::_window_docids(uint32_t window, const WindowMeta& met
     RETURN_IF_ERROR(_ensure_dd(window));
     RETURN_IF_ERROR(format::decode_dd_region(_windows[window].dd, dd_region_meta(meta),
                                              meta.win_base, target));
-    if (target->size() != meta.doc_count) {
-        return posting_corrupted("snii postings: frq doc_count mismatch");
-    }
+    RETURN_IF_ERROR(check_window_docids(*target, meta, window));
     *docs = *target;
     return Status::OK();
 }
@@ -632,9 +631,7 @@ Status SniiPostingsCursor::_decode_single(index_query::PostingsBlock* block) {
     if (_docs.empty()) {
         RETURN_IF_ERROR(
                 format::decode_dd_region(_windows[0].dd, _entry.dd_meta, /*win_base=*/0, &_docs));
-        if (_docs.size() != _entry.df) {
-            return posting_corrupted("snii postings: posting doc count differs from df");
-        }
+        RETURN_IF_ERROR(check_flat_docids(_docs, _entry, _idx.stats().doc_count));
     }
     _block_docs = _docs;
     _dense = false;

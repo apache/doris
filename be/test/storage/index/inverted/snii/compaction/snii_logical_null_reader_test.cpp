@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <roaring/roaring.hh>
 #include <utility>
 #include <vector>
 
@@ -143,9 +144,9 @@ LogicalImage build_logical_image(uint64_t stats_doc_count, uint64_t stats_null_c
 
 Status open_logical(BufferFileReader* file, const LogicalImage& image,
                     reader::LogicalIndexReader* out) {
-    return reader::LogicalIndexReader::open(file, Slice(image.core),
-                                            Slice(image.sampled_term_index),
-                                            Slice(image.dict_block_directory), out);
+    return reader::LogicalIndexReader::open(
+            file, Slice(image.core), Slice(image.sampled_term_index),
+            Slice(image.dict_block_directory), /*sections_end=*/file->size(), out);
 }
 
 TEST(SniiLogicalNullReaderTest, ReturnsSparseNullDocidsInAscendingOrder) {
@@ -177,6 +178,15 @@ TEST(SniiLogicalNullReaderTest, MissingSectionIsEmptyOnlyWhenStatsAreEmpty) {
             EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
             EXPECT_TRUE(null_docids.empty());
         }
+
+        // The bitmap form also drops the rows its output held before.
+        roaring::Roaring null_bitmap;
+        null_bitmap.add(99);
+        status = index.read_null_bitmap(&null_bitmap);
+        EXPECT_TRUE(null_count == 0 ? status.ok()
+                                    : status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << status.to_string();
+        EXPECT_TRUE(null_bitmap.isEmpty()) << null_count;
     }
 }
 
@@ -214,16 +224,11 @@ TEST(SniiLogicalNullReaderTest, RejectsRegionPastFileAndShortRead) {
             format::RegionRef {.offset = 0, .length = frame.size() + 1});
     BufferFileReader past_eof_file(std::move(past_eof.file));
     reader::LogicalIndexReader past_eof_index;
-    ASSERT_TRUE(open_logical(&past_eof_file, past_eof, &past_eof_index).ok());
-    reader::NullDocidsScanMemory memory;
-    EXPECT_TRUE(past_eof_index.null_docids_scan_memory(&memory)
-                        .is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
-    EXPECT_EQ(memory.frame_bytes, 0);
-    EXPECT_EQ(memory.output_bytes, 0);
-    std::vector<uint32_t> null_docids;
-    EXPECT_TRUE(past_eof_index.read_null_docids(&null_docids)
+    // The region ends past the sections, so open rejects it before anything reads it.
+    EXPECT_TRUE(open_logical(&past_eof_file, past_eof, &past_eof_index)
                         .is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
 
+    std::vector<uint32_t> null_docids;
     LogicalImage short_read = build_logical_image(
             /*stats_doc_count=*/8, /*stats_null_count=*/1, build_null_frame({2}, 8));
     BufferFileReader short_read_file(std::move(short_read.file));
@@ -257,9 +262,21 @@ TEST(SniiLogicalNullReaderTest, RejectsInvalidSectionEnvelope) {
         BufferFileReader file(std::move(image.file));
         reader::LogicalIndexReader index;
         ASSERT_TRUE(open_logical(&file, image, &index).ok());
+        // Each frame holds a valid bitmap that matches the stats, so only the envelope checks
+        // can reject it. Every reader must, and none may reserve memory for it first.
         std::vector<uint32_t> null_docids;
         EXPECT_TRUE(index.read_null_docids(&null_docids)
                             .is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
+        bool reserved = false;
+        EXPECT_TRUE(index.read_null_docids(&null_docids, [&reserved](uint64_t /*bytes*/) {
+                             reserved = true;
+                             return Status::OK();
+                         }).is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
+        EXPECT_FALSE(reserved);
+        roaring::Roaring null_bitmap;
+        EXPECT_TRUE(index.read_null_bitmap(&null_bitmap)
+                            .is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
+        EXPECT_TRUE(null_bitmap.isEmpty());
     }
 }
 
