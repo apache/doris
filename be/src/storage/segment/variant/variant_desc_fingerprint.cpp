@@ -46,16 +46,13 @@ namespace doris::variant_util {
 
 namespace {
 
-constexpr uint32_t segment_layout_version = 1;
-constexpr uint32_t fingerprint_format_version = 2;
 constexpr size_t sha256_hex_size = 2 * SHA256_DIGEST_LENGTH;
-constexpr int sha256_word_count = SHA256_DIGEST_LENGTH / sizeof(uint64_t);
-using Sha256Words = std::array<uint64_t, sha256_word_count>;
+using Sha256Bytes = std::array<char, SHA256_DIGEST_LENGTH>;
 
 bvar::Adder<int64_t> desc_rowsets_read("variant_desc_fingerprint_rowsets_read");
 bvar::Adder<int64_t> desc_rowsets_skipped("variant_desc_fingerprint_rowsets_skipped");
 
-std::string sha256(std::string_view input) {
+std::string sha256_hex(std::string_view input) {
     SHA256Digest digest;
     digest.reset(input.data(), input.size());
     return std::string(digest.digest());
@@ -67,12 +64,11 @@ bool is_sha256_hex(std::string_view value) {
            });
 }
 
-Sha256Words sha256_words(std::string_view input) {
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> digest;
-    SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(), digest.data());
-    Sha256Words words;
-    decode_fixed64_le_array(words.data(), digest.data(), words.size());
-    return words;
+Sha256Bytes sha256_bytes(std::string_view input) {
+    Sha256Bytes digest;
+    SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
+           reinterpret_cast<unsigned char*>(digest.data()));
+    return digest;
 }
 
 // Keep the type information used by DataTypeFactory and the physical Variant
@@ -96,7 +92,7 @@ void project_column(const segment_v2::ColumnMetaPB& input, segment_v2::ColumnMet
     }
 }
 
-Sha256Words physical_segment_set_digest(const RowsetMeta& rowset) {
+Sha256Bytes physical_segment_set_digest(const RowsetMeta& rowset) {
     std::string input;
     put_length_prefixed_slice(&input, Slice(rowset.rowset_id().to_string()));
     put_length_prefixed_slice(&input, Slice(rowset.resource_id()));
@@ -105,20 +101,18 @@ Sha256Words physical_segment_set_digest(const RowsetMeta& rowset) {
     for (auto segment : rowset.segments()) {
         put_fixed64_le(&input, segment.id());
     }
-    return sha256_words(input);
+    return sha256_bytes(input);
 }
 
 std::string_view validated_rowset_digest(const RowsetMeta& rowset) {
     const auto& fingerprint = rowset.variant_desc_fingerprint();
-    if (fingerprint.format_version() != fingerprint_format_version ||
-        fingerprint.layout_sha256_words_size() != sha256_word_count ||
-        fingerprint.segment_set_sha256_words_size() != sha256_word_count ||
-        !std::ranges::equal(fingerprint.segment_set_sha256_words(),
+    if (fingerprint.layout_digest().size() != SHA256_DIGEST_LENGTH ||
+        fingerprint.segment_set_digest().size() != SHA256_DIGEST_LENGTH ||
+        !std::ranges::equal(fingerprint.segment_set_digest(),
                             physical_segment_set_digest(rowset))) {
         return {};
     }
-    return {reinterpret_cast<const char*>(fingerprint.layout_sha256_words().data()),
-            SHA256_DIGEST_LENGTH};
+    return fingerprint.layout_digest();
 }
 
 } // namespace
@@ -184,12 +178,11 @@ std::string build_segment_desc_fingerprint(const segment_v2::SegmentFooterPB& fo
 
     std::ranges::sort(entries);
     std::string input;
-    put_fixed32_le(&input, segment_layout_version);
     put_fixed32_le(&input, static_cast<uint32_t>(schema.storage_format()));
     for (const auto& entry : entries) {
         put_length_prefixed_slice(&input, Slice(entry));
     }
-    return sha256(input);
+    return sha256_hex(input);
 }
 
 void set_rowset_desc_fingerprint(RowsetMeta& rowset,
@@ -228,12 +221,10 @@ void set_rowset_desc_fingerprint(RowsetMeta& rowset,
         input.append(layout);
     }
     auto* fingerprint = rowset.mutable_variant_desc_fingerprint();
-    fingerprint->set_format_version(fingerprint_format_version);
-    const auto layout_digest = sha256_words(input);
-    fingerprint->mutable_layout_sha256_words()->Assign(layout_digest.begin(), layout_digest.end());
+    const auto layout_digest = sha256_bytes(input);
+    fingerprint->set_layout_digest(layout_digest.data(), layout_digest.size());
     const auto segment_set_digest = physical_segment_set_digest(rowset);
-    fingerprint->mutable_segment_set_sha256_words()->Assign(segment_set_digest.begin(),
-                                                            segment_set_digest.end());
+    fingerprint->set_segment_set_digest(segment_set_digest.data(), segment_set_digest.size());
 }
 
 static Result<bool> read_rowset_desc_schemas(const RowsetSharedPtr& rs,

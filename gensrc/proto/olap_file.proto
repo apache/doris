@@ -347,12 +347,11 @@ message RowsetMetaCloudPB {
 }
 
 message RowsetVariantDescFingerprintPB {
-    reserved 2, 3;
-    reserved "layout_sha256", "segment_set_sha256";
-    optional uint32 format_version = 1;
-    // Each SHA-256 digest is stored as four little-endian 64-bit words.
-    repeated fixed64 layout_sha256_words = 4 [packed = true];
-    repeated fixed64 segment_set_sha256_words = 5 [packed = true];
+    reserved 1 to 5;
+    // Each digest contains the 32 raw SHA-256 bytes. Use new field numbers
+    // if the fingerprint algorithm changes.
+    optional bytes layout_digest = 6;
+    optional bytes segment_set_digest = 7;
 }
 
 message SegmentStatisticsPB {

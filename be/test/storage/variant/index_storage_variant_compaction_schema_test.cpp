@@ -92,7 +92,8 @@ TEST(IndexStorageVariantCompactionUtilTest, DescFingerprintCoversPhysicalSegment
     const std::string second(64, 'b');
     variant_util::set_rowset_desc_fingerprint(rowset, {{90, second}, {7, first}});
     const auto fingerprint = rowset.variant_desc_fingerprint();
-    ASSERT_EQ(4, fingerprint.layout_sha256_words_size());
+    ASSERT_EQ(32, fingerprint.layout_digest().size());
+    ASSERT_EQ(32, fingerprint.segment_set_digest().size());
 
     variant_util::set_rowset_desc_fingerprint(rowset, {{7, first}, {90, second}});
     EXPECT_EQ(fingerprint.SerializeAsString(),
@@ -106,7 +107,7 @@ TEST(IndexStorageVariantCompactionUtilTest, DescFingerprintCoversPhysicalSegment
               restored.variant_desc_fingerprint().SerializeAsString());
 
     variant_util::set_rowset_desc_fingerprint(rowset, {{0, first}, {1, second}});
-    EXPECT_EQ(0, rowset.variant_desc_fingerprint().layout_sha256_words_size());
+    EXPECT_TRUE(rowset.variant_desc_fingerprint().layout_digest().empty());
 }
 
 Status IndexStorageVariantCompactionSchemaTest::write_desc_fingerprint_rowsets(
@@ -137,8 +138,8 @@ Status IndexStorageVariantCompactionSchemaTest::write_desc_fingerprint_rowsets(
             return rowset.error();
         }
         if (rowset.value()->num_segments() != documents[i].size() ||
-            rowset.value()->rowset_meta()->variant_desc_fingerprint().layout_sha256_words_size() !=
-                    4) {
+            rowset.value()->rowset_meta()->variant_desc_fingerprint().layout_digest().size() !=
+                    32) {
             return Status::InternalError("Missing segment coverage or fingerprint for rowset {}",
                                          i);
         }
@@ -155,12 +156,9 @@ TEST_F(IndexStorageVariantCompactionSchemaTest, DescFingerprintIgnoresJsonAndSeg
     const auto& fingerprint = rowsets[0]->rowset_meta()->variant_desc_fingerprint();
     const auto& reordered = rowsets[1]->rowset_meta()->variant_desc_fingerprint();
     const auto& changed = rowsets[2]->rowset_meta()->variant_desc_fingerprint();
-    EXPECT_TRUE(
-            std::ranges::equal(fingerprint.layout_sha256_words(), reordered.layout_sha256_words()));
-    EXPECT_FALSE(std::ranges::equal(fingerprint.segment_set_sha256_words(),
-                                    reordered.segment_set_sha256_words()));
-    EXPECT_FALSE(
-            std::ranges::equal(fingerprint.layout_sha256_words(), changed.layout_sha256_words()));
+    EXPECT_EQ(fingerprint.layout_digest(), reordered.layout_digest());
+    EXPECT_NE(fingerprint.segment_set_digest(), reordered.segment_set_digest());
+    EXPECT_NE(fingerprint.layout_digest(), changed.layout_digest());
 }
 
 static void expect_desc_deduplication(const std::vector<RowsetSharedPtr>& rowsets,
@@ -260,6 +258,17 @@ TEST_F(IndexStorageVariantCompactionSchemaTest, DescFingerprintMatchesLegacyRead
                                                                                    tablet_schema());
     ASSERT_NE(with_stale_fingerprint, nullptr);
     EXPECT_EQ(from_fingerprints->to_key(), with_stale_fingerprint->to_key());
+
+    for (const auto& rowset : rowsets) {
+        rowset->rowset_meta()->mutable_variant_desc_fingerprint()->set_layout_digest("short");
+    }
+    const auto before_reads = desc_metric(desc_read_counter);
+    auto with_short_fingerprints =
+            variant_util::VariantCompactionUtil::calculate_variant_extended_schema(rowsets,
+                                                                                   tablet_schema());
+    ASSERT_NE(with_short_fingerprints, nullptr);
+    EXPECT_EQ(from_fingerprints->to_key(), with_short_fingerprints->to_key());
+    EXPECT_EQ(3, desc_metric(desc_read_counter) - before_reads);
 
     for (const auto& rowset : rowsets) {
         rowset->rowset_meta()->clear_variant_desc_fingerprint();
