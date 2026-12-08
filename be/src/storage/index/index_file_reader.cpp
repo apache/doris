@@ -21,11 +21,13 @@
 
 #include <cstdint>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "common/cast_set.h"
 #include "common/config.h"
+#include "core/custom_allocator.h"
 #include "storage/index/ann/ann_index_storage.h"
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_fs_directory.h"
@@ -408,6 +410,19 @@ Status IndexFileReader::snii_core_metadata(uint64_t index_id, std::string_view s
 
 namespace {
 
+// Reports a failed read as INVERTED_INDEX_FILE_CORRUPTED, so the scan answers the predicate from the
+// column instead of failing the query, and the next query reads again because a failed open is not
+// cached. Local disk errors return IO_ERROR, and a local read that hits an unexpected end of file or
+// a failed object storage or HDFS read returns INTERNAL_ERROR; other codes, such as CANCELLED, pass
+// through.
+Status fall_back_on_read_failure(Status status, std::string_view failed_read) {
+    if (status.is<ErrorCode::IO_ERROR>() || status.is<ErrorCode::INTERNAL_ERROR>()) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "{}: {}", failed_read, status.to_string_no_stack());
+    }
+    return status;
+}
+
 // Checks bkd_data against its crc32c. bkd_data is leaf payload, so it is read under a payload IO
 // context, as the ANN reader does, and a cold check does not fill the file cache's index queue.
 Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c,
@@ -415,18 +430,22 @@ Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c
     io::IOContext data_io_ctx = meta_io_ctx;
     data_io_ctx.is_index_data = false;
     snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&data_io_ctx);
-    Status status = reader.check_data_crc32c(crc32c);
-    // A failed read does not mean the file is damaged, but reporting it like damage lets the scan
-    // answer the predicate from the column, and nothing is cached, so the next query checks again.
-    // Local disk errors return IO_ERROR; a local read that hits an unexpected end of file and
-    // failed object storage or HDFS reads return INTERNAL_ERROR.
-    if (status.is<ErrorCode::IO_ERROR>() || status.is<ErrorCode::INTERNAL_ERROR>()) {
-        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                "reading bkd_data to check its crc32c failed, which is a read failure and not a "
-                "checksum mismatch: {}",
-                status.to_string_no_stack());
-    }
-    return status;
+    return fall_back_on_read_failure(reader.check_data_crc32c(crc32c),
+                                     "reading bkd_data to check its crc32c failed, which is a read "
+                                     "failure and not a checksum mismatch");
+}
+
+// Reads the row count that bkd_nulls records. Only the count is kept, so the frame goes into tracked
+// memory that is freed before the BKD reader opens.
+Status read_bkd_row_count(doris::snii::io::FileReader* file,
+                          const doris::snii::format::NamedBlobFileRef& nulls, uint32_t* row_count) {
+    DorisVector<uint8_t> null_bytes(static_cast<size_t>(nulls.length));
+    RETURN_IF_ERROR(fall_back_on_read_failure(
+            file->read_into(nulls.offset, null_bytes.data(), null_bytes.size()),
+            "reading bkd_nulls for the row count failed, which is a read failure and not damage to "
+            "the file"));
+    return doris::snii::format::NullBitmapReader::read_doc_count(
+            doris::snii::Slice(null_bytes.data(), null_bytes.size()), row_count);
 }
 
 // Opens the BKD reader with the row count bkd_nulls records as the bound on leaf doc ids, then
@@ -437,11 +456,8 @@ Status open_bkd_reader(doris::snii::io::FileReader* file,
                        const doris::snii::format::NamedBlobFileRef* data,
                        const io::IOContext& meta_io_ctx,
                        std::unique_ptr<doris::snii::bkd::BkdReader>* out) {
-    std::vector<uint8_t> null_bytes;
-    RETURN_IF_ERROR(file->read_at(nulls.offset, nulls.length, &null_bytes));
     uint32_t row_count = 0;
-    RETURN_IF_ERROR(doris::snii::format::NullBitmapReader::read_doc_count(
-            doris::snii::Slice(null_bytes), &row_count));
+    RETURN_IF_ERROR(read_bkd_row_count(file, nulls, &row_count));
     std::unique_ptr<doris::snii::bkd::BkdReader> reader;
     RETURN_IF_ERROR(doris::snii::bkd::BkdReader::open(file, sections, row_count, &reader));
     // The check reads all of bkd_data before the first answer, so a bkd_data above the limit, such
