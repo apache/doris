@@ -89,6 +89,12 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
             Collection<Partition> partitions = sampleByPartition
                     ? table.getPartitions() : getNamedPartitions(partitionNames);
             List<Column> schema = table.getSchemaByIndexId(indexId);
+            Set<String> bfColumns = IndexInfoProcDir.getBloomFilterColumns(table);
+            ProcResult baseSchema = IndexSchemaProcNode.createResult(schema, bfColumns, List.of());
+            if (schema.stream().noneMatch(column -> column.getType().isVariantType())) {
+                return new RemoteIndexSchemaProcNode(baseSchema, bfColumns, List::of);
+            }
+
             Optional<Set<Integer>> variantRootIds = Optional.empty();
             if (table.requiresColumnUniqueIds()) {
                 Set<Integer> ids = schema.stream().filter(column -> column.getType().isVariantType())
@@ -97,8 +103,6 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
                     variantRootIds = Optional.of(ids);
                 }
             }
-            Set<String> bfColumns = IndexInfoProcDir.getBloomFilterColumns(table);
-            ProcResult baseSchema = IndexSchemaProcNode.createResult(schema, bfColumns, List.of());
             List<PartitionTablets> partitionTablets = FetchRemoteTabletSchemaUtil.snapshotPartitions(
                     partitions, indexId);
             Optional<Set<Integer>> capturedVariantRootIds = variantRootIds;

@@ -372,7 +372,11 @@ TEST(InternalServiceRemoteSchemaTest, UsesLegacySchemaWhenOnlyProofIsUnavailable
     check_replica_coverage(ReplicaReply::UNVERIFIED, ErrorCode::TABLE_NOT_FOUND, true, true);
 }
 
-class InternalServiceRemoteSchemaWorkerTest : public index_storage_test::IndexStorageTestFixture {};
+class InternalServiceRemoteSchemaWorkerTest : public index_storage_test::IndexStorageTestFixture {
+protected:
+    void check_unavailable_version(int64_t stored_version, int64_t requested_version,
+                                   bool report_coverage);
+};
 
 TEST_F(InternalServiceRemoteSchemaWorkerTest, ExpiredCloudRequestStopsBeforeReadingTablet) {
     ScopedConfigValue heavy_threads(config::brpc_heavy_work_pool_threads, 1);
@@ -455,7 +459,9 @@ TEST_F(InternalServiceRemoteSchemaWorkerTest, LegacyRequestSkipsMissingLocalTabl
     EXPECT_FALSE(response.has_merged_schema());
 }
 
-TEST_F(InternalServiceRemoteSchemaWorkerTest, LaggingLocalTabletDoesNotProveCoverage) {
+void InternalServiceRemoteSchemaWorkerTest::check_unavailable_version(int64_t stored_version,
+                                                                      int64_t requested_version,
+                                                                      bool report_coverage) {
     ScopedConfigValue heavy_threads(config::brpc_heavy_work_pool_threads, 1);
     ScopedConfigValue light_threads(config::brpc_light_work_pool_threads, 1);
     ScopedConfigValue peer_threads(config::brpc_peer_fetch_pool_threads, 1);
@@ -477,7 +483,7 @@ TEST_F(InternalServiceRemoteSchemaWorkerTest, LaggingLocalTabletDoesNotProveCove
     schema.__set_columns({key});
     TCreateTabletReq create;
     create.__set_tablet_id(tablet_id);
-    create.__set_version(2);
+    create.__set_version(stored_version);
     create.__set_tablet_schema(schema);
     std::vector<DataDir*> dirs {data_dir()};
     RuntimeProfile profile("CreateDescTestTablet");
@@ -490,12 +496,12 @@ TEST_F(InternalServiceRemoteSchemaWorkerTest, LaggingLocalTabletDoesNotProveCove
     PInternalService worker(&worker_env);
     PFetchRemoteSchemaRequest request;
     request.set_is_coordinator(false);
-    request.set_report_tablet_coverage(true);
+    request.set_report_tablet_coverage(report_coverage);
     auto* location = request.add_tablet_location();
     location->set_host(BackendOptions::get_local_backend().host);
     location->set_brpc_port(config::brpc_port);
     location->add_tablet_id(tablet_id);
-    location->add_tablet_visible_version(3);
+    location->add_tablet_visible_version(requested_version);
 
     PFetchRemoteSchemaResponse response;
     std::promise<void> finished;
@@ -509,11 +515,30 @@ TEST_F(InternalServiceRemoteSchemaWorkerTest, LaggingLocalTabletDoesNotProveCove
                                       brpc::NewCallback(signal_schema_response, &finished));
     ASSERT_EQ(std::future_status::ready, reply.wait_for(10s));
     ASSERT_TRUE(response.has_status());
+    if (!report_coverage) {
+        EXPECT_TRUE(Status::create(response.status()).is<ErrorCode::VERSION_ALREADY_MERGED>());
+        EXPECT_FALSE(response.has_tablet_coverage());
+        EXPECT_FALSE(response.has_merged_schema());
+        return;
+    }
     EXPECT_EQ(0, response.status().status_code());
     EXPECT_TRUE(response.tablet_versions_verified());
     EXPECT_FALSE(response.has_merged_schema());
     ASSERT_EQ(1, response.tablet_coverage().missing_tablet_id_size());
     EXPECT_EQ(tablet_id, response.tablet_coverage().missing_tablet_id(0));
+}
+
+TEST_F(InternalServiceRemoteSchemaWorkerTest, LaggingLocalTabletDoesNotProveCoverage) {
+    check_unavailable_version(2, 3, true);
+}
+
+TEST_F(InternalServiceRemoteSchemaWorkerTest, MergedVersionDoesNotProveCoverage) {
+    // The initial rowset covers [0, 3] and cannot serve exactly [0, 2].
+    check_unavailable_version(3, 2, true);
+}
+
+TEST_F(InternalServiceRemoteSchemaWorkerTest, MergedVersionWithoutCoverageIsAnError) {
+    check_unavailable_version(3, 2, false);
 }
 
 } // namespace doris

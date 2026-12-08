@@ -1469,9 +1469,10 @@ Status collect_local_variant_schemas(const PFetchRemoteSchemaRequest& request,
             }
             auto rowsets = capture_desc_rowsets(tablet.value(), version);
             if (!rowsets.has_value()) {
-                // A replica which has not caught up cannot prove coverage for this tablet.
+                // Another replica may still serve this exact range.
                 if (coverage != nullptr && !config::is_cloud_mode() &&
-                    rowsets.error().is<ErrorCode::VERSION_NOT_EXIST>()) {
+                    (rowsets.error().is<ErrorCode::VERSION_NOT_EXIST>() ||
+                     rowsets.error().is<ErrorCode::VERSION_ALREADY_MERGED>())) {
                     coverage->add_missing_tablet_id(tablet_id);
                     continue;
                 }

@@ -388,6 +388,36 @@ class FetchRemoteTabletSchemaUtilTest {
     }
 
     @Test
+    void scalarRollupReturnsCatalogFieldsWithoutReadingTablets() throws Exception {
+        OlapTable table = Mockito.mock(OlapTable.class);
+        MaterializedIndexMeta baseMeta = Mockito.mock(MaterializedIndexMeta.class);
+        MaterializedIndexMeta rollupMeta = Mockito.mock(MaterializedIndexMeta.class);
+        Mockito.when(table.getBaseIndexId()).thenReturn(1L);
+        Mockito.when(table.getIndexMetaByIndexId(1L)).thenReturn(baseMeta);
+        Mockito.when(table.getIndexMetaByIndexId(2L)).thenReturn(rollupMeta);
+        Mockito.when(table.getSchemaByIndexId(2L)).thenReturn(List.of(new Column("id", Type.INT)));
+        Partition partition = Mockito.mock(Partition.class);
+        Mockito.when(table.getPartitions()).thenReturn(List.of(partition));
+        Mockito.when(table.getPartition("p1")).thenReturn(partition);
+
+        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
+        try (MockedStatic<Config> configStatic = Mockito.mockStatic(Config.class)) {
+            configStatic.when(Config::isCloudMode).thenReturn(true);
+            withBackends(proxy, true, false, () -> {
+                RemoteIndexSchemaProcDir dir = new RemoteIndexSchemaProcDir(table, 2L);
+                Assertions.assertEquals(List.of("id"),
+                        dir.fetchResult().getRows().stream().map(row -> row.get(0)).toList());
+                Assertions.assertEquals(List.of("id"),
+                        dir.lookup("p1").fetchResult().getRows().stream().map(row -> row.get(0)).toList());
+                Assertions.assertThrows(AnalysisException.class, () -> dir.lookup("missing"));
+                return null;
+            });
+        }
+        Mockito.verify(partition, Mockito.never()).getIndex(Mockito.anyLong());
+        Mockito.verifyNoInteractions(proxy);
+    }
+
+    @Test
     void rejectsRemoteColumnsFromAConcurrentLightSchemaChange() throws Exception {
         OlapTable table = Mockito.mock(OlapTable.class);
         MaterializedIndexMeta indexMeta = Mockito.mock(MaterializedIndexMeta.class);
@@ -463,7 +493,7 @@ class FetchRemoteTabletSchemaUtilTest {
         MaterializedIndexMeta indexMeta = Mockito.mock(MaterializedIndexMeta.class);
         Mockito.when(table.getIndexMetaByIndexId(indexId)).thenReturn(indexMeta);
         Mockito.when(table.getBaseIndexId()).thenReturn(indexId);
-        AtomicReference<List<Column>> schema = new AtomicReference<>(List.of(new Column("before", Type.INT)));
+        AtomicReference<List<Column>> schema = new AtomicReference<>(List.of(new Column("before", Type.VARIANT)));
         Mockito.when(table.getSchemaByIndexId(indexId)).thenAnswer(invocation -> {
             Assertions.assertTrue(lock.getReadHoldCount() > 0);
             return schema.get();
@@ -503,7 +533,7 @@ class FetchRemoteTabletSchemaUtilTest {
                         CompletableFuture.runAsync(() -> {
                             lock.writeLock().lock();
                             try {
-                                schema.set(List.of(new Column("after", Type.INT)));
+                                schema.set(List.of(new Column("after", Type.VARIANT)));
                                 baseIndex.set(replacement);
                             } finally {
                                 lock.writeLock().unlock();
@@ -517,6 +547,7 @@ class FetchRemoteTabletSchemaUtilTest {
                 return node.fetchResult();
             });
             Assertions.assertEquals(List.of("before"), result.getRows().stream().map(row -> row.get(0)).toList());
+            Mockito.verify(proxy).fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any());
         }
     }
 
