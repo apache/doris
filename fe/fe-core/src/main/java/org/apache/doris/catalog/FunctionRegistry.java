@@ -68,6 +68,8 @@ public class FunctionRegistry {
 
     private final Map<String, List<FunctionBuilder>> name2BuiltinBuilders;
     private final Map<String, Map<String, List<FunctionBuilder>>> name2UdfBuilders;
+    /** Monotonic version of the UDF definitions, guarded by {@link #name2UdfBuilders}. */
+    private long udfModifyVersion;
 
     public FunctionRegistry() {
         name2BuiltinBuilders = new ConcurrentHashMap<>();
@@ -161,11 +163,16 @@ public class FunctionRegistry {
 
     // currently we only find function by name and arity and args' types.
     public FunctionBuilder findFunctionBuilder(String dbName, String name, List<?> arguments) {
+        boolean preferUdfOverBuiltin = ConnectContext.get() != null
+                && ConnectContext.get().getSessionVariable().preferUdfOverBuiltin;
+        return findFunctionBuilder(dbName, name, arguments, preferUdfOverBuiltin);
+    }
+
+    /** Resolve with the preference that will be in effect when a rewritten statement is analyzed. */
+    public FunctionBuilder findFunctionBuilder(String dbName, String name, List<?> arguments,
+            boolean preferUdfOverBuiltin) {
         List<FunctionBuilder> functionBuilders = null;
         String qualifiedName = StringUtils.isEmpty(dbName) ? name : dbName + "." + name;
-
-        boolean preferUdfOverBuiltin = ConnectContext.get() == null ? false
-                : ConnectContext.get().getSessionVariable().preferUdfOverBuiltin;
 
         if (StringUtils.isEmpty(dbName) && isBuiltinAggStateCombinator(name)) {
             functionBuilders = findBuiltinFunctionBuilder(name, arguments);
@@ -338,6 +345,7 @@ public class FunctionRegistry {
             Map<String, List<FunctionBuilder>> builders = name2UdfBuilders
                     .computeIfAbsent(dbName, k -> Maps.newHashMap());
             builders.computeIfAbsent(name, k -> Lists.newArrayList()).add(builder);
+            udfModifyVersion++;
         }
     }
 
@@ -358,6 +366,7 @@ public class FunctionRegistry {
             if (builders.getOrDefault(name, Lists.newArrayList()).isEmpty()) {
                 builders.remove(name);
             }
+            udfModifyVersion++;
         }
     }
 
@@ -367,6 +376,27 @@ public class FunctionRegistry {
         }
         synchronized (name2UdfBuilders) {
             name2UdfBuilders.remove(dbName);
+            udfModifyVersion++;
+        }
+    }
+
+    /**
+     * A MONOTONIC version of the UDF definitions of this registry, bumped by every
+     * {@link #addUdf} / {@link #dropUdf} / {@link #dropUdfByDb}.
+     *
+     * SPM certifies a frozen baseline against the definitions its bind text resolved to: it
+     * snapshots the derived entries before analysis and compares them afterwards. Two
+     * snapshots that AGREE still do not prove nothing changed in between - a definition
+     * re-created and then restored to the original body leaves both snapshots identical while
+     * the expansion inlined the INTERMEDIATE one (round-79 #9). The version is the missing
+     * "did anything move" signal: it needs no per-function comparison and cannot be fooled by
+     * a redefinition that ends where it started.
+     *
+     * @return the current version (bumped under the same lock the definitions are mutated under)
+     */
+    public long getUdfModifyVersion() {
+        synchronized (name2UdfBuilders) {
+            return udfModifyVersion;
         }
     }
 

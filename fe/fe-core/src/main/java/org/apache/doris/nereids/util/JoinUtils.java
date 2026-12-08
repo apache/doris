@@ -409,9 +409,15 @@ public class JoinUtils {
      * @return return the output slots
      */
     public static List<Slot> getJoinOutput(JoinType joinType, Plan left, Plan right, boolean asteriskOutput) {
+        return getJoinOutput(joinType, left, right, asteriskOutput, false);
+    }
+
+    /** CROSS MARK JOIN, unlike ordinary CROSS JOIN, null-extends an empty build. */
+    public static List<Slot> getJoinOutput(JoinType joinType, Plan left, Plan right,
+            boolean asteriskOutput, boolean markJoin) {
         List<Slot> leftOutput = asteriskOutput ? left.getAsteriskOutput() : left.getOutput();
         List<Slot> rightOutput = asteriskOutput ? right.getAsteriskOutput() : right.getOutput();
-        switch (joinType) {
+        switch (markJoin && joinType.isCrossJoin() ? JoinType.LEFT_OUTER_JOIN : joinType) {
             case LEFT_SEMI_JOIN:
             case LEFT_ANTI_JOIN:
             case NULL_AWARE_LEFT_ANTI_JOIN:

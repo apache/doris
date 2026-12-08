@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionParams;
@@ -34,5 +35,16 @@ public class ScalarFunctionParams extends FunctionParams {
     public ScalarFunctionParams(@Nullable BoundFunction originFunction, String functionName,
             List<Expression> arguments, boolean inferred) {
         super(originFunction, functionName, arguments, inferred);
+    }
+
+    private ScalarFunctionParams(String name, List<Expression> arguments, int originalArity) {
+        super(name, arguments, originalArity);
+    }
+
+    /** Records omitted arguments at their constructor, not by inspecting their values later. */
+    public static ScalarFunctionParams withImplicitArguments(String name, int originalArity,
+            Expression... arguments) {
+        return new ScalarFunctionParams(name, List.of(arguments),
+                SPMOptimizer.isPreservingContextFunctions() ? originalArity : 0);
     }
 }

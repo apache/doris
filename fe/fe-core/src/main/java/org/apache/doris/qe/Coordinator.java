@@ -645,20 +645,24 @@ public class Coordinator implements CoordInterface {
                         // throw exception during workload group manager.
                         throw new UserException("could not find query queue");
                     }
-                    QueryQueue queryQueue = wgs.get(0).getQueryQueue();
-                    QueueToken queueToken = queryQueue.getToken(context.getSessionVariable().wgQuerySlotCount);
-                    int queryTimeout = coordinatorContext.queryOptions.getExecutionTimeout() * 1000;
-                    coordinatorContext.setQueueInfo(queryQueue, queueToken);
-                    try {
-                        queueToken.get(DebugUtil.printId(coordinatorContext.queryId), queryTimeout);
-                    } catch (UserException e) {
-                        throw preferTerminalReason(e);
-                    }
+                    admitToQueue(wgs.get(0).getQueryQueue(), context.getSessionVariable().wgQuerySlotCount);
                 }
                 context.setWorkloadGroupName(wgs.get(0).getName());
             } else {
                 context.setWorkloadGroupName("");
             }
+        }
+    }
+
+    void admitToQueue(QueryQueue queryQueue, int slotCount) throws UserException {
+        // Fail before allocating a queue token if planning exhausted the read budget.
+        coordinatorContext.queueTimeoutMillis();
+        QueueToken queueToken = queryQueue.getToken(slotCount);
+        coordinatorContext.setQueueInfo(queryQueue, queueToken);
+        try {
+            queueToken.get(DebugUtil.printId(coordinatorContext.queryId), coordinatorContext.queueTimeoutMillis());
+        } catch (UserException e) {
+            throw preferTerminalReason(e);
         }
     }
 

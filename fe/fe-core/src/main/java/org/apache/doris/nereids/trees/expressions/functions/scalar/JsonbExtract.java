@@ -18,11 +18,14 @@
 package org.apache.doris.nereids.trees.expressions.functions.scalar;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.shape.BinaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
@@ -54,6 +57,12 @@ public class JsonbExtract extends ScalarFunction
     /** constructor for withChildren and reuse signature */
     private JsonbExtract(ScalarFunctionParams functionParams) {
         super(functionParams);
+    }
+
+    /** Shared lowering of the typed extraction functions; the result conversion is semantic, not type alignment. */
+    static Cast extractAs(Expression input, Expression path, DataType resultType) {
+        Cast result = new Cast(new JsonbExtract(input, path), resultType, false);
+        return SPMOptimizer.isFreezeCaptureInProgress() ? result.withSpmSemanticCast() : result;
     }
 
     /**

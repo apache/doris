@@ -2068,9 +2068,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     markJoinSlotDescriptor.getId());
         }
 
-        // set slots as nullable for outer join
+        // Outer joins and an empty CROSS MARK build produce null-extended slots.
         if (joinType == JoinType.LEFT_OUTER_JOIN || joinType == JoinType.ASOF_LEFT_OUTER_JOIN
-                || joinType == JoinType.FULL_OUTER_JOIN) {
+                || joinType == JoinType.FULL_OUTER_JOIN
+                || (joinType.isCrossJoin() && nestedLoopJoin.isMarkJoin())) {
             for (SlotDescriptor sd : rightIntermediateSlotDescriptor) {
                 sd.setIsNullable(true);
                 SlotRef slotRef = new SlotRef(sd);

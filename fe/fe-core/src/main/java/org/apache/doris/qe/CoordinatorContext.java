@@ -20,8 +20,10 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.DescriptorToThriftConverter;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.cloud.rpc.VersionReadDeadline;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Status;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.profile.ExecutionProfile;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.TimeUtils;
@@ -104,6 +106,7 @@ public class CoordinatorContext {
     public final List<RuntimeFilter> runtimeFilters;
     public final List<TopnFilter> topnFilters;
     public final List<ScanNode> scanNodes;
+    private final long readDeadline = VersionReadDeadline.currentReadDeadline();
     public final Supplier<Long> timeoutDeadline = Suppliers.memoize(this::computeTimeoutDeadline);
     public final Supplier<Integer> instanceNum = Suppliers.memoize(this::computeInstanceNum);
     public final Supplier<Set<TUniqueId>> instanceIds = Suppliers.memoize(this::getInstanceIds);
@@ -130,7 +133,7 @@ public class CoordinatorContext {
     }
 
     // for sql execution
-    private CoordinatorContext(
+    CoordinatorContext(
             Coordinator coordinator,
             ConnectContext connectContext,
             List<PipelineDistributedPlan> distributedPlans,
@@ -442,8 +445,23 @@ public class CoordinatorContext {
                 .get();
     }
 
+    /** Remaining admission budget for a foreground internal read, in milliseconds. */
+    int queueTimeoutMillis() throws UserException {
+        long queryTimeout = queryOptions.getExecutionTimeout() * 1000L;
+        if (readDeadline != Long.MAX_VALUE) {
+            long remaining = readDeadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                throw new UserException("query queue timeout: foreground read deadline expired");
+            }
+            // QueueToken treats non-positive timeouts as its default wait; never pass
+            // one when the caller supplied an absolute deadline.
+            queryTimeout = queryTimeout > 0 ? Math.min(queryTimeout, remaining) : remaining;
+        }
+        return (int) Math.min(Integer.MAX_VALUE, queryTimeout);
+    }
+
     private long computeTimeoutDeadline() {
-        return System.currentTimeMillis() + queryOptions.getExecutionTimeout() * 1000L;
+        return Math.min(readDeadline, System.currentTimeMillis() + queryOptions.getExecutionTimeout() * 1000L);
     }
 
     private Map<TNetworkAddress, Long> getBackends() {

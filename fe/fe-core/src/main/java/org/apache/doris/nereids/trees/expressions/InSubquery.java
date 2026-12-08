@@ -135,12 +135,14 @@ public class InSubquery extends SubqueryExpr implements UnaryExpression {
     }
 
     @Override
-    public Expression withTypeCoercion(DataType dataType) {
-        return new InSubquery(child(), queryPlan, correlateSlots,
-            dataType.equals(queryPlan.getOutput().get(0).getDataType())
-                ? Optional.of(queryPlan.getOutput().get(0))
-                : Optional.of(new Cast(queryPlan.getOutput().get(0), dataType)),
-            isNot);
+    public Expression withTypeCoercion(DataType dataType, boolean preserveComparisonCoercion) {
+        Slot output = queryPlan.getOutput().get(0);
+        Expression coerced = output;
+        if (!dataType.equals(output.getDataType())) {
+            Cast cast = new Cast(output, dataType);
+            coerced = preserveComparisonCoercion ? cast.withSpmComparisonCoercion() : cast;
+        }
+        return new InSubquery(child(), queryPlan, correlateSlots, Optional.of(coerced), isNot);
     }
 
     @Override

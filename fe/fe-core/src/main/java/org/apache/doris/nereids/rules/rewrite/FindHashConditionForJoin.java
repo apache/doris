@@ -19,8 +19,10 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.annotation.DependsRules;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -31,6 +33,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Streams;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * this rule aims to find a conjunct list from on clause expression, which could
@@ -58,16 +61,32 @@ public class FindHashConditionForJoin extends OneRewriteRuleFactory {
 
             List<Expression> extractedHashJoinConjuncts = pair.first;
             List<Expression> remainedNonHashJoinConjuncts = pair.second;
-            if (extractedHashJoinConjuncts.isEmpty()) {
+            JoinType joinType = join.getJoinType();
+            if (extractedHashJoinConjuncts.isEmpty() && !joinType.isNullAwareLeftAntiJoin()
+                    && !join.isMarkJoin()) {
                 return join;
             }
-
             List<Expression> combinedHashJoinConjuncts = Streams
                     .concat(join.getHashJoinConjuncts().stream(),
                             extractedHashJoinConjuncts.stream())
                     .distinct()
                     .collect(ImmutableList.toImmutableList());
-            JoinType joinType = join.getJoinType();
+            if (joinType.isNullAwareLeftAntiJoin() && combinedHashJoinConjuncts.size() > 1) {
+                throw new AnalysisException("NULL_AWARE ANTI JOIN supports only one hash equality");
+            }
+            List<Expression> markKeys = join.getMarkJoinConjuncts();
+            if (combinedHashJoinConjuncts.isEmpty() && !markKeys.isEmpty()
+                    && markKeys.get(0) instanceof EqualPredicate
+                    && (markKeys.size() != 1
+                        || (JoinUtils.extractExpressionForHashTable(leftSlots, rightSlots, markKeys)
+                                .first.size() != 1
+                            && !isConstantMarkKey((EqualPredicate) markKeys.get(0),
+                                    join.left().getOutputSet(), join.right().getOutputSet())))) {
+                throw new AnalysisException("MARK-only hash join supports only one cross-input equality");
+            }
+            if (extractedHashJoinConjuncts.isEmpty()) {
+                return join;
+            }
             if (joinType == JoinType.CROSS_JOIN && !combinedHashJoinConjuncts.isEmpty()) {
                 joinType = JoinType.INNER_JOIN;
             }
@@ -79,5 +98,20 @@ public class FindHashConditionForJoin extends OneRewriteRuleFactory {
                     join.getMarkJoinSlotReference(),
                     join.children(), join.getJoinReorderContext());
         }).toRule(RuleType.FIND_HASH_CONDITION_FOR_JOIN);
+    }
+
+    /** IN-to-MARK can generate constant keys on either or both sides of the equality. */
+    private static boolean isConstantMarkKey(EqualPredicate equality, Set<Slot> leftSlots, Set<Slot> rightSlots) {
+        // Constant propagation may commute IN's equality to buildExpr = constant.
+        // Validate the same probe/build order used by PhysicalPlanTranslator, not
+        // the written operand order. Both keys must be executable on their own input.
+        EqualPredicate ordered = JoinUtils.swapEqualToForChildrenOrder(equality, leftSlots);
+        boolean constantProbe = ordered.left().isConstant();
+        boolean constantBuild = ordered.right().isConstant();
+        return (constantProbe || constantBuild) && !ordered.containsVolatileExpression()
+                && (constantProbe || (!ordered.left().getInputSlots().isEmpty()
+                        && leftSlots.containsAll(ordered.left().getInputSlots())))
+                && (constantBuild || (!ordered.right().getInputSlots().isEmpty()
+                        && rightSlots.containsAll(ordered.right().getInputSlots())));
     }
 }

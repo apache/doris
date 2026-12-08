@@ -23,7 +23,9 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.proto.InternalService.PExecPlanFragmentResult;
+import org.apache.doris.proto.Types.PStatus;
 import org.apache.doris.qe.CoordinatorContext;
+import org.apache.doris.qe.JobProcessor;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.NativeFileEncryptionSupport;
@@ -43,6 +45,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -53,6 +56,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 class PipelineExecutionTaskTest {
@@ -167,6 +171,50 @@ class PipelineExecutionTaskTest {
                 status -> hasDeadlineTimeoutMessage(status)));
         Mockito.verify(coordinatorContext).cancelSchedule(ArgumentMatchers.argThat(
                 status -> hasDeadlineTimeoutMessage(status)));
+    }
+
+    @Test
+    void dispatchFuturesShareOneQueryDeadline() throws Exception {
+        CoordinatorContext coordinatorContext = Mockito.mock(CoordinatorContext.class);
+        TQueryOptions options = new TQueryOptions();
+        options.setExecutionTimeout(10);
+        options.setQueryTimeout(10);
+        Deencapsulation.setField(coordinatorContext, "queryOptions", options);
+        Deencapsulation.setField(coordinatorContext, "queryId", new TUniqueId(1, 2));
+        Deencapsulation.setField(coordinatorContext, "timeoutDeadline",
+                (Supplier<Long>) () -> System.currentTimeMillis() + 10000);
+        Mockito.when(coordinatorContext.withLock(ArgumentMatchers.<Callable<Object>>any()))
+                .thenAnswer(invocation -> invocation.<Callable<Object>>getArgument(0).call());
+        Mockito.when(coordinatorContext.readCloneStatus()).thenReturn(Status.OK);
+        Mockito.when(coordinatorContext.getJobProcessor()).thenReturn(Mockito.mock(JobProcessor.class));
+
+        MultiFragmentsPipelineTask first = mockFragmentTask(10001L);
+        MultiFragmentsPipelineTask second = mockFragmentTask(10002L);
+        Mockito.when(first.getBackend().getBrpcAddress()).thenReturn(new TNetworkAddress("first", 8060));
+        Mockito.when(second.getBackend().getBrpcAddress()).thenReturn(new TNetworkAddress("second", 8060));
+        PExecPlanFragmentResult ok = PExecPlanFragmentResult.newBuilder()
+                .setStatus(PStatus.newBuilder().setStatusCode(TStatusCode.OK.getValue())).build();
+        CompletableFuture<PExecPlanFragmentResult> firstFuture = Mockito.spy(CompletableFuture.completedFuture(ok));
+        CompletableFuture<PExecPlanFragmentResult> secondFuture = Mockito.spy(CompletableFuture.completedFuture(ok));
+        Mockito.doAnswer(invocation -> {
+            Thread.sleep(80);
+            return ok;
+        }).when(firstFuture).get(ArgumentMatchers.anyLong(), ArgumentMatchers.eq(TimeUnit.MILLISECONDS));
+        Mockito.when(first.sendPhaseOneRpc(false)).thenReturn(firstFuture);
+        Mockito.when(second.sendPhaseOneRpc(false)).thenReturn(secondFuture);
+        Map<BackendWorker, MultiFragmentsPipelineTask> tasks = new LinkedHashMap<>();
+        tasks.put(Mockito.mock(BackendWorker.class), first);
+        tasks.put(Mockito.mock(BackendWorker.class), second);
+        PipelineExecutionTask executionTask = new PipelineExecutionTask(coordinatorContext, tasks);
+
+        executionTask.execute();
+
+        ArgumentCaptor<Long> firstWait = ArgumentCaptor.forClass(Long.class);
+        ArgumentCaptor<Long> secondWait = ArgumentCaptor.forClass(Long.class);
+        Mockito.verify(firstFuture).get(firstWait.capture(), ArgumentMatchers.eq(TimeUnit.MILLISECONDS));
+        Mockito.verify(secondFuture).get(secondWait.capture(), ArgumentMatchers.eq(TimeUnit.MILLISECONDS));
+        Assertions.assertTrue(secondWait.getValue() <= firstWait.getValue() - 70,
+                "the first RPC's wait must reduce the second RPC's remaining timeout");
     }
 
     @Test

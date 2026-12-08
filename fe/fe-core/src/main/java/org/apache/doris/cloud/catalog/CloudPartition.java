@@ -27,6 +27,7 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.proto.Cloud.MetaServiceCode;
 import org.apache.doris.cloud.rpc.VersionHelper;
+import org.apache.doris.cloud.rpc.VersionReadDeadline;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.profile.SummaryProfile;
@@ -301,6 +302,10 @@ public class CloudPartition extends Partition {
 
     public static List<Long> getSnapshotVisibleVersionFromMs(
             List<CloudPartition> partitions, boolean waitForPendingTxns, int maxAttempts) throws RpcException {
+        long deadlineMillis = VersionReadDeadline.currentReadDeadline();
+        if (deadlineMillis != Long.MAX_VALUE) {
+            return getSnapshotVisibleVersionBefore(partitions, waitForPendingTxns, deadlineMillis);
+        }
         if (partitions.isEmpty()) {
             return new ArrayList<>();
         }
@@ -321,7 +326,7 @@ public class CloudPartition extends Partition {
 
         List<Long> versions = getSnapshotVisibleVersion(
                 dbIds, tableIds, partitionIds, versionUpdateTimesMs, commitTsos, cacheableVersions,
-                waitForPendingTxns, maxAttempts);
+                waitForPendingTxns, maxAttempts, Long.MAX_VALUE);
 
         // Cache visible version, see hasData() for details.
         int size = versions.size();
@@ -351,6 +356,29 @@ public class CloudPartition extends Partition {
         }
 
         return versions;
+    }
+
+    /** Authoritative read for a bounded foreground validation; do not acquire version-cache locks. */
+    public static List<Long> getSnapshotVisibleVersionBefore(List<CloudPartition> partitions, long deadlineMillis)
+            throws RpcException {
+        return getSnapshotVisibleVersionBefore(partitions, false, deadlineMillis);
+    }
+
+    private static List<Long> getSnapshotVisibleVersionBefore(List<CloudPartition> partitions,
+            boolean waitForPendingTxns, long deadlineMillis) throws RpcException {
+        if (partitions.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Long> dbIds = new ArrayList<>();
+        List<Long> tableIds = new ArrayList<>();
+        List<Long> partitionIds = new ArrayList<>();
+        for (CloudPartition partition : partitions) {
+            dbIds.add(partition.getDbId());
+            tableIds.add(partition.getTableId());
+            partitionIds.add(partition.getId());
+        }
+        return getSnapshotVisibleVersion(dbIds, tableIds, partitionIds, null, null, new ArrayList<>(),
+                waitForPendingTxns, 1, deadlineMillis);
     }
 
     private static List<OlapTable> getTables(List<CloudPartition> partitions) {
@@ -439,7 +467,7 @@ public class CloudPartition extends Partition {
     // Return the visible version in order of the specified partition ids
     private static List<Long> getSnapshotVisibleVersion(List<Long> dbIds, List<Long> tableIds, List<Long> partitionIds,
             List<Long> versionUpdateTimesMs, List<Long> commitTsos, List<Boolean> cacheableVersions,
-            boolean waitForPendingTxns, int maxAttempts)
+            boolean waitForPendingTxns, int maxAttempts, long deadlineMillis)
             throws RpcException {
         assert dbIds.size() == partitionIds.size() :
                 "partition ids size: " + partitionIds.size() + " should equals to db ids size: " + dbIds.size();
@@ -461,7 +489,9 @@ public class CloudPartition extends Partition {
         if (LOG.isDebugEnabled()) {
             LOG.debug("getVisibleVersion use CloudPartition {}", partitionIds.toString());
         }
-        Cloud.GetVersionResponse resp = VersionHelper.getVersionFromMeta(req, maxAttempts);
+        Cloud.GetVersionResponse resp = deadlineMillis == Long.MAX_VALUE
+                ? VersionHelper.getVersionFromMeta(req, maxAttempts)
+                : VersionHelper.getVersionFromMetaBefore(req, deadlineMillis);
         if (resp.getStatus().getCode() != MetaServiceCode.OK) {
             throw new RpcException("get visible version", "unexpected status " + resp.getStatus());
         }

@@ -493,6 +493,8 @@ struct TMasterOpResult {
     12: optional list<i64> auditStatisticsBackendIds;
     // Confirms that the executing FE serialized raw MySQL packets with CLIENT_DEPRECATE_EOF.
     13: optional bool clientDeprecatedEofApplied;
+    // Committed GLOBAL SPM ALTER ordering token, in epoch microseconds.
+    14: optional i64 spmCommittedUpdateTimeMicros;
 }
 
 // Certificate-based authentication info forwarded from BE to FE

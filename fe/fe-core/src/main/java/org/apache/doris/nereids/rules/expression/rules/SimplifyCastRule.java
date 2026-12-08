@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.expression.rules;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -67,11 +68,22 @@ public class SimplifyCastRule implements ExpressionPatternRuleFactory {
 
     /** simplifyCast */
     public static Expression simplifyCast(Cast cast) {
+        if (cast.isSpmProtectedCast()) {
+            return cast;
+        }
         Expression child = cast.child();
 
         // remove redundant cast
         // CAST(value as type), value is type
         if (cast.getDataType().equals(child.getDataType())) {
+            if (cast.isExplicitType() && SPMOptimizer.isCaptureInProgress()) {
+                // Capture-time types cannot justify removing a user-declared conversion:
+                // CAST(1 AS TINYINT) is redundant for 1, but a caller may substitute 128.
+                // This also applies when the value reaches the cast through a derived slot.
+                // Ordinary implicit casts can be simplified; comparison coercions that
+                // carry a source operand are protected independently above.
+                return cast;
+            }
             return child;
         }
 

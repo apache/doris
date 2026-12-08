@@ -58,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalNestedLoopJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPartitionTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
@@ -451,6 +452,31 @@ public class RuntimeFilterTest extends SSBTestBase {
                 + " inner join supplier on coalesce(c_custkey, 0) = s_suppkey";
         List<RuntimeFilter> filters = getRuntimeFilters(sql).get();
         Assertions.assertEquals(0, filters.size());
+    }
+
+    @Test
+    public void testCrossMarkBuildRuntimeFilterBoundary() {
+        String from = "select lo_orderkey from lineorder cross mark join customer mark_slot m"
+                + " inner join [broadcast] supplier on ";
+        Assertions.assertTrue(getRuntimeFilters(from + "coalesce(c_custkey, 0) = s_suppkey").get().isEmpty());
+        // SQL can simplify <=> to = when the parent build key is NOT NULL. Exercise
+        // the real physical null-safe predicate without that simplification.
+        PhysicalPlan plan = planAfterPostProcess(
+                "select c_custkey,m from lineorder cross mark join customer mark_slot m");
+        PhysicalNestedLoopJoin<?, ?> mark = (PhysicalNestedLoopJoin<?, ?>) plan.<Plan>collect(
+                PhysicalNestedLoopJoin.class::isInstance).iterator().next();
+        Assertions.assertTrue(mark.isMarkJoin());
+        Slot probe = mark.right().getOutput().stream().filter(slot -> slot.getName().equals("c_custkey"))
+                .findFirst().orElseThrow();
+        for (boolean nullSafe : List.of(false, true)) {
+            RuntimeFilterContext context = new RuntimeFilterContext(connectContext.getSessionVariable(),
+                    RuntimeFilterId.createGenerator());
+            PushDownContext pushDown = PushDownContext.createPushDownContext(context,
+                    newHashJoinBuilder(nullSafe), new SlotReference("source_key", probe.getDataType()), probe,
+                    TRuntimeFilterType.IN_OR_BLOOM, false, 1, 0);
+            new RuntimeFilterPushDownVisitor().pushDown(mark, pushDown);
+            Assertions.assertEquals(nullSafe ? 0 : 1, context.getNereidsRuntimeFilter().size());
+        }
     }
 
     @Test

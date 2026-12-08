@@ -18,6 +18,8 @@
 package org.apache.doris.nereids.trees.expressions.functions.generator;
 
 import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.spm.SPMOptimizer;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ComputePrecision;
@@ -54,6 +56,21 @@ public class Explode extends TableGeneratingFunction implements CustomSignature,
     /** constructor for withChildren and reuse signature */
     private Explode(GeneratorFunctionParams functionParams) {
         super(functionParams);
+    }
+
+    /** Preserve both conversions required by the typed JSON array generator lowering. */
+    static Cast jsonArrayArgument(Expression input, DataType itemType) {
+        if (SPMOptimizer.isFreezeCaptureInProgress()) {
+            // VARIANT and STRING inputs reach the typed generator through a JSON cast.
+            // It is part of the lowering, not the generic EXPLODE signature.
+            // An existing explicit CAST or TRY_CAST is already renderable; do not
+            // turn a TRY_CAST into a plain CAST by tagging it.
+            if (input.getClass() == Cast.class && !((Cast) input).isExplicitType()) {
+                input = ((Cast) input).withSpmSemanticCast();
+            }
+            return new Cast(input, ArrayType.of(itemType)).withSpmSemanticCast();
+        }
+        return new Cast(input, ArrayType.of(itemType));
     }
 
     /**

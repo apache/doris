@@ -99,6 +99,29 @@ import java.util.concurrent.atomic.AtomicReference;
 public class StatementContextTest {
 
     @Test
+    public void testInternalReadPlannerLockHonorsRemainingBudget() {
+        StatementContext statement = new StatementContext();
+        TableIf table = Mockito.mock(TableIf.class);
+        Mockito.when(table.getId()).thenReturn(1L);
+        Mockito.when(table.needReadLockWhenPlan()).thenReturn(true);
+        Mockito.when(table.tryReadLock(Mockito.anyLong(), Mockito.eq(TimeUnit.MILLISECONDS)))
+                .thenAnswer(call -> {
+                    long budget = call.getArgument(0);
+                    org.junit.jupiter.api.Assertions.assertTrue(budget > 0 && budget <= 500);
+                    return false;
+                });
+        statement.getTables().put(List.of("internal", "db", "t"), table);
+        org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class,
+                () -> org.apache.doris.cloud.rpc.VersionReadDeadline.withReadDeadline(
+                        System.currentTimeMillis() + 500, () -> {
+                            statement.lock();
+                            return null;
+                        }));
+        Mockito.verify(table).tryReadLock(Mockito.anyLong(), Mockito.eq(TimeUnit.MILLISECONDS));
+        org.junit.jupiter.api.Assertions.assertFalse(statement.hasTableLocks());
+    }
+
+    @Test
     public void testIdGeneratorContextDoesNotCaptureCurrentConnection() {
         ConnectContext previousContext = ConnectContext.get();
         ConnectContext connection = new ConnectContext();

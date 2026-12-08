@@ -86,6 +86,8 @@ class StatisticsUtilTest {
         SessionVariable globalDefaults = VariableMgr.getDefaultSessionVariable();
         int previousGlobalMaxScanners = globalDefaults.getMaxScannersConcurrency();
         int previousGlobalMaxFileScanners = globalDefaults.maxFileScannersConcurrency;
+        long previousSelectLimit = globalDefaults.getSqlSelectLimit();
+        long previousOrderLimit = globalDefaults.getDefaultOrderByLimit();
 
         Env env = Mockito.mock(Env.class);
         CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
@@ -98,11 +100,15 @@ class StatisticsUtilTest {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
             globalDefaults.setMaxScannersConcurrency(6);
             globalDefaults.maxFileScannersConcurrency = 12;
+            globalDefaults.setSqlSelectLimit(1);
+            globalDefaults.setDefaultOrderByLimit(1);
 
             try (AutoCloseConnectContext context = StatisticsUtil.buildConnectContext(false)) {
                 TQueryOptions options = context.connectContext.getSessionVariable().toThrift();
                 Assertions.assertEquals(1, options.getMaxScannersConcurrency());
                 Assertions.assertEquals(1, options.getMaxFileScannersConcurrency());
+                Assertions.assertEquals(-1, context.connectContext.getSessionVariable().getSqlSelectLimit());
+                Assertions.assertEquals(-1, context.connectContext.getSessionVariable().getDefaultOrderByLimit());
             }
 
             Config.statistics_sql_max_scanners_concurrency = 0;
@@ -125,11 +131,15 @@ class StatisticsUtilTest {
             SessionVariable ordinaryQueryVariables = VariableMgr.newSessionVariable();
             Assertions.assertEquals(6, ordinaryQueryVariables.getMaxScannersConcurrency());
             Assertions.assertEquals(12, ordinaryQueryVariables.maxFileScannersConcurrency);
+            Assertions.assertEquals(1, ordinaryQueryVariables.getSqlSelectLimit());
+            Assertions.assertEquals(1, ordinaryQueryVariables.getDefaultOrderByLimit());
         } finally {
             Config.statistics_sql_max_scanners_concurrency = previousMaxScanners;
             Config.statistics_sql_max_file_scanners_concurrency = previousMaxFileScanners;
             globalDefaults.setMaxScannersConcurrency(previousGlobalMaxScanners);
             globalDefaults.maxFileScannersConcurrency = previousGlobalMaxFileScanners;
+            globalDefaults.setSqlSelectLimit(previousSelectLimit < 0 ? Long.MAX_VALUE : previousSelectLimit);
+            globalDefaults.setDefaultOrderByLimit(previousOrderLimit);
         }
     }
 

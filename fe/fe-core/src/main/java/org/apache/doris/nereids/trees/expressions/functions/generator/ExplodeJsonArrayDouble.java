@@ -18,13 +18,11 @@
 package org.apache.doris.nereids.trees.expressions.functions.generator;
 
 import org.apache.doris.catalog.FunctionSignature;
-import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
 import org.apache.doris.nereids.trees.expressions.shape.UnaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
-import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.JsonType;
 
@@ -76,6 +74,6 @@ public class ExplodeJsonArrayDouble extends TableGeneratingFunction
 
     @Override
     public Expression rewriteWhenAnalyze() {
-        return new Explode(new Cast(children.get(0), ArrayType.of(DoubleType.INSTANCE)));
+        return new Explode(Explode.jsonArrayArgument(children.get(0), DoubleType.INSTANCE));
     }
 }

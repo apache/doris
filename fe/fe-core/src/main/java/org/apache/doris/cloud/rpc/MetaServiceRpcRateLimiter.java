@@ -55,20 +55,24 @@ class MetaServiceRpcRateLimiter {
     }
 
     long acquire(String methodName, int permits) throws RpcException {
+        return acquire(methodName, permits, Long.MAX_VALUE);
+    }
+
+    long acquire(String methodName, int permits, long deadlineMillis) throws RpcException {
+        VersionHelper.remainingMillis(deadlineMillis);
         if (!Config.meta_service_rpc_rate_limit_enabled) {
             return 0;
         }
 
-        RateLimiterHolder holder = getRateLimiter(methodName);
+        RateLimiterHolder holder = getRateLimiter(methodName, deadlineMillis);
         if (holder == null) {
             return 0;
         }
 
         int permitsToAcquire = Math.min(Math.max(permits, 1), holder.maxPermitsInTimeout);
-        // Resilience4j returns negative when the estimated wait exceeds the configured timeout.
-        // Otherwise the returned wait time is within meta_service_rpc_rate_limit_wait_timeout_ms.
-        long nanosToWait = holder.rateLimiter.reservePermission(permitsToAcquire);
         boolean dryRun = Config.meta_service_rpc_rate_limit_dry_run;
+        // Admit against the caller's budget before consuming future permits.
+        long nanosToWait = holder.reservePermission(permitsToAcquire, deadlineMillis, dryRun);
         if (nanosToWait < 0) {
             if (MetricRepo.isInit) {
                 CloudMetrics.META_SERVICE_RPC_ALL_RATE_LIMITED.increase(1L);
@@ -128,8 +132,8 @@ class MetaServiceRpcRateLimiter {
         return actualWaitNs;
     }
 
-    private RateLimiterHolder getRateLimiter(String methodName) throws RpcException {
-        refreshConfigIfNeeded();
+    private RateLimiterHolder getRateLimiter(String methodName, long deadlineMillis) throws RpcException {
+        refreshConfigIfNeeded(deadlineMillis);
         RateLimitConfigSnapshot snapshot = currentSnapshot;
         int qpsPerCore = methodQpsPerCore.getOrDefault(methodName, snapshot.defaultQpsPerCore);
         if (qpsPerCore <= 0) {
@@ -152,13 +156,13 @@ class MetaServiceRpcRateLimiter {
         return holder;
     }
 
-    private void refreshConfigIfNeeded() throws RpcException {
+    private void refreshConfigIfNeeded(long deadlineMillis) throws RpcException {
         RateLimitConfigSnapshot latestSnapshot = RateLimitConfigSnapshot.current();
         if (latestSnapshot.equals(currentSnapshot)) {
             return;
         }
 
-        configLock.lock();
+        VersionHelper.lockBefore(configLock, deadlineMillis);
         try {
             latestSnapshot = RateLimitConfigSnapshot.current();
             if (latestSnapshot.equals(currentSnapshot)) {
@@ -243,6 +247,7 @@ class MetaServiceRpcRateLimiter {
 
     private static class RateLimiterHolder {
         private final RateLimiter rateLimiter;
+        private final ReentrantLock reservationLock = new ReentrantLock();
         private final int limitForPeriod;
         private final int maxPermitsInTimeout;
         private final int burstSeconds;
@@ -255,6 +260,34 @@ class MetaServiceRpcRateLimiter {
             this.maxPermitsInTimeout = maxPermitsInTimeout;
             this.burstSeconds = burstSeconds;
             this.waitTimeoutMs = waitTimeoutMs;
+        }
+
+        private long reservePermission(int permits, long deadlineMillis, boolean dryRun) throws RpcException {
+            // The pinned Resilience4j API has no per-call timeout. Changing the timeout
+            // preserves the active cycle and permits; serialize ALL reservations so no
+            // other caller sees this temporary setting. Never sleep under this lock.
+            VersionHelper.lockBefore(reservationLock, deadlineMillis);
+            try {
+                long remaining = VersionHelper.remainingMillis(deadlineMillis);
+                if (dryRun || remaining > waitTimeoutMs) {
+                    return rateLimiter.reservePermission(permits);
+                }
+                // A wait equal to the caller's remaining milliseconds leaves no time to
+                // dispatch. Reserve only against a strictly shorter wait budget.
+                rateLimiter.changeTimeoutDuration(Duration.ofMillis(remaining - 1));
+                try {
+                    long nanos = rateLimiter.reservePermission(permits);
+                    if (nanos < 0) {
+                        // AtomicRateLimiter does not consume permits on a rejected reservation.
+                        throw new VersionHelper.VersionReadTimeoutException();
+                    }
+                    return nanos;
+                } finally {
+                    rateLimiter.changeTimeoutDuration(Duration.ofMillis(waitTimeoutMs));
+                }
+            } finally {
+                reservationLock.unlock();
+            }
         }
 
         private boolean matches(int limitForPeriod, int burstSeconds, long waitTimeoutMs) {

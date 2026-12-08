@@ -394,7 +394,7 @@ public abstract class ConnectProcessor {
                     // execute failed, skip remaining stmts
                     if (ctx.getState().getStateType() == MysqlStateType.ERR || (!Env.getCurrentEnv().isMaster()
                             && ctx.executor != null && ctx.executor.hasForwardedToMaster()
-                            && ctx.executor.getProxyStatusCode() != 0)) {
+                            && !ctx.executor.isProxyStatementSuccessful())) {
                         break;
                     }
                 } catch (Throwable throwable) {
@@ -630,6 +630,9 @@ public abstract class ConnectProcessor {
                 } catch (IllegalArgumentException e) {
                     throw new DdlException(e.getMessage(), ErrorCode.ERR_WRONG_VALUE_FOR_VAR);
                 }
+                // Restore the forwarding connection's SESSION baselines only after validating its variables.
+                org.apache.doris.nereids.spm.SPMForwardedSession.importInto(ctx,
+                        request.getSessionVariables().get(SessionVariable.SPM_FORWARDED_SESSION_BASELINES));
             }
             // Decode user values after restoring session types such as DECIMAL256.
             if (request.isSetUserVariables()) {
@@ -638,6 +641,12 @@ public abstract class ConnectProcessor {
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);
+            if (request.isSetSessionVariables()) {
+                String parserMode = request.getSessionVariables().get(FEOpExecutor.FORWARDED_PARSER_SQL_MODE);
+                if (parserMode != null) {
+                    ctx.getStatementContext().recordSpmOriginSqlMode(Long.parseLong(parserMode));
+                }
+            }
             // Set default catalog only if the catalog exists.
             if (request.isSetDefaultCatalog()) {
                 CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalog(request.getDefaultCatalog());
@@ -735,6 +744,10 @@ public abstract class ConnectProcessor {
         result.setPacket(mysqlAdapter.responsePacket(ctx));
         result.setClientDeprecatedEofApplied(mysqlAdapter.getChannel().clientDeprecatedEOF());
         result.setStatus(ctx.getState().toString());
+        if (ctx.getState().getStateType() == MysqlStateType.OK && ctx.getStatementContext() != null
+                && ctx.getStatementContext().getSpmCommittedUpdateTimeMicros() > 0) {
+            result.setSpmCommittedUpdateTimeMicros(ctx.getStatementContext().getSpmCommittedUpdateTimeMicros());
+        }
         if (ctx.getState().getStateType() == MysqlStateType.OK) {
             result.setStatusCode(0);
             result.setAffectedRows(ctx.getState().getAffectedRows());

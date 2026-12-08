@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.hint.DistributeHint;
+import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.AssertNumRowsElement;
@@ -26,16 +28,20 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.LessThan;
+import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAssertNumRows;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.types.IntegerType;
@@ -52,6 +58,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Test for PushDownJoinOnAssertNumRows rule.
@@ -133,6 +140,41 @@ class PushDownJoinOnAssertNumRowsTest implements MemoPatternMatchSupported {
                                                         logicalOlapScan(),
                                                         logicalAssertNumRows()),
                                 logicalOlapScan()));
+    }
+
+    @Test
+    void testCrossMarkOutputNullability() {
+        LogicalOneRowRelation left = new LogicalOneRowRelation(new RelationId(101),
+                ImmutableList.of(new Alias(Literal.of(1), "a")));
+        LogicalOneRowRelation right = new LogicalOneRowRelation(new RelationId(102),
+                ImmutableList.of(new Alias(Literal.of(2), "c")));
+        LogicalJoin<LogicalPlan, LogicalPlan> mark = new LogicalJoin<>(JoinType.CROSS_JOIN,
+                ImmutableList.of(), ImmutableList.of(), new DistributeHint(DistributeType.NONE),
+                Optional.of(new MarkJoinSlotReference("m")), left, right, new JoinReorderContext());
+        Assertions.assertFalse(right.getOutput().get(0).nullable());
+        Assertions.assertFalse(mark.getOutput().get(0).nullable());
+        Assertions.assertTrue(mark.getOutput().get(1).nullable());
+        Assertions.assertTrue(mark.getAsteriskOutput().get(1).nullable());
+        LogicalPlan cross = new LogicalPlanBuilder(left)
+                .join(right, JoinType.CROSS_JOIN, ImmutableList.of(), ImmutableList.of()).build();
+        Assertions.assertFalse(cross.getOutput().get(1).nullable());
+    }
+
+    @Test
+    void testAssertJoinStaysAboveCrossMarkJoin() {
+        LogicalJoin<LogicalPlan, LogicalPlan> mark = new LogicalJoin<>(JoinType.CROSS_JOIN,
+                ImmutableList.of(), ImmutableList.of(), new DistributeHint(DistributeType.NONE),
+                Optional.of(new MarkJoinSlotReference("m")), t1, t2, new JoinReorderContext());
+        LogicalAssertNumRows<Plan> asserted = new LogicalAssertNumRows<>(
+                new AssertNumRowsElement(1, "", Assertion.EQ), t3);
+        Expression predicate = new GreaterThan(t2Slots.get(0), t3Slots.get(0));
+        LogicalPlan root = new LogicalPlanBuilder(mark)
+                .join(asserted, JoinType.INNER_JOIN, ImmutableList.of(), ImmutableList.of(predicate))
+                .build();
+        PlanChecker.from(MemoTestUtils.createConnectContext(), root)
+                .applyTopDown(new PushDownJoinOnAssertNumRows())
+                .matchesFromRoot(logicalJoin(logicalJoin(logicalOlapScan(), logicalOlapScan())
+                        .when(LogicalJoin::isMarkJoin), logicalAssertNumRows()));
     }
 
     /**

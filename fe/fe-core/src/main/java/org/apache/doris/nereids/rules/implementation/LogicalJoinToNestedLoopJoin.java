@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.implementation;
 
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalNestedLoopJoin;
 import org.apache.doris.nereids.util.JoinUtils;
 
@@ -30,15 +31,19 @@ public class LogicalJoinToNestedLoopJoin extends OneImplementationRuleFactory {
     public Rule build() {
         return logicalJoin()
                 .when(JoinUtils::shouldNestedLoopJoin)
-                .then(join -> new PhysicalNestedLoopJoin<>(
-                        join.getJoinType(),
-                        join.getHashJoinConjuncts(),
-                        join.getOtherJoinConjuncts(),
-                        join.getMarkJoinConjuncts(),
-                        join.getMarkJoinSlotReference(),
-                        join.getLogicalProperties(),
-                        join.left(),
-                        join.right())
-                ).toRule(RuleType.LOGICAL_JOIN_TO_NESTED_LOOP_JOIN_RULE);
+                .then(join -> {
+                    // The nested-loop build-side finalizer has no MARK output.
+                    // Probe the preserved input instead (the hash path is unchanged).
+                    boolean swap = join.isMarkJoin() && join.getJoinType() == JoinType.RIGHT_SEMI_JOIN;
+                    return new PhysicalNestedLoopJoin<>(
+                            swap ? JoinType.LEFT_SEMI_JOIN : join.getJoinType(),
+                            join.getHashJoinConjuncts(),
+                            join.getOtherJoinConjuncts(),
+                            join.getMarkJoinConjuncts(),
+                            join.getMarkJoinSlotReference(),
+                            join.getLogicalProperties(),
+                            swap ? join.right() : join.left(),
+                            swap ? join.left() : join.right());
+                }).toRule(RuleType.LOGICAL_JOIN_TO_NESTED_LOOP_JOIN_RULE);
     }
 }

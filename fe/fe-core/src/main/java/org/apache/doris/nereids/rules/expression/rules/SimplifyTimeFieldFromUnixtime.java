@@ -21,6 +21,7 @@ import org.apache.doris.nereids.rules.expression.ExpressionMatchingContext;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternMatcher;
 import org.apache.doris.nereids.rules.expression.ExpressionPatternRuleFactory;
 import org.apache.doris.nereids.rules.expression.ExpressionRuleType;
+import org.apache.doris.nereids.spm.SPMContextFunctions;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.FromUnixtime;
@@ -72,7 +73,8 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteHour(ExpressionMatchingContext<Hour> ctx) {
         Hour hour = ctx.expr;
         Expression nestedChild = removeCast(hour.child());
-        if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)) {
+        if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
+                || SPMContextFunctions.shouldPreserve(nestedChild)) {
             return hour;
         }
 
@@ -89,7 +91,8 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteMinute(ExpressionMatchingContext<Minute> ctx) {
         Minute minute = ctx.expr;
         Expression nestedChild = removeCast(minute.child());
-        if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)) {
+        if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
+                || SPMContextFunctions.shouldPreserve(nestedChild)) {
             return minute;
         }
 
@@ -106,7 +109,8 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteSecond(ExpressionMatchingContext<Second> ctx) {
         Second second = ctx.expr;
         Expression nestedChild = removeCast(second.child());
-        if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)) {
+        if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
+                || SPMContextFunctions.shouldPreserve(nestedChild)) {
             return second;
         }
 
@@ -123,7 +127,8 @@ public class SimplifyTimeFieldFromUnixtime implements ExpressionPatternRuleFacto
     private static Expression rewriteMicrosecond(ExpressionMatchingContext<Microsecond> ctx) {
         Microsecond microsecond = ctx.expr;
         Expression nestedChild = removeCast(microsecond.child());
-        if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)) {
+        if (!(nestedChild instanceof FromUnixtime && nestedChild.arity() == 1)
+                || SPMContextFunctions.shouldPreserve(nestedChild)) {
             return microsecond;
         }
 

@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.ai;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ScalarFunctionParams;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.FloatType;
@@ -50,7 +51,8 @@ public class AISimilarity extends AIFunction {
      * constructor with 2 argument.
      */
     public AISimilarity(Expression arg0, Expression arg1) {
-        this(new StringLiteral(getResourceName()), arg0, arg1);
+        super(ScalarFunctionParams.withImplicitArguments("ai_similarity", 2,
+                new StringLiteral(getResourceName()), arg0, arg1));
     }
 
     /**
@@ -60,10 +62,17 @@ public class AISimilarity extends AIFunction {
         super("ai_similarity", arg0, arg1, arg2);
     }
 
+    private AISimilarity(ScalarFunctionParams params) {
+        super(params);
+    }
+
     @Override
     public AISimilarity withChildren(List<Expression> children) {
         Preconditions.checkArgument(children.size() == 2 || children.size() == 3,
                 "AI_SIMILARITY only accepts 2 or 3 arguments");
+        if (getSpmOriginalArity() > 0 && children.size() == getMaxArgsNum()) {
+            return new AISimilarity(getFunctionParams(children));
+        }
         if (children.size() == 2) {
             return new AISimilarity(new StringLiteral(getResourceName()),
                     children.get(0), children.get(1));

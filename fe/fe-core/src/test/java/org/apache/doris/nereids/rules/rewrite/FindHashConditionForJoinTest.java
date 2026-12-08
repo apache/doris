@@ -19,18 +19,22 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.LessThan;
+import org.apache.doris.nereids.trees.expressions.MarkJoinSlotReference;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Random;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -67,6 +71,30 @@ class FindHashConditionForJoinTest implements MemoPatternMatchSupported {
                 ImmutableList.of(""));
         scoreScan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), PlanConstructor.score,
                 ImmutableList.of(""));
+    }
+
+    @Test
+    void testMarkOnlyConstantKeys() {
+        Slot probeKey = studentScan.getOutput().get(0);
+        Slot buildKey = scoreScan.getOutput().get(0);
+        Expression nullKey = new NullLiteral(buildKey.getDataType());
+        for (Expression equality : ImmutableList.of(
+                new EqualTo(nullKey, buildKey),
+                // The real SELECT 1 IN (SELECT NULL ... ) shape after constant propagation.
+                new EqualTo(new Cast(buildKey, TinyIntType.INSTANCE), new IntegerLiteral(1)),
+                new EqualTo(probeKey, nullKey),
+                new EqualTo(nullKey, new IntegerLiteral(1)),
+                new EqualTo(new IntegerLiteral(1), nullKey))) {
+            LogicalJoin<?, ?> join = new LogicalJoin<>(JoinType.LEFT_SEMI_JOIN,
+                    ImmutableList.of(), ImmutableList.of(), ImmutableList.of(equality),
+                    new DistributeHint(DistributeType.NONE), Optional.of(new MarkJoinSlotReference("m")),
+                    studentScan, scoreScan, null);
+            PlanChecker.from(MemoTestUtils.createConnectContext(), join)
+                    .applyTopDown(new FindHashConditionForJoin())
+                    .matches(logicalJoin()
+                            .when(j -> j.getHashJoinConjuncts().isEmpty())
+                            .when(j -> j.getMarkJoinConjuncts().equals(ImmutableList.of(equality))));
+        }
     }
 
     @Test

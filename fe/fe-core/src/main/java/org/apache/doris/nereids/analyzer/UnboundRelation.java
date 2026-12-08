@@ -42,12 +42,15 @@ import org.apache.commons.lang3.StringUtils;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
  * Represent a relation plan node that has not been bound.
  */
 public class UnboundRelation extends LogicalRelation implements Unbound, BlockFuncDepsPropagation {
+
+    private static final Pattern SIMPLE_COMPONENT = Pattern.compile("[a-zA-Z0-9_]+");
 
     private final List<String> nameParts;
     private final List<String> partNames;
@@ -194,11 +197,28 @@ public class UnboundRelation extends LogicalRelation implements Unbound, BlockFu
     public String toDigest() {
         StringBuilder sb = new StringBuilder();
         if (nameParts.size() > 0) {
-            sb.append(nameParts.stream().collect(Collectors.joining(".")));
+            // SPM relies on this namespace identity before comparing scan selectors.
+            // Quote non-simple components so a dotted identifier cannot flatten
+            // into a different catalog/database/table vector.
+            if (Plan.spmDigestMode()) {
+                sb.append(nameParts.stream().map(part -> SIMPLE_COMPONENT.matcher(part).matches()
+                        ? part : "`" + part.replace("`", "``") + "`").collect(Collectors.joining(".")));
+            } else {
+                sb.append(String.join(".", nameParts));
+            }
             sb.append(" ");
         }
         if (indexName.isPresent()) {
             sb.append("INDEX ").append(indexName.get()).append(" ");
+        }
+        if (partNames.size() > 0) {
+            // value-free partition-selection marker, but NAMESPACE-AWARE: PARTITION(p)
+            // and TEMPORARY PARTITION(p) carry the same name list while binding and
+            // frozen SQL keep the two namespaces distinct (a formal / temporary lifecycle
+            // transition may reuse a name). A digest that ignored the namespace could
+            // keep matching a baseline whose frozen SQL selects the OTHER namespace.
+            // The partition NAMES stay out of the digest like TABLET(?) below.
+            sb.append(isTempPart ? "TEMPORARY PARTITION(?)" : "PARTITION(?)").append(" ");
         }
         if (tabletIds.size() > 0) {
             sb.append("TABLET(?)").append(" ");

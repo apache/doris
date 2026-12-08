@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.nereids.spm.SPMOptimizer;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
@@ -39,6 +40,8 @@ import org.apache.doris.nereids.util.PlanChecker;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.HashSet;
 import java.util.List;
@@ -53,6 +56,23 @@ import java.util.Set;
  * rows, no constant cell's ExprId collides with the new UNION output ExprId.
  */
 public class PushProjectThroughUnionTest {
+
+    @Test
+    public void testFreezeCaptureKeepsConversionAboveUnionForProjectProcessor() {
+        SlotReference output = new SlotReference(new ExprId(10), "x",
+                IntegerType.INSTANCE, true, ImmutableList.of());
+        LogicalUnion union = new LogicalUnion(Qualifier.ALL, ImmutableList.of(output),
+                ImmutableList.of(), ImmutableList.of(ImmutableList.of(new Alias(new IntegerLiteral(1), "x"))),
+                false, ImmutableList.of());
+        List<NamedExpression> cast = ImmutableList.of(new Alias(new Cast(output, BigIntType.INSTANCE), "c"));
+        Assertions.assertTrue(union.canProcessProject(cast));
+        try (MockedStatic<SPMOptimizer> capture = Mockito.mockStatic(SPMOptimizer.class, Mockito.CALLS_REAL_METHODS)) {
+            capture.when(SPMOptimizer::isFreezeCaptureInProgress).thenReturn(true);
+            Assertions.assertFalse(PushProjectThroughUnion.canPushProject(cast, union));
+            Assertions.assertFalse(union.canProcessProject(cast));
+            Assertions.assertTrue(union.canProcessProject(ImmutableList.of(output)));
+        }
+    }
 
     @Test
     public void testConstantExprIdsDistinctFromUnionOutput() {

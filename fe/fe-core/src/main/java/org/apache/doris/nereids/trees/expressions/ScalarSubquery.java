@@ -127,10 +127,11 @@ public class ScalarSubquery extends SubqueryExpr implements LeafExpression {
     }
 
     @Override
-    public Expression withTypeCoercion(DataType dataType) {
+    public Expression withTypeCoercion(DataType dataType, boolean preserveComparisonCoercion) {
         Optional<Expression> newTypeCoercionExpr = typeCoercionExpr;
         if (!getDataType().equals(dataType)) {
-            newTypeCoercionExpr = Optional.of(new Cast(getSubqueryOutput(), dataType));
+            Cast cast = new Cast(getSubqueryOutput(), dataType);
+            newTypeCoercionExpr = Optional.of(preserveComparisonCoercion ? cast.withSpmComparisonCoercion() : cast);
         }
         return new ScalarSubquery(queryPlan, correlateSlots, newTypeCoercionExpr, limitOneIsEliminated);
     }
