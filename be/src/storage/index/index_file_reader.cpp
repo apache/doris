@@ -412,15 +412,20 @@ namespace {
 
 // Reports a failed read as INVERTED_INDEX_FILE_CORRUPTED, so the scan answers the predicate from the
 // column instead of failing the query, and the next query reads again because a failed open is not
-// cached. Local disk errors return IO_ERROR, and a local read that hits an unexpected end of file or
-// a failed object storage or HDFS read returns INTERNAL_ERROR; other codes, such as CANCELLED, pass
-// through.
+// cached. The codes listed are those failed local, object storage and HDFS reads return, such as
+// NETWORK_ERROR when object storage does not answer; CANCELLED and resource limits pass through.
 Status fall_back_on_read_failure(Status status, std::string_view failed_read) {
-    if (status.is<ErrorCode::IO_ERROR>() || status.is<ErrorCode::INTERNAL_ERROR>()) {
+    switch (status.code()) {
+    case ErrorCode::IO_ERROR:
+    case ErrorCode::INTERNAL_ERROR:
+    case ErrorCode::NETWORK_ERROR:
+    case ErrorCode::NOT_FOUND:
+    case ErrorCode::PERMISSION_DENIED:
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "{}: {}", failed_read, status.to_string_no_stack());
+    default:
+        return status;
     }
-    return status;
 }
 
 // Checks bkd_data against its crc32c. bkd_data is leaf payload, so it is read under a payload IO
@@ -449,23 +454,25 @@ Status read_bkd_row_count(doris::snii::io::FileReader* file,
 }
 
 // Opens the BKD reader with the row count bkd_nulls records as the bound on leaf doc ids, then
-// checks bkd_data unless it is longer than snii_bkd_data_crc_check_max_bytes.
+// checks bkd_data unless it is longer than snii_bkd_data_crc_check_max_bytes or already passed.
 Status open_bkd_reader(doris::snii::io::FileReader* file,
                        const doris::snii::bkd::BkdSections& sections,
                        const doris::snii::format::NamedBlobFileRef& nulls,
                        const doris::snii::format::NamedBlobFileRef* data,
-                       const io::IOContext& meta_io_ctx,
+                       const io::IOContext& meta_io_ctx, std::atomic<bool>* bkd_data_checked,
                        std::unique_ptr<doris::snii::bkd::BkdReader>* out) {
     uint32_t row_count = 0;
     RETURN_IF_ERROR(read_bkd_row_count(file, nulls, &row_count));
     std::unique_ptr<doris::snii::bkd::BkdReader> reader;
     RETURN_IF_ERROR(doris::snii::bkd::BkdReader::open(file, sections, row_count, &reader));
     // The check reads all of bkd_data before the first answer, so a bkd_data above the limit, such
-    // as 100 MiB on a cold remote cache, is opened without it. Without bkd_data there is no
-    // checksum to compare.
-    if (data != nullptr &&
+    // as 100 MiB on a cold remote cache, is opened without it, and without bkd_data there is no
+    // checksum to compare. Only a check that ran and passed sets the flag, so with the searcher
+    // cache off a segment's reader checks once, and a skipped or failed check runs at the next open.
+    if (data != nullptr && !bkd_data_checked->load() &&
         std::cmp_less_equal(data->length, config::get_snii_bkd_data_crc_check_max_bytes())) {
         RETURN_IF_ERROR(check_bkd_data(*reader, data->crc32c, meta_io_ctx));
+        bkd_data_checked->store(true);
     }
     *out = std::move(reader);
     return Status::OK();
@@ -474,7 +481,8 @@ Status open_bkd_reader(doris::snii::io::FileReader* file,
 } // namespace
 
 Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_snii_bkd_index(
-        const TabletIndex* index_meta, const io::IOContext* io_ctx) const {
+        const TabletIndex* index_meta, const io::IOContext* io_ctx,
+        std::atomic<bool>* bkd_data_checked) const {
     DCHECK(_storage_format == InvertedIndexStorageFormatPB::SNII);
     const doris::snii::format::LogicalIndexMetadataRef* entry = nullptr;
     doris::snii::io::FileReader* file = nullptr;
@@ -530,8 +538,8 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
     searcher->null_bitmap_length = nulls->length;
     // The segment iterator only logs this status before it evaluates the predicate row by row, so
     // the status names the file to rebuild.
-    if (Status status =
-                open_bkd_reader(file, sections, *nulls, data, meta_io_ctx, &searcher->reader);
+    if (Status status = open_bkd_reader(file, sections, *nulls, data, meta_io_ctx, bkd_data_checked,
+                                        &searcher->reader);
         !status.ok()) {
         return ResultError(std::move(status.prepend(
                 fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),

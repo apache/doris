@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -62,6 +63,10 @@ private:
     // (INV-1) -- the one read out of the header, never the query's own type.
     static Status _encode_query_value(const ::doris::snii::bkd::BkdSearcher& searcher,
                                       const Field& query_value, std::string* out);
+
+    // Set once bkd_data passed its crc32c check, so later opens of this segment's index skip the
+    // check, also when the searcher cache is off and every query opens the index again.
+    std::atomic<bool> _bkd_data_checked {false};
 };
 
 } // namespace doris::segment_v2

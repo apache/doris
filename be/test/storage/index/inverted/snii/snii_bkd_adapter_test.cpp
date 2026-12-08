@@ -947,6 +947,58 @@ TEST_F(SniiBkdAdapterTest, BkdDataIsCheckedAsPayloadNotAsIndexMetadata) {
     }
 }
 
+// With the searcher cache off every query opens the index again. Only the first open checks
+// bkd_data, while every open still reads bkd_nulls for the row count. try_query reads no leaf, so a
+// bkd_data read is the checksum check.
+TEST_F(SniiBkdAdapterTest, SearcherCacheOffChecksBkdDataOnce) {
+    const std::string path = test_path("crc_checked_once");
+    write_segment(path, _meta, sample_rows(3000, 500));
+    NamedBlobFileRef data;
+    NamedBlobFileRef nulls;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_nulls", &nulls));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    for (int query = 0; query < 2; ++query) {
+        SCOPED_TRACE(query);
+        SniiReadRecorder recorder;
+        size_t count = 0;
+        assert_ok(reader->try_query(fixture.context(), "c1", int64_field(0),
+                                    InvertedIndexQueryType::GREATER_EQUAL_QUERY, &count));
+        EXPECT_EQ(recorder.reads_inside(data).empty(), query > 0);
+        EXPECT_FALSE(recorder.reads_inside(nulls).empty());
+    }
+}
+
+// A bkd_data skipped for being above the limit has not passed the check, so the first open after
+// the limit is raised checks it, and later opens do not.
+TEST_F(SniiBkdAdapterTest, BkdDataSkippedAboveTheLimitIsCheckedOnceTheLimitAllowsIt) {
+    const std::string path = test_path("crc_limit_raised");
+    write_segment(path, _meta, sample_rows(3000, 500));
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    // Each call opens the index again. try_query reads no leaf, so a bkd_data read is the check.
+    const auto open_checks_bkd_data = [&] {
+        SniiReadRecorder recorder;
+        size_t count = 0;
+        assert_ok(reader->try_query(fixture.context(), "c1", int64_field(0),
+                                    InvertedIndexQueryType::GREATER_EQUAL_QUERY, &count));
+        return !recorder.reads_inside(data).empty();
+    };
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_FALSE(open_checks_bkd_data());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    EXPECT_TRUE(open_checks_bkd_data());
+    EXPECT_FALSE(open_checks_bkd_data());
+}
+
 // Fails the reads of the sub-file `name` with `failure` and expects INVERTED_INDEX_FILE_CORRUPTED with
 // `failure`'s code and message, so the scan can evaluate the predicate on the column. Nothing may be
 // cached, so the next query opens the index, reads `name` again and answers.
@@ -1028,8 +1080,45 @@ TEST_F(SniiBkdAdapterTest, InternalErrorWhileReadingBkdNullsLetsTheScanFallBack)
             Status::InternalError("failed to read from object storage")));
 }
 
-// Only IO_ERROR and INTERNAL_ERROR become INVERTED_INDEX_FILE_CORRUPTED. A cancelled read of either
-// sub-file keeps its own code, so a cancelled query stops instead of scanning the column.
+// Object storage returns NETWORK_ERROR when it does not answer, such as when the client times out.
+TEST_F(SniiBkdAdapterTest, NetworkErrorWhileCheckingBkdDataLetsTheScanFallBack) {
+    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
+            _meta, test_path("crc_network_error"), "bkd_data",
+            Status::Error<ErrorCode::NETWORK_ERROR, false>("object storage did not answer")));
+}
+
+TEST_F(SniiBkdAdapterTest, NetworkErrorWhileReadingBkdNullsLetsTheScanFallBack) {
+    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
+            _meta, test_path("nulls_network_error"), "bkd_nulls",
+            Status::Error<ErrorCode::NETWORK_ERROR, false>("object storage did not answer")));
+}
+
+// Object storage returns NOT_FOUND on HTTP 404, and HDFS when the file no longer exists.
+TEST_F(SniiBkdAdapterTest, NotFoundWhileCheckingBkdDataLetsTheScanFallBack) {
+    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
+            _meta, test_path("crc_not_found"), "bkd_data", Status::NotFound("no such object")));
+}
+
+TEST_F(SniiBkdAdapterTest, NotFoundWhileReadingBkdNullsLetsTheScanFallBack) {
+    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
+            _meta, test_path("nulls_not_found"), "bkd_nulls", Status::NotFound("no such object")));
+}
+
+// Object storage returns PERMISSION_DENIED on HTTP 401 and 403.
+TEST_F(SniiBkdAdapterTest, PermissionDeniedWhileCheckingBkdDataLetsTheScanFallBack) {
+    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
+            _meta, test_path("crc_permission_denied"), "bkd_data",
+            Status::Error<ErrorCode::PERMISSION_DENIED, false>("access denied")));
+}
+
+TEST_F(SniiBkdAdapterTest, PermissionDeniedWhileReadingBkdNullsLetsTheScanFallBack) {
+    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
+            _meta, test_path("nulls_permission_denied"), "bkd_nulls",
+            Status::Error<ErrorCode::PERMISSION_DENIED, false>("access denied")));
+}
+
+// Only read failures become INVERTED_INDEX_FILE_CORRUPTED. A cancelled read of either sub-file keeps
+// its own code, so a cancelled query stops instead of scanning the column.
 TEST_F(SniiBkdAdapterTest, CancelledReadAtOpenIsReturnedUnchanged) {
     const std::string path = test_path("read_cancelled");
     write_segment(path, _meta, sample_rows(3000, 500));
