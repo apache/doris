@@ -803,12 +803,12 @@ public class IcebergConnectorMetadataTest {
 
         // WHY (H8): ONE loadView yields the sql/dialect (BindRelation / SHOW CREATE) AND the column schema
         // (DESC / SHOW COLUMNS / information_schema.columns). SQL and dialect come from the selected
-        // representation, while columns come from parseSchema(view.schema()).
+        // representation, while columns come from the schema of the selected view version.
         Assertions.assertEquals("SELECT 1", def.getSql());
         Assertions.assertEquals("spark", def.getDialect());
         Assertions.assertEquals(Optional.of("db1"), def.getDefaultDatabase());
         List<ConnectorColumn> cols = def.getColumns();
-        Assertions.assertEquals(2, cols.size(), "the view columns must come from parseSchema(view.schema())");
+        Assertions.assertEquals(2, cols.size(), "the view columns must come from the selected view version's schema");
         Assertions.assertEquals("id", cols.get(0).getName());
         Assertions.assertEquals("name", cols.get(1).getName());
         Assertions.assertEquals("db1", ops.lastLoadViewDb);
