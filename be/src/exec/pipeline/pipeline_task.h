@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -131,12 +132,12 @@ public:
         _wake_by = wake_by;
     }
 
-    // Unblock all dependencies so this task can never be blocked again.
-    // This is called when the task is woken up early or the fragment is canceled.
+    // Unblock all dependencies for early completion or cancellation. A downstream close may
+    // leave the task running if it has finish work that is needed by another pipeline.
     //
     // NOTE: This does NOT call operator-level terminate() — operator terminate must run
     // inside execute() on the worker thread because operator state is not thread-safe.
-    void unblock_all_dependencies();
+    void unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline = std::nullopt);
 
     // 1 used for update priority queue
     // note(wb) an ugly implementation, need refactor later

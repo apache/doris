@@ -1144,6 +1144,17 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
                               ->_runtime_filter_type,
                       RuntimeFilterType::IN_OR_BLOOM_FILTER);
             EXPECT_EQ(_pipeline_tasks[1][j]->_is_pending_finish(), false);
+            sink_local_state._finish_dependency->add();
+        }
+        // Notify the build after EOS while its RF size sync is still pending.
+        _pipelines[1]->make_all_runnable(_pipelines[0]->id());
+        for (int j = 0; j < parallelism; j++) {
+            auto& sink_local_state = _runtime_states[1][j]
+                                             ->get_sink_local_state()
+                                             ->cast<HashJoinBuildSinkLocalState>();
+            EXPECT_FALSE(_pipeline_tasks[1][j]->_wake_up_early.load());
+            EXPECT_FALSE(sink_local_state._finish_dependency->ready());
+            sink_local_state._finish_dependency->sub();
             auto wrapper =
                     sink_local_state._runtime_filter_producer_helper->_producers[0]->_wrapper;
             EXPECT_EQ(_pipeline_tasks[1][j]->close(Status::OK()), Status::OK());
