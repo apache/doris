@@ -71,7 +71,7 @@ public:
     bool is_protected(int64_t tablet_id, int64_t legacy_deadline, int64_t now);
 
     // Records the tablet's current policy as read from its meta. Compares under the shared lock
-    // first, so reporting an unchanged policy on every meta refresh costs no exclusive lock.
+    // first: an unchanged, recently confirmed policy usually needs no exclusive lock.
     void upsert(int64_t tablet_id, const TabletCachePolicy& policy);
     // Forgets a tablet that no longer exists.
     void erase(int64_t tablet_id);
@@ -130,6 +130,10 @@ private:
                                                           const TabletCachePolicy& policy,
                                                           int64_t refreshed_at_s);
     std::optional<TabletCachePolicy> _erase_policy_unlocked(int64_t tablet_id);
+    // A foreground update supersedes an in-flight fetch for the same tablet. Returns false
+    // when a refresh reply was superseded, including a NOT_FOUND that must not start backoff.
+    bool _apply_policy(int64_t tablet_id, const std::optional<TabletCachePolicy>& policy,
+                       bool from_refresh);
     // Bumps the version of each direction the change from `before` to `after` (nullopt: tablet
     // unknown) may move the tablet's blocks in.
     void _bump_versions(const std::optional<TabletCachePolicy>& before,
@@ -150,6 +154,8 @@ private:
     void _refresh_loop();
 
     mutable std::shared_mutex _mutex;
+    // Guarded by _mutex. Refresh fetches one tablet at a time; zero means no reply may apply.
+    int64_t _refreshing_tablet_id = 0;
     std::unordered_map<int64_t, Entry> _entries;
     // Deadlines (> 0) of the known tablets, to tell when one has passed.
     std::multiset<int64_t> _deadlines;

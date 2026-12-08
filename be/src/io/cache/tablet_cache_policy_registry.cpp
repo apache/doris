@@ -199,39 +199,42 @@ void TabletCachePolicyRegistry::upsert(int64_t tablet_id, const TabletCachePolic
     const int64_t now = UnixSeconds();
     {
         // Unchanged and recently confirmed is the common case: every meta refresh reports the
-        // policy. Only take the exclusive lock to record a change, or to push the refresh time
-        // forward once it is half way to being due.
+        // policy. Even an unchanged confirmation must supersede a fetch for this tablet.
         std::shared_lock lock(_mutex);
         auto it = _entries.find(tablet_id);
-        if (it != _entries.end() && it->second.policy == policy &&
+        if (_refreshing_tablet_id != tablet_id && it != _entries.end() &&
+            it->second.policy == policy &&
             it->second.refreshed_at_s >
                     now - config::file_cache_tablet_policy_refresh_interval_s / 2) {
             return;
         }
     }
-    std::optional<TabletCachePolicy> before;
-    {
-        std::unique_lock lock(_mutex);
-        before = _set_policy_unlocked(tablet_id, policy, now);
-    }
-    if (before == policy) {
-        return;
-    }
-    _bump_versions(before, policy);
-    _persist(tablet_id);
+    _apply_policy(tablet_id, policy, /*from_refresh=*/false);
 }
 
 void TabletCachePolicyRegistry::erase(int64_t tablet_id) {
+    _apply_policy(tablet_id, std::nullopt, /*from_refresh=*/false);
+}
+
+bool TabletCachePolicyRegistry::_apply_policy(int64_t tablet_id,
+                                              const std::optional<TabletCachePolicy>& policy,
+                                              bool from_refresh) {
     std::optional<TabletCachePolicy> before;
     {
         std::unique_lock lock(_mutex);
-        before = _erase_policy_unlocked(tablet_id);
+        if (_refreshing_tablet_id == tablet_id) {
+            _refreshing_tablet_id = 0;
+        } else if (from_refresh) {
+            return false;
+        }
+        before = policy ? _set_policy_unlocked(tablet_id, *policy, UnixSeconds())
+                        : _erase_policy_unlocked(tablet_id);
     }
-    if (!before.has_value()) {
-        return;
+    if (before != policy) {
+        _bump_versions(before, policy);
+        _persist(tablet_id);
     }
-    _bump_versions(before, std::nullopt);
-    _persist(tablet_id);
+    return true;
 }
 
 void TabletCachePolicyRegistry::restore(int64_t tablet_id, const TabletCachePolicy& policy) {
@@ -354,21 +357,30 @@ void TabletCachePolicyRegistry::_refresh(size_t budget) {
     const Fetcher& fetch = _fetcher ? _fetcher : Fetcher(fetch_from_tablet_meta);
     for (size_t i = 0; i < batch.size(); ++i) {
         const int64_t tablet_id = batch[i];
+        {
+            std::unique_lock lock(_mutex);
+            _refreshing_tablet_id = tablet_id;
+        }
         TabletCachePolicy policy;
         Status st = fetch(tablet_id, &policy);
         g_tablet_cache_policy_fetch_num << 1;
         if (st.ok()) {
             _retry_at.erase(tablet_id);
-            upsert(tablet_id, policy);
+            _apply_policy(tablet_id, policy, /*from_refresh=*/true);
             continue;
         }
         if (st.is<ErrorCode::NOT_FOUND>()) {
             // A dropped tablet. Nothing removes its cached blocks, which keep getting it noted and
             // reported until they are evicted: it is only asked about again once per interval.
-            _retry_at[tablet_id] =
-                    UnixSeconds() + config::file_cache_tablet_policy_refresh_interval_s;
-            erase(tablet_id);
+            if (_apply_policy(tablet_id, std::nullopt, /*from_refresh=*/true)) {
+                _retry_at[tablet_id] =
+                        UnixSeconds() + config::file_cache_tablet_policy_refresh_interval_s;
+            }
             continue;
+        }
+        {
+            std::unique_lock lock(_mutex);
+            _refreshing_tablet_id = 0;
         }
         // Most likely the meta service is unavailable: the rest waits for the next round rather
         // than for one failed call after another. Meanwhile a known tablet keeps being judged by

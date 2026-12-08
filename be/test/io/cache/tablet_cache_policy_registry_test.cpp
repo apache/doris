@@ -183,6 +183,68 @@ TEST_F(TabletCachePolicyRegistryTest, refresh_fetches_noted_unknown_tablets) {
     EXPECT_EQ(_fetched, (std::vector<int64_t> {2}));
 }
 
+TEST_F(TabletCachePolicyRegistryTest, refresh_preserves_foreground_policy) {
+    const TabletCachePolicy latest {.ttl_seconds = 3600, .ctime = UnixSeconds()};
+    _registry.set_fetcher([&](int64_t id, TabletCachePolicy* policy) {
+        *policy = {.ttl_seconds = 0, .ctime = latest.ctime};
+        _registry.upsert(id, latest); // ALTER reaches the BE before the old reply returns.
+        return Status::OK();
+    });
+    _registry.note_tablet(1);
+    _registry._refresh(1);
+    EXPECT_EQ(_registry.deadline(1), latest.deadline());
+}
+
+TEST_F(TabletCachePolicyRegistryTest, refresh_preserves_reconfirmed_policy) {
+    const TabletCachePolicy latest {.ttl_seconds = 3600, .ctime = UnixSeconds()};
+    _registry.report_cached_tablets({1}); // Already queued when the policy becomes known.
+    _registry.upsert(1, latest);
+    _registry.set_fetcher([&](int64_t id, TabletCachePolicy* policy) {
+        _registry.upsert(id, latest); // Same value would normally take the shared-lock fast path.
+        *policy = {.ttl_seconds = 0, .ctime = latest.ctime};
+        return Status::OK();
+    });
+    _registry._refresh(1);
+    EXPECT_EQ(_registry.deadline(1), latest.deadline());
+}
+
+TEST_F(TabletCachePolicyRegistryTest, refresh_ignores_superseded_not_found) {
+    const TabletCachePolicy latest {.ttl_seconds = 3600, .ctime = UnixSeconds()};
+    _registry.set_fetcher([&](int64_t id, TabletCachePolicy*) {
+        _registry.upsert(id, latest);
+        return Status::NotFound("stale reply");
+    });
+    _registry.note_tablet(1);
+    _registry._refresh(1);
+    EXPECT_EQ(_registry.deadline(1), latest.deadline());
+    EXPECT_FALSE(_registry._retry_at.contains(1));
+}
+
+TEST_F(TabletCachePolicyRegistryTest, refresh_preserves_foreground_erase) {
+    _registry.set_fetcher([&](int64_t id, TabletCachePolicy* policy) {
+        _registry.erase(id); // Also supersedes the fetch when the tablet was already unknown.
+        *policy = {.ttl_seconds = 3600, .ctime = UnixSeconds()};
+        return Status::OK();
+    });
+    _registry.note_tablet(1);
+    _registry._refresh(1);
+    EXPECT_FALSE(_registry.deadline(1).has_value());
+}
+
+TEST_F(TabletCachePolicyRegistryTest, refresh_accepts_reply_after_unrelated_update_and_restore) {
+    const TabletCachePolicy latest {.ttl_seconds = 3600, .ctime = UnixSeconds()};
+    _registry.set_fetcher([&](int64_t id, TabletCachePolicy* policy) {
+        _registry.upsert(2, latest);
+        _registry.restore(id, {.ttl_seconds = 0, .ctime = latest.ctime});
+        *policy = latest;
+        return Status::OK();
+    });
+    _registry.note_tablet(1);
+    _registry._refresh(1);
+    EXPECT_EQ(_registry.deadline(1), latest.deadline());
+    EXPECT_EQ(_registry.deadline(2), latest.deadline());
+}
+
 // A failed fetch most likely means the meta service is unavailable: the round ends there instead
 // of failing one call after another, and that tablet is left alone for a while.
 TEST_F(TabletCachePolicyRegistryTest, failed_fetch_ends_round_and_backs_off) {
