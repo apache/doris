@@ -23,3 +23,15 @@ p20242d062d1720003a003a002b003a0025
 -- !varchar_lookup --
 p20242d062d1720083a003a002e0000002b083a0032
 
+-- !composite_minus_values --
+2024-06-17 00:00:00+00:00	-a
+
+-- !composite_minus_function --
+p20242d062d1720003a003a002b003a0025_2da2
+
+-- !composite_minus_name --
+p20242d062d1720003a003a002b003a00252da2
+
+-- !composite_minus_lookup --
+0
+

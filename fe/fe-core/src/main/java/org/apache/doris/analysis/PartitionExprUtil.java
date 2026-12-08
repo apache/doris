@@ -52,6 +52,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 public class PartitionExprUtil {
@@ -141,13 +142,13 @@ public class PartitionExprUtil {
         return null;
     }
 
-    /** A concurrent ADD changed the name-to-key mapping of a newly planned LIST partition. */
-    public static class ListPartitionNameConflictException extends AnalysisException {
-        public ListPartitionNameConflictException(String message) {
+    /** Concurrent DDL changed the expected RANGE bounds or a newly planned LIST key mapping. */
+    public static class AutoPartitionConflictException extends AnalysisException {
+        public AutoPartitionConflictException(String message) {
             super(message);
         }
 
-        public ListPartitionNameConflictException(String message, Throwable cause) {
+        public AutoPartitionConflictException(String message, Throwable cause) {
             super(message, cause);
         }
     }
@@ -202,7 +203,7 @@ public class PartitionExprUtil {
                 Range<PartitionKey> expected = expectedRanges.get(name);
                 if (expected != null && !expected.equals(
                         ((RangePartitionItem) table.getPartitionInfo().getItem(partition.getId())).getItems())) {
-                    throw new AnalysisException("Range of partition " + name + " of table " + table.getId()
+                    throw new AutoPartitionConflictException("Range of partition " + name + " of table " + table.getId()
                             + " changed during automatic partition creation; retry the load");
                 }
                 Set<PartitionKey> expectedKeys = expectedListKeys.get(name);
@@ -220,7 +221,7 @@ public class PartitionExprUtil {
                         String message = "Keys of partition " + name + " of table " + table.getId()
                                 + " changed during automatic partition creation; retry the load";
                         if (descriptions.containsKey(name)) {
-                            throw new ListPartitionNameConflictException(message);
+                            throw new AutoPartitionConflictException(message);
                         }
                         throw new AnalysisException(message);
                     }
@@ -416,6 +417,7 @@ public class PartitionExprUtil {
         private final RangeMap<PartitionKey, String> ranges = TreeRangeMap.create();
         private final Map<String, Range<PartitionKey>> fullRanges = Maps.newHashMap();
         private final Set<String> occupiedNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        private final Map<String, Integer> nextSuffixByPrefix = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
 
         PartitionLookup(OlapTable table, PartitionInfo info) {
             table.readLock();
@@ -460,16 +462,30 @@ public class PartitionExprUtil {
         }
 
         String allocateName(String baseName) {
-            String name = baseName;
-            int suffix = 0;
             // A canonical name can belong to another key or to a temporary partition.
             // Reserve planned names too, before any of this request's ADD operations run.
-            while (!occupiedNames.add(name)) {
-                String ending = "_" + ++suffix;
-                name = baseName.substring(0,
-                        Math.min(baseName.length(), MAX_PARTITION_NAME_LENGTH - ending.length())) + ending;
+            if (occupiedNames.add(baseName)) {
+                return baseName;
             }
-            return name;
+            int suffix = 1;
+            while (true) {
+                String ending = "_" + suffix;
+                String prefix = baseName.substring(0,
+                        Math.min(baseName.length(), MAX_PARTITION_NAME_LENGTH - ending.length()));
+                int nextSuffix = nextSuffixByPrefix.getOrDefault(prefix, 1);
+                if (suffix < nextSuffix) {
+                    // A jump from 9 to 10 shortens the prefix. Recompute it before probing,
+                    // since different base names can share the shorter prefix too.
+                    suffix = nextSuffix;
+                    continue;
+                }
+                nextSuffixByPrefix.put(prefix, suffix + 1);
+                String name = prefix + ending;
+                if (occupiedNames.add(name)) {
+                    return name;
+                }
+                suffix++;
+            }
         }
     }
 

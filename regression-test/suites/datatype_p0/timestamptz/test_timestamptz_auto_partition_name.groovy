@@ -63,4 +63,20 @@ suite("test_timestamptz_auto_partition_name") {
     order_qt_varchar_lookup """SELECT partition_name FROM information_schema.partitions
         WHERE table_schema = DATABASE() AND table_name = 'tz_auto_name_varchar'
         AND partition_name IN (SELECT AUTO_PARTITION_NAME('list', s) FROM tz_auto_name_varchar)"""
+
+    // FE encodes the combined tuple; the scalar function encodes each argument independently.
+    sql "DROP TABLE IF EXISTS tz_auto_name_composite_minus"
+    sql """CREATE TABLE tz_auto_name_composite_minus (ts TIMESTAMPTZ(0) NOT NULL, v VARCHAR(8) NOT NULL)
+        DUPLICATE KEY(ts, v) AUTO PARTITION BY LIST(ts, v) ()
+        DISTRIBUTED BY HASH(ts) BUCKETS 1 PROPERTIES ("replication_num" = "1")"""
+    sql "INSERT INTO tz_auto_name_composite_minus VALUES ('2024-06-17 00:00:00+00:00', '-a')"
+    order_qt_composite_minus_values "SELECT ts, v FROM tz_auto_name_composite_minus ORDER BY ts, v"
+    order_qt_composite_minus_function """SELECT AUTO_PARTITION_NAME('list', CAST(ts AS STRING), v)
+        FROM tz_auto_name_composite_minus"""
+    order_qt_composite_minus_name """SELECT partition_name FROM information_schema.partitions
+        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_name_composite_minus'"""
+    qt_composite_minus_lookup """SELECT COUNT(*) FROM information_schema.partitions
+        WHERE table_schema = DATABASE() AND table_name = 'tz_auto_name_composite_minus'
+        AND partition_name IN (SELECT AUTO_PARTITION_NAME('list', CAST(ts AS STRING), v)
+            FROM tz_auto_name_composite_minus)"""
 }

@@ -19,6 +19,9 @@ under the License.
 
 # Find TIMESTAMPTZ AUTO LIST partitions by name
 
+For existing AUTO RANGE tables, follow the
+[upgrade procedure](timestamptz-auto-partition-upgrade.md) before resuming writes.
+
 New AUTO LIST partitions use UTC text for each TIMESTAMPTZ partition column.
 The text includes the column's fractional-second precision and the `+00:00`
 offset. For example, `2024-06-17 08:00:00+08:00` in a `TIMESTAMPTZ(6)` column
@@ -61,9 +64,20 @@ the session time zone. For `TIMESTAMPTZ(0)`, use
 
 For a composite LIST key, supply values in partition-column order. Normalize only
 the TIMESTAMPTZ values. Keep VARCHAR and CHAR values unchanged, even when their
-text looks like a timestamp with an offset.
+text looks like a timestamp with an offset. This gives a candidate name, not a
+guaranteed catalog match; the composite-key limit below also applies.
 
 ## Limits
+
+A later string argument that starts with `-` can produce a different composite
+name even on an empty table. For `LIST(ts, v)`, consider `TIMESTAMPTZ(0)` value
+`2024-06-17 00:00:00+00:00` and VARCHAR value `-a`. FE encodes the combined tuple
+once. The scalar function encodes each argument separately and adds an underscore
+before the encoded `-a`. UTC normalization does not remove this difference.
+
+Do not change the string value to make the names match. Use
+`SHOW PARTITIONS FROM table_name` and inspect the partition values. The scalar
+function retains its existing string-encoding behavior.
 
 The function generates a candidate name. It does not resolve a key against the
 catalog. A partition can keep an older or manually assigned name. A name collision

@@ -52,6 +52,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.time.LocalDateTime;
 import java.util.AbstractList;
 import java.util.ArrayList;
@@ -60,6 +63,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -949,6 +953,88 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         } finally {
             table.readUnlock();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rangeReplansAfterConcurrentAdd(boolean covered) throws Exception {
+        OlapTable table = create("range_add_replan_" + covered, "RANGE (date_trunc(ts, 'day')) ()");
+        AtomicLong addCalls = new AtomicLong();
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            AddPartitionOp operation = invocation.getArgument(2);
+            if (addCalls.incrementAndGet() == 1) {
+                String name = operation.getSingeRangePartitionDesc().getPartitionName();
+                alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD PARTITION " + name
+                        + " VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-04 08:00:00+00:00'))");
+            }
+            return invocation.callRealMethod();
+        }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        String original = covered ? "2024-01-04 02:00:00+00:00" : "2024-01-04 20:00:00+00:00";
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            TCreatePartitionResult result = request(rangeRequest(table, "2024-01-04 00:00:00+00:00", original));
+            Assertions.assertEquals(1, result.getPartitionsSize());
+            Range<PartitionKey> selected = ((RangePartitionItem) table.getPartitionInfo()
+                    .getItem(result.getPartitions().get(0).getId())).getItems();
+            PartitionKey key = PartitionKey.createListPartitionKey(List.of(new PartitionValue(original)),
+                    table.getPartitionInfo().getPartitionColumns());
+            Assertions.assertTrue(selected.contains(key));
+            Assertions.assertEquals(covered ? 1 : 2, table.getPartitionNum());
+            Assertions.assertEquals(covered ? 1 : 2, addCalls.get());
+        }
+    }
+
+    private static class CountingPartitionNames extends TreeSet<String> {
+        private long probes;
+
+        CountingPartitionNames() {
+            super(String.CASE_INSENSITIVE_ORDER);
+        }
+
+        @Override
+        public boolean add(String name) {
+            probes++;
+            return super.add(name);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void listSuffixAllocationHasLinearProbes(boolean distinctTruncatedNames) throws Exception {
+        OlapTable table = create("list_suffix_cost_" + distinctTruncatedNames, "LIST (ts) ()");
+        // Instrument the actual allocator's set operations, without a machine-dependent time limit.
+        Class<?> lookupClass = Class.forName(PartitionExprUtil.class.getName() + "$PartitionLookup");
+        Constructor<?> constructor = lookupClass.getDeclaredConstructor(OlapTable.class, PartitionInfo.class);
+        constructor.setAccessible(true);
+        Object lookup = constructor.newInstance(table, table.getPartitionInfo());
+        Field namesField = lookupClass.getDeclaredField("occupiedNames");
+        namesField.setAccessible(true);
+        CountingPartitionNames names = new CountingPartitionNames();
+        namesField.set(lookup, names);
+        Method allocate = lookupClass.getDeclaredMethod("allocateName", String.class);
+        allocate.setAccessible(true);
+        int count = 8192;
+        List<String> candidates = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            StringBuilder prefix = new StringBuilder("p");
+            for (int bit = 0; bit < 47; bit++) {
+                prefix.append(bit < 13 && ((i >>> bit) & 1) != 0 ? 'A' : 'a');
+            }
+            String candidate = distinctTruncatedNames ? prefix + "_" + i : prefix.toString();
+            candidates.add(candidate);
+            names.add(candidate);
+        }
+        names.probes = 0;
+        Set<String> allocated = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (String candidate : candidates) {
+            String name = (String) allocate.invoke(lookup, candidate);
+            Assertions.assertTrue(allocated.add(name));
+            Assertions.assertTrue(name.length() <= 50);
+        }
+        Assertions.assertEquals(count, allocated.size());
+        Assertions.assertTrue(names.probes <= 3L * count, "name probes=" + names.probes);
     }
 
     @Test

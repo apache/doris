@@ -5388,7 +5388,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                                 && plan.hasExpectedListKey(operation.getSingeRangePartitionDesc().getPartitionName(),
                                         conflict.getPartitionKey())) {
                             // Another request published this planned key under a different name.
-                            throw new PartitionExprUtil.ListPartitionNameConflictException(
+                            throw new PartitionExprUtil.AutoPartitionConflictException(
                                     "LIST key was published under another name for table " + table.getId(), ex);
                         }
                         LOG.warn(ex);
@@ -5415,13 +5415,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 } finally {
                     table.readUnlock();
                 }
-            } catch (PartitionExprUtil.ListPartitionNameConflictException ex) {
+            } catch (PartitionExprUtil.AutoPartitionConflictException ex) {
                 if (attempt >= MAX_AUTO_PARTITION_ATTEMPTS) {
                     throw ex;
                 }
-                // Replan after either ADD or result validation confirms a changed LIST name-to-key mapping.
+                // Replan after ADD or result validation confirms changed bounds or a LIST key mapping.
                 // Catalog and result-snapshot locks have been released before retrying.
-                LOG.debug("Retry automatic LIST partition creation for table {} after name conflict, attempt {}",
+                LOG.debug("Retry automatic partition creation for table {} after metadata conflict, attempt {}",
                         table.getId(), attempt, ex);
             }
         }

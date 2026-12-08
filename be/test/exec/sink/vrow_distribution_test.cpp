@@ -136,7 +136,8 @@ std::unique_ptr<VRowDistributionHarness> _build_vrow_distribution_harness(
 }
 
 void _build_timestamp_tz_schema(OperatorContext& ctx, TOlapTableSchemaParam& schema,
-                                TTupleId& tuple_id, int64_t& index_id, bool nullable = false) {
+                                TTupleId& tuple_id, int64_t& index_id, bool nullable = false,
+                                bool required_payload = false) {
     auto type = DataTypeTimeStampTz(6).to_thrift();
     TDescriptorTableBuilder builder;
     TTupleDescriptorBuilder tuple;
@@ -146,6 +147,15 @@ void _build_timestamp_tz_schema(OperatorContext& ctx, TOlapTableSchemaParam& sch
                            .column_name("c1")
                            .column_pos(1)
                            .build());
+    if (required_payload) {
+        auto payload_type = DataTypeInt32().to_thrift();
+        tuple.add_slot(TSlotDescriptorBuilder()
+                               .set_slotType(payload_type)
+                               .nullable(false)
+                               .column_name("c2")
+                               .column_pos(2)
+                               .build());
+    }
     tuple.build(&builder);
     auto descriptors = builder.desc_tbl();
     DescriptorTbl* desc_tbl = nullptr;
@@ -159,6 +169,9 @@ void _build_timestamp_tz_schema(OperatorContext& ctx, TOlapTableSchemaParam& sch
     TOlapTableIndexSchema index;
     index.id = 10;
     index.columns = {"c1"};
+    if (required_payload) {
+        index.columns.push_back("c2");
+    }
     index.schema_hash = 123;
     schema.indexes = {index};
     tuple_id = schema.tuple_desc.id;
@@ -362,6 +375,70 @@ TEST(VRowDistributionTest, TimestampTzRangeProjectsOnlyMissingRows) {
     EXPECT_EQ(h->row_distribution._batching_block->rows(), 2);
 }
 
+TEST(VRowDistributionTest, TimestampTzRejectedRowsDoNotRequestPartitions) {
+    for (bool auto_overwrite : {false, true}) {
+        for (bool valid_missing_row : {false, true}) {
+            OperatorContext ctx;
+            ctx.state.set_timezone("UTC");
+            ctx.state._query_options.__set_enable_insert_strict(false);
+            ctx.state._query_options.__set_enable_auto_create_when_overwrite(true);
+            TOlapTableSchemaParam schema;
+            TTupleId tuple_id = 0;
+            int64_t index_id = 0;
+            _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id, false, true);
+            auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                         schema.slot_descs[0].id);
+            partition.__set_enable_auto_detect_overwrite(auto_overwrite);
+            partition.__set_overwrite_group_id(123);
+            partition.partitions.resize(1);
+            partition.partitions[0].__set_start_keys(
+                    {_timestamp_tz_literal("2024-01-03 16:00:00+00:00")});
+            partition.partitions[0].__set_end_keys(
+                    {_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
+            partition.__set_partition_function_exprs(
+                    {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+            auto h = _build_vrow_distribution_harness(
+                    ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1);
+            // Treat the existing partition as already replaced, so this test needs no FE RPC.
+            h->row_distribution._new_partition_ids.insert(partition.partitions[0].id);
+            size_t evaluated_rows = 0;
+            auto& expression = h->vpartition->_partition_function[0];
+            expression = std::make_shared<CountingPartitionExpr>(expression, evaluated_rows);
+            const auto covered = make_timestamptz(2024, 1, 4, 10, 0, 0, 0);
+            const auto rejected = make_timestamptz(2024, 1, 4, 20, 0, 0, 0);
+            const auto missing = make_timestamptz(2024, 1, 5, 2, 0, 0, 0);
+            auto input = valid_missing_row ? _timestamp_tz_block({covered, rejected, missing})
+                                           : _timestamp_tz_block({covered, rejected});
+            auto values = ColumnInt32::create(input.rows(), 7);
+            auto nulls = ColumnUInt8::create(input.rows(), 0);
+            nulls->get_data()[1] = 1;
+            input.insert({ColumnNullable::create(std::move(values), std::move(nulls)),
+                          make_nullable(std::make_shared<DataTypeInt32>()), "c2"});
+            std::shared_ptr<Block> converted;
+            std::vector<RowPartTabletIds> rows;
+            int64_t count = input.rows();
+            auto status =
+                    h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(h->block_convertor->num_filtered_rows(), 1);
+            ASSERT_EQ(rows.size(), 1);
+            EXPECT_EQ(rows[0].row_ids, (DorisVector<uint32_t> {0}));
+            EXPECT_EQ(h->row_distribution._partitions_need_create.size(),
+                      valid_missing_row ? 1 : 0);
+            EXPECT_EQ(h->row_distribution._original_partition_values.size(),
+                      valid_missing_row ? 1 : 0);
+            EXPECT_EQ(h->row_distribution._batching_block->rows(), valid_missing_row ? 1 : 0);
+            EXPECT_EQ(evaluated_rows, valid_missing_row ? 1 : 0);
+            EXPECT_EQ(count, 2);
+            if (valid_missing_row) {
+                ASSERT_EQ(h->row_distribution._original_partition_values.size(), 1);
+                EXPECT_EQ(h->row_distribution._original_partition_values[0][0].value,
+                          "2024-01-05 02:00:00.000000+00:00");
+            }
+        }
+    }
+}
+
 TEST(VRowDistributionTest, TimestampTzMissingProjectionPreservesNullableRowSelection) {
     OperatorContext ctx;
     ctx.state.set_timezone("Asia/Shanghai");
@@ -491,6 +568,44 @@ TEST(VRowDistributionTest, TimestampTzRangeRequestsKeepOriginalRowsWithinEachBat
         DebugPoints::instance()->remove(
                 "VRowDistribution.automatic_create_partition.inject_result");
         test::set_config(config::enable_debug_points, false);
+    }
+}
+
+TEST(VRowDistributionTest, TimestampTzLegacyAndOriginalRoutingSelectDifferentPartitions) {
+    for (bool legacy_projection : {true, false}) {
+        OperatorContext ctx;
+        ctx.state.set_timezone("UTC");
+        TOlapTableSchemaParam schema;
+        TTupleId tuple_id = 0;
+        int64_t index_id = 0;
+        _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+        auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                     schema.slot_descs[0].id);
+        partition.partitions[0].__set_start_keys(
+                {_timestamp_tz_literal("2024-01-03 16:00:00+00:00")});
+        partition.partitions[0].__set_end_keys(
+                {_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
+        partition.partitions[1].__set_start_keys(
+                {_timestamp_tz_literal("2024-01-04 16:00:00+00:00")});
+        partition.partitions[1].__set_end_keys(
+                {_timestamp_tz_literal("2024-01-05 16:00:00+00:00")});
+        partition.__set_partition_function_exprs(
+                {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+        auto h = _build_vrow_distribution_harness(
+                ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1);
+        // Model the old writer with the retained projection branch. Both paths find an
+        // existing partition, so an FE RPC cannot coordinate this routing cutover.
+        h->row_distribution._is_timestamptz_auto_range = !legacy_projection;
+        auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 20, 0, 0, 0)});
+        std::shared_ptr<Block> converted;
+        std::vector<RowPartTabletIds> rows;
+        int64_t count = input.rows();
+        auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(rows.size(), 1);
+        ASSERT_EQ(rows[0].partition_ids.size(), 1);
+        EXPECT_EQ(rows[0].partition_ids[0], partition.partitions[legacy_projection ? 0 : 1].id);
+        EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
     }
 }
 
