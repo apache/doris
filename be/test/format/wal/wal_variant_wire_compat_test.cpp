@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
@@ -96,6 +97,64 @@ void expect_wal_values(const char* fixture, int exec_version, int first_key, int
         EXPECT_EQ(value(7, row), key);
     }
     EXPECT_TRUE(reader.read_block(wire).is<ErrorCode::END_OF_FILE>());
+}
+
+TEST(WalVariantWireCompatTest, DistinguishesIncompleteVariantPayloadFromIncompleteChecksum) {
+    const std::filesystem::path fixture = "be/test/format/wal/test_data/wal_variant_v1_40.wal";
+    const test::ScopedTempDirectory temp_dir("variant_wal_tail");
+    const auto path = temp_dir.path() / "1" / "2" / fixture.filename();
+    std::filesystem::create_directories(path.parent_path());
+    std::string intact;
+    for (size_t missing : {0, 1, 5}) {
+        SCOPED_TRACE(missing);
+        std::filesystem::copy_file(fixture, path,
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::resize_file(path, std::filesystem::file_size(fixture) - missing);
+        WalFileReader reader(path.string());
+        ASSERT_TRUE(reader.init().ok());
+        uint32_t version = 0;
+        std::string ids;
+        ASSERT_TRUE(reader.read_header(version, ids).ok());
+        PBlock wire;
+        auto st = reader.read_block(wire);
+        if (missing == 5) { // The four checksum bytes and one payload byte are missing.
+            EXPECT_TRUE(st.is<ErrorCode::END_OF_FILE>()) << st;
+        } else {
+            ASSERT_TRUE(st.ok()) << st;
+            if (missing == 0) {
+                intact = wire.SerializeAsString();
+                ASSERT_FALSE(intact.empty());
+            } else {
+                EXPECT_EQ(wire.SerializeAsString(), intact);
+            }
+            EXPECT_TRUE(reader.read_block(wire).is<ErrorCode::END_OF_FILE>());
+        }
+    }
+}
+
+TEST(WalVariantWireCompatTest, RejectsIncorrectChecksumOnLegacyVariantBlock) {
+    const std::filesystem::path fixture = "be/test/format/wal/test_data/wal_variant_v1_40.wal";
+    const test::ScopedTempDirectory temp_dir("variant_wal_checksum");
+    const auto path = temp_dir.path() / "1" / "2" / fixture.filename();
+    std::filesystem::create_directories(path.parent_path());
+    std::filesystem::copy_file(fixture, path);
+    {
+        std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(-1, std::ios::end);
+        char byte;
+        ASSERT_TRUE(file.get(byte));
+        file.seekp(-1, std::ios::end);
+        ASSERT_TRUE(file.put(static_cast<char>(byte ^ 1)));
+    }
+    WalFileReader reader(path.string());
+    ASSERT_TRUE(reader.init().ok());
+    uint32_t version = 0;
+    std::string ids;
+    ASSERT_TRUE(reader.read_header(version, ids).ok());
+    PBlock wire;
+    const auto st = reader.read_block(wire);
+    EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st;
+    EXPECT_NE(st.to_string().find("checksum failed"), std::string::npos);
 }
 
 TEST(WalVariantWireCompatTest, ReadsDoris31VariantWal) {

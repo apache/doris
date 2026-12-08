@@ -57,8 +57,8 @@ suite("dotted_key_escape_schema_change", "p0,nonConcurrent") {
             docs.eachWithIndex { json, index ->
                 sql "insert into ${name}(id,v) values (${index},CAST(CAST('${json}' AS JSON) AS VARIANT))"
             }
-            def checkRows = {
-                def rows = sql "select id,v from ${name} order by id"
+            def checkRows = { String root = "v" ->
+                def rows = sql "select id,${root} from ${name} order by id"
                 assertEquals(docs.size(), rows.size())
                 rows.each { row -> assertEquals(new groovy.json.JsonSlurper().parseText(docs[row[0].toInteger()]),
                         new groovy.json.JsonSlurper().parseText(row[1])) }
@@ -87,6 +87,13 @@ suite("dotted_key_escape_schema_change", "p0,nonConcurrent") {
             assertEquals("FINISHED", jobs[0].State)
             checkRows()
             checkAdded()
+            sql "alter table ${name} rename column v renamed_v"
+            checkRows("renamed_v")
+            def paths = sql """select cast(renamed_v['a.b'] as int), cast(renamed_v['a']['b'] as int),
+                    cast(renamed_v['a%2Eb'] as int), cast(renamed_v['50%'] as int),
+                    cast(renamed_v[''] as int) from ${name} where id = 0"""
+            assertEquals([[1, 2, 3, 4, 5]], paths)
+
         }
     }
     }
