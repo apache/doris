@@ -21,6 +21,8 @@ import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -46,9 +48,10 @@ public class IcebergGlueMetaStorePropertiesTest {
         }
     }
 
-    @Test
-    public void providerSpecificSessionTokenIsBoundAndMasked() {
-        String key = "client.credentials-provider.glue.session_token";
+    @ParameterizedTest
+    @ValueSource(strings = {"aws.glue.session-token", "client.credentials-provider.glue.session_token",
+            "glue.session_token"})
+    public void sessionTokenAliasesAreBoundAndMasked(String key) {
         IcebergGlueMetaStoreProperties properties = IcebergGlueMetaStoreProperties.of(Map.of(key, "glue-test-token"));
         Assertions.assertEquals("glue-test-token", properties.getGlueSessionToken());
         Assertions.assertFalse(ConnectorPropertiesUtils.toMaskedString(properties).contains("glue-test-token"));

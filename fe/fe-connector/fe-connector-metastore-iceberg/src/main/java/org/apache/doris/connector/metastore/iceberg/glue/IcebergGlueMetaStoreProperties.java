@@ -58,7 +58,9 @@ public final class IcebergGlueMetaStoreProperties extends AbstractMetaStorePrope
             required = false, description = "The region of the AWS Glue.")
     private String glueRegion = "";
 
-    @ConnectorProperty(names = {"aws.glue.session-token", "client.credentials-provider.glue.session_token"},
+    // Raw provider options reach Iceberg too; the Glue token must survive the S3 fallback.
+    @ConnectorProperty(names = {"aws.glue.session-token", "client.credentials-provider.glue.session_token",
+            "glue.session_token"},
             required = false, sensitive = true,
             description = "The session token accompanying the AWS Glue access key pair.")
     private String glueSessionToken = "";

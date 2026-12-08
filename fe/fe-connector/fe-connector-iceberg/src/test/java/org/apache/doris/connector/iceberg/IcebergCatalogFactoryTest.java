@@ -753,7 +753,7 @@ public class IcebergCatalogFactoryTest {
                 Optional.empty());
         Assertions.assertNull(opts.get("client.credentials-provider"));
         Assertions.assertEquals(GlueAwsClientFactory.class.getName(), opts.get("client.factory"));
-        Assertions.assertEquals("org.apache.iceberg.aws.s3.DefaultS3FileIOAwsClientFactory",
+        Assertions.assertEquals("org.apache.doris.connector.iceberg.DorisS3FileIOAwsClientFactory",
                 opts.get(S3FileIOProperties.CLIENT_FACTORY));
         Assertions.assertEquals("GAK", opts.get("client.credentials-provider.glue.access_key"));
         Assertions.assertEquals("GSK", opts.get("client.credentials-provider.glue.secret_key"));
@@ -769,7 +769,9 @@ public class IcebergCatalogFactoryTest {
         opts.put(S3FileIOProperties.CLIENT_FACTORY, "example.CustomS3Factory");
         appendGlue(opts, props("glue.access_key", "GAK", "glue.secret_key", "GSK"), Optional.empty());
         Assertions.assertEquals("example.CustomS3Factory", opts.get(S3FileIOProperties.CLIENT_FACTORY));
-        Assertions.assertEquals(GlueAwsClientFactory.class.getName(), opts.get("client.factory"));
+        Assertions.assertNull(opts.get("client.factory"));
+        Assertions.assertEquals(ConfigurationAWSCredentialsProvider2x.class.getName(),
+                opts.get(AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER));
     }
 
     @Test

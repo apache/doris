@@ -130,8 +130,9 @@ public final class S3FileSystemProperties
     private String secretKey = "";
 
     @Getter
+    // Raw provider options reach Iceberg too; the Glue token must survive the S3 fallback.
     @ConnectorProperty(names = {SESSION_TOKEN, "AWS_TOKEN", "session_token",
-            "aws.glue.session-token", "client.credentials-provider.glue.session_token",
+            "aws.glue.session-token", "client.credentials-provider.glue.session_token", "glue.session_token",
             "s3.session-token", "iceberg.rest.session-token"},
             required = false,
             sensitive = true,
@@ -221,11 +222,7 @@ public final class S3FileSystemProperties
     @Override
     public void validate() {
         S3CompatSignals.rejectNativeGcpCredentials(rawProperties);
-        new ParamRules()
-                .requireTogether(new String[] {accessKey, secretKey},
-                        "s3.access_key and s3.secret_key must be set together")
-                .requireAllIfPresent(sessionToken, new String[] {accessKey, secretKey},
-                        "s3.session_token requires s3.access_key and s3.secret_key")
+        credentialRules()
                 .requireAllIfPresent(externalId, new String[] {roleArn},
                         "s3.external_id must be used together with s3.role_arn")
                 .check(this::hasUnsupportedCredentialsProviderType,
@@ -353,6 +350,20 @@ public final class S3FileSystemProperties
         cfg.put("fs.s3a.connection.timeout", connectionTimeoutMs);
         cfg.put("fs.s3a.path.style.access", usePathStyle);
         return Collections.unmodifiableMap(cfg);
+    }
+
+    /** Checks credential presence at DDL time without requiring a particular storage endpoint or provider. */
+    public static void validateCredentialTuple(Map<String, String> properties) {
+        // ALTER must reject the same source-resolved tuple before publishing it, not on the next lazy rebuild.
+        new S3FileSystemProperties(properties).credentialRules().validate("Invalid S3 filesystem properties");
+    }
+
+    private ParamRules credentialRules() {
+        return new ParamRules()
+                .requireTogether(new String[] {accessKey, secretKey},
+                        "s3.access_key and s3.secret_key must be set together")
+                .requireAllIfPresent(sessionToken, new String[] {accessKey, secretKey},
+                        "s3.session_token requires s3.access_key and s3.secret_key");
     }
 
     public S3CredentialsProviderType getCredentialsProviderType() {

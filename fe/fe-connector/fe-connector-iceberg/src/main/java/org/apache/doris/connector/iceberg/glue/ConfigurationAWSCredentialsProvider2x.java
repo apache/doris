@@ -27,7 +27,7 @@ import java.util.Map;
 
 /**
  * Credentials provider for the Glue flavor's static AK/SK, selected by {@link GlueAwsClientFactory}
- * only for metadata clients.
+ * for metadata clients. Explicit caller factories retain the legacy global provider mapping.
  *
  * <p>MUST live in this plugin module: iceberg's {@code AwsClientProperties} resolves the property's class name
  * through the plugin's child-first loader and gates it on {@code AwsCredentialsProvider.isAssignableFrom},

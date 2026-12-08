@@ -31,8 +31,12 @@ import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.util.SerializationUtil;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -50,7 +54,29 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
+@ResourceLock(Resources.SYSTEM_PROPERTIES)
 public class IcebergGlueS3AuthenticationTest {
+    private final Map<String, String> previousCredentials = new HashMap<>();
+
+    @BeforeEach
+    void setAmbientCredentials() {
+        for (String key : new String[] {"aws.accessKeyId", "aws.secretAccessKey", "aws.sessionToken"}) {
+            previousCredentials.put(key, System.getProperty(key));
+            System.setProperty(key, "ambient-test-value");
+        }
+    }
+
+    @AfterEach
+    void restoreAmbientCredentials() {
+        previousCredentials.forEach((key, value) -> {
+            if (value == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, value);
+            }
+        });
+    }
+
     @Test
     void staticCredentialsStayWithTheirService() throws Exception {
         assertServiceCredentials(Map.of("s3.access_key", "s3-test-ak", "s3.secret_key", "s3-test-sk"),
@@ -104,6 +130,12 @@ public class IcebergGlueS3AuthenticationTest {
                 "glue-test-ak", "glue-test-token", "glue-test-token");
     }
 
+    @Test
+    void rawGlueTokenSurvivesFallback() throws Exception {
+        assertServiceCredentials(Map.of("glue.session_token", "glue-test-token"),
+                "glue-test-ak", "glue-test-token", "glue-test-token");
+    }
+
     private static void assertServiceCredentials(Map<String, String> credentials,
             String storageAccessKey, String storageToken, String glueToken) throws Exception {
         try (RequestRecorder recorder = new RequestRecorder(); TestGlueCatalog catalog = new TestGlueCatalog()) {
@@ -115,6 +147,7 @@ public class IcebergGlueS3AuthenticationTest {
             raw.putAll(credentials);
             raw.put(HttpClientProperties.CLIENT_TYPE, HttpClientProperties.CLIENT_TYPE_URLCONNECTION);
             raw.put(S3FileIOProperties.S3_CRT_ENABLED, "false");
+            raw.put("s3.analytics-accelerator.enabled", "true");
             // Use production alias binding before the real GlueCatalog -> table operations -> FileIO path.
             S3FileSystemProperties storage = S3FileSystemProperties.of(raw);
             Map<String, String> options = IcebergCatalogFactory.buildCatalogProperties(
@@ -130,6 +163,13 @@ public class IcebergGlueS3AuthenticationTest {
                     catalog.tableOperations(TableIdentifier.of("db", "table")).io());
             try (S3FileIO restored = deserializeWithoutGlueObjects(SerializationUtil.serializeToBytes(fileIO))) {
                 Assertions.assertEquals(8L, restored.newInputFile("s3://bucket/object").getLength());
+                Assertions.assertTrue(recorder.s3Authorization.get().contains("Credential=" + storageAccessKey + "/"));
+                Assertions.assertEquals(storageToken, recorder.s3Token.get());
+                // FileIO selects its own factory; the catalog adapter's async client is a different path.
+                restored.asyncClient().headObject(b -> b.bucket("bucket").key("object")).join();
+                Assertions.assertTrue(recorder.s3Authorization.get().contains("Credential=" + storageAccessKey + "/"),
+                        "Restored FileIO async requests must use the configured storage identity");
+                Assertions.assertEquals(storageToken, recorder.s3Token.get());
             }
             Assertions.assertTrue(recorder.s3Authorization.get().contains("Credential=" + storageAccessKey + "/"),
                     "S3 must use its own credentials after FileIO serialization");
