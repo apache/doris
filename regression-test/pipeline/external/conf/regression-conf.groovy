@@ -60,8 +60,6 @@ trinoPluginsPath = "/tmp/trino_connector"
 testGroups = "external"
 // empty suite will test all suite
 testSuites = ""
-// Dedicated fixture smoke jobs can require exact suite names without changing the group filters.
-requiredSuites = System.getenv("DORIS_CI_REQUIRED_SUITES") ?: ""
 // empty directories will test all directories
 testDirectories = ""
 

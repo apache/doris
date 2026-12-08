@@ -16,7 +16,8 @@
 // under the License.
 
 suite("test_paimon_gcs", "p0,external") {
-    if (!isStorageSuiteEnabled("enablePaimonTest")) {
+    String enabled = context.config.otherConfigs.get("enablePaimonTest")
+    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         return
     }
 

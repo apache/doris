@@ -18,7 +18,8 @@
 suite("test_paimon_deletion_vector_oss", "p0,external") {
 
     logger.info("start paimon test")
-    if (!isStorageSuiteEnabled("enablePaimonTest")) {
+    String enabled = context.config.otherConfigs.get("enablePaimonTest")
+    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
         return
     }
