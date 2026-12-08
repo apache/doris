@@ -20,9 +20,11 @@ package org.apache.doris.tablefunction;
 import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.datasource.jdbc.client.JdbcClient;
+import org.apache.doris.common.Config;
+import org.apache.doris.job.cdc.CdcTableSchema;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
 import org.apache.doris.job.common.DataSourceType;
@@ -61,13 +63,45 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
     private final boolean includeDeleteSign;
 
     public CdcStreamTableValuedFunction(Map<String, String> properties) throws AnalysisException {
-        validateProperties(properties);
-        includeDeleteSign = Boolean.parseBoolean(properties.getOrDefault(INCLUDE_DELETE_SIGN, "false"));
-        processProps(properties);
+        this(properties, ConnectContext.get() == null || !ConnectContext.get().getState().isInternal(), null);
     }
 
-    private void processProps(Map<String, String> properties) throws AnalysisException {
-        Map<String, String> copyProps = new HashMap<>(properties);
+    /** ALTER reuses the validated URL and resolves certificates in the job's database. */
+    public CdcStreamTableValuedFunction(Map<String, String> properties, boolean validateJdbcUrl, Long dbId)
+            throws AnalysisException {
+        properties = StreamingJobUtils.normalizeSourceTableProperties(properties);
+        validateProperties(properties);
+        if (validateJdbcUrl) {
+            try {
+                StreamingJdbcUrlNormalizer.validate(DataSourceType.valueOf(
+                        properties.get(DataSourceConfigKeys.TYPE).toUpperCase(java.util.Locale.ROOT)),
+                        properties.get(DataSourceConfigKeys.JDBC_URL));
+            } catch (IllegalArgumentException e) {
+                throw new AnalysisException(e.getMessage());
+            }
+        }
+        includeDeleteSign = Boolean.parseBoolean(properties.getOrDefault(INCLUDE_DELETE_SIGN, "false"));
+        processProps(properties, dbId);
+    }
+
+    private void processProps(Map<String, String> properties, Long dbId) throws AnalysisException {
+        Map<String, String> copyProps;
+        try {
+            copyProps = new HashMap<>(properties);
+            String certificate = properties.get(DataSourceConfigKeys.SSL_ROOTCERT);
+            if (certificate != null) {
+                if (dbId == null) {
+                    var database = Env.getCurrentEnv().getInternalCatalog()
+                            .getDbNullable(ConnectContext.get().getDatabase());
+                    Preconditions.checkNotNull(database,
+                            "A current database is required to resolve ssl_rootcert");
+                    dbId = database.getId();
+                }
+                copyProps = StreamingJobUtils.convertCertFile(dbId, properties);
+            }
+        } catch (Exception e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
         copyProps.remove(INCLUDE_DELETE_SIGN);
         copyProps.put("format", "json");
 
@@ -84,8 +118,6 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
         StreamingJobUtils.populateDefaultSourceProperties(sourceType, copyProps, jobId);
 
         super.parseCommonProperties(copyProps);
-        StreamingJobUtils.checkCdcDriverPrivilege(ConnectContext.get(),
-                processedParams.get(DataSourceConfigKeys.DRIVER_URL));
         this.processedParams.put(ENABLE_CDC_CLIENT_KEY, "true");
         this.processedParams.put(URI_KEY, URI);
         this.processedParams.put(HTTP_ENABLE_RANGE_REQUEST_KEY, "false");
@@ -104,6 +136,8 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
         recordRequest.setJobId(properties.get(JOB_ID_KEY));
         recordRequest.setDataSource(properties.get(DataSourceConfigKeys.TYPE));
         recordRequest.setConfig(properties);
+        recordRequest.setFrontendAddress(Env.getCurrentEnv().getMasterHost()
+                + ":" + Env.getCurrentEnv().getMasterHttpPort());
         try {
             // for tvf with job
             if (properties.containsKey(TASK_ID_KEY)) {
@@ -129,6 +163,9 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
         }
         if (StringUtils.isEmpty(properties.get(DataSourceConfigKeys.TABLE))) {
             throw new AnalysisException("table is required");
+        }
+        if (properties.containsKey(DataSourceConfigKeys.INCLUDE_TABLES)) {
+            throw new AnalysisException("cdc_stream uses table; include_tables is not supported");
         }
         if (StringUtils.isEmpty(properties.get(DataSourceConfigKeys.OFFSET))) {
             throw new AnalysisException("offset is required");
@@ -223,24 +260,33 @@ public class CdcStreamTableValuedFunction extends ExternalFileTableValuedFunctio
 
     @Override
     public List<Column> getTableColumns() throws AnalysisException {
-        DataSourceType dataSourceType =
-                DataSourceType.valueOf(processedParams.get(DataSourceConfigKeys.TYPE).toUpperCase());
-        JdbcClient jdbcClient = StreamingJobUtils.getJdbcClient(dataSourceType, processedParams);
+        DataSourceType sourceType = DataSourceType.valueOf(
+                processedParams.get(DataSourceConfigKeys.TYPE).toUpperCase());
         try {
-            String database = StreamingJobUtils.getRemoteDbName(dataSourceType, processedParams);
-            String table = processedParams.get(DataSourceConfigKeys.TABLE);
-            if (!jdbcClient.isTableExist(database, table)) {
-                throw new AnalysisException("Table does not exist: " + table);
+            String computeGroup = Config.isCloudMode() ? ConnectContext.get().getCloudCluster() : null;
+            List<CdcTableSchema> tables = StreamingJobUtils.getTableSchemas(sourceType, processedParams,
+                    processedParams.get(JOB_ID_KEY), false, computeGroup);
+            if (tables.size() != 1) {
+                throw new AnalysisException("Expected one source table in CDC schema response");
             }
-            List<Column> columns = new ArrayList<>(jdbcClient.getColumnsFromJdbc(database, table));
-            // Match the CDC JSON carrier for both binary and timestamp columns, including array elements.
-            columns.forEach(column -> column.setType(StreamingJobUtils.getCdcTransportType(column.getType())));
+            CdcTableSchema table = tables.get(0);
+            List<Column> columns = new ArrayList<>();
+            for (var column : table.getColumns()) {
+                if (table.getMappingErrors().containsKey(column.getName())) {
+                    throw new AnalysisException("Unsupported source column " + table.getTableName()
+                            + "." + column.getName()
+                            + ": " + table.getMappingErrors().get(column.getName()));
+                }
+                columns.add(StreamingJobUtils.toCdcColumnDefinition(column).translateToCatalogStyle());
+            }
             if (includeDeleteSign) {
                 columns.add(new Column(Column.DELETE_SIGN, PrimitiveType.TINYINT, false));
             }
             return columns;
-        } finally {
-            jdbcClient.closeClient();
+        } catch (AnalysisException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new AnalysisException("Failed to get CDC table schema: " + e.getMessage(), e);
         }
     }
 

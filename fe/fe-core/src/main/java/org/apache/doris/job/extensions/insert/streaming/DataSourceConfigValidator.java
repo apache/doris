@@ -17,12 +17,8 @@
 
 package org.apache.doris.job.extensions.insert.streaming;
 
-import org.apache.doris.datasource.jdbc.client.JdbcClient;
-import org.apache.doris.datasource.jdbc.client.JdbcClientException;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.common.DataSourceType;
-import org.apache.doris.job.exception.JobException;
-import org.apache.doris.job.util.StreamingJobUtils;
 import org.apache.doris.nereids.trees.plans.commands.LoadCommand;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -30,9 +26,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.Sets;
 
-import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -135,6 +128,10 @@ public class DataSourceConfigValidator {
             }
         }
 
+        DataSourceType sourceType = DataSourceType.valueOf(dataSourceType.toUpperCase(java.util.Locale.ROOT));
+        if (input.containsKey(DataSourceConfigKeys.JDBC_URL)) {
+            StreamingJdbcUrlNormalizer.validate(sourceType, input.get(DataSourceConfigKeys.JDBC_URL));
+        }
         validateOceanBaseSource(input, dataSourceType);
         validateSslVerifyCaPair(input);
         validateServerIdConfig(input);
@@ -148,48 +145,6 @@ public class DataSourceConfigValidator {
                 && !input.get(DataSourceConfigKeys.JDBC_URL).startsWith(MYSQL_JDBC_URL_PREFIX)) {
             throw new IllegalArgumentException(
                     "OceanBase jdbc_url must start with '" + MYSQL_JDBC_URL_PREFIX + "'");
-        }
-    }
-
-    public static void validateSourceBeforeTableCreation(
-            DataSourceType sourceType, Map<String, String> sourceProperties) throws JobException {
-        if (sourceType == DataSourceType.OCEANBASE) {
-            validateOceanBaseCompatibilityMode(sourceProperties);
-        }
-    }
-
-    private static void validateOceanBaseCompatibilityMode(Map<String, String> sourceProperties)
-            throws JobException {
-        // jdbc:mysql routes through JdbcMySQLClient so Connector/J is initialized consistently.
-        JdbcClient jdbcClient = StreamingJobUtils.getJdbcClient(
-                DataSourceType.OCEANBASE, sourceProperties);
-        try (Connection connection = jdbcClient.getConnection();
-                Statement statement = connection.createStatement();
-                ResultSet resultSet = statement.executeQuery(
-                        "SHOW VARIABLES LIKE 'ob_compatibility_mode'")) {
-            if (!resultSet.next()) {
-                throw new JobException("Failed to determine OceanBase compatibility mode");
-            }
-            String compatibilityMode = resultSet.getString(2);
-            if ("MYSQL".equalsIgnoreCase(compatibilityMode)) {
-                return;
-            }
-            if ("ORACLE".equalsIgnoreCase(compatibilityMode)) {
-                throw new JobException(
-                        "OceanBase Oracle compatibility mode is not supported for streaming jobs");
-            }
-            throw new JobException(
-                    "Unsupported OceanBase compatibility mode: " + compatibilityMode);
-        } catch (JobException e) {
-            throw e;
-        } catch (Exception e) {
-            JdbcClientException diagnostic = JdbcClientException.diagnostic(e,
-                    "Failed to validate OceanBase compatibility mode",
-                    sourceProperties.get(DataSourceConfigKeys.PASSWORD),
-                    sourceProperties.get(DataSourceConfigKeys.JDBC_URL));
-            throw new JobException(diagnostic.getMessage(), diagnostic);
-        } finally {
-            jdbcClient.closeClient();
         }
     }
 

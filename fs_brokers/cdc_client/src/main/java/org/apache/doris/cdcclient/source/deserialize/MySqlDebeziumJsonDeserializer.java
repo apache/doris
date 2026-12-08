@@ -18,11 +18,13 @@
 package org.apache.doris.cdcclient.source.deserialize;
 
 import org.apache.doris.cdcclient.common.Constants;
+import org.apache.doris.cdcclient.source.factory.DataSource;
 import org.apache.doris.cdcclient.source.parse.mysql.CustomMySqlAntlrDdlParser;
 import org.apache.doris.cdcclient.source.parse.mysql.MySqlSchemaChange;
+import org.apache.doris.cdcclient.utils.CdcTypeMapper.UnsupportedTypeException;
 import org.apache.doris.cdcclient.utils.SchemaChangeHelper;
-import org.apache.doris.cdcclient.utils.SchemaChangeOperation;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
+import org.apache.doris.job.cdc.request.AlterTableRequest;
 
 import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
 import org.apache.flink.cdc.debezium.history.FlinkJsonTableChangeSerializer;
@@ -50,7 +52,7 @@ import org.slf4j.LoggerFactory;
  * MySQL-specific deserializer that handles DDL schema change events.
  *
  * <p>When a schema change event is detected, it parses the HistoryRecord, computes the diff against
- * stored tableSchemas, generates Doris ALTER TABLE SQL, and returns a SCHEMA_CHANGE result.
+ * stored tableSchemas, creates structured ALTER requests, and returns a SCHEMA_CHANGE result.
  */
 public class MySqlDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
     private static final long serialVersionUID = 1L;
@@ -221,7 +223,7 @@ public class MySqlDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
             }
         }
 
-        List<SchemaChangeOperation> schemaChanges = new ArrayList<>();
+        List<AlterTableRequest> schemaChanges = new ArrayList<>();
         for (MySqlSchemaChange change : supportedChanges) {
             TableId tableId = change.getTableId();
             Set<String> excludedCols =
@@ -237,17 +239,13 @@ public class MySqlDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
                             columnName);
                     continue;
                 }
-                String colType = SchemaChangeHelper.mysqlColumnToDorisType(change.getColumn());
-                schemaChanges.add(
-                        SchemaChangeOperation.addColumn(
-                                targetTable,
-                                columnName,
-                                SchemaChangeHelper.buildAddColumnSql(
-                                        db,
-                                        targetTable,
-                                        columnName,
-                                        colType,
-                                        change.getColumn().comment())));
+                try {
+                    schemaChanges.add(
+                            SchemaChangeHelper.addColumn(
+                                    DataSource.MYSQL, targetTable, change.getColumn()));
+                } catch (UnsupportedTypeException e) {
+                    return unsupportedSchemaChange(db, record, ddl, e.getMessage(), freshSchemas);
+                }
             } else {
                 String columnName = change.getColumnName();
                 if (excludedCols.contains(columnName)) {
@@ -258,21 +256,11 @@ public class MySqlDebeziumJsonDeserializer extends DebeziumJsonDeserializer {
                             columnName);
                     continue;
                 }
-                schemaChanges.add(
-                        SchemaChangeOperation.dropColumn(
-                                targetTable,
-                                columnName,
-                                SchemaChangeHelper.buildDropColumnSql(
-                                        db, targetTable, columnName)));
+                schemaChanges.add(AlterTableRequest.dropColumn(targetTable, columnName));
             }
         }
 
-        LOG.info(
-                "MySQL schema change for DDL '{}': {}",
-                ddl,
-                schemaChanges.stream()
-                        .map(SchemaChangeOperation::getSql)
-                        .collect(Collectors.toList()));
+        LOG.info("MySQL schema change for DDL '{}': {}", ddl, schemaChanges);
         return DeserializeResult.schemaChange(schemaChanges, freshSchemas);
     }
 

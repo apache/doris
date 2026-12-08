@@ -73,6 +73,9 @@ class PostgresSourceReaderTest {
         PostgresSourceConfig config = sourceConfig(Map.of());
 
         assertTrue(config.isIncludeSchemaChanges());
+        assertEquals("dorisNumeric", config.getDbzProperties().getProperty("converters"));
+        assertEquals(PostgresNumericConverter.class.getName(),
+                config.getDbzProperties().getProperty("dorisNumeric.type"));
     }
 
     @Test

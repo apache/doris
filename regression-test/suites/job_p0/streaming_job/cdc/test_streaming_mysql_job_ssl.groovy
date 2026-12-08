@@ -16,7 +16,14 @@
 // under the License.
 
 
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpHandler
+import com.sun.net.httpserver.HttpServer
 import org.awaitility.Awaitility
+
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.URI
 
 import static java.util.concurrent.TimeUnit.SECONDS
 
@@ -28,15 +35,14 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
 
     sql """DROP JOB IF EXISTS where jobname = '${jobName}'"""
     sql """drop table if exists ${currentDb}.${table1} force"""
+    sql "DROP JOB IF EXISTS WHERE jobname='mysql_ssl_tvf_job'"
+    sql "DROP TABLE IF EXISTS mysql_ssl_tvf_rows FORCE"
 
 
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String mysql_port = context.config.otherConfigs.get("mysql_57_port");
         String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-        String s3_endpoint = getS3Endpoint()
-        String bucket = getS3BucketName()
-        String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
 
         // create test
         connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
@@ -57,23 +63,52 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             // ignore
         }
 
-        String qaBuildBucket = getConfigOrDefault("qaBuildBucket", "qa-build")
-        String qaBuildEndpoint = getConfigOrDefault("qaBuildEndpoint", getS3Endpoint())
-        sql """CREATE FILE "mysql_ca.pem"
-            IN ${currentDb}
-            PROPERTIES
-            (
-                "url" = "http://${qaBuildBucket}.${qaBuildEndpoint}/jianxu/root.crt",
-                "catalog" = "streaming_job"
-            )
-        """
+        byte[] caBytes = new File(context.dataPath, "root.crt").bytes
+        String certificateHost = context.config.otherConfigs.get("httpTvfHost")?.trim()
+        if (!certificateHost) {
+            certificateHost = InetAddress.getLocalHost().getHostAddress()
+        }
+        HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
+        server.createContext("/root.crt", { HttpExchange exchange ->
+            try {
+                if (exchange.requestURI.path != "/root.crt") {
+                    exchange.sendResponseHeaders(404, -1)
+                    return
+                }
+                if (exchange.requestMethod != "HEAD" && exchange.requestMethod != "GET") {
+                    exchange.sendResponseHeaders(405, -1)
+                    return
+                }
+                exchange.responseHeaders.set("Content-Length", Integer.toString(caBytes.length))
+                boolean head = exchange.requestMethod == "HEAD"
+                exchange.sendResponseHeaders(200, head ? -1 : caBytes.length)
+                if (!head) {
+                    exchange.responseBody.withCloseable { output -> output.write(caBytes) }
+                }
+            } finally {
+                exchange.close()
+            }
+        } as HttpHandler)
+        String certificateUrl = new URI("http", null, certificateHost, server.address.port,
+                "/root.crt", null, null).toString()
+        server.start()
+        try {
+            sql """CREATE FILE "mysql_ca.pem"
+                IN ${currentDb}
+                PROPERTIES
+                (
+                    "url" = "${certificateUrl}",
+                    "catalog" = "streaming_job"
+                )
+            """
+        } finally {
+            server.stop(0)
+        }
 
         sql """CREATE JOB ${jobName}
                 ON STREAMING
                 FROM MYSQL (
                     "jdbc_url" = "jdbc:mysql://${externalEnvIp}:${mysql_port}",
-                    "driver_url" = "${driver_url}",
-                    "driver_class" = "com.mysql.cj.jdbc.Driver",
                     "user" = "root",
                     "password" = "123456",
                     "database" = "${mysqlDb}",
@@ -143,6 +178,46 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
         """
         log.info("jobInfo: " + jobInfo)
         assert jobInfo.get(0).get(0) == "RUNNING"
+
+        sql """CREATE TABLE mysql_ssl_tvf_rows (name VARCHAR(600), age INT)
+                DUPLICATE KEY(name) DISTRIBUTED BY HASH(name) BUCKETS 1
+                PROPERTIES ("replication_num"="1")"""
+        try {
+            sql """CREATE JOB mysql_ssl_tvf_job PROPERTIES ("max_interval"="5") ON STREAMING DO
+                    INSERT INTO mysql_ssl_tvf_rows SELECT name,age FROM cdc_stream("type"="mysql", "jdbc_url"="jdbc:mysql://${externalEnvIp}:${mysql_port}",
+                        "user"="root", "password"="123456", "database"="${mysqlDb}",
+                        "table"="${table1}", "offset"="initial",
+                        "ssl_mode"="verify-ca", "ssl_rootcert"="FILE:mysql_ca.pem")"""
+            Awaitility.await().atMost(300, SECONDS).pollInterval(2, SECONDS).until({
+                (sql "SELECT COUNT(*) FROM mysql_ssl_tvf_rows")[0][0] == 2
+            })
+            qt_ssl_job_snapshot "SELECT name,age FROM mysql_ssl_tvf_rows ORDER BY name"
+            sql "PAUSE JOB WHERE jobname='mysql_ssl_tvf_job'"
+            Awaitility.await().atMost(60, SECONDS).pollInterval(1, SECONDS).until({
+                (sql """SELECT Status FROM jobs("type"="insert") WHERE Name='mysql_ssl_tvf_job'""")[0][0] == 'PAUSED'
+            })
+            connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
+                sql "INSERT INTO ${mysqlDb}.${table1}(name,age) VALUES ('SSLResume',27)"
+            }
+            sql "RESUME JOB WHERE jobname='mysql_ssl_tvf_job'"
+            Awaitility.await().atMost(180, SECONDS).pollInterval(2, SECONDS).until({
+                (sql "SELECT COUNT(*) FROM mysql_ssl_tvf_rows WHERE name='SSLResume' AND age=27")[0][0] == 1
+            })
+            qt_ssl_job_resumed "SELECT name,age FROM mysql_ssl_tvf_rows ORDER BY name"
+        } finally {
+            sql "DROP JOB IF EXISTS WHERE jobname='mysql_ssl_tvf_job'"
+        }
+
+        def standaloneOffset
+        connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
+            def position = sql_return_maparray "SHOW MASTER STATUS"
+            standaloneOffset = """{"file":"${position[0]["File"]}","pos":"${position[0]["Position"]}"}"""
+            sql "INSERT INTO ${mysqlDb}.${table1}(name,age) VALUES ('SSLStandalone',28)"
+        }
+        qt_ssl_standalone_tvf """SELECT name,age FROM cdc_stream("type"="mysql",
+                "jdbc_url"="jdbc:mysql://${externalEnvIp}:${mysql_port}", "user"="root", "password"="123456",
+                "database"="${mysqlDb}", "table"="${table1}", "offset"='${standaloneOffset}',
+                "ssl_mode"="verify-ca", "ssl_rootcert"="FILE:mysql_ca.pem") ORDER BY name"""
 
         sql """
             DROP JOB IF EXISTS where jobname =  '${jobName}'

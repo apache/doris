@@ -61,3 +61,17 @@ PAUSED
 
 -- !column_comment_resumed --
 H1	8	S	12	cd	400
+
+-- !unsupported_add_paused --
+PAUSED
+
+-- !unsupported_add_not_applied --
+0
+
+-- !unsupported_add_row_not_written --
+0
+
+-- !unsupported_add_resumed --
+H1	8	\N	\N	\N
+I1	9	Point	1	2
+J1	10	Point	3	4

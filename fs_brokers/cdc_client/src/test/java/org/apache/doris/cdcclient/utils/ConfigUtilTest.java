@@ -17,6 +17,7 @@
 
 package org.apache.doris.cdcclient.utils;
 
+import org.apache.doris.cdcclient.source.factory.DataSource;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 
 import io.debezium.config.CommonConnectorConfig;
@@ -36,9 +37,90 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 /** Unit tests for {@link ConfigUtil}. */
 class ConfigUtilTest {
+
+    @Test
+    void testNormalizeSslModeMapsAllLegalValues() {
+        assertEquals("disabled", ConfigUtil.normalizeSslModeForMysql("disable"));
+        assertEquals("required", ConfigUtil.normalizeSslModeForMysql("require"));
+        assertEquals("verify_ca", ConfigUtil.normalizeSslModeForMysql("verify-ca"));
+    }
+
+    @Test
+    void testNormalizeSslModeRejectsNull() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ConfigUtil.normalizeSslModeForMysql(null));
+    }
+
+    @Test
+    void testNormalizeSslModeRejectsMysqlUnderscoreSpelling() {
+        // FE validator rejects this, but guard reader-side too.
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ConfigUtil.normalizeSslModeForMysql("verify_ca"));
+    }
+
+    @Test
+    void testNormalizeSslModeRejectsVerifyFull() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ConfigUtil.normalizeSslModeForMysql("verify-full"));
+    }
+
+    @Test
+    void testNormalizeSslModeRejectsUppercase() {
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> ConfigUtil.normalizeSslModeForMysql("DISABLE"));
+    }
+
+    @Test
+    void applySslPropertiesPreservesExistingOptionsWithoutAddingDefaults() {
+        for (DataSource source : DataSource.values()) {
+            Properties props = new Properties();
+            props.setProperty("connectTimeout", "7");
+            props.setProperty("socketTimeout", "0");
+            props.setProperty(source == DataSource.POSTGRES ? "sslmode" : "sslMode", "require");
+            Properties original = new Properties();
+            original.putAll(props);
+            ConfigUtil.applySslProperties(source, Map.of(), props);
+            assertEquals(original, props);
+            Properties defaults = new Properties();
+            ConfigUtil.applySslProperties(source, Map.of(), defaults);
+            assertTrue(defaults.isEmpty());
+        }
+    }
+
+    @Test
+    void applySslPropertiesOverridesModeAndResolvesCertificates() {
+        try (MockedStatic<SmallFileMgr> files = Mockito.mockStatic(SmallFileMgr.class)) {
+            files.when(() -> SmallFileMgr.getFilePath("FILE:1:md5")).thenReturn("/tmp/ca cert.pem");
+            files.when(() -> SmallFileMgr.getPkcs12TruststorePath("FILE:1:md5"))
+                    .thenReturn("/tmp/ca cert.pem.p12");
+            for (DataSource source : DataSource.values()) {
+                Properties props = new Properties();
+                props.setProperty(source == DataSource.POSTGRES ? "sslmode" : "sslMode", "disable");
+                ConfigUtil.applySslProperties(source, Map.of(
+                        DataSourceConfigKeys.SSL_MODE, "verify-ca",
+                        DataSourceConfigKeys.SSL_ROOTCERT, "FILE:1:md5"), props);
+                if (source == DataSource.POSTGRES) {
+                    assertEquals("verify-ca", props.getProperty("sslmode"));
+                    assertEquals("/tmp/ca cert.pem", props.getProperty("sslrootcert"));
+                } else {
+                    assertEquals("verify_ca", props.getProperty("sslMode"));
+                    assertEquals("file:/tmp/ca cert.pem.p12", props.getProperty("trustCertificateKeyStoreUrl"));
+                    assertEquals("PKCS12", props.getProperty("trustCertificateKeyStoreType"));
+                    assertEquals(SmallFileMgr.TRUSTSTORE_PASSWORD, props.getProperty("trustCertificateKeyStorePassword"));
+                }
+            }
+        }
+    }
+
 
     // ─── resolveServerIdRange ─────────────────────────────────────────────────
 

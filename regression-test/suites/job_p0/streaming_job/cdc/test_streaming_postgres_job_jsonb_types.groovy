@@ -30,7 +30,7 @@ import static java.util.concurrent.TimeUnit.SECONDS
 // the shapes that actually matter for cdc fidelity:
 //   - Nested objects, arrays, and mixed structures
 //   - Unicode (Chinese), JSON null vs SQL NULL
-//   - Whitespace difference between json and jsonb on the SAME input
+//   - Both source types map to Doris JSON and normalize insignificant whitespace
 //   - Duplicate key handling difference between json and jsonb
 //
 // snapshot ids 1..7 then binlog ids 101..107 repeat the same themes.

@@ -21,7 +21,6 @@ import org.apache.doris.common.NereidsException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.ExceptionDiagnosticUtils;
 import org.apache.doris.datasource.CatalogIf;
-import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.jdbc.client.JdbcClientException;
 import org.apache.doris.job.base.JobExecutionConfiguration;
 import org.apache.doris.job.base.TimerDefinition;
@@ -45,7 +44,6 @@ import org.mockito.Mockito;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.Map;
@@ -101,28 +99,22 @@ class JdbcFinalOutputDiagnosticsTest extends TestWithFeService {
         timer.setStartTimeMs(System.currentTimeMillis());
         config.setTimerDefinition(timer);
         Deencapsulation.setField(job, "jobConfig", config);
-        JdbcClient client = Mockito.mock(JdbcClient.class);
-        Connection connection = Mockito.mock(Connection.class);
-        Mockito.when(client.getConnection()).thenReturn(connection);
-        Mockito.when(connection.createStatement()).thenThrow(rawFailure());
+        Deencapsulation.setField(job, "targetDb", "test");
         Method init = StreamingInsertJob.class.getDeclaredMethod("initSourceJob");
         init.setAccessible(true);
-        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class);
+        try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class, Mockito.CALLS_REAL_METHODS);
                 CapturedLog capture = new CapturedLog(StreamingInsertJob.class)) {
-            utils.when(() -> StreamingJobUtils.getJdbcClient(Mockito.eq(DataSourceType.OCEANBASE),
-                    Mockito.anyMap())).thenReturn(client);
-            InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class,
-                    () -> init.invoke(job));
-            Mockito.verify(connection).createStatement();
+            utils.when(() -> StreamingJobUtils.getTableSchemas(Mockito.eq(DataSourceType.OCEANBASE),
+                    Mockito.anyMap(), Mockito.anyString(), Mockito.eq(true), Mockito.isNull()))
+                    .thenThrow(new org.apache.doris.job.exception.JobException(rawFailure()));
+            InvocationTargetException failure = Assertions.assertThrows(InvocationTargetException.class, () -> init.invoke(job));
             assertSafe(failure.getCause().getMessage());
-            assertSafe(ExceptionDiagnosticUtils.sanitizedStackTrace(
-                    new RuntimeException("outer job", failure.getCause())));
+            assertSafe(ExceptionDiagnosticUtils.sanitizedStackTrace(new RuntimeException("outer job", failure.getCause())));
             String text = capture.text.toString();
             Assertions.assertTrue(text.contains("init streaming job for"), text);
             Assertions.assertTrue(text.contains("Caused by:"), text);
             assertSafe(text);
         }
-        Mockito.verify(client).closeClient();
     }
 
     @Test
