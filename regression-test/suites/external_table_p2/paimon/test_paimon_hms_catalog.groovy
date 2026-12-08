@@ -15,68 +15,35 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_paimon_hms_catalog", "p2,external") {
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
+import software.amazon.awssdk.core.exception.SdkClientException
+import software.amazon.awssdk.core.sync.RequestBody
+import software.amazon.awssdk.regions.Region
+import software.amazon.awssdk.services.s3.S3Client
+import software.amazon.awssdk.services.s3.S3Configuration
+import software.amazon.awssdk.services.s3.model.S3Exception
 
-    def testQuery = { String catalogProperties, String prefix, String dbName, boolean createGcsFixture = false ->
-        def catalog_name = "test_paimon_on_hms_${prefix}_catalog"
+suite("test_paimon_hms_catalog", "p2,external") {
+    String runId = UUID.randomUUID().toString().replace("-", "")
+    def createCatalog = { String catalogName, String properties ->
         sql """
-            DROP CATALOG IF EXISTS ${catalog_name};
+            CREATE CATALOG ${catalogName} PROPERTIES (
+                ${properties}
+            )
         """
-        sql """
-            CREATE CATALOG IF NOT EXISTS ${catalog_name} PROPERTIES (
-                ${catalogProperties}
-            );
-        """
-        sql """
-            switch ${catalog_name};
-        """
-        if (createGcsFixture) {
-            sql """CREATE DATABASE ${dbName}"""
-            sql """
-                CREATE TABLE ${dbName}.external_test_table (a INT, b STRING) ENGINE=paimon
-                PROPERTIES ("bucket" = "-1")
-            """
-            // Keep one row in snapshot 1 and six rows in the latest snapshot.
-            sql """INSERT INTO ${dbName}.external_test_table VALUES (11111111, 'gcs_db_test')"""
-            sql """
-                INSERT INTO ${dbName}.external_test_table VALUES
-                    (11111111, 'gcs_db_test'),
-                    (11111111, 'gcs_db_test'),
-                    (11111111, 'gcs_db_test'),
-                    (11111111, 'gcs_db_test'),
-                    (11111111, 'gcs_db_test')
-            """
+    }
+    def testQuery = { String properties, String tag, String dbName ->
+        String catalogName = "ph_${tag}_${runId}"
+        createCatalog(catalogName, properties)
+        try {
+            sql """SET force_jni_scanner=false"""
+            "order_qt_${tag}" """SELECT * FROM ${catalogName}.${dbName}.external_test_table"""
+            sql """SET force_jni_scanner=true"""
+            "order_qt_${tag}" """SELECT * FROM ${catalogName}.${dbName}.external_test_table"""
+        } finally {
+            sql """DROP CATALOG ${catalogName}"""
         }
-        sql """
-            show databases;
-        """
-        sql """
-            use ${dbName};
-        """
-        sql """
-            show tables;
-        """
-        sql """set force_jni_scanner=false"""
-        "order_qt_${prefix}" """
-            SELECT * FROM external_test_table;
-        """
-        sql """set force_jni_scanner=true"""
-        "order_qt_${prefix}" """
-            SELECT * FROM external_test_table;
-        """
-        // 3.1 new features
-        // batch incremental
-        sql """SELECT * FROM external_test_table @incr('startTimestamp'='876488912')"""
-        // time travel
-        sql """SELECT * FROM external_test_table FOR VERSION AS OF 1;"""
-        // branch/tag
-        // TODO(zgx): add branch/tag
-        // REFRESH must reload snapshots with the catalog identity, even after a warm query.
-        def beforeRefresh = sql """SELECT * FROM external_test_table ORDER BY 1, 2"""
-        sql """REFRESH TABLE external_test_table"""
-        assertEquals(beforeRefresh, sql("""SELECT * FROM external_test_table ORDER BY 1, 2"""))
-        // system table
-        sql """SELECT * FROM external_test_table\$snapshots;"""
     }
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
@@ -139,8 +106,8 @@ suite("test_paimon_hms_catalog", "p2,external") {
         'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
     """
 
-    // An isolated database gives each run a fresh warehouse path and snapshot 1.
-    String gcsDatabase = "paimon_hms_gcs_" + UUID.randomUUID().toString().replace("-", "")
+    String gcsDatabase = "paimon_hms_gcs_${runId}"
+    String gcsPrefix = "ci/paimon-hms/${runId}"
     def cloudFixtures = [
         oss: [database: "ali_db", bucket: "aliYunBucket", scheme: "oss", directory: "regression/paimon_warehouse",
               ak: "aliYunAk", sk: "aliYunSk", endpoint: "aliYunEndpoint", properties: ["oss"]],
@@ -150,7 +117,7 @@ suite("test_paimon_hms_catalog", "p2,external") {
               ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint", properties: ["cos"]],
         s3:  [database: "aws_db", bucket: "AWSS3Bucket", scheme: "s3", directory: "paimon_warehouse",
               ak: "AWSAK", sk: "AWSSK", endpoint: "AWSEndpoint", properties: ["s3"]],
-        gcs: [database: gcsDatabase, bucket: "GCSS3Bucket", scheme: "gs", directory: "paimon_warehouse",
+        gcs: [database: gcsDatabase, bucket: "GCSS3Bucket", scheme: "gs", directory: gcsPrefix,
               ak: "GCSAk", sk: "GCSSk", endpoint: "GCSEndpoint", properties: ["gs", "s3"]],
     ]
     def defaultProviders = ["hdfs", "kerberos", "oss", "obs", "cos", "s3", "gcs"]
@@ -163,7 +130,62 @@ suite("test_paimon_hms_catalog", "p2,external") {
 
     // The golden output reader visits blocks in file order, regardless of the selector order.
     def providers = defaultProviders.findAll { requestedProviders.contains(it) }
-    // Keep the native and JNI checks and existing golden tags for each selected provider.
+    if (providers.contains("gcs")) {
+        String bucket = requireStorageConfig("GCSS3Bucket")
+        String endpoint = requireStorageConfig("GCSEndpoint")
+        String region = requireStorageConfig("GCSRegion")
+        String ak = requireStorageConfig("GCSAk")
+        String sk = requireStorageConfig("GCSSk")
+        String probeKey = "${gcsPrefix}/probe"
+        logger.info("GCS HMS fixture run=${runId}, endpoint=${endpoint}, prefix=${gcsPrefix}")
+
+        // Verify the same credentials and prefix independently of Doris before running SQL.
+        URI endpointUri = URI.create(endpoint.contains("://") ? endpoint : "https://${endpoint}")
+        def gcsClient = S3Client.builder()
+                .endpointOverride(endpointUri)
+                .region(Region.of(region))
+                .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create(ak, sk)))
+                .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true)
+                        .chunkedEncodingEnabled(false).build())
+                .build()
+        try {
+            gcsClient.putObject({ request -> request.bucket(bucket).key(probeKey) }, RequestBody.fromString(runId))
+            def probe = gcsClient.getObjectAsBytes { request -> request.bucket(bucket).key(probeKey) }
+            assertEquals(runId, probe.asUtf8String())
+        } catch (S3Exception e) {
+            throw new IllegalStateException(
+                    "GCS fixture preflight failed for ${gcsPrefix}: HTTP ${e.statusCode()}, ${e.awsErrorDetails().errorCode()}")
+        } catch (SdkClientException e) {
+            throw new IllegalStateException("GCS fixture preflight failed for ${gcsPrefix}", e)
+        } finally {
+            gcsClient.close()
+        }
+
+        // Doris writes the fixture. Each reader below resolves the table independently through HMS.
+        String writer = "ph_gcs_writer_${runId}"
+        createCatalog(writer, hiveCatalog + """
+            'location-in-properties' = 'true',
+            'warehouse' = 'gs://${bucket}/${gcsPrefix}',
+            'gs.access_key' = '${ak}',
+            'gs.secret_key' = '${sk}',
+            'gs.endpoint' = '${endpoint}'
+        """)
+        try {
+            sql """CREATE DATABASE ${writer}.${gcsDatabase}"""
+            sql """
+                CREATE TABLE ${writer}.${gcsDatabase}.external_test_table (a INT, b STRING) ENGINE=paimon
+                PROPERTIES ("bucket" = "-1")
+            """
+            sql """
+                INSERT INTO ${writer}.${gcsDatabase}.external_test_table VALUES
+                    (11111111, 'gcs_db_test'), (11111111, 'gcs_db_test'), (11111111, 'gcs_db_test'),
+                    (11111111, 'gcs_db_test'), (11111111, 'gcs_db_test'), (11111111, 'gcs_db_test')
+            """
+        } finally {
+            sql """DROP CATALOG ${writer}"""
+        }
+    }
+    // Check provider connectivity and results here. The local HMS suite checks snapshot semantics.
     ["", "support_"].each { support ->
         if (providers.contains("hdfs")) {
             String fsSupport = support ? "'fs.hdfs.support' = 'true'," : ""
@@ -197,9 +219,7 @@ suite("test_paimon_hms_catalog", "p2,external") {
                     '${propertyPrefix}.secret_key' = '${sk}',
                     '${propertyPrefix}.endpoint' = '${endpoint}'
                 """
-                // Seed the GCS table once, then read the same snapshot through all four variants.
-                testQuery(hiveCatalog + properties, "${support}${tag}", fixture.database as String,
-                        isGcs && support.isEmpty() && propertyPrefix == "gs")
+                testQuery(hiveCatalog + properties, "${support}${tag}", fixture.database as String)
             }
         }
     }
