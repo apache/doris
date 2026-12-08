@@ -49,7 +49,7 @@ If build doris use `sh build.sh --fe --be --cloud` **without do any change on th
 docker build -f docker/runtime/doris-compose/Dockerfile -t <image> .
 ```
 
-The default image is a digest-pinned Temurin 17 JDK on Ubuntu 22.04. It retains
+The default image is a digest-pinned Temurin 17 JDK on Ubuntu 26.04. It retains
 a full JDK for FE coverage and JVM diagnostics. Build from the repository root
 so the shared package-update script is available:
 
@@ -73,7 +73,7 @@ docker buildx build --pull --no-cache --load \
 For Doris 2.0, pass a maintained Java 8 Jammy image through `JDK_IMAGE`, for
 example `eclipse-temurin:8u514-b01-jdk-jammy@sha256:1875de38138b685e8fb03963db7a4bb1427c397c6eeb46f87e9e68ef427fa1b7`.
 Doris 2.1 and newer continue to use Java 17 in this compose workflow.
-Custom JDK inputs must provide Ubuntu Jammy, `JAVA_HOME`, and a CA bundle.
+Custom JDK inputs must provide Ubuntu 22.04 or 26.04, `JAVA_HOME`, and a CA bundle.
 
 APT is updated first, retained packages are upgraded over HTTPS, and the
 installed package inventory is saved in `/usr/share/doris/runtime-packages.tsv`.
