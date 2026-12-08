@@ -109,6 +109,7 @@ namespace doris {
 namespace {
 
 constexpr std::string_view kTestDir = "./ut_dir/segment_flusher_format_test";
+// The checked-in Segment files were written with four-byte dictionary IDs.
 constexpr std::string_view kGoldenDir = "./be/test/storage/test_data/segment_flusher_format";
 constexpr std::string_view kGoldenOutputDirEnv = "DORIS_SEGMENT_FLUSHER_GOLDEN_OUTPUT_DIR";
 // BE exec version is encoded in the checked-in golden Segments. Change it only when intentionally
@@ -3764,6 +3765,7 @@ TEST_F(SegmentFlusherFormatTest, PhysicalMetadataOracleIgnoresOnlyPageOffsets) {
 }
 
 TEST_F(SegmentFlusherFormatTest, WideKeyTableModelsKeepTheirSegmentBytes) {
+    test::set_config(config::enable_narrow_dictionary_ids, false);
     auto run_case = [this](std::string_view name, const WideKeySchemaOptions& options,
                            bool use_flush_single_block) -> testing::AssertionResult {
         auto schema = create_wide_key_schema(options);
@@ -3942,6 +3944,7 @@ TEST_F(SegmentFlusherFormatTest, NarrowDictionaryIdsFollowBEConfig) {
 }
 
 TEST_F(SegmentFlusherFormatTest, AllSupportedScalarValueTypesKeepTheirSegmentBytes) {
+    test::set_config(config::enable_narrow_dictionary_ids, false);
     struct ScalarCase {
         TabletStorageFormatPB storage_format;
         bool nullable_values;
@@ -3982,6 +3985,7 @@ TEST_F(SegmentFlusherFormatTest, AllSupportedScalarValueTypesKeepTheirSegmentByt
 }
 
 TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes) {
+    test::set_config(config::enable_narrow_dictionary_ids, false);
     struct EmbeddedIndexCase {
         TabletStorageFormatPB storage_format;
         bool nullable_values;
@@ -4117,6 +4121,7 @@ TEST_F(SegmentFlusherFormatTest, InlineVariantIndexesCountTowardSizeWithoutPrelo
 }
 
 TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBytes) {
+    test::set_config(config::enable_narrow_dictionary_ids, false);
     constexpr int32_t kNoCompressionThresholdKb = 1'000'000;
     struct ComplexCase {
         TabletStorageFormatPB storage_format;
@@ -4170,6 +4175,7 @@ TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBy
 }
 
 TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentBytes) {
+    test::set_config(config::enable_narrow_dictionary_ids, false);
     auto run_plain_row_store_case = [this](std::string_view case_name,
                                            const TabletSchemaSPtr& schema, DataWriteType write_type,
                                            bool use_flush_single_block,
@@ -4271,6 +4277,7 @@ TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentB
 }
 
 TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndChangelogPathsKeepTheirSegmentBytes) {
+    test::set_config(config::enable_narrow_dictionary_ids, false);
     // Partial update and changelog loads only flush through write_block, so that
     // is the feed these cases pin. The vertical baselines were recorded from
     // the legacy in-writer fill.
