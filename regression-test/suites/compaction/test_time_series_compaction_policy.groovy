@@ -191,17 +191,28 @@ suite("test_time_series_compaction_polciy", "p0") {
     sql """ alter table ${tableName} set ("time_series_compaction_file_count_threshold"="${fileCountThreshold}")"""
     sql """sync"""
     // Check each replica on its own instead of the exact total (11 rowsets per replica set).
+    // After step 2 one tablet has 13 rowsets (12 candidates after [0-1]) and the other has 9
+    // (8 candidates, below the threshold, so it must not compact).
     // A replica only picks rowsets whose version it already knows to be visible, and FE pushes
     // the visible version to BEs asynchronously. If the last versions are not visible on that
     // BE yet, the compaction merges only the rowsets visible so far (e.g. [2-15]), and the
-    // leftover can never reach the threshold again, so the final layout legitimately differs
-    // between replicas. What must hold: a replica with at least fileCountThreshold rowsets
-    // after [0-1] runs one compaction merging at least fileCountThreshold of them; a replica
-    // below the threshold does not compact.
+    // leftover can never reach the threshold again. This can only happen on a BE that hosts no
+    // replica of the 9-rowset tablet: step 2 merged [12-16] on every replica of that tablet,
+    // which needs version 17 to be visible, and all tablets of a partition on one BE share one
+    // visible version that only moves forward. So on a BE that also hosts a replica of the
+    // 9-rowset tablet, the 13-rowset replica must merge all 12 candidates into one rowset
+    // ([0-1] and [2-17] remain); on any other BE it must merge at least fileCountThreshold.
     def beforeCounts = tablets.collect { get_tablet_rowset_count.call(it) }
+    def belowThreshold = { idx -> beforeCounts[idx] - 1 < fileCountThreshold }
+    def besWithSmallReplica = (0..<tablets.size()).findAll { belowThreshold.call(it) }
+            .collect { tablets[it].BackendId.toString() }.toSet()
     def reached_target = { idx, count ->
         int before = beforeCounts[idx]
-        return before - 1 >= fileCountThreshold ? count <= before - (fileCountThreshold - 1) : count == before
+        if (belowThreshold.call(idx)) {
+            return count == before
+        }
+        return besWithSmallReplica.contains(tablets[idx].BackendId.toString()) ? count == 2
+                : count <= before - (fileCountThreshold - 1)
     }
     def pending = (0..<tablets.size()).toList()
     long deadline = System.currentTimeMillis() + 180 * 1000
