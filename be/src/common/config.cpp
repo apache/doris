@@ -1528,6 +1528,14 @@ DEFINE_Validator(snii_postings_workspace_bytes,
 DEFINE_mInt64(snii_bkd_data_crc_check_max_bytes, "67108864");
 DEFINE_Validator(snii_bkd_data_crc_check_max_bytes,
                  [](const int64_t value) -> bool { return value >= 0; });
+static std::atomic<int64_t> published_snii_bkd_data_crc_check_max_bytes {0};
+DEFINE_ON_UPDATE(snii_bkd_data_crc_check_max_bytes, [](int64_t, int64_t value) {
+    published_snii_bkd_data_crc_check_max_bytes.store(value);
+});
+
+int64_t get_snii_bkd_data_crc_check_max_bytes() {
+    return published_snii_bkd_data_crc_check_max_bytes.load();
+}
 // dict path for chinese analyzer
 DEFINE_String(inverted_index_dict_path, "${DORIS_HOME}/dict");
 // The kuromoji (Japanese) analyzer
@@ -2616,6 +2624,7 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     publish_group_commit_plan_mode(group_commit_stream_load_plan_mode);
     published_inverted_index_candidate_pushdown_ratio.store(
             inverted_index_candidate_pushdown_ratio);
+    published_snii_bkd_data_crc_check_max_bytes.store(snii_bkd_data_crc_check_max_bytes);
     atomic_lookup_connection_cache_block_pool_size.store(
             static_cast<size_t>(lookup_connection_cache_block_pool_size),
             std::memory_order_relaxed);

@@ -172,7 +172,6 @@ TYPED_TEST(SniiBkdAdapterTypesTest, AdapterPreservesValueToRowAssociation) {
         if (blob.name == "bkd_data") {
             sections.data_offset = blob.offset;
             sections.data_length = blob.length;
-            sections.data_crc32c = blob.crc32c;
         } else if (blob.name == "bkd_index") {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;

@@ -408,17 +408,50 @@ Status IndexFileReader::snii_core_metadata(uint64_t index_id, std::string_view s
 
 namespace {
 
-// Opens the BKD reader with the row count bkd_nulls records as the bound on leaf doc ids.
+// Checks bkd_data against its crc32c. bkd_data is leaf payload, so it is read under a payload IO
+// context, as the ANN reader does, and a cold check does not fill the file cache's index queue.
+Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c,
+                      const io::IOContext& meta_io_ctx) {
+    io::IOContext data_io_ctx = meta_io_ctx;
+    data_io_ctx.is_index_data = false;
+    snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&data_io_ctx);
+    Status status = reader.check_data_crc32c(crc32c);
+    // A disk read error here does not mean the file is damaged, but reporting it like damage
+    // lets the scan answer the predicate from the column. Nothing is cached, so the next query
+    // checks again.
+    if (status.is<ErrorCode::IO_ERROR>()) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "reading bkd_data to check its crc32c failed, which is a read failure and not a "
+                "checksum mismatch: {}",
+                status.to_string_no_stack());
+    }
+    return status;
+}
+
+// Opens the BKD reader with the row count bkd_nulls records as the bound on leaf doc ids, then
+// checks bkd_data unless it is longer than snii_bkd_data_crc_check_max_bytes.
 Status open_bkd_reader(doris::snii::io::FileReader* file,
                        const doris::snii::bkd::BkdSections& sections,
                        const doris::snii::format::NamedBlobFileRef& nulls,
+                       const doris::snii::format::NamedBlobFileRef* data,
+                       const io::IOContext& meta_io_ctx,
                        std::unique_ptr<doris::snii::bkd::BkdReader>* out) {
     std::vector<uint8_t> null_bytes;
     RETURN_IF_ERROR(file->read_at(nulls.offset, nulls.length, &null_bytes));
     uint32_t row_count = 0;
     RETURN_IF_ERROR(doris::snii::format::NullBitmapReader::read_doc_count(
             doris::snii::Slice(null_bytes), &row_count));
-    return doris::snii::bkd::BkdReader::open(file, sections, row_count, out);
+    std::unique_ptr<doris::snii::bkd::BkdReader> reader;
+    RETURN_IF_ERROR(doris::snii::bkd::BkdReader::open(file, sections, row_count, &reader));
+    // The check reads all of bkd_data before the first answer, so a bkd_data above the limit, such
+    // as 100 MiB on a cold remote cache, is opened without it. Without bkd_data there is no
+    // checksum to compare.
+    if (data != nullptr &&
+        std::cmp_less_equal(data->length, config::get_snii_bkd_data_crc_check_max_bytes())) {
+        RETURN_IF_ERROR(check_bkd_data(*reader, data->crc32c, meta_io_ctx));
+    }
+    *out = std::move(reader);
+    return Status::OK();
 }
 
 } // namespace
@@ -454,16 +487,13 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
     // Placement is the container's decision, so every extent comes from the
     // sealed directory rather than from anything the producer remembered.
     doris::snii::bkd::BkdSections sections;
+    const doris::snii::format::NamedBlobFileRef* data = nullptr;
     const doris::snii::format::NamedBlobFileRef* nulls = nullptr;
     for (const doris::snii::format::NamedBlobFileRef& blob : entry->files) {
         if (blob.name == "bkd_data") {
             sections.data_offset = blob.offset;
             sections.data_length = blob.length;
-            // The check reads all of bkd_data before the first answer, so a bkd_data above the
-            // limit, such as 100 MiB on a cold remote cache, is opened without it.
-            if (std::cmp_less_equal(blob.length, config::snii_bkd_data_crc_check_max_bytes)) {
-                sections.data_crc32c = blob.crc32c;
-            }
+            data = &blob;
         } else if (blob.name == "bkd_index") {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;
@@ -483,7 +513,9 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
     searcher->null_bitmap_length = nulls->length;
     // The segment iterator only logs this status before it evaluates the predicate row by row, so
     // the status names the file to rebuild.
-    if (Status status = open_bkd_reader(file, sections, *nulls, &searcher->reader); !status.ok()) {
+    if (Status status =
+                open_bkd_reader(file, sections, *nulls, data, meta_io_ctx, &searcher->reader);
+        !status.ok()) {
         return ResultError(std::move(status.prepend(
                 fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),
                             InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)))));

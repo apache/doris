@@ -127,6 +127,9 @@ constexpr size_t kTrailingPad = 3;
 struct Image {
     std::vector<uint8_t> bytes;
     BkdSections sections;
+    // The container's crc32c of bkd_data. When set, probe() checks bkd_data right after open, as
+    // the index file reader does.
+    std::optional<uint32_t> data_crc32c;
     size_t data_begin = 0;
     size_t data_size = 0;
     size_t index_begin = 0;
@@ -226,6 +229,12 @@ Outcome probe(const Image& image) {
         return outcome;
     }
     EXPECT_NE(reader, nullptr);
+    if (image.data_crc32c.has_value()) {
+        outcome.open_status = reader->check_data_crc32c(*image.data_crc32c);
+        if (!outcome.open_status.ok()) {
+            return outcome;
+        }
+    }
     outcome.opened = true;
 
     BkdQueryScratch scratch;
@@ -435,12 +444,12 @@ uint32_t data_crc32c_of(const Image& image) {
     return crc32c(Slice(image.bytes.data() + image.data_begin, image.data_size));
 }
 
-// With the container's checksum to compare, no flip in bkd_data gets past open.
+// With the container's checksum to compare, no flip in bkd_data gets past the check.
 TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsRejectedByItsChecksum) {
     Image original;
     ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
     ASSERT_GT(original.data_size, 0U);
-    original.sections.data_crc32c = data_crc32c_of(original);
+    original.data_crc32c = data_crc32c_of(original);
     const Outcome intact = probe(original);
     ASSERT_TRUE(intact.open_status.ok()) << intact.open_status;
     ASSERT_TRUE(intact.query_status.ok()) << intact.query_status;
@@ -460,13 +469,13 @@ TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsRejectedByItsChecksum) {
 TEST(BkdCorruptionTest, BkdDataChecksumIsComparedExactly) {
     Image original;
     ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
-    original.sections.data_crc32c = data_crc32c_of(original) ^ 1U;
+    original.data_crc32c = data_crc32c_of(original) ^ 1U;
     EXPECT_TRUE(is_rejected(probe(original).open_status, "checksum off by one bit"));
 
     Image empty;
     ASSERT_TRUE(build_image({}, 16, &empty).ok());
     ASSERT_EQ(empty.data_size, 0U);
-    empty.sections.data_crc32c = crc32c(Slice());
+    empty.data_crc32c = crc32c(Slice());
     const Outcome outcome = probe(empty);
     EXPECT_TRUE(outcome.open_status.ok()) << outcome.open_status;
     EXPECT_TRUE(outcome.query_status.ok()) << outcome.query_status;

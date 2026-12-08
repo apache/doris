@@ -1551,6 +1551,9 @@ DECLARE_mInt64(snii_postings_workspace_bytes);
 // Opening a SNII BKD index reads its whole bkd_data to check it against the container's crc32c.
 // A bkd_data longer than this many bytes is opened without that check. Default 64 MiB.
 DECLARE_mInt64(snii_bkd_data_crc_check_max_bytes);
+// The last value of snii_bkd_data_crc_check_max_bytes that passed validation. Readers use this,
+// because set_config() stores a new value before its validator runs.
+int64_t get_snii_bkd_data_crc_check_max_bytes();
 // dict path for chinese analyzer
 DECLARE_String(inverted_index_dict_path);
 // The kuromoji (Japanese) analyzer

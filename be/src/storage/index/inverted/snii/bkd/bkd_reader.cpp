@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "common/check.h"
+#include "core/custom_allocator.h"
 #include "roaring/roaring.hh"
 #include "storage/index/inverted/snii/encoding/crc32c.h"
 
@@ -189,23 +190,6 @@ Status check_extent(uint64_t offset, uint64_t length, uint64_t file_size, std::s
     // comparison can overflow the way offset + length would.
     if (length > file_size || offset > file_size - length) {
         return bkd_reader_corrupted(name);
-    }
-    return Status::OK();
-}
-
-// Streams bkd_data through crc32c in bounded chunks and compares it with the container's checksum.
-Status check_data_crc32c(io::FileReader* file, const BkdSections& sections) {
-    constexpr uint64_t kChunkBytes = 1U << 20;
-    std::vector<uint8_t> chunk(static_cast<size_t>(std::min(sections.data_length, kChunkBytes)));
-    uint32_t crc = 0;
-    for (uint64_t done = 0; done < sections.data_length;) {
-        const auto length = static_cast<size_t>(std::min(sections.data_length - done, kChunkBytes));
-        RETURN_IF_ERROR(file->read_into(sections.data_offset + done, chunk.data(), length));
-        crc = crc32c_extend(crc, Slice(chunk.data(), length));
-        done += length;
-    }
-    if (crc != *sections.data_crc32c) {
-        return bkd_reader_corrupted("bkd_data does not match its crc32c");
     }
     return Status::OK();
 }
@@ -393,14 +377,27 @@ Status BkdReader::open(io::FileReader* file, const BkdSections& sections, uint32
     // Validate leaf offsets against bkd_data before any leaf reads.
     RETURN_IF_ERROR(
             BkdIndexBlockReader::open(Slice(index_bytes), sections.data_length, &reader->block_));
-    // A bit flip in a leaf can still decode to valid but wrong rows, so bkd_data is compared with
-    // its checksum whenever the caller passes one.
-    if (sections.data_crc32c.has_value()) {
-        RETURN_IF_ERROR(check_data_crc32c(file, sections));
-    }
     // Published only once everything is valid, so a failed open leaves the
     // caller's unique_ptr untouched.
     *out = std::move(reader);
+    return Status::OK();
+}
+
+// Streams bkd_data through crc32c in bounded chunks of tracked memory.
+Status BkdReader::check_data_crc32c(uint32_t expected) const {
+    constexpr uint64_t kChunkBytes = 1U << 20;
+    DorisVector<uint8_t> chunk(static_cast<size_t>(std::min(sections_.data_length, kChunkBytes)));
+    uint32_t crc = 0;
+    for (uint64_t done = 0; done < sections_.data_length;) {
+        const auto length =
+                static_cast<size_t>(std::min(sections_.data_length - done, kChunkBytes));
+        RETURN_IF_ERROR(file_->read_into(sections_.data_offset + done, chunk.data(), length));
+        crc = crc32c_extend(crc, Slice(chunk.data(), length));
+        done += length;
+    }
+    if (crc != expected) {
+        return bkd_reader_corrupted("bkd_data does not match its crc32c");
+    }
     return Status::OK();
 }
 

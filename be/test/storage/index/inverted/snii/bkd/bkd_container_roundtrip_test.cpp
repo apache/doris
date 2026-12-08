@@ -157,8 +157,8 @@ public:
         return compound.finish();
     }
 
-    // Opens the sealed container and resolves the blob entry into the sections
-    // BkdReader::open consumes.
+    // Opens the sealed container and resolves the blob entry into the two
+    // extents BkdReader::open consumes.
     Status open(std::shared_ptr<DorisSniiFileReader>* file, BkdSections* sections) const {
         doris::io::FileReaderSPtr local;
         RETURN_IF_ERROR(doris::io::global_local_filesystem()->open_file(path_, &local));
@@ -175,7 +175,6 @@ public:
             if (blob.name == "bkd_data") {
                 sections->data_offset = blob.offset;
                 sections->data_length = blob.length;
-                sections->data_crc32c = blob.crc32c;
             } else if (blob.name == "bkd_index") {
                 sections->index_offset = blob.offset;
                 sections->index_length = blob.length;

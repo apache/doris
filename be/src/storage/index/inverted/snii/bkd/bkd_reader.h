@@ -72,6 +72,11 @@ public:
     static Status open(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end,
                        std::unique_ptr<BkdReader>* out);
 
+    // Reads all of bkd_data and compares it with `expected`, the container directory's crc32c,
+    // because a flipped leaf byte can still decode to wrong rows. A mismatch returns
+    // INVERTED_INDEX_FILE_CORRUPTED, and a failed read returns its own status.
+    Status check_data_crc32c(uint32_t expected) const;
+
     ~BkdReader() = default;
 
     BkdReader(const BkdReader&) = delete;
