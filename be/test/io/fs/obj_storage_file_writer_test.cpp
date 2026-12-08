@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -47,6 +48,7 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include "cloud/cloud_storage_engine.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "cpp/obj-storage/client/s3_obj_storage_client.h"
@@ -57,10 +59,14 @@
 #include "io/fs/local_file_system.h"
 #include "io/fs/obj_storage_file_buffer.h"
 #include "io/fs/obj_storage_file_system.h"
+#include "io/fs/packed_file_manager.h"
 #include "io/io_common.h"
+#include "load/memtable/memtable_flush_executor.h"
 #include "runtime/exec_env.h"
+#include "runtime/thread_context.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
+#include "storage/options.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
@@ -320,6 +326,225 @@ public:
         // Release the suite's S3 client before exit-time destruction of AWS logging globals.
         // The upload pool has stopped, so no upload can still use this filesystem.
         obj_fs.reset();
+        mock_client.reset();
+    }
+
+protected:
+    enum class ShutdownQueue { CLOSE, UPLOAD, FILE_SYSTEM };
+
+    struct ShutdownPools {
+        explicit ShutdownPools(ExecEnv* exec_env)
+                : env(exec_env),
+                  saved_upload_pool(std::move(env->_obj_storage_upload_thread_pool)),
+                  saved_close_pool(std::move(env->_non_block_close_thread_pool)),
+                  saved_filesystem_pool(std::move(env->_obj_storage_file_system_thread_pool)),
+                  saved_lazy_pool(std::move(env->_lazy_release_obj_pool)),
+                  saved_manager(env->_packed_file_manager) {
+            DORIS_CHECK(ThreadPoolBuilder("shutdown_upload")
+                                .set_min_threads(1)
+                                .set_max_threads(1)
+                                .build(&env->_obj_storage_upload_thread_pool)
+                                .ok());
+            DORIS_CHECK(ThreadPoolBuilder("shutdown_close")
+                                .set_min_threads(1)
+                                .set_max_threads(1)
+                                .build(&env->_non_block_close_thread_pool)
+                                .ok());
+            DORIS_CHECK(ThreadPoolBuilder("shutdown_filesystem")
+                                .set_min_threads(1)
+                                .set_max_threads(1)
+                                .build(&env->_obj_storage_file_system_thread_pool)
+                                .ok());
+            env->_packed_file_manager = &manager;
+        }
+
+        ~ShutdownPools() {
+            env->_obj_storage_file_system_thread_pool->wait();
+            env->_non_block_close_thread_pool->wait();
+            env->_obj_storage_upload_thread_pool->wait();
+            manager.release_resources();
+            env->_packed_file_manager = saved_manager;
+            env->_obj_storage_upload_thread_pool = std::move(saved_upload_pool);
+            env->_non_block_close_thread_pool = std::move(saved_close_pool);
+            env->_obj_storage_file_system_thread_pool = std::move(saved_filesystem_pool);
+            env->_lazy_release_obj_pool = std::move(saved_lazy_pool);
+        }
+
+        ExecEnv* env;
+        std::unique_ptr<ThreadPool> saved_upload_pool;
+        std::unique_ptr<ThreadPool> saved_close_pool;
+        std::unique_ptr<ThreadPool> saved_filesystem_pool;
+        std::unique_ptr<ThreadPool> saved_lazy_pool;
+        PackedFileManager* saved_manager;
+        PackedFileManager manager;
+    };
+
+    void check_shutdown_with_queued_writer(ShutdownQueue queue) {
+        // These shutdown tests have no disk cache; master initializes the cache
+        // builder even when the packed writer disables writing cache entries.
+        const bool file_cache_enabled = config::enable_file_cache;
+        config::enable_file_cache = false;
+        Defer restore_file_cache(
+                [file_cache_enabled] { config::enable_file_cache = file_cache_enabled; });
+        auto* env = ExecEnv::GetInstance();
+        mock_client = std::make_shared<MockS3Client>();
+        auto* sp = SyncPoint::get_instance();
+        std::promise<void> started;
+        std::promise<void> release;
+        auto released = release.get_future().share();
+        std::once_flag release_once;
+        auto unblock = [&] { std::call_once(release_once, [&] { release.set_value(); }); };
+        const std::string data(queue == ShutdownQueue::UPLOAD ? config::s3_write_buffer_size : 32,
+                               'q');
+        ShutdownPools pools(env);
+        auto& manager = pools.manager;
+        // Release the blocked worker before ShutdownPools drains/restores the
+        // environment, including when an assertion returns from this helper.
+        Defer unblock_on_exit {[&] {
+            unblock();
+            sp->clear_call_back("ExecEnv::_shutdown_object_storage:before_wait");
+        }};
+
+        manager._file_systems["shutdown"] = obj_fs;
+        auto& context = manager._current_packed_files["shutdown"];
+        ASSERT_TRUE(manager.create_new_packed_file_context("shutdown", context).ok());
+        auto* writer = context->writer.get();
+        auto* blocked_pool = env->obj_storage_upload_thread_pool();
+        if (queue == ShutdownQueue::CLOSE) {
+            blocked_pool = env->non_block_close_thread_pool();
+        } else if (queue == ShutdownQueue::FILE_SYSTEM) {
+            blocked_pool = env->obj_storage_file_system_thread_pool();
+        }
+        ASSERT_TRUE(blocked_pool
+                            ->submit_func([&] {
+                                SCOPED_INIT_THREAD_CONTEXT();
+                                started.set_value();
+                                released.wait();
+                            })
+                            .ok());
+        started.get_future().wait();
+
+        if (queue == ShutdownQueue::FILE_SYSTEM) {
+            ASSERT_TRUE(blocked_pool
+                                ->submit_func([&, writer] {
+                                    SCOPED_INIT_THREAD_CONTEXT();
+                                    EXPECT_TRUE(writer->append(Slice(data)).ok());
+                                    EXPECT_TRUE(writer->close(true).ok());
+                                })
+                                .ok());
+        } else {
+            ASSERT_TRUE(writer->append(Slice(data)).ok());
+            if (queue == ShutdownQueue::CLOSE) {
+                ASSERT_TRUE(writer->close(true).ok());
+            }
+        }
+        ASSERT_EQ(blocked_pool->get_queue_size(), 1);
+
+        // The single worker stays blocked until shutdown reaches its drain step.
+        // Thus the real writer callback is still queued when teardown begins.
+        sp->set_call_back("ExecEnv::_shutdown_object_storage:before_wait", [&](auto&& args) {
+            if (try_any_cast<ThreadPool*>(args[0]) == blocked_pool) {
+                EXPECT_EQ(blocked_pool->get_queue_size(), 1);
+                unblock();
+            }
+        });
+        env->_shutdown_object_storage();
+
+        EXPECT_EQ(env->_packed_file_manager, nullptr);
+        EXPECT_TRUE(manager._current_packed_files.empty());
+        EXPECT_TRUE(manager._file_systems.empty());
+        ASSERT_EQ(mock_client->contents().size(), 1);
+        EXPECT_EQ(mock_client->contents().at(1), data);
+        EXPECT_FALSE(blocked_pool->submit_func([] {}).ok());
+    }
+
+    void check_shutdown_with_global_flush(bool high_priority) {
+        auto* env = ExecEnv::GetInstance();
+        auto saved_engine = std::move(env->_storage_engine);
+        env->_storage_engine = std::make_unique<CloudStorageEngine>(EngineOptions {});
+        Defer restore_engine([&] { env->_storage_engine = std::move(saved_engine); });
+        auto& executor = env->_storage_engine->_memtable_flush_executor;
+        executor = std::make_unique<MemTableFlushExecutor>();
+        executor->init(1);
+        auto* flush_pool =
+                high_priority ? executor->high_prio_flush_pool() : executor->flush_pool();
+        // One running and one queued flush must both finish, including the async
+        // close/upload work they create, before any packed context is released.
+        ASSERT_TRUE(flush_pool->set_min_threads(1).ok());
+        ASSERT_TRUE(flush_pool->set_max_threads(1).ok());
+        ShutdownPools pools(env);
+        auto& manager = pools.manager;
+        manager._file_systems["shutdown"] = obj_fs;
+        mock_client = std::make_shared<MockS3Client>();
+        const std::string data(32, 'f');
+        PackedAppendContext info;
+        info.resource_id = "shutdown";
+        info.txn_id = 1;
+        info.write_file_cache = false;
+        std::promise<void> started;
+        std::promise<void> release;
+        auto released = release.get_future().share();
+        std::once_flag start_once;
+        std::once_flag release_once;
+        auto unblock = [&] { std::call_once(release_once, [&] { release.set_value(); }); };
+        auto* sp = SyncPoint::get_instance();
+        std::atomic<int> finished {0};
+        Defer cleanup([&] {
+            unblock();
+            flush_pool->wait();
+            sp->clear_call_back("PackedFileManager::append_small_file:before_append");
+            sp->clear_call_back("ExecEnv::_shutdown_object_storage:before_wait");
+        });
+        sp->set_call_back("PackedFileManager::append_small_file:before_append", [&](auto&&) {
+            std::call_once(start_once, [&] { started.set_value(); });
+            released.wait();
+        });
+        ASSERT_TRUE(flush_pool
+                            ->submit_func([&] {
+                                SCOPED_INIT_THREAD_CONTEXT();
+                                PackedSliceHandlePtr handle;
+                                ASSERT_TRUE(manager.append_small_file("first", Slice(data), info,
+                                                                      &handle)
+                                                    .ok());
+                                ++finished;
+                            })
+                            .ok());
+        started.get_future().wait();
+        ASSERT_TRUE(flush_pool
+                            ->submit_func([&] {
+                                SCOPED_INIT_THREAD_CONTEXT();
+                                PackedSliceHandlePtr handle;
+                                ASSERT_TRUE(manager.append_small_file("second", Slice(data), info,
+                                                                      &handle)
+                                                    .ok());
+                                ASSERT_TRUE(manager._current_packed_files.at("shutdown")
+                                                    ->writer->close(true)
+                                                    .ok());
+                                ++finished;
+                            })
+                            .ok());
+        sp->set_call_back("ExecEnv::_shutdown_object_storage:before_wait", [&](auto&& args) {
+            auto* pool = try_any_cast<ThreadPool*>(args[0]);
+            if (pool == flush_pool) {
+                EXPECT_EQ(flush_pool->get_queue_size(), 1);
+                unblock();
+            } else if (pool == env->obj_storage_file_system_thread_pool()) {
+                EXPECT_EQ(finished.load(), 2);
+                // Let the unfixed path fail its ordering assertion safely,
+                // rather than freeing the context still held by the worker.
+                unblock();
+                flush_pool->wait();
+            }
+        });
+        // Cloud stop leaves the global executor alive; this is the actual
+        // boundary immediately before ExecEnv drains object-storage producers.
+        env->_storage_engine->stop();
+        env->_shutdown_object_storage();
+        EXPECT_EQ(finished.load(), 2);
+        EXPECT_TRUE(manager._current_packed_files.empty());
+        ASSERT_EQ(mock_client->contents().size(), 1);
+        EXPECT_EQ(mock_client->contents().at(1), data + data);
+        EXPECT_FALSE(flush_pool->submit_func([] {}).ok());
     }
 };
 
@@ -333,6 +558,40 @@ DORIS_TEST_SUITE_CONFIG(S3FileWriterTest) {
 DORIS_TEST_CONFIG(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
     config::enable_file_cache = true;
     config::enable_file_cache_write_from_s3_file_writer = false;
+}
+
+TEST_F(S3FileWriterTest, ShutdownDrainsQueuedAsyncClose) {
+    check_shutdown_with_queued_writer(ShutdownQueue::CLOSE);
+}
+
+TEST_F(S3FileWriterTest, ShutdownDrainsQueuedUpload) {
+    check_shutdown_with_queued_writer(ShutdownQueue::UPLOAD);
+}
+
+TEST_F(S3FileWriterTest, ShutdownDrainsQueuedFileSystemUpload) {
+    check_shutdown_with_queued_writer(ShutdownQueue::FILE_SYSTEM);
+}
+
+DORIS_TEST_CONFIG(S3FileWriterTest, ShutdownDrainsGlobalFlushBeforePackedResources) {
+    config::packed_file_small_file_count_threshold = 0;
+    config::enable_adaptive_flush_threads = false;
+    config::flush_thread_num_per_store = 1;
+    config::high_priority_flush_thread_num_per_store = 1;
+}
+
+DORIS_TEST_CONFIG(S3FileWriterTest, ShutdownDrainsHighPriorityFlushBeforePackedResources) {
+    config::packed_file_small_file_count_threshold = 0;
+    config::enable_adaptive_flush_threads = false;
+    config::flush_thread_num_per_store = 1;
+    config::high_priority_flush_thread_num_per_store = 1;
+}
+
+TEST_F(S3FileWriterTest, ShutdownDrainsGlobalFlushBeforePackedResources) {
+    check_shutdown_with_global_flush(false);
+}
+
+TEST_F(S3FileWriterTest, ShutdownDrainsHighPriorityFlushBeforePackedResources) {
+    check_shutdown_with_global_flush(true);
 }
 
 TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {

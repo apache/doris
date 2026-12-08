@@ -72,6 +72,7 @@ namespace doris {
 class Block;
 struct DeleteFileDesc;
 class RuntimeState;
+class S3ClientScope;
 class ShardedKVCache;
 } // namespace doris
 
@@ -175,6 +176,8 @@ struct TableReadOptions {
     // Scanner-owned immutable semantics, shared across executable clones and physical splits.
     // Standalone callers may omit it; only readers opting into adaptive sharing request its key.
     std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr;
+    // Nested readers share their scan owner's clients across per-split lifetimes.
+    std::shared_ptr<S3ClientScope> s3_client_scope = nullptr;
 };
 
 struct SplitReadOptions {
@@ -396,6 +399,8 @@ public:
         _remaining_table_level_count = -1;
         _remaining_file_level_count = -1;
         _current_split_uses_metadata_count = false;
+        // close() is also the boundary between splits. Keep init-time filesystem
+        // properties and their scan-scoped clients for prepare_split() to reuse.
         return Status::OK();
     }
 

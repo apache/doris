@@ -42,6 +42,7 @@
 #include "io/file_factory.h"
 #include "runtime/runtime_state.h"
 #include "util/debug_points.h"
+#include "util/s3_client_registry.h"
 #include "util/slice.h"
 #include "util/string_util.h"
 #include "util/uid_util.h"
@@ -95,6 +96,11 @@ Status load_rewritable_delete_rows(RuntimeState* state, RuntimeProfile* profile,
     options.scan_params = &params;
     options.io_ctx = &delete_file_io_ctx.io_ctx;
     options.batch_size = 102400;
+    // One rewrite reads several old delete files before creating its output
+    // filesystem. Keep their client alive across these short-lived readers.
+    if (file_type == TFileType::FILE_S3) {
+        options.s3_client_scope = std::make_shared<S3ClientScope>();
+    }
 
     for (const auto& delete_file : delete_files) {
         if (is_iceberg_deletion_vector(delete_file)) {

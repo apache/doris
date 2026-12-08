@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,7 @@ namespace doris {
 class FileMetaCache;
 class RuntimeProfile;
 class RuntimeState;
+class S3ClientScope;
 
 struct IcebergDeleteFileIOContext {
     explicit IcebergDeleteFileIOContext(RuntimeState* state);
@@ -55,6 +57,7 @@ struct IcebergDeleteFileReaderOptions {
     // scanner-wide File Cache profile remains complete.
     io::FileCacheStatistics* deletion_vector_file_cache_stats = nullptr;
     size_t batch_size = 102400;
+    std::shared_ptr<S3ClientScope> s3_client_scope = nullptr;
 };
 
 class IcebergPositionDeleteVisitor {

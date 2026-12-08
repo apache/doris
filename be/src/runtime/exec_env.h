@@ -80,6 +80,7 @@ namespace kerberos {
 class KerberosTicketMgr;
 }
 
+class S3ClientRegistry;
 class QueryCache;
 class WorkloadSchedPolicyMgr;
 class BfdParser;
@@ -462,6 +463,9 @@ private:
                                const std::set<std::string>& broken_paths);
     void _destroy();
 
+    // Call after query/load/storage producers stop, while the storage engine is alive.
+    void _shutdown_object_storage();
+
     Status _check_deploy_mode();
 
     Status _create_internal_workload_group();
@@ -585,6 +589,7 @@ private:
     LookupConnectionCache* _lookup_connection_cache = nullptr;
     RowCache* _row_cache = nullptr;
     CacheManager* _cache_manager = nullptr;
+    std::shared_ptr<S3ClientRegistry> _s3_client_registry;
     IdManager* _id_manager = nullptr;
     ProcessProfile* _process_profile = nullptr;
     HeapProfiler* _heap_profiler = nullptr;

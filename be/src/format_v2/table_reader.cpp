@@ -60,6 +60,7 @@
 #include "storage/segment/condition_cache.h"
 #include "util/debug_points.h"
 #include "util/hash_util.hpp"
+#include "util/s3_client_registry.h"
 #include "util/string_util.h"
 
 namespace doris::format {
@@ -708,13 +709,19 @@ Status parse_deletion_vector(const char* buf, size_t buffer_size, DeleteFileDesc
 } // namespace
 
 std::shared_ptr<io::FileSystemProperties> create_system_properties(
-        const TFileScanRangeParams* scan_params) {
+        const TFileScanRangeParams* scan_params, std::shared_ptr<S3ClientScope> s3_client_scope) {
     auto system_properties = std::make_shared<io::FileSystemProperties>();
     if (scan_params == nullptr || !scan_params->__isset.file_type) {
         system_properties->system_type = TFileType::FILE_LOCAL;
         return system_properties;
     }
     system_properties->system_type = scan_params->file_type;
+    // This property holder spans all files of the TableReader, so sequential
+    // opens reuse their client even after the preceding file reader is closed.
+    if (system_properties->system_type == TFileType::FILE_S3) {
+        system_properties->s3_client_scope =
+                s3_client_scope ? std::move(s3_client_scope) : std::make_shared<S3ClientScope>();
+    }
     system_properties->properties = scan_params->properties;
     system_properties->hdfs_params = scan_params->hdfs_params;
     if (scan_params->__isset.broker_addresses) {
@@ -1086,7 +1093,7 @@ Status TableReader::init(TableReadOptions&& options) {
             }
         }
     }
-    _system_properties = create_system_properties(_scan_params);
+    _system_properties = create_system_properties(_scan_params, std::move(options.s3_client_scope));
     _mapper_options.mode = TableColumnMappingMode::BY_NAME;
     _conjuncts = std::move(options.conjuncts);
     _predicate_snapshot = options.predicate_snapshot != nullptr
@@ -1947,7 +1954,8 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
                     auto deletion_vector = std::make_shared<DeletionVector>();
 
                     DeletionVectorReader dv_reader(_runtime_state, _scanner_profile, *_scan_params,
-                                                   desc, _io_ctx.get());
+                                                   desc, _io_ctx.get(),
+                                                   _system_properties->s3_client_scope);
                     create_status = dv_reader.open();
                     if (!create_status.ok()) [[unlikely]] {
                         return nullptr;

@@ -42,6 +42,7 @@
 #include "format/table/iceberg_scan_semantics.h"
 #include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/parquet/parquet_reader.h"
+#include "io/file_factory.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
@@ -448,6 +449,8 @@ TEST(IcebergPositionDeleteSysTableV2ProfileTest, UsesDistinctProfileForNestedPos
     reader._scan_params = &params;
     reader._file_slot_descs = &file_slot_descs;
     reader._current_range = range_with_delete_file(delete_file);
+    // These profile-only tests bypass init(), which normally owns this state.
+    reader._system_properties = std::make_shared<io::FileSystemProperties>();
     ASSERT_TRUE(reader._init_split().ok());
 
     ASSERT_NE(reader._position_reader_profile, nullptr);
@@ -474,6 +477,7 @@ TEST(IcebergPositionDeleteSysTableV2ProfileTest, ReusesChildCountersAcrossSplits
         reader._parquet_profile_cache = &outer_cache;
         reader._scan_params = &params;
         reader._file_slot_descs = &file_slot_descs;
+        reader._system_properties = std::make_shared<io::FileSystemProperties>();
         for (int split = 0; split < 2; ++split) {
             reader._current_range = range_with_delete_file(delete_file);
             ASSERT_TRUE(reader._init_split().ok());
