@@ -22,6 +22,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 from urllib import request
@@ -93,8 +94,10 @@ def copy_tree(source, dest, skip=()):
 
 def copy_package(source, dest, kind):
     # Each case gets private configuration, logs, PID files and storage.
-    copy_tree(source, dest, ("doris-meta", "storage", "wal", "log", "minidump"))
-    (dest / "bin" / f"{kind}.pid").unlink(missing_ok=True)
+    copy_tree(source, dest, ("conf", "bin", "doris-meta", "storage", "wal", "log", "minidump"))
+    # Config and PID files must remain private even when the input package uses symlinks.
+    shutil.copytree(source / "conf", dest / "conf")
+    shutil.copytree(source / "bin", dest / "bin", ignore=shutil.ignore_patterns("*.pid"))
     (dest / "log").mkdir()
 
 
@@ -103,6 +106,14 @@ def set_config(path, settings):
     lines = [line for line in path.read_text().splitlines() if not managed.match(line)]
     lines.extend(f"{key} = {value}" for key, value in settings.items())
     path.write_text("\n".join(lines) + "\n")
+
+
+def set_process_paths(root, kind):
+    # Package start/stop scripts evaluate uppercase settings in the shell.
+    if not re.fullmatch(r"[A-Za-z0-9_./+-]+", str(root.resolve())):
+        raise ValueError(f"Runtime path contains characters unsupported by the startup scripts: {root}")
+    set_config(root / kind / "conf" / f"{kind}.conf", {
+        "PID_DIR": root / kind / "bin", "LOG_DIR": root / kind / "log"})
 
 
 def get_config(path, key):
@@ -128,11 +139,13 @@ class Cluster:
         self.fe_conf = root / "fe/conf/fe.conf"
         self.be_conf = root / "be/conf/be.conf"
 
-    def helper(self, command, *args):
+    def helper(self, command, *args, timeout=200):
         run(self.args.helper, command, "--repo", self.args.old_repo, "--output-root", self.root,
-            *args, timeout=200)
+            *args, timeout=timeout)
 
     def configure_paths(self):
+        for kind in ("fe", "be"):
+            set_process_paths(self.root, kind)
         set_config(self.fe_conf, {"meta_dir": self.root / "fe/doris-meta"})
         set_config(self.be_conf, {
             "storage_root_path": self.root / "be/storage",
@@ -143,7 +156,20 @@ class Cluster:
             path.mkdir(exist_ok=True)
 
     def start(self):
-        self.helper("start", "--backend-host", self.args.host, "--timeout", "100")
+        # The helper separately waits for FE, BE HTTP and backend registration.
+        self.helper("start", "--backend-host", self.args.host, "--timeout", str(self.args.start_timeout),
+                    timeout=3 * self.args.start_timeout + 60)
+        wait_for("BE disk report", self.backend_disks_reported)
+
+    def backend_disks_reported(self):
+        rows = self.sql("SHOW BACKENDS", headers=True).splitlines()
+        headers = rows[0].split("\t") if rows else []
+        for row in rows[1:]:
+            backend = dict(zip(headers, row.split("\t")))
+            capacity = backend.get("TotalCapacity", "").split()
+            if backend.get("Alive") == "true" and capacity and float(capacity[0]) > 0:
+                return True
+        return False
 
     def stop(self):
         self.helper("stop")
@@ -165,9 +191,9 @@ class Cluster:
     def debug(self, point):
         self.be_http(f"/api/debug_point/add/{point}", "POST")
 
-    def rows(self):
-        data = self.sql(f"""SELECT k, v IS NULL, CAST(v AS STRING), CAST(v['hot'] AS INT),
-                             CAST(v['deep']['old'] AS STRING), CAST(v['deep']['rare'] AS STRING),
+    def rows(self, column="v"):
+        data = self.sql(f"""SELECT k, {column} IS NULL, CAST({column} AS STRING), CAST({column}['hot'] AS INT),
+                             CAST({column}['deep']['old'] AS STRING), CAST({column}['deep']['rare'] AS STRING),
                              tail FROM {DB}.{TABLE} ORDER BY k""")
         result = []
         for line in data.splitlines():
@@ -202,9 +228,16 @@ class Cluster:
         return dict(zip(result[0].split("\t"), result[1].split("\t")))["TabletId"]
 
 
-def create_table(cluster):
+def create_table(cluster, layout):
+    variant_properties = {
+        "sparse": '"variant_max_subcolumns_count"="1"',
+        "bucket-sparse": ('"variant_max_subcolumns_count"="1", '
+                          '"variant_sparse_hash_shard_count"="3"'),
+        "doc": ('"variant_enable_doc_mode"="true", "variant_doc_hash_shard_count"="3", '
+                '"variant_doc_materialization_min_rows"="1000"'),
+    }[layout]
     cluster.sql(f"""CREATE TABLE {DB}.{TABLE} (
-      k INT NOT NULL, v VARIANT<PROPERTIES("variant_max_subcolumns_count"="1")>,
+      k INT NOT NULL, v VARIANT<PROPERTIES({variant_properties})>,
       tail BIGINT NOT NULL
     ) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
     PROPERTIES("replication_num"="1", "disable_auto_compaction"="true",
@@ -221,15 +254,22 @@ def seed(args):
     cluster.helper("configure-ports", "--priority-networks", f"{args.host}/32",
                    "--no-regression-conf")
     cluster.configure_paths()
-    expected = {}
+    if args.source_release == "4.1":
+        set_config(cluster.fe_conf, {"enable_variant_v2": "false"})
+    expected = {"source_release": args.source_release, "layout": args.layout}
     try:
         cluster.start()
         print(cluster.sql("SHOW BACKENDS", headers=True), flush=True)
         cluster.sql(f"CREATE DATABASE {DB}")
-        create_table(cluster)
+        create_table(cluster, args.layout)
         cluster.sql(f"SET group_commit=off_mode; INSERT INTO {DB}.{TABLE} VALUES {OLD_ROWS}")
         expected["committed"] = cluster.rows()
         assert [row[0] for row in expected["committed"]] == [1, 2, 3], expected
+        for record, key, original in zip(expected["committed"][:2], (1, 2), ("c1", "c2")):
+            assert record[:2] == [key, 0] and record[3:] == [str(key), original, "NULL", 1000 + key], record
+            value = json.loads(record[2])
+            assert value["hot"] == key and value["deep"] == {"old": original}, record
+        assert expected["committed"][2] == [3, 1, "NULL", "NULL", "NULL", "NULL", 1003]
         expected["tablet"] = cluster.tablet()
         assert cluster.running_be_digest() == digest(old_output / "be/lib/doris_be")
         cluster.debug(LOAD_ERROR)
@@ -240,10 +280,10 @@ def seed(args):
             expected["empty_string_root"] = True
         print(cluster.sql(f"""SET group_commit=async_mode;
                             INSERT INTO {DB}.{TABLE} VALUES {pending_rows}"""), flush=True)
-        wait_for("4.0 WAL file", cluster.pending_wals)
-        wait_for("4.0 replay parked by the debug point",
+        wait_for(f"{args.source_release} WAL file", cluster.pending_wals)
+        wait_for(f"{args.source_release} replay parked by the debug point",
                  lambda: cluster.matching_log_lines(REPLAY_STOP))
-        assert cluster.rows() == expected["committed"], "Pending WAL became visible on 4.0"
+        assert cluster.rows() == expected["committed"], "Pending WAL became visible on the source cluster"
     finally:
         cluster.stop()
     expected["wals"] = snapshot_files(root, cluster.pending_wals())
@@ -252,7 +292,8 @@ def seed(args):
     assert expected["wals"] and expected["segments"], expected
     expected["old_be_sha256"] = digest(root / "be/lib/doris_be")
     (args.state / "seed.json").write_text(json.dumps(expected, indent=2) + "\n")
-    print(f"SEED_OK WAL={len(expected['wals'])} committed_segments={len(expected['segments'])} "
+    print(f"SEED_OK writer=V1 release={args.source_release} layout={args.layout} "
+          f"WAL={len(expected['wals'])} committed_segments={len(expected['segments'])} "
           f"tablet={expected['tablet']} old_be_sha256={expected['old_be_sha256']}", flush=True)
 
 
@@ -307,6 +348,29 @@ def compact(cluster, tablet):
 def check(args):
     expected = json.loads((args.state / "seed.json").read_text())
     cluster = prepare_upgrade(args, expected)
+    retained_wals = expected["wals"]
+    if args.action in ("bad-checksum", "short-checksum", "short-payload"):
+        # Only change the private copy of the verified seed.
+        pending = cluster.pending_wals()
+        assert len(pending) == 1 and pending[0].resolve().is_relative_to(cluster.root.resolve()), pending
+        with pending[0].open("r+b") as wal:
+            if args.action == "bad-checksum":
+                wal.seek(-1, 2)
+                checksum_byte = wal.read(1)[0]
+                wal.seek(-1, 2)
+                wal.write(bytes([checksum_byte ^ 1]))
+            else:
+                # With one record we know exactly which rows can become visible at either boundary.
+                assert wal.read(4) == b"WAL1"
+                wal.seek(4, 1)  # version
+                column_ids_length = int.from_bytes(wal.read(8), "little")
+                wal.seek(column_ids_length, 1)
+                payload_length = int.from_bytes(wal.read(8), "little")
+                end = wal.tell() + payload_length + 4
+                assert end == pending[0].stat().st_size and payload_length > 0
+                wal.truncate(end - (1 if args.action == "short-checksum" else 5))
+        retained_wals = snapshot_files(cluster.root, pending)
+        assert retained_wals != expected["wals"]
     try:
         cluster.start()
         print(cluster.sql("SHOW BACKENDS", headers=True), flush=True)
@@ -315,10 +379,11 @@ def check(args):
         assert upgraded_digest != expected["old_be_sha256"]
         assert cluster.tablet() == expected["tablet"]
         print(f"UPGRADED_BE case={args.case} sha256={upgraded_digest}", flush=True)
-        if args.action == "red":
-            failures = wait_for("legacy WAL rejected by Block::deserialize",
-                                lambda: cluster.matching_log_lines(args.red_error))
-            assert snapshot_files(cluster.root, cluster.pending_wals()) == expected["wals"]
+        if args.action in ("red", "bad-checksum"):
+            error = "checksum failed for wal=" if args.action == "bad-checksum" else args.red_error
+            failures = wait_for("pending WAL rejected during replay",
+                                lambda: cluster.matching_log_lines(error))
+            assert snapshot_files(cluster.root, cluster.pending_wals()) == retained_wals
             committed = expect_rows(cluster, expected["committed"])
             print(f"RED_REPLAY_REJECTED case={args.case} committed_rows={len(committed)} "
                   f"pending_wal_retained=true: {failures[0]}", flush=True)
@@ -327,22 +392,39 @@ def check(args):
         expected_replayed = expected["committed"] + PENDING_V2_ROWS
         if expected.get("empty_string_root"):
             expected_replayed.append(EMPTY_STRING_V2_ROW)
+        if args.action == "short-payload":
+            expected_replayed = expected["committed"]
         wait_for("pending WAL rows to become visible",
                  lambda: len(cluster.rows()) >= len(expected_replayed))
-        replayed = expect_rows(cluster, expected_replayed)
         wal_names = {Path(path).name for path in expected["wals"]}
         wait_for("successfully replayed WAL to be removed",
                  lambda: not any(path.name in wal_names
                                  for path in (cluster.root / "be/wal").rglob("*")))
+        replayed = expect_rows(cluster, expected_replayed)
         old_segments = (cluster.root / path for path in expected["segments"])
         assert snapshot_files(cluster.root, old_segments) == expected["segments"]
         replayed_keys = [row[0] for row in replayed[len(expected["committed"]):]]
         print(f"REPLAY_OK case={args.case} rows={len(replayed)} "
               f"replayed_keys={replayed_keys} pending_wal_removed=true", flush=True)
+        if args.action in ("short-checksum", "short-payload"):
+            prefix = ("replay wal block without complete checksum" if args.action == "short-checksum"
+                      else "ignore incomplete wal tail")
+            wait_for("tail handling for the seeded WAL",
+                     lambda: cluster.matching_log_lines(f"{prefix}, path={pending[0]}"))
+            print(f"TAIL_OK boundary={args.action} visible_rows={len(replayed)}", flush=True)
+            return
         cluster.sql(f"SET group_commit=off_mode; INSERT INTO {DB}.{TABLE} VALUES {NEW_ROWS}")
         before = expect_rows(cluster, expected_replayed + NEW_V2_ROWS)
         compact(cluster, expected["tablet"])
         after = expect_rows(cluster, before)
+        if expected.get("source_release") == "4.1":
+            cluster.sql(f"ALTER TABLE {DB}.{TABLE} RENAME COLUMN v payload")
+            assert cluster.rows("payload") == after
+            cluster.stop()
+            cluster.start()
+            assert cluster.tablet() == expected["tablet"]
+            assert cluster.rows("payload") == after
+            print(f"RENAMED_RESTART_OK case={args.case} rows={len(after)}", flush=True)
         rows_digest = hashlib.sha256(json.dumps(after, separators=(",", ":")).encode()).hexdigest()
         print(f"GREEN_OK case={args.case} rows_before={len(before)} rows_after={len(after)} "
               f"rows_sha256={rows_digest}", flush=True)
@@ -351,14 +433,21 @@ def check(args):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("Run without Python optimization to enable the acceptance checks")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--old-repo", type=Path, required=True, help="Checkout with 4.0 FE/BE output")
+    parser.add_argument("--old-repo", type=Path, required=True, help="Checkout with source FE/BE output")
+    parser.add_argument("--source-release", choices=("4.0", "4.1"), default="4.0",
+                        help="Source FE/BE release used for seed")
+    parser.add_argument("--layout", choices=("sparse", "bucket-sparse", "doc"), default="sparse",
+                        help="Source Variant layout used for seed")
     parser.add_argument("--state", type=Path, required=True, help="Private directory for snapshots")
     parser.add_argument("--helper", type=Path, required=True)
+    parser.add_argument("--start-timeout", type=int, default=100, help="Seconds per cluster readiness check")
     parser.add_argument("--host", required=True, help="Local address used for BE registration")
-    parser.add_argument("action", choices=("seed", "red", "green"))
+    parser.add_argument("action", choices=("seed", "red", "bad-checksum", "short-checksum", "short-payload", "green"))
     parser.add_argument("--case", help="Unique name for the isolated upgrade run")
-    parser.add_argument("--be-package", type=Path, help="BE package replacing the 4.0 BE")
+    parser.add_argument("--be-package", type=Path, help="BE package replacing the source BE")
     parser.add_argument("--fe-package", type=Path, help="FE package for a full upgrade")
     parser.add_argument("--enable-variant-v2", action="store_true",
                         help="Enable V2 execution when upgrading to a release branch")
@@ -367,15 +456,19 @@ def main():
     parser.add_argument("--red-error", default="Unsupported VARIANT block format",
                         help="Expected replay error from the unmodified BE")
     args = parser.parse_args()
+    if args.start_timeout <= 0:
+        parser.error("--start-timeout must be positive")
     args.state = args.state.resolve()
     args.old_repo = args.old_repo.resolve()
     if args.action == "seed":
+        if args.source_release == "4.0" and args.layout != "sparse":
+            parser.error("bucket-sparse and doc seed layouts require --source-release 4.1")
         seed(args)
     else:
         if args.empty_string_root:
             parser.error("--empty-string-root applies to seed")
         if not args.case or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.case) or not args.be_package:
-            parser.error("red and green require a simple --case name and --be-package")
+            parser.error("replay cases require a simple --case name and --be-package")
         args.be_package = args.be_package.resolve()
         if args.fe_package:
             args.fe_package = args.fe_package.resolve()
