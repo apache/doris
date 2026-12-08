@@ -117,6 +117,8 @@ public class PluginDrivenExternalViewNamespaceTest extends TestWithFeService {
                 id, name, name, catalog, database));
         Mockito.doNothing().when(table).makeSureInitialized();
         Mockito.doReturn(false).when(table).isView();
+        Mockito.doReturn(LogicalFileScan.SelectedPartitions.NOT_PRUNED)
+                .when(table).initSelectedPartitions(Mockito.any());
         Mockito.doReturn(SCHEMA).when(table).getFullSchema();
         Mockito.doReturn(SCHEMA).when(table).getFullSchema(Mockito.any());
         Mockito.doReturn(SCHEMA).when(table).getBaseSchema();
