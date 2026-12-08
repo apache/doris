@@ -271,6 +271,29 @@ class Fixture:
                             pass
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Private RPC fixture could not register its backend")
+                        # ADD may commit before the CLI times out. Repeating ADD then reports an existing
+                        # backend, so only a matching host and heartbeat endpoint proves this attempt succeeded.
+                        probe = command[:-1] + ["--batch", "--raw", "--execute=SHOW BACKENDS"]
+                        try:
+                            registered = subprocess.run(probe, env=engine_environment(), timeout=10,
+                                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            output.write(registered.stdout or "")
+                            rows = (registered.stdout or "").splitlines()
+                            if registered.returncode == 0 and rows:
+                                headers = rows[0].split("\t")
+                                if "Host" in headers and "HeartbeatPort" in headers:
+                                    host = headers.index("Host")
+                                    port = headers.index("HeartbeatPort")
+                                    matches = [row.split("\t") for row in rows[1:]]
+                                    if any(len(row) > max(host, port) and row[host] == "127.0.0.1"
+                                           and row[port] == str(backend["heartbeat_service_port"])
+                                           for row in matches):
+                                        break
+                        except subprocess.TimeoutExpired:
+                            # A status probe has the same ambiguous availability as the first request.
+                            pass
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Private RPC fixture could not register its backend")
                         time.sleep(0.5)
 
     def verify_tls(self):

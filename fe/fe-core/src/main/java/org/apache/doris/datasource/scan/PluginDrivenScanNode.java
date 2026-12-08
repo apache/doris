@@ -2701,8 +2701,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
         // Delegate format-specific Thrift construction to the connector SPI
         scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
-        if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())) {
-            // Shared protection fences late encrypted files without changing a range's physical reader.
+        if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())
+                && !FileScanEncryption.isProtectedFormat(params.getFormatType())) {
+            // Lazy producers may encounter both protected formats after initial publication. Keep the
+            // shared marker stable once protected; each range still chooses its own physical reader.
             params.setFormatType(rangeDesc.getFormatType());
         }
         if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET

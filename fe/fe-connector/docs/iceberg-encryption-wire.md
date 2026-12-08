@@ -46,16 +46,18 @@ Never put them in durable plan dumps, persistent caches or audit records.
 
 `TBackendInfo` optional boolean field **12**, `supports_native_file_encryption`,
 reports whether the BE has the native reader and protected private RPC support.
-Optional heartbeat field **13**, `native_file_encryption_version`, advertises
+Optional heartbeat field **14**, `native_file_encryption_version`, advertises
 the expanded reader version. FE requires version 2 and the existing boolean
 within a fresh runtime heartbeat, with no image-persisted proof. Boolean-only
 or downgraded heartbeats revoke authorization. FE, BE and connector plugins
 are deployed together; no caller capability is added to `TFetchSplitBatchRequest`.
 
-Keyed Parquet ranges and shared scan parameters use `FORMAT_PARQUET_PME = 22`.
+Keyed Parquet ranges use `FORMAT_PARQUET_PME = 22`.
 Plaintext ORC data with encrypted deletes uses `FORMAT_ORC_ENCRYPTED_DELETES = 23`;
 a direct encrypted ORC data descriptor is rejected. Both markers exclude COUNT shortcuts. Native
 readers validate both marker and descriptor before I/O or COUNT shortcuts.
+Shared scan parameters retain their first protected marker after publication;
+each range keeps its physical format for mixed Parquet/ORC reader dispatch.
 Plaintext wire values and absent descriptors retain their existing behavior.
 
 The pipeline task builder validates assigned file parameters and ranges before

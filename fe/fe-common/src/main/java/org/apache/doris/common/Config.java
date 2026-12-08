@@ -2329,6 +2329,13 @@ public class Config extends ConfigBase {
     @ConfField(minValue = "1", description = "Maximum queued tasks per query in each external scan scheduler")
     public static int external_scan_task_queue_capacity = 128;
 
+    // Framed and unframed deployments have different transport ceilings; keep planner admission
+    // configurable while leaving envelope headroom below the signed Thrift message-size boundary.
+    @ConfField(minValue = "1", maxValue = "2147418111", mutable = true, masterOnly = false,
+            description = "Maximum binary bytes in one external scan range. The transport message limit must "
+                    + "also allow this payload and its RPC envelope. Batch and queue targets are independent.")
+    public static long external_scan_max_single_range_bytes = (100L << 20) - (64L << 10);
+
     /**
      * Max cache num of external catalog's file
      * Decrease this value if FE's memory is small

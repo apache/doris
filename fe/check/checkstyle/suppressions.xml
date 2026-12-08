@@ -35,6 +35,8 @@ under the License.
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisMetadataRows\.java" checks="ImportControl"/>
     <!-- Bounded partition scans require the package-private StaticTableScan and live manifest entries. -->
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisPartitionsTable\.java" checks="ImportControl"/>
+    <!-- Streaming manifest rows require the package-private metadata-table constructor and StaticTableScan. -->
+    <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisManifestsTable\.java" checks="ImportControl"/>
     <!-- Excludes test files from having Javadocs for classes and methods -->
     <suppress files="[\\/]jmockit[\\/]" checks=".*" />
     <suppress files="[\\/]test[\\/]" checks="MissingJavadocMethod" />

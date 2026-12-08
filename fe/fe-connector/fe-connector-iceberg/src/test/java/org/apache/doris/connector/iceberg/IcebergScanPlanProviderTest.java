@@ -302,6 +302,106 @@ public class IcebergScanPlanProviderTest {
             Types.NestedField.required(2, "p", Types.IntegerType.get()));
 
     @Test
+    public void oneEagerEncryptedFileFitsTheRetainedKeyBudget() {
+        exerciseEagerKeyBudget(1);
+    }
+
+    @Test
+    public void eagerKeyBudgetAccumulatesAcrossDistinctFiles() {
+        exerciseEagerKeyBudget(8);
+    }
+
+    @Test
+    public void oneNativePositionDeleteFileFitsTheRetainedKeyBudget() {
+        exerciseNativePositionDeleteKeyBudget(1);
+    }
+
+    @Test
+    public void nativePositionDeleteKeyBudgetAccumulatesAcrossDistinctFiles() {
+        exerciseNativePositionDeleteKeyBudget(8);
+    }
+
+    private void exerciseNativePositionDeleteKeyBudget(int files) {
+        String name = "native_key_budget_" + files;
+        Table table = createTable(name, SCHEMA, PartitionSpec.unpartitioned());
+        table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://bucket/data.parquet")
+                .withFileSizeInBytes(128).withRecordCount(8).withFormat("parquet").build()).commit();
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 7);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        org.apache.iceberg.RowDelta delta = table.newRowDelta();
+        for (int index = 0; index < files; index++) {
+            delta.addDeletes(org.apache.iceberg.FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                    .withPath("s3://bucket/delete-" + index + ".parquet").withFileSizeInBytes(96L << 20)
+                    .withRecordCount(1).withFormat(org.apache.iceberg.FileFormat.PARQUET)
+                    .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build());
+        }
+        delta.commit();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext()) {
+                @Override
+                IcebergEncryptionPlanBudget newEncryptionPlanBudget(boolean encryptedFiles) {
+                    return new IcebergEncryptionPlanBudget(1024, encryptedFiles);
+                }
+            };
+            ConnectorScanRequest request = ConnectorScanRequest.builder(IcebergTableHandle.forSystemTable(
+                    "db1", name, "position_deletes", -1L, null, -1L), List.of()).build();
+            if (files == 1) {
+                Assertions.assertTrue(provider.planScan(null, request).size() > 1,
+                        "Slices of one parent retain one shared key carrier");
+            } else {
+                IllegalArgumentException failure = Assertions.assertThrows(
+                        IllegalArgumentException.class, () -> provider.planScan(null, request));
+                Assertions.assertTrue(failure.getMessage().contains("ENCRYPTION_PLAN_TOO_LARGE"));
+            }
+        }
+    }
+
+    private void exerciseEagerKeyBudget(int files) {
+        Table table = createTable("eager_key_budget_" + files, SCHEMA, PartitionSpec.unpartitioned());
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 7);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        org.apache.iceberg.AppendFiles append = table.newAppend();
+        for (int index = 0; index < files; index++) {
+            append.appendFile(DataFiles.builder(table.spec()).withPath("s3://bucket/key-" + index + ".parquet")
+                    .withFileSizeInBytes(96L << 20).withRecordCount(1).withFormat("parquet")
+                    .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build());
+        }
+        append.commit();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext()) {
+                @Override
+                IcebergEncryptionPlanBudget newEncryptionPlanBudget(boolean encryptedFiles) {
+                    return new IcebergEncryptionPlanBudget(1024, encryptedFiles);
+                }
+            };
+            ConnectorScanRequest request = ConnectorScanRequest.builder(
+                    new IcebergTableHandle("db1", "eager_key_budget_" + files), List.of()).build();
+            if (files == 1) {
+                Assertions.assertTrue(provider.planScan(null, request).size() > 1,
+                        "Slices of one parent retain one shared key carrier");
+            } else {
+                IllegalArgumentException failure = Assertions.assertThrows(
+                        IllegalArgumentException.class, () -> provider.planScan(null, request));
+                Assertions.assertTrue(failure.getMessage().contains("ENCRYPTION_PLAN_TOO_LARGE"));
+            }
+        }
+    }
+
+    @Test
     public void encryptedFileMetadataReachesEverySplitWithoutAffectingPlainFiles() {
         Table table = createTable("file_keys", SCHEMA, PartitionSpec.unpartitioned());
         // StandardKeyMetadata v1: a 16-byte key, a one-byte AAD, and no file length.

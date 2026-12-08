@@ -16,21 +16,26 @@
 #include "format_v2/parquet/parquet_file_context.h"
 
 #include <fmt/format.h>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "common/check.h"
 #include "common/config.h"
+#include "format/format_common.h"
 #include "format_v2/parquet/parquet_crypto.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/parquet_statistics.h"
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
+#include "gen_cpp/PlanNodes_types.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/file_factory.h"
 #include "io/fs/buffered_reader.h"
@@ -345,12 +350,122 @@ bool ParquetFileContext::can_refine_physical_splits() const {
            typeid_cast<io::InMemoryFileReader*>(native_file.get()) == nullptr;
 }
 
+namespace {
+
+// One fixed scan-cache slot bounds both metadata and index overhead. A scan with many files
+// must not leave one unbounded outer-cache entry per authenticated footer.
+class AuthenticatedFooterCache {
+public:
+    static constexpr size_t MAX_BYTES = 64ULL << 20;
+    static constexpr size_t MAX_ENTRIES = 8;
+    struct Entry {
+        std::string identity;
+        std::shared_ptr<const ParquetSharedFileContext> context;
+        size_t bytes;
+    };
+
+    std::shared_ptr<const ParquetSharedFileContext> get(const std::string& identity) {
+        std::lock_guard<std::mutex> lock(_mutex);
+        auto found = _entries.find(identity);
+        // For example, a different column DEK must take the cold authentication path.
+        if (found == _entries.end()) {
+            return nullptr;
+        }
+        _lru.splice(_lru.begin(), _lru, found->second);
+        return found->second->context;
+    }
+
+    std::shared_ptr<const ParquetSharedFileContext> put(
+            std::shared_ptr<const ParquetSharedFileContext> context, size_t bytes) {
+        // An oversized footer remains owned by its active reader, never by this retained cache.
+        if (bytes > MAX_BYTES) {
+            return context;
+        }
+        std::lock_guard<std::mutex> lock(_mutex);
+        auto found = _entries.find(context->file_identity);
+        // Concurrent cold readers authenticate outside the mutex; keep one successful result.
+        if (found != _entries.end()) {
+            _lru.splice(_lru.begin(), _lru, found->second);
+            return found->second->context;
+        }
+        // Both bounds include empty/small files, whose index overhead alone can accumulate.
+        while (_entries.size() >= MAX_ENTRIES || bytes > MAX_BYTES - _bytes) {
+            _bytes -= _lru.back().bytes;
+            _entries.erase(_lru.back().identity);
+            _lru.pop_back();
+        }
+        _lru.push_front({context->file_identity, context, bytes});
+        try {
+            _entries.emplace(context->file_identity, _lru.begin());
+        } catch (...) {
+            // Index allocation can fail after the list insertion; no orphan may evade the caps.
+            _lru.pop_front();
+            throw;
+        }
+        _bytes += bytes;
+        return context;
+    }
+
+private:
+    std::mutex _mutex;
+    std::list<Entry> _lru;
+    std::unordered_map<std::string, std::list<Entry>::iterator> _entries;
+    size_t _bytes = 0;
+};
+
+Status encryption_cache_fingerprint(const TFileEncryptionInfo& info, std::string* fingerprint) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(),
+                                                                   EVP_MD_CTX_free);
+    auto number = [&](uint64_t value) {
+        return EVP_DigestUpdate(digest.get(), &value, sizeof(value)) == 1;
+    };
+    auto bytes = [&](std::string_view value) {
+        return number(value.size()) &&
+               EVP_DigestUpdate(digest.get(), value.data(), value.size()) == 1;
+    };
+    // Stream the descriptor in place: concatenating a wide column-key map would create another
+    // unwiped copy of all DEKs. Presence and length framing distinguish absent/empty fields.
+    if (digest == nullptr || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1 ||
+        !number(info.__isset.version) || !number(info.__isset.key) ||
+        !number(info.__isset.aad_prefix) || !number(info.__isset.column_keys) ||
+        !number(info.version) || !bytes(info.key) || !bytes(info.aad_prefix) ||
+        !number(info.column_keys.size())) {
+        return Status::InternalError("File encryption [CACHE_IDENTITY_FAILED]");
+    }
+    for (const auto& [ordinal, key] : info.column_keys) {
+        if (!number(ordinal) || !bytes(key)) {
+            return Status::InternalError("File encryption [CACHE_IDENTITY_FAILED]");
+        }
+    }
+    unsigned char result[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (EVP_DigestFinal_ex(digest.get(), result, &length) != 1) {
+        return Status::InternalError("File encryption [CACHE_IDENTITY_FAILED]");
+    }
+    fingerprint->assign(reinterpret_cast<const char*>(result), length);
+    return Status::OK();
+}
+
+size_t authenticated_footer_charge(const ParquetSharedFileContext& context,
+                                   const TFileEncryptionInfo& info) {
+    // Serialized metadata estimates the parsed tree. Charge all three identity copies (context,
+    // LRU and index) plus key/map overhead; the entry cap also bounds small-object bookkeeping.
+    size_t bytes = context.metadata->get_mem_size() + 1024 + context.file_identity.size() * 3 +
+                   info.key.size() + info.aad_prefix.size();
+    for (const auto& [ordinal, key] : info.column_keys) {
+        bytes += 128 + key.size();
+    }
+    return bytes;
+}
+
+} // namespace
+
 Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOContext* io_ctx,
                                 bool enable_page_cache, const io::FileDescription& file_description,
                                 bool enable_mapping_timestamp_tz, bool preserve_binary_uuid,
                                 const TFileEncryptionInfo* encryption_info,
                                 std::shared_ptr<const FileContext> file_context,
-                                bool spatial_annotations_as_bytes) {
+                                bool spatial_annotations_as_bytes, ShardedKVCache* scan_cache) {
     DORIS_CHECK(input_file_reader != nullptr);
     contains_variant = false;
     if (detail::should_stage_small_http_file(input_file_reader->path().native(),
@@ -369,11 +484,10 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
     // identical HDFS paths from different nameservices, while an unknown mutable version bypasses
     // both caches rather than reusing an overwritten file of the same size.
     auto* meta_cache = ExecEnv::GetInstance()->file_meta_cache();
-    // A key from another scan must never authorize a decrypted footer-cache hit. Bypass both
-    // plaintext metadata/page caches until encrypted cache identities have their own contract.
-    auto meta_cache_key = encryption_info == nullptr
-                                  ? build_page_cache_file_key(*native_file, file_description)
-                                  : std::string();
+    const auto physical_cache_key = build_page_cache_file_key(*native_file, file_description);
+    // Process caches remain plaintext-only. Authenticated reuse belongs to the scan and also
+    // identifies its resolved DEKs, so one query's key can never authorize another query.
+    auto meta_cache_key = encryption_info == nullptr ? physical_cache_key : std::string();
     const bool has_stable_meta_cache_identity = !meta_cache_key.empty();
     if (has_stable_meta_cache_identity) {
         // The discriminator prevents a v1 metadata value from being cast as the v2-owned type;
@@ -391,17 +505,25 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
                                                ? file_description.file_size
                                                : cast_set<int64_t>(native_file->size());
     const auto identity_path = native_file->path().native();
-    const std::string file_identity = fmt::format(
+    std::string file_identity = fmt::format(
             "fs[{}]={}::path[{}]={}::mtime={}::size={}::immutable={}::timestamp_tz={"
             "}::preserve_uuid={}::spatial_as_bytes={}",
             file_description.fs_name.size(), file_description.fs_name, identity_path.size(),
             identity_path, identity_mtime, identity_file_size, file_description.is_immutable,
             enable_mapping_timestamp_tz, preserve_binary_uuid, spatial_annotations_as_bytes);
+    file_identity.append("::physical=").append(physical_cache_key);
+    if (encryption_info != nullptr) {
+        std::string fingerprint;
+        RETURN_IF_ERROR(encryption_cache_fingerprint(*encryption_info, &fingerprint));
+        file_identity.append("::encrypted=").append(fingerprint);
+    } else {
+        file_identity.append("::plaintext");
+    }
     auto load_context = [&](std::shared_ptr<const FileContext>* result) -> Status {
         auto loaded = std::make_shared<ParquetSharedFileContext>();
         loaded->adaptive_scan_context = std::make_shared<ParquetAdaptiveContext>();
         loaded->file_identity = file_identity;
-        loaded->has_stable_identity = has_stable_meta_cache_identity;
+        loaded->has_stable_identity = !physical_cache_key.empty();
         if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled() &&
             meta_cache->lookup(meta_cache_key, &loaded->metadata_cache_handle)) {
             loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
@@ -432,7 +554,29 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
 
     std::shared_ptr<const FileContext> resolved_context = std::move(file_context);
     if (resolved_context == nullptr) {
-        RETURN_IF_ERROR(load_context(&resolved_context));
+        std::shared_ptr<AuthenticatedFooterCache> authenticated_cache;
+        // Mutable/unknown file versions cannot be reused, even inside one query. An immutable
+        // Iceberg path or a stable storage version is required before cache lookup.
+        if (encryption_info != nullptr && scan_cache != nullptr && !physical_cache_key.empty()) {
+            authenticated_cache = scan_cache->get<AuthenticatedFooterCache>(
+                    "parquet-authenticated-footers",
+                    [] { return std::make_shared<AuthenticatedFooterCache>(); });
+            resolved_context = authenticated_cache->get(file_identity);
+        }
+        if (resolved_context != nullptr) {
+            ++native_footer_cache_hits;
+        } else {
+            // Remote reads and every column-module authentication happen without the cache mutex.
+            // A failed load must never publish a partially authenticated footer.
+            RETURN_IF_ERROR(load_context(&resolved_context));
+            if (authenticated_cache != nullptr) {
+                auto authenticated =
+                        std::static_pointer_cast<const ParquetSharedFileContext>(resolved_context);
+                resolved_context = authenticated_cache->put(
+                        authenticated,
+                        authenticated_footer_charge(*authenticated, *encryption_info));
+            }
+        }
     }
     shared_file_context =
             std::dynamic_pointer_cast<const ParquetSharedFileContext>(resolved_context);

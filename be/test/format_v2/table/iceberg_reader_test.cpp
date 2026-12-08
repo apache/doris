@@ -9967,6 +9967,42 @@ void verify_encrypted_delete_combination(const std::filesystem::path& directory,
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST(IcebergEncryptionTest, InitialSlicesReuseAuthenticatedFooterWithinOneScan) {
+    test::ScopedTempDirectory directory("iceberg-encrypted-footer-slices");
+    const auto path = (directory.path() / "data.parquet").string();
+    const auto key = synthetic_delete_key('d');
+    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(path, "id", {1, 2, 3, 4, 5, 6, 7, 8}, 1,
+                                                          delete_writer_encryption(key)));
+    auto split = build_split_options(path);
+    split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
+    split.current_range.table_format_params.iceberg_params.__set_encryption_info(key);
+    auto params = make_local_parquet_scan_params();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_footer_slices");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    ShardedKVCache cache(1);
+    split.cache = &cache;
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    const int64_t size = split.current_range.file_size;
+    std::vector<int32_t> rows;
+    for (int index = 0; index < 2; ++index) {
+        split.current_range.__set_start_offset(index == 0 ? 0 : size / 2);
+        split.current_range.__set_size(index == 0 ? size / 2 : size - size / 2);
+        ASSERT_EQ(split.file_context, nullptr);
+        ASSERT_TRUE(scan_delete_encryption_split(&reader, split, columns, &rows).ok());
+    }
+    EXPECT_EQ(rows, (std::vector<int32_t> {1, 2, 3, 4, 5, 6, 7, 8}));
+    const auto* reads = profile.get_counter("FileFooterReadCalls");
+    ASSERT_NE(reads, nullptr);
+    EXPECT_EQ(reads->value(), 1) << "Initial FE slices must share successful footer authentication";
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(IcebergEncryptionTest, DataPositionAndEqualityDeletesUseIndependentKeysAcrossSplits) {
     test::ScopedTempDirectory directory("iceberg-encrypted-deletes");
     for (bool data : {false, true}) {

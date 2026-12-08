@@ -224,7 +224,8 @@ class IcebergParquetColumnKeysTest {
             Assertions.assertEquals(limitKeys ? 0 : 1, CancellingProvider.calls.get());
             Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 2 : 1, opened.get(),
                     "A stopped task must not open the next delete footer");
-            Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 2 : 1, RecordingProvider.closed.get());
+            Assertions.assertEquals(plaintextPrefix ? 0 : 1, RecordingProvider.closed.get(),
+                    "One source owns one provider across distinct file footers and closes it once");
             Assertions.assertEquals(duringKms ? 1 : 0, CancellingKms.calls.get());
             Assertions.assertEquals(duringKms ? 1 : 0, CancellingKms.closed.get());
         } finally {
@@ -489,6 +490,7 @@ class IcebergParquetColumnKeysTest {
         RecordingConnectorContext context = new RecordingConnectorContext();
         context.connectorConfig = Map.of(IcebergParquetColumnKeys.PROVIDER_CONFIG, CallbackProvider.class.getName());
         CallbackKms.initialized.set(null);
+        CallbackKms.created.set(0);
         CallbackKms.closed.set(0);
         try (HadoopFileIO raw = new HadoopFileIO(new Configuration(false))) {
             Assertions.assertTrue(raw.properties().isEmpty(), "default HMS FileIO has no catalog KMS options");
@@ -496,9 +498,23 @@ class IcebergParquetColumnKeysTest {
                 raw.initialize(Map.of("fixture.kms.context", "io"));
             }
             org.apache.iceberg.io.FileIO io = EncryptingFileIO.combine(raw, manager);
-            Map<Integer, byte[]> keys = IcebergParquetColumnKeys.read(io, file, context, Map.of(
-                    "encryption.kms-impl", CallbackKms.class.getName(), "fixture.kms.context", "catalog"));
-            Assertions.assertFalse(keys.isEmpty());
+            Path secondPath = temporary.resolve("second-kms-file.parquet");
+            java.nio.file.Files.copy(path, secondPath);
+            DataFile secondFile = DataFiles.builder(PartitionSpec.unpartitioned())
+                    .withPath(secondPath.toUri().toString()).withFileSizeInBytes(java.nio.file.Files.size(secondPath))
+                    .withRecordCount(8).withEncryptionKeyMetadata(key.copyWithLength(
+                            java.nio.file.Files.size(secondPath))).build();
+            try (IcebergParquetColumnKeys.Reader reader = new IcebergParquetColumnKeys.Reader(io, context, Map.of(
+                    "encryption.kms-impl", CallbackKms.class.getName(), "fixture.kms.context", "catalog"))) {
+                Assertions.assertFalse(reader.read(file, () -> { }).isEmpty());
+                Assertions.assertFalse(reader.read(secondFile, () -> { }).isEmpty());
+                Assertions.assertEquals(1, CallbackKms.created.get(), "Distinct files reuse the scan-owned client");
+                Assertions.assertEquals(0, CallbackKms.closed.get(), "The client lives until scan close");
+                Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                        () -> reader.read(secondFile, () -> {
+                            throw new java.util.concurrent.CancellationException();
+                        }), "A reused client must honor the current read's cancellation callback");
+            }
             Assertions.assertEquals(ioOverride ? "io" : "catalog",
                     CallbackKms.initialized.get().get("fixture.kms.context"));
             Assertions.assertEquals("urlconnection", CallbackKms.initialized.get().get("http-client.type"));
@@ -519,6 +535,7 @@ class IcebergParquetColumnKeysTest {
 
     public static class CallbackKms implements KeyManagementClient {
         static final AtomicReference<Map<String, String>> initialized = new AtomicReference<>();
+        static final AtomicInteger created = new AtomicInteger();
         static final AtomicInteger closed = new AtomicInteger();
 
         public CallbackKms() {
@@ -528,6 +545,7 @@ class IcebergParquetColumnKeysTest {
         public void initialize(Map<String, String> properties) {
             Assertions.assertNotNull(properties.get("fixture.kms.context"));
             initialized.set(Map.copyOf(properties));
+            created.incrementAndGet();
         }
 
         @Override
