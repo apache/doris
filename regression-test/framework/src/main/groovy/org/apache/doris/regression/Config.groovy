@@ -340,6 +340,11 @@ class Config {
         return str
     }
 
+    Set<String> getRequiredSuites() {
+        return otherConfigs.getOrDefault("requiredSuites", "").toString()
+                .split(",").collect { it.trim() }.findAll { !it.isEmpty() }.toSet()
+    }
+
     static Config fromCommandLine(CommandLine cmd) {
         String confFilePath = cmd.getOptionValue(confFileOpt, "")
         File confFile = new File(confFilePath)

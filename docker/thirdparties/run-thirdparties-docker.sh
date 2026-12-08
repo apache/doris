@@ -39,6 +39,8 @@ docker_cli() {
 
 . "${ROOT}/custom_settings.env"
 . "${ROOT}/juicefs-helpers.sh"
+. "${ROOT}/docker-compose/hive/scripts/bootstrap/paimon-hms-fixtures.sh"
+. "${ROOT}/docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh"
 . "${ROOT}/docker-health.sh"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh"
 
@@ -1381,8 +1383,7 @@ start_hive_stack() {
         return 0
     fi
     if [[ "${hive_version}" == "hive3" && "${enablePaimonHms:-false}" == "true" ]]; then
-        require_fixture_buckets
-        : "${GCSS3Bucket:?Set GCSS3Bucket when enablePaimonHms is true}"
+        paimon_hms_locations >/dev/null || return
     fi
 
     # Keep a stable hostname in metastore/HDFS metadata while allowing the
@@ -1802,19 +1803,19 @@ validate_kerberos_container() {
 # master has no such case in this metastore.)
 download_kerberos_paimon_jars() {
     local auxlib_dir="$1"
-    local url_prefix="https://${s3BucketName}.${s3Endpoint}/regression/docker/hive3"
+    local fixture_url="https://${s3BucketName}.${s3Endpoint}"
     local jars=(
         paimon-hive-connector-3.1-1.3-SNAPSHOT.jar
     )
     local jar
 
     for jar in "${jars[@]}"; do
-        if [[ -f "${auxlib_dir}/${jar}" ]]; then
+        if [[ -s "${auxlib_dir}/${jar}" ]]; then
             echo "Reuse cached kerberos aux jar ${jar}"
             continue
         fi
         echo "Download kerberos aux jar ${jar}"
-        curl -sSfL -o "${auxlib_dir}/${jar}" "${url_prefix}/${jar}"
+        install_hive_aux_jar "${fixture_url}" "${jar}" "${auxlib_dir}/${jar}" || return
     done
 }
 
@@ -1827,13 +1828,20 @@ download_kerberos_paimon_jars() {
 resolve_kerberos_paimon_env() {
     local hive3_settings="${ROOT}/docker-compose/hive/hive-3x_settings.env"
 
-    enablePaimonHms="false"
-    if [[ -f "${hive3_settings}" ]]; then
-        read -r enablePaimonHms < <(
+    enablePaimonHms="$(
+        if [[ -f "${hive3_settings}" ]]; then
             . "${hive3_settings}" >/dev/null 2>&1
-            printf '%s\n' "${enablePaimonHms:-false}"
-        )
-    fi
+        fi
+        local providers
+        if [[ "${enablePaimonHms:-false}" == "true" ]]; then
+            providers="$(paimon_hms_providers)" || exit 1
+            if [[ $'\n'"${providers}"$'\n' == *$'\nkerberos\n'* ]]; then
+                printf '%s\n' true
+                exit 0
+            fi
+        fi
+        printf '%s\n' false
+    )" || return
     export enablePaimonHms
 }
 
@@ -1854,9 +1862,9 @@ start_kerberos() {
     # auxlib must exist even when the fixture is off: kerberos1 mounts it read-only.
     mkdir -p "${KERBEROS_DIR}/conf/kerberos1" "${KERBEROS_DIR}/conf/kerberos2" \
         "${KERBEROS_DIR}/two-kerberos-hives" "${KERBEROS_DIR}/auxlib"
-    resolve_kerberos_paimon_env
+    resolve_kerberos_paimon_env || return
     if [[ "${enablePaimonHms}" == "true" && "${STOP}" -ne 1 ]]; then
-        download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib"
+        download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib" || return
     fi
     for i in {1..2}; do
         . "${KERBEROS_DIR}/kerberos${i}_settings.env"

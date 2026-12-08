@@ -113,7 +113,7 @@ class RegressionTest {
             }
 
             Recorder recorder = runScripts(config)
-            success = (success && printResult(config, recorder))
+            success = printResult(config, recorder) && success
 
             if (recorder.getFatalNum() > 0) {
                 break
@@ -468,9 +468,17 @@ class RegressionTest {
             log.info("Skipped suites:\n${skippedList}".toString())
         }
 
+        Set<String> missingSuites = config.requiredSuites
+        if (!missingSuites.isEmpty()) {
+            missingSuites.removeAll(recorder.successList.collect { it.suiteName }.toSet())
+            if (!missingSuites.isEmpty()) {
+                log.error("Required suites did not pass: ${missingSuites.join(', ')}".toString())
+            }
+        }
+
         boolean pass = false;
         // print failure list
-        if (!recorder.failureList.isEmpty() || !recorder.fatalScriptList.isEmpty()) {
+        if (!recorder.failureList.isEmpty() || !recorder.fatalScriptList.isEmpty() || !missingSuites.isEmpty()) {
             if (!recorder.failureList.isEmpty()) {
                 def failureList = recorder.failureList.collect() { info ->
                     "${info.file.absolutePath}: group=${info.group}, name=${info.suiteName}"

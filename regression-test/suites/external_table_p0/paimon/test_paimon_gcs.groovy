@@ -16,69 +16,47 @@
 // under the License.
 
 suite("test_paimon_gcs", "p0,external") {
-    String enabled = context.config.otherConfigs.get("enablePaimonTest")
-    if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String gcs_warehouse = "s3://${requireStorageConfig("GCSS3Bucket")}/paimon_warehouse"
-        String gcs_ak = requireStorageConfig("GCSAk")
-        String gcs_sk = requireStorageConfig("GCSSk")
-        String gcs_endpoint = requireStorageConfig("GCSEndpoint")
-        String gcs_region = requireStorageConfig("GCSRegion")
+    if (!isStorageSuiteEnabled("enablePaimonTest")) {
+        return
+    }
 
-        String table_name = "hive_test_table"
-        for (String propertyPrefix : ["gs", "s3"]) {
-            def catalog_name = "test_paimon_gcs_${propertyPrefix}"
-            sql """drop catalog if exists ${catalog_name}"""
-            sql """
-                    CREATE CATALOG ${catalog_name} PROPERTIES (
-                            'type' = 'paimon',
-                            'warehouse' = '${gcs_warehouse}',
-                            '${propertyPrefix}.endpoint' = '${gcs_endpoint}',
-                            '${propertyPrefix}.access_key' = '${gcs_ak}',
-                            '${propertyPrefix}.secret_key' = '${gcs_sk}'
-                    );
-                """
-            sql """switch `${catalog_name}`"""
-            sql """show databases; """
-            sql """use `${catalog_name}`.`gcs_db`"""
-            order_qt_no_region """SELECT * FROM ${table_name} """
-            // 3.1 new features
-            // batch incremental
-            sql """SELECT * FROM ${table_name}  @incr('startTimestamp'='876488912')"""
-            // time travel
-            sql """SELECT * FROM ${table_name}  FOR VERSION AS OF 1;"""
-            // branch/tag
-            // TODO(zgx): add branch/tag
-            // system table
-            sql """SELECT * FROM ${table_name}\$snapshots;"""
-            sql """drop catalog if exists ${catalog_name}"""
+    String warehouse = "s3://${requireStorageConfig("GCSS3Bucket")}/paimon_warehouse"
+    String ak = requireStorageConfig("GCSAk")
+    String sk = requireStorageConfig("GCSSk")
+    String endpoint = requireStorageConfig("GCSEndpoint")
+    String region = requireStorageConfig("GCSRegion")
 
-            sql """drop catalog if exists ${catalog_name}_with_region"""
-            sql """
-                    CREATE CATALOG ${catalog_name}_with_region PROPERTIES (
-                            'type' = 'paimon',
-                            'warehouse' = '${gcs_warehouse}',
-                            '${propertyPrefix}.endpoint' = '${gcs_endpoint}',
-                            '${propertyPrefix}.access_key' = '${gcs_ak}',
-                            '${propertyPrefix}.secret_key' = '${gcs_sk}',
-                            '${propertyPrefix}.region' = '${gcs_region}'
-                    );
+    for (String propertyPrefix : ["gs", "s3"]) {
+        for (boolean withRegion : [false, true]) {
+            String suffix = withRegion ? "_with_region" : ""
+            String catalog = "test_paimon_gcs_${propertyPrefix}${suffix}"
+            String regionProperty = withRegion ? ", '${propertyPrefix}.region' = '${region}'" : ""
+            sql """DROP CATALOG IF EXISTS ${catalog}"""
+            try {
+                sql """
+                    CREATE CATALOG ${catalog} PROPERTIES (
+                        'type' = 'paimon',
+                        'warehouse' = '${warehouse}',
+                        '${propertyPrefix}.endpoint' = '${endpoint}',
+                        '${propertyPrefix}.access_key' = '${ak}',
+                        '${propertyPrefix}.secret_key' = '${sk}'
+                        ${regionProperty}
+                    )
                 """
-            sql """switch `${catalog_name}_with_region`"""
-            sql """show databases; """
-            sql """use `${catalog_name}_with_region`.`gcs_db`"""
-            order_qt_region """SELECT * FROM ${table_name} """
-            // 3.1 new features
-            // batch incremental
-            sql """SELECT * FROM ${table_name}  @incr('startTimestamp'='876488912')"""
-            // time travel
-            sql """SELECT * FROM ${table_name}  FOR VERSION AS OF 1;"""
-            // branch/tag
-            // TODO(zgx): add branch/tag
-            // system table
-            sql """SELECT * FROM ${table_name}\$snapshots;"""
-            sql """drop catalog if exists ${catalog_name}_with_region"""
+                sql """USE ${catalog}.gcs_db"""
+                String tag = withRegion ? "region" : "no_region"
+                "order_qt_${tag}" """SELECT * FROM hive_test_table"""
+
+                // The authentication variants all read the same table. Exercise its snapshot
+                // semantics once with explicit GCS settings.
+                if (propertyPrefix == "gs" && withRegion) {
+                    sql """SELECT * FROM hive_test_table @incr('startTimestamp'='876488912')"""
+                    sql """SELECT * FROM hive_test_table FOR VERSION AS OF 1"""
+                    sql """SELECT * FROM hive_test_table\$snapshots"""
+                }
+            } finally {
+                sql """DROP CATALOG IF EXISTS ${catalog}"""
+            }
         }
     }
 }
-
-

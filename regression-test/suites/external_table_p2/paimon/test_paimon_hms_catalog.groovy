@@ -61,8 +61,7 @@ suite("test_paimon_hms_catalog", "p2,external") {
         // system table
         sql """SELECT * FROM external_test_table\$snapshots;"""
     }
-    String enabled = context.config.otherConfigs.get("enablePaimonTest")
-    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
+    if (!isStorageSuiteEnabled("enablePaimonTest")) {
         return
     }
     String extHiveHmsHost = context.config.otherConfigs.get("externalEnvIp")
@@ -70,50 +69,6 @@ suite("test_paimon_hms_catalog", "p2,external") {
     String extHiveHdfsHost = context.config.otherConfigs.get("hive3HdfsPort")
     String keytab_root_dir = "/keytabs"
 
-    /****************OSS*******************/
-    String oss_ak = context.config.otherConfigs.get("aliYunAk")
-    String oss_sk = context.config.otherConfigs.get("aliYunSk")
-    String oss_endpoint = context.config.otherConfigs.get("aliYunEndpoint")
-    String oss_bucket = context.config.otherConfigs.get("aliYunBucket")
-    String oss_warehouse = "oss://${oss_bucket}/regression/paimon_warehouse"
-    String oss_warehouse_properties = """
-        'warehouse' = '${oss_warehouse}',
-    """
-    String oss_storage_properties = """
-      'oss.access_key' = '${oss_ak}',
-      'oss.secret_key' = '${oss_sk}',
-      'oss.endpoint' = '${oss_endpoint}'
-    """
-    /****************COS*******************/
-    String cos_ak = context.config.otherConfigs.get("txYunAk")
-    String cos_sk = context.config.otherConfigs.get("txYunSk")
-    String cos_endpoint = requireStorageConfig("txYunEndpoint")
-    String cos_region = requireStorageConfig("txYunRegion")
-    String cos_warehouse = "cosn://${requireStorageConfig("COSS3Bucket")}/paimon_warehouse"
-    String cos_warehouse_properties = """
-        'warehouse' = '${cos_warehouse}',
-    """
-
-    String cos_storage_properties = """
-      'cos.access_key' = '${cos_ak}',
-      'cos.secret_key' = '${cos_sk}',
-      'cos.endpoint' = '${cos_endpoint}'
-    """
-
-    /****************OBS*******************/
-    String obs_ak = context.config.otherConfigs.get("hwYunAk")
-    String obs_sk = context.config.otherConfigs.get("hwYunSk")
-    String obs_endpoint = requireStorageConfig("hwYunEndpoint")
-    String obs_warehouse = "obs://${requireStorageConfig("hwYunBucket")}/regression/paimon_warehouse"
-    String obs_warehouse_properties = """
-        'warehouse' = '${obs_warehouse}',
-    """
-
-    String obs_storage_properties = """
-      'obs.access_key' = '${obs_ak}',
-      'obs.secret_key' = '${obs_sk}',
-      'obs.endpoint' = '${obs_endpoint}'
-    """
     /****************HDFS*******************/
     String hdfs_warehouse = "hdfs://${extHiveHmsHost}:${extHiveHdfsHost}/user/hive/warehouse"
     String hdfs_warehouse_properties = """
@@ -158,84 +113,66 @@ suite("test_paimon_hms_catalog", "p2,external") {
      """
 
 
-    /**************** AWS S3*******************/
-    String s3_warehouse = "s3://${requireStorageConfig("AWSS3Bucket")}/paimon_warehouse"
-    String aws_ak = context.config.otherConfigs.get("AWSAK")
-    String aws_sk = context.config.otherConfigs.get("AWSSK")
-    String aws_endpoint = requireStorageConfig("AWSEndpoint")
-    String s3_warehouse_properties = """
-        'warehouse' = '${s3_warehouse}',
-    """
-    String s3_storage_properties = """
-        's3.access_key' = '${aws_ak}',
-        's3.secret_key' = '${aws_sk}',
-        's3.endpoint' = '${aws_endpoint}'
-    """
-
-    /**************** GCS *******************/
-    String gcs_warehouse = "gs://${requireStorageConfig("GCSS3Bucket")}/paimon_warehouse"
-    String gcs_ak = requireStorageConfig("GCSAk")
-    String gcs_sk = requireStorageConfig("GCSSk")
-    String gcs_endpoint = requireStorageConfig("GCSEndpoint")
-    String gcs_warehouse_properties = """
-        'warehouse' = '${gcs_warehouse}',
-    """
-    String gcs_storage_properties = """
-        'gs.access_key' = '${gcs_ak}',
-        'gs.secret_key' = '${gcs_sk}',
-        'gs.endpoint' = '${gcs_endpoint}'
-    """
-    String gcs_storage_s3_properties = """
-        's3.access_key' = '${gcs_ak}',
-        's3.secret_key' = '${gcs_sk}',
-        's3.endpoint' = '${gcs_endpoint}'
-    """
-
-    /*--------HMS START -----------*/
-    String paimon_hms_type_prop = """
+    String paimonType = """
         'type'='paimon',
         'paimon.catalog.type'='hms',
     """
-    String paimon_hms_catalog_properties = paimon_hms_type_prop + """
-     'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
+    String hiveCatalog = paimonType + """
+        'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
     """
-    testQuery(paimon_hms_catalog_properties + hdfs_warehouse_properties + hdfs_storage_properties, "hdfs", "hdfs_db")
-    testQuery(paimon_hms_type_prop + hdfs_warehouse_properties + hms_kerberos_new_prop + hdfs_kerberos_properties, "hdfs_kerberos", "hdfs_db")
-    testQuery(paimon_hms_type_prop + hdfs_warehouse_properties + hms_kerberos_new_prop + hdfs_new_kerberos_properties, "hdfs_new_kerberos", "hdfs_db")
-    testQuery(paimon_hms_catalog_properties + oss_warehouse_properties + oss_storage_properties, "oss", "ali_db")
-    testQuery(paimon_hms_catalog_properties + obs_warehouse_properties + obs_storage_properties, "obs", "hw_db")
-    testQuery(paimon_hms_catalog_properties + cos_warehouse_properties + cos_storage_properties, "cos", "tx_db")
-    testQuery(paimon_hms_catalog_properties + s3_warehouse_properties + s3_storage_properties, "s3", "aws_db")
-    testQuery(paimon_hms_catalog_properties + gcs_warehouse_properties + gcs_storage_properties, "gcs", "gcs_db")
-    testQuery(paimon_hms_catalog_properties + gcs_warehouse_properties + gcs_storage_s3_properties, "gcs_s3", "gcs_db")
 
-    String paimon_fs_hdfs_support = """
-        'fs.hdfs.support' = 'true',
-    """
-    String paimon_fs_oss_support = """
-        'fs.oss.support' = 'true',
-    """
-    String paimon_fs_obs_support = """
-        'fs.obs.support' = 'true',
-    """
-    String paimon_fs_cos_support = """
-        'fs.cos.support' = 'true',
-    """
-    String paimon_fs_s3_support = """
-        'fs.s3.support' = 'true',
-    """
-    // An explicit filesystem flag disables endpoint inference, so it must use the provider name.
-    String paimon_fs_gcs_support = """
-        'fs.gcs.support' = 'true',
-    """
-    testQuery(paimon_hms_catalog_properties + paimon_fs_hdfs_support + hdfs_warehouse_properties + hdfs_storage_properties, "support_hdfs", "hdfs_db")
-    testQuery(paimon_hms_type_prop + paimon_fs_hdfs_support + hdfs_warehouse_properties + hms_kerberos_new_prop + hdfs_kerberos_properties, "support_hdfs_kerberos", "hdfs_db")
-    testQuery(paimon_hms_type_prop + paimon_fs_hdfs_support + hdfs_warehouse_properties + hms_kerberos_new_prop + hdfs_new_kerberos_properties, "support_hdfs_new_kerberos", "hdfs_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_oss_support + oss_warehouse_properties + oss_storage_properties, "support_oss", "ali_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_obs_support + obs_warehouse_properties + obs_storage_properties, "support_obs", "hw_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_cos_support + cos_warehouse_properties + cos_storage_properties, "support_cos", "tx_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_s3_support + s3_warehouse_properties + s3_storage_properties, "support_s3", "aws_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_gcs_support + gcs_warehouse_properties + gcs_storage_properties, "support_gcs", "gcs_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_gcs_support + gcs_warehouse_properties + gcs_storage_s3_properties, "support_gcs_s3", "gcs_db")
+    def cloudFixtures = [
+        oss: [database: "ali_db", bucket: "aliYunBucket", scheme: "oss", directory: "regression/paimon_warehouse",
+              ak: "aliYunAk", sk: "aliYunSk", endpoint: "aliYunEndpoint", properties: ["oss"]],
+        obs: [database: "hw_db", bucket: "hwYunBucket", scheme: "obs", directory: "regression/paimon_warehouse",
+              ak: "hwYunAk", sk: "hwYunSk", endpoint: "hwYunEndpoint", properties: ["obs"]],
+        cos: [database: "tx_db", bucket: "COSS3Bucket", scheme: "cosn", directory: "paimon_warehouse",
+              ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint", properties: ["cos"]],
+        s3:  [database: "aws_db", bucket: "AWSS3Bucket", scheme: "s3", directory: "paimon_warehouse",
+              ak: "AWSAK", sk: "AWSSK", endpoint: "AWSEndpoint", properties: ["s3"]],
+        gcs: [database: "gcs_db", bucket: "GCSS3Bucket", scheme: "gs", directory: "paimon_warehouse",
+              ak: "GCSAk", sk: "GCSSk", endpoint: "GCSEndpoint", properties: ["gs", "s3"]],
+    ]
+    def defaultProviders = ["hdfs", "kerberos", "oss", "obs", "cos", "s3", "gcs"]
+    String configuredProviders = context.config.otherConfigs.get("paimonHmsProviders")
+    def providers = configuredProviders == null ? defaultProviders :
+            configuredProviders.replaceAll(/\s+/, "").split(",", -1).toList()
+    if (!defaultProviders.containsAll(providers) || providers.toSet().size() != providers.size()) {
+        throw new IllegalArgumentException("Invalid paimonHmsProviders: ${configuredProviders}. Expected distinct providers from ${defaultProviders}")
+    }
 
+    // Keep the native and JNI checks and existing golden tags for each selected provider.
+    ["", "support_"].each { support ->
+        if (providers.contains("hdfs")) {
+            String fsSupport = support ? "'fs.hdfs.support' = 'true'," : ""
+            testQuery(hiveCatalog + fsSupport + hdfs_warehouse_properties + hdfs_storage_properties,
+                    "${support}hdfs", "hdfs_db")
+        }
+        if (providers.contains("kerberos")) {
+            String fsSupport = support ? "'fs.hdfs.support' = 'true'," : ""
+            String catalog = paimonType + fsSupport + hdfs_warehouse_properties + hms_kerberos_new_prop
+            testQuery(catalog + hdfs_kerberos_properties, "${support}hdfs_kerberos", "hdfs_db")
+            testQuery(catalog + hdfs_new_kerberos_properties, "${support}hdfs_new_kerberos", "hdfs_db")
+        }
+        providers.findAll { cloudFixtures.containsKey(it) }.each { provider ->
+            def fixture = cloudFixtures[provider]
+            String bucket = requireStorageConfig(fixture.bucket as String)
+            String ak = requireStorageConfig(fixture.ak as String)
+            String sk = requireStorageConfig(fixture.sk as String)
+            String endpoint = requireStorageConfig(fixture.endpoint as String)
+            // An explicit filesystem flag uses the provider name, even with a different property prefix.
+            String fsSupport = support ? "'fs.${provider}.support' = 'true'," : ""
+            fixture.properties.each { propertyPrefix ->
+                String tag = provider == "gcs" && propertyPrefix == "s3" ? "gcs_s3" : provider
+                String properties = """
+                    ${fsSupport}
+                    'warehouse' = '${fixture.scheme}://${bucket}/${fixture.directory}',
+                    '${propertyPrefix}.access_key' = '${ak}',
+                    '${propertyPrefix}.secret_key' = '${sk}',
+                    '${propertyPrefix}.endpoint' = '${endpoint}'
+                """
+                testQuery(hiveCatalog + properties, "${support}${tag}", fixture.database as String)
+            }
+        }
+    }
 }

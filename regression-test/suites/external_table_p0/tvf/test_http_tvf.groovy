@@ -27,7 +27,7 @@ import java.net.URLDecoder
 
 suite("test_http_tvf", "p0") {
     def dataRoot = Paths.get(context.config.dataPath).toAbsolutePath().normalize()
-    // Serve downloaded fixtures and files that change between queries under mutable/.
+    // Serve generated fixtures and files that change between queries under mutable/.
     def mutableRoot = Files.createTempDirectory("test_http_tvf_mutable").toAbsolutePath().normalize()
     HttpServer httpServer = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
 
@@ -352,19 +352,14 @@ suite("test_http_tvf", "p0") {
         );
     """
 
-    // Keep a fixed 204-row CSV for the HTTP count and schema checks.
-    String fixtureBucket = requireStorageConfig("aliYunBucket")
-    String fixtureEndpoint = requireStorageConfig("aliYunEndpoint")
-    def fixtureUrl = { String key ->
-        def file = mutableRoot.resolve(Paths.get(key).fileName)
-        if (!Files.exists(file)) {
-            readOssFixture(fixtureBucket, fixtureEndpoint, "regression/external_table_p0/tvf/huggingface/${key}") {
-                input -> Files.copy(input, file)
-            }
-        }
-        return httpUrl("mutable/${file.fileName}")
-    }
-    def promptsUrl = fixtureUrl("fixtures/prompts-204.csv")
+    // Keep the CSV, JSON, and alternating Parquet reads independent of cloud storage.
+    def csvRows = ["prompt"] + (1..204).collect { "Regression fixture prompt ${it}".toString() }
+    Files.write(mutableRoot.resolve("prompts.csv"), csvRows)
+    Files.writeString(mutableRoot.resolve("metadata.json"), '{"fixture":{"name":"http-tvf","version":1}}\n')
+    def promptsUrl = httpUrl("mutable/prompts.csv")
+    def metadataUrl = httpUrl("mutable/metadata.json")
+    def parquetUrl = httpUrl("external_table_p0/tvf/t.parquet")
+    def otherParquetUrl = httpUrl("external_table_p0/tvf/tvf_count_data_rows.parquet")
     qt_sql15 """
         select count(*) from
         http(
@@ -395,41 +390,41 @@ suite("test_http_tvf", "p0") {
     qt_sql18 """
         select * from
         http(
-            "uri" = "${fixtureUrl("stanfordnlp-imdb/script/dataset_infos.json")}",
+            "uri" = "${metadataUrl}",
             "format" = "json"
         );
     """
 
     qt_sql19 """
-        select * from
+        select id from
         http(
-            "uri" = "${fixtureUrl("stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet")}",
+            "uri" = "${parquetUrl}",
             "format" = "parquet"
-        ) order by text limit 1;
+        ) order by 1 limit 1;
     """
 
     qt_sql20 """
-        select * from
+        select id from
         http(
-            "uri" = "${fixtureUrl("stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet")}",
+            "uri" = "${parquetUrl}",
             "format" = "parquet"
-        ) order by text limit 1;
+        ) order by 1 limit 1;
     """
 
     qt_sql21 """
-        select * from
+        select id from
         http(
-            "uri" = "${fixtureUrl("stanfordnlp-imdb/main/plain_text/train-00000-of-00001.parquet")}",
+            "uri" = "${otherParquetUrl}",
             "format" = "parquet"
-        ) order by text limit 1;
+        ) order by 1 limit 1;
     """
 
-    qt_sql21 """
-        select * from
+    qt_sql22 """
+        select id from
         http(
-            "uri" = "${fixtureUrl("stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet")}",
+            "uri" = "${parquetUrl}",
             "format" = "parquet"
-        ) order by text limit 1;
+        ) order by 1 limit 1;
     """
     } finally {
         httpServer.stop(0)

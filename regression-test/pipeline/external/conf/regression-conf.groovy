@@ -60,6 +60,8 @@ trinoPluginsPath = "/tmp/trino_connector"
 testGroups = "external"
 // empty suite will test all suite
 testSuites = ""
+// Dedicated fixture smoke jobs can require exact suite names without changing the group filters.
+requiredSuites = System.getenv("DORIS_CI_REQUIRED_SUITES") ?: ""
 // empty directories will test all directories
 testDirectories = ""
 
@@ -206,6 +208,9 @@ exportMinioAccessKey = "minioadmin"
 exportMinioSecretKey = "minioadmin"
 
 enablePaimonTest=true
+if (System.getenv("PAIMON_HMS_PROVIDERS") != null) {
+    paimonHmsProviders = System.getenv("PAIMON_HMS_PROVIDERS")
+}
 
 hdfs_port=8020
 
