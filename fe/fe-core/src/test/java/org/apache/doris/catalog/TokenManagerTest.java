@@ -21,10 +21,9 @@ import org.apache.doris.catalog.TokenManager.Snapshot;
 import org.apache.doris.catalog.TokenManager.TokenEntry;
 import org.apache.doris.common.Config;
 import org.apache.doris.ha.MasterInfo;
-import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.HbPackage;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.thrift.TMasterInfo;
+import org.apache.doris.system.HeartbeatMgr;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,9 +34,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -50,9 +47,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TokenManagerTest {
     private final AtomicLong now = new AtomicLong(100);
-    private final List<HbPackage> committed = new ArrayList<>();
     private final Env env = Mockito.mock(Env.class);
-    private final EditLog editLog = Mockito.mock(EditLog.class);
+    private final HeartbeatMgr heartbeatMgr = Mockito.mock(HeartbeatMgr.class);
     private TokenManager manager;
     private int previousPeriod;
     private int previousTimeout;
@@ -69,19 +65,10 @@ class TokenManagerTest {
         manager = new TokenManager(now::get);
         Mockito.when(env.isMaster()).thenReturn(true);
         Mockito.when(env.getEpoch()).thenReturn(7L);
-        Mockito.when(env.getEditLog()).thenReturn(editLog);
-        Mockito.doAnswer(invocation -> {
-            HbPackage record = invocation.getArgument(0);
-            // A pending journal record must not be the publicly readable state yet.
-            Snapshot previous = manager.getSnapshot();
-            if (previous != null) {
-                HbPackage lastCommitted = committed.get(committed.size() - 1);
-                assertEquals(lastCommitted.getActiveSigningTokenId(), previous.getActiveSigningTokenId());
-                assertEquals(lastCommitted.getTokens().size(), previous.getTokens().size());
-            }
-            committed.add(record);
-            return null;
-        }).when(editLog).logHeartbeat(Mockito.any());
+        Mockito.when(env.getHeartbeatMgr()).thenReturn(heartbeatMgr);
+        Mockito.when(heartbeatMgr.getTokenJournalId(Mockito.any())).thenReturn(-1L);
+        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(Long.MAX_VALUE);
+        Mockito.when(heartbeatMgr.getMinFrontendReplayedJournalId()).thenReturn(Long.MAX_VALUE);
         manager.initializeMaster(env);
     }
 
@@ -92,103 +79,75 @@ class TokenManagerTest {
         Config.token_queue_size = previousCapacity;
     }
 
-    private Snapshot prepare(Set<String> nodes) {
+    private Snapshot prepare() {
         now.addAndGet(TimeUnit.HOURS.toNanos(1));
-        manager.advance(env, nodes);
+        manager.advance(env);
         assertTrue(manager.getSnapshot().hasPendingToken());
         return manager.getSnapshot();
     }
 
+    private void persisted(long journalId) {
+        Mockito.when(heartbeatMgr.getTokenJournalId(manager.getSnapshot())).thenReturn(journalId);
+    }
+
     @Test
-    void waitsForRequestTimesForBothFrontendAndBackend() throws Exception {
-        String active = manager.getSnapshot().getActiveSigningTokenId();
-        long oldRequest = manager.heartbeatRequestTime();
-        Set<String> nodes = Set.of("FE:follower", "BE:1");
-        Snapshot pending = prepare(nodes);
-        TMasterInfo heartbeat = new TMasterInfo();
-        heartbeat.setEpoch(7);
-        manager.prepareHeartbeat(heartbeat);
-        assertEquals(2, heartbeat.getTokensSize());
-        assertEquals(pending.getActiveToken(), heartbeat.getAuthToken());
-        assertEquals(active, heartbeat.getActiveSigningTokenId());
-
-        // The response arrives after publication, but its request preceded publication.
-        manager.recordHeartbeat("FE:follower", 7, oldRequest, 1, true);
-        manager.recordHeartbeat("BE:1", 7, now.get(), 1, true);
-        manager.advance(env, nodes);
-        assertSame(pending, manager.getSnapshot()); // Equality is not after the change either.
-
-        now.incrementAndGet();
-        manager.recordHeartbeat("FE:follower", 7, now.get(), 1, true);
-        manager.advance(env, nodes);
+    void waitsForCandidatePersistenceAndFrontendReplay() {
+        Snapshot pending = prepare();
+        String active = pending.getActiveSigningTokenId();
+        manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        manager.recordHeartbeat("BE:1", 7, now.get(), 1, true);
-        manager.advance(env, nodes);
+        persisted(100);
+        Mockito.when(heartbeatMgr.getMinFrontendReplayedJournalId()).thenReturn(99L);
+        manager.advance(env);
+        assertSame(pending, manager.getSnapshot());
+        Mockito.when(heartbeatMgr.getMinFrontendReplayedJournalId()).thenReturn(100L);
+        manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
         assertNotEquals(active, manager.getSnapshot().getActiveSigningTokenId());
         assertTrue(manager.getSnapshot().contains(pending.getActiveToken()));
     }
 
     @Test
-    void ignoresOldEpochAndLateResponsesAfterFailure() {
-        Set<String> nodes = Set.of("BE:1");
-        Snapshot pending = prepare(nodes);
-        now.incrementAndGet();
-        manager.recordHeartbeat("BE:1", 6, now.get(), 1, true);
-        manager.advance(env, nodes);
+    void waitsForBackendRequestAfterTokenPublication() {
+        long oldRequest = now.get();
+        Snapshot pending = prepare();
+        persisted(100);
+        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(oldRequest);
+        manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        long first = now.incrementAndGet();
-        manager.recordHeartbeat("BE:1", 7, first + 1, 0, false);
-        manager.recordHeartbeat("BE:1", 7, first, 1, true);
-        manager.advance(env, nodes);
+        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(now.get());
+        manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        now.addAndGet(2);
-        manager.recordHeartbeat("BE:1", 7, now.get(), 2, true);
-        manager.advance(env, nodes);
+        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(now.incrementAndGet());
+        manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
     }
 
     @Test
-    void failedBackendHeartbeatWaitsUntilTimeout() {
-        Set<String> nodes = Set.of("BE:1", "FE:follower");
-        Snapshot pending = prepare(nodes);
-        now.incrementAndGet();
-        manager.recordHeartbeat("BE:1", 7, now.get(), 1, false);
-        manager.recordHeartbeat("FE:follower", 7, now.get(), 1, true);
-        manager.advance(env, nodes);
-        assertSame(pending, manager.getSnapshot());
+    void timeoutCannotActivateAnUnpersistedCandidate() {
+        Snapshot pending = prepare();
+        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(Long.MIN_VALUE);
+        Mockito.when(heartbeatMgr.getMinFrontendReplayedJournalId()).thenReturn(-1L);
         now.addAndGet(TimeUnit.SECONDS.toNanos(10));
-        manager.advance(env, nodes);
+        manager.advance(env);
+        assertSame(pending, manager.getSnapshot());
+        persisted(100);
+        manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
     }
 
     @Test
-    void failedCommitDoesNotPublishCandidateOrActiveId() {
-        Snapshot previous = manager.getSnapshot();
-        Mockito.doAnswer(invocation -> {
-            assertSame(previous, manager.getSnapshot());
-            throw new IllegalStateException("injected journal failure");
-        }).when(editLog).logHeartbeat(Mockito.any());
-        now.addAndGet(TimeUnit.HOURS.toNanos(1));
-        assertThrows(IllegalStateException.class, () -> manager.advance(env, Set.of()));
-        assertSame(previous, manager.getSnapshot());
-    }
-
-    @Test
-    void failedActivationKeepsSendingPreviousToken() {
-        Snapshot pending = prepare(Set.of());
-        Mockito.doAnswer(invocation -> {
-            assertSame(pending, manager.getSnapshot());
-            throw new IllegalStateException("injected activation failure");
-        }).when(editLog).logHeartbeat(Mockito.any());
-        assertThrows(IllegalStateException.class, () -> manager.advance(env, Set.of()));
+    void masterTermChangeStopsRotation() {
+        Snapshot pending = prepare();
+        persisted(100);
+        Mockito.when(env.getEpoch()).thenReturn(8L);
+        manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        assertTrue(manager.getSnapshot().hasPendingToken());
     }
 
     @Test
-    void imageAndJournalRecoveryPreservePendingTokenAndResetWait() throws Exception {
-        Snapshot pending = prepare(Set.of("BE:1"));
+    void imageRecoveryPreservesCandidateAndResetsWait() throws Exception {
+        Snapshot pending = prepare();
         MasterInfo image = new MasterInfo("host", 8030, 9020);
         image.setTokens(pending.getTokens(), pending.getActiveSigningTokenId());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -197,22 +156,38 @@ class TokenManagerTest {
         manager = new TokenManager(now::get);
         manager.replay(loaded.getTokens(), loaded.getActiveSigningTokenId());
         Mockito.when(env.getEpoch()).thenReturn(8L);
+        now.incrementAndGet();
         manager.initializeMaster(env);
         assertEquals(pending.getActiveSigningTokenId(), manager.getSnapshot().getActiveSigningTokenId());
         assertTrue(manager.getSnapshot().hasPendingToken());
-        manager.advance(env, Set.of("BE:1"));
+        manager.advance(env);
         assertTrue(manager.getSnapshot().hasPendingToken());
-        now.incrementAndGet();
-        manager.recordHeartbeat("BE:1", 8, now.get(), 1, true);
-        manager.advance(env, Set.of("BE:1"));
+        persisted(220);
+        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(now.get());
+        manager.advance(env);
+        assertTrue(manager.getSnapshot().hasPendingToken());
+        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(now.incrementAndGet());
+        manager.advance(env);
+        assertFalse(manager.getSnapshot().hasPendingToken());
+    }
 
-        HbPackage activation = committed.get(committed.size() - 1);
-        bytes.reset();
-        activation.write(new DataOutputStream(bytes));
+    @Test
+    void recoveryWithOldActiveStillAcceptsTheActivatedToken() throws Exception {
+        Snapshot pending = prepare();
+        HbPackage record = new HbPackage();
+        record.setTokens(pending.getTokens(), pending.getActiveSigningTokenId());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        record.write(new DataOutputStream(bytes));
+        persisted(100);
+        manager.advance(env);
+        String activatedToken = manager.getSnapshot().getActiveToken();
+        assertNotEquals(pending.getActiveToken(), activatedToken);
+
         HbPackage restored = HbPackage.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
         TokenManager follower = new TokenManager(now::get);
         follower.replay(restored.getTokens(), restored.getActiveSigningTokenId());
-        assertEquals(manager.getSnapshot().getActiveToken(), follower.getSnapshot().getActiveToken());
+        assertEquals(pending.getActiveToken(), follower.getSnapshot().getActiveToken());
+        assertTrue(follower.getSnapshot().contains(activatedToken));
         Snapshot recovered = follower.getSnapshot();
         HbPackage ordinary = GsonUtils.GSON.fromJson("{\"hbr\":[]}", HbPackage.class);
         follower.replay(ordinary.getTokens(), ordinary.getActiveSigningTokenId());
@@ -222,13 +197,18 @@ class TokenManagerTest {
     @Test
     void evictsOnlyAfterActivationAndKeepsOnePendingToken() {
         String original = manager.getSnapshot().getActiveToken();
-        prepare(Set.of());
-        manager.advance(env, Set.of());
+        Snapshot pending = prepare();
+        now.addAndGet(TimeUnit.HOURS.toNanos(1));
+        manager.advance(env);
+        assertSame(pending, manager.getSnapshot());
+        persisted(100);
+        manager.advance(env);
         assertEquals(2, manager.getSnapshot().getTokens().size());
-        prepare(Set.of());
+        prepare();
         assertEquals(3, manager.getSnapshot().getTokens().size());
         assertTrue(manager.getSnapshot().contains(original));
-        manager.advance(env, Set.of());
+        persisted(200);
+        manager.advance(env);
         assertEquals(2, manager.getSnapshot().getTokens().size());
         assertFalse(manager.getSnapshot().contains(original));
     }

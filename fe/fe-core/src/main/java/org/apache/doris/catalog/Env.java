@@ -227,6 +227,7 @@ import org.apache.doris.persist.DropDbInfo;
 import org.apache.doris.persist.DropPartitionInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.GlobalVarPersistInfo;
+import org.apache.doris.persist.HbPackage;
 import org.apache.doris.persist.ModifyPartitionInfo;
 import org.apache.doris.persist.ModifyTableDefaultDistributionBucketNumOperationLog;
 import org.apache.doris.persist.ModifyTablePropertyOperationLog;
@@ -2027,6 +2028,8 @@ public class Env {
 
         // heartbeat mgr
         heartbeatMgr.setMaster(clusterId, token, epoch);
+        // Persist initial/recovered token state before this Master starts serving requests.
+        heartbeatMgr.persistHeartbeat(this, new HbPackage());
         heartbeatMgr.start();
 
         // alive session of all fes' mgr

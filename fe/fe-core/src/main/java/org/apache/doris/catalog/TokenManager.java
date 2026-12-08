@@ -21,10 +21,8 @@ import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
-import org.apache.doris.persist.HbPackage;
+import org.apache.doris.system.HeartbeatMgr;
 import org.apache.doris.thrift.FrontendService;
-import org.apache.doris.thrift.TInternalToken;
-import org.apache.doris.thrift.TMasterInfo;
 import org.apache.doris.thrift.TMySqlLoadAcquireTokenResult;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
@@ -39,10 +37,8 @@ import org.apache.thrift.transport.TTransportException;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -50,7 +46,7 @@ import java.util.function.LongSupplier;
 
 /**
  * Internal authentication tokens. Only the Master changes the authoritative state,
- * committing it before publication. HeartbeatMgr drives rotation; other FEs replay it.
+ * using heartbeat progress to activate candidates. HeartbeatMgr persists snapshots; other FEs replay them.
  */
 public class TokenManager {
     private static final Logger LOG = LogManager.getLogger(TokenManager.class);
@@ -59,8 +55,6 @@ public class TokenManager {
     private final LongSupplier clock;
     private final SecureRandom random = new SecureRandom();
     private volatile Snapshot snapshot;
-    // Accessed under this monitor, including heartbeat callbacks.
-    private final Map<String, HeartbeatState> heartbeats = new HashMap<>();
     private boolean masterInitialized;
     private long masterEpoch;
     private long tokenChangeTime;
@@ -137,18 +131,6 @@ public class TokenManager {
         }
     }
 
-    private static final class HeartbeatState {
-        private final long requestTime;
-        private final long processId;
-        private final boolean success;
-
-        private HeartbeatState(long requestTime, long processId, boolean success) {
-            this.requestTime = requestTime;
-            this.processId = processId;
-            this.success = success;
-        }
-    }
-
     public TokenManager() {
         this(System::nanoTime);
     }
@@ -171,10 +153,9 @@ public class TokenManager {
     public synchronized void initializeMaster(Env env) {
         masterInitialized = false;
         masterEpoch = env.getEpoch();
-        heartbeats.clear();
         if (snapshot == null) {
             TokenEntry token = generateToken();
-            commit(env, ImmutableList.of(token), token.tokenId);
+            snapshot = new Snapshot(ImmutableList.of(token), token.tokenId);
         }
         tokenChangeTime = clock.getAsLong();
         lastRotationTime = tokenChangeTime;
@@ -191,7 +172,6 @@ public class TokenManager {
         }
         snapshot = next;
         masterInitialized = false;
-        heartbeats.clear();
     }
 
     private void validateTokenIds(List<TokenEntry> tokens) {
@@ -204,58 +184,20 @@ public class TokenManager {
         }
     }
 
-    private void commit(Env env, List<TokenEntry> tokens, String activeSigningTokenId) {
-        Snapshot next = new Snapshot(tokens, activeSigningTokenId);
-        HbPackage hbPackage = new HbPackage();
-        hbPackage.setTokens(next.tokens, next.activeSigningTokenId);
-        env.getEditLog().logHeartbeat(hbPackage);
-        // Neither the token nor the new active ID is visible until the write has committed.
-        snapshot = next;
-    }
-
-    public synchronized long prepareHeartbeat(TMasterInfo request) throws UserException {
-        Snapshot current = snapshot;
-        if (current == null || !masterInitialized || request.getEpoch() != masterEpoch) {
-            throw new UserException("Internal tokens are not initialized for this Master epoch");
-        }
-        List<TInternalToken> tokens = new ArrayList<>();
-        for (TokenEntry entry : current.tokens) {
-            tokens.add(new TInternalToken().setTokenId(entry.tokenId).setToken(entry.token));
-        }
-        request.setTokens(tokens);
-        request.setActiveSigningTokenId(current.activeSigningTokenId);
-        request.setAuthToken(current.getActiveToken());
-        return clock.getAsLong();
-    }
-
-    public synchronized long heartbeatRequestTime() {
-        return clock.getAsLong();
-    }
-
-    public synchronized void recordHeartbeat(String node, long epoch, long requestTime,
-            long processId, boolean success) {
-        if (!masterInitialized || epoch != masterEpoch) {
-            return;
-        }
-        HeartbeatState previous = heartbeats.get(node);
-        if (previous != null && requestTime <= previous.requestTime) {
-            return; // A late response must not restore a failed/restarted process's confirmation.
-        }
-        if (previous != null && success && previous.processId != processId) {
-            LOG.debug("Replacing internal token heartbeat state for restarted node {}", node);
-        }
-        // Replace rather than carry forward a confirmation when the process changes or a request fails.
-        heartbeats.put(node, new HeartbeatState(requestTime, processId, success));
-    }
-
-    public synchronized void advance(Env env, Set<String> nodes) {
+    public synchronized void advance(Env env) {
         if (!env.isMaster() || !masterInitialized || masterEpoch != env.getEpoch()) {
             return;
         }
-        heartbeats.keySet().retainAll(nodes);
         long now = clock.getAsLong();
         if (snapshot.hasPendingToken()) {
-            boolean complete = nodes.stream().allMatch(this::heartbeatAfterTokenChange);
+            HeartbeatMgr heartbeatMgr = env.getHeartbeatMgr();
+            long journalId = heartbeatMgr.getTokenJournalId(snapshot);
+            // Even timeout activation must not expose a token absent from the committed FE journal.
+            if (journalId < 0) {
+                return;
+            }
+            boolean complete = heartbeatMgr.getMinBackendHeartbeatTime() > tokenChangeTime
+                    && heartbeatMgr.getMinFrontendReplayedJournalId() >= journalId;
             boolean timedOut = now - tokenChangeTime
                     >= TimeUnit.SECONDS.toNanos(Math.max(0, Config.token_rotation_wait_timeout_second));
             if (!complete && !timedOut) {
@@ -265,32 +207,23 @@ public class TokenManager {
                 LOG.warn("Activating internal token after heartbeat wait timed out");
             }
             List<TokenEntry> tokens = snapshot.tokens;
-            commit(env, tokens, tokens.get(tokens.size() - 1).tokenId);
+            snapshot = new Snapshot(tokens, tokens.get(tokens.size() - 1).tokenId);
             lastRotationTime = clock.getAsLong();
         }
 
         int retained = Math.max(1, Config.token_queue_size);
         if (snapshot.tokens.size() > retained) {
             List<TokenEntry> tokens = snapshot.tokens;
-            commit(env, tokens.subList(tokens.size() - retained, tokens.size()), snapshot.activeSigningTokenId);
+            snapshot = new Snapshot(tokens.subList(tokens.size() - retained, tokens.size()),
+                    snapshot.activeSigningTokenId);
         }
         if (clock.getAsLong() - lastRotationTime
                 >= TimeUnit.HOURS.toNanos(Math.max(1, Config.token_generate_period_hour))) {
             List<TokenEntry> tokens = new ArrayList<>(snapshot.tokens);
             tokens.add(generateToken());
-            commit(env, tokens, snapshot.activeSigningTokenId);
+            snapshot = new Snapshot(tokens, snapshot.activeSigningTokenId);
             tokenChangeTime = clock.getAsLong();
         }
-    }
-
-    private boolean heartbeatAfterTokenChange(String node) {
-        HeartbeatState heartbeat = heartbeats.get(node);
-        if (heartbeat == null || !heartbeat.success) {
-            return false;
-        }
-        // All BEs must be upgraded before FEs, so successful BE heartbeats install the token list.
-        // For FE this proves successful communication, not that journal replay has caught up.
-        return heartbeat.requestTime > tokenChangeTime;
     }
 
     public String acquireToken() throws UserException {
