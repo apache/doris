@@ -33,6 +33,7 @@
 #include "storage/segment/column_reader.h"
 #include "storage/segment/mock/mock_segment.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -208,14 +209,8 @@ TEST_F(SegmentIteratorReadAheadTest, SubmitsAllPlannableRolesBeforeDecoding) {
 }
 
 TEST_F(SegmentIteratorReadAheadTest, LeavesPrefetchMechanismSelectionToColumns) {
-    const auto old_cloud_unique_id = config::cloud_unique_id;
-    const auto old_enable_prefetch = config::enable_query_segment_file_cache_prefetch;
-    Defer restore_config {[&] {
-        config::cloud_unique_id = old_cloud_unique_id;
-        config::enable_query_segment_file_cache_prefetch = old_enable_prefetch;
-    }};
-    config::cloud_unique_id = "SegmentIteratorReadAheadTest";
-    config::enable_query_segment_file_cache_prefetch = true;
+    test::set_config(config::cloud_unique_id, "SegmentIteratorReadAheadTest");
+    test::set_config(config::enable_query_segment_file_cache_prefetch, true);
     auto iterator = make_iterator();
     auto* scalar = set_column(iterator.get(), 0);
     auto* complex = set_column(iterator.get(), 1);

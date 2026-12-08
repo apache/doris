@@ -18,6 +18,7 @@
 package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.info.TableNameInfo;
@@ -34,6 +35,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.base.Preconditions;
+import com.google.common.math.LongMath;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -324,5 +326,79 @@ class IvmDeltaRewriteState {
             }
         }
         return false;
+    }
+
+    boolean preferPostSnapshotOnRight(Plan left, Plan right) {
+        long leftRows = estimatePreSnapshotRebuildRows(left);
+        // If left has no pending rebuildable rows (e.g. right-only delta/append), there is no
+        // right pre-snapshot to avoid; keep L_post JOIN deltaR so L stays a plain OlapScan.
+        if (leftRows <= 0L) {
+            return false;
+        }
+        return estimatePreSnapshotRebuildRows(right) > leftRows;
+    }
+
+    /**
+     * Estimates the number of base-table rows that would require pre-snapshot reconstruction if
+     * {@code plan} is read as a pre-refresh snapshot. Only non-excluded tables with pending delta
+     * partitions contribute to rebuild cost.
+     */
+    long estimatePreSnapshotRebuildRows(Plan plan) {
+        long[] totalRows = {0L};
+        plan.foreach(node -> {
+            if (!(node instanceof LogicalOlapScan) || node instanceof LogicalOlapTableStreamScan) {
+                return;
+            }
+            LogicalOlapScan scan = (LogicalOlapScan) node;
+            if (isExcluded(scan)) {
+                return;
+            }
+            OlapTable table = (OlapTable) scan.getTable();
+            OlapTableStream stream = streams.get(table);
+            if (stream == null) {
+                return;
+            }
+            boolean hasWindowLimit = windowPartitionIdsByTable.get(table) != null;
+            List<Long> partitionIds = restrictWindow(scan).getSelectedPartitionIds();
+            if (partitionIds.isEmpty()) {
+                if (hasWindowLimit || !scan.getSelectedPartitionIds().isEmpty()) {
+                    // Window or explicit partition pruning produced an empty selection.
+                    return;
+                }
+                partitionIds = new ArrayList<>(table.getPartitionIds());
+            }
+            long tableRebuildRows = 0L;
+            boolean hasPendingPartition = false;
+            for (Long partitionId : partitionIds) {
+                Partition partition = table.getPartition(partitionId);
+                if (partition == null) {
+                    continue;
+                }
+                // NormalizeOlapTableStreamScan.makeSnapshotScan skips partitions with no consumed
+                // baseline (filterConsumedPartitionIds), so they incur zero pre-snapshot read cost.
+                if (!stream.hasConsumedData(partitionId)) {
+                    continue;
+                }
+                if (!includeExhaustedStreams && !stream.hasData(partition)) {
+                    continue;
+                }
+                hasPendingPartition = true;
+                MaterializedIndex baseIndex = partition.getIndex(table.getBaseIndexId());
+                if (baseIndex != null) {
+                    long partRows = baseIndex.getRowCount();
+                    if (partRows > 0) {
+                        tableRebuildRows = LongMath.saturatedAdd(tableRebuildRows, partRows);
+                    }
+                }
+            }
+            if (hasPendingPartition && tableRebuildRows == 0L && !hasWindowLimit) {
+                long fallbackRows = table.getRowCount();
+                if (fallbackRows > 0) {
+                    tableRebuildRows = fallbackRows;
+                }
+            }
+            totalRows[0] = LongMath.saturatedAdd(totalRows[0], tableRebuildRows);
+        });
+        return totalRows[0];
     }
 }

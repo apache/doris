@@ -62,6 +62,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -619,7 +620,6 @@ protected:
 TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
     auto* env = ExecEnv::GetInstance();
     auto saved_pool = std::move(env->_buffered_reader_prefetch_thread_pool);
-    const auto saved_in_memory_size = config::in_memory_file_size;
     auto* sync_point = SyncPoint::get_instance();
     SyncPoint::CallbackGuard copy_guard;
     sync_point->set_call_back(
@@ -631,7 +631,6 @@ TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
         sync_point->clear_all_call_backs();
         env->_buffered_reader_prefetch_thread_pool.reset();
         env->_buffered_reader_prefetch_thread_pool = std::move(saved_pool);
-        config::in_memory_file_size = saved_in_memory_size;
         ObjStorageClientFactory::instance().clear_client_creator_for_test();
     });
     ASSERT_TRUE(ThreadPoolBuilder("JsonPrefetchTest")
@@ -640,7 +639,7 @@ TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
                         .build(&env->_buffered_reader_prefetch_thread_pool)
                         .ok());
     // A small fixture must still use prefetch rather than the in-memory S3 optimization.
-    config::in_memory_file_size = 0;
+    test::set_config(config::in_memory_file_size, 0);
     auto client = std::make_shared<JsonPrefetchS3Client>();
     ObjStorageClientFactory::instance().set_client_creator_for_test(
             [client](const ObjStorageClientConfig&) { return client; });

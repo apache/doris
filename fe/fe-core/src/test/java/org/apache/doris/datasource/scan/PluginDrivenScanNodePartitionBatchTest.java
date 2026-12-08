@@ -36,6 +36,7 @@ import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -321,10 +322,12 @@ class PluginDrivenScanNodePartitionBatchTest {
                         TFileScanRange files = new TFileScanRange().setParams(new TFileScanRangeParams())
                                 .setRanges(Collections.singletonList(
                                         new TFileRangeDesc().setPath("file-" + split.getStart())));
+                        // Wire-size accounting requires the same complete location as a real assignment.
                         return new TScanRangeLocations().setScanRange(new TScanRange().setExtScanRange(
                                 new TExternalScanRange().setFileScanRange(files)))
                                 .setLocations(Collections.singletonList(
-                                        new TScanRangeLocation().setBackendId(split.getStart())));
+                                        new TScanRangeLocation().setBackendId(split.getStart())
+                                                .setServer(new TNetworkAddress("127.0.0.1", 9050))));
                     },
                     Collections.emptyMap(), Collections.emptyList(), true, batchSize, queueCapacity);
             node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);

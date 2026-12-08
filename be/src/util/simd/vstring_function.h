@@ -159,7 +159,7 @@ public:
                 p += vl;
             }
 #endif
-            for (; (p - 1) >= begin && *(p - 1) == ch; p--) {
+            for (; (p - 1) >= begin && *(p - 1) == static_cast<uint8_t>(ch); p--) {
             }
             return p;
         }
@@ -213,7 +213,7 @@ public:
                 }
             }
 #endif
-            for (; p < end && *p == ch; ++p) {
+            for (; p < end && *p == static_cast<uint8_t>(ch); ++p) {
             }
             return p;
         }

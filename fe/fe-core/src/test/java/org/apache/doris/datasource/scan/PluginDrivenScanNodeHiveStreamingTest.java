@@ -60,6 +60,7 @@ import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
@@ -308,10 +309,12 @@ class PluginDrivenScanNodeHiveStreamingTest {
                         long identity = Long.parseLong(range.getPartitionValues().get("pt")) * 100 + range.getStart();
                         TFileScanRange files = new TFileScanRange().setParams(new TFileScanRangeParams())
                                 .setRanges(Collections.singletonList(new TFileRangeDesc().setPath("file-" + identity)));
+                        // Wire-size accounting requires the same complete location as a real assignment.
                         return new TScanRangeLocations().setScanRange(new TScanRange().setExtScanRange(
                                 new TExternalScanRange().setFileScanRange(files)))
                                 .setLocations(Collections.singletonList(
-                                        new TScanRangeLocation().setBackendId(identity)));
+                                        new TScanRangeLocation().setBackendId(identity)
+                                                .setServer(new TNetworkAddress("127.0.0.1", 9050))));
                     }, Collections.emptyMap(), Collections.emptyList(), true, 2, 1);
             Deencapsulation.setField(node, "splitAssignment", assignment);
             Env env = Mockito.mock(Env.class);

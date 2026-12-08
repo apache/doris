@@ -92,6 +92,7 @@
 #include "storage/segment/condition_cache.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/hash_util.hpp"
@@ -1494,19 +1495,19 @@ class ScopedDebugPoint {
 public:
     explicit ScopedDebugPoint(std::string name)
             : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add(_name);
     }
 
     ScopedDebugPoint(std::string name, std::function<void()> callback)
             : _name(std::move(name)), _enable_debug_points(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(_name, std::move(callback));
     }
 
     ~ScopedDebugPoint() {
         DebugPoints::instance()->remove(_name);
-        config::enable_debug_points = _enable_debug_points;
+        test::set_config(config::enable_debug_points, _enable_debug_points);
     }
 
 private:
@@ -10017,7 +10018,7 @@ TEST(IcebergEncryptionTest, ConvertedEqualityDeletesDoNotShareDecryptedCacheEntr
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(IcebergEncryptionTest, UnsupportedEncryptedDeletesFailBeforeFileIo) {
+TEST(IcebergEncryptionTest, UnsupportedLegacyDeletesAndMalformedDvFailBeforeFileIo) {
     auto params = make_local_parquet_scan_params();
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("unsupported_encrypted_delete");
@@ -10044,7 +10045,16 @@ TEST(IcebergEncryptionTest, UnsupportedEncryptedDeletesFailBeforeFileIo) {
     bool has_delete = false;
     status = reader._parse_deletion_vector_file(desc, &parsed, &has_delete);
     EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.to_string().find("UNSUPPORTED_FILE_FORMAT"), std::string::npos);
+    EXPECT_NE(status.to_string().find("descriptor misses"), std::string::npos);
+    delete_file.__set_content_offset(8);
+    delete_file.__set_content_size_in_bytes(32);
+    delete_file.__set_file_size(128);
+    delete_file.encryption_info.__set_version(2);
+    desc = make_iceberg_table_format_desc("missing-data.parquet", {delete_file}, 3);
+    ASSERT_TRUE(reader._parse_deletion_vector_file(desc, &parsed, &has_delete).ok());
+    ASSERT_TRUE(has_delete);
+    ASSERT_NE(parsed.encryption_info, nullptr);
+    EXPECT_EQ(parsed.encryption_info->key, delete_file.encryption_info.key);
     ASSERT_TRUE(reader.close().ok());
 }
 

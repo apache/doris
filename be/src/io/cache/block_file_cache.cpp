@@ -482,6 +482,7 @@ BlockFileCache::~BlockFileCache() {
         _close = true;
     }
     _close_cv.notify_all();
+    TEST_SYNC_POINT_CALLBACK("BlockFileCache::~BlockFileCache:shutdown_notified", this);
     if (_cache_background_monitor_thread.joinable()) {
         _cache_background_monitor_thread.join();
     }
@@ -2652,9 +2653,15 @@ void BlockFileCache::check_need_evict_cache_in_advance() {
 
 void BlockFileCache::run_background_monitor() {
     Thread::set_self_name("run_background_monitor");
-    while (!_close) {
+    while (true) {
+        {
+            std::lock_guard close_lock(_close_mtx);
+            if (_close) {
+                break;
+            }
+        }
         int64_t interval_ms = config::file_cache_background_monitor_interval_ms;
-        TEST_SYNC_POINT_CALLBACK("BlockFileCache::set_sleep_time", &interval_ms);
+        TEST_SYNC_POINT_CALLBACK("BlockFileCache::set_sleep_time", &interval_ms, this);
         check_disk_resource_limit();
         if (config::enable_evict_file_cache_in_advance) {
             check_need_evict_cache_in_advance();
@@ -2665,8 +2672,10 @@ void BlockFileCache::run_background_monitor() {
 
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            // Shutdown can notify while the monitor checks disk usage. Test the flag
+            // under the mutex before sleeping, as well as when the notification arrives.
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
@@ -2740,13 +2749,13 @@ void BlockFileCache::run_background_gc() {
     Thread::set_self_name("run_background_gc");
     FileCacheKey key;
     size_t batch_count = 0;
-    while (!_close) {
+    while (true) {
         int64_t interval_ms = config::file_cache_background_gc_interval_ms;
         size_t batch_limit = config::file_cache_remove_block_qps_limit * interval_ms / 1000;
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
@@ -2778,47 +2787,46 @@ void BlockFileCache::run_background_evict_in_advance() {
     Thread::set_self_name("run_background_evict_in_advance");
     LOG(INFO) << "Starting background evict in advance thread";
     int64_t batch = 0;
-    while (!_close) {
+    while (true) {
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(
-                    close_lock,
-                    std::chrono::milliseconds(config::file_cache_evict_in_advance_interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(
+                        close_lock,
+                        std::chrono::milliseconds(config::file_cache_evict_in_advance_interval_ms),
+                        [this] { return _close; })) {
                 LOG(INFO) << "Background evict in advance thread exiting due to cache closing";
                 break;
             }
         }
         batch = config::file_cache_evict_in_advance_batch_bytes;
 
-        // Skip if eviction not needed or too many pending recycles
-        if (!_need_evict_cache_in_advance ||
-            _recycle_keys.size_approx() >=
+        if (_need_evict_cache_in_advance &&
+            _recycle_keys.size_approx() <
                     config::file_cache_evict_in_advance_recycle_keys_num_threshold) {
-            continue;
+            int64_t duration_ns = 0;
+            {
+                SCOPED_CACHE_LOCK(_mutex, this);
+                SCOPED_RAW_TIMER(&duration_ns);
+                try_evict_in_advance(batch, cache_lock);
+            }
+            *_evict_in_advance_latency_us << (duration_ns / 1000);
         }
-
-        int64_t duration_ns = 0;
-        {
-            SCOPED_CACHE_LOCK(_mutex, this);
-            SCOPED_RAW_TIMER(&duration_ns);
-            try_evict_in_advance(batch, cache_lock);
-        }
-        *_evict_in_advance_latency_us << (duration_ns / 1000);
+        TEST_SYNC_POINT_CALLBACK("BlockFileCache::run_background_evict_in_advance:round_finished",
+                                 this);
     }
 }
 
 void BlockFileCache::run_background_block_lru_update() {
     Thread::set_self_name("run_background_block_lru_update");
     std::vector<FileBlockSPtr> batch;
-    while (!_close) {
+    while (true) {
         int64_t interval_ms = config::file_cache_background_block_lru_update_interval_ms;
         size_t batch_limit =
                 config::file_cache_background_block_lru_update_qps_limit * interval_ms / 1000;
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
@@ -2948,12 +2956,12 @@ void BlockFileCache::update_ttl_atime(const UInt128Wrapper& hash) {
 
 void BlockFileCache::run_background_lru_log_replay() {
     Thread::set_self_name("run_background_lru_log_replay");
-    while (!_close) {
+    while (true) {
         int64_t interval_ms = config::file_cache_background_lru_log_replay_interval_ms;
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }
@@ -2996,12 +3004,12 @@ void BlockFileCache::dump_lru_queues(bool force) {
 
 void BlockFileCache::run_background_lru_dump() {
     Thread::set_self_name("run_background_lru_dump");
-    while (!_close) {
+    while (true) {
         int64_t interval_ms = config::file_cache_background_lru_dump_interval_ms;
         {
             std::unique_lock close_lock(_close_mtx);
-            _close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms));
-            if (_close) {
+            if (_close_cv.wait_for(close_lock, std::chrono::milliseconds(interval_ms),
+                                   [this] { return _close; })) {
                 break;
             }
         }

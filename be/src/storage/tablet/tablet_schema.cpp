@@ -1743,9 +1743,10 @@ const TabletIndex* TabletSchema::get_ngram_bf_index(int32_t col_unique_id) const
 }
 
 double TabletSchema::get_bloom_filter_fpp(int32_t col_unique_id) const {
-    const auto* bloom_filter_index = get_index(col_unique_id, IndexType::BLOOMFILTER, "");
-    if (bloom_filter_index != nullptr) {
-        const auto& properties = bloom_filter_index->properties();
+    IndexKey index_key(IndexType::BLOOMFILTER, col_unique_id, "");
+    if (auto it = _col_id_suffix_to_index.find(index_key); it != _col_id_suffix_to_index.end()) {
+        DORIS_CHECK(!it->second.empty() && it->second[0] < _indexes.size());
+        const auto& properties = _indexes[it->second[0]]->properties();
         auto iter = properties.find("bloom_filter_fpp");
         if (iter != properties.end()) {
             StringParser::ParseResult parse_result = StringParser::PARSE_FAILURE;
@@ -1765,18 +1766,6 @@ double TabletSchema::get_bloom_filter_fpp(const TabletColumn& column) const {
     const int32_t col_unique_id =
             column.is_extracted_column() ? column.parent_unique_id() : column.unique_id();
     return get_bloom_filter_fpp(col_unique_id);
-}
-
-const TabletIndex* TabletSchema::get_index(int32_t col_unique_id, IndexType index_type,
-                                           const std::string& suffix_path) const {
-    IndexKey index_key(index_type, col_unique_id, suffix_path);
-    auto it = _col_id_suffix_to_index.find(index_key);
-    if (it != _col_id_suffix_to_index.end()) {
-        if (!it->second.empty() && it->second[0] < _indexes.size()) {
-            return _indexes[it->second[0]].get();
-        }
-    }
-    return nullptr;
 }
 
 Block TabletSchema::create_storage_block(const std::vector<uint32_t>& column_ids) const {

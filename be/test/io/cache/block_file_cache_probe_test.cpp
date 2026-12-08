@@ -24,6 +24,7 @@
 
 #include "io/cache/async_cache_write_manager.h"
 #include "io/cache/block_file_cache_test_common.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::io {
@@ -51,7 +52,7 @@ TEST_F(BlockFileCacheTest, ProbeMissDoesNotCreateCacheCell) {
     {
         BlockFileCache cache(path.string(), probe_cache_settings());
         ASSERT_TRUE(cache.initialize().ok());
-        wait_until_cache_ready(cache);
+        ASSERT_TRUE(wait_until_cache_ready(cache));
         const auto hash = BlockFileCache::hash("probe_miss");
         ReadStatistics stats;
         CacheContext context;
@@ -80,7 +81,7 @@ TEST_F(BlockFileCacheTest, ProbeReturnsDownloadedBlockAndNullMissSlot) {
     {
         BlockFileCache cache(path.string(), probe_cache_settings());
         ASSERT_TRUE(cache.initialize().ok());
-        wait_until_cache_ready(cache);
+        ASSERT_TRUE(wait_until_cache_ready(cache));
         const auto hash = BlockFileCache::hash("probe_mixed");
         ReadStatistics stats;
         CacheContext context;
@@ -124,7 +125,7 @@ TEST_F(BlockFileCacheTest, ProbeAcceptsPreallocatedBlockCoveringFileTail) {
     {
         BlockFileCache cache(path.string(), probe_cache_settings());
         ASSERT_TRUE(cache.initialize().ok());
-        wait_until_cache_ready(cache);
+        ASSERT_TRUE(wait_until_cache_ready(cache));
         const auto hash = BlockFileCache::hash("probe_preallocated_file_tail");
         ReadStatistics stats;
         CacheContext context;
@@ -147,19 +148,19 @@ TEST_F(BlockFileCacheTest, ProbeAcceptsPreallocatedBlockCoveringFileTail) {
     fs::remove_all(path, error);
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, ProbeTouchAndRemovalRevalidateTheRetainedBlock) {
+    config::enable_file_cache_async_touch_on_get_or_set = false;
+}
+
 TEST_F(BlockFileCacheTest, ProbeTouchAndRemovalRevalidateTheRetainedBlock) {
     const auto path = caches_dir / "block_file_cache_probe_touch_remove";
     std::error_code error;
     fs::remove_all(path, error);
     fs::create_directories(path);
-    const bool old_async_touch = config::enable_file_cache_async_touch_on_get_or_set;
-    config::enable_file_cache_async_touch_on_get_or_set = false;
-    Defer restore_config {
-            [&]() { config::enable_file_cache_async_touch_on_get_or_set = old_async_touch; }};
     {
         BlockFileCache cache(path.string(), probe_cache_settings());
         ASSERT_TRUE(cache.initialize().ok());
-        wait_until_cache_ready(cache);
+        ASSERT_TRUE(wait_until_cache_ready(cache));
         const auto hash = BlockFileCache::hash("probe_touch_remove");
         ReadStatistics stats;
         CacheContext context;
@@ -233,7 +234,7 @@ TEST_F(BlockFileCacheTest, ProbeObservesDownloadingAndEmptyBlocksWithoutTakingDo
     {
         BlockFileCache cache(path.string(), probe_cache_settings());
         ASSERT_TRUE(cache.initialize().ok());
-        wait_until_cache_ready(cache);
+        ASSERT_TRUE(wait_until_cache_ready(cache));
         const auto hash = BlockFileCache::hash("probe_states");
         ReadStatistics stats;
         CacheContext context;
@@ -302,7 +303,7 @@ TEST_F(BlockFileCacheTest, ProbeResultDoesNotCompleteDownloaderOwnedByCaller) {
     {
         BlockFileCache cache(path.string(), probe_cache_settings());
         ASSERT_TRUE(cache.initialize().ok());
-        wait_until_cache_ready(cache);
+        ASSERT_TRUE(wait_until_cache_ready(cache));
         const auto hash = BlockFileCache::hash("probe_preserves_downloader");
         ReadStatistics stats;
         CacheContext context;

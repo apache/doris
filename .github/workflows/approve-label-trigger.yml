@@ -17,7 +17,9 @@
 #
 ---
 name: Label when reviewed
+run-name: Review ${{ github.event.review.node_id }} on PR ${{ github.event.pull_request.number }}
 on: pull_request_review
+permissions: {}
 jobs:
 
   label-when-reviewed:

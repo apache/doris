@@ -35,6 +35,7 @@
 #include "storage/index/inverted/analysis/token_batch.h"
 #include "storage/index/inverted/analysis/token_filter/lower_case_filter.h"
 #include "storage/index/inverted/analysis/tokenizer/icu/icu_tokenizer_factory.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2::inverted_index {
@@ -43,16 +44,12 @@ namespace {
 // The rule files of the source tree.
 class ICUTokenizerStreamTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _saved_dict_path = config::inverted_index_dict_path;
-        config::inverted_index_dict_path = "./be/dict";
-    }
-
-    void TearDown() override { config::inverted_index_dict_path = _saved_dict_path; }
-
 private:
-    std::string _saved_dict_path;
 };
+
+DORIS_TEST_SUITE_CONFIG(ICUTokenizerStreamTest) {
+    config::inverted_index_dict_path = "./be/dict";
+}
 
 // The builtin icu parser as production builds it.
 TextAnalyzerPtr icu_analyzer(bool lowercase) {

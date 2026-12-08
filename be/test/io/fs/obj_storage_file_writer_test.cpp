@@ -62,6 +62,7 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
@@ -282,7 +283,6 @@ public:
     static void SetUpTestSuite() {
         auto sp = SyncPoint::get_instance();
         sp->enable_processing();
-        config::file_cache_enter_disk_resource_limit_mode_percent = 99;
         std::for_each(test_mock_callbacks.begin(), test_mock_callbacks.end(),
                       [sp](const MockCallback& mockcallback) {
                           sp->set_call_back(mockcallback.point_name, mockcallback.callback);
@@ -321,32 +321,24 @@ public:
         // The upload pool has stopped, so no upload can still use this filesystem.
         obj_fs.reset();
     }
-
-    // FileWriter::init_cache_builder() looks up a cache when a writer receives options.
-    // This fixture only sets up object storage, so disable the file cache.
-    void SetUp() override {
-        _old_enable_file_cache = config::enable_file_cache;
-        config::enable_file_cache = false;
-    }
-
-    void TearDown() override { config::enable_file_cache = _old_enable_file_cache; }
-
-private:
-    bool _old_enable_file_cache = false;
 };
+
+// The writers are created with options, but this suite registers no file cache, so keep
+// FileWriter::init_cache_builder() from looking one up. A test that needs the cache switches it on
+// itself.
+DORIS_TEST_SUITE_CONFIG(S3FileWriterTest) {
+    config::enable_file_cache = false;
+}
+
+DORIS_TEST_CONFIG(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
+    config::enable_file_cache = true;
+    config::enable_file_cache_write_from_s3_file_writer = false;
+}
 
 TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
     bool upload_called = false;
     bool cache_allocator_called = false;
     bool completion_called = false;
-    bool original_enable_file_cache = config::enable_file_cache;
-    bool original_enable_file_cache_write = config::enable_file_cache_write_from_s3_file_writer;
-    Defer restore_config {[&]() {
-        config::enable_file_cache = original_enable_file_cache;
-        config::enable_file_cache_write_from_s3_file_writer = original_enable_file_cache_write;
-    }};
-    config::enable_file_cache = true;
-    config::enable_file_cache_write_from_s3_file_writer = false;
 
     OperationState state(
             [&completion_called](Status status) {
@@ -372,10 +364,6 @@ TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
 }
 
 TEST_F(S3FileWriterTest, multi_part_io_error) {
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
-    config::enable_file_cache = false;
-
     mock_client = std::make_shared<MockS3Client>();
     doris::io::FileWriterOptions state;
     auto fs = io::global_local_filesystem();
@@ -1443,11 +1431,6 @@ std::string get_s3_path(std::string_view path) {
 // put object
 // create_multi_parts_upload + upload_part + complete_parts
 TEST_F(S3FileWriterTest, write_buffer_boundary) {
-    // The 4 MiB buffer below would send put_object_io_error's 4 MiB payload through multipart.
-    const int64_t saved_write_buffer_size = config::s3_write_buffer_size;
-    Defer restore_write_buffer_size {
-            [&] { config::s3_write_buffer_size = saved_write_buffer_size; }};
-
     // The suite's mocks (SetUpTestSuite) answer put_object, upload_part and the other S3 calls
     // before a request reaches any client; this test counts what reaches its own mock_client, so
     // it takes them out and puts them back when it ends. It used to clear every callback for good,
@@ -1541,7 +1524,7 @@ TEST_F(S3FileWriterTest, write_buffer_boundary) {
     test('y', 3 * config::s3_write_buffer_size, fpath(__FILE__, __LINE__, ".dat"));
     test('z', 3 * config::s3_write_buffer_size + 1, fpath(__FILE__, __LINE__, ".dat"));
     // test with large buffer size
-    config::s3_write_buffer_size = 8 * 1024L * 1024L;
+    test::set_config(config::s3_write_buffer_size, 8 * 1024L * 1024L);
     test('0', config::s3_write_buffer_size - 1, fpath(__FILE__, __LINE__, ".dat"));
     test('1', config::s3_write_buffer_size, fpath(__FILE__, __LINE__, ".dat"));
     test('2', config::s3_write_buffer_size + 1, fpath(__FILE__, __LINE__, ".dat"));
@@ -1549,7 +1532,7 @@ TEST_F(S3FileWriterTest, write_buffer_boundary) {
     test('1', 2 * config::s3_write_buffer_size, fpath(__FILE__, __LINE__, ".dat"));
     test('2', 2 * config::s3_write_buffer_size + 1, fpath(__FILE__, __LINE__, ".dat"));
     // test with small buffer size
-    config::s3_write_buffer_size = 4 * 1024L * 1024L;
+    test::set_config(config::s3_write_buffer_size, 4 * 1024L * 1024L);
     test('0', config::s3_write_buffer_size - 1, fpath(__FILE__, __LINE__, ".dat"));
     test('1', config::s3_write_buffer_size, fpath(__FILE__, __LINE__, ".dat"));
     test('2', config::s3_write_buffer_size + 1, fpath(__FILE__, __LINE__, ".dat"));

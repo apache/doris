@@ -62,11 +62,13 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             // ignore
         }
 
+        String qaBuildBucket = getConfigOrDefault("qaBuildBucket", "qa-build")
+        String qaBuildEndpoint = getConfigOrDefault("qaBuildEndpoint", getS3Endpoint())
         sql """CREATE FILE "ca.pem"
             IN ${currentDb}
             PROPERTIES
             (
-                "url" = "https://qa-build.oss-cn-beijing.aliyuncs.com/jianxu/root.crt",
+                "url" = "http://${qaBuildBucket}.${qaBuildEndpoint}/jianxu/root.crt",
                 "catalog" = "streaming_job"
             )
         """

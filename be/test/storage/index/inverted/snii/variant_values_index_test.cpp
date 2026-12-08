@@ -52,6 +52,7 @@
 #include "storage/index/inverted/snii/snii_query_oracle.h"
 #include "storage/segment/column_reader.h"
 #include "testutil/index_storage_test_util.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2 {
@@ -272,9 +273,7 @@ TEST_P(VariantValuesSegmentTestWithFormat, ValuesIndexExistsOnlyInSniiSegments) 
     }
     auto next = write_rowset(spec);
     ASSERT_TRUE(next.has_value()) << next.error();
-    const bool old_vertical_variant = config::enable_vertical_compact_variant_subcolumns;
-    config::enable_vertical_compact_variant_subcolumns = true;
-    DEFER({ config::enable_vertical_compact_variant_subcolumns = old_vertical_variant; });
+    test::set_config(config::enable_vertical_compact_variant_subcolumns, true);
     FullCompaction compaction(*storage_engine(), tablet());
     compaction._input_rowsets = {*rowset, *next};
     ASSERT_TRUE(compaction.CompactionMixin::execute_compact().ok());

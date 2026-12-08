@@ -50,6 +50,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -71,7 +72,7 @@ public:
         char buffer[1024];
         EXPECT_NE(getcwd(buffer, sizeof(buffer)), nullptr);
         _root = std::string(buffer) + "/mow_transform_ut";
-        config::storage_root_path = _root;
+        test::set_config(config::storage_root_path, _root);
 
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->delete_directory(_root).ok());
@@ -535,11 +536,17 @@ protected:
         return std::make_shared<Tablet>(*_engine, tablet_meta, _data_dir.get(), "mow_ut");
     }
 
+    // Numeric fixture labels may be reused by another test. Keep their correspondence within
+    // this fixture without reusing a process-wide SegmentCache key across tests.
+    RowsetId fixture_rowset_id(int64_t label) const {
+        RowsetId id;
+        id.init(2, label, _rowset_namespace.hi, _rowset_namespace.lo);
+        return id;
+    }
+
     void make_rowset_ctx(const TabletSchemaSPtr& schema, int64_t rowset_numeric_id, int64_t version,
                          RowsetWriterContext* ctx, TabletSharedPtr* out_tablet) {
-        RowsetId rid;
-        rid.init(rowset_numeric_id);
-        ctx->rowset_id = rid;
+        ctx->rowset_id = fixture_rowset_id(rowset_numeric_id);
         ctx->tablet_id = kTabletId;
         ctx->tablet_schema_hash = 1;
         ctx->partition_id = 10;
@@ -697,6 +704,7 @@ protected:
     // keeps a changelog tablet's id clear of its source tablet's
     static constexpr int64_t kChangelogTabletIdOffset = 10000;
 
+    const UniqueId _rowset_namespace = UniqueId::gen_uid();
     StorageEngine* _engine = nullptr;
     std::unique_ptr<DataDir> _data_dir;
     std::string _root;

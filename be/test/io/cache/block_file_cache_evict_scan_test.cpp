@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "io/cache/block_file_cache_test_common.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::io {
@@ -77,24 +78,6 @@ FileBlocksHolder insert_block(BlockFileCache& cache, const UInt128Wrapper& hash,
     }
     return holder;
 }
-
-class EvictScanConfigGuard {
-public:
-    explicit EvictScanConfigGuard(int64_t max_scan)
-            : _max_scan(config::file_cache_evict_max_scan_entries),
-              _in_advance(config::enable_evict_file_cache_in_advance) {
-        config::file_cache_evict_max_scan_entries = max_scan;
-        config::enable_evict_file_cache_in_advance = false;
-    }
-    ~EvictScanConfigGuard() {
-        config::file_cache_evict_max_scan_entries = _max_scan;
-        config::enable_evict_file_cache_in_advance = _in_advance;
-    }
-
-private:
-    int64_t _max_scan;
-    bool _in_advance;
-};
 
 // Fills the cache: the first `held` blocks of `key` stay held (in use, at the LRU head), the
 // rest are released.
@@ -172,15 +155,18 @@ int64_t steady_now_seconds() {
 
 } // namespace
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_rotates_in_use_entries) {
+    config::file_cache_evict_max_scan_entries = 0;
+}
+
 TEST_F(BlockFileCacheTest, evict_scan_rotates_in_use_entries) {
-    EvictScanConfigGuard guard(/*max_scan=*/0);
     auto base = (caches_dir / "evict_scan_rotate" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_rotate_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -204,15 +190,18 @@ TEST_F(BlockFileCacheTest, evict_scan_rotates_in_use_entries) {
     EXPECT_FALSE(cached_offsets(cache, key).contains(6 * kBlockSize));
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_stops_at_bound_and_skips_cache) {
+    config::file_cache_evict_max_scan_entries = 3;
+}
+
 TEST_F(BlockFileCacheTest, evict_scan_stops_at_bound_and_skips_cache) {
-    EvictScanConfigGuard guard(/*max_scan=*/3);
     auto base = (caches_dir / "evict_scan_bound" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_bound_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -239,15 +228,18 @@ TEST_F(BlockFileCacheTest, evict_scan_stops_at_bound_and_skips_cache) {
     EXPECT_FALSE(cached_offsets(cache, key).contains(5 * kBlockSize));
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_by_time_rotates_in_use_entries) {
+    config::file_cache_evict_max_scan_entries = 0;
+}
+
 TEST_F(BlockFileCacheTest, evict_scan_by_time_rotates_in_use_entries) {
-    EvictScanConfigGuard guard(/*max_scan=*/0);
     auto base = (caches_dir / "evict_scan_by_time" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, disposable_and_normal_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto disposable_key = BlockFileCache::hash("evict_scan_by_time_disposable");
     auto normal_key = BlockFileCache::hash("evict_scan_by_time_normal");
@@ -283,15 +275,18 @@ TEST_F(BlockFileCacheTest, evict_scan_by_time_rotates_in_use_entries) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_by_time_stops_at_bound) {
+    config::file_cache_evict_max_scan_entries = 2;
+}
+
 TEST_F(BlockFileCacheTest, evict_scan_by_time_stops_at_bound) {
-    EvictScanConfigGuard guard(/*max_scan=*/2);
     auto base = (caches_dir / "evict_scan_by_time_bound" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, disposable_and_normal_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto disposable_key = BlockFileCache::hash("evict_scan_by_time_bound_disposable");
     auto normal_key = BlockFileCache::hash("evict_scan_by_time_bound_normal");
@@ -321,15 +316,18 @@ TEST_F(BlockFileCacheTest, evict_scan_by_time_stops_at_bound) {
     EXPECT_FALSE(cached_offsets(cache, disposable_key).contains(3 * kBlockSize));
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_succeeds_at_exact_budget) {
+    config::file_cache_evict_max_scan_entries = 6;
+}
+
 TEST_F(BlockFileCacheTest, evict_scan_succeeds_at_exact_budget) {
-    EvictScanConfigGuard guard(/*max_scan=*/6);
     auto base = (caches_dir / "evict_scan_exact_budget" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_exact_budget_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -344,15 +342,18 @@ TEST_F(BlockFileCacheTest, evict_scan_succeeds_at_exact_budget) {
     EXPECT_FALSE(cached_offsets(cache, key).contains(5 * kBlockSize));
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_evicts_rotated_entries_after_release) {
+    config::file_cache_evict_max_scan_entries = 0;
+}
+
 TEST_F(BlockFileCacheTest, evict_scan_evicts_rotated_entries_after_release) {
-    EvictScanConfigGuard guard(/*max_scan=*/0);
     auto base = (caches_dir / "evict_scan_release" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_release_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -376,15 +377,18 @@ TEST_F(BlockFileCacheTest, evict_scan_evicts_rotated_entries_after_release) {
     EXPECT_FALSE(cached_offsets(cache, key).contains(0));
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_budget_is_per_block_of_a_request) {
+    config::file_cache_evict_max_scan_entries = 3;
+}
+
 TEST_F(BlockFileCacheTest, evict_scan_budget_is_per_block_of_a_request) {
-    EvictScanConfigGuard guard(/*max_scan=*/3);
     auto base = (caches_dir / "evict_scan_multi_block" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_multi_block_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -414,20 +418,20 @@ TEST_F(BlockFileCacheTest, evict_scan_budget_is_per_block_of_a_request) {
     EXPECT_FALSE(offsets.contains(6 * kBlockSize));
 }
 
-TEST_F(BlockFileCacheTest, evict_scan_rotation_replays_into_lru_recorder) {
-    EvictScanConfigGuard guard(/*max_scan=*/0);
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_rotation_replays_into_lru_recorder) {
+    config::file_cache_evict_max_scan_entries = 0;
     // The recorder logs queue events only while the LRU dump keeps a tail of records.
-    const int64_t tail_records = config::file_cache_background_lru_dump_tail_record_num;
     config::file_cache_background_lru_dump_tail_record_num = 1000;
-    Defer restore_tail {
-            [&] { config::file_cache_background_lru_dump_tail_record_num = tail_records; }};
+}
+
+TEST_F(BlockFileCacheTest, evict_scan_rotation_replays_into_lru_recorder) {
     auto base = (caches_dir / "evict_scan_recorder" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_recorder_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -450,18 +454,19 @@ TEST_F(BlockFileCacheTest, evict_scan_rotation_replays_into_lru_recorder) {
     EXPECT_EQ(shadow, real);
 }
 
-TEST_F(BlockFileCacheTest, evict_scan_query_limit_rotates_in_use_entries) {
-    EvictScanConfigGuard guard(/*max_scan=*/3);
-    const bool query_limit = config::enable_file_cache_query_limit;
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_query_limit_rotates_in_use_entries) {
+    config::file_cache_evict_max_scan_entries = 3;
     config::enable_file_cache_query_limit = true;
-    Defer restore_query_limit {[&] { config::enable_file_cache_query_limit = query_limit; }};
+}
+
+TEST_F(BlockFileCacheTest, evict_scan_query_limit_rotates_in_use_entries) {
     auto base = (caches_dir / "evict_scan_query_limit" / "").string();
     fs::remove_all(base);
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     TUniqueId query_id;
     query_id.hi = 1;

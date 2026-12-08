@@ -157,6 +157,8 @@ check "DORIS_HOME is test_w<i> next to test/" \
 check "DORIS_HOME/../../dict is the same dict" "$(q 'set(e["dict"] for e in events)')" "{'${REPO}/be/dict'}"
 check "LOG_DIR and TMPDIR are per worker" \
     "$(q 'all(os.path.realpath(e["log_dir"]) == e["cwd"] + "/log" and e["log_dir"].endswith("/log/") and e["tmpdir"].startswith("/tmp/doris-ut-") and e["tmpdir"].endswith("-w" + e["home"].rstrip("/")[-1] + "/") for e in events)')" "True"
+check "each process reports config writes to its own bNNNN.config.tsv next to its log" \
+    "$(q 'len({e["config_report"] for e in events}) == len({e["pid"] for e in events}) == 3 and all(os.path.realpath(os.path.dirname(e["config_report"])) == os.path.realpath(os.path.join(build, "gtest_output", "parallel")) and os.path.basename(e["config_report"])[5:] == ".config.tsv" for e in events)')" "True"
 check "shadow root links tracked entries only" \
     "$(find "${BUILD}/ut_parallel/w0" -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ')" \
     ".git README be conf log ut_dir "
@@ -202,6 +204,21 @@ run_runner "{\"suites\": [[\"A\", [\"a1\"]], [\"B\", [\"b1\"]]], \"exit_code\": 
 check "exit code" "${RC}" "1"
 check "tests passed" "$(q '[status(t) for t in ("A.a1", "B.b1")]')" "['passed', 'passed']"
 check "error per process" "$(lines '^\[  ERROR   \] b000[12] exited with exit code 23 after its tests finished: ERROR: LeakSanitizer')" "2"
+
+echo "a process whose tests left config that no declaration covers fails the run"
+rm -f "${BUILD}/ut_timing.json"
+CONFIG_SPEC="{\"suites\": [[\"A\", [\"a1\"]], [\"B\", [\"b1\"]]], \"tests\": {\"B.b1\": {\"fail\": true}}, \"config_writes\": [\"config_write test x\"], \"events\": \"${EVENTS}\"}"
+run_runner "${CONFIG_SPEC}" 2
+check "exit code" "${RC}" "1"
+check "tests" "$(q '[status(t) for t in ("A.a1", "B.b1")]')" "['passed', 'failed']"
+check "an error per process, a failed test or not" \
+    "$(lines '^\[  ERROR   \] b000[12] left config that no declaration covers: 1 write in .*/b000[12]\.config\.tsv')" "2"
+DORIS_UT_CONFIG_STRICT=0 run_runner "${CONFIG_SPEC/\"fail\": true/\"ms\": 1}" 2
+check "DORIS_UT_CONFIG_STRICT=0: exit code" "${RC}" "0"
+check "DORIS_UT_CONFIG_STRICT=0: no error" "$(lines 'ERROR')" "0"
+DORIS_UT_CONFIG_STRICT=0 run_runner "${CONFIG_SPEC}" 2
+check "DORIS_UT_CONFIG_STRICT=0: a failed test still fails the run" "${RC}" "1"
+check "DORIS_UT_CONFIG_STRICT=0: no process error for config writes" "$(lines 'left config that no declaration covers')" "0"
 
 echo "a binary that dies at start-up stops the run"
 rm -f "${BUILD}/ut_timing.json"

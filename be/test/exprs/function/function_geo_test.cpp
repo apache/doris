@@ -1093,24 +1093,27 @@ TEST(VGeoFunctionsTest, GeographyRejectsRoundedNonpointPolygonSideConversion) {
         expect_rounded_polygon_interior_error(name, polygon, line);
         expect_rounded_polygon_interior_error(name, line, polygon);
     }
-    // A nearby Polygon/Polygon pair is already safe: containment is false, while the
-    // nonpoint proximity fallback rejects the Boolean relation explicitly.
+    // Put the polygons on opposite sides of longitude zero, close enough to
+    // reach the proximity check. Both rings keep distinct vertices after S2 conversion.
+    const std::string eastern_polygon = "POLYGON ((0 0,1 0,1 1,0 1,0 0))";
     const std::string nearby_polygon =
-            "POLYGON ((6.999999999999999 10.2,6.999999999999998 10.2,"
-            "6.999999999999998 10.3,6.999999999999999 10.3,6.999999999999999 10.2))";
-    expect_geography_relation("st_contains", polygon, nearby_polygon, false);
-    expect_geography_relation("st_within", nearby_polygon, polygon, false);
+            "POLYGON ((-0.00000000000001 0.2,-0.1 0.2,-0.1 0.3,"
+            "-0.00000000000001 0.3,-0.00000000000001 0.2))";
+    expect_geography_relation("st_contains", eastern_polygon, nearby_polygon, false);
+    expect_geography_relation("st_within", nearby_polygon, eastern_polygon, false);
     for (const auto* name : {"st_intersects", "st_disjoint"}) {
         for (const bool reverse : {false, true}) {
             Block block;
             const auto type = make_nullable(std::make_shared<DataTypeUInt8>());
-            const auto status =
-                    execute_geography_test(name,
-                                           {geography_test_hex(reverse ? nearby_polygon : polygon),
-                                            geography_test_hex(reverse ? polygon : nearby_polygon)},
-                                           type, &block);
+            const auto status = execute_geography_test(
+                    name,
+                    {geography_test_hex(reverse ? nearby_polygon : eastern_polygon),
+                     geography_test_hex(reverse ? eastern_polygon : nearby_polygon)},
+                    type, &block);
             EXPECT_FALSE(status.ok());
-            EXPECT_NE(status.to_string().find("ambiguous spherical"), std::string::npos) << status;
+            EXPECT_NE(status.to_string().find("ambiguous spherical nonpoint proximity"),
+                      std::string::npos)
+                    << status;
         }
     }
 }
@@ -1808,7 +1811,9 @@ TEST(VGeoFunctionsTest, GeographyStabilizesShellBeforeAdmittingHole) {
     const Strings rings {
             "(-44.99999999999997 -45,134.99999999999997 45,45 45,-44.99999999999997 -45)",
             "(-44.99999999999997 -45,45 0,134.99999999999997 45,45 45,-44.99999999999997 -45)",
-            "(-44.99999999999997 -45,45 45,134.99999999999997 45,-44.99999999999997 -45)"};
+            "(-44.99999999999997 -45,45 45,134.99999999999997 45,-44.99999999999997 -45)",
+            // The rounded edge of this shell can pass north of the hole on macOS.
+            "(-45 -45,134.99999999999994 45,45 45,-45 -45)"};
     const std::string hole =
             "(44.9999999 0.0000009,45.0000001 0.0000009,45 0.0000011,"
             "44.9999999 0.0000009)";
@@ -1829,8 +1834,19 @@ TEST(VGeoFunctionsTest, GeographyStabilizesShellBeforeAdmittingHole) {
         expect_geography_hole_points(polygon);
         expect_geography_raw_binary(polygon);
     }
-    // Legacy STRING admission is intentionally unchanged.
-    const auto hex = geography_test_hex("POLYGON (" + rings[0] + "," + hole + ")");
+    // Legacy WKB and WKT use the same S2 admission path. The near-antipodal
+    // edge of the unstabilized shell can round differently across platforms.
+    const std::string polygon = "POLYGON (" + rings[0] + "," + hole + ")";
+    const auto hex = geography_test_hex(polygon);
+    GeoParseStatus wkb_status;
+    GeoParseStatus wkt_status;
+    const auto wkb = GeoShape::from_wkb(hex.data(), hex.size(), wkb_status);
+    const auto wkt = GeoShape::from_wkt(polygon.data(), polygon.size(), wkt_status);
+    EXPECT_EQ(wkb != nullptr, wkt != nullptr);
+}
+
+TEST(VGeoFunctionsTest, LegacyWkbAdmissionRejectsAnOutsideHole) {
+    const auto hex = geography_test_hex("POLYGON ((0 0,4 0,4 4,0 4,0 0),(5 1,6 1,6 2,5 1))");
     GeoParseStatus status;
     EXPECT_EQ(GeoShape::from_wkb(hex.data(), hex.size(), status), nullptr);
 }
@@ -4103,7 +4119,7 @@ TEST(VGeoFunctionsTest, function_geo_st_contains_const_polygon_across_blocks) {
 }
 
 static void expect_constant_geography_polygon_point_relations(
-        size_t constant_arg, const std::string& polygon,
+        size_t constant_arg, const std::string& polygon, size_t edge_subdivisions,
         const std::vector<std::optional<std::string>>& points) {
     SCOPED_TRACE(constant_arg);
     const size_t count = points.size();
@@ -4113,7 +4129,7 @@ static void expect_constant_geography_polygon_point_relations(
     const auto [initial_checks, initial_builds] = geography_point_polygon_work_for_test();
     EXPECT_EQ(exterior, runner.run(polygon, points, true));
     const auto [reference_checks, reference_builds] = geography_point_polygon_work_for_test();
-    EXPECT_GE(reference_checks - initial_checks, count * count);
+    EXPECT_GE(reference_checks - initial_checks, count * edge_subdivisions);
     EXPECT_EQ(reference_builds, initial_builds);
     EXPECT_EQ(exterior, runner.run(polygon, points));
     EXPECT_EQ(exterior, runner.run(polygon, points));
@@ -4137,19 +4153,23 @@ static void expect_constant_geography_polygon_point_relations(
 }
 
 TEST(VGeoFunctionsTest, ConstantGeographyPolygonReusesIndexForPointPredicates) {
-    constexpr size_t count = 128;
+    constexpr size_t edge_subdivisions = 128;
+    constexpr size_t point_count = 16;
     std::ostringstream polygon_wkt;
     polygon_wkt << std::setprecision(17) << "POLYGON ((";
     std::vector<std::optional<std::string>> points;
-    for (size_t i = 0; i < count; ++i) {
-        polygon_wkt << -10.0 + 20.0 * i / count << " -10,";
-        points.emplace_back(spatial_test_wkb(
-                geography_test_hex("POINT (0 " + std::to_string(-21.0 + 1.0 * i / count) + ")")));
+    for (size_t i = 0; i < edge_subdivisions; ++i) {
+        polygon_wkt << -10.0 + 20.0 * i / edge_subdivisions << " -10,";
+    }
+    for (size_t i = 0; i < point_count; ++i) {
+        points.emplace_back(spatial_test_wkb(geography_test_hex(
+                "POINT (0 " + std::to_string(-21.0 + 1.0 * i / point_count) + ")")));
     }
     polygon_wkt << "10 -10,0 10,-10 -10))";
     const auto polygon = spatial_test_wkb(geography_test_hex(polygon_wkt.str()));
     for (size_t constant_arg : {0, 1}) {
-        expect_constant_geography_polygon_point_relations(constant_arg, polygon, points);
+        expect_constant_geography_polygon_point_relations(constant_arg, polygon, edge_subdivisions,
+                                                          points);
     }
 }
 

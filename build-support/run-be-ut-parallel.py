@@ -455,6 +455,8 @@ class Batch:
         self.units = units  # [(Suite, test names, or None for all of them)]
         self.log = out_dir / (self.name + ".log")
         self.xml = out_dir / (self.name + ".xml")
+        # Config the process's tests wrote outside their declarations (be/test/testutil/test_config.h).
+        self.config_report = out_dir / (self.name + ".config.tsv")
         self.expected, parts = [], []
         for suite, tests in units:
             names = ["%s.%s" % (suite.name, t) for t in (tests or suite.tests)]
@@ -475,6 +477,14 @@ class Batch:
         self.state = None
         self.log_file = None
         self.lock = threading.Lock()
+
+    def config_writes(self):
+        """The lines of the process's config report (none if it wrote no report)."""
+        try:
+            return [line for line in self.config_report.read_text(errors="replace").splitlines()
+                    if line]
+        except OSError:
+            return []
 
 
 class Result:
@@ -700,6 +710,7 @@ class Runner:
     def spawn(self, batch, i):
         env = dict(self.envs[i])
         env["GTEST_FILTER"] = batch.filter
+        env["DORIS_UT_CONFIG_REPORT"] = str(batch.config_report)
         cmd = [self.binary, "--gtest_output=xml:%s" % batch.xml, "--gtest_print_time=true"]
         with open(str(batch.log), "wb") as log:
             proc = subprocess.Popen(cmd, cwd=str(self.layout.cwd(i)), env=env, stdout=log,
@@ -747,7 +758,14 @@ class Runner:
                                 for t in missing]
                 out.error = "%d selected tests did not run" % len(missing)
             failed = any(r.status == FAILED for r in out.results)
-            if batch.rc != 0 and not (batch.rc == 1 and failed):
+            strict_config = self.envs[batch.worker].get("DORIS_UT_CONFIG_STRICT") != "0"
+            writes = batch.config_writes() if strict_config and batch.rc == 1 else []
+            if writes:
+                # doris_be_test exits with 1 when its tests left config that no declaration
+                # covers (be/test/testutil/test_config_report.h), whether or not a test failed.
+                out.error = "left config that no declaration covers: %d write%s in %s" % (
+                    len(writes), "" if len(writes) == 1 else "s", batch.config_report)
+            elif batch.rc != 0 and not (batch.rc == 1 and failed):
                 out.error = "exited with %s after its tests finished%s" % (
                     describe_exit(batch.rc), (": " + st.signature) if st.signature else "")
             return out

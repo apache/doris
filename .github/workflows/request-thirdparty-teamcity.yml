@@ -33,11 +33,12 @@ jobs:
 
   build_linux:
     needs: changes
-    # When selected, only TeamCity publishes the required check. When skipped,
-    # keep the existing check name so unaffected PRs can merge.
+    # Run this job even for unrelated changes so GitHub evaluates its check name.
+    # For selected builds, TeamCity reports the required check after compilation.
     name: ${{ needs.changes.outputs.thirdparty_changes == 'false' && 'Build Third Party Libraries (Linux)' || format('Request thirdparty on TeamCity / {0} / {1}', github.event.pull_request.number, github.sha) }}
-    if: needs.changes.outputs.thirdparty_changes == 'true'
     runs-on: ubuntu-slim
     permissions: {}
     steps:
-      - run: echo 'Selected the Linux thirdparty build for TeamCity.'
+      - env:
+          THIRD_PARTY_CHANGED: ${{ needs.changes.outputs.thirdparty_changes }}
+        run: echo "Linux thirdparty build selected for TeamCity = $THIRD_PARTY_CHANGED"

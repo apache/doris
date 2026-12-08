@@ -49,6 +49,7 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet_info.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/test_config.h"
 #include "util/debug/leakcheck_disabler.h"
 
 using namespace brpc;
@@ -586,7 +587,7 @@ public:
         srand(time(nullptr));
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = std::string(buffer) + "/data_test";
+        test::set_config(config::storage_root_path, std::string(buffer) + "/data_test");
 
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
@@ -1397,8 +1398,7 @@ TEST_F(LoadStreamMgrTest, incremental_close_race_orhpans_streams) {
 
     // Enable the debug point: non-last incremental streams sleep 3s.
     auto debug_point_name = std::string("LoadStream.close_load.delay_incremental_register");
-    bool saved_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     auto* debug_points = DebugPoints::instance();
     debug_points->add(debug_point_name);
     ASSERT_TRUE(debug_points->is_enable(debug_point_name)) << "debug point was not registered!";
@@ -1428,7 +1428,6 @@ TEST_F(LoadStreamMgrTest, incremental_close_race_orhpans_streams) {
                             << "remaining=" << remaining;
 
     debug_points->remove(debug_point_name);
-    config::enable_debug_points = saved_debug_points;
 }
 
 } // namespace doris

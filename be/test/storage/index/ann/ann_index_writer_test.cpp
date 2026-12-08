@@ -40,7 +40,7 @@
 #include "storage/index/index_fs_directory.h"
 #include "storage/segment/array_index_input.h"
 #include "storage/tablet/tablet_schema.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 using namespace doris::vector_search_utils;
 
@@ -285,10 +285,8 @@ TEST_F(AnnIndexWriterTest, RejectNullElementsWithoutWriteTypeHint) {
 }
 
 TEST_F(AnnIndexWriterTest, RejectNullElementsBeforeChangingBuffers) {
-    const bool previous = config::enable_ann_index_empty_array;
-    Defer restore([&] { config::enable_ann_index_empty_array = previous; });
     for (bool allow_empty : {false, true}) {
-        config::enable_ann_index_empty_array = allow_empty;
+        test::set_config(config::enable_ann_index_empty_array, allow_empty);
         TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
         writer.set_vector_index(std::make_shared<MockVectorIndex>());
         const float values[] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -315,9 +313,7 @@ TEST_F(AnnIndexWriterTest, RejectNullElementsBeforeChangingBuffers) {
 }
 
 TEST_F(AnnIndexWriterTest, DistinguishEmptyArraysFromNullElements) {
-    const bool previous = config::enable_ann_index_empty_array;
-    Defer restore([&] { config::enable_ann_index_empty_array = previous; });
-    config::enable_ann_index_empty_array = true;
+    test::set_config(config::enable_ann_index_empty_array, true);
     TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
     writer.set_vector_index(std::make_shared<MockVectorIndex>());
     const float values[] = {1, 2, 3, 4, 5, 6, 7, 8};
@@ -348,9 +344,7 @@ TEST_F(AnnIndexWriterTest, DistinguishEmptyArraysFromNullElements) {
 }
 
 TEST_F(AnnIndexWriterTest, EmptyArraysRequireOptInBeforeChangingBuffers) {
-    const bool previous = config::enable_ann_index_empty_array;
-    Defer restore([&] { config::enable_ann_index_empty_array = previous; });
-    config::enable_ann_index_empty_array = false;
+    test::set_config(config::enable_ann_index_empty_array, false);
     TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
     writer.set_vector_index(std::make_shared<MockVectorIndex>());
     const float values[] = {1, 2, 3, 4};
@@ -371,7 +365,7 @@ TEST_F(AnnIndexWriterTest, EmptyArraysRequireOptInBeforeChangingBuffers) {
     EXPECT_EQ(writer._num_rows_in_data_file, 1);
     EXPECT_EQ(writer._num_rows_in_index_file, 1);
 
-    config::enable_ann_index_empty_array = true;
+    test::set_config(config::enable_ann_index_empty_array, true);
     ASSERT_TRUE(writer.add_array_values(sizeof(float), reinterpret_cast<const uint8_t*>(values),
                                         nullptr, offsets, 2)
                         .ok());
@@ -381,7 +375,7 @@ TEST_F(AnnIndexWriterTest, EmptyArraysRequireOptInBeforeChangingBuffers) {
                                  writer._data_row_ids_in_index.end()),
               (std::vector<Int64> {0, 1}));
 
-    config::enable_ann_index_empty_array = false;
+    test::set_config(config::enable_ann_index_empty_array, false);
     EXPECT_FALSE(writer.add_array_values(sizeof(float), nullptr, nullptr, empty, 1).ok());
     EXPECT_EQ(writer._num_rows_in_data_file, 3);
     EXPECT_EQ(writer._num_rows_in_index_file, 2);
@@ -389,9 +383,7 @@ TEST_F(AnnIndexWriterTest, EmptyArraysRequireOptInBeforeChangingBuffers) {
 }
 
 TEST_F(AnnIndexWriterTest, EmptyArraysPreserveRowidsAcrossBatches) {
-    const bool previous_empty_array = config::enable_ann_index_empty_array;
-    config::enable_ann_index_empty_array = true;
-    Defer restore_empty_array([&] { config::enable_ann_index_empty_array = previous_empty_array; });
+    test::set_config(config::enable_ann_index_empty_array, true);
     TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
     writer.set_vector_index(std::make_shared<MockVectorIndex>());
     const std::vector<float> values {1, 2, 3, 4, 5, 6, 7, 8};
@@ -425,12 +417,8 @@ TEST_F(AnnIndexWriterTest, EmptyArraysPreserveRowidsAcrossBatches) {
 }
 
 TEST_F(AnnIndexWriterTest, FinishUsesSparseLabelsIncludingAllEmptySegments) {
-    const bool previous_empty_array = config::enable_ann_index_empty_array;
-    config::enable_ann_index_empty_array = true;
-    Defer restore_empty_array([&] { config::enable_ann_index_empty_array = previous_empty_array; });
-    const auto previous_min = config::ann_index_build_min_segment_rows;
-    config::ann_index_build_min_segment_rows = 0;
-    Defer restore([&] { config::ann_index_build_min_segment_rows = previous_min; });
+    test::set_config(config::enable_ann_index_empty_array, true);
+    test::set_config(config::ann_index_build_min_segment_rows, 0);
     for (bool all_empty : {false, true}) {
         TestAnnIndexColumnWriter writer(_index_file_writer.get(), _tablet_index.get());
         auto index = std::make_shared<MockVectorIndex>();
@@ -749,10 +737,7 @@ TEST_F(AnnIndexWriterTest, TestNoTrainIndexAddsAtFinish) {
 }
 
 TEST_F(AnnIndexWriterTest, TestNoTrainIndexSkipsWhenRowsLessThanMinSegmentRows) {
-    const int64_t old_min_segment_rows = config::ann_index_build_min_segment_rows;
-    config::ann_index_build_min_segment_rows = 5;
-    doris::Defer restore_config {
-            [&] { config::ann_index_build_min_segment_rows = old_min_segment_rows; }};
+    test::set_config(config::ann_index_build_min_segment_rows, 5);
 
     auto mock_index = std::make_shared<MockVectorIndex>();
     auto writer = std::make_unique<TestAnnIndexColumnWriter>(_index_file_writer.get(),
@@ -793,10 +778,7 @@ TEST_F(AnnIndexWriterTest, TestNoTrainIndexSkipsWhenRowsLessThanMinSegmentRows) 
 }
 
 TEST_F(AnnIndexWriterTest, TestTrainRequiredIndexUsesEffectiveMinSegmentRows) {
-    const int64_t old_min_segment_rows = config::ann_index_build_min_segment_rows;
-    config::ann_index_build_min_segment_rows = 10;
-    doris::Defer restore_config {
-            [&] { config::ann_index_build_min_segment_rows = old_min_segment_rows; }};
+    test::set_config(config::ann_index_build_min_segment_rows, 10);
 
     auto mock_index = std::make_shared<MockVectorIndex>();
     auto writer = std::make_unique<TestAnnIndexColumnWriter>(_index_file_writer.get(),

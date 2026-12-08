@@ -1937,60 +1937,62 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
     RETURN_IF_ERROR(_parse_deletion_vector_file(options.current_range.table_format_params, &desc,
                                                 &has_delete_file));
     if (has_delete_file) {
-        DORIS_CHECK(options.cache != nullptr);
         Status create_status = Status::OK();
 
         bool decoded_cache_hit = false;
-        _deletion_vector = options.cache->get<DeletionVector>(
-                desc.key,
-                [&]() -> std::shared_ptr<DeletionVector> {
-                    auto deletion_vector = std::make_shared<DeletionVector>();
+        const auto load = [&]() -> std::shared_ptr<DeletionVector> {
+            auto deletion_vector = std::make_shared<DeletionVector>();
 
-                    DeletionVectorReader dv_reader(_runtime_state, _scanner_profile, *_scan_params,
-                                                   desc, _io_ctx.get());
-                    create_status = dv_reader.open();
-                    if (!create_status.ok()) [[unlikely]] {
-                        return nullptr;
-                    }
+            DeletionVectorReader dv_reader(_runtime_state, _scanner_profile, *_scan_params, desc,
+                                           _io_ctx.get(), options.cache);
+            create_status = dv_reader.open();
+            if (!create_status.ok()) [[unlikely]] {
+                return nullptr;
+            }
 
-                    DBUG_EXECUTE_IF("TableReader.parse_deletion_vector.io_error", {
-                        create_status =
-                                Status::IOError("injected format v2 deletion vector read failure");
-                        return nullptr;
-                    });
-                    DBUG_EXECUTE_IF("TableReader.parse_deletion_vector.should_stop", {
-                        create_status = Status::EndOfFile("stop read.");
-                        return nullptr;
-                    });
-                    std::vector<char> buffer;
-                    if (desc.format == DeleteFileDesc::Format::PAIMON) {
-                        create_status = read_paimon_deletion_vector_buffer(dv_reader, desc, buffer);
-                    } else {
-                        buffer.resize(desc.size);
-                        create_status = dv_reader.read_at(desc.start_offset,
-                                                          {buffer.data(), buffer.size()});
-                    }
-                    const auto& file_cache_stats = dv_reader.file_cache_statistics();
-                    COUNTER_UPDATE(_profile.dv_file_cache_hit_count,
-                                   file_cache_stats.num_local_io_total);
-                    COUNTER_UPDATE(_profile.dv_file_cache_miss_count,
-                                   file_cache_stats.num_remote_io_total);
-                    COUNTER_UPDATE(_profile.dv_file_cache_peer_read_count,
-                                   file_cache_stats.num_peer_io_total);
-                    if (!create_status.ok()) [[unlikely]] {
-                        return nullptr;
-                    }
+            DBUG_EXECUTE_IF("TableReader.parse_deletion_vector.io_error", {
+                create_status = Status::IOError("injected format v2 deletion vector read failure");
+                return nullptr;
+            });
+            DBUG_EXECUTE_IF("TableReader.parse_deletion_vector.should_stop", {
+                create_status = Status::EndOfFile("stop read.");
+                return nullptr;
+            });
+            std::vector<char> buffer;
+            if (desc.format == DeleteFileDesc::Format::PAIMON) {
+                create_status = read_paimon_deletion_vector_buffer(dv_reader, desc, buffer);
+            } else {
+                buffer.resize(desc.size);
+                create_status =
+                        dv_reader.read_at(desc.start_offset, {buffer.data(), buffer.size()});
+            }
+            const auto& file_cache_stats = dv_reader.file_cache_statistics();
+            COUNTER_UPDATE(_profile.dv_file_cache_hit_count, file_cache_stats.num_local_io_total);
+            COUNTER_UPDATE(_profile.dv_file_cache_miss_count, file_cache_stats.num_remote_io_total);
+            COUNTER_UPDATE(_profile.dv_file_cache_peer_read_count,
+                           file_cache_stats.num_peer_io_total);
+            if (!create_status.ok()) [[unlikely]] {
+                return nullptr;
+            }
 
-                    SCOPED_TIMER(_profile.parse_delete_file_time);
-                    create_status = parse_deletion_vector(buffer.data(), buffer.size(), desc.format,
-                                                          deletion_vector.get());
-                    if (!create_status.ok()) [[unlikely]] {
-                        return nullptr;
-                    }
-                    COUNTER_UPDATE(_profile.num_delete_rows, deletion_vector->cardinality());
-                    return deletion_vector;
-                },
-                &decoded_cache_hit);
+            SCOPED_TIMER(_profile.parse_delete_file_time);
+            create_status = parse_deletion_vector(buffer.data(), buffer.size(), desc.format,
+                                                  deletion_vector.get());
+            if (!create_status.ok()) [[unlikely]] {
+                return nullptr;
+            }
+            COUNTER_UPDATE(_profile.num_delete_rows, deletion_vector->cardinality());
+            return deletion_vector;
+        };
+        // A decoded path/range cache hit cannot authenticate this statement's independent DV key.
+        // The disk-backed File Cache remains eligible because it stores only ciphertext.
+        if (desc.encryption_info != nullptr) {
+            _deletion_vector = load();
+        } else {
+            DORIS_CHECK(options.cache != nullptr);
+            _deletion_vector =
+                    options.cache->get<DeletionVector>(desc.key, load, &decoded_cache_hit);
+        }
         RETURN_IF_ERROR(create_status);
         COUNTER_UPDATE(decoded_cache_hit ? _profile.decoded_dv_cache_hit_count
                                          : _profile.decoded_dv_cache_miss_count,
