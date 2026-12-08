@@ -48,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 class MTMVRewriteInvalidationRaceTest {
@@ -140,37 +141,26 @@ class MTMVRewriteInvalidationRaceTest {
     }
 
     @Test
-    void cacheInvalidationDoesNotHoldTheDependencyIndexLock() throws Exception {
+    void cacheInvalidationDoesNotHoldTheDependencyIndexLock() {
         MTMVRelationManager manager = new MTMVRelationManager();
         BaseTableInfo source = name("lake", "source", "t");
         manager.refreshMTMVCache(relation(source, false), name("internal", "views", "dependent"));
         MTMV view = Mockito.mock(MTMV.class);
-        CountDownLatch cacheInvalidation = new CountDownLatch(1);
-        CountDownLatch finishInvalidation = new CountDownLatch(1);
+        Object relationLock = Deencapsulation.getField(manager, "relationLock");
+        AtomicBoolean heldRelationLock = new AtomicBoolean();
         Mockito.doAnswer(invocation -> {
-            cacheInvalidation.countDown();
-            Assertions.assertTrue(finishInvalidation.await(5, TimeUnit.SECONDS));
+            heldRelationLock.set(Thread.holdsLock(relationLock));
             return null;
         }).when(view).invalidateRewriteCache();
-        ExecutorService workers = Executors.newFixedThreadPool(2);
-        try {
-            Future<?> invalidate = workers.submit(() -> {
-                try (MockedStatic<Env> ignored = localView(view)) {
-                    manager.invalidateRewriteCaches("lake", "source", "t");
-                }
-            });
-            Assertions.assertTrue(cacheInvalidation.await(5, TimeUnit.SECONDS));
-            // Refresh completion can already own an MV write lock. It must still update the index
-            // while another invalidation waits for that MV lock.
-            workers.submit(() -> manager.refreshMTMVCache(relation(source, false),
-                    name("internal", "views", "another"))).get(5, TimeUnit.SECONDS);
-            finishInvalidation.countDown();
-            invalidate.get(5, TimeUnit.SECONDS);
-        } finally {
-            finishInvalidation.countDown();
-            workers.shutdownNow();
-            Assertions.assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
+
+        try (MockedStatic<Env> ignored = localView(view)) {
+            manager.invalidateRewriteCaches("lake", "source", "t");
         }
+
+        // Refresh completion can hold an MV write lock while updating the dependency index.
+        Mockito.verify(view).invalidateRewriteCache();
+        Assertions.assertFalse(heldRelationLock.get(),
+                "release the dependency index lock before taking the MV write lock");
     }
 
     private static void awaitDiscoveryOrIndexLock(Future<?> discovery, Thread reader, Thread writer)
