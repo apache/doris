@@ -85,7 +85,7 @@ class IcebergGcsSdkOptionsTest {
             Configuration conf = new Configuration(false);
             conf.set("fs.gs.impl", "example.GcsFileSystem");
             properties.toFileIOProperties(ImmutableList.of(), options, conf);
-            Assertions.assertEquals(COMPAT_RESOLVER,
+            Assertions.assertEquals(alias.isEmpty() ? null : COMPAT_RESOLVER,
                     options.get(CatalogProperties.FILE_IO_IMPL), key + ": " + alias);
             Assertions.assertEquals("fixture", options.get(key));
         }
@@ -263,7 +263,7 @@ class IcebergGcsSdkOptionsTest {
             String bucket = "sdk-config-hmac-" + (alias.isEmpty() ? "default" : alias.contains(".") ? "alias" : "raw");
             String location = "gs://" + bucket + "/metadata.json";
             try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                    options.get(CatalogProperties.FILE_IO_IMPL), options, conf)) {
+                    options.getOrDefault(CatalogProperties.FILE_IO_IMPL, COMPAT_RESOLVER), options, conf)) {
                 // Check the delegate before opening: an incorrect SDK route must not contact a real bucket.
                 Assertions.assertEquals(HADOOP, io.ioClass(location).getName());
                 try (SeekableInputStream input = io.newInputFile(location, content.length).newStream()) {

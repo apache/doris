@@ -87,8 +87,9 @@ class IcebergGcsRoutingCompatibilityTest {
                 Configuration conf = new Configuration(false);
                 conf.set("fs.gs.impl", "example.GcsFileSystem");
                 properties.toFileIOProperties(ImmutableList.of(), options, conf);
-                // The scope-aware resolver preserves the options while selecting the effective identity at use time.
-                Assertions.assertEquals(HADOOP_GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL),
+                // Unset REST choices await server defaults; explicit resolvers preserve deferred scope selection.
+                Assertions.assertEquals(rest && ioKey.isEmpty() ? null : HADOOP_GCS_RESOLVER,
+                        options.get(CatalogProperties.FILE_IO_IMPL),
                         key + ": " + ioKey);
                 Assertions.assertEquals(value, options.get(key));
             }
@@ -154,7 +155,7 @@ class IcebergGcsRoutingCompatibilityTest {
             properties.toFileIOProperties(ImmutableList.of(StorageProperties.createPrimary(raw)), options, conf);
             Assertions.assertEquals("test-access-key", conf.get("fs.s3a.access.key"));
             Assertions.assertFalse(raw.containsKey("fs.gs.impl"));
-            Assertions.assertEquals(HADOOP_GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+            Assertions.assertNull(options.get(CatalogProperties.FILE_IO_IMPL));
         } finally {
             Config.hadoop_config_dir = previousDirectory;
         }

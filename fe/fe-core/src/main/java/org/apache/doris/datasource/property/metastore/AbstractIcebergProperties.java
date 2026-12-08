@@ -308,7 +308,8 @@ public abstract class AbstractIcebergProperties extends MetastoreProperties {
             Map<String, String> fileIOProperties, Configuration conf) {
         boolean rest = IcebergExternalCatalog.ICEBERG_REST.equals(getIcebergCatalogType());
         String ioImpl = fileIOProperties.get(CatalogProperties.FILE_IO_IMPL);
-        if (!ResolvingFileIO.class.getName().equals(ioImpl) && !(rest && ioImpl == null)) {
+        // Leave an absent REST choice unset: injecting a client value would override server defaults.
+        if (!ResolvingFileIO.class.getName().equals(ioImpl)) {
             return;
         }
         if (rest) {

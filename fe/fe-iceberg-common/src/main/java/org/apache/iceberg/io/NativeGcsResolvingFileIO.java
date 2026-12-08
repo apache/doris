@@ -78,8 +78,11 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
             return GCS_FILE_IO_IMPL;
         }
         // Project selection is not authentication. SDK-only options must never silently replace HMAC with ADC.
-        if (properties().containsKey("gs.access_key") || hasHadoopGcsConfiguration()) {
-            boolean operatorAdc = !properties().containsKey("gs.access_key") && usesOperatorAdc();
+        // Credential resolution treats blank keys as absent, so they must not block equivalent operator ADC.
+        String accessKey = properties().get("gs.access_key");
+        boolean hasHmacKey = accessKey != null && !accessKey.isBlank();
+        if (hasHmacKey || hasHadoopGcsConfiguration()) {
+            boolean operatorAdc = !hasHmacKey && usesOperatorAdc();
             for (String key : effective.keySet()) {
                 if (requiresSdkStorage(key)) {
                     // The SDK preserves these data options with the same unimpersonated operator ADC.

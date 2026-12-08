@@ -37,7 +37,11 @@ import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.BaseViewSessionCatalog;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.SessionCatalog;
+import org.apache.iceberg.io.NativeGcsResolvingFileIO;
+import org.apache.iceberg.io.ResolvingFileIO;
+import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTSessionCatalog;
+import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.rest.auth.AuthProperties;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 import org.apache.logging.log4j.LogManager;
@@ -292,7 +296,20 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
      */
     protected RESTSessionCatalog buildRestSessionCatalog(String catalogName, Map<String, String> catalogProps,
             Configuration configuration) {
-        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog();
+        RESTSessionCatalog sessionCatalog = new RESTSessionCatalog(
+                props -> HTTPClient.builder(props).uri(props.get(CatalogProperties.URI))
+                        .withHeaders(RESTUtil.configHeaders(props)).build(),
+                (context, props) -> {
+                    // The SDK invokes this builder after merging server defaults/overrides and table config.
+                    // Preserve specific FileIO choices and let the SDK attach this table's storage credentials.
+                    Map<String, String> ioProperties = new HashMap<>(props);
+                    String ioImpl = ioProperties.get(CatalogProperties.FILE_IO_IMPL);
+                    if (ioImpl == null || ResolvingFileIO.class.getName().equals(ioImpl)) {
+                        ioImpl = NativeGcsResolvingFileIO.class.getName();
+                    }
+                    ioProperties.put(CatalogProperties.FILE_IO_IMPL, ioImpl);
+                    return CatalogUtil.loadFileIO(ioImpl, ioProperties, configuration);
+                });
         CatalogUtil.configureHadoopConf(sessionCatalog, configuration);
         sessionCatalog.initialize(catalogName, catalogProps);
         return sessionCatalog;
