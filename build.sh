@@ -508,7 +508,7 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
       ! -s "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
       ! -s "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
       -e "${DORIS_THIRDPARTY}/installed/lib64/.paimon-installing" ]] ||
-      { [[ "${CHECK_NATIVE_ZSTD}" -eq 1 ]] && ! check_zstd_provenance "${DORIS_THIRDPARTY}/installed"; }; then
+      { [[ "${CHECK_NATIVE_ZSTD}" -eq 1 ]] && ! check_zstd_provenance "${DORIS_THIRDPARTY}/installed" --rust; }; then
     # Compilation images may contain only installed artifacts; never erase them without a rebuild source.
     if [[ ! -f "${DORIS_THIRDPARTY}/build-thirdparty.sh" ]]; then
         echo "Third-party dependencies require a rebuild, but build-thirdparty.sh is missing." >&2
@@ -526,7 +526,7 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
     fi
     # An external source tree can rebuild successfully with older dependency pins.
     if [[ "${CHECK_NATIVE_ZSTD}" -eq 1 ]]; then
-        require_zstd_provenance "${DORIS_THIRDPARTY}/installed"
+        require_zstd_provenance "${DORIS_THIRDPARTY}/installed" --rust
     fi
 fi
 

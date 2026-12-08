@@ -1501,6 +1501,9 @@ Other dependencies:
     * cyrus-sasl: 2.1.27 -- licenses/LICENSE-cyrus-sasl.txt
     * librdkafka: 2.11.0 -- licenses/LICENSE-librdkafka.txt
     * zstd: 1.6.0 -- licenses/LICENSE-zstd.txt
+    * Rust zstd bindings (Lance/Paimon) -- licenses/LICENSE-rust-zstd.txt
+        - zstd: 0.13.6, 0.14.5; zstd-safe: 7.4.2, 8.4.0 (BSD-3-Clause)
+        - zstd-sys: 2.2.0+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause)
     * brotli: 1.0.9 -- licenses/LICENSE-brotli.txt
     * bitshuffle: 0.5.1 -- licenses/LICENSE-bigshuffle.txt
     * fmt: 7.1.3 -- licenses/LICENSE-fmt.txt

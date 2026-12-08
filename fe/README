@@ -52,8 +52,13 @@ Prebuilt third-party directories must contain lib64/libzstd.a and its
 libzstd.a.zstd-1.6.0.sha256 checksum, written by thirdparty/build-thirdparty.sh.
 Builds reject missing or mismatched checksums. Refresh the compilation image or
 rebuild zstd from a third-party source tree matching the Doris revision.
-Lance/Paimon Rust bindings and the standalone CDC client retain their existing
-zstd dependencies.
+BE Lance/Paimon Rust bindings use zstd-sys 2.2.0+zstd.1.6.0. Cargo's build-script
+override supplies static:-bundle=zstd, so these archives contain no C zstd copy.
+BE links their codec calls to Doris libzstd.a. The zstd 1.6.0 default keeps legacy
+support disabled: standard frames remain supported; pre-0.8 frames are rejected.
+The Rust archives also require their .zstd-1.6.0-external.sha256 build checksums.
+Rebuild both SDKs with the same Rust toolchain when updating an existing SDK.
+The standalone CDC client retains its existing zstd dependencies.
 
 Build helpers require Python 3.6 or newer. They also accept AlmaLinux 8's
 /usr/libexec/platform-python. Set DORIS_BUILD_PYTHON3 for a nonstandard interpreter.

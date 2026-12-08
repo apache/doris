@@ -19,4 +19,4 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "${ROOT}/build-support/python3.sh"
-doris_python3 "${ROOT}/build-support/tests/test-isolate-zstd.py"
+doris_python3 "${ROOT}/build-support/tests/test-rust-zstd.py"

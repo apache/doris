@@ -4,7 +4,9 @@ Generated from lance-c v0.1.2 Cargo.lock using:
 cargo +1.91.0 tree --locked --edges normal,build
 
 This list excludes dev/test-only dependency edges. License values are SPDX
-expressions from Cargo package metadata.
+expressions from Cargo package metadata. The zstd entries below are updated
+for the Doris zstd 1.6.0 dependency patch; their license texts are in
+LICENSE-rust-zstd.txt.
 
 (Apache-2.0 OR MIT) AND BSD-3-Clause
     * encoding_rs: 0.8.35
@@ -198,6 +200,11 @@ BSD-3-Clause
     * alloc-stdlib: 0.2.2
     * snap: 1.1.1
     * subtle: 2.6.1
+    * zstd: 0.13.6
+    * zstd-safe: 7.4.2
+
+BSD-3-Clause AND BSD-2-Clause
+    * zstd-sys: 2.2.0+zstd.1.6.0
 
 BSD-3-Clause AND MIT
     * brotli: 8.0.2
@@ -340,7 +347,6 @@ MIT
     * winnow: 1.0.0
     * wyz: 0.5.1
     * zmij: 1.0.21
-    * zstd: 0.13.3
 
 MIT OR Apache-2.0
     * aes: 0.8.4
@@ -544,7 +550,6 @@ MIT OR Apache-2.0
     * url: 2.5.8
     * wkb: 0.9.2
     * wkt: 0.14.0
-    * zstd-safe: 7.2.4
 
 MIT OR Zlib OR Apache-2.0
     * miniz_oxide: 0.8.9
@@ -570,7 +575,6 @@ MIT/Apache-2.0
     * tagptr: 0.2.0
     * version_check: 0.9.5
     * xmlparser: 0.13.6
-    * zstd-sys: 2.0.16+zstd.1.5.7
 
 MIT/BSD-3-Clause
     * rust-stemmers: 1.2.0

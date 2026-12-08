@@ -49,6 +49,7 @@ TP_CXX_STANDARD=20
 export DORIS_HOME="${curdir}/.."
 export TP_DIR="${curdir}"
 . "${TP_DIR}/zstd-provenance.sh"
+. "${TP_DIR}/rust-zstd.sh"
 
 # include custom environment variables
 if [[ -f "${DORIS_HOME}/env.sh" ]]; then
@@ -2602,7 +2603,10 @@ build_lance_c() {
         cargo_env+=("CFLAGS=${CFLAGS:-} -std=gnu17")
     fi
 
-    local cargo_args=(build --release --locked)
+    require_zstd_provenance "${TP_INSTALL_DIR}"
+    local zstd_config="${PWD}/${BUILD_DIR}/doris-zstd.toml"
+    write_rust_zstd_config "${TP_INSTALL_DIR}" "${zstd_config}"
+    local cargo_args=(build --release --locked --config "${zstd_config}")
     if [[ "$(echo "${LANCE_C_CARGO_OFFLINE}" | tr '[:lower:]' '[:upper:]')" == "ON" ]]; then
         cargo_args+=(--offline)
     fi
@@ -2612,6 +2616,7 @@ build_lance_c() {
     rm -rf "${TP_INSTALL_DIR}/include/lance"
     cp -av include/lance "${TP_INSTALL_DIR}/include/"
     install_rust_archive "${BUILD_DIR}/release/liblance_c.a"
+    record_zstd_provenance "${TP_INSTALL_DIR}" liblance_c.a zstd-1.6.0-external
 }
 
 build_paimon_rust() {
@@ -2682,7 +2687,10 @@ build_paimon_rust() {
         cargo_env+=("CFLAGS=${CFLAGS:-} -std=gnu17")
     fi
 
-    local cargo_args=(build --release --locked -p paimon-c --features paimon/storage-hdfs)
+    require_zstd_provenance "${TP_INSTALL_DIR}"
+    local zstd_config="${PWD}/${BUILD_DIR}/doris-zstd.toml"
+    write_rust_zstd_config "${TP_INSTALL_DIR}" "${zstd_config}"
+    local cargo_args=(build --release --locked --config "${zstd_config}" -p paimon-c --features paimon/storage-hdfs)
     # cbindgen invokes cargo metadata itself; command-line flags on the build
     # and install calls do not propagate to that child process.
     cargo_env+=("CARGO=${cargo_bin}")
@@ -2734,6 +2742,7 @@ EOF
         --output "${BUILD_DIR}/release/paimon.h"
 
     install_paimon_rust "${BUILD_DIR}/release/libpaimon_c.a" "${BUILD_DIR}/release/paimon.h"
+    record_zstd_provenance "${TP_INSTALL_DIR}" libpaimon_c.a zstd-1.6.0-external
 }
 
 if [[ "${#packages[@]}" -eq 0 ]]; then

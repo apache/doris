@@ -54,10 +54,26 @@ import sys
 assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o644, "SDK consumers must be able to read the checksum"
 PYTEST
 check_zstd_provenance "${fixture}/installed"
-# Rust libraries retain their own build inputs and need no zstd provenance.
+# Main-only consumers do not require Rust SDKs. Native BE and UT do.
 echo old >"${fixture}/installed/lib64/liblance_c.a"
 echo old >"${fixture}/installed/lib64/libpaimon_c.a"
 check_zstd_provenance "${fixture}/installed"
+if check_zstd_provenance "${fixture}/installed" --rust 2>/dev/null; then
+    echo "Old Rust archives must fail provenance checks" >&2
+    exit 1
+fi
+for archive in liblance_c.a libpaimon_c.a; do
+    record_zstd_provenance "${fixture}/installed" "${archive}" zstd-1.6.0-external
+done
+check_zstd_provenance "${fixture}/installed" --rust
+for archive in liblance_c.a libpaimon_c.a; do
+    echo replaced >"${fixture}/installed/lib64/${archive}"
+    if check_zstd_provenance "${fixture}/installed" --rust 2>/dev/null; then
+        echo "Replaced Rust archives must fail provenance checks" >&2
+        exit 1
+    fi
+    record_zstd_provenance "${fixture}/installed" "${archive}" zstd-1.6.0-external
+done
 echo old >"${fixture}/installed/lib64/libzstd.a"
 if check_zstd_provenance "${fixture}/installed" 2>/dev/null; then
     echo "Replaced native archives must fail provenance checks" >&2
@@ -109,12 +125,15 @@ git() { echo submodule >> "$EVENTS"; }
 
     installed = root / "thirdparty/installed/lib64"
     installed.mkdir(parents=True)
-    for name in ("libzstd.a",):
+    for name in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
         (installed / name).write_text("current")
     subprocess.run(["bash", "-ec", '''
 . "$DORIS_THIRDPARTY/zstd-provenance.sh"
 for archive in libzstd.a; do
     record_zstd_provenance "$DORIS_THIRDPARTY/installed" "$archive"
+done
+for archive in liblance_c.a libpaimon_c.a; do
+    record_zstd_provenance "$DORIS_THIRDPARTY/installed" "$archive" zstd-1.6.0-external
 done
 '''], env=env, check=True)
     result, calls = run()

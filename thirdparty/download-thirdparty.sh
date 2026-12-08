@@ -792,8 +792,22 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " LANCE_C " ]]; then
             -p1 <"${TP_PATCH_DIR}/lance-c-foyer.patch"
         printf '%s\n' "${foyer_patch_checksum}" > "${PATCHED_MARK}_foyer"
     fi
+    if [[ ! -f "${PATCHED_MARK}_zstd_1_6_0" ]]; then
+        patch --batch --forward --fuzz=0 -p1 <"${TP_PATCH_DIR}/lance-c-zstd-1.6.0.patch"
+        touch "${PATCHED_MARK}_zstd_1_6_0"
+    fi
     cd -
     echo "Finished patching ${LANCE_C_SOURCE}"
+fi
+
+if [[ " ${TP_ARCHIVES[*]} " =~ " PAIMON_RUST " ]]; then
+    cd "${TP_SOURCE_DIR}/${PAIMON_RUST_SOURCE}"
+    if [[ ! -f "${PATCHED_MARK}_zstd_1_6_0" ]]; then
+        patch --batch --forward --fuzz=0 -p1 <"${TP_PATCH_DIR}/paimon-rust-zstd-1.6.0.patch"
+        touch "${PATCHED_MARK}_zstd_1_6_0"
+    fi
+    cd -
+    echo "Finished patching ${PAIMON_RUST_SOURCE}"
 fi
 
 if [[ " ${TP_ARCHIVES[*]} " =~ " CCTZ " ]] ; then

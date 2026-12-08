@@ -72,13 +72,14 @@ class PaimonBuildTest(unittest.TestCase):
         for name in files:
             if name != missing:
                 self.write("installed/" + name, "" if name == empty else "complete")
-        for archive in ("libzstd.a",):
+        for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
             if archive != stale and (self.work / "installed/lib64" / archive).exists():
                 entries = []
                 for name in (archive,):
                     contents = (self.work / "installed/lib64" / name).read_bytes()
                     entries.append(hashlib.sha256(contents).hexdigest() + "  " + name)
-                self.write("installed/lib64/" + archive + ".zstd-1.6.0.sha256", "\n".join(entries) + "\n")
+                build_id = "zstd-1.6.0" if archive == "libzstd.a" else "zstd-1.6.0-external"
+                self.write("installed/lib64/" + archive + "." + build_id + ".sha256", "\n".join(entries) + "\n")
         # Execute the real installation gate, replacing only the expensive build.
         if not installed_only:
             self.executable("build-thirdparty.sh", '''
@@ -88,9 +89,11 @@ mkdir -p "${DORIS_THIRDPARTY}/installed/lib64"
 for archive in libzstd.a liblance_c.a libpaimon_c.a; do
     echo rebuilt > "${DORIS_THIRDPARTY}/installed/lib64/${archive}"
 done
-for archive in libzstd.a; do
+for archive in libzstd.a liblance_c.a libpaimon_c.a; do
     if [[ "${REBUILD_STALE}" != all && "${REBUILD_STALE}" != "${archive}" ]]; then
-        record_zstd_provenance "${DORIS_THIRDPARTY}/installed" "${archive}"
+        build_id=zstd-1.6.0-external
+        if [[ "${archive}" == libzstd.a ]]; then build_id=zstd-1.6.0; fi
+        record_zstd_provenance "${DORIS_THIRDPARTY}/installed" "${archive}" "${build_id}"
     fi
 done
 ''')
@@ -121,18 +124,22 @@ done
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
 
     def test_successful_stale_rebuild_is_rejected(self):
-        for stale in ("all", "libzstd.a"):
+        for stale in ("all", "libzstd.a", "liblance_c.a", "libpaimon_c.a"):
             with self.subTest(stale=stale):
                 self.check_install("Linux", None, expect_rebuild=True, stale="libzstd.a",
                                    rebuild_stale=stale)
 
     def test_stale_zstd_archive_rebuilds(self):
-        for archive in ("libzstd.a",):
+        for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
             with self.subTest(archive=archive):
                 self.check_install("Linux", None, expect_rebuild=True, stale=archive)
 
     def test_stale_installed_only_image_preserves_dependencies(self):
-        self.check_install("Linux", None, expect_rebuild=True, installed_only=True, stale="libzstd.a")
+        for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+            with self.subTest(archive=archive):
+                self.check_install("Linux", None, expect_rebuild=True, installed_only=True, stale=archive)
+                for stamp in (self.work / "installed/lib64").glob("*.sha256"):
+                    stamp.unlink()
 
     def test_java_targets_reuse_sdk_without_zstd_provenance(self):
         self.check_install("Linux", None, installed_only=True, stale="libzstd.a", build_be=0)
@@ -328,6 +335,8 @@ done
     --version) echo 'cargo 1.95.0' ;;
     build)
         test "$OPENSSL_DIR" = "$TP_INSTALL_DIR"
+        [[ "$*" == *"--config $CARGO_TARGET_DIR/doris-zstd.toml"* ]]
+        grep -q 'static:-bundle=zstd' "$CARGO_TARGET_DIR/doris-zstd.toml"
         mkdir -p "$CARGO_TARGET_DIR/release"
         printf 'archive' > "$CARGO_TARGET_DIR/release/libpaimon_c.a"
         ;;
@@ -356,7 +365,11 @@ printf '/* Generated test header */\n' > "$2"
             self.env["CARGO"] = str(cargo)
         if inherited_offline:
             self.env["CARGO_NET_OFFLINE"] = inherited_offline
-        result = self.run_bash("check_if_source_exist() { :; }\n" + self.archive_installer()
+        self.write("installed/lib64/libzstd.a", "current")
+        setup = '. "' + str(ROOT / "thirdparty/zstd-provenance.sh") + '"\n'
+        setup += '. "' + str(ROOT / "thirdparty/rust-zstd.sh") + '"\n'
+        setup += 'record_zstd_provenance "$TP_INSTALL_DIR" libzstd.a\n'
+        result = self.run_bash(setup + "check_if_source_exist() { :; }\n" + self.archive_installer()
                                + "\n" + function + "\nbuild_paimon_rust")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         expected = "true" if offline.upper() == "ON" else inherited_offline or "unset"

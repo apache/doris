@@ -115,11 +115,11 @@ add_thirdparty(arrow_dataset LIB64)
 add_thirdparty(arrow_acero LIB64)
 add_thirdparty(adbc_driver_manager LIB64)
 add_thirdparty(parquet LIB64)
-include(${CMAKE_CURRENT_LIST_DIR}/isolate_rust_zstd.cmake)
 # liblance_c.a contains compiler_builtins cbrt symbols. Place libm before it
 # so the final linker resolves C math symbols from the system library first
 add_thirdparty(lance_c LIB64 NOTADD)
-isolate_rust_zstd(lance_c)
+# Rust staticlibs keep external ZSTD_* references; the final BE link supplies Doris zstd.
+target_link_libraries(lance_c INTERFACE zstd)
 # liblance_c.a contains compiler_builtins cbrt symbols. Place libm before it
 # so the final linker resolves C math symbols from the system library first.
 if (NOT GLIBC_COMPATIBILITY)
@@ -129,7 +129,7 @@ endif()
 # would otherwise steal libm symbols. Place libm before it so the final linker
 # resolves C math symbols from the system library first.
 add_thirdparty(paimon_c LIB64 NOTADD)
-isolate_rust_zstd(paimon_c)
+target_link_libraries(paimon_c INTERFACE zstd)
 if (NOT GLIBC_COMPATIBILITY)
     list(APPEND COMMON_THIRDPARTY m paimon_c)
 endif()
