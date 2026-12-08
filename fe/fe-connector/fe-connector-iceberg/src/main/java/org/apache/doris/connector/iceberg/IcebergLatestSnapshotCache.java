@@ -61,20 +61,16 @@ final class IcebergLatestSnapshotCache {
     static final class CachedSnapshot {
         final long snapshotId;
         final long schemaId;
-        final long rowCount;
-        final String statisticsVersion;
         final ConnectorMvccPartitionView.Style emptyPartitionStyle;
 
         CachedSnapshot(long snapshotId, long schemaId) {
-            this(snapshotId, schemaId, -1, null, ConnectorMvccPartitionView.Style.UNPARTITIONED);
+            this(snapshotId, schemaId, ConnectorMvccPartitionView.Style.UNPARTITIONED);
         }
 
-        CachedSnapshot(long snapshotId, long schemaId, long rowCount, String statisticsVersion,
+        CachedSnapshot(long snapshotId, long schemaId,
                 ConnectorMvccPartitionView.Style emptyPartitionStyle) {
             this.snapshotId = snapshotId;
             this.schemaId = schemaId;
-            this.rowCount = rowCount;
-            this.statisticsVersion = statisticsVersion;
             this.emptyPartitionStyle = emptyPartitionStyle;
         }
     }

@@ -33,18 +33,6 @@ import org.junit.jupiter.api.Test;
 public class ConnectorMvccSnapshotTest {
 
     @Test
-    public void snapshotStatisticsAreOptionalAndPartOfThePin() {
-        ConnectorMvccSnapshot unknown = fullSnapshot();
-        ConnectorMvccSnapshot measured = fullSnapshotBuilder().statistics(4096, "table:1:2").build();
-        ConnectorMvccSnapshot replaced = fullSnapshotBuilder().statistics(4096, "other-table:1:2").build();
-        Assertions.assertEquals(-1, unknown.getRowCount());
-        Assertions.assertFalse(unknown.getStatisticsVersion().isPresent());
-        Assertions.assertEquals(4096, measured.getRowCount());
-        Assertions.assertEquals("table:1:2", measured.getStatisticsVersion().orElseThrow());
-        Assertions.assertNotEquals(measured, replaced);
-    }
-
-    @Test
     public void schemaPublicationRequiresExplicitOptIn() {
         ConnectorMvccSnapshot ordinary = ConnectorMvccSnapshot.builder().schemaId(3).build();
         ConnectorMvccSnapshot retained = ConnectorMvccSnapshot.builder().schemaId(3).retainSchema(true).build();

@@ -128,6 +128,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
@@ -2718,8 +2719,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (location == null) {
             return Optional.empty();
         }
-        return Optional.of(metadata.uuid() + ":" + handle.getSnapshotId() + ":"
-                + handle.getSchemaId() + ":" + location);
+        return Optional.of(snapshotVersion(metadata, handle.getSnapshotId(), handle.getSchemaId()) + ":" + location);
+    }
+
+    private static String snapshotVersion(TableMetadata metadata, long snapshotId, long schemaId) {
+        return metadata.uuid() + ":" + snapshotId + ":" + schemaId;
     }
 
     @Override
@@ -2825,26 +2829,26 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // per-user loadTable authorization) reads live per-user every call, so authorization runs every time (no
         // stale-authz window); mirrors resolveTableForRead's tableCache null-fallback. A disabled cache (the table
         // entry turned off) is a non-null cache that reads live internally.
+        ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder();
         IcebergLatestSnapshotCache.CachedSnapshot pin;
         if (IcebergStatementScope.hasReadTable(session, iceHandle.getDbName(), iceHandle.getTableName())) {
             // Handle/schema resolution may have frozen an older generation before another query's REFRESH.
             // A newer shared pin must not point outside that frozen metadata, nor may this reader publish its
             // old pin over the refreshed cache entry.
-            pin = latestSnapshotPin(loadTable(session, iceHandle));
+            pin = latestSnapshotPin(loadTable(session, iceHandle), snapshot);
         } else if (tableCache != null) {
             // The table cache owns this generation. Its capacity eviction must evict the latest pin as well;
             // the independently sized latestSnapshotCache cannot establish that relationship.
-            pin = loadLatestSnapshotPin(session, iceHandle);
+            pin = loadLatestSnapshotPin(session, iceHandle, snapshot);
         } else {
-            pin = latestSnapshotCache != null
-                    ? latestSnapshotCache.getOrLoad(id, () -> loadLatestSnapshotPin(session, iceHandle))
-                    : loadLatestSnapshotPin(session, iceHandle);
+            // Cache entries have no statement-owned Table. Leave the optional statistics unset on this path.
+            pin = latestSnapshotCache != null && latestSnapshotCache.isEnabled()
+                    ? latestSnapshotCache.getOrLoad(id, () -> loadLatestSnapshotPin(session, iceHandle, null))
+                    : loadLatestSnapshotPin(session, iceHandle, snapshot);
         }
         // SQL result-cache identity and column binding must describe the same read generation. The engine
         // must not combine this snapshot/schema pin with an independently expiring name-keyed schema cache.
-        ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder()
-                .snapshotId(pin.snapshotId).schemaId(pin.schemaId)
-                .statistics(pin.rowCount, pin.statisticsVersion).retainSchema(true);
+        snapshot.snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true);
         if (pin.snapshotId < 0) {
             snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
         }
@@ -2857,7 +2861,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * the exact same pin logic without a cache round-trip.
      */
     private IcebergLatestSnapshotCache.CachedSnapshot loadLatestSnapshotPin(
-            ConnectorSession session, IcebergTableHandle iceHandle) {
+            ConnectorSession session, IcebergTableHandle iceHandle, ConnectorMvccSnapshot.Builder snapshot) {
+        Function<Table, IcebergLatestSnapshotCache.CachedSnapshot> read = table -> latestSnapshotPin(table, snapshot);
         try {
             return executeAuthenticated(() -> {
                 if (tableCache != null) {
@@ -2867,17 +2872,17 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                                     TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()),
                                     () -> catalogOps.loadTable(iceHandle.getDbName(), iceHandle.getTableName())),
                             () -> catalogOps.loadTable(iceHandle.getDbName(), iceHandle.getTableName()),
-                            this::latestSnapshotPin);
+                            read);
                 }
                 if (resourceTracker != null) {
                     return IcebergStatementScope.withTrackedTable(
                             session, iceHandle.getDbName(), iceHandle.getTableName(), resourceTracker,
                             () -> catalogOps.loadTable(iceHandle.getDbName(), iceHandle.getTableName()),
                             table -> IcebergConnector.cachedTableCleanup(table, catalogProps.getFlavor()),
-                            this::latestSnapshotPin);
+                            read);
                 }
                 return catalogOps.withTable(iceHandle.getDbName(), iceHandle.getTableName(),
-                        this::latestSnapshotPin);
+                        read);
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(
@@ -2885,7 +2890,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
     }
 
-    private IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(Table table) {
+    private IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(
+            Table table, ConnectorMvccSnapshot.Builder snapshot) {
         IcebergEncryptionRead.check(table, catalogProps, context);
         Snapshot current = table.currentSnapshot();
         ConnectorMvccPartitionView.Style emptyPartitionStyle = IcebergPartitionUtils.isValidRelatedTable(table)
@@ -2893,13 +2899,15 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;
         long snapshotId = current == null ? -1L : current.snapshotId();
         int schemaId = table.schema().schemaId();
-        // A replacement table can reuse a name. A schema edit need not produce a data snapshot.
-        // V1 permits a missing UUID. BaseTable.uuid() parses this nullable metadata field.
-        String uuid = current != null && table instanceof BaseTable
-                ? ((BaseTable) table).operations().current().uuid() : null;
-        String version = uuid == null ? null : uuid + ":" + snapshotId + ":" + schemaId;
-        return new IcebergLatestSnapshotCache.CachedSnapshot(snapshotId, schemaId,
-                computeRowCount(current), version, emptyPartitionStyle);
+        if (snapshot != null) {
+            // V1 metadata can omit the UUID, which BaseTable.uuid() attempts to parse.
+            TableMetadata metadata = current != null && table instanceof BaseTable
+                    ? ((BaseTable) table).operations().current() : null;
+            String version = metadata == null || metadata.uuid() == null
+                    ? null : snapshotVersion(metadata, snapshotId, schemaId);
+            snapshot.statistics(computeRowCount(current), version);
+        }
+        return new IcebergLatestSnapshotCache.CachedSnapshot(snapshotId, schemaId, emptyPartitionStyle);
     }
 
     /**

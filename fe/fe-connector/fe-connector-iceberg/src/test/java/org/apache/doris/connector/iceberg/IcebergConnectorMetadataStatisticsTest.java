@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
@@ -143,6 +144,12 @@ public class IcebergConnectorMetadataStatisticsTest {
         Assertions.assertEquals(100L, pin.getRowCount());
         String version = table.uuid() + ":" + table.currentSnapshot().snapshotId() + ":" + table.schema().schemaId();
         Assertions.assertEquals(version, pin.getStatisticsVersion().orElseThrow());
+        Assertions.assertNotEquals(pin, ConnectorMvccSnapshot.builder().snapshotId(pin.getSnapshotId())
+                .schemaId(pin.getSchemaId()).retainSchema(true).statistics(100L, "other-table").build());
+        Assertions.assertTrue(metadata.getTableSchema(null, handle()).getTableCapabilities()
+                .contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
+        Assertions.assertTrue(metadata.getTableSchema(null, handle(), pin).getTableCapabilities()
+                .contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
     }
 
     @Test
@@ -196,8 +203,11 @@ public class IcebergConnectorMetadataStatisticsTest {
     public void emptyTableReportsUnknown() {
         Table table = newTable(); // no snapshot at all
 
-        Optional<ConnectorTableStatistics> stats =
-                metadataFor(table, new RecordingIcebergCatalogOps()).getTableStatistics(null, handle());
+        IcebergConnectorMetadata metadata = metadataFor(table, new RecordingIcebergCatalogOps());
+        Optional<ConnectorTableStatistics> stats = metadata.getTableStatistics(null, handle());
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, handle()).orElseThrow();
+        Assertions.assertEquals(-1L, pin.getRowCount());
+        Assertions.assertFalse(pin.getStatisticsVersion().isPresent());
 
         // WHY: legacy getIcebergRowCount returns UNKNOWN when currentSnapshot() == null; the connector maps
         // that to empty so the FE keeps UNKNOWN.
@@ -236,6 +246,9 @@ public class IcebergConnectorMetadataStatisticsTest {
         // lastLoadTable additionally proves the guard short-circuits BEFORE the seam load.
         Assertions.assertFalse(stats.isPresent(), "system tables must report UNKNOWN (legacy parity)");
         Assertions.assertNull(ops.lastLoadTable, "the sys-table guard must short-circuit before loadTable");
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, handle()).orElseThrow();
+        Assertions.assertFalse(metadata.getTableSchema(null, sysHandle, pin).getTableCapabilities()
+                .contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
     }
 
     @Test
