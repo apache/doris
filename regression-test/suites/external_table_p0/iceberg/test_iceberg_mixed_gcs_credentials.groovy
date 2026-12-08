@@ -66,7 +66,9 @@ suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
         exchange.responseBody.write(body)
     }
     def sdkConfig = { String token ->
-        ["gcs.project-id": "fixture-project", "gcs.service.host": endpoint, "gcs.oauth2.token": token]
+        // Refresh-capable SDK credentials require an expiry even when the fixture never refreshes them.
+        ["gcs.project-id": "fixture-project", "gcs.service.host": endpoint, "gcs.oauth2.token": token,
+                "gcs.oauth2.token-expires-at": "4102444800000"]
     }
     server.createContext("/", { HttpExchange exchange ->
         try {
