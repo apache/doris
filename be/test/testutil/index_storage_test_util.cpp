@@ -1474,13 +1474,16 @@ Result<std::vector<RowsetSharedPtr>> IndexStorageTestFixture::build_inverted_ind
     }
 
     auto input_rowsets = _tablet->pick_candidate_rowsets_to_build_inverted_index(index_ids, false);
-    if (input_rowsets.empty()) {
+    if (!input_rowsets.has_value()) {
+        return ResultError(input_rowsets.error());
+    }
+    if (input_rowsets->empty()) {
         return std::vector<RowsetSharedPtr> {};
     }
 
     std::vector<Version> versions;
-    versions.reserve(input_rowsets.size());
-    for (const auto& rowset : input_rowsets) {
+    versions.reserve(input_rowsets->size());
+    for (const auto& rowset : *input_rowsets) {
         versions.push_back(rowset->version());
     }
 
@@ -1522,13 +1525,16 @@ Result<std::vector<RowsetSharedPtr>> IndexStorageTestFixture::drop_inverted_inde
     }
 
     auto input_rowsets = _tablet->pick_candidate_rowsets_to_build_inverted_index(index_ids, true);
-    if (input_rowsets.empty()) {
+    if (!input_rowsets.has_value()) {
+        return ResultError(input_rowsets.error());
+    }
+    if (input_rowsets->empty()) {
         return std::vector<RowsetSharedPtr> {};
     }
 
     std::vector<Version> versions;
-    versions.reserve(input_rowsets.size());
-    for (const auto& rowset : input_rowsets) {
+    versions.reserve(input_rowsets->size());
+    for (const auto& rowset : *input_rowsets) {
         versions.push_back(rowset->version());
     }
 
