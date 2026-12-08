@@ -34,11 +34,8 @@
 #include "core/pod_array.h"
 #include "core/value/large_int_value.h"
 #include "core/value/variant/variant_parquet_encoding.h"
-#include "util/utf8_check.h"
-
-#ifdef BE_TEST
 #include "util/debug_points.h"
-#endif
+#include "util/utf8_check.h"
 
 namespace doris {
 namespace {
@@ -297,6 +294,13 @@ void VariantMetadataBuilder::seal() {
                         "Cannot seal Variant metadata while a row builder is incomplete");
     }
 
+    DBUG_EXECUTE_IF("VariantMetadataBuilder.seal.reject_allocation", {
+        const auto key = dp->param<std::string>("key");
+        if (!key.empty() && _impl->key_to_temporary_id.contains(StringRef(key))) {
+            throw Exception(ErrorCode::MEM_ALLOC_FAILED,
+                            "test allocation rejected while sealing Variant metadata");
+        }
+    });
     DorisVector<uint32_t> sorted_temporary_ids;
     sorted_temporary_ids.reserve(_impl->keys.size());
     for (uint32_t temporary_id = 0; temporary_id < _impl->keys.size(); ++temporary_id) {
