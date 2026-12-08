@@ -329,7 +329,7 @@ suite("hive_on_hms_and_dlf", "p2,external,new_catalog_property") {
     String s3_sk = context.config.otherConfigs.get("AWSSK")
     String s3_endpoint = "http://s3.ap-east-1.amazonaws.com/"
     String s3_region = "ap-east-1"
-    String s3_parent_path = "selectdb-qa-datalake-test-hk/refactor-test"
+    String s3_parent_path = "${getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
@@ -402,7 +402,7 @@ suite("hive_on_hms_and_dlf", "p2,external,new_catalog_property") {
     String gcs_sk = context.config.otherConfigs.get("GCSSk")
     String gcs_endpoint = "storage.googleapis.com"
 
-    String gcs_parent_path = "selectdb-qa-datalake-test";
+    String gcs_parent_path = getConfigOrDefault("GCSS3Bucket", "selectdb-qa-datalake-test");
     String gcs_storage_old_properties = """
               'gs.access_key' = '${gcs_ak}',
               'gs.secret_key' = '${gcs_sk}',

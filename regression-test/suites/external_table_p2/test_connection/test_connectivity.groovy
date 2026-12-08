@@ -24,7 +24,7 @@ suite("test_connectivity", "p2,external,hive,iceberg,external_docker,external_do
     String s3_sk = context.config.otherConfigs.get("AWSSK")
     String s3_endpoint = context.config.otherConfigs.get("AWSEndpoint")
     String s3_region = context.config.otherConfigs.get("AWSRegion")
-    String s3_bucket = "selectdb-qa-datalake-test-hk"
+    String s3_bucket = getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")
 
     String s3_storage_properties = """
         's3.access_key' = '${s3_ak}',

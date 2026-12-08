@@ -310,7 +310,7 @@ suite("iceberg_rest_storage_test", "p2,external,iceberg,external_docker,external
         /*-----S3------*/
         String s3_ak = context.config.otherConfigs.get("AWSAk")
         String s3_sk = context.config.otherConfigs.get("AWSSk")
-        String s3_parent_path = "selectdb-qa-datalake-test-hk"
+        String s3_parent_path = getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")
         String s3_endpoint = "https://s3.ap-east-1.amazonaws.com"
         String s3_region = "ap-east-1"
         String s3_storage_properties = """
@@ -340,7 +340,7 @@ suite("iceberg_rest_storage_test", "p2,external,iceberg,external_docker,external
         /****************COS*******************/
         String cos_ak = context.config.otherConfigs.get("txYunAk")
         String cos_sk = context.config.otherConfigs.get("txYunSk")
-        String cos_parent_path = "sdb-qa-datalake-test-1308700295";
+        String cos_parent_path = getConfigOrDefault("COSS3Bucket", "sdb-qa-datalake-test-1308700295");
         String cos_endpoint = "https://cos.ap-beijing.myqcloud.com"
         String cos_region = "ap-beijing"
         String cos_region_param = """
@@ -372,7 +372,7 @@ suite("iceberg_rest_storage_test", "p2,external,iceberg,external_docker,external
         /****************GCS*******************/
         String gcs_ak = context.config.otherConfigs.get("GCSAk")
         String gcs_sk = context.config.otherConfigs.get("GCSSk")
-        String gcs_parent_path = "selectdb-qa-datalake-test"
+        String gcs_parent_path = getConfigOrDefault("GCSS3Bucket", "selectdb-qa-datalake-test")
         String gcs_endpoint = "https://storage.googleapis.com"
         String gcs_storage_properties = """
           'gs.access_key' = '${gcs_ak}',

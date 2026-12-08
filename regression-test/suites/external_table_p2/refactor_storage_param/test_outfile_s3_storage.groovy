@@ -170,9 +170,9 @@ suite("test_outfile_s3_storage", "p2,external,external_docker") {
     try {
         ak = context.config.otherConfigs.get("aliYunAk")
         sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = getConfigOrDefault("aliYunEndpoint","oss-cn-hongkong.aliyuncs.com")
-        region = getConfigOrDefault ("aliYunRegion","oss-cn-hongkong")
-        bucket = getConfigOrDefault ("aliYunBucket","doris-regression-hk");
+        s3_endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
+        region = getConfigOrDefault("aliYunRegion", getS3Region())
+        bucket = getConfigOrDefault("aliYunBucket", getS3BucketName());
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
