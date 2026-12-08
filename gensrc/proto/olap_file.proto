@@ -347,11 +347,10 @@ message RowsetMetaCloudPB {
 }
 
 message RowsetVariantDescFingerprintPB {
-    reserved 1 to 5;
     // Each digest contains the 32 raw SHA-256 bytes. Use new field numbers
     // if the fingerprint algorithm changes.
-    optional bytes layout_digest = 6;
-    optional bytes segment_set_digest = 7;
+    optional bytes layout_digest = 1;
+    optional bytes segment_set_digest = 2;
 }
 
 message SegmentStatisticsPB {
