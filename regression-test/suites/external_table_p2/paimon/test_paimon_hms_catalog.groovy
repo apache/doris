@@ -17,7 +17,7 @@
 
 suite("test_paimon_hms_catalog", "p2,external") {
 
-    def testQuery = { String catalogProperties, String prefix, String dbName ->
+    def testQuery = { String catalogProperties, String prefix, String dbName, boolean createGcsFixture = false ->
         def catalog_name = "test_paimon_on_hms_${prefix}_catalog"
         sql """
             DROP CATALOG IF EXISTS ${catalog_name};
@@ -30,6 +30,23 @@ suite("test_paimon_hms_catalog", "p2,external") {
         sql """
             switch ${catalog_name};
         """
+        if (createGcsFixture) {
+            sql """CREATE DATABASE ${dbName}"""
+            sql """
+                CREATE TABLE ${dbName}.external_test_table (a INT, b STRING) ENGINE=paimon
+                PROPERTIES ("bucket" = "-1")
+            """
+            // Keep one row in snapshot 1 and six rows in the latest snapshot.
+            sql """INSERT INTO ${dbName}.external_test_table VALUES (11111111, 'gcs_db_test')"""
+            sql """
+                INSERT INTO ${dbName}.external_test_table VALUES
+                    (11111111, 'gcs_db_test'),
+                    (11111111, 'gcs_db_test'),
+                    (11111111, 'gcs_db_test'),
+                    (11111111, 'gcs_db_test'),
+                    (11111111, 'gcs_db_test')
+            """
+        }
         sql """
             show databases;
         """
@@ -122,6 +139,8 @@ suite("test_paimon_hms_catalog", "p2,external") {
         'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
     """
 
+    // An isolated database gives each run a fresh warehouse path and snapshot 1.
+    String gcsDatabase = "paimon_hms_gcs_" + UUID.randomUUID().toString().replace("-", "")
     def cloudFixtures = [
         oss: [database: "ali_db", bucket: "aliYunBucket", scheme: "oss", directory: "regression/paimon_warehouse",
               ak: "aliYunAk", sk: "aliYunSk", endpoint: "aliYunEndpoint", properties: ["oss"]],
@@ -131,7 +150,7 @@ suite("test_paimon_hms_catalog", "p2,external") {
               ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint", properties: ["cos"]],
         s3:  [database: "aws_db", bucket: "AWSS3Bucket", scheme: "s3", directory: "paimon_warehouse",
               ak: "AWSAK", sk: "AWSSK", endpoint: "AWSEndpoint", properties: ["s3"]],
-        gcs: [database: "gcs_db", bucket: "GCSS3Bucket", scheme: "gs", directory: "paimon_warehouse",
+        gcs: [database: gcsDatabase, bucket: "GCSS3Bucket", scheme: "gs", directory: "paimon_warehouse",
               ak: "GCSAk", sk: "GCSSk", endpoint: "GCSEndpoint", properties: ["gs", "s3"]],
     ]
     def defaultProviders = ["hdfs", "kerberos", "oss", "obs", "cos", "s3", "gcs"]
@@ -163,18 +182,24 @@ suite("test_paimon_hms_catalog", "p2,external") {
             String ak = requireStorageConfig(fixture.ak as String)
             String sk = requireStorageConfig(fixture.sk as String)
             String endpoint = requireStorageConfig(fixture.endpoint as String)
+            boolean isGcs = provider == "gcs"
+            // Store the GCS paths in HMS properties so only Doris opens them.
+            String locationProperty = isGcs ? "'location-in-properties' = 'true'," : ""
             // An explicit filesystem flag uses the provider name, even with a different property prefix.
             String fsSupport = support ? "'fs.${provider}.support' = 'true'," : ""
             fixture.properties.each { propertyPrefix ->
-                String tag = provider == "gcs" && propertyPrefix == "s3" ? "gcs_s3" : provider
+                String tag = isGcs && propertyPrefix == "s3" ? "gcs_s3" : provider
                 String properties = """
                     ${fsSupport}
+                    ${locationProperty}
                     'warehouse' = '${fixture.scheme}://${bucket}/${fixture.directory}',
                     '${propertyPrefix}.access_key' = '${ak}',
                     '${propertyPrefix}.secret_key' = '${sk}',
                     '${propertyPrefix}.endpoint' = '${endpoint}'
                 """
-                testQuery(hiveCatalog + properties, "${support}${tag}", fixture.database as String)
+                // Seed the GCS table once, then read the same snapshot through all four variants.
+                testQuery(hiveCatalog + properties, "${support}${tag}", fixture.database as String,
+                        isGcs && support.isEmpty() && propertyPrefix == "gs")
             }
         }
     }

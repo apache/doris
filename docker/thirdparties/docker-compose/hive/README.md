@@ -62,7 +62,7 @@ Modules are refreshed incrementally: only modules whose content SHA changed are 
 | `view` | `scripts/create_view_scripts/create_view.hql` | View definitions |
 | `paimon_hms` | `scripts/create_external_paimon_scripts/*.hql` | Paimon tables registered in HMS (`hdfs_db`, `ali_db`, …); only selected when `enablePaimonHms=true` |
 
-Set `PAIMON_HMS_PROVIDERS` to select the Paimon HMS fixtures for a targeted run. When `enablePaimonHms=true`, an unset list selects `hdfs,kerberos,s3,oss,obs,cos,gcs`. For example, `PAIMON_HMS_PROVIDERS=oss` registers only the OSS table, and only the OSS bucket is required for this module. Supply the same list to the regression process so `test_paimon_hms_catalog` selects the same providers. The Kerberos stack owns its registration. Hive3 registration over `gs://` uses the GCS service account settings.
+Set `PAIMON_HMS_PROVIDERS` to select the Paimon HMS fixtures for a targeted run. When `enablePaimonHms=true`, an unset list selects `hdfs,kerberos,s3,oss,obs,cos,gcs`. For example, `PAIMON_HMS_PROVIDERS=oss` registers only the OSS table, and only the OSS bucket is required for this module. Supply the same list to the regression process so `test_paimon_hms_catalog` selects the same providers. The Kerberos stack owns its registration. For `PAIMON_HMS_PROVIDERS=gcs`, the regression uses Doris to create the GCS fixture with `GCSAk` and `GCSSk`. Hive3 supplies the metastore.
 
 For private fixture storage, CI can populate `HIVE_FIXTURE_ARTIFACT_DIR` with files at their object keys, including `regression/datalake/pipeline_data/` for data and baselines, and `regression/docker/hive3/` for auxiliary JARs. Hive uses prefetched files when present and otherwise downloads from the configured endpoint.
 

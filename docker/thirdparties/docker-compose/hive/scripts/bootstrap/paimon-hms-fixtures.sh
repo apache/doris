@@ -48,7 +48,6 @@ paimon_hms_cloud_location() {
         oss) printf '%s\n' ali_db "oss://${aliYunBucket:?Set aliYunBucket for Paimon HMS}/regression/paimon_warehouse" ;;
         obs) printf '%s\n' hw_db "obs://${hwYunBucket:?Set hwYunBucket for Paimon HMS}/regression/paimon_warehouse" ;;
         cos) printf '%s\n' tx_db "cosn://${COSS3Bucket:?Set COSS3Bucket for Paimon HMS}/paimon_warehouse" ;;
-        gcs) printf '%s\n' gcs_db "gs://${GCSS3Bucket:?Set GCSS3Bucket for Paimon HMS}/paimon_warehouse" ;;
         *) echo "Unknown Paimon HMS cloud provider: $1" >&2; return 1 ;;
     esac
 }
@@ -60,7 +59,7 @@ paimon_hms_locations() {
     providers="$(paimon_hms_providers)" || return
     for provider in ${providers}; do
         case "${provider}" in
-            hdfs|kerberos) ;;
+            hdfs|kerberos|gcs) ;;
             *) paimon_hms_cloud_location "${provider}" || return ;;
         esac
     done
