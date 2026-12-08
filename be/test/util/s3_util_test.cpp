@@ -19,6 +19,7 @@
 
 #include <gtest/gtest-test-part.h>
 
+#include <map>
 #include <string>
 
 #include "common/config.h"
@@ -123,6 +124,29 @@ TEST_F(S3UTILTest, refresh_rebuilds_limiter_on_config_change) {
     config::s3_get_token_limit = orig_limit;
     config::s3_get_requests_per_second_per_core = orig_per_core;
     manager.refresh();
+}
+
+// An Azure provider must never abort the BE. In a build without Azure support (the aarch64
+// default) the conversion returns NotSupported and create() returns nullptr; before the fix,
+// create() reached LOG_FATAL in _create_azure_client.
+TEST_F(S3UTILTest, azure_provider_without_azure_support_returns_error) {
+    std::map<std::string, std::string> props {
+            {"AWS_ENDPOINT", "https://account.blob.core.windows.net"},
+            {"AWS_REGION", "us-east-1"},
+            {"AWS_ACCESS_KEY", "account"},
+            {"AWS_SECRET_KEY", "key"},
+            {"provider", "AZURE"},
+    };
+    S3URI uri("s3://container/path/file.csv");
+    ASSERT_TRUE(uri.parse().ok());
+    S3Conf conf;
+    Status st = S3ClientFactory::convert_properties_to_s3_conf(props, uri, &conf);
+#ifdef USE_AZURE
+    EXPECT_TRUE(st.ok()) << st;
+#else
+    EXPECT_TRUE(st.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << st;
+    EXPECT_EQ(nullptr, S3ClientFactory::instance().create(conf.client_conf));
+#endif
 }
 
 } // end namespace doris
