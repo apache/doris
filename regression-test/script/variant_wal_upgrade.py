@@ -22,6 +22,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 from urllib import request
@@ -93,8 +94,10 @@ def copy_tree(source, dest, skip=()):
 
 def copy_package(source, dest, kind):
     # Each case gets private configuration, logs, PID files and storage.
-    copy_tree(source, dest, ("doris-meta", "storage", "wal", "log", "minidump"))
-    (dest / "bin" / f"{kind}.pid").unlink(missing_ok=True)
+    copy_tree(source, dest, ("conf", "bin", "doris-meta", "storage", "wal", "log", "minidump"))
+    # Config and PID files must remain private even when the input package uses symlinks.
+    shutil.copytree(source / "conf", dest / "conf")
+    shutil.copytree(source / "bin", dest / "bin", ignore=shutil.ignore_patterns("*.pid"))
     (dest / "log").mkdir()
 
 
@@ -103,6 +106,14 @@ def set_config(path, settings):
     lines = [line for line in path.read_text().splitlines() if not managed.match(line)]
     lines.extend(f"{key} = {value}" for key, value in settings.items())
     path.write_text("\n".join(lines) + "\n")
+
+
+def set_process_paths(root, kind):
+    # Package start/stop scripts evaluate uppercase settings in the shell.
+    if not re.fullmatch(r"[A-Za-z0-9_./+-]+", str(root.resolve())):
+        raise ValueError(f"Runtime path contains characters unsupported by the startup scripts: {root}")
+    set_config(root / kind / "conf" / f"{kind}.conf", {
+        "PID_DIR": root / kind / "bin", "LOG_DIR": root / kind / "log"})
 
 
 def get_config(path, key):
@@ -133,6 +144,8 @@ class Cluster:
             *args, timeout=200)
 
     def configure_paths(self):
+        for kind in ("fe", "be"):
+            set_process_paths(self.root, kind)
         set_config(self.fe_conf, {"meta_dir": self.root / "fe/doris-meta"})
         set_config(self.be_conf, {
             "storage_root_path": self.root / "be/storage",
