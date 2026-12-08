@@ -337,18 +337,23 @@ public class VariantEscapeTableTest extends TestWithFeService {
             createTable("CREATE TABLE " + name + "(k INT, v VARIANT) DUPLICATE KEY(k) "
                     + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1',"
                     + "'variant_escape_dots_in_keys'='" + escaped + "')");
+            int rootUid = table(name).getColumn("v").getUniqueId();
+            alterTableSync("ALTER TABLE " + name + " RENAME COLUMN v TO payload");
+            Assertions.assertEquals(rootUid, table(name).getColumn("payload").getUniqueId());
+            Assertions.assertEquals(escaped, table(name).getVariantEscapeDotsInKeys());
             Planner planner = getSqlStmtExecutor(
-                    "SELECT v['a.b'], v['a']['b'], v['50%'] FROM " + name).planner();
+                    "SELECT payload['a.b'], payload['a']['b'], payload['50%'] FROM " + name).planner();
             Set<String> paths = new TreeSet<>();
             for (TSlotDescriptor thrift : planner.getDescTable().toThrift().getSlotDescriptors()) {
                 if (thrift.isSetColumnPaths() && !thrift.getColumnPaths().isEmpty()) {
+                    Assertions.assertEquals(rootUid, thrift.getColUniqueId());
                     paths.add(thrift.getColumnPaths() + "=" + thrift.getColName());
                 }
             }
             // Escaped tables send storage components, so a literal dotted key and a nested path stay distinct.
             Set<String> expected = escaped
-                    ? ImmutableSet.of("[a%2Eb]=v.a%2Eb", "[a, b]=v.a.b", "[50%25]=v.50%25")
-                    : ImmutableSet.of("[a.b]=v.a.b", "[a, b]=v.a.b", "[50%]=v.50%");
+                    ? ImmutableSet.of("[a%2Eb]=payload.a%2Eb", "[a, b]=payload.a.b", "[50%25]=payload.50%25")
+                    : ImmutableSet.of("[a.b]=payload.a.b", "[a, b]=payload.a.b", "[50%]=payload.50%");
             Assertions.assertEquals(new TreeSet<>(expected), paths, name);
         }
     }
