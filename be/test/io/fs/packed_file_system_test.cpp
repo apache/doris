@@ -33,6 +33,7 @@
 #include "io/fs/packed_file_manager.h"
 #include "io/fs/packed_file_writer.h"
 #include "io/fs/path.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 
 namespace doris::io {
@@ -206,8 +207,6 @@ private:
 class PackedFileSystemTest : public testing::Test {
 protected:
     void SetUp() override {
-        _old_small_threshold = config::small_file_threshold_bytes;
-        config::small_file_threshold_bytes = 100;
         _inner_fs = std::make_shared<MockFileSystemForMerge>();
         _append_info.resource_id = "test_resource";
         _append_info.tablet_id = 12345;
@@ -215,12 +214,13 @@ protected:
         _append_info.txn_id = 6789;
     }
 
-    void TearDown() override { config::small_file_threshold_bytes = _old_small_threshold; }
-
-    int64_t _old_small_threshold = 0;
     std::shared_ptr<MockFileSystemForMerge> _inner_fs;
     PackedAppendContext _append_info;
 };
+
+DORIS_TEST_SUITE_CONFIG(PackedFileSystemTest) {
+    config::small_file_threshold_bytes = 100;
+}
 
 TEST_F(PackedFileSystemTest, CreateFileWrapsWithPackedFileWriter) {
     PackedFileSystem merge_fs(_inner_fs, _append_info);

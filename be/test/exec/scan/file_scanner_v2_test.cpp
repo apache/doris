@@ -69,8 +69,10 @@
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
 #include "storage/id_manager.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/timezone_utils.h"
 
@@ -114,6 +116,15 @@ TEST(FileScannerV2Test, EncryptionNeverFallsThroughToPlainReadersOrCounts) {
         EXPECT_FALSE(validate_file_scan_support(params).ok());
         params.__isset.table_format_params = false;
     }
+}
+
+TEST(FileScannerV2Test, EncryptionWireFormatUsesNativeParquetReader) {
+    format::FileFormat file_format = format::FileFormat::ORC;
+    // A distinct wire value makes an older reader reject encryption instead of ignoring optional keys.
+    auto status = FileScannerV2::TEST_to_file_format(static_cast<TFileFormatType::type>(22),
+                                                     &file_format);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(format::FileFormat::PARQUET, file_format);
 }
 
 TEST(FileScannerV2Test, CountStarPlaceholderIsNotASemanticProjection) {
@@ -190,6 +201,55 @@ public:
     size_t conjunct_count = 0;
     size_t partition_prune_conjunct_count = 0;
 };
+
+class CapturingEncryptionInitReader final : public format::TableReader {
+public:
+    Status init(format::TableReadOptions&& options) override {
+        aggregate = options.push_down_agg_type;
+        return Status::OK();
+    }
+
+    TPushAggOp::type aggregate = TPushAggOp::type::NONE;
+};
+
+TEST(FileScannerV2Test, EncryptionCountDisablesMetadataAggregationForTheWholeScan) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encryption_count_admission");
+    ObjectPool pool;
+    TDescriptorTable thrift_descriptors;
+    TTupleDescriptor tuple;
+    tuple.__set_id(0);
+    thrift_descriptors.tupleDescriptors.push_back(tuple);
+    DescriptorTbl* descriptors = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_descriptors, &descriptors).ok());
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_limit(-1);
+    plan.__set_row_tuples({0});
+    TFileScanNode scan;
+    scan.__set_tuple_id(0);
+    plan.__set_file_scan_node(scan);
+    FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    parent._push_down_agg_type = TPushAggOp::type::COUNT;
+    FileScanLocalState local_state(&state, &parent);
+    for (int marker : {0, 1, 2}) {
+        TFileScanRangeParams params;
+        params.__set_format_type(marker == 1 ? TFileFormatType::FORMAT_PARQUET_PME
+                                             : TFileFormatType::FORMAT_PARQUET);
+        auto reader = std::make_unique<CapturingEncryptionInitReader>();
+        auto* captured = reader.get();
+        FileScannerV2 scanner(&state, &profile, std::move(reader));
+        scanner._params = &params;
+        scanner._local_state = &local_state;
+        const auto range =
+                range_with_format("iceberg", marker == 2 ? TFileFormatType::FORMAT_PARQUET_PME
+                                                         : TFileFormatType::FORMAT_PARQUET);
+        ASSERT_TRUE(scanner._init_table_reader(range).ok());
+        EXPECT_EQ(marker == 0 ? TPushAggOp::type::COUNT : TPushAggOp::type::NONE,
+                  captured->aggregate);
+    }
+}
 
 class ErrorContextTableReader final : public format::TableReader {
 public:
@@ -309,9 +369,7 @@ void check_scan_observation(std::unique_ptr<format::TableReader> reader,
                  << "format=" << range_template.format_type << " table="
                  << range_template.table_format_params.table_format_type << " ignore=" << ignore
                  << " status=" << expected_status << " ranges=" << range_count);
-    const bool saved = config::ignore_not_found_file_in_external_table;
-    Defer restore([&] { config::ignore_not_found_file_in_external_table = saved; });
-    config::ignore_not_found_file_in_external_table = ignore;
+    test::set_config(config::ignore_not_found_file_in_external_table, ignore);
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     state._query_id.__set_lo(0x1234);
@@ -521,13 +579,11 @@ protected:
 };
 
 TEST_F(FileScannerRowIdMissingFileTest, PrepareAndReadFailuresAlwaysPropagate) {
-    const bool saved = config::ignore_not_found_file_in_external_table;
-    Defer restore([&] { config::ignore_not_found_file_in_external_table = saved; });
     for (auto file_format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC}) {
         auto range = range_with_format("hive", file_format);
         for (bool prepare : {false, true}) {
             for (bool ignore : {false, true}) {
-                config::ignore_not_found_file_in_external_table = ignore;
+                test::set_config(config::ignore_not_found_file_in_external_table, ignore);
                 range.__set_path("/row-id-observation/" + std::to_string(file_format) + "-" +
                                  std::to_string(prepare) + "-" + std::to_string(ignore));
                 for (const auto& failure : {Status::NotFound<false>("missing row-id input"),
@@ -544,8 +600,6 @@ TEST_F(FileScannerRowIdMissingFileTest, PrepareAndReadFailuresAlwaysPropagate) {
 
 TEST_F(FileScannerRowIdMissingFileTest, LocalMissingFilesReachRealGetBlock) {
     const test::ScopedTempDirectory dir("doris_row_id_missing_files");
-    const bool saved = config::ignore_not_found_file_in_external_table;
-    Defer restore([&] { config::ignore_not_found_file_in_external_table = saved; });
     for (auto file_format : {TFileFormatType::FORMAT_PARQUET, TFileFormatType::FORMAT_ORC}) {
         auto range = range_with_format("hive", file_format);
         range.__set_path((dir.path() / std::to_string(file_format)).string());
@@ -557,7 +611,7 @@ TEST_F(FileScannerRowIdMissingFileTest, LocalMissingFilesReachRealGetBlock) {
         const auto missing = io::global_local_filesystem()->open_file(range.path, &file, &options);
         ASSERT_TRUE(missing.is<ErrorCode::NOT_FOUND>()) << missing;
         for (bool ignore : {false, true}) {
-            config::ignore_not_found_file_in_external_table = ignore;
+            test::set_config(config::ignore_not_found_file_in_external_table, ignore);
             check_read(range, missing);
         }
     }
@@ -792,8 +846,8 @@ public:
               _enable_file_cache(config::enable_file_cache) {}
 
     ~CloudFileCacheConfigGuard() {
-        config::cloud_unique_id = _cloud_unique_id;
-        config::enable_file_cache = _enable_file_cache;
+        test::set_config(config::cloud_unique_id, _cloud_unique_id);
+        test::set_config(config::enable_file_cache, _enable_file_cache);
     }
 
 private:
@@ -1091,8 +1145,8 @@ TEST(FileScannerV2Test, PartitionPruningRemainsEnabledWhenSessionSwitchIsFalse) 
 // gate can apply the query-level remote scan write limiter.
 TEST(FileScannerV2Test, FileScanIoContextPropagatesQueryLimiterForSelect) {
     CloudFileCacheConfigGuard config_guard;
-    config::cloud_unique_id = "file_scanner_io_context_ut";
-    config::enable_file_cache = true;
+    test::set_config(config::cloud_unique_id, "file_scanner_io_context_ut");
+    test::set_config(config::enable_file_cache, true);
 
     TQueryOptions query_options;
     query_options.__set_query_type(TQueryType::SELECT);
@@ -1941,6 +1995,43 @@ TEST(FileScannerV2Test, IcebergDeleteSplitKeepsInitialScannerCountCap) {
     EXPECT_TRUE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
     range.table_format_params.iceberg_params.__set_delete_files({delete_file});
     EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+}
+
+TEST(FileScannerV2Test, EncryptedParquetCoarseRangeKeepsRefinementParallelism) {
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET_PME);
+    TFileRangeDesc range;
+    range.__set_path("encrypted.parquet");
+    range.__set_start_offset(0);
+    range.__set_size(256L << 20);
+    range.__set_target_split_size(64L << 20);
+    TFileEncryptionInfo encryption;
+    encryption.__set_version(1);
+    encryption.__set_key(std::string(16, 'k'));
+    encryption.__set_aad_prefix("fixture");
+    TIcebergFileDesc iceberg;
+    iceberg.__set_encryption_info(encryption);
+    TTableFormatFileDesc table_format;
+    table_format.__set_table_format_type("iceberg");
+    table_format.__set_iceberg_params(iceberg);
+    range.__set_table_format_params(table_format);
+
+    EXPECT_TRUE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+    range.__set_format_type(TFileFormatType::FORMAT_PARQUET_PME);
+    const bool can_refine =
+            FileScanLocalState::TEST_can_generate_physical_splits(false, params, range);
+    ASSERT_TRUE(can_refine);
+    const int scanners = FileScanLocalState::TEST_adjust_scanner_count(16, 1, can_refine);
+    EXPECT_EQ(scanners, 16);
+    EXPECT_TRUE(FileScannerV2::TEST_should_refine_source_split(range, scanners));
+    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, 1));
+    EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(true, params, range));
+
+    TIcebergDeleteFileDesc delete_file;
+    delete_file.__set_path("delete.parquet");
+    range.table_format_params.iceberg_params.__set_delete_files({delete_file});
+    EXPECT_FALSE(FileScanLocalState::TEST_can_generate_physical_splits(false, params, range));
+    EXPECT_FALSE(FileScannerV2::TEST_should_refine_source_split(range, scanners));
 }
 
 TEST(FileScannerV2Test, NativePaimonOrcCanGeneratePhysicalSplits) {

@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
+import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -27,8 +28,9 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.encryption.PlaintextEncryptionManager;
 import org.apache.iceberg.encryption.StandardEncryptionManager;
+import org.apache.iceberg.exceptions.ValidationException;
 
-/** Shared admission contract; encrypted ranges remain forbidden until the engine can prove BE support. */
+/** Read admission requires verified execution; native writes remain restricted to plaintext targets. */
 final class IcebergEncryptionRead {
     private IcebergEncryptionRead() {
     }
@@ -39,6 +41,36 @@ final class IcebergEncryptionRead {
         }
         EncryptionManager manager = table.encryption();
         return manager != null && !(manager instanceof PlaintextEncryptionManager);
+    }
+
+    static void checkWrite(Table table) {
+        checkWrite(isEncrypted(table));
+    }
+
+    static void checkWrite(TableMetadata metadata) {
+        if (hasEncryptionMetadata(metadata)) {
+            // SDK retries clean staged manifests/lists only for CleanableFailure. A definite
+            // encryption refusal at the metadata boundary must retain that cleanup contract.
+            throw new ValidationException("Iceberg encryption [WRITE_UNAVAILABLE]");
+        }
+    }
+
+    private static void checkWrite(boolean encrypted) {
+        // SDK manifest encryption does not encrypt the physical files emitted by native Doris sinks.
+        if (encrypted) {
+            throw failure("WRITE_UNAVAILABLE", "Native writes to encrypted Iceberg tables are not supported");
+        }
+    }
+
+    static void checkRestWrite(Table table, String catalogFlavor, ConnectorContext context) {
+        if (IcebergConf.encryptionReadEnabled(context) && IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor)
+                && IcebergWriterHelper.getFormatVersion(table) >= 3) {
+            // Preserve default plaintext writers. PME opt-in cannot rely on REST UUID/ref requirements
+            // to detect a later encryption-only switch, so it rejects these writers before staging.
+            throw failure("REST_ENCRYPTION_FENCE_UNAVAILABLE",
+                    "REST Iceberg format v3 or later writes are unavailable when enable_encryption_read is enabled; "
+                            + "standard REST lacks an atomic encryption-state fence");
+        }
     }
 
     private static boolean hasEncryptionMetadata(Table table) {
@@ -54,6 +86,16 @@ final class IcebergEncryptionRead {
     }
 
     static void check(Table table, IcebergCatalogProperties catalog, ConnectorContext context) {
+        check(table, catalog, context, false);
+    }
+
+    static void checkFile(Table table, IcebergCatalogProperties catalog, ConnectorContext context) {
+        Table base = table instanceof BaseMetadataTable ? ((BaseMetadataTable) table).table() : table;
+        check(base, catalog, context, true);
+    }
+
+    private static void check(Table table, IcebergCatalogProperties catalog, ConnectorContext context,
+            boolean fileEncrypted) {
         TableMetadata metadata = table instanceof HasTableOperations
                 ? ((HasTableOperations) table).operations().current() : null;
         // Removing the current write key does not make old snapshots plaintext. Retained table keys must
@@ -61,7 +103,7 @@ final class IcebergEncryptionRead {
         boolean declared = table.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
                 || (metadata != null && !metadata.encryptionKeys().isEmpty());
         EncryptionManager manager = declared ? null : table.encryption();
-        if (!declared && (manager == null || manager instanceof PlaintextEncryptionManager)) {
+        if (!fileEncrypted && !declared && (manager == null || manager instanceof PlaintextEncryptionManager)) {
             return;
         }
         if (!IcebergConf.encryptionReadEnabled(context)) {
@@ -72,8 +114,8 @@ final class IcebergEncryptionRead {
                 && !IcebergCatalogProperties.TYPE_REST.equals(catalog.getFlavor())) {
             throw failure("UNSUPPORTED_CATALOG", "Encrypted Iceberg reads require an HMS or REST catalog");
         }
-        if (metadata == null || metadata.formatVersion() != 3) {
-            throw failure("UNSUPPORTED_TABLE_FORMAT", "Encrypted Iceberg reads require table format v3");
+        if (metadata == null || metadata.formatVersion() < 3 || metadata.formatVersion() > 4) {
+            throw failure("UNSUPPORTED_TABLE_FORMAT", "Encrypted Iceberg reads require table format v3 or v4");
         }
         // A declared table needs no KMS initialization just to reject an unverified execution path.
         // Custom managers observed during detection can already be classified without resolving any keys.
@@ -81,10 +123,19 @@ final class IcebergEncryptionRead {
             throw failure("UNSUPPORTED_ENCRYPTION_MANAGER", "Encrypted Iceberg reads require the SDK standard "
                     + "encryption scheme with native Parquet AES_GCM_V1 files");
         }
-        // A PME-enabled Arrow build does not prove key-transport, delete-reader or mixed-version scheduling
-        // support. Until explicit BE negotiation is wired, even an enabled FE must never emit encrypted tasks.
-        throw failure("BACKEND_CAPABILITY_UNAVAILABLE", "Encrypted Iceberg read capability is not verified "
-                + "by the engine; native encrypted scan execution is not available");
+        // Do not initialize a KMS before the engine verifies both protected transports and native readers.
+        if (context == null || !context.getStorageContext().supportsNativeFileEncryption()) {
+            throw failure("BACKEND_CAPABILITY_UNAVAILABLE", "Encrypted Iceberg read capability is not verified "
+                    + "by the engine; native encrypted scan execution is not available");
+        }
+        // REST supplies the same standard file-key descriptors; native transport proof applies to both catalogs.
+        if (manager == null) {
+            manager = table.encryption();
+        }
+        if (!(manager instanceof StandardEncryptionManager)) {
+            throw failure("UNSUPPORTED_ENCRYPTION_MANAGER", "Encrypted Iceberg reads require the SDK standard "
+                    + "encryption scheme with native Parquet AES_GCM_V1 files");
+        }
     }
 
     private static DorisConnectorException failure(String classification, String message) {

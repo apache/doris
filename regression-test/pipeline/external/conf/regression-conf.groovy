@@ -167,6 +167,8 @@ iceberg_rest_hdfs_port=20020
 iceberg_minio_port=19001
 lance_rest_port=19102
 enableIcebergTest=true
+// Positive suites provision their own TLS-protected, encryption-enabled engines.
+enableIcebergEncryptionNativeRead=true
 
 // polaris rest catalog config
 polaris_rest_uri_port=20181
@@ -209,6 +211,25 @@ db2_11_port=50000
 
 // trino-connector catalog test config
 enableTrinoConnectorTest = true
+
+// The external pipeline starts the MongoDB fixture; native suites must execute by default.
+// Keep this independent of the optional, separately installed Trino MongoDB plugin.
+enableMongoDBNativeTest = true
+// These matrices must run in External, including the default streaming split-assignment path.
+enableMongoSplitTest = true
+enableMongoReadParameterTest = true
+def mongodbCiState = new File(System.getenv("MONGODB_CI_STATE_DIR") ?:
+        new File(System.getProperty("DORIS_HOME", "."),
+                "docker/thirdparties/docker-compose/mongodb/.ci-state").path, "regression.json")
+if (mongodbCiState.isFile()) {
+    def mongodbCiConnections = new groovy.json.JsonSlurper().parse(mongodbCiState)
+    mongodb_split_uri = mongodbCiConnections.mongodb_split_uri
+    mongodb_replica_uri = mongodbCiConnections.mongodb_replica_uri
+    mongodb_mongos_uri = mongodbCiConnections.mongodb_mongos_uri
+}
+mongodb_port = 27017
+mongodb_user = "mongodb_test"
+mongodb_password = "mongodb_test"
 
 // kerberos docker config
 enableKerberosTest = true

@@ -252,8 +252,9 @@ under the License.
              from instantiating classes outside org.apache.avro.SERIALIZABLE_PACKAGES (AVRO-4189), which breaks Hudi's
              commit metadata readers. Every avro API iceberg 1.12.0 references exists in 1.12.1. -->
         <avro.version>1.12.1</avro.version>
-        <!-- Disable file-controlled KMS URLs by default (CVE-2026-73334). -->
-        <parquet.version>1.18.1</parquet.version>
+        <!-- Keep the file-controlled KMS URL fix and patched embedded Jackson; the Jackson BOM cannot
+             override the relocated classes inside parquet-jackson. -->
+        <parquet.version>1.18.2</parquet.version>
         <spark.version>3.4.3</spark.version>
         <hudi.version>1.0.2</hudi.version>
         <obs.dependency.scope>compile</obs.dependency.scope>
@@ -335,7 +336,8 @@ under the License.
         <protoc.artifact>com.google.protobuf:protoc:${protoc.artifact.version}</protoc.artifact>
         <grpc.java.artifact>io.grpc:protoc-gen-grpc-java:${grpc-java.version}</grpc.java.artifact>
         <protoparser.version>3.1.5</protoparser.version>
-        <snappy-java.version>1.1.10.5</snappy-java.version>
+        <!-- This pin overrides Parquet's transitive version, so keep its native buffer validation fixes. -->
+        <snappy-java.version>1.1.10.12</snappy-java.version>
         <automaton.version>1.11-8</automaton.version>
         <generex.version>1.0.1</generex.version>
         <jetty-servlet.version>11.0.26</jetty-servlet.version>
@@ -397,6 +399,9 @@ under the License.
         <postgresql.version>42.7.13</postgresql.version>
         <hadoop.version>3.4.2</hadoop.version>
         <gcs-connector.version>3.1.18</gcs-connector.version>
+        <!-- Google SDK bundled with iceberg-gcp by the FE iceberg connector plugin and the BE
+             iceberg-metadata-scanner; one property so both sides of a catalog run the same client. -->
+        <google-cloud-storage.version>2.67.0</google-cloud-storage.version>
         <re2j.version>1.8</re2j.version>
         <hadoop.thirdparty.guava.version>1.2.0</hadoop.thirdparty.guava.version>
         <hadoop.thirdparty.protobuf_3_25.version>1.5.0</hadoop.thirdparty.protobuf_3_25.version>
@@ -418,10 +423,10 @@ under the License.
         <ranger-plugins-common.version>2.9.0</ranger-plugins-common.version>
         <!-- Matches the jersey-core the FE already carries; only the Ranger plugins ask for it. -->
         <jersey.version>1.19.4</jersey.version>
-        <!-- Huawei IAM pulls bcprov-jdk15on 1.69, whose final 1.70 release is vulnerable to
-             CVE-2023-33202. Use the compatible jdk18on line at 1.84, which also fixes
-             CVE-2025-14813, CVE-2026-0636, CVE-2026-3505, CVE-2026-5588, and CVE-2026-5598. -->
-        <bcprov-jdk18on.version>1.84</bcprov-jdk18on.version>
+        <!-- Keep the provider and MaxCompute's PKIX modules on the same maintained release.
+             1.87 includes the 1.85/1.86 certificate, signature and parser security fixes;
+             replacing the retired jdk15on artifact alone does not cover those advisories. -->
+        <bcprov-jdk18on.version>1.87</bcprov-jdk18on.version>
         <woodstox.version>6.5.1</woodstox.version>
         <kerby.version>2.0.3</kerby.version>
         <jettison.version>1.5.4</jettison.version>
@@ -853,6 +858,17 @@ under the License.
             <dependency>
                 <groupId>org.bouncycastle</groupId>
                 <artifactId>bcprov-jdk18on</artifactId>
+                <version>${bcprov-jdk18on.version}</version>
+            </dependency>
+            <!-- PKIX/PEM consumers must not mix a new provider with older signed utility modules. -->
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcpkix-jdk18on</artifactId>
+                <version>${bcprov-jdk18on.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcutil-jdk18on</artifactId>
                 <version>${bcprov-jdk18on.version}</version>
             </dependency>
             <dependency>

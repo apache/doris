@@ -38,6 +38,25 @@ COMPILE_BENCH_TRACE=ON ./build.sh --compile-bench
 BUILD_TYPE=Release ./build.sh --compile-bench -j 16
 ```
 
+The BE unit tests have the same mode. It builds `doris_be_test` (all of `be/src`
+with `-DBE_TEST`, plus `be/test`) in its own always-cold
+`be/ut_build_<Type>_compile_bench` dir, with the `run-be-ut.sh` defaults
+(`BUILD_TYPE_UT`, `ENABLE_PCH`, `DORIS_DEV_DEBUG_INFO`, ...), and does not run
+the tests:
+
+```bash
+./run-be-ut.sh --compile-bench -j 6
+COMPILE_BENCH_TRACE=ON ./run-be-ut.sh --compile-bench -j 6
+ENABLE_BE_UT_PCH=ON ./run-be-ut.sh --compile-bench -j 6
+ENABLE_BE_UT_UNITY=OFF ./run-be-ut.sh --compile-bench -j 6
+```
+
+`ENABLE_BE_UT_PCH` measures the private Clang PCH for `doris_be_test`.
+`ENABLE_BE_UT_UNITY` combines up to four test sources from the same directory
+into one translation unit. Editing a test in a batch recompiles the batch.
+Test Unity defaults to `ON` and the test PCH defaults to `OFF`. The production
+Unity and PCH settings are independent.
+
 Results are stored per run in `be/compile-bench-results/<UTC timestamp>/`:
 
 | file               | content                                                        |
@@ -71,9 +90,10 @@ Benchmark numbers are only comparable when every run does the same cold work:
 - **ccache is fully disabled**: the timing wrapper replaces ccache as
   `CMAKE_<LANG>_COMPILER_LAUNCHER`, and `CCACHE_DISABLE=1` is exported as a
   belt-and-braces measure for anything else that might call ccache.
-- **A dedicated build dir** `be/build_<Type>_compile_bench` is deleted and
-  recreated on every run: no incremental objects, no CMake cache, no stale
-  ninja state. Your normal `be/build_<Type>` dir is left untouched, so day-to-day
+- **A dedicated build dir** `be/build_<Type>_compile_bench` (unit tests:
+  `be/ut_build_<Type>_compile_bench`) is deleted and recreated on every run: no
+  incremental objects, no CMake cache, no stale ninja state. Your normal
+  `be/build_<Type>` / `be/ut_build_<Type>` dir is left untouched, so day-to-day
   incremental builds are not harmed by benchmarking.
 - **BE-only scope**: FE, cloud, java extensions, cdc client, UI and output
   packaging are forcibly skipped; the run ends right after the C++ build and
@@ -89,9 +109,17 @@ Benchmark numbers are only comparable when every run does the same cold work:
   configure, build — with durations and share of total wall time.
 - **Build summary**: TU count, sum of per-TU wall/cpu time, effective
   parallelism, slowest TU, most memory-hungry TU, link times with peak RSS.
+  When a link edge also runs POST_BUILD commands (on macOS `doris_be_test` is
+  followed by `dsymutil` and `llvm-strip`), their time is shown as "post-link
+  steps": the edge's `.ninja_log` duration minus the timed link.
+- **Compile time by area**: TU count and wall/cpu sums for `be/src` (unity
+  batches included), `be/test`, `common` (the C++ shared with cloud),
+  `contrib` (including the sources it generates in the build tree, such as
+  openblas' kernels) and `gensrc`, so a unit-test build shows how the tests
+  compare with the BE sources they rebuild.
 - **Top N slowest translation units** with wall/user/sys/maxrss per file.
-- **Wall time by directory** (top-level and second-level under `be/src`) —
-  tells you which module to attack first.
+- **Wall time by directory** (top-level and second-level under `be/src` and
+  `be/test`) — tells you which module to attack first.
 - **Last finishers** from `.ninja_log` — the critical-path tail the whole
   build waits on (typically the monster TUs and the final link).
 - With `COMPILE_BENCH_TRACE=ON` (clang only): **top headers by inclusive parse

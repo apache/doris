@@ -27,7 +27,7 @@ suite("dotted_key_escape_compaction", "p0,nonConcurrent") {
     sql "set batch_size=1024"
     sql "set debug_variant_enable_doc_mode=false"
     sql "set debug_variant_enable_nested_group=false"
-    sql "set debug_variant_max_subcolumns_count=0"
+    sql "set debug_variant_max_subcolumns_count=2048"
     sql "set debug_variant_enable_typed_paths_to_sparse=false"
     sql "set debug_variant_max_sparse_column_statistics_size=10000"
     sql "set enable_unique_key_partial_update=false"
@@ -44,7 +44,7 @@ suite("dotted_key_escape_compaction", "p0,nonConcurrent") {
         for (def docMode : [false, true]) {
             def layout = docMode
                     ? '"variant_enable_doc_mode"="true", "variant_doc_hash_shard_count"="3", "variant_doc_materialization_min_rows"="1"'
-                    : '"variant_max_subcolumns_count"="1", "variant_sparse_hash_shard_count"="3"'
+                    : '"variant_max_subcolumns_count"="1", "variant_doc_hash_shard_count"="3"'
 
             String name = "dotted_key_escape_compaction_${storageFormat}_${docMode}"
             sql "drop table if exists ${name}"
@@ -102,7 +102,8 @@ suite("dotted_key_escape_compaction", "p0,nonConcurrent") {
                             .findAll { !(it[0] == "[0-1]" && it[1] == "0") }
                             .collect { it[4] }.toSet()
                 }
-                def inputs = tablets.collectEntries { tablet -> [(tablet.TabletId): rowsetIds(readStatus(tablet))] }
+                def replicaKey = { tablet -> [tablet.TabletId, tablet.BackendId] }
+                def inputs = tablets.collectEntries { tablet -> [(replicaKey(tablet)): rowsetIds(readStatus(tablet))] }
                 // Six rows with five-row batches leave a one-row final batch in round 0.
                 // Its hot_c value is dense in the input but loses promotion to the dotted paths.
                 // Round 1 reads the multi-segment round-0 output together with new rowsets.
@@ -117,11 +118,12 @@ suite("dotted_key_escape_compaction", "p0,nonConcurrent") {
                     for (def tablet : tablets) {
                         def status = readStatus(tablet)
                         assertEquals("[OK]", status["last ${kind} status"].toString())
-                        def before = inputs[tablet.TabletId]
+                        def replica = replicaKey(tablet)
+                        def before = inputs[replica]
                         def after = rowsetIds(status)
-                        assertTrue((before - after).size() >= 2, "No input replacement: ${before} -> ${after}")
-                        assertEquals(1, (after - before).size(), "Missing new output: ${before} -> ${after}")
-                        logger.info("${name} round ${round} ${kind}: replaced ${before - after} with ${after - before}")
+                        assertTrue((before - after).size() >= 2, "No input replacement for replica ${replica}: ${before} -> ${after}")
+                        assertEquals(1, (after - before).size(), "Missing new output for replica ${replica}: ${before} -> ${after}")
+                        logger.info("${name} round ${round} ${kind} replica ${replica}: replaced ${before - after} with ${after - before}")
                         if (kind == "full") {
                             assertTrue(before.intersect(after).isEmpty(), "Full compaction retained inputs: ${status}")
                         }

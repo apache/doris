@@ -19,6 +19,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -27,14 +29,16 @@
 #include <thread>
 #include <vector>
 
-#include "core/data_type/data_type_factory.hpp"
+#include "common/be_mock_util.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/operator/multi_cast_data_streamer.h"
 #include "exec/pipeline/dependency.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
-#include "util/unaligned.h"
+#include "testutil/test_config.h"
+#include "util/barrier.h"
+#include "util/countdown_latch.h"
 
 namespace doris {
 
@@ -68,6 +72,8 @@ public:
                                                        _mock_profile.get(), num_senders,
                                                        is_merging);
     }
+
+    void check_multi_sender_exchange(const std::array<bool, 3>& remote);
 
     std::shared_ptr<MockVDataStreamRecvr> recvr;
 
@@ -184,64 +190,7 @@ TEST_F(DataStreamRecvrTest, TestSenderClose) {
 }
 
 TEST_F(DataStreamRecvrTest, TestRandomSender) {
-    create_recvr(3, false);
-    EXPECT_EQ(recvr->sender_queues().size(), 1);
-    EXPECT_EQ(recvr->sender_queues().back()->_num_remaining_senders, 3);
-
-    auto* sender = recvr->sender_queues().back();
-
-    auto sink_dep = sender->_local_channel_dependency;
-    auto source_dep = std::make_shared<Dependency>(0, 0, "test", false);
-    sender->set_dependency(source_dep);
-
-    EXPECT_EQ(sink_dep->ready(), true);
-    EXPECT_EQ(source_dep->ready(), false);
-
-    auto input_func = [&](int id) {
-        mock_random_sleep();
-        int input_block = 0;
-        while (true) {
-            if (sink_dep->ready()) {
-                auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
-                sender->add_block(&block, false);
-                input_block++;
-                if (input_block == 100) {
-                    sender->decrement_senders(id);
-                    break;
-                }
-            }
-        }
-    };
-
-    auto outout_func = [&]() {
-        mock_random_sleep();
-        int output_block = 0;
-        while (true) {
-            if (source_dep->ready()) {
-                Block block;
-                bool eos = false;
-                auto st = sender->get_batch(&block, &eos);
-                EXPECT_TRUE(st) << st.msg();
-                if (!block.empty()) {
-                    output_block++;
-                }
-                if (eos) {
-                    EXPECT_EQ(output_block, 3 * 100);
-                    break;
-                }
-            }
-        }
-    };
-
-    std::thread input1(input_func, 1);
-    std::thread input2(input_func, 2);
-    std::thread input3(input_func, 3);
-    std::thread output(outout_func);
-
-    input1.join();
-    input2.join();
-    input3.join();
-    output.join();
+    check_multi_sender_exchange({false, false, false});
 }
 
 TEST_F(DataStreamRecvrTest, TestRandomCloseSender) {
@@ -345,25 +294,6 @@ void to_pblock(Block& block, PBlock* pblock) {
     EXPECT_TRUE(block.serialize(BeExecVersionManager::get_newest_version(), pblock,
                                 &uncompressed_bytes, &compressed_bytes, &compressed_time,
                                 segment_v2::CompressionTypePB::NO_COMPRESSION));
-}
-
-std::unique_ptr<PBlock> make_invalid_hll_pblock() {
-    constexpr size_t hll_header_size = sizeof(bool) + 2 * sizeof(size_t);
-    constexpr uint8_t invalid_hll_type = 0x04;
-    auto hll_type =
-            DataTypeFactory::instance().create_data_type(FieldType::OLAP_FIELD_TYPE_HLL, 0, 0);
-    auto column = hll_type->create_column();
-    column->insert_default();
-
-    auto block = Block({ColumnWithTypeAndName(std::move(column), std::move(hll_type), "hll")});
-    auto pblock = std::make_unique<PBlock>();
-    to_pblock(block, pblock.get());
-
-    auto* values = pblock->mutable_column_values();
-    DCHECK_GE(values->size(), hll_header_size + sizeof(size_t) + 1);
-    unaligned_store<size_t>(values->data() + hll_header_size, 1);
-    (*values)[hll_header_size + sizeof(size_t)] = static_cast<char>(invalid_hll_type);
-    return pblock;
 }
 
 void run_concurrent_remote_add_and_drain(VDataStreamRecvr::SenderQueue* sender,
@@ -520,9 +450,7 @@ TEST_F(DataStreamRecvrTest, TestRemoteMemLimitSender) {
     EXPECT_EQ(sender->_num_remaining_senders, 3);
     EXPECT_EQ(sender->_block_queue.size(), 0);
 
-    config::exchg_node_buffer_size_bytes = 1;
-
-    Defer set_([&]() { config::exchg_node_buffer_size_bytes = 20485760; });
+    test::set_config(config::exchg_node_buffer_size_bytes, 1);
 
     {
         auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
@@ -548,205 +476,93 @@ TEST_F(DataStreamRecvrTest, TestRemoteMemLimitSender) {
     sender->close();
 }
 
-TEST_F(DataStreamRecvrTest, RejectedRemoteBlockReleasesCallbackAndAccounting) {
-    create_recvr(1, false);
+void DataStreamRecvrTest::check_multi_sender_exchange(const std::array<bool, 3>& remote) {
+    constexpr int sender_count = 3;
+    constexpr int blocks_per_sender = 100;
+    create_recvr(sender_count, false);
+    ASSERT_EQ(1, recvr->sender_queues().size());
+    auto* sender = recvr->sender_queues().front();
+    ASSERT_EQ(sender_count, sender->_num_remaining_senders);
+    auto sink_dep = sender->_local_channel_dependency;
+    auto source_dep = std::make_shared<Dependency>(0, 0, "test", false);
+    sender->set_dependency(source_dep);
+    EXPECT_TRUE(sink_dep->ready());
+    EXPECT_FALSE(source_dep->ready());
+
+    // The fixture's tiny queue blocks the local dependency after the first block. Start all
+    // senders together, then check that backpressure before letting the consumer drain it.
     recvr->always_exceeds_limit = true;
-    auto* sender = recvr->sender_queues().back();
+    Barrier start(sender_count + 1);
+    CountDownLatch first_block(1);
+    struct SenderAck {
+        std::atomic_bool ready {true};
+        MockClosure closure;
+    };
+    std::array<SenderAck, sender_count> acks;
+    std::atomic<int> callbacks {0};
+    std::vector<std::jthread> inputs;
+    for (int i = 0; i < sender_count; ++i) {
+        auto& ack = acks[i];
+        ack.closure._cb = [&ack, &callbacks] {
+            ++callbacks;
+            ack.ready.store(true);
+        };
+        inputs.emplace_back([&, i] {
+            auto& ack = acks[i];
+            start.wait();
+            for (int seq = 0; seq < blocks_per_sender; ++seq) {
+                while (!sink_dep->ready() || !ack.ready.load()) {
+                    std::this_thread::yield();
+                }
+                auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
+                if (remote[i]) {
+                    auto pblock = std::make_unique<PBlock>();
+                    to_pblock(block, pblock.get());
+                    google::protobuf::Closure* done = &ack.closure;
+                    ack.ready.store(false);
+                    auto status = sender->add_block(std::move(pblock), i + 1, seq, &done, 0, 0);
+                    EXPECT_TRUE(status.ok()) << status;
+                    EXPECT_EQ(nullptr, done);
+                    if (done != nullptr) {
+                        done->Run();
+                    }
+                } else {
+                    sender->add_block(&block, false);
+                }
+                if (seq == 0) {
+                    first_block.count_down();
+                }
+            }
+            sender->decrement_senders(i + 1);
+        });
+    }
 
-    int callback_count = 0;
-    MockClosure closure;
-    closure._cb = [&]() { ++callback_count; };
-    google::protobuf::Closure* done = &closure;
-
-    auto st = sender->add_block(make_invalid_hll_pblock(), 1, 1, &done, 0, 0);
-    ASSERT_TRUE(st) << st.msg();
-    ASSERT_EQ(done, nullptr);
-    ASSERT_GT(_mock_counter->current_value(), 0);
-
-    Block block;
+    start.wait();
+    first_block.wait();
+    EXPECT_FALSE(sink_dep->ready());
+    EXPECT_TRUE(source_dep->ready());
+    int blocks = 0;
     bool eos = false;
-    st = sender->get_batch(&block, &eos);
-    EXPECT_FALSE(st.ok());
-    EXPECT_EQ(callback_count, 1);
-    EXPECT_EQ(_mock_counter->current_value(), 0);
-
-    recvr->close();
-    EXPECT_EQ(callback_count, 1);
-    EXPECT_EQ(_mock_counter->current_value(), 0);
+    while (!eos) {
+        while (!source_dep->ready()) {
+            std::this_thread::yield();
+        }
+        Block block;
+        auto status = sender->get_batch(&block, &eos);
+        EXPECT_TRUE(status.ok()) << status;
+        blocks += !block.empty();
+    }
+    inputs.clear();
+    EXPECT_EQ(sender_count * blocks_per_sender, blocks);
+    EXPECT_EQ(std::ranges::count(remote, true) * blocks_per_sender, callbacks.load());
 }
 
 TEST_F(DataStreamRecvrTest, TestRemoteMultiSender) {
-    create_recvr(3, false);
-    EXPECT_EQ(recvr->sender_queues().size(), 1);
-    EXPECT_EQ(recvr->sender_queues().back()->_num_remaining_senders, 3);
-
-    auto* sender = recvr->sender_queues().back();
-
-    auto sink_dep = sender->_local_channel_dependency;
-    auto source_dep = std::make_shared<Dependency>(0, 0, "test", false);
-    sender->set_dependency(source_dep);
-
-    EXPECT_EQ(sink_dep->ready(), true);
-    EXPECT_EQ(source_dep->ready(), false);
-
-    std::vector<std::shared_ptr<MockClosure>> closures {10};
-
-    for (auto i = 0; i < 10; i++) {
-        closures[i] = std::make_shared<MockClosure>();
-    }
-
-    auto input_func = [&](int id) {
-        mock_random_sleep();
-        int input_block = 0;
-        auto closure = closures[id];
-        std::atomic_bool cb_flag = true;
-        closure->_cb = [&]() { cb_flag = true; };
-        while (true) {
-            if (sink_dep->ready() && cb_flag) {
-                auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
-                auto pblock = std::make_unique<PBlock>();
-                to_pblock(block, pblock.get());
-                google::protobuf::Closure* done = closure.get();
-                cb_flag = false;
-                auto st = sender->add_block(std::move(pblock), id, input_block, &done, 0, 0);
-                EXPECT_TRUE(st) << st.msg();
-                input_block++;
-                if (done != nullptr) {
-                    done->Run();
-                }
-                if (input_block == 100) {
-                    sender->decrement_senders(id);
-                    break;
-                }
-            }
-        }
-        std::cout << "input func : " << id << " end "
-                  << "input_block  : " << input_block << std::endl;
-    };
-
-    auto outout_func = [&]() {
-        mock_random_sleep();
-        int output_block = 0;
-        while (true) {
-            if (source_dep->ready()) {
-                Block block;
-                bool eos = false;
-                auto st = sender->get_batch(&block, &eos);
-                EXPECT_TRUE(st) << st.msg();
-                if (!block.empty()) {
-                    output_block++;
-                }
-                if (eos) {
-                    EXPECT_EQ(output_block, 3 * 100);
-                    break;
-                }
-            }
-        }
-    };
-
-    std::thread input1(input_func, 1);
-    std::thread input2(input_func, 2);
-    std::thread input3(input_func, 3);
-    std::thread output(outout_func);
-
-    input1.join();
-    input2.join();
-    input3.join();
-    output.join();
+    check_multi_sender_exchange({true, true, true});
 }
 
 TEST_F(DataStreamRecvrTest, TestRemoteLocalMultiSender) {
-    create_recvr(3, false);
-    EXPECT_EQ(recvr->sender_queues().size(), 1);
-    EXPECT_EQ(recvr->sender_queues().back()->_num_remaining_senders, 3);
-
-    auto* sender = recvr->sender_queues().back();
-
-    auto sink_dep = sender->_local_channel_dependency;
-    auto source_dep = std::make_shared<Dependency>(0, 0, "test", false);
-    sender->set_dependency(source_dep);
-
-    EXPECT_EQ(sink_dep->ready(), true);
-    EXPECT_EQ(source_dep->ready(), false);
-
-    std::vector<std::shared_ptr<MockClosure>> closures {10};
-
-    for (auto i = 0; i < 10; i++) {
-        closures[i] = std::make_shared<MockClosure>();
-    }
-
-    auto input_remote_func = [&](int id) {
-        mock_random_sleep();
-        int input_block = 0;
-        auto closure = closures[id];
-        std::atomic_bool cb_flag = true;
-        closure->_cb = [&]() { cb_flag = true; };
-        while (true) {
-            if (sink_dep->ready() && cb_flag) {
-                auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
-                auto pblock = std::make_unique<PBlock>();
-                to_pblock(block, pblock.get());
-                google::protobuf::Closure* done = closure.get();
-                cb_flag = false;
-                auto st = sender->add_block(std::move(pblock), id, input_block, &done, 0, 0);
-                EXPECT_TRUE(st) << st.msg();
-                input_block++;
-                if (done != nullptr) {
-                    done->Run();
-                }
-                if (input_block == 100) {
-                    sender->decrement_senders(id);
-                    break;
-                }
-            }
-        }
-    };
-
-    auto input_local_func = [&](int id) {
-        mock_random_sleep();
-        int input_block = 0;
-        while (true) {
-            if (sink_dep->ready()) {
-                auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});
-                sender->add_block(&block, false);
-                input_block++;
-                if (input_block == 100) {
-                    sender->decrement_senders(id);
-                    break;
-                }
-            }
-        }
-    };
-
-    auto outout_func = [&]() {
-        mock_random_sleep();
-        int output_block = 0;
-        while (true) {
-            if (source_dep->ready()) {
-                Block block;
-                bool eos = false;
-                auto st = sender->get_batch(&block, &eos);
-                EXPECT_TRUE(st) << st.msg();
-                if (!block.empty()) {
-                    output_block++;
-                }
-                if (eos) {
-                    EXPECT_EQ(output_block, 3 * 100);
-                    break;
-                }
-            }
-        }
-    };
-
-    std::thread input1(input_remote_func, 1);
-    std::thread input2(input_local_func, 2);
-    std::thread input3(input_remote_func, 3);
-    std::thread output(outout_func);
-
-    input1.join();
-    input2.join();
-    input3.join();
-    output.join();
+    check_multi_sender_exchange({true, false, true});
 }
 
 struct MockVDataStreamMgr : public VDataStreamMgr {

@@ -26,12 +26,14 @@
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "common/status.h"
+#include "io/fs/read_ahead_io_resources.h"
+#include "io/fs/read_ahead_metrics.h"
 #include "storage/olap_common.h"
 #include "storage/segment/column_read_ahead.h"
-#include "storage/segment/column_read_ahead_resources.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/mock/mock_segment.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -153,10 +155,11 @@ protected:
         auto iterator =
                 std::make_unique<SegmentIterator>(std::make_shared<MockSegment>(_tablet_schema),
                                                   _read_schema, StorageReadOptions(_stats));
-        iterator->_read_ahead_resources = std::make_shared<ColumnReadAheadResources>(
-                std::make_shared<HintOnlyFileReader>(), _scheduler.get(),
-                _scheduler->create_context(), io::FileRangeReadIOContext {},
-                ColumnReadAheadIOOptions {});
+        iterator->_opts.io_ctx.query_read_ahead = std::make_shared<io::QueryReadAheadResources>(
+                _scheduler.get(), nullptr, io::FileRangePlanOptions {}, 1, 1);
+        iterator->_opts.file_read_ahead = io::FileReadAheadResources::create(
+                std::make_shared<HintOnlyFileReader>(), iterator->_opts.io_ctx,
+                std::make_shared<io::ReadAheadStatistics>(), {});
         iterator->_row_bitmap.addRange(0, 100);
         return iterator;
     }
@@ -206,14 +209,8 @@ TEST_F(SegmentIteratorReadAheadTest, SubmitsAllPlannableRolesBeforeDecoding) {
 }
 
 TEST_F(SegmentIteratorReadAheadTest, LeavesPrefetchMechanismSelectionToColumns) {
-    const auto old_cloud_unique_id = config::cloud_unique_id;
-    const auto old_enable_prefetch = config::enable_query_segment_file_cache_prefetch;
-    Defer restore_config {[&] {
-        config::cloud_unique_id = old_cloud_unique_id;
-        config::enable_query_segment_file_cache_prefetch = old_enable_prefetch;
-    }};
-    config::cloud_unique_id = "SegmentIteratorReadAheadTest";
-    config::enable_query_segment_file_cache_prefetch = true;
+    test::set_config(config::cloud_unique_id, "SegmentIteratorReadAheadTest");
+    test::set_config(config::enable_query_segment_file_cache_prefetch, true);
     auto iterator = make_iterator();
     auto* scalar = set_column(iterator.get(), 0);
     auto* complex = set_column(iterator.get(), 1);
@@ -283,7 +280,7 @@ TEST_F(SegmentIteratorReadAheadTest, EmptySelectionAndDisabledReadAheadSkipPlann
     EXPECT_TRUE(column->calls.empty());
 
     iterator->_row_bitmap.add(20);
-    iterator->_read_ahead_resources.reset();
+    iterator->_opts.file_read_ahead.reset();
     iterator->_prepare_scan_read_ahead();
     EXPECT_TRUE(column->calls.empty());
 }

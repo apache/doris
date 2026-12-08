@@ -159,8 +159,8 @@ public:
                                      const char enclose, const char escape, const bool keep_cr_,
                                      const bool skip_utf8_bom_ = false)
             : BaseTextLineReaderContext(line_delimiter_, line_delimiter_len_, keep_cr_),
-              _enclose(enclose),
-              _escape(escape),
+              _enclose(static_cast<uint8_t>(enclose)),
+              _escape(static_cast<uint8_t>(escape)),
               _skip_utf8_bom(skip_utf8_bom_),
               _column_sep_len(column_sep_len_),
               _column_sep(std::move(column_sep_)) {
@@ -210,8 +210,8 @@ private:
     void _on_match_enclose(const uint8_t* start, size_t& len);
 
     ReaderStateWrapper _state;
-    const char _enclose;
-    const char _escape;
+    const uint8_t _enclose;
+    const uint8_t _escape;
     // Only V2 readers starting at file offset zero enable this. The line reader must recognize the
     // BOM before deciding whether the first field is enclosed; the format reader later removes the
     // same bytes from the returned Slice and adjusts the recorded separator positions.

@@ -35,6 +35,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamp_ns.h"
@@ -2217,6 +2218,66 @@ TEST(ParquetV2NativeDecoderTest, ByteArrayDictionaryReferencesOwnedPageAndValida
     EXPECT_TRUE(decoder.set_data(&oversized_bit_width_slice).is<ErrorCode::CORRUPTION>());
 }
 
+std::vector<uint8_t> make_sparse_dictionary_ids(size_t count, bool corrupt) {
+    faststring ids;
+    RleEncoder<uint32_t> encoder(&ids, 2);
+    for (size_t row = 0; row < count; ++row) {
+        encoder.Put(corrupt && row == 20 ? 3 : row % 2);
+    }
+    // Parquet bit-packed literal runs contain complete groups of eight values.
+    for (size_t padding = count; padding % 8 != 0; ++padding) {
+        encoder.Put(0);
+    }
+    encoder.Flush();
+    std::vector<uint8_t> payload(ids.size() + 1);
+    payload[0] = 2;
+    memcpy(payload.data() + 1, ids.data(), ids.size());
+    return payload;
+}
+
+void check_sparse_dictionary_selection(size_t count, bool corrupt) {
+    int32_t length = 0;
+    auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
+
+    ParquetSelection selection {.total_values = count, .selected_values = 0, .ranges = {}};
+    std::vector<uint32_t> expected;
+    for (size_t row = 1; row < count; row += 21) {
+        selection.ranges.push_back({.first = row, .count = 1});
+        expected.push_back(row % 2);
+    }
+    selection.selected_values = expected.size();
+
+    auto payload = make_sparse_dictionary_ids(count, corrupt);
+    Slice data(payload.data(), payload.size());
+    ASSERT_TRUE(decoder.set_data(&data).ok());
+    CaptureDictionaryConsumer consumer;
+    auto status = decoder.decode_selected_dictionary_values(selection, consumer);
+    Slice replay(payload.data(), payload.size());
+    ASSERT_TRUE(decoder.set_data(&replay).ok());
+    std::vector<uint32_t> indices;
+    auto index_status = decoder.decode_selected_dictionary_indices(selection, &indices);
+    if (corrupt) {
+        EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>());
+        EXPECT_TRUE(index_status.is<ErrorCode::CORRUPTION>());
+        return;
+    }
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(index_status.ok()) << index_status.to_string();
+    EXPECT_EQ(consumer.consume_calls, count <= 8192 ? 1 : expected.size());
+    EXPECT_EQ(consumer.indices, expected);
+    EXPECT_EQ(indices, expected);
+}
+
+TEST(ParquetV2NativeDecoderTest, SparseShortGapsBatchAndValidateUnselectedIds) {
+    for (size_t count : {192, 8192, 8193}) {
+        SCOPED_TRACE(count);
+        check_sparse_dictionary_selection(count, false);
+        check_sparse_dictionary_selection(count, true);
+    }
+}
+
 TEST(ParquetV2NativeDecoderTest, ByteArrayDictionaryBoundsEntryCountBeforeReserve) {
     auto dictionary = make_unique_buffer<uint8_t>(1);
     dictionary.get()[0] = 0;
@@ -2258,7 +2319,8 @@ TEST(ParquetV2NativeDecoderTest, LegacyConvertedTimestampsRemainUtcAdjusted) {
 }
 
 TEST(ParquetV2NativeDecoderTest, GeospatialByteArrayAnnotationsDecodeAsRawBytes) {
-    const std::string wkb("\x01\x01\x00\x00\x00", 5);
+    const std::string wkb(
+            "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?\x00\x00\x00\x00\x00\x00\x00@", 21);
     for (const bool geometry : {true, false}) {
         tparquet::LogicalType logical;
         if (geometry) {
@@ -2276,7 +2338,7 @@ TEST(ParquetV2NativeDecoderTest, GeospatialByteArrayAnnotationsDecodeAsRawBytes)
         EXPECT_EQ(context.physical_type, ParquetPhysicalType::BYTE_ARRAY);
         EXPECT_EQ(context.logical_type, ParquetLogicalType::NONE);
 
-        DataTypeString type;
+        DataTypeSpatial type(geometry ? TYPE_GEOMETRY : TYPE_GEOGRAPHY);
         auto plain_column = type.create_column();
         auto encoded = encode_plain_byte_arrays({wkb});
         Slice plain_slice(encoded.data(), encoded.size());
@@ -2314,6 +2376,63 @@ TEST(ParquetV2NativeDecoderTest, GeospatialByteArrayAnnotationsDecodeAsRawBytes)
         EXPECT_TRUE(
                 init_decode_context_for_test(field, nullptr, &context).is<ErrorCode::CORRUPTION>());
     }
+}
+
+TEST(ParquetV2NativeDecoderTest, GeospatialMaterializationRejectsInvalidSelectedWkb) {
+    for (const auto primitive : {TYPE_GEOMETRY, TYPE_GEOGRAPHY}) {
+        tparquet::LogicalType logical;
+        if (primitive == TYPE_GEOMETRY) {
+            logical.__set_GEOMETRY(tparquet::GeometryType());
+        } else {
+            logical.__set_GEOGRAPHY(tparquet::GeographyType());
+        }
+        NativeFieldSchema field;
+        field.name = "spatial";
+        field.physical_type = tparquet::Type::BYTE_ARRAY;
+        field.parquet_schema.__set_logicalType(logical);
+        ParquetDecodeContext context;
+        ASSERT_TRUE(init_decode_context_for_test(field, nullptr, &context).ok());
+        DataTypeSpatial type(primitive);
+        auto column = type.create_column();
+        auto encoded = encode_plain_byte_arrays({"broken"});
+        Slice slice(encoded.data(), encoded.size());
+        std::unique_ptr<Decoder> decoder;
+        ASSERT_TRUE(
+                Decoder::get_decoder(tparquet::Type::BYTE_ARRAY, tparquet::Encoding::PLAIN, decoder)
+                        .ok());
+        ASSERT_TRUE(decoder->set_data(&slice).ok());
+        ParquetMaterializationState state;
+        const auto status =
+                type.get_serde()->read_column_from_parquet(*column, *decoder, context, 1, state);
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("Invalid WKB"), std::string::npos);
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, GeospatialDictionaryRejectsSelectedInvalidWkb) {
+    NativeFieldSchema field;
+    field.name = "geometry";
+    field.physical_type = tparquet::Type::BYTE_ARRAY;
+    tparquet::LogicalType logical;
+    logical.__set_GEOMETRY(tparquet::GeometryType());
+    field.parquet_schema.__set_logicalType(logical);
+    ParquetDecodeContext context;
+    ASSERT_TRUE(init_decode_context_for_test(field, nullptr, &context).ok());
+    context.encoding = ParquetValueEncoding::DICTIONARY;
+    int32_t dictionary_length = 0;
+    auto dictionary = make_byte_array_dictionary({"unused", "broken"}, &dictionary_length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, dictionary_length, 2).ok());
+    char index[] = {1, 2, 1};
+    Slice slice(index, sizeof(index));
+    ASSERT_TRUE(decoder.set_data(&slice).ok());
+    DataTypeSpatial type(TYPE_GEOMETRY);
+    auto column = type.create_column();
+    ParquetMaterializationState state;
+    const auto status =
+            type.get_serde()->read_column_from_parquet(*column, decoder, context, 1, state);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("Invalid WKB"), std::string::npos);
 }
 
 TEST(ParquetV2NativeDecoderTest, InvalidLogicalPhysicalPairsFailBeforeDecode) {
@@ -2885,6 +3004,31 @@ TEST(ParquetV2NativeDecoderTest, NestedReadersRejectRleAndBitPackedLevelsAboveMa
 
         EXPECT_TRUE(load_malformed_nested_page(header, payload, 1, 2).is<ErrorCode::CORRUPTION>());
     }
+}
+
+TEST(ParquetV2NativeDecoderTest, PlainBooleanDenseBatchesKeepUnreadBits) {
+    std::vector<uint8_t> packed(33);
+    for (size_t i = 0; i < packed.size(); ++i) {
+        packed[i] = static_cast<uint8_t>(37 * i + 21);
+    }
+    std::unique_ptr<Decoder> decoder;
+    ASSERT_TRUE(
+            Decoder::get_decoder(tparquet::Type::BOOLEAN, tparquet::Encoding::PLAIN, decoder).ok());
+    Slice data(reinterpret_cast<char*>(packed.data()), packed.size());
+    ASSERT_TRUE(decoder->set_data(&data).ok());
+
+    CaptureFixedConsumer consumer;
+    for (size_t batch : {137, 5, 115}) {
+        ASSERT_TRUE(decoder->decode_fixed_values(batch, consumer).ok());
+    }
+    const auto values = consumer.values<uint8_t>();
+    ASSERT_EQ(values.size(), 257);
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(values[i], (packed[i / 8] >> (i % 8)) & 1) << "index " << i;
+    }
+    CaptureFixedConsumer truncated;
+    EXPECT_FALSE(decoder->decode_fixed_values(8, truncated).ok());
+    EXPECT_TRUE(truncated.bytes.empty());
 }
 
 TEST(ParquetV2NativeDecoderTest, TruncatedBooleanStreamsFailWhileSkipping) {

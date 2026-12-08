@@ -68,6 +68,8 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
 
@@ -78,6 +80,9 @@ static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* engine_ref = nullptr;
 
 class TestRowIdConversion : public testing::TestWithParam<std::tuple<KeysType, bool, bool, bool>> {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         char buffer[MAX_PATH_LEN];
@@ -96,7 +101,7 @@ protected:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(tmp_paths);
         st = tmp_file_dirs->init();
         ASSERT_TRUE(st.ok()) << st;
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         doris::EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -105,7 +110,7 @@ protected:
     }
 
     void TearDown() override {
-        ExecEnv::GetInstance()->set_tmp_file_dir(nullptr);
+        _tmp_file_dirs_scope.restore();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(absolute_dir).ok());
         engine_ref = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
@@ -173,13 +178,8 @@ protected:
                                                      const SegmentsOverlapPB& overlap,
                                                      uint32_t max_rows_per_segment,
                                                      Version version) {
-        // FIXME(plat1ko): If `inc_id` set to 1000, and run `VerticalCompactionTest` before `TestRowIdConversion`,
-        //  will `TestRowIdConversion` will fail. There may be some strange global states here.
-        static int64_t inc_id = 0;
         RowsetWriterContext rowset_writer_context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        rowset_writer_context.rowset_id = rowset_id;
+        rowset_writer_context.rowset_id = engine_ref->next_rowset_id();
         rowset_writer_context.rowset_type = BETA_ROWSET;
         rowset_writer_context.rowset_state = VISIBLE;
         rowset_writer_context.tablet_schema = tablet_schema;
@@ -187,7 +187,6 @@ protected:
         rowset_writer_context.version = version;
         rowset_writer_context.segments_overlap = overlap;
         rowset_writer_context.max_rows_per_segment = max_rows_per_segment;
-        inc_id++;
         return rowset_writer_context;
     }
 
@@ -398,8 +397,7 @@ protected:
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         RowsetReaderSharedPtr output_rs_reader;
         create_and_init_rowset_reader(out_rowset.get(), reader_context, &output_rs_reader);
@@ -515,17 +513,13 @@ private:
     std::string absolute_dir;
 };
 
-TEST_F(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
-    const bool old_enabled = config::enable_compressed_rowid_conversion;
-    const int64_t old_threshold = config::compressed_rowid_conversion_threshold_bytes;
-    const bool old_debug = config::debug_inverted_index_compaction;
-    Defer restore {[&] {
-        config::enable_compressed_rowid_conversion = old_enabled;
-        config::compressed_rowid_conversion_threshold_bytes = old_threshold;
-        config::debug_inverted_index_compaction = old_debug;
-    }};
+DORIS_TEST_CONFIG(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
     config::enable_compressed_rowid_conversion = true;
     config::debug_inverted_index_compaction = false;
+}
+
+TEST_F(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
+    test::expect_config_change(config::compressed_rowid_conversion_threshold_bytes);
     ASSERT_TRUE(config::set_config("compressed_rowid_conversion_threshold_bytes", "16").ok());
     EXPECT_FALSE(config::set_config("compressed_rowid_conversion_threshold_bytes", "-1").ok());
     EXPECT_EQ(config::compressed_rowid_conversion_threshold_bytes, 16);
@@ -559,31 +553,23 @@ TEST_F(TestRowIdConversion, CompressionSelectionUsesPhysicalInputBytes) {
     EXPECT_EQ(select({1}), Mode::DENSE);
     EXPECT_EQ(select({1, 1}), Mode::DENSE);      // Exactly 16 bytes does not exceed the threshold.
     EXPECT_EQ(select({1, 2}), Mode::COMPRESSED); // Sum all data rowsets before allocating.
-    config::compressed_rowid_conversion_threshold_bytes = 23;
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, 23);
     EXPECT_EQ(select({3}), Mode::COMPRESSED); // Threshold need not be divisible by eight.
-    config::compressed_rowid_conversion_threshold_bytes = 24;
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, 24);
     EXPECT_EQ(select({3}), Mode::DENSE);
-    config::compressed_rowid_conversion_threshold_bytes = 0;
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, 0);
     EXPECT_EQ(select({0}), Mode::DENSE);
     EXPECT_EQ(select({1}), Mode::COMPRESSED);
-    config::compressed_rowid_conversion_threshold_bytes = INT64_MAX;
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, INT64_MAX);
     EXPECT_EQ(select({INT64_MAX}), Mode::COMPRESSED); // Do not multiply rows by eight.
-    config::enable_compressed_rowid_conversion = false;
+    test::set_config(config::enable_compressed_rowid_conversion, false);
     EXPECT_EQ(select({INT64_MAX}), Mode::DENSE);
 }
 
 TEST_F(TestRowIdConversion, CompressionSelectionPreservesConsumerAndOrderingConstraints) {
-    const bool old_enabled = config::enable_compressed_rowid_conversion;
-    const int64_t old_threshold = config::compressed_rowid_conversion_threshold_bytes;
-    const bool old_debug = config::debug_inverted_index_compaction;
-    Defer restore {[&] {
-        config::enable_compressed_rowid_conversion = old_enabled;
-        config::compressed_rowid_conversion_threshold_bytes = old_threshold;
-        config::debug_inverted_index_compaction = old_debug;
-    }};
-    config::enable_compressed_rowid_conversion = true;
-    config::compressed_rowid_conversion_threshold_bytes = 0;
-    config::debug_inverted_index_compaction = false;
+    test::set_config(config::enable_compressed_rowid_conversion, true);
+    test::set_config(config::compressed_rowid_conversion_threshold_bytes, 0);
+    test::set_config(config::debug_inverted_index_compaction, false);
     CloudStorageEngine cloud_engine(EngineOptions {});
     for (auto keys : {DUP_KEYS, UNIQUE_KEYS}) {
         auto schema = create_schema(keys);
@@ -608,11 +594,12 @@ TEST_F(TestRowIdConversion, CompressionSelectionPreservesConsumerAndOrderingCons
         ctx.snii_indexes_to_do_compaction.emplace(2, 1);
         select(ctx, true, Mode::COMPRESSED); // Duplicate Key postings also consume the mapping.
         ctx.columns_to_do_index_compaction.insert(2);
-        select(ctx, true, Mode::DENSE); // Any CLucene consumer requires the entire dense matrix.
-        ctx.columns_to_do_index_compaction.clear();
-        config::debug_inverted_index_compaction = true;
+        select(ctx, true, Mode::COMPRESSED); // CLucene borrows the same source mapping.
+        ctx.snii_indexes_to_do_compaction.clear();
+        select(ctx, true, Mode::COMPRESSED); // CLucene-only Duplicate Key compaction.
+        test::set_config(config::debug_inverted_index_compaction, true);
         select(ctx, true, Mode::DENSE);
-        config::debug_inverted_index_compaction = false;
+        test::set_config(config::debug_inverted_index_compaction, false);
         schema->_cluster_key_uids = {1};
         select(ctx, true, Mode::DENSE);
         schema->_cluster_key_uids.clear();
@@ -887,10 +874,7 @@ TEST_F(TestRowIdConversion, SingleRowsetGroupedCompactionRowIdConversionIsComple
     constexpr int32_t schema_version = 1234;
     constexpr int64_t newest_write_timestamp = 123456789;
     constexpr int64_t compaction_level = 2;
-    const bool old_enable_compaction_task_tracker = config::enable_compaction_task_tracker;
-    Defer restore_config {
-            [&] { config::enable_compaction_task_tracker = old_enable_compaction_task_tracker; }};
-    config::enable_compaction_task_tracker = true;
+    test::set_config(config::enable_compaction_task_tracker, true);
 
     std::vector<std::vector<std::tuple<int64_t, int64_t>>> input_data;
     for (int64_t segment_id = 0; segment_id < num_segments; ++segment_id) {
@@ -1018,8 +1002,7 @@ TEST_F(TestRowIdConversion, SingleRowsetGroupedCompactionRowIdConversionIsComple
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         RowsetReaderSharedPtr output_reader;
         create_and_init_rowset_reader(output_rowset.get(), reader_context, &output_reader);
@@ -1221,8 +1204,7 @@ TEST_F(TestRowIdConversion, SingleRowsetGroupedCompactionRowIdConversionIsComple
             second_reader_context.read_schema = read_schema;
             EXPECT_TRUE(read_schema
                                 ->init_from_tablet_schema(*tablet_schema,
-                                                          /*merge_by_sequence_mapping=*/false,
-                                                          /*map_changelog_columns=*/false)
+                                                          /*merge_by_sequence_mapping=*/false)
                                 .ok());
             RowsetReaderSharedPtr second_output_reader;
             create_and_init_rowset_reader(second_output_rowset.get(), second_reader_context,

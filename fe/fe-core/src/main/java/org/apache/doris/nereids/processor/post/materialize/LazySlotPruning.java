@@ -50,6 +50,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -108,15 +109,18 @@ public class LazySlotPruning extends DefaultPlanRewriter<LazySlotPruning.Context
 
         if (hasNewChildren) {
             AbstractPhysicalPlan physicalPlan = (AbstractPhysicalPlan) plan;
-            plan = ((AbstractPhysicalPlan) plan.withChildren(newChildren.build()))
-                    .copyStatsAndGroupIdFrom(physicalPlan).resetLogicalProperties();
+            AbstractPhysicalPlan rebuilt =
+                    (AbstractPhysicalPlan) ((AbstractPhysicalPlan) plan.withChildren(newChildren.build()))
+                            .resetLogicalProperties();
+            plan = rebuilt.copyStatsAndGroupIdFrom(physicalPlan);
         }
         return plan;
     }
 
     @Override
     public Plan visitPhysicalFilter(PhysicalFilter<? extends Plan> filter, Context context) {
-        if (MaterializeProbeVisitor.isIndexLazyFilter(filter)) {
+        Set<Slot> indexLazySlots = MaterializeProbeVisitor.indexLazySlots(filter);
+        if (!indexLazySlots.isEmpty()) {
             /*
              materialization(materializedSlots=[a, b], lazy=[c])
              ->topn(b)
@@ -136,7 +140,7 @@ public class LazySlotPruning extends DefaultPlanRewriter<LazySlotPruning.Context
             boolean lazySlotsChanged = false;
 
             for (Slot slot : context.lazySlots) {
-                if (!filter.getInputSlots().contains(slot)) {
+                if (!indexLazySlots.contains(slot)) {
                     lazySlotsToScan.add(slot);
                 } else {
                     lazySlotsChanged = true;
@@ -146,8 +150,9 @@ public class LazySlotPruning extends DefaultPlanRewriter<LazySlotPruning.Context
                 Context contextForScan = context.withLazySlots(lazySlotsToScan);
                 filter = (PhysicalFilter<? extends Plan>) filter.withChildren(
                         filter.child().accept(this, contextForScan));
-                filter = (PhysicalFilter<? extends Plan>) filter
-                        .copyStatsAndGroupIdFrom(filter).resetLogicalProperties();
+                PhysicalFilter<? extends Plan> rebuiltFilter =
+                        (PhysicalFilter<? extends Plan>) filter.resetLogicalProperties();
+                filter = (PhysicalFilter<? extends Plan>) rebuiltFilter.copyStatsAndGroupIdFrom(filter);
                 // Predicate slots that are not lazy can still be required by TopN order keys.
                 List<Slot> filterOutput = computeFilterOutput(filter.getOutput(), context.lazySlots);
                 return new PhysicalProject<>(
@@ -298,8 +303,10 @@ public class LazySlotPruning extends DefaultPlanRewriter<LazySlotPruning.Context
         Plan plan = join;
         if (hasNewChildren) {
             AbstractPhysicalPlan physicalPlan = (AbstractPhysicalPlan) plan;
-            plan = ((AbstractPhysicalPlan) plan.withChildren(newChildren.build()))
-                    .copyStatsAndGroupIdFrom(physicalPlan).resetLogicalProperties();
+            AbstractPhysicalPlan rebuilt =
+                    (AbstractPhysicalPlan) ((AbstractPhysicalPlan) plan.withChildren(newChildren.build()))
+                            .resetLogicalProperties();
+            plan = rebuilt.copyStatsAndGroupIdFrom(physicalPlan);
             // update rowIdSlot.nullable after outer join
             int rowIdPos = plan.getOutput().indexOf(context.rowIdSlot);
             if (rowIdPos != -1 && !context.rowIdSlot.nullable()) {

@@ -92,6 +92,8 @@
 #include "storage/utils.h"
 #include "testutil/benchmark_control.h"
 #include "testutil/mock/mock_query_context.h"
+#include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -181,6 +183,47 @@ TEST(ParquetScanMetadataSafetyTest, CheckedChunkRangesDrivePrefetchAndSplitAssig
     EXPECT_FALSE(format::parquet::detail::build_native_prefetch_ranges(
                          metadata, file_schema, {field_projection(0)}, 0, 200, false, &ranges)
                          .ok());
+}
+
+TEST(ParquetScanMetadataSafetyTest, RootOnlyRowGroupsBelongToFirstNonemptyRange) {
+    tparquet::FileMetaData metadata;
+    tparquet::SchemaElement root;
+    root.__set_name("schema");
+    root.__set_num_children(0);
+    metadata.__set_schema({root});
+    tparquet::RowGroup row_group;
+    row_group.__set_num_rows(2);
+    metadata.__set_row_groups({row_group, row_group});
+
+    struct TestCase {
+        int64_t start;
+        int64_t size;
+        std::vector<int> expected;
+    };
+    const std::vector<int64_t> first_rows {0, 2};
+    for (const auto& test_case :
+         std::vector<TestCase> {{0, 50, {0, 1}}, {50, 50, {}}, {0, 0, {}}, {0, 100, {0, 1}}}) {
+        const format::parquet::ParquetScanRange range {
+                .start_offset = test_case.start, .size = test_case.size, .file_size = 100};
+        std::vector<int> selected;
+        const auto status = format::parquet::detail::select_native_row_groups_by_scan_range(
+                metadata, range, first_rows, &selected);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(selected, test_case.expected);
+    }
+
+    // A schema with a physical field still requires column chunks in a partial range.
+    metadata.schema[0].__set_num_children(1);
+    tparquet::SchemaElement leaf;
+    leaf.__set_name("value");
+    leaf.__set_type(tparquet::Type::INT32);
+    metadata.schema.push_back(leaf);
+    const format::parquet::ParquetScanRange range {.start_offset = 0, .size = 50, .file_size = 100};
+    std::vector<int> selected;
+    const auto status = format::parquet::detail::select_native_row_groups_by_scan_range(
+            metadata, range, first_rows, &selected);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("has no column chunks"), std::string::npos);
 }
 
 TEST(ParquetScanMetadataSafetyTest, ExactRowGroupUsesPrecomputedFirstRows) {
@@ -2024,10 +2067,11 @@ void use_schema_order_positions(format::FileScanRequest* request,
 
 class ParquetScanTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"parquet_scan_test"};
+
     void SetUp() override {
         // Paired baseline/candidate benchmarks must not remove the other process's fixtures.
-        _test_dir = std::filesystem::temp_directory_path() /
-                    ("doris_format_v2_parquet_scan_test_" + std::to_string(getpid()));
+        _test_dir = scoped_temp_dir_.path() / "scan";
         std::filesystem::remove_all(_test_dir);
         std::filesystem::create_directories(_test_dir);
         _file_path = (_test_dir / "scan.parquet").string();
@@ -3031,15 +3075,11 @@ TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
     settings.query_queue_size = settings.capacity;
     settings.query_queue_elements = 1024;
     settings.max_file_block_size = 64 * 1024;
-    const auto old_ttl_gc_interval = config::file_cache_background_ttl_gc_interval_ms;
-    const auto old_ttl_info_interval = config::file_cache_background_ttl_info_update_interval_ms;
     // The TTL workers sleep between iterations, so bound the fixture's shutdown latency.
-    config::file_cache_background_ttl_gc_interval_ms = 100;
-    config::file_cache_background_ttl_info_update_interval_ms = 100;
-    const auto old_column_buffer = config::parquet_column_max_buffer_mb;
-    config::parquet_column_max_buffer_mb = 1;
-    const auto old_block_size = config::file_cache_each_block_size;
-    config::file_cache_each_block_size = settings.max_file_block_size;
+    test::set_config(config::file_cache_background_ttl_gc_interval_ms, 100);
+    test::set_config(config::file_cache_background_ttl_info_update_interval_ms, 100);
+    test::set_config(config::parquet_column_max_buffer_mb, 1);
+    test::set_config(config::file_cache_each_block_size, settings.max_file_block_size);
     auto old_fd_cache = std::move(env->_file_cache_open_fd_cache);
     auto old_pool = std::move(env->_segment_prefetch_thread_pool);
     Defer restore([&] {
@@ -3048,10 +3088,6 @@ TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
         env->set_file_cache_factory(old_factory);
         env->_file_cache_open_fd_cache = std::move(old_fd_cache);
         env->_segment_prefetch_thread_pool = std::move(old_pool);
-        config::file_cache_each_block_size = old_block_size;
-        config::parquet_column_max_buffer_mb = old_column_buffer;
-        config::file_cache_background_ttl_gc_interval_ms = old_ttl_gc_interval;
-        config::file_cache_background_ttl_info_update_interval_ms = old_ttl_info_interval;
     });
     env->set_file_cache_factory(factory.get());
     env->_file_cache_open_fd_cache = std::make_unique<io::FDCache>();

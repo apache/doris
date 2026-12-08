@@ -33,6 +33,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -44,11 +45,11 @@ public:
     void SetUp() override {
         _previous_cluster = ExecEnv::GetInstance()->cluster_info();
         ExecEnv::GetInstance()->set_cluster_info(&_cluster);
-        config::changelog_compaction_goal_size_mbytes = 128;
-        config::changelog_compaction_file_count_threshold = 100;
-        config::changelog_level_compaction_max_deltas = 2000;
-        config::changelog_compaction_time_threshold_seconds = 3600;
-        config::total_permits_for_compaction_score = 1000000;
+        test::set_config(config::changelog_compaction_goal_size_mbytes, 128);
+        test::set_config(config::changelog_compaction_file_count_threshold, 100);
+        test::set_config(config::changelog_level_compaction_max_deltas, 2000);
+        test::set_config(config::changelog_compaction_time_threshold_seconds, 3600);
+        test::set_config(config::total_permits_for_compaction_score, 1000000);
 
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
@@ -285,7 +286,7 @@ TEST_F(TestChangelogCumulativeCompactionPolicy, ttl_discovery_does_not_depend_on
 }
 
 TEST_F(TestChangelogCumulativeCompactionPolicy, expired_singleton_bypasses_visible_wait) {
-    config::changelog_compaction_wait_timesec_after_visible = 600;
+    test::set_config(config::changelog_compaction_wait_timesec_after_visible, 600);
     RowsetMetaSharedPtr rowset(new RowsetMeta());
     init_rs_meta(rowset, 2, 2, 0);
     rowset->set_commit_tso(100);
@@ -305,7 +306,7 @@ TEST_F(TestChangelogCumulativeCompactionPolicy, expired_singleton_bypasses_visib
 // L2, L2, L1, L1, L0, L0. Even if the whole tablet has a higher L0 score, this round's
 // candidate set only contains L1 rowsets, so the policy should choose L1.
 TEST_F(TestChangelogCumulativeCompactionPolicy, pick_level_from_candidate_rowsets) {
-    config::changelog_compaction_file_count_threshold = 2;
+    test::set_config(config::changelog_compaction_file_count_threshold, 2);
 
     for (int64_t version = 0; version < 2; ++version) {
         RowsetMetaSharedPtr rowset(new RowsetMeta());
@@ -387,7 +388,7 @@ TEST_F(TestChangelogCumulativeCompactionPolicy, pick_input_rowsets_lmax_quick_me
 
 // L0 physical rewrite: rowsets are merged when the file count trigger is met.
 TEST_F(TestChangelogCumulativeCompactionPolicy, pick_input_rowsets_l0_physical_rewrite) {
-    config::changelog_compaction_file_count_threshold = 3;
+    test::set_config(config::changelog_compaction_file_count_threshold, 3);
     std::vector<RowsetMetaSharedPtr> rs_metas;
     init_rs_meta_l0(&rs_metas);
 
@@ -415,7 +416,7 @@ TEST_F(TestChangelogCumulativeCompactionPolicy, pick_input_rowsets_l0_physical_r
 
 // L0 not triggered: when size / score / time thresholds are all unmet, nothing is picked.
 TEST_F(TestChangelogCumulativeCompactionPolicy, pick_input_rowsets_l0_not_triggered) {
-    config::changelog_compaction_file_count_threshold = 100;
+    test::set_config(config::changelog_compaction_file_count_threshold, 100);
     std::vector<RowsetMetaSharedPtr> rs_metas;
     init_rs_meta_l0(&rs_metas);
 
