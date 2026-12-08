@@ -19,8 +19,85 @@
 # Fluss 1.0.0 embeds frocksdbjni 6.20.3-ververica-2.0. Its Java API is unchanged;
 # this source revision matches all 186 Java files in that artifact's sources.jar.
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lance-jni-helpers.sh"
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/build-support/python3.sh"
+
+rocksdb_jni_build_with_lock() {
+    doris_python3 - "$@" <<'PYTHON'
+import fcntl
+import subprocess
+import sys
+with open(sys.argv[1], "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    result = subprocess.run(["bash", "-c", '. "$1"; shift; "$@"',
+                             "bash", *sys.argv[2:]], pass_fds=(lock.fileno(),))
+    sys.exit(result.returncode)
+PYTHON
+}
+
+# Publish only after verifying the replacement; failed ZIP operations preserve the deployed jar.
+rocksdb_jni_replace_archive() (
+    set -eo pipefail
+    local target_jar="$1" library="$2" entry="$3" pattern="$4"
+    local work_dir source_hash packaged_hash
+    work_dir=$(mktemp -d "$(dirname "${target_jar}")/.native-jni.XXXXXX") || exit 1
+    trap 'rm -rf -- "${work_dir}"' EXIT
+    mkdir -p "${work_dir}/$(dirname "${entry}")"
+    cp "${library}" "${work_dir}/${entry}" || exit 1
+    source_hash=$(sha256sum "${library}" | awk '{print $1}')
+    # Only replace the deployed jar after the repacked entry is verified.
+    cp -p "${target_jar}" "${work_dir}/repacked.jar" || exit 1
+    (
+        cd "${work_dir}"
+        zip -qd repacked.jar "${pattern}" || exit 1
+        zip -q repacked.jar "${entry}" || exit 1
+    ) || exit 1
+    packaged_hash=$(unzip -p "${work_dir}/repacked.jar" "${entry}" | sha256sum | awk '{print $1}')
+    if [[ "${source_hash}" != "${packaged_hash}" ]]; then
+        echo "ERROR: JNI checksum mismatch in ${target_jar}" >&2
+        exit 1
+    fi
+    mv -f "${work_dir}/repacked.jar" "${target_jar}" || exit 1
+    echo "Replaced ${target_jar}!/${entry} (SHA256: ${packaged_hash})"
+)
+
 FROCKSDB_REVISION="ebed4b1326ca4c5c684b46813bdcb1164a669da1"
 FROCKSDB_SHA256="ddc8156ac63cd0c9ba19d1b64f41a86281e6f6a4d41fbb070a13f59c12b94970"
+
+# Use a pinned Linux compiler and sysroot. Static C++ runtimes alone do not
+# prevent the host libc from adding symbols newer than the glibc 2.17 baseline.
+rocksdb_jni_toolchain_hash() {
+    case "$1" in
+    x86_64) echo 09d4a300a5d55302582f8291a7309474627ecdec3648ee9f9c912244b2d4472e ;;
+    aarch64) echo 242d5afd3f170757ac413c3b73d7a89d30a0680c3d7929bbcc554e8e2f06acf0 ;;
+    *)
+        echo "Unsupported RocksDB JNI Linux architecture: $1" >&2
+        return 1
+        ;;
+    esac
+}
+
+rocksdb_jni_prepare_linux_toolchain() {
+    local cache_dir="$1" arch="$2" installer hash toolchain archive
+    hash=$(rocksdb_jni_toolchain_hash "${arch}") || return 1
+    toolchain="${cache_dir}/ldb-0.25-${arch}"
+    installer=ldb_toolchain_gen.sh
+    if [[ "${arch}" == aarch64 ]]; then
+        installer=ldb_toolchain_gen_aarch64.sh
+    fi
+    if [[ ! -f "${toolchain}/.complete" ]]; then
+        archive=$(lance_native_download "${cache_dir}" "${installer}" \
+            "https://github.com/amosbird/ldb_toolchain_gen/releases/download/v0.25/${installer}" "${hash}") || return 1
+        # LDB records absolute paths. Install at its final location while the
+        # RocksDB build lock is held; publish the marker only after success.
+        rm -rf "${toolchain}"
+        if ! bash "${archive}" "${toolchain}" >&2; then
+            rm -rf "${toolchain}"
+            return 1
+        fi
+        touch "${toolchain}/.complete"
+    fi
+    export CC="${toolchain}/bin/clang" CXX="${toolchain}/bin/clang++"
+}
 
 rocksdb_jni_entry() {
     case "$1/$2" in
@@ -38,12 +115,12 @@ rocksdb_jni_entry() {
 rocksdb_jni_build() (
     local cache_dir="$1/installed/rocksdb-jni"
     mkdir -p "${cache_dir}"
-    native_build_with_lock "${cache_dir}/build.lock" "${BASH_SOURCE[0]}" rocksdb_jni_build_locked "$@"
+    rocksdb_jni_build_with_lock "${cache_dir}/build.lock" "${BASH_SOURCE[0]}" rocksdb_jni_build_locked "$@" "${PARALLEL:-8}"
 )
 
 rocksdb_jni_build_locked() (
     set -eo pipefail
-    local thirdparty_dir="$1" target_system="$2" target_arch="$3"
+    local thirdparty_dir="$1" target_system="$2" target_arch="$3" jobs="${4:-8}"
     local doris_home install_dir cache_dir patch_file entry fingerprint build_dir archive library
     doris_home="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
     install_dir="${thirdparty_dir}/installed"
@@ -57,7 +134,11 @@ rocksdb_jni_build_locked() (
     done
     fingerprint=$({
         printf '%s\n' "${FROCKSDB_SHA256}" "${entry}" "${CXX:-g++}" "${CXXFLAGS:-}" "${LDFLAGS:-}"
-        "${CXX:-g++}" --version
+        if [[ "${target_system}" == Linux ]]; then
+            rocksdb_jni_toolchain_hash "${target_arch}"
+        else
+            "${CXX:-g++}" --version
+        fi
         sha256sum "${patch_file}" "${BASH_SOURCE[0]}" "${compressions[@]}"
     } | sha256sum | awk '{print $1}')
     build_dir="${cache_dir}/build-${fingerprint}"
@@ -71,6 +152,9 @@ rocksdb_jni_build_locked() (
         tar xzf "${archive}" --strip-components=1 -C "${build_dir}/source"
         cd "${build_dir}/source"
         patch --batch --fuzz=0 -p1 <"${patch_file}" >&2
+        if [[ "${target_system}" == Linux ]]; then
+            rocksdb_jni_prepare_linux_toolchain "${cache_dir}/tools" "${target_arch}"
+        fi
         # Disable host compression detection. These flags and archives supply all five codecs.
         export ROCKSDB_DISABLE_SNAPPY=1 ROCKSDB_DISABLE_ZLIB=1 ROCKSDB_DISABLE_BZIP=1
         export ROCKSDB_DISABLE_LZ4=1 ROCKSDB_DISABLE_ZSTD=1
@@ -91,8 +175,8 @@ rocksdb_jni_build_locked() (
             "EXTRA_CXXFLAGS=-fPIC ${CXXFLAGS:-}" "ROCKSDBJNILIB=${entry}"
             "JAVA_STATIC_INCLUDES=-I${install_dir}/include -I${install_dir}/include/lz4"
             "JAVA_COMPRESSIONS=${compressions[*]}" "JAVA_STATIC_LDFLAGS=${link_flags}")
-        make -j "${PARALLEL:-8}" "${make_args[@]}" rocksdbjavastatic_libobjects >&2
-        make -j "${PARALLEL:-8}" "${make_args[@]}" rocksdbjavastatic_javalib >&2
+        make -j "${jobs}" "${make_args[@]}" rocksdbjavastatic_libobjects >&2
+        make -j "${jobs}" "${make_args[@]}" rocksdbjavastatic_javalib >&2
         cp "java/target/${entry}" "${library}"
         if [[ "${target_system}" == Linux ]]; then
             local newest_glibc
@@ -136,6 +220,6 @@ rocksdb_jni_replace() (
     fi
     library=$(rocksdb_jni_build "${thirdparty_dir}" "${target_system}" "${target_arch}")
     for jar in "${jars[@]}"; do
-        native_jar_replace "${jar}" "${library}" "${entry}" 'librocksdbjni*' || exit 1
+        rocksdb_jni_replace_archive "${jar}" "${library}" "${entry}" 'librocksdbjni*' || exit 1
     done
 )

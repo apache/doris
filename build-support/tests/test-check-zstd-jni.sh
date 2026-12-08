@@ -27,7 +27,6 @@ import sys
 import tempfile
 import subprocess
 import os
-import shutil
 import zipfile
 
 spec = importlib.util.spec_from_file_location("check_zstd_jni", sys.argv[1])
@@ -49,6 +48,7 @@ with tempfile.TemporaryDirectory() as directory:
                                 "linux/amd64/libzstd-jni-1.6.0-1.so"])
     write("caller.jar", ["org/apache/fluss/shaded/netty4/io/netty/handler/codec/compression/Zstd.class"])
     assert not failed()
+    assert not failed([root / "zstd-jni-1.6.0-1.jar"]), "Standalone files must be checked"
     write("embedded.jar", ["com/github/luben/zstd/Zstd.class"])
     assert failed(), "Embedded classes must be rejected even without natives"
     assert failed(allow_empty=True), "Allow-empty must still reject an old provider"
@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory() as directory:
     (root / "native-only.jar").unlink()
     write("zstd-jni-1.6.0-1.jar", ["linux/amd64/libzstd-jni-1.5.7-6.so"])
     assert failed(), "A renamed old jar must not pass"
-# Boot JARs carry runtime providers inside BOOT-INF/lib, below the outer ZIP entries.
+# Nested JARs can carry runtime providers below the outer ZIP entries.
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     def jar_bytes(entries):
@@ -72,26 +72,24 @@ with tempfile.TemporaryDirectory() as directory:
     current = jar_bytes({"com/github/luben/zstd/Zstd.class": b"new",
                          "linux/amd64/libzstd-jni-1.6.0-1.so": b"new"})
     nested_path = "BOOT-INF/lib/zstd-jni-1.5.0-2.jar"
-    boot = root / "cdc-client.jar"
+    boot = root / "plugin.jar"
     boot.write_bytes(jar_bytes({nested_path: old}))
     output = io.StringIO()
     with contextlib.redirect_stdout(output):
         result = check.check([root], "1.6.0-1", allow_empty=True)
-    assert result, "An old nested provider must not pass the BE audit"
-    assert "cdc-client.jar!/" + nested_path in output.getvalue(), "Report the nested provider path"
+    assert result, "An old nested provider must not pass the BE JVM audit"
+    assert "plugin.jar!/" + nested_path in output.getvalue(), "Report the nested provider path"
     boot.write_bytes(jar_bytes({"BOOT-INF/lib/zstd-jni-1.6.0-1.jar": current}))
     assert not failed(), "A managed nested provider must pass"
     boot.write_bytes(jar_bytes({"BOOT-INF/lib/zstd-jni-1.6.0-1.jar": old}))
     assert failed(), "Renaming an old nested provider must not pass"
     boot.write_bytes(jar_bytes({"BOOT-INF/lib/sdk.jar": jar_bytes({"lib/provider.jar": old})}))
     assert failed(), "Embedded providers must be checked at each nesting level"
-# Execute the actual BE packaging audit, including its ownership and rebuild policy.
+# Execute both packaging audits to check the requested scope boundaries.
 source_root = Path(sys.argv[1]).resolve().parents[1]
 build = (source_root / "build.sh").read_text()
-start = build.index("# Audit managed BE Java artifacts after the CDC client has been deployed.")
+start = build.index("# Audit artifacts loaded by the BE JVM.")
 end = build.index('if [[ ${BUILD_CLOUD} -eq 1 ]]; then', start)
-deploy_start = build.index('if [[ "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then',
-                           build.index("fi # BUILD_BE_JAVA_EXTENSIONS"))
 with tempfile.TemporaryDirectory() as directory:
     output = Path(directory)
     (output / "be/lib").mkdir(parents=True)
@@ -102,8 +100,7 @@ with tempfile.TemporaryDirectory() as directory:
             jar.writestr("com/github/luben/zstd/Zstd.class", b"old")
     old_jar(operator / "zstd-jni-1.5.4-2.jar")
     env = dict(os.environ, DORIS_HOME=str(source_root), DORIS_OUTPUT=str(output),
-               BUILD_BE_JAVA_EXTENSIONS="0", BUILD_BE="1", OUTPUT_BE_BINARY="1",
-               BUILD_BE_CDC_CLIENT="0")
+               BUILD_BE_JAVA_EXTENSIONS="0", OUTPUT_BE_BINARY="1", BUILD_BE_CDC_CLIENT="0")
     def audit():
         return subprocess.run(["bash", "-ec", build[start:end]], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -111,35 +108,44 @@ with tempfile.TemporaryDirectory() as directory:
     managed = output / "be/plugins/jni/hudi"
     managed.mkdir(parents=True)
     old_jar(managed / "zstd-jni-1.5.4-2.jar")
-    assert audit().returncode != 0, "Retained managed jars must be checked"
+    assert audit().returncode != 0, "Retained BE JVM plugin jars must be checked"
     (managed / "zstd-jni-1.5.4-2.jar").unlink()
     cdc = output / "be/lib/cdc_client"
     cdc.mkdir()
     (cdc / "cdc-client.jar").write_bytes(jar_bytes({nested_path: old}))
-    assert audit().returncode != 0, "A native-only build must check the retained CDC provider"
-    env["OUTPUT_BE_BINARY"] = "0"
-    assert audit().returncode == 0, "A build without packaging must not audit retained output"
-    env["OUTPUT_BE_BINARY"] = "1"
+    assert audit().returncode == 0, "The standalone CDC process is outside this upgrade"
+    hadoop = output / "be/lib/hadoop_hdfs/lib"
+    hadoop.mkdir(parents=True)
+    old_jar(hadoop / "zstd-jni-1.5.4-2.jar")
+    assert audit().returncode != 0, "The BE JVM system classpath must still be checked"
+    for cdc_only in ("0", "1"):
+        env.update(OUTPUT_BE_BINARY="0", BUILD_BE_CDC_CLIENT=cdc_only)
+        assert audit().returncode == 0, "A build without BE packaging must not audit retained JVM output"
 
-    # Execute the actual CDC deploy and following audit. The old output must be
-    # replaced before it is checked, including a CDC-only build.
-    checkout = output / "checkout"
-    for name in ("tools/check-zstd-jni.py", "build-support/python3.sh"):
-        destination = checkout / name
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy(source_root / name, destination)
-    cdc_source = checkout / "fs_brokers/cdc_client"
-    (cdc_source / "target").mkdir(parents=True)
-    (cdc_source / "build.sh").write_text("#!/bin/bash\nexit 0\n")
-    packaged = cdc_source / "target/cdc-client.jar"
-    packaged.write_bytes(jar_bytes({"BOOT-INF/lib/zstd-jni-1.6.0-1.jar": current}))
-    env.update(DORIS_HOME=str(checkout), BUILD_BE_CDC_CLIENT="1")
-    for output_be in ("0", "1"):
-        env["OUTPUT_BE_BINARY"] = output_be
-        (cdc / "cdc-client.jar").write_bytes(jar_bytes({nested_path: old}))
-        result = subprocess.run(["bash", "-ec", build[deploy_start:end]], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert (cdc / "cdc-client.jar").read_bytes() == packaged.read_bytes()
+fe_start = build.index('    # Audit ordinary FE dependencies.')
+fe_end = build.index("    # Replace Lance's Linux", fe_start)
+with tempfile.TemporaryDirectory() as directory:
+    output = Path(directory)
+    core = output / "fe/lib"
+    core.mkdir(parents=True)
+    connector = output / "fe/plugins/connector/fluss/lib"
+    connector.mkdir(parents=True)
+    old_jar(connector / "fluss-client.jar")
+    provider = core / "zstd-jni-1.6.0-1.jar"
+    provider.write_bytes(current)
+    env = dict(os.environ, DORIS_HOME=str(source_root), DORIS_OUTPUT=str(output))
+    def audit_fe():
+        prefix = '. "$DORIS_HOME/build-support/python3.sh"\n' + (
+            'zstd_jni_dirs=("$DORIS_OUTPUT/fe/lib" "$DORIS_OUTPUT/fe/plugins/connector/fluss")\n')
+        return subprocess.run(["bash", "-ec", prefix + build[fe_start:fe_end]], env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert audit_fe().returncode == 0, "FE embedded SDK copies are outside this upgrade"
+    old_jar(connector / "zstd-jni-1.5.4-2.jar")
+    assert audit_fe().returncode != 0, "Ordinary FE connector dependencies must still be checked"
+    (connector / "zstd-jni-1.5.4-2.jar").unlink()
+    provider.write_bytes(old)
+    assert audit_fe().returncode != 0, "A renamed old standalone FE provider must fail"
+    provider.unlink()
+    assert audit_fe().returncode != 0, "Missing FE providers must not pass"
 print("zstd-jni distribution checks: PASS")
 PYTEST

@@ -61,10 +61,10 @@ under the License.
           The fluss java client. Version comes from fe/pom.xml's single ${fluss.version} property, which
           pins every fluss consumer at once (see the INVARIANT comment there).
 
-          The upstream artifact is a ~69MB fat jar with NO relocation: fluss-common and fluss-rpc
+          It ships as ONE ~69MB fat jar with NO relocation: fluss-common and fluss-rpc
           (org.apache.fluss.**), frocksdbjni (org.rocksdb.** plus the librocksdbjni-*.so natives),
-          commons-lang3 and zstd-jni are all shaded INSIDE it. The repack removes embedded zstd-jni
-          and supplies the managed version as a separate dependency. Other classes remain embedded:
+          commons-lang3 and zstd-jni are all shaded INSIDE it. Two consequences worth knowing before
+          editing this block:
             - do NOT additionally declare fluss-common / fluss-rpc here. Their classes are already in
               this jar, and a second copy on the child-first plugin classpath is a split-brain risk.
             - frocksdbjni CANNOT be excluded: it is not a transitive dependency, so there is nothing to
@@ -77,8 +77,9 @@ under the License.
           off-heap MemoryUtil requires on JDK 9+ (bin/start_be.sh already passes it).
         -->
         <dependency>
-            <groupId>org.apache.doris</groupId>
-            <artifactId>fluss-client-repack</artifactId>
+            <groupId>org.apache.fluss</groupId>
+            <artifactId>fluss-client</artifactId>
+            <version>${fluss.version}</version>
         </dependency>
 
         <!-- Thrift types for the table descriptor; supplied by the parent classloader at runtime -->
@@ -120,8 +121,9 @@ under the License.
           fluss's own fluss-flink-common module.
         -->
         <dependency>
-            <groupId>org.apache.doris</groupId>
-            <artifactId>fluss-server-repack</artifactId>
+            <groupId>org.apache.fluss</groupId>
+            <artifactId>fluss-server</artifactId>
+            <version>${fluss.version}</version>
             <scope>test</scope>
         </dependency>
 

@@ -21,6 +21,47 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fixture=$(mktemp -d)
 trap 'rm -rf "${fixture}"' EXIT
 . "${ROOT}/docker/thirdparties/rocksdb-jni-helpers.sh"
+# The public wrapper crosses a Python/Bash process boundary. A shell-only job
+# limit must reach that child, which drives both Make commands.
+(
+    export -n PARALLEL
+    PARALLEL=1
+    function /usr/libexec/platform-python() { python3 "$@"; }
+    wrapper="${fixture}/wrapper.sh"
+    {
+        declare -f rocksdb_jni_build
+        declare -f rocksdb_jni_build_with_lock
+        declare -f doris_python3
+        # Expand the argument in the child, not when generating its script.
+        # shellcheck disable=SC2016
+        echo 'rocksdb_jni_build_locked() { test "$4" = 1; }'
+    } >"${wrapper}"
+    # shellcheck source=/dev/null
+    . "${wrapper}"
+    rocksdb_jni_build "${fixture}" Linux x86_64
+)
+# LDB embeds its installation path. The helper must install directly at the
+# final path, and a completed tool cache must not run the installer again.
+(
+    mkdir -p "${fixture}/tools"
+    mock_installer="${fixture}/installer.sh"
+    cat >"${mock_installer}" <<'INSTALLER'
+#!/bin/bash
+set -e
+test ! -e "$1"
+mkdir -p "$1/bin"
+printf '%s\n' "$1" >"$1/install-prefix"
+touch "$1/bin/clang" "$1/bin/clang++"
+INSTALLER
+    lance_native_download() { echo "${mock_installer}"; }
+    rocksdb_jni_prepare_linux_toolchain "${fixture}/tools" x86_64
+    expected="${fixture}/tools/ldb-0.25-x86_64"
+    test "${CXX}" = "${expected}/bin/clang++"
+    test "$(cat "${expected}/install-prefix")" = "${expected}"
+    test -f "${expected}/.complete"
+    echo 'exit 1' >"${mock_installer}"
+    rocksdb_jni_prepare_linux_toolchain "${fixture}/tools" x86_64
+)
 # Exercise the real cache state machine. Substitute downloads, compilation and
 # native loading; keep the archive fingerprint and completion checks real.
 (
@@ -32,6 +73,7 @@ trap 'rm -rf "${fixture}"' EXIT
     tar czf "${native}/source.tar.gz" -C "${native}/source" .
     lance_native_download() { echo "${native}/source.tar.gz"; }
     patch() { cat >/dev/null; }
+    rocksdb_jni_prepare_linux_toolchain() { echo "pinned ${2}" >>"${native}/toolchain.log"; }
     make() {
         echo build >>"${native}/build.log"
         echo native-fixture >java/target/librocksdbjni-linux64.so
@@ -52,6 +94,7 @@ trap 'rm -rf "${fixture}"' EXIT
         rocksdb_jni_build_locked "${native}" Linux x86_64
     )
     test "${warm}" = "${cold}"
+    test "$(wc -l <"${native}/toolchain.log")" -eq 1
     test "$(wc -l <"${native}/build.log")" -eq 2
 
     marker="$(dirname "${cold}")/complete"

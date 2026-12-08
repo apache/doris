@@ -792,22 +792,8 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " LANCE_C " ]]; then
             -p1 <"${TP_PATCH_DIR}/lance-c-foyer.patch"
         printf '%s\n' "${foyer_patch_checksum}" > "${PATCHED_MARK}_foyer"
     fi
-    if [[ ! -f "${PATCHED_MARK}_zstd_1_6_0" ]]; then
-        patch -p1 <"${TP_PATCH_DIR}/lance-c-zstd-1.6.0.patch"
-        touch "${PATCHED_MARK}_zstd_1_6_0"
-    fi
     cd -
     echo "Finished patching ${LANCE_C_SOURCE}"
-fi
-
-# Rust wrappers must match the 1.6.0 C API, including Paimon's experimental bindings.
-if [[ " ${TP_ARCHIVES[*]} " =~ " PAIMON_RUST " ]]; then
-    cd "${TP_SOURCE_DIR}/${PAIMON_RUST_SOURCE}"
-    if [[ ! -f "${PATCHED_MARK}_zstd_1_6_0" ]]; then
-        patch -p1 <"${TP_PATCH_DIR}/paimon-rust-zstd-1.6.0.patch"
-        touch "${PATCHED_MARK}_zstd_1_6_0"
-    fi
-    cd -
 fi
 
 if [[ " ${TP_ARCHIVES[*]} " =~ " CCTZ " ]] ; then

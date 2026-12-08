@@ -29,34 +29,31 @@ Depends: fe-common
 This module is the main process module of FE.
 Depends: fe-common, spark-dpp
 
-# Native dependencies of the Lance connector
+# zstd dependency scope
 
-FE packaging rebuilds Lance JNI from the pinned SDK source and Cargo.lock patch.
-It links the same zstd 1.6.0 static library as BE. The original SDK jar's native
-libraries are replaced by the library for the distribution's target platform.
+The FE parent manages ordinary zstd-jni dependencies at 1.6.0-1. FE packaging
+checks these standalone jars. Embedded copies inside FE connector SDKs and
+independent FE JNI libraries retain their existing versions.
 
-Rebuild zstd, lance_c, and paimon_rust together with thirdparty/build-thirdparty.sh
-when refreshing prebuilt dependencies; old Rust archives contain their own zstd.
-Prebuilt third-party directories must include zstd 1.6.0, libzstd.pc, and the
-<archive>.zstd-1.6.0.sha256 for libzstd.a, liblance_c.a and libpaimon_c.a, produced
-by the dependency build. The build rejects missing or mismatched provenance.
-A C/C++ toolchain,
-Cargo/Rust compatible with the pinned Lance SDK (currently Rust 1.91 or newer),
-pkg-config, and the installed protoc are required. Linux packaging also requires
-cargo-zigbuild 0.23.4 and Zig 0.15.2; it targets and checks glibc 2.17.
-The compilation image preinstalls them. On a cache miss, older images download
-verified tools into installed/lance-build-tools; ARM builds compile cargo-zigbuild
-from its pinned version to avoid the upstream binary's glibc 2.34 requirement.
-Use a populated tool cache for builds without network access. A completed JNI
-cache does not require Zig or cargo-zigbuild. Rust still identifies that cache.
-The verified source and compiled JNI cache are under thirdparty/installed/lance-jni.
+BE JVM plugins use zstd-jni 1.6.0-1. The fe-thirdparty modules remove embedded
+zstd-jni classes and natives from the Fluss and Paimon SDK jars used by those
+plugins. FE connectors continue to use the original SDK jars.
 
-The Fluss connector and BE scanner also embed RocksDB JNI. Packaging rebuilds
-frocksdbjni 6.20.3-ververica-2.0 from pinned source with Doris's static compression
-libraries, including zstd 1.6.0. Its Java API is unchanged. The result replaces all
-embedded RocksDB natives with the current platform's library. The build uses the
-installed C++ toolchain and JDK; Linux builds must meet the glibc 2.17 floor.
-Sources and verified binaries are cached under thirdparty/installed/rocksdb-jni.
+The BE Fluss plugin also embeds RocksDB JNI. Packaging rebuilds frocksdbjni
+6.20.3-ververica-2.0 from pinned source with Doris's static compression libraries,
+including zstd 1.6.0. Its Java API is unchanged. The result replaces the embedded
+RocksDB natives with the current platform's library. The build uses the installed
+JDK. Linux cache misses download the verified LDB 0.25 compiler and sysroot
+into the RocksDB cache; the final library must meet the glibc 2.17 floor. macOS
+uses the configured C++ compiler. Sources and verified binaries are cached under
+thirdparty/installed/rocksdb-jni. Populate this cache before an offline build.
+
+Prebuilt third-party directories must contain lib64/libzstd.a and its
+libzstd.a.zstd-1.6.0.sha256 checksum, written by thirdparty/build-thirdparty.sh.
+Builds reject missing or mismatched checksums. Refresh the compilation image or
+rebuild zstd from a third-party source tree matching the Doris revision.
+Lance/Paimon Rust bindings and the standalone CDC client retain their existing
+zstd dependencies.
 
 Build helpers require Python 3.6 or newer. They also accept AlmaLinux 8's
 /usr/libexec/platform-python. Set DORIS_BUILD_PYTHON3 for a nonstandard interpreter.

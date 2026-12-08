@@ -16,7 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Reject old or embedded zstd-jni copies in the directories of a distribution."""
+"""Reject old or embedded zstd-jni copies in selected distribution jars or directories."""
 
 import argparse
 import io
@@ -48,9 +48,14 @@ def check(paths, version, allow_empty=False):
     errors = []
     providers = 0
     for root in paths:
-        if not root.is_dir():
-            errors.append(f"{root}: missing distribution directory")
-        for jar in sorted(root.rglob("*.jar")):
+        if root.is_file():
+            jars = [root]
+        elif root.is_dir():
+            jars = sorted(root.rglob("*.jar"))
+        else:
+            errors.append(f"{root}: missing distribution path")
+            continue
+        for jar in jars:
             with zipfile.ZipFile(jar) as archive:
                 providers += check_archive(archive, str(jar), jar.name, version, errors)
     if providers == 0 and not allow_empty:
@@ -66,6 +71,6 @@ if __name__ == "__main__":
     parser.add_argument("--version", required=True)
     parser.add_argument("--allow-empty", action="store_true",
                         help="Allow packages whose selected modules do not need zstd-jni")
-    parser.add_argument("directories", nargs="+", type=Path)
+    parser.add_argument("paths", nargs="*", type=Path)
     args = parser.parse_args()
-    raise SystemExit(check(args.directories, args.version, args.allow_empty))
+    raise SystemExit(check(args.paths, args.version, args.allow_empty))

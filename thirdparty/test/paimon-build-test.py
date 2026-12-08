@@ -22,7 +22,6 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import tempfile
 import unittest
@@ -37,7 +36,7 @@ class PaimonBuildTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
         self.env = dict(os.environ)
-        for key in ("CARGO", "CARGO_NET_OFFLINE", "RUSTUP_TOOLCHAIN"):
+        for key in ("CARGO", "CARGO_NET_OFFLINE", "RUSTUP_TOOLCHAIN", "DORIS_BRANCH"):
             self.env.pop(key, None)
 
     def write(self, name, text=""):
@@ -73,10 +72,10 @@ class PaimonBuildTest(unittest.TestCase):
         for name in files:
             if name != missing:
                 self.write("installed/" + name, "" if name == empty else "complete")
-        for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+        for archive in ("libzstd.a",):
             if archive != stale and (self.work / "installed/lib64" / archive).exists():
                 entries = []
-                for name in (archive, "libzstd.a"):
+                for name in (archive,):
                     contents = (self.work / "installed/lib64" / name).read_bytes()
                     entries.append(hashlib.sha256(contents).hexdigest() + "  " + name)
                 self.write("installed/lib64/" + archive + ".zstd-1.6.0.sha256", "\n".join(entries) + "\n")
@@ -89,7 +88,7 @@ mkdir -p "${DORIS_THIRDPARTY}/installed/lib64"
 for archive in libzstd.a liblance_c.a libpaimon_c.a; do
     echo rebuilt > "${DORIS_THIRDPARTY}/installed/lib64/${archive}"
 done
-for archive in libzstd.a liblance_c.a libpaimon_c.a; do
+for archive in libzstd.a; do
     if [[ "${REBUILD_STALE}" != all && "${REBUILD_STALE}" != "${archive}" ]]; then
         record_zstd_provenance "${DORIS_THIRDPARTY}/installed" "${archive}"
     fi
@@ -97,7 +96,7 @@ done
 ''')
         self.env.update(DORIS_HOME=str(ROOT), DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
                         CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"),
-                        BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench),
+                        BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench), BUILD_CLOUD="0",
                         REBUILD_STALE=rebuild_stale or "")
         result = self.run_bash(gate)
         rebuild = (missing is not None or expect_rebuild) and not expect_reuse
@@ -122,18 +121,41 @@ done
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
 
     def test_successful_stale_rebuild_is_rejected(self):
-        for stale in ("all", "libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+        for stale in ("all", "libzstd.a"):
             with self.subTest(stale=stale):
                 self.check_install("Linux", None, expect_rebuild=True, stale="libzstd.a",
                                    rebuild_stale=stale)
 
-    def test_each_stale_native_archive_rebuilds(self):
-        for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+    def test_stale_zstd_archive_rebuilds(self):
+        for archive in ("libzstd.a",):
             with self.subTest(archive=archive):
                 self.check_install("Linux", None, expect_rebuild=True, stale=archive)
 
     def test_stale_installed_only_image_preserves_dependencies(self):
-        self.check_install("Linux", None, expect_rebuild=True, installed_only=True, stale="liblance_c.a")
+        self.check_install("Linux", None, expect_rebuild=True, installed_only=True, stale="libzstd.a")
+
+    def test_java_targets_reuse_sdk_without_zstd_provenance(self):
+        self.check_install("Linux", None, installed_only=True, stale="libzstd.a", build_be=0)
+
+    def test_cloud_validates_selected_branch_archive(self):
+        script = (ROOT / "build.sh").read_text()
+        start = script.index('# Clean and build cloud')
+        end = script.index('    if [[ -e "${DORIS_HOME}/gensrc', start)
+        gate = '. "${DORIS_HOME}/thirdparty/zstd-provenance.sh"\n' + script[start:end] + "fi\n"
+        self.env.update(DORIS_HOME=str(ROOT), DORIS_THIRDPARTY=str(self.work), BUILD_CLOUD="1")
+        for branch in ("test-branch", ""):
+            with self.subTest(branch=branch):
+                self.env["DORIS_BRANCH"] = branch
+                directory = "installed-" + branch + "/lib64/"
+                archive = self.write(directory + "libzstd.a", "current")
+                result = self.run_bash(gate)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("installed-" + branch, result.stderr)
+                self.assertTrue(archive.exists(), "Validation must preserve the selected SDK")
+                self.write(directory + "libzstd.a.zstd-1.6.0.sha256",
+                           hashlib.sha256(b"current").hexdigest() + "  libzstd.a\n")
+                result = self.run_bash(gate)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_old_linux_install_rebuilds(self):
         self.check_install("Linux", "lib64/libpaimon_c.a")
@@ -320,9 +342,6 @@ while [[ "$1" != --output ]]; do shift; done
 printf '/* Generated test header */\n' > "$2"
 ''')
         self.write("src/paimon/Cargo.toml")
-        self.write("installed/lib64/libzstd.a", "zstd fixture")
-        self.write("installed/lib64/pkgconfig/libzstd.pc",
-                   "prefix=/old\nName: zstd\nDescription: fixture\nVersion: 1.6.0\nLibs: -lzstd\n")
         self.env.update(PATH=str(self.work / "bin") + os.pathsep + os.environ["PATH"],
                         TP_SOURCE_DIR=str(self.work / "src"), PAIMON_RUST_SOURCE="paimon",
                         TP_INSTALL_DIR=str(self.work / "installed"), BUILD_DIR="build",
@@ -337,9 +356,7 @@ printf '/* Generated test header */\n' > "$2"
             self.env["CARGO"] = str(cargo)
         if inherited_offline:
             self.env["CARGO_NET_OFFLINE"] = inherited_offline
-        result = self.run_bash('. ' + shlex.quote(str(ROOT / "thirdparty/rust-zstd.sh"))
-                               + '\n. ' + shlex.quote(str(ROOT / "thirdparty/zstd-provenance.sh"))
-                               + "\ncheck_if_source_exist() { :; }\n" + self.archive_installer()
+        result = self.run_bash("check_if_source_exist() { :; }\n" + self.archive_installer()
                                + "\n" + function + "\nbuild_paimon_rust")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         expected = "true" if offline.upper() == "ON" else inherited_offline or "unset"

@@ -71,11 +71,11 @@ under the License.
             <version>${project.version}</version>
         </dependency>
 
-        <!-- The Lance Java SDK. build.sh replaces its native libraries with the source build for
-             this platform, linked to Doris's zstd (docker/thirdparties/lance-jni-helpers.sh).
-             Linux builds retain the glibc 2.17 floor. arrow-dataset is excluded: FE's metadata path
-             does not use the SDK's row scanner. It is a 78 MB jar that fe/pom.xml does not manage,
-             so it would arrive as Arrow 18.3.0 beside the managed 19.0.0. -->
+        <!-- The Lance Java SDK. Its jar carries liblance_jni for linux-x86-64, linux-aarch64 and
+             darwin-aarch64; build.sh swaps the linux-x86-64 one for a glibc 2.17 build after it unzips this
+             plugin (docker/thirdparties/lance-jni-helpers.sh). arrow-dataset is excluded: none of
+             lance-core's classes reference org.apache.arrow.dataset, and it is a 78 MB jar that fe/pom.xml
+             does not manage, so it would arrive as Arrow 18.3.0 beside the managed 19.0.0. -->
         <dependency>
             <groupId>org.lance</groupId>
             <artifactId>lance-core</artifactId>

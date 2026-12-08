@@ -27,7 +27,7 @@ under the License.
     </parent>
     <artifactId>fe-thirdparty</artifactId>
     <packaging>pom</packaging>
-    <description>Repackage embedded dependencies shared by FE and BE Java plugins.</description>
+    <description>Repackage embedded dependencies for plugins inside the BE JVM.</description>
     <properties>
         <repack.skip>true</repack.skip>
     </properties>

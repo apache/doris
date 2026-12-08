@@ -42,12 +42,14 @@ real_python=$(command -v python3)
 # Exercise the actual provenance writer, then replace an archive without its marker.
 . "${ROOT}/thirdparty/zstd-provenance.sh"
 mkdir -p "${fixture}/installed/lib64"
-for archive in libzstd.a liblance_c.a libpaimon_c.a; do
-    echo "new ${archive}" >"${fixture}/installed/lib64/${archive}"
-    record_zstd_provenance "${fixture}/installed" "${archive}"
-done
+echo "new zstd" >"${fixture}/installed/lib64/libzstd.a"
+record_zstd_provenance "${fixture}/installed" libzstd.a
 check_zstd_provenance "${fixture}/installed"
+# Rust libraries retain their own build inputs and need no zstd provenance.
 echo old >"${fixture}/installed/lib64/liblance_c.a"
+echo old >"${fixture}/installed/lib64/libpaimon_c.a"
+check_zstd_provenance "${fixture}/installed"
+echo old >"${fixture}/installed/lib64/libzstd.a"
 if check_zstd_provenance "${fixture}/installed" 2>/dev/null; then
     echo "Replaced native archives must fail provenance checks" >&2
     exit 1
@@ -98,54 +100,19 @@ git() { echo submodule >> "$EVENTS"; }
 
     installed = root / "thirdparty/installed/lib64"
     installed.mkdir(parents=True)
-    for name in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+    for name in ("libzstd.a",):
         (installed / name).write_text("current")
     subprocess.run(["bash", "-ec", '''
 . "$DORIS_THIRDPARTY/zstd-provenance.sh"
-for archive in libzstd.a liblance_c.a libpaimon_c.a; do
+for archive in libzstd.a; do
     record_zstd_provenance "$DORIS_THIRDPARTY/installed" "$archive"
 done
 '''], env=env, check=True)
     result, calls = run()
     assert result.returncode == 77 and "cmake" in calls, result.stdout + result.stderr
-    (installed / "libpaimon_c.a").write_text("old")
+    (installed / "libzstd.a").write_text("old")
     result, calls = run()
     assert result.returncode not in (0, 77) and not calls, "Replaced UT archives must fail"
 print("Standalone BE UT dependency checks: PASS")
 PYTEST
-# Drive a cold and warm Lance cache through the real builder; substitute only
-# compilation/downloads. A warm cache must not reach the tool installer.
-mkdir -p "${fixture}/bin" "${fixture}/source/java/lance-jni" "${fixture}/installed/lib64/pkgconfig"
-tar czf "${fixture}/source.tar.gz" -C "${fixture}/source" .
-cat >"${fixture}/installed/lib64/pkgconfig/libzstd.pc" <<'PC'
-prefix=/old
-Name: zstd
-Description: fixture
-Version: 1.6.0
-Libs: -lzstd
-PC
-cat >"${fixture}/bin/cargo" <<'CARGO'
-#!/bin/bash
-set -e
-while [[ "$1" != --target-dir ]]; do shift; done
-mkdir -p "$2/x86_64-unknown-linux-gnu/release"
-echo fixture > "$2/x86_64-unknown-linux-gnu/release/liblance_jni.so"
-CARGO
-chmod +x "${fixture}/bin/cargo"
-export PATH="${fixture}/bin:${PATH}"
-. "${ROOT}/docker/thirdparties/lance-jni-helpers.sh"
-lance_native_download() { echo "${fixture}/source.tar.gz"; }
-lance_jni_prepare_tools() { echo prepared >>"${fixture}/tools.log"; }
-rustc() { echo 'rustc fixture'; }
-patch() { cat >/dev/null; }
-objdump() { echo GLIBC_2.17; }
-cold=$(lance_jni_build_locked "${fixture}" Linux x86_64)
-test -f "${cold}"
-test "$(wc -l <"${fixture}/tools.log")" -eq 1
-lance_jni_prepare_tools() {
-    echo 'warm cache attempted tool setup' >&2
-    return 1
-}
-warm=$(lance_jni_build_locked "${fixture}" Linux x86_64)
-test "${warm}" = "${cold}"
-echo 'Python resolution, native provenance and Lance cache checks: PASS'
+echo "Python resolution and native zstd provenance checks: PASS"

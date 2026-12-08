@@ -42,10 +42,6 @@ under the License.
 
     <dependencies>
         <dependency>
-            <groupId>com.github.luben</groupId>
-            <artifactId>zstd-jni</artifactId>
-        </dependency>
-        <dependency>
             <groupId>${project.groupId}</groupId>
             <artifactId>fe-extension-loader</artifactId>
             <version>${project.version}</version>
@@ -301,8 +297,8 @@ under the License.
              runtime dependency for the connector — only the offline smoke needs it at test time.
              Version comes from dependencyManagement (${paimon.version}, R-007). -->
         <dependency>
-            <groupId>org.apache.doris</groupId>
-            <artifactId>paimon-format-repack</artifactId>
+            <groupId>org.apache.paimon</groupId>
+            <artifactId>paimon-format</artifactId>
             <scope>test</scope>
         </dependency>
 
