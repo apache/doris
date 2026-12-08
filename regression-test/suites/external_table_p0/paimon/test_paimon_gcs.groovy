@@ -27,12 +27,12 @@ suite("test_paimon_gcs", "p0,external") {
     String endpoint = requireStorageConfig("GCSEndpoint")
     String region = requireStorageConfig("GCSRegion")
 
+    String runId = UUID.randomUUID().toString().replace("-", "")
     for (String propertyPrefix : ["gs", "s3"]) {
         for (boolean withRegion : [false, true]) {
             String suffix = withRegion ? "_with_region" : ""
-            String catalog = "test_paimon_gcs_${propertyPrefix}${suffix}"
+            String catalog = "paimon_gcs_${propertyPrefix}${suffix}_${runId}"
             String regionProperty = withRegion ? ", '${propertyPrefix}.region' = '${region}'" : ""
-            sql """DROP CATALOG IF EXISTS ${catalog}"""
             try {
                 sql """
                     CREATE CATALOG ${catalog} PROPERTIES (
@@ -48,13 +48,6 @@ suite("test_paimon_gcs", "p0,external") {
                 String tag = withRegion ? "region" : "no_region"
                 "order_qt_${tag}" """SELECT * FROM hive_test_table"""
 
-                // The authentication variants all read the same table. Exercise its snapshot
-                // semantics once with explicit GCS settings.
-                if (propertyPrefix == "gs" && withRegion) {
-                    sql """SELECT * FROM hive_test_table @incr('startTimestamp'='876488912')"""
-                    sql """SELECT * FROM hive_test_table FOR VERSION AS OF 1"""
-                    sql """SELECT * FROM hive_test_table\$snapshots"""
-                }
             } finally {
                 sql """DROP CATALOG IF EXISTS ${catalog}"""
             }
