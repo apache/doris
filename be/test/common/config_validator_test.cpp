@@ -103,18 +103,6 @@ TEST_F(ConfigValidatorTest, GroupCommitPlanMode) {
     EXPECT_TRUE(config::set_config(key, old_value).ok());
 }
 
-TEST_F(ConfigValidatorTest, NarrowDictionaryIds) {
-    test::expect_config_change(config::enable_narrow_dictionary_ids);
-    EXPECT_TRUE(config::enable_narrow_dictionary_ids);
-
-    const auto status = config::set_config("enable_narrow_dictionary_ids", "false");
-    EXPECT_FALSE(status.ok());
-    EXPECT_TRUE(config::enable_narrow_dictionary_ids);
-
-    ASSERT_TRUE(init_from_conf("enable_narrow_dictionary_ids = false\n"));
-    EXPECT_FALSE(config::enable_narrow_dictionary_ids);
-}
-
 TEST_F(ConfigValidatorTest, LookupConnectionCacheBlockPoolSize) {
     test::expect_config_change(config::lookup_connection_cache_block_pool_size);
     EXPECT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "1").ok());

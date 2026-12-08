@@ -1174,7 +1174,6 @@ private:
 
 DORIS_TEST_SUITE_CONFIG(PageFormatTest) {
     // The checked-in pages use four-byte dictionary IDs.
-    config::enable_narrow_dictionary_ids = false;
     config::disable_storage_page_cache = true;
     config::bitmap_serialize_version = 1;
     config::enable_set_in_bitmap_value = true;

@@ -63,6 +63,7 @@
 #include "cpp/sync_point.h"
 #include "exprs/function/parse/variant_string_parse.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
 #include "storage/changelog.h"
@@ -3765,7 +3766,6 @@ TEST_F(SegmentFlusherFormatTest, PhysicalMetadataOracleIgnoresOnlyPageOffsets) {
 }
 
 TEST_F(SegmentFlusherFormatTest, WideKeyTableModelsKeepTheirSegmentBytes) {
-    test::set_config(config::enable_narrow_dictionary_ids, false);
     auto run_case = [this](std::string_view name, const WideKeySchemaOptions& options,
                            bool use_flush_single_block) -> testing::AssertionResult {
         auto schema = create_wide_key_schema(options);
@@ -3864,7 +3864,13 @@ TEST_F(SegmentFlusherFormatTest, WideKeyTableModelsKeepTheirSegmentBytes) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions keep the write-toggle-read sequence together for both Segment formats.
-TEST_F(SegmentFlusherFormatTest, NarrowDictionaryIdsFollowBEConfig) {
+TEST_F(SegmentFlusherFormatTest, NarrowDictionaryIdsFollowClusterSetting) {
+    ClusterInfo cluster;
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_cluster = env->cluster_info();
+    env->set_cluster_info(&cluster);
+    Defer restore_cluster([&] { env->set_cluster_info(previous_cluster); });
+
     for (auto storage_format : {TABLET_STORAGE_FORMAT_V2, TABLET_STORAGE_FORMAT_V3}) {
         TabletSchemaPB schema_pb;
         schema_pb.set_keys_type(DUP_KEYS);
@@ -3901,18 +3907,19 @@ TEST_F(SegmentFlusherFormatTest, NarrowDictionaryIdsFollowBEConfig) {
         const auto wide_name = fmt::format("wide_dictionary_{}_repeat", int(storage_format));
         const auto narrow_name = fmt::format("narrow_dictionary_{}_repeat", int(storage_format));
 
-        test::set_config(config::enable_narrow_dictionary_ids, false);
+        cluster.set_adaptive_dictionary_ids_enabled(false);
         auto wide = flush_blocks(wide_name, schema, {input}, vertical, 0, write_type);
         ASSERT_TRUE(wide.has_value()) << wide.error();
         ASSERT_EQ(wide.value().size(), 1);
 
-        test::set_config(config::enable_narrow_dictionary_ids, true);
+        cluster.set_adaptive_dictionary_ids_enabled(true);
         auto narrow = flush_blocks(narrow_name, schema, {input}, vertical, 0, write_type);
         ASSERT_TRUE(narrow.has_value()) << narrow.error();
         ASSERT_EQ(narrow.value().size(), 1);
         EXPECT_NE(wide.value()[0].bytes, narrow.value()[0].bytes);
 
-        test::set_config(config::enable_narrow_dictionary_ids, false);
+        cluster.set_adaptive_dictionary_ids_enabled(false);
+
         RowsetId rowset_id;
         rowset_id.init(10002);
         auto read_schema = std::make_shared<ReadSchema>(schema->columns());
@@ -3944,7 +3951,6 @@ TEST_F(SegmentFlusherFormatTest, NarrowDictionaryIdsFollowBEConfig) {
 }
 
 TEST_F(SegmentFlusherFormatTest, AllSupportedScalarValueTypesKeepTheirSegmentBytes) {
-    test::set_config(config::enable_narrow_dictionary_ids, false);
     struct ScalarCase {
         TabletStorageFormatPB storage_format;
         bool nullable_values;
@@ -3985,7 +3991,6 @@ TEST_F(SegmentFlusherFormatTest, AllSupportedScalarValueTypesKeepTheirSegmentByt
 }
 
 TEST_F(SegmentFlusherFormatTest, EmbeddedAndExternalIndexesKeepTheirSegmentBytes) {
-    test::set_config(config::enable_narrow_dictionary_ids, false);
     struct EmbeddedIndexCase {
         TabletStorageFormatPB storage_format;
         bool nullable_values;
@@ -4121,7 +4126,6 @@ TEST_F(SegmentFlusherFormatTest, InlineVariantIndexesCountTowardSizeWithoutPrelo
 }
 
 TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBytes) {
-    test::set_config(config::enable_narrow_dictionary_ids, false);
     constexpr int32_t kNoCompressionThresholdKb = 1'000'000;
     struct ComplexCase {
         TabletStorageFormatPB storage_format;
@@ -4175,7 +4179,6 @@ TEST_F(SegmentFlusherFormatTest, ComplexObjectAndVariantValuesKeepTheirSegmentBy
 }
 
 TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentBytes) {
-    test::set_config(config::enable_narrow_dictionary_ids, false);
     auto run_plain_row_store_case = [this](std::string_view case_name,
                                            const TabletSchemaSPtr& schema, DataWriteType write_type,
                                            bool use_flush_single_block,
@@ -4277,7 +4280,6 @@ TEST_F(SegmentFlusherFormatTest, RowStoreAndSegmentCreatorPathsKeepTheirSegmentB
 }
 
 TEST_F(SegmentFlusherTransformFormatTest, PartialUpdateAndChangelogPathsKeepTheirSegmentBytes) {
-    test::set_config(config::enable_narrow_dictionary_ids, false);
     // Partial update and changelog loads only flush through write_block, so that
     // is the feed these cases pin. The vertical baselines were recorded from
     // the legacy in-writer fill.
