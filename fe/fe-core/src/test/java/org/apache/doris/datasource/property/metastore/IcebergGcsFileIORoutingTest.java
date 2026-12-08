@@ -46,6 +46,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetSocketAddress;
@@ -369,7 +370,7 @@ class IcebergGcsFileIORoutingTest {
         preserve(raw, options, conf);
         options.put("gcs.oauth2.token", " ");
         try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                options.get("io-impl"), options, conf)) {
+                options.getOrDefault("io-impl", NativeGcsResolvingFileIO.class.getName()), options, conf)) {
             IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
                     () -> io.newInputFile(LOCATION));
             Assertions.assertEquals("Invalid vended GCS credential: gcs.oauth2.token", failure.getMessage());
@@ -404,8 +405,7 @@ class IcebergGcsFileIORoutingTest {
         }
         Map<String, String> defaults = new HashMap<>();
         preserve(raw, defaults, conf);
-        Assertions.assertEquals("rest".equals(flavor) ? NativeGcsResolvingFileIO.class.getName() : null,
-                defaults.get("io-impl"));
+        Assertions.assertNull(defaults.get("io-impl"));
 
         Map<String, String> sdk = new HashMap<>(ImmutableMap.of("io-impl", ResolvingFileIO.class.getName(),
                 "gcs.decryption-key", KEY));
@@ -462,7 +462,8 @@ class IcebergGcsFileIORoutingTest {
             String bucket = "routing-hmac-" + (alias.isEmpty() ? "default" : alias.contains(".") ? "alias" : "raw");
             String location = "gs://" + bucket + "/metadata.json";
             try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                    options.get(CatalogProperties.FILE_IO_IMPL), options, conf)) {
+                    options.getOrDefault(CatalogProperties.FILE_IO_IMPL, NativeGcsResolvingFileIO.class.getName()),
+                    options, conf)) {
                 // Fail before opening if the wrong delegate would consult external credentials or storage.
                 Assertions.assertEquals(HADOOP, io.ioClass(location).getName());
                 try (SeekableInputStream input = io.newInputFile(location, content.length).newStream()) {
@@ -486,7 +487,8 @@ class IcebergGcsFileIORoutingTest {
         raw.put("gcs.oauth2.token", "fixture-token");
         Map<String, String> properties = options(raw, (GCSProperties) StorageProperties.createPrimary(raw));
         try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                properties.get(CatalogProperties.FILE_IO_IMPL), properties, new Configuration(false))) {
+                properties.getOrDefault(CatalogProperties.FILE_IO_IMPL, NativeGcsResolvingFileIO.class.getName()),
+                properties, new Configuration(false))) {
             Assertions.assertEquals(GCS, io.ioClass(LOCATION).getName());
         }
         // A table response can add SDK options after the FE has selected the compatibility resolver.
@@ -694,6 +696,35 @@ class IcebergGcsFileIORoutingTest {
             Assertions.assertEquals(0, rejected.get());
         } finally {
             server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {" ", "\t", "\u2003"})
+    void blankHmacKeysPreserveOperatorAdcWithSdkOptions(String accessKey) throws Exception {
+        Map<String, String> raw = hmacProperties();
+        if (accessKey == null) {
+            raw.remove("gs.access_key");
+            raw.remove("gs.secret_key");
+        } else {
+            raw.put("gs.access_key", accessKey);
+            raw.put("gs.secret_key", accessKey);
+        }
+        raw.put("gs.credential_provider_type", "DEFAULT");
+        raw.put("gcs.user-project", "fixture-billing");
+        GCSProperties storage = (GCSProperties) StorageProperties.createPrimary(raw);
+        Configuration conf = storage.getHadoopStorageConfig();
+        Assertions.assertEquals("APPLICATION_DEFAULT", conf.get("fs.gs.auth.type"));
+        try (NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO()) {
+            original.setConf(conf);
+            original.initialize(options(raw, storage));
+            Assertions.assertEquals(GCS, original.ioClass(LOCATION).getName());
+            try (ResolvingFileIO restored = SerializationUtil.deserializeFromBytes(
+                    SerializationUtil.serializeToBytes(original))) {
+                Assertions.assertEquals(GCS, restored.ioClass(LOCATION).getName());
+                Assertions.assertEquals("fixture-billing", restored.properties().get("gcs.user-project"));
+            }
         }
     }
 
