@@ -55,36 +55,21 @@ suite("ex06_ttl_restart_consistency", "docker") {
                 tablets.collect { it[0] as Long }
             }
 
-            def waitForFileCacheType = { List<Long> tabletIds, String expectedType,
-                                         long timeoutMs = 1800000L, long intervalMs = 2000L ->
+            // Return the block identities so recovery can be checked against the pre-restart cache.
+            def waitForFileCacheType = { List<Long> tabletIds, boolean expectTtl, Set expectedBlocks = [] as Set ->
                 long start = System.currentTimeMillis()
-                logger.info("tablets collection is ${tabletIds.toString()}")
-                while (System.currentTimeMillis() - start < timeoutMs) {
-                    boolean allMatch = true
-                    for (Long tabletId in tabletIds) {
-                        def rows = sql """select type from information_schema.file_cache_info where tablet_id = ${tabletId}"""
-                        logger.info("Tablet ${tabletId} file cache info: ${rows.toString()}")
-                        if (rows.isEmpty()) {
-                            allMatch = false
-                            break
-                        }
-                        // Without TTL a block shows its class: NORMAL, or INDEX when a query cached
-                        // it first (a segment footer), which a later fill does not change.
-                        def mismatch = rows.find { row ->
-                            def type = row[0]?.toString() ?: ""
-                            expectedType == "normal" ? type.equalsIgnoreCase("ttl") : !type.equalsIgnoreCase(expectedType)
-                        }
-                        if (mismatch) {
-                            allMatch = false
-                            break
-                        }
+                while (System.currentTimeMillis() - start < 1800000L) {
+                    def rows = sql """select tablet_id, hash, `offset`, size, type from information_schema.file_cache_info
+                            where tablet_id in (${tabletIds.join(',')})"""
+                    def blocks = rows.collect { it.take(4) } as Set
+                    def tablets = rows.collect { it[0] as Long } as Set
+                    def typesMatch = rows.every { it[4].equalsIgnoreCase("ttl") == expectTtl }
+                    if (typesMatch && tablets.containsAll(tabletIds) && blocks.containsAll(expectedBlocks)) {
+                        return blocks
                     }
-                    if (allMatch) {
-                        return
-                    }
-                    sleep(intervalMs)
+                    sleep(2000)
                 }
-                assertTrue(false, "Timeout waiting type=${expectedType}, tablets=${tabletIds}")
+                assertTrue(false, "Timeout waiting for TTL=${expectTtl} on tablets ${tabletIds}, expected blocks=${expectedBlocks}")
             }
 
             // TYPE above is computed from the tablet's current TTL. Where the blocks actually are
@@ -128,16 +113,18 @@ suite("ex06_ttl_restart_consistency", "docker") {
 
             def values = (0..<300).collect { i -> "(${i}, 'restart_${i}')" }.join(",")
             sql """insert into ${tableName} values ${values}"""
-            sql """insert into ${gainTableName} values ${values}"""
+            // Distinct byte totals let the queue metric distinguish the two sets of blocks.
+            sql """insert into ${gainTableName} select k1, concat(c1, md5(c1)) from ${tableName}"""
             qt_ex06_preheat """select count(*) from ${tableName} where c1 like 'restart_%'"""
             qt_ex06_gain_preheat """select count(*) from ${gainTableName} where c1 like 'restart_%'"""
             sleep(5000)
 
             def tabletIds = getTabletIds.call(tableName)
             def gainTabletIds = getTabletIds.call(gainTableName)
-            waitForFileCacheType.call(tabletIds, "ttl")
-            waitForFileCacheType.call(gainTabletIds, "normal")
+            def originalBlocks = waitForFileCacheType.call(tabletIds, true)
+            def gainBlocks = waitForFileCacheType.call(gainTabletIds, false)
             waitForTtlQueueToHold.call(tabletIds)
+            assertTrue(cachedBytes(tabletIds) != cachedBytes(gainTabletIds), "Both tables have the same cached size")
 
             // EX-06: the TTL is removed right before a restart, and the other way round, the TTL
             // is added right before a restart. Both must converge after it.
@@ -148,13 +135,13 @@ suite("ex06_ttl_restart_consistency", "docker") {
             cluster.restartBackends()
             assertTtlInShowCreate.call(tableName, 0)
             assertTtlInShowCreate.call(gainTableName, 900)
-            sleep(10000)
+            // A data query could recreate missing blocks from remote storage.
+            waitForFileCacheType.call(tabletIds, false, originalBlocks)
+            waitForFileCacheType.call(gainTabletIds, true, gainBlocks)
+            waitForTtlQueueToHold.call(gainTabletIds)
 
             qt_ex06_after_restart """select count(*) from ${tableName} where c1 like 'restart_%'"""
             qt_ex06_gain_after_restart """select count(*) from ${gainTableName} where c1 like 'restart_%'"""
-            waitForFileCacheType.call(tabletIds, "normal")
-            waitForFileCacheType.call(gainTabletIds, "ttl")
-            waitForTtlQueueToHold.call(gainTabletIds)
         } finally {
             sql """drop table if exists ${tableName}"""
             sql """drop table if exists ${gainTableName}"""

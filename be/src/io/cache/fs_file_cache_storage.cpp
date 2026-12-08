@@ -401,6 +401,7 @@ Status FSFileCacheStorage::get_or_open_file_reader(const FileCacheKey& key,
             // Startup recovery can still be filling in a restored block's deadline.
             SCOPED_CACHE_LOCK(_mgr->_mutex, _mgr);
             expiration_time = key.meta.expiration_time;
+            TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::v2_deadline_snapshot");
         }
         const std::string v2_dir = get_path_in_local_cache_v2(key.hash, expiration_time);
         auto candidates = get_path_in_local_cache_all_candidates(v2_dir, key.offset);

@@ -23,6 +23,7 @@
 
 #include <gtest/gtest.h>
 
+#include <future>
 #include <latch>
 
 #include "io/cache/block_file_cache_test_common.h"
@@ -494,7 +495,20 @@ TEST_F(BlockFileCacheTest, v2_read_during_deadline_restore) {
     ReadStatistics stats;
     char byte = 0;
     std::thread reader;
-    std::latch reading(1);
+    std::promise<void> snapshot;
+    auto reached_snapshot = snapshot.get_future();
+    std::latch resume_reader(1);
+    auto* sp = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard callback;
+    sp->set_call_back(
+            "FSFileCacheStorage::v2_deadline_snapshot",
+            [&](auto&&) {
+                snapshot.set_value();
+                resume_reader.wait();
+            },
+            &callback);
+    sp->enable_processing();
+    Defer disable_sp([&] { sp->disable_processing(); });
     {
         std::lock_guard cache_lock(cache._mutex);
         auto* cell = cache.add_cell(hash, context_of(0, FileCacheType::NORMAL, 0, &stats), 0, 1,
@@ -504,12 +518,18 @@ TEST_F(BlockFileCacheTest, v2_read_during_deadline_restore) {
         // owns the cache lock so the fallback must observe the completed deadline.
         reader = std::thread([&, block = cell->file_block] {
             SCOPED_INIT_THREAD_CONTEXT();
-            reading.count_down();
             EXPECT_TRUE(block->read(Slice(&byte, 1), 0).ok());
         });
-        reading.wait();
         cache.complete_loaded_cell(*cell, 1, FileCacheType::NORMAL, deadline, cache_lock);
     }
+    // With the reader paused at the snapshot, recovery cannot acquire the cache lock.
+    if (reached_snapshot.wait_for(std::chrono::seconds(10)) == std::future_status::ready) {
+        std::unique_lock probe(cache._mutex, std::try_to_lock);
+        EXPECT_FALSE(probe.owns_lock());
+    } else {
+        ADD_FAILURE() << "Reader did not reach the v2 deadline snapshot";
+    }
+    resume_reader.count_down();
     reader.join();
     EXPECT_EQ(byte, 'x');
 }

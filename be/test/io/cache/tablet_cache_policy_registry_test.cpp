@@ -359,6 +359,17 @@ TEST_F(TabletCachePolicyRegistryTest, refresh_fetches_reported_due_policies) {
     EXPECT_EQ(_fetched, (std::vector<int64_t> {1, 3}));
     EXPECT_EQ(_registry.deadline(1), now + 100);
     EXPECT_EQ(_registry.deadline(3), now + 200);
+
+    // No tablet load follows the remote ALTER. The next report after the refresh interval
+    // must pick up the TTL even though this process previously confirmed a zero TTL.
+    _remote[2] = TabletCachePolicy {.ttl_seconds = 300, .ctime = now};
+    _registry._entries.at(2).refreshed_at_s =
+            now - config::file_cache_tablet_policy_refresh_interval_s - 1;
+    _fetched.clear();
+    _registry.report_cached_tablets({2});
+    _registry._refresh(100);
+    EXPECT_EQ(_fetched, (std::vector<int64_t> {2}));
+    EXPECT_EQ(_registry.deadline(2), now + 300);
 }
 
 TEST_F(TabletCachePolicyRegistryTest, refresh_forgets_unused_policies) {
