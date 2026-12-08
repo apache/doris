@@ -6243,5 +6243,79 @@ TEST(ParquetV2NativeDecoderTest, NestedBatchScratchEnforcesAggregateRetentionLim
     EXPECT_LE(reader.retained_batch_scratch_bytes_for_test(), max_retained_bytes);
 }
 
+TEST(ParquetV2NativeDecoderTest, IndexedNestedPartialReadRejectsUnderstatedV1RowSpan) {
+    for (const bool cache : {false, true}) {
+        for (const bool levels_only : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "cache=" << cache << ", levels=" << levels_only);
+            NestedNavigationFile file({true, false, false}, {1, 2, 2}, true);
+            // The middle page has two physical rows, but its indexed span claims only one.
+            file.index.page_locations[2].__set_first_row_index(2);
+            const auto ranges = RowRanges::create_single(0, 3);
+            std::vector<int32_t> sequential;
+            ASSERT_TRUE(file.read(ranges, 1, false, cache, &sequential, levels_only).ok());
+            EXPECT_EQ(sequential, levels_only ? std::vector<int32_t>(3, 0) : file.expected(ranges));
+            std::vector<int32_t> indexed;
+            const auto status = file.read(ranges, 1, true, cache, &indexed, levels_only);
+            EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+        }
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Share the lazy-skip and fallback oracle.
+void check_runtime_filtered_indexed_pages(bool stale_last_page) {
+    NestedNavigationFile file({true, true, true}, {2, 2, 2}, false, false, false, false);
+    if (stale_last_page) {
+        // Keep complete byte coverage while the final location includes one unclassified byte.
+        // Only its selected header can invalidate the map after the runtime-filtered middle skip.
+        file.bytes.push_back(0);
+        ++file.chunk.meta_data.total_compressed_size;
+        ++file.index.page_locations.back().compressed_page_size;
+    }
+    const auto ranges = RowRanges::create_single(0, 6);
+    ScalarColumnReader<false, true> reader(ranges, file.rows, file.chunk, &file.index, nullptr,
+                                           nullptr);
+    auto input = std::make_shared<NativeDecoderMemoryFileReader>(file.bytes);
+    ASSERT_TRUE(reader.init(input, &file.field, file.bytes.size(), nullptr, "",
+                            ParquetReaderCompat(), true)
+                        .ok());
+    const std::vector<uint8_t> filter_bytes {0, 0, 0, 0, 1, 1};
+    FilterMap filter;
+    ASSERT_TRUE(filter.init(filter_bytes.data(), filter_bytes.size(), false).ok());
+    ColumnPtr output = ColumnInt32::create();
+    size_t total = 0;
+    bool eof = false;
+    auto status = Status::OK();
+    for (size_t call = 0; call < 4 && !eof; ++call) {
+        size_t rows = 0;
+        status = reader.read_column_data(output, file.field.data_type, nullptr, filter, 2, &rows,
+                                         &eof, false);
+        if (!status.ok()) {
+            break;
+        }
+        total += rows;
+    }
+    if (stale_last_page) {
+        EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+        EXPECT_TRUE(output->empty());
+        EXPECT_EQ(total, 4);
+    } else {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_TRUE(eof);
+        EXPECT_EQ(total, 6);
+        EXPECT_EQ(assert_cast<const ColumnInt32&>(*output).get_data(),
+                  (ColumnInt32::Container {104, 105}));
+        // The required first and selected last headers suffice; the middle page stays unread.
+        EXPECT_EQ(reader.column_statistics().parse_page_header_num, 2);
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, RuntimeFilteredIndexedPagesKeepHeadersLazy) {
+    check_runtime_filtered_indexed_pages(false);
+}
+
+TEST(ParquetV2NativeDecoderTest, RuntimeFilteredIndexedSkipRejectsLateFallback) {
+    check_runtime_filtered_indexed_pages(true);
+}
+
 } // namespace
 } // namespace doris::format::parquet::native

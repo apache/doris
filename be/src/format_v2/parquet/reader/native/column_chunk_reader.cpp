@@ -2434,7 +2434,16 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_nested_rows(
         }
         if (rep_level == 0) {               // rep_level 0 indicates start of new row
             if (*result_rows == max_rows) { // this page contain max_rows, page no end.
-                _current_row += max_rows;
+                // A V1 index can claim one row for a two-row page. This lookahead proves another
+                // row exists, so reject before a partial return lets an indexed seek skip it.
+                const auto next_row = _current_row + max_rows;
+                if ((_page_reader->is_header_v2() || _page_reader->has_active_offset_index()) &&
+                    next_row >= _page_reader->end_row()) {
+                    return Status::Corruption(
+                            "Parquet nested data page has another row at {}, expected end row {}",
+                            next_row, _page_reader->end_row());
+                }
+                _current_row = next_row;
                 _rep_level_rewind_one();
                 return Status::OK();
             }
