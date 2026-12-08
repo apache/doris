@@ -573,23 +573,6 @@ bool Tablet::rowset_exists_unlocked(const RowsetSharedPtr& rowset) {
     return true;
 }
 
-Status Tablet::check_rowsets_to_delete(const std::vector<RowsetSharedPtr>& to_delete) const {
-    for (const auto& rs : to_delete) {
-        if (auto it = _rs_version_map.find(rs->version()); it == _rs_version_map.end()) {
-            return Status::Error<DELETE_VERSION_ERROR>("try to delete not exist version {} from {}",
-                                                       rs->version().to_string(), tablet_id());
-        } else if (rs->rowset_id() != it->second->rowset_id()) {
-            return Status::Error<DELETE_VERSION_ERROR>(
-                    "try to delete version {} from {}, but rowset id changed, delete "
-                    "rowset id "
-                    "is {}, exists rowsetid is {}",
-                    rs->version().to_string(), tablet_id(), rs->rowset_id().to_string(),
-                    it->second->rowset_id().to_string());
-        }
-    }
-    return Status::OK();
-}
-
 Status Tablet::modify_rowsets(std::vector<RowsetSharedPtr>& to_add,
                               std::vector<RowsetSharedPtr>& to_delete, bool check_delete) {
     // the compaction process allow to compact the single version, eg: version[4-4].
@@ -609,7 +592,20 @@ Status Tablet::modify_rowsets(std::vector<RowsetSharedPtr>& to_add,
     }
 
     if (check_delete) {
-        RETURN_IF_ERROR(check_rowsets_to_delete(to_delete));
+        for (auto&& rs : to_delete) {
+            if (auto it = _rs_version_map.find(rs->version()); it == _rs_version_map.end()) {
+                return Status::Error<DELETE_VERSION_ERROR>(
+                        "try to delete not exist version {} from {}", rs->version().to_string(),
+                        tablet_id());
+            } else if (rs->rowset_id() != it->second->rowset_id()) {
+                return Status::Error<DELETE_VERSION_ERROR>(
+                        "try to delete version {} from {}, but rowset id changed, delete "
+                        "rowset id "
+                        "is {}, exists rowsetid is {}",
+                        rs->version().to_string(), tablet_id(), rs->rowset_id().to_string(),
+                        it->second->rowset_id().to_string());
+            }
+        }
     }
 
     bool same_version = true;

@@ -1383,22 +1383,7 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
                                           extended_info.path_to_none_null_values, paths_set_info);
 
         // 4. append subcolumns
-        // Mixed rowsets can contribute sparse cells even when the V1 target has no
-        // subcolumn limit. Sparse paths have no reliable type in the input schemas.
-        const bool unlimited_with_sparse_inputs =
-                column->variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V1 &&
-                column->variant_max_subcolumns_count() == 0 && !extended_info.sparse_paths.empty();
-        if (unlimited_with_sparse_inputs && column->get_sub_columns().empty()) {
-            // Preserve physical paths even if no input recorded a non-null count for them.
-            for (const auto& [path, types] : extended_info.path_to_data_types) {
-                if (!types.empty() && !path.empty() && !path.get_is_typed() &&
-                    !path.has_nested_part()) {
-                    paths_set_info.sub_path_set.emplace(path.get_path());
-                }
-            }
-        }
-        if (column->variant_max_subcolumns_count() > 0 || !column->get_sub_columns().empty() ||
-            unlimited_with_sparse_inputs) {
+        if (column->variant_max_subcolumns_count() > 0 || !column->get_sub_columns().empty()) {
             get_compaction_subcolumns_from_subpaths(paths_set_info, column, target,
                                                     extended_info.path_to_data_types,
                                                     extended_info.sparse_paths, output_schema);

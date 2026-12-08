@@ -86,10 +86,8 @@ import org.apache.doris.utframe.TestWithFeService;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
-import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -101,7 +99,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -181,33 +178,6 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
     protected void runAfterAll() {
         Config.enable_feature_changelog = originalEnableFeatureChangelog;
         Config.enable_table_stream = originalEnableTableStream;
-    }
-
-    @Test
-    @EnabledIfSystemProperty(named = "doris.test.DORIS-27950", matches = "true")
-    public void testPlannedScanSurvivesBaseIndexReplacement() throws Exception {
-        String name = "test_db.variant_plan_index_replacement";
-        createTable("create table " + name + "(k int, payload variant, padding int) duplicate key(k)"
-                + " distributed by hash(k) buckets 1 properties ('replication_num'='1', 'light_schema_change'='true')");
-        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test_db")
-                .getTableOrMetaException("variant_plan_index_replacement");
-        OlapScanNode scan = getFirstOlapScanNode("select payload from " + name);
-        long original = scan.getSelectedIndexId();
-        Assertions.assertEquals(table.getBaseIndexId(), original);
-        TOlapScanNode planned = scan.treeToThrift().getNodes().get(0).olap_scan_node;
-
-        alterTableSync("alter table " + name + " modify column padding bigint");
-        Awaitility.await().atMost(60, TimeUnit.SECONDS).until(() -> {
-            table.readLock();
-            try {
-                return table.getBaseIndexId() != original && table.getIndexMetaByIndexId(original) == null;
-            } finally {
-                table.readUnlock();
-            }
-        });
-        TOlapScanNode serialized = scan.treeToThrift().getNodes().get(0).olap_scan_node;
-        Assertions.assertEquals(planned.getSchemaVersion(), serialized.getSchemaVersion());
-        Assertions.assertEquals(planned.getColumnsDesc(), serialized.getColumnsDesc());
     }
 
     @Test

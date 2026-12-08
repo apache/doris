@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import com.mysql.cj.jdbc.StatementImpl
+
 suite("test_variant_ingest_consistency", "p0") {
     sql "SET group_commit = 'off_mode'"
     sql "SET debug_variant_enable_doc_mode = false"
@@ -63,9 +65,12 @@ suite("test_variant_ingest_consistency", "p0") {
     }
 
     sql "SET group_commit = 'sync_mode'"
-    sql """INSERT INTO variant_ingest_consistency VALUES
+    prepareStatement("""INSERT INTO variant_ingest_consistency VALUES
         (5, parse_to_variant('{"a":{"c":1},"hot":10}')),
-        (6, parse_to_variant('{"a":{"c":2},"hot":20}'))"""
+        (6, parse_to_variant('{"a":{"c":2},"hot":20}'))""").withCloseable { stmt ->
+        stmt.executeUpdate()
+        assertTrue(((StatementImpl) stmt).results.getServerInfo().contains("'label':'group_commit_"))
+    }
     sql "SYNC"
     qt_all_ingested_rows """SELECT id, CAST(v AS STRING), v['a']['c'], v['hot']
         FROM variant_ingest_consistency ORDER BY id"""
