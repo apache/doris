@@ -30,7 +30,7 @@ suite("ann_search_params_clamp", "nonConcurrent") {
     // -----------------------------------------------------------------------
     test {
         sql "set ivf_nprobe=0"
-        exception "ivf_nprobe must be >= 1"
+        exception "ivf_nprobe must be -1 or >= 1"
     }
 
     test {
