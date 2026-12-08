@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +51,7 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
+#include "format/format_common.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_crypto.h"
 #include "format_v2/parquet/parquet_file_context.h"
@@ -1163,6 +1165,140 @@ TEST(ParquetEncryptionTest, SharedMetadataCacheCannotAuthorizeAnotherKey) {
     wrong.key[0] ^= 1;
     EXPECT_FALSE(native_rows(bytes, wrong, &rows).ok());
     EXPECT_TRUE(native_rows(bytes, parameters(), &rows).ok());
+}
+
+TEST(ParquetEncryptionTest, ScanFooterCachePreservesDescriptorAndStorageIdentity) {
+    const std::string column_key(16, 'c');
+    const auto bytes = encrypted_file(true, ::parquet::ParquetDataPageVersion::V1, KEY, false, 4,
+                                      ::parquet::ParquetCipher::AES_GCM_V1, column_key);
+    auto info = parameters();
+    info.__set_version(2);
+    info.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
+    ShardedKVCache cache(1);
+    auto open = [&](const TFileEncryptionInfo& descriptor, const std::string& fs,
+                    int64_t expected_reads) {
+        ParquetFileContext context;
+        io::FileDescription description;
+        description.fs_name = fs;
+        auto status = context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
+                                   description, false, false, &descriptor, nullptr, false, &cache);
+        EXPECT_TRUE(status.ok()) << status;
+        EXPECT_EQ(context.native_footer_read_calls, expected_reads);
+        EXPECT_FALSE(context.native_page_cache_enabled);
+        EXPECT_TRUE(context.close().ok());
+    };
+    open(info, "fixture-storage", 1);
+    open(info, "fixture-storage", 0);
+    open(info, "another-storage", 1);
+    for (int failure = 0; failure < 8; ++failure) {
+        auto bad = info;
+        switch (failure) {
+        case 0:
+            bad.key[0] ^= 1;
+            break;
+        case 1:
+            bad.aad_prefix[0] ^= 1;
+            break;
+        case 2:
+            bad.column_keys[0][0] ^= 1;
+            break;
+        case 3:
+            bad.column_keys.erase(1 << 16);
+            break;
+        case 4:
+            bad.__isset.version = false;
+            break;
+        case 5:
+            bad.__isset.key = false;
+            break;
+        case 6:
+            bad.__isset.aad_prefix = false;
+            break;
+        case 7:
+            bad.version = 9;
+            break;
+        }
+        ParquetFileContext rejected;
+        io::FileDescription description;
+        description.fs_name = "fixture-storage";
+        EXPECT_FALSE(rejected.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
+                                   description, false, false, &bad, nullptr, false, &cache)
+                             .ok());
+        EXPECT_EQ(rejected.native_footer_cache_hits, 0);
+        EXPECT_TRUE(rejected.close().ok());
+    }
+    open(info, "fixture-storage", 0);
+    ShardedKVCache other_query(1);
+    ParquetFileContext fresh;
+    io::FileDescription description;
+    description.fs_name = "fixture-storage";
+    ASSERT_TRUE(fresh.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, true,
+                           description, false, false, &info, nullptr, false, &other_query)
+                        .ok());
+    EXPECT_EQ(fresh.native_footer_read_calls, 1);
+    ASSERT_TRUE(fresh.close().ok());
+}
+
+TEST(ParquetEncryptionTest, ScanFooterCacheEvictsAndReleasesKeyOwners) {
+    const auto bytes = encrypted_file();
+    const auto info = parameters();
+    auto cache = std::make_unique<ShardedKVCache>(1);
+    std::weak_ptr<const ParquetFileCrypto> first;
+    for (int index = 0; index < 9; ++index) {
+        ParquetFileContext context;
+        io::FileDescription description;
+        description.fs_name = "fixture-" + std::to_string(index);
+        ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                                 description, false, false, &info, nullptr, false, cache.get())
+                            .ok());
+        EXPECT_EQ(context.native_footer_read_calls, 1);
+        if (index == 0) {
+            first = context.native_metadata->encryption();
+        }
+        ASSERT_TRUE(context.close().ok());
+        EXPECT_EQ(first.expired(), index == 8);
+    }
+    io::FileDescription description;
+    description.fs_name = "fixture-8";
+    ParquetFileContext last;
+    ASSERT_TRUE(last.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                          description, false, false, &info, nullptr, false, cache.get())
+                        .ok());
+    EXPECT_EQ(last.native_footer_cache_hits, 1);
+    std::weak_ptr<const ParquetFileCrypto> retained = last.native_metadata->encryption();
+    ASSERT_TRUE(last.close().ok());
+    EXPECT_FALSE(retained.expired());
+    cache.reset();
+    EXPECT_TRUE(retained.expired());
+}
+
+TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsPublishOneImmutableContext) {
+    const auto bytes = encrypted_file();
+    const auto info = parameters();
+    ShardedKVCache cache(1);
+    std::vector<std::future<std::shared_ptr<const ParquetSharedFileContext>>> workers;
+    for (int index = 0; index < 8; ++index) {
+        workers.push_back(std::async(std::launch::async, [&] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            ParquetFileContext context;
+            io::FileDescription description;
+            auto status =
+                    context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                                 description, false, false, &info, nullptr, false, &cache);
+            EXPECT_TRUE(status.ok()) << status;
+            auto shared = context.shared_file_context;
+            EXPECT_TRUE(context.close().ok());
+            return shared;
+        }));
+    }
+    for (auto& worker : workers) {
+        ASSERT_EQ(worker.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    }
+    auto first = workers.front().get();
+    ASSERT_NE(first, nullptr);
+    for (size_t index = 1; index < workers.size(); ++index) {
+        EXPECT_EQ(workers[index].get(), first);
+    }
 }
 
 void verify_concurrent_file_reads(const std::vector<std::vector<uint8_t>>& files,

@@ -1567,7 +1567,8 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
                 preserve_binary_uuid(), _parquet_profile_cache,
                 encryption == nullptr ? std::nullopt : std::optional(*encryption),
                 _current_task->file_context, _current_task->format_split_id,
-                _current_task->format_split_id_end, parquet_spatial_annotations_as_bytes());
+                _current_task->format_split_id_end, parquet_spatial_annotations_as_bytes(),
+                _scan_cache);
         return Status::OK();
     }
     if (_format == FileFormat::ORC) {
@@ -1634,6 +1635,8 @@ std::unique_ptr<io::FileDescription> create_file_description(const TFileRangeDes
 }
 
 Status TableReader::prepare_split(const SplitReadOptions& options) {
+    // Initial FE slices have no parent file context; reuse is owned by this scan's cache.
+    _scan_cache = options.cache;
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     _current_split_pruned = false;

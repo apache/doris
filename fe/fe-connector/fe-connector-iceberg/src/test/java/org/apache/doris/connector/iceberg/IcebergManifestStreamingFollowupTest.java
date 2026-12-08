@@ -1,0 +1,204 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector.iceberg;
+
+import org.apache.doris.connector.spi.scan.ConnectorScanRange;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
+import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TTableFormatFileDesc;
+
+import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestListFile;
+import org.apache.iceberg.ManifestWriter;
+import org.apache.iceberg.StaticTableOperations;
+import org.apache.iceberg.StructLike;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.SeekableInputStream;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
+
+class IcebergManifestStreamingFollowupTest {
+    @Test
+    void firstProjectedManifestBatchDoesNotReadTheWholeEncryptedList() throws Exception {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(3, false)) {
+            Table writerTable = new BaseTable(fixture, "writer");
+            AppendFiles append = writerTable.newFastAppend();
+            Random random = new Random(7319);
+            for (int index = 0; index < 512; index++) {
+                StringBuilder path = new StringBuilder(writerTable.location()).append("/manifest-").append(index);
+                for (int part = 0; part < 128; part++) {
+                    path.append(new UUID(random.nextLong(), random.nextLong()));
+                }
+                path.append(".avro");
+                ManifestWriter<DataFile> manifest = ManifestFiles.write(
+                        3, writerTable.spec(), fixture.io().newOutputFile(path.toString()), null);
+                try (ManifestWriter<DataFile> output = manifest) {
+                    output.add(DataFiles.builder(writerTable.spec())
+                            .withPath(writerTable.location() + "/data-" + index + ".parquet")
+                            .withFileSizeInBytes(100).withRecordCount(1).build());
+                }
+                append.appendManifest(manifest.toManifestFile());
+            }
+            append.commit();
+            Table cold = fixture.queryTable();
+            TableOperations operations = ((BaseTable) cold).operations();
+            String list = cold.currentSnapshot().manifestListLocation();
+            AtomicLong bytesRead = new AtomicLong();
+            AtomicLong listLength = new AtomicLong();
+            FileIO observed = (FileIO) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[] {FileIO.class}, (proxy, method, args) -> {
+                        Object result;
+                        try {
+                            result = method.invoke(cold.io(), args);
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                        if (method.getName().equals("newInputFile") && result instanceof InputFile) {
+                            InputFile input = (InputFile) result;
+                            if (input.location().equals(list)) {
+                                if (args[0] instanceof ManifestListFile) {
+                                    listLength.set(input.getLength());
+                                }
+                                return counted(input, bytesRead);
+                            }
+                        }
+                        return result;
+                    });
+            Table table = new BaseTable(new StaticTableOperations(operations.current(), observed) {
+                @Override
+                public EncryptionManager encryption() {
+                    return operations.encryption();
+                }
+            }, "reader");
+            RecordingIcebergCatalogOps catalog = new RecordingIcebergCatalogOps();
+            catalog.table = table;
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    catalog, EncryptedManifestFixture.verifiedContext());
+            IcebergTableHandle handle = IcebergTableHandle.forSystemTable(
+                    "db", "table", "manifests", -1L, null, -1L);
+            ConnectorScanRequest request = ConnectorScanRequest.builder(
+                    handle, List.of(new IcebergColumnHandle("path", 1))).build();
+            Set<String> paths = new HashSet<>();
+            try (ConnectorSplitSource source = provider.streamSplits(null, request)) {
+                Assertions.assertTrue(source.hasNext());
+                collectPaths(source.next(), paths);
+                Assertions.assertTrue(listLength.get() > 0, "The list must use its typed encrypted descriptor");
+                Assertions.assertTrue(bytesRead.get() * 4 < listLength.get() * 3,
+                        "A projected batch must not materialize all 512 manifest descriptors first: "
+                                + bytesRead.get() + " / " + listLength.get());
+                while (source.hasNext()) {
+                    collectPaths(source.next(), paths);
+                }
+            }
+            Assertions.assertEquals(512, paths.size(), "Streaming must preserve every distinct manifest row");
+        }
+    }
+
+    private static void collectPaths(ConnectorScanRange range, Set<String> paths) throws IOException {
+        TTableFormatFileDesc format = new TTableFormatFileDesc();
+        range.populateRangeParams(format, new TFileRangeDesc());
+        FileScanTask task = IcebergSystemTableSerialization.deserializeFromBase64(
+                format.getIcebergParams().getSerializedSplit());
+        try (CloseableIterable<StructLike> rows = task.asDataTask().rows()) {
+            for (StructLike row : rows) {
+                Assertions.assertTrue(paths.add(row.get(0, String.class)), "A manifest row must occur once");
+            }
+        }
+    }
+
+    private static InputFile counted(InputFile input, AtomicLong bytesRead) {
+        return new InputFile() {
+            @Override
+            public long getLength() {
+                return input.getLength();
+            }
+
+            @Override
+            public SeekableInputStream newStream() {
+                SeekableInputStream stream = input.newStream();
+                return new SeekableInputStream() {
+                    @Override
+                    public long getPos() throws IOException {
+                        return stream.getPos();
+                    }
+
+                    @Override
+                    public void seek(long position) throws IOException {
+                        stream.seek(position);
+                    }
+
+                    @Override
+                    public int read() throws IOException {
+                        int value = stream.read();
+                        if (value >= 0) {
+                            bytesRead.incrementAndGet();
+                        }
+                        return value;
+                    }
+
+                    @Override
+                    public int read(byte[] bytes, int offset, int length) throws IOException {
+                        int count = stream.read(bytes, offset, length);
+                        if (count > 0) {
+                            bytesRead.addAndGet(count);
+                        }
+                        return count;
+                    }
+
+                    @Override
+                    public void close() throws IOException {
+                        stream.close();
+                    }
+                };
+            }
+
+            @Override
+            public String location() {
+                return input.location();
+            }
+
+            @Override
+            public boolean exists() {
+                return input.exists();
+            }
+        };
+    }
+}

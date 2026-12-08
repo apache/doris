@@ -374,6 +374,23 @@ Encrypted metadata rows are limited to 4 MiB each and serialized batches to
 6 MiB. Synchronous planning retains at most 64 MiB of estimated batch memory;
 larger metadata results require external batch planning. This bounds both row
 copying and eager accumulation when the batch setting is disabled.
+
+`$manifests` streams typed manifest-list descriptors and formats only projected
+row fields before the row-copy budget runs. Eager native data and
+`$position_deletes` planning also enforce a 64 MiB cumulative retained-key budget,
+counting a shared carrier once across its slices. Exceeding it reports
+`ENCRYPTION_PLAN_TOO_LARGE`; statement-cache eviction does not release keys still
+owned by the returned ranges. The existing per-task descriptor/key budget remains.
+
+The FE setting `external_scan_max_single_range_bytes` controls the binary size
+ceiling for one external scan range. Its default is 104792064 bytes (100 MiB
+minus 64 KiB), independently of the response target below 8 MiB and the 32 MiB
+queue target. Operators
+using a larger transport may raise this positive mutable value, up to
+2147418111 bytes. The private transport message limit must also fit the chosen
+payload and its RPC envelope; raising the planner limit does not configure the
+transport. This applies to plaintext and encrypted lazy ranges alike.
+
 Partition aggregation has a separate 64 MiB retained-byte budget, checked before
 each distinct partition enters the map. `$partitions` fails with
 `METADATA_PLAN_TOO_LARGE` on exceeding it even with batch planning enabled.
@@ -395,13 +412,22 @@ or 32 bytes. The provider must preserve its producer's key authorization rules.
 
 FE authenticates the footer before invoking the provider, then authenticates
 each independent column's metadata and path. Repeated references within a file
-are resolved once; the provider and any owned KMS client close after success or
-failure. A bounded statement-owned cache coalesces repeated file/delete keys.
+are resolved once. One serialized scan reuses its provider and lazy KMS client
+across file footers, then closes both on completion, cancellation or failure.
+Separate scans do not share provider/client instances. A bounded statement-owned
+cache still coalesces repeated file/delete keys.
 No provider object, credentials or opaque lookup request is sent to BE. Its
 wire descriptor carries only bounded per-physical-column keys and is redacted
 by the same diagnostic rules as the footer key. A missing/wrong key never falls
 back to the footer key. Without a provider, footer-key-encrypted files retain
 the ordinary native path and independent-key files fail explicitly.
+
+BE additionally reuses successfully authenticated immutable footers within the
+scan operator. One LRU retains at most eight entries and 64 MiB of estimated
+metadata/key weight. Active readers can outlive eviction. Storage/file version,
+schema options, descriptor presence/version, footer/column keys and AAD all
+participate in identity; process-wide plaintext metadata and page caches remain
+bypassed for encrypted reads. Each reader owns its mutable decryptors.
 
 ## Integration validation
 

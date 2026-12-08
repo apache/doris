@@ -17,10 +17,12 @@
 
 package org.apache.doris.datasource.split;
 
+import org.apache.doris.common.Config;
 import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileEncryptionInfo;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
+import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 import org.apache.doris.thrift.TIcebergFileDesc;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -38,6 +40,38 @@ import java.util.Map;
 import java.util.Random;
 
 class FileScanRangeSizeTest {
+    @Test
+    void plaintextSingletonCanUseAnExplicitLargerPlannerBudget() throws Exception {
+        long original = Config.external_scan_max_single_range_bytes;
+        TScanRangeLocations range = range("file");
+        TIcebergDeleteFileDesc delete = new TIcebergDeleteFileDesc().setPath("x".repeat(1024));
+        range.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0).setTableFormatParams(
+                new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc()
+                        .setDeleteFiles(java.util.Collections.nCopies(105000, delete))));
+        try {
+            Config.external_scan_max_single_range_bytes = (100L << 20) - (64L << 10);
+            Assertions.assertThrows(IllegalArgumentException.class, () -> FileScanRangeSize.bytes(range));
+            Config.external_scan_max_single_range_bytes = (128L << 20) - (64L << 10);
+            Assertions.assertTrue(FileScanRangeSize.bytes(range) > (100L << 20),
+                    "A plaintext singleton may fit an operator-configured larger unframed transport");
+        } finally {
+            Config.external_scan_max_single_range_bytes = original;
+        }
+    }
+
+    @Test
+    void invalidSingletonBudgetsFailBeforeSerialization() {
+        long original = Config.external_scan_max_single_range_bytes;
+        try {
+            for (long limit : new long[] {0, -1, Long.MAX_VALUE}) {
+                Config.external_scan_max_single_range_bytes = limit;
+                Assertions.assertThrows(IllegalArgumentException.class, () -> FileScanRangeSize.bytes(range("file")));
+            }
+        } finally {
+            Config.external_scan_max_single_range_bytes = original;
+        }
+    }
+
     @Test
     void binarySizeIncludesProtectedKeyMapsAndMatchesRealWireBytes() throws Exception {
         Map<Integer, ByteBuffer> keys = new LinkedHashMap<>();

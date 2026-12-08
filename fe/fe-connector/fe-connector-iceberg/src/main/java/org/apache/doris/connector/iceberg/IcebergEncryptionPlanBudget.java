@@ -20,12 +20,16 @@ package org.apache.doris.connector.iceberg;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DeleteFile;
 
-/** Bounds material retained by one encrypted task before the engine can apply queue backpressure. */
+import java.util.IdentityHashMap;
+import java.util.Map;
+
+/** Bounds one encrypted task or the keys retained by an eager scan before queue backpressure. */
 final class IcebergEncryptionPlanBudget {
     static final long MAX_RETAINED_BYTES = 64L << 20;
     private final long limit;
     private long retained;
     private boolean encrypted;
+    private Map<IcebergFileEncryption, Boolean> retainedKeys;
 
     IcebergEncryptionPlanBudget(long limit, boolean encrypted) {
         if (limit <= 0 || limit == Long.MAX_VALUE) {
@@ -54,12 +58,26 @@ final class IcebergEncryptionPlanBudget {
         }
     }
 
+    void addRetainedEncryption(IcebergFileEncryption key) {
+        // Slices share an immutable carrier, but eviction/reload can produce another owned copy
+        // with identical bytes. Charge each retained object once, never just each key value/path.
+        if (key == null) {
+            return;
+        }
+        if (retainedKeys == null) {
+            retainedKeys = new IdentityHashMap<>();
+        }
+        if (retainedKeys.put(key, Boolean.TRUE) == null) {
+            addEncryption(key);
+        }
+    }
+
     private void add(long bytes) {
         // Keep accounting before the first encrypted delete without restricting existing plaintext tasks.
         retained = bytes > limit - retained ? limit + 1 : retained + bytes;
         if (encrypted && retained > limit) {
             throw new IllegalArgumentException("Iceberg encryption [ENCRYPTION_PLAN_TOO_LARGE]: "
-                    + "key material and delete descriptors exceed the per-task planning budget");
+                    + "key material and delete descriptors exceed the scan planning budget");
         }
     }
 }

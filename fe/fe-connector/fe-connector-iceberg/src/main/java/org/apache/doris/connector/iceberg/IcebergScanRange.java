@@ -128,6 +128,13 @@ public class IcebergScanRange implements ConnectorScanRange {
     private final Long positionDeleteContentOffset;
     private final Long positionDeleteContentSizeInBytes;
 
+    void accountRetainedEncryption(IcebergEncryptionPlanBudget budget) {
+        budget.addRetainedEncryption(encryption);
+        for (DeleteFile delete : deleteFiles) {
+            budget.addRetainedEncryption(delete.encryption);
+        }
+    }
+
     @Override
     public long estimatedRetainedSizeInBytes() {
         // Charge shared carriers conservatively per range: producer staging precedes queue backpressure.

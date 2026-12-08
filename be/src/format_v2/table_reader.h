@@ -2301,6 +2301,7 @@ protected:
     RuntimeState* _runtime_state;
     RuntimeProfile* _scanner_profile;
     parquet::ParquetProfileCache* _parquet_profile_cache = nullptr;
+    ShardedKVCache* _scan_cache = nullptr;
     const std::vector<SlotDescriptor*>* _file_slot_descs = nullptr;
     FileFormat _format;
     TPushAggOp::type _push_down_agg_type = TPushAggOp::type::NONE;
