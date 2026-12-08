@@ -1421,9 +1421,6 @@ start_hive_stack() {
         hive_compose_cmd "${hive_version}" down
         return 0
     fi
-    if [[ "${hive_version}" == "hive3" && "${enablePaimonHms:-false}" == "true" ]]; then
-        paimon_hms_locations >/dev/null || return
-    fi
 
     # Keep a stable hostname in metastore/HDFS metadata while allowing the
     # backing host IP to change across restarts. Stopping needs no DNS setup.

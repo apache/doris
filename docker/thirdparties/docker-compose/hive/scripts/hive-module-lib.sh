@@ -20,21 +20,13 @@ set -eo pipefail
 
 . /mnt/scripts/bootstrap/bootstrap-groups.sh
 . /mnt/scripts/hive-common-lib.sh
-. /mnt/scripts/bootstrap/paimon-hms-fixtures.sh
 
 BOOTSTRAP_GROUPS="$(bootstrap_normalize_groups "${HIVE_BOOTSTRAP_GROUPS:-}")"
-DEFAULT_MODULES=(default multi_catalog partition_type statistics tvf regression test preinstalled_hql view paimon_hms)
+DEFAULT_MODULES=(default multi_catalog partition_type statistics tvf regression test preinstalled_hql view)
 LAST_REFRESH_DETAIL=""
 HIVE_HQL_PARALLEL="${HIVE_HQL_PARALLEL:-${LOAD_PARALLEL}}"
 
 ensure_hive_state_layout
-
-# The Paimon HMS tables need the Paimon storage handler and the object storage
-# credentials that only the Hive3 stack is configured with, so the module opts
-# in via the same flag the settings env files carry.
-paimon_hms_enabled() {
-    [[ "${enablePaimonHms:-false}" == "true" ]]
-}
 
 normalize_hive_modules() {
     local raw_modules="${1:-}"
@@ -43,19 +35,14 @@ normalize_hive_modules() {
     local normalized=()
 
     if [[ -z "${cleaned_modules}" || "${cleaned_modules}" == "all" ]]; then
-        for module in "${DEFAULT_MODULES[@]}"; do
-            if [[ "${module}" == "paimon_hms" ]] && ! paimon_hms_enabled; then
-                continue
-            fi
-            echo "${module}"
-        done
+        printf '%s\n' "${DEFAULT_MODULES[@]}"
         return 0
     fi
 
     IFS=',' read -r -a normalized <<<"${cleaned_modules}"
     for module in "${normalized[@]}"; do
         case "${module}" in
-        default|multi_catalog|partition_type|statistics|tvf|regression|test|preinstalled_hql|view|paimon_hms)
+        default|multi_catalog|partition_type|statistics|tvf|regression|test|preinstalled_hql|view)
             echo "${module}"
             ;;
         *)
@@ -138,16 +125,6 @@ calc_module_sha() {
         ;;
     view)
         files+=("/mnt/scripts/create_view_scripts/create_view.hql")
-        ;;
-    paimon_hms)
-        local paimon_locations
-        paimon_locations="$(paimon_hms_locations)" || return
-        {
-            hash_files "/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql" \
-                "/mnt/scripts/create_external_paimon_scripts/register_cloud_paimon_table.hql"
-            printf '%s\n' "${PAIMON_HMS_PROVIDERS:-}" "${paimon_locations}"
-        } | sha256sum | awk '{print $1}'
-        return
         ;;
     *)
         echo "Unknown module for sha: ${module}" >&2
@@ -314,41 +291,6 @@ refresh_preinstalled_hql_module() {
     '
 }
 
-refresh_paimon_hms_fixtures() (
-    local providers
-    local provider
-    local location
-    local database
-    local warehouse
-    local hql_file
-    local -a hive_vars=()
-    local hql_dir=/mnt/scripts/create_external_paimon_scripts
-
-    providers="$(paimon_hms_providers)" || return
-    hql_file="$(mktemp)" || return
-    trap 'rm -f "${hql_file}"' EXIT
-    # The HDFS table must use the original Hive warehouse before the cloud HQL sets it.
-    if [[ $'\n'"${providers}"$'\n' == *$'\nhdfs\n'* ]]; then
-        cat "${hql_dir}/create_paimon_tables.hql" >>"${hql_file}" || return
-    fi
-    for provider in ${providers}; do
-        case "${provider}" in
-            hdfs|kerberos|gcs) ;; # Kerberos has a separate metastore. Doris creates the GCS fixture.
-            *)
-                location="$(paimon_hms_cloud_location "${provider}")" || return
-                database="${location%%$'\n'*}"
-                warehouse="${location#*$'\n'}"
-                hive_vars+=(--hivevar "paimon_database_${provider}=${database}"
-                    --hivevar "paimon_warehouse_${provider}=${warehouse}")
-                sed "s/_PROVIDER}/_${provider}}/g" "${hql_dir}/register_cloud_paimon_table.hql" >>"${hql_file}" || return
-                ;;
-        esac
-    done
-    if [[ -s "${hql_file}" ]]; then
-        run_hive_hql "${hql_file}" "Paimon HMS fixtures" "${hive_vars[@]}"
-    fi
-)
-
 refresh_module() {
     local module="$1"
     local _t0
@@ -371,10 +313,6 @@ refresh_module() {
     view)
         LAST_REFRESH_DETAIL="create_view.hql"
         run_hive_hql /mnt/scripts/create_view_scripts/create_view.hql "create_view.hql"
-        ;;
-    paimon_hms)
-        LAST_REFRESH_DETAIL="Paimon HMS fixture registration"
-        refresh_paimon_hms_fixtures || return
         ;;
     *)
         echo "Unknown module for refresh: ${module}" >&2

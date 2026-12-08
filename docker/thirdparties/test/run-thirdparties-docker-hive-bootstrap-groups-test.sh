@@ -62,12 +62,7 @@ assert_eq "hive3_only" bootstrap_item_group run_sh "data/multi_catalog/test_wide
 assert_not_selected "common,hive2_only" run_sh "data/multi_catalog/test_wide_table/run.sh"
 assert_selected "common,hive3_only" run_sh "data/multi_catalog/test_wide_table/run.sh"
 
-PAIMON_HMS_PROVIDERS="gcs, hdfs" assert_eq "" paimon_hms_locations
-PAIMON_HMS_PROVIDERS="gcs, oss" aliYunBucket="test-oss" assert_eq \
-    $'ali_db\noss://test-oss/regression/paimon_warehouse' paimon_hms_locations
-if (export PAIMON_HMS_PROVIDERS=oss; unset aliYunBucket; paimon_hms_locations) 2>/dev/null; then
-    fail "expected a missing selected bucket to fail"
-fi
+PAIMON_HMS_PROVIDERS="gcs, hdfs" assert_eq $'gcs\nhdfs' paimon_hms_providers
 if PAIMON_HMS_PROVIDERS="gcs,gcs" paimon_hms_providers >/dev/null 2>&1; then
     fail "expected duplicate providers to fail"
 fi

@@ -25,26 +25,24 @@ suite("test_paimon_hms_catalog_write", "p2,external") {
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String hmsPort = context.config.otherConfigs.get("hive3HmsPort")
     String hdfsPort = context.config.otherConfigs.get("hive3HdfsPort")
-    String catalogName = "test_paimon_hms_catalog_write"
-    String dbName = "hdfs_db"
+    String runId = UUID.randomUUID().toString().replace("-", "")
+    String catalogName = "ph_hdfs_write_${runId}"
+    String dbName = "paimon_hms_write_${runId}"
     String appendTable = "test_paimon_hms_write_append"
     String primaryKeyTable = "test_paimon_hms_write_pk"
 
-    sql """DROP CATALOG IF EXISTS `${catalogName}`"""
     sql """
         CREATE CATALOG `${catalogName}` PROPERTIES (
             'type' = 'paimon',
             'paimon.catalog.type' = 'hms',
             'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hmsPort}',
-            'warehouse' = 'hdfs://${externalEnvIp}:${hdfsPort}/user/hive/warehouse',
+            'warehouse' = 'hdfs://${externalEnvIp}:${hdfsPort}/user/hive/warehouse/ci/paimon-hms/${runId}',
             'fs.defaultFS' = 'hdfs://${externalEnvIp}:${hdfsPort}'
         )
     """
     sql """SWITCH `${catalogName}`"""
+    sql """CREATE DATABASE `${dbName}`"""
     sql """USE `${dbName}`"""
-
-    sql """DROP TABLE IF EXISTS `${appendTable}`"""
-    sql """DROP TABLE IF EXISTS `${primaryKeyTable}`"""
 
     sql """
         CREATE TABLE `${appendTable}` (
