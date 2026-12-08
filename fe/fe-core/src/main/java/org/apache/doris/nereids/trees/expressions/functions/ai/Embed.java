@@ -27,6 +27,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.StringType;
@@ -52,7 +53,11 @@ public class Embed extends AIFunction {
             FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
                     .args(StringType.INSTANCE, JsonType.INSTANCE),
             FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
-                    .args(VarcharType.SYSTEM_DEFAULT, JsonType.INSTANCE)
+                    .args(VarcharType.SYSTEM_DEFAULT, JsonType.INSTANCE),
+            FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
+                    .args(StringType.INSTANCE, ArrayType.of(JsonType.INSTANCE)),
+            FunctionSignature.ret(ArrayType.of(FloatType.INSTANCE))
+                    .args(VarcharType.SYSTEM_DEFAULT, ArrayType.of(JsonType.INSTANCE))
     );
 
     /**
@@ -114,7 +119,10 @@ public class Embed extends AIFunction {
         if (arity() == 2) {
             String aiResourceName = requireStringLiteral(firstArgument, "resource name",
                     "AI Function must accept literal for the resource name.");
-            validateAIResource(aiResourceName, getArgument(1).getDataType().isJsonType());
+            DataType argType = getArgument(1).getDataType();
+            boolean isMultimodal = argType.isJsonType()
+                    || (argType.isArrayType() && ((ArrayType) argType).getItemType().isJsonType());
+            validateAIResource(aiResourceName, isMultimodal);
             return;
         }
         throw new AnalysisException("Function EMBED only accepts 1 or 2 arguments");
