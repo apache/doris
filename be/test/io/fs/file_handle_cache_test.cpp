@@ -20,9 +20,13 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -31,6 +35,8 @@
 #include "cpp/sync_point.h"
 #include "gen_cpp/Status_types.h"
 #include "io/fs/hdfs_file_reader.h"
+#include "runtime/exec_env.h"
+#include "runtime/thread_context.h"
 #include "util/defer_op.h"
 
 namespace doris::io {
@@ -227,6 +233,18 @@ static void get_handle(FileHandleCache& cache, const hdfsFS& fs, const std::stri
     ASSERT_TRUE(cache.get_file_handle(fs, fname, mtime, 4096, false, accessor, cache_hit).ok());
 }
 
+namespace file_handle_cache_test {
+
+// Builds a reader over a handle from `cache`; the reader takes later handles from the same cache.
+static std::shared_ptr<HdfsFileReader> new_hdfs_reader(FileHandleCache& cache,
+                                                       FileHandleCache::Accessor accessor,
+                                                       const std::string& fname, int64_t mtime) {
+    return std::make_shared<HdfsFileReader>(Path(fname), "hdfs", &cache, std::move(accessor),
+                                            mtime);
+}
+
+} // namespace file_handle_cache_test
+
 // ensure_open succeeds → ~Accessor releases (unbuffer OK) → next get_file_handle hits cache.
 TEST(FileHandleCacheTest, OpenedHandleReleasedBackToCache) {
     MockHandleGuard mg(reinterpret_cast<hdfsFile>(static_cast<uintptr_t>(0xdeadbeef)));
@@ -287,7 +305,7 @@ TEST(FileHandleCacheTest, ReadAtOpenFailedHandleDestroyedNotCached) {
         get_handle(*cache, mock_fs, fname, mtime, &accessor, &cache_hit);
         EXPECT_FALSE(cache_hit);
         auto reader =
-                std::make_shared<HdfsFileReader>(Path(fname), "hdfs", std::move(accessor), mtime);
+                file_handle_cache_test::new_hdfs_reader(*cache, std::move(accessor), fname, mtime);
         char buf[16];
         size_t bytes_read = 0;
         auto st = reader->read_at(0, {buf, sizeof(buf)}, &bytes_read, nullptr);
@@ -386,7 +404,8 @@ TEST(FileHandleCacheTest, ReadAfterCloseSkipsLazyOpen) {
     bool cache_hit = false;
     FileHandleCache::Accessor accessor;
     get_handle(*cache, mock_fs, fname, mtime, &accessor, &cache_hit);
-    auto reader = std::make_shared<HdfsFileReader>(Path(fname), "hdfs", std::move(accessor), mtime);
+    auto reader =
+            file_handle_cache_test::new_hdfs_reader(*cache, std::move(accessor), fname, mtime);
 
     ASSERT_TRUE(reader->close().ok());
     char buf[16];
@@ -398,31 +417,210 @@ TEST(FileHandleCacheTest, ReadAfterCloseSkipsLazyOpen) {
     EXPECT_NE(st.to_string().find("read closed file"), std::string::npos);
 }
 
-// Second read_at after a failed read must not dereference null _handle.
+// --- HdfsFileReader after a failed read ---
+
+namespace file_handle_cache_test {
+
+// Fakes the libhdfs calls behind HdfsFileReader reads through SyncPoint and counts the handles
+// opened and closed. The n-th hdfsPread returns pread_results[n], where -1 is a failed read. With
+// hold_first_pread, the first hdfsPread waits until release_first_pread().
+class HdfsReadFake {
+public:
+    HdfsReadFake(std::vector<tSize> pread_results, bool hold_first_pread)
+            : _pread_results(std::move(pread_results)), _hold_first_pread(hold_first_pread) {
+        auto* sp = SyncPoint::get_instance();
+        sp->enable_processing();
+        sp->set_call_back(
+                "HdfsFileHandle::ensure_open::hdfsOpenFile",
+                [this](auto&& args) {
+                    _opens++;
+                    auto* ret = try_any_cast_ret<hdfsFile>(args);
+                    ret->first = reinterpret_cast<hdfsFile>(static_cast<uintptr_t>(0xdeadbeef));
+                    ret->second = true;
+                },
+                &_open_guard);
+        sp->set_call_back(
+                "HdfsFileHandle::close::hdfsCloseFile",
+                [this](auto&& args) {
+                    _closes++;
+                    auto* ret = try_any_cast_ret<int>(args);
+                    ret->first = 0;
+                    ret->second = true;
+                },
+                &_close_guard);
+        set_mock_return<int>("HdfsFileHandle::close::hdfsUnbufferFile", 0, &_unbuffer_guard);
+        set_mock_return<std::string>("HdfsFileReader::do_read_at_impl::hdfs_error",
+                                     "fake hdfsPread failure", &_error_guard);
+        sp->set_call_back(
+                "HdfsFileReader::do_read_at_impl::hdfsPread",
+                [this](auto&& args) {
+                    size_t call = _pread_calls++;
+                    if (call == 0 && _hold_first_pread) {
+                        std::unique_lock lock(_mutex);
+                        _first_pread_started = true;
+                        _cv.notify_all();
+                        if (!_cv.wait_for(lock, kWaitLimit,
+                                          [this] { return _first_pread_released; })) {
+                            ADD_FAILURE() << "the held hdfsPread was never released";
+                        }
+                    }
+                    if (call >= _pread_results.size()) {
+                        ADD_FAILURE() << "unexpected hdfsPread call " << call;
+                    }
+                    auto* ret = try_any_cast_ret<tSize>(args);
+                    ret->first = call < _pread_results.size() ? _pread_results[call] : -1;
+                    ret->second = true;
+                },
+                &_pread_guard);
+    }
+
+    ~HdfsReadFake() { SyncPoint::get_instance()->disable_processing(); }
+
+    int opens() const { return _opens; }
+    int closes() const { return _closes; }
+    size_t pread_calls() const { return _pread_calls; }
+
+    bool wait_first_pread_started() {
+        std::unique_lock lock(_mutex);
+        return _cv.wait_for(lock, kWaitLimit, [this] { return _first_pread_started; });
+    }
+
+    void release_first_pread() {
+        std::scoped_lock lock(_mutex);
+        _first_pread_released = true;
+        _cv.notify_all();
+    }
+
+private:
+    static constexpr auto kWaitLimit = std::chrono::seconds(60);
+
+    const std::vector<tSize> _pread_results;
+    const bool _hold_first_pread;
+    std::atomic<int> _opens = 0;
+    std::atomic<int> _closes = 0;
+    std::atomic<size_t> _pread_calls = 0;
+    std::mutex _mutex;
+    std::condition_variable _cv;
+    bool _first_pread_started = false;
+    bool _first_pread_released = false;
+    // Declared last so the callbacks are cleared before the state they use is destroyed.
+    SyncPoint::CallbackGuard _open_guard;
+    SyncPoint::CallbackGuard _close_guard;
+    SyncPoint::CallbackGuard _unbuffer_guard;
+    SyncPoint::CallbackGuard _error_guard;
+    SyncPoint::CallbackGuard _pread_guard;
+};
+
+} // namespace file_handle_cache_test
+
+// size() must not depend on the handle that a failed read dropped.
+TEST(FileHandleCacheTest, SizeAfterFailedReadUsesRecordedSize) {
+    file_handle_cache_test::HdfsReadFake fake({-1}, false);
+    auto* mock_fs = reinterpret_cast<hdfsFS>(static_cast<uintptr_t>(0x1));
+    auto cache = make_test_cache();
+    const std::string fname = "/test/size_after_failed_read.parquet";
+    constexpr int64_t mtime = 12345;
+
+    bool cache_hit = false;
+    FileHandleCache::Accessor accessor;
+    ASSERT_NO_FATAL_FAILURE(get_handle(*cache, mock_fs, fname, mtime, &accessor, &cache_hit));
+    auto reader =
+            file_handle_cache_test::new_hdfs_reader(*cache, std::move(accessor), fname, mtime);
+    EXPECT_EQ(reader->size(), 4096U);
+
+    char buf[16];
+    size_t bytes_read = 0;
+    auto st = reader->read_at(0, {buf, sizeof(buf)}, &bytes_read, nullptr);
+    ASSERT_EQ(st.code(), TStatusCode::INTERNAL_ERROR) << st;
+    EXPECT_EQ(reader->size(), 4096U);
+}
+
+// A read after a failed read takes another handle. The failed handle is closed, not returned to
+// the cache; the new one goes back to the cache when the reader is released.
 TEST(FileHandleCacheTest, SecondReadAfterFailureDoesNotCrash) {
-    MockHandleGuard mg(reinterpret_cast<hdfsFile>(static_cast<uintptr_t>(0xdeadbeef)));
-    auto mock_fs = reinterpret_cast<hdfsFS>(static_cast<uintptr_t>(0x1));
+    file_handle_cache_test::HdfsReadFake fake({-1, 16}, false);
+    auto* mock_fs = reinterpret_cast<hdfsFS>(static_cast<uintptr_t>(0x1));
     auto cache = make_test_cache();
     const std::string fname = "/test/second_read.parquet";
     constexpr int64_t mtime = 12345;
 
     bool cache_hit = false;
     FileHandleCache::Accessor accessor;
-    get_handle(*cache, mock_fs, fname, mtime, &accessor, &cache_hit);
-    auto reader = std::make_shared<HdfsFileReader>(Path(fname), "hdfs", std::move(accessor), mtime);
+    ASSERT_NO_FATAL_FAILURE(get_handle(*cache, mock_fs, fname, mtime, &accessor, &cache_hit));
+    auto reader =
+            file_handle_cache_test::new_hdfs_reader(*cache, std::move(accessor), fname, mtime);
 
     char buf[16];
     size_t bytes_read = 0;
-    // offset > file_size(4096) -> IOError -> read_at_impl sets _handle=nullptr.
-    auto st1 = reader->read_at(5000, {buf, sizeof(buf)}, &bytes_read, nullptr);
-    ASSERT_FALSE(st1.ok());
-    // Confirm error came from do_read_at_impl's offset guard (sets _handle=nullptr).
-    EXPECT_EQ(st1.code(), TStatusCode::IO_ERROR);
+    auto st1 = reader->read_at(0, {buf, sizeof(buf)}, &bytes_read, nullptr);
+    ASSERT_EQ(st1.code(), TStatusCode::INTERNAL_ERROR) << st1;
+    EXPECT_EQ(fake.closes(), 1);
 
-    // Second read must not crash; should return InternalError about destroyed handle.
     auto st2 = reader->read_at(0, {buf, sizeof(buf)}, &bytes_read, nullptr);
-    ASSERT_FALSE(st2.ok());
-    EXPECT_EQ(st2.code(), TStatusCode::INTERNAL_ERROR);
+    ASSERT_TRUE(st2.ok()) << st2;
+    EXPECT_EQ(bytes_read, sizeof(buf));
+    EXPECT_EQ(fake.opens(), 2);
+
+    reader.reset();
+    EXPECT_EQ(fake.closes(), 1);
+    FileHandleCache::Accessor cached;
+    ASSERT_NO_FATAL_FAILURE(get_handle(*cache, mock_fs, fname, mtime, &cached, &cache_hit));
+    EXPECT_TRUE(cache_hit);
+}
+
+// A failed read must not close the handle under another read that still uses it. That handle is
+// closed when its last read ends, and the reader goes on with a new handle.
+TEST(FileHandleCacheTest, FailedReadKeepsHandleOpenForReadsInFlight) {
+    // hdfsPread calls in order: the held read (it fails once released), the read that fails while
+    // the held read waits, the read that takes a new handle, and the read after the held one ends.
+    file_handle_cache_test::HdfsReadFake fake({-1, -1, 16, 16}, true);
+    auto* mock_fs = reinterpret_cast<hdfsFS>(static_cast<uintptr_t>(0x1));
+    auto cache = make_test_cache();
+    const std::string fname = "/test/read_in_flight.parquet";
+    constexpr int64_t mtime = 12345;
+
+    bool cache_hit = false;
+    FileHandleCache::Accessor accessor;
+    ASSERT_NO_FATAL_FAILURE(get_handle(*cache, mock_fs, fname, mtime, &accessor, &cache_hit));
+    auto reader =
+            file_handle_cache_test::new_hdfs_reader(*cache, std::move(accessor), fname, mtime);
+
+    Status held_st;
+    std::thread held_read([&]() {
+        SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->orphan_mem_tracker());
+        char held_buf[16];
+        size_t held_bytes = 0;
+        held_st = reader->read_at(0, {held_buf, sizeof(held_buf)}, &held_bytes, nullptr);
+    });
+    Defer finish_held_read {[&]() {
+        fake.release_first_pread();
+        if (held_read.joinable()) {
+            held_read.join();
+        }
+    }};
+    ASSERT_TRUE(fake.wait_first_pread_started());
+
+    char buf[16];
+    size_t bytes_read = 0;
+    auto st = reader->read_at(0, {buf, sizeof(buf)}, &bytes_read, nullptr);
+    ASSERT_EQ(st.code(), TStatusCode::INTERNAL_ERROR) << st;
+    EXPECT_EQ(fake.closes(), 0);
+
+    st = reader->read_at(0, {buf, sizeof(buf)}, &bytes_read, nullptr);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(fake.opens(), 2);
+
+    fake.release_first_pread();
+    held_read.join();
+    EXPECT_EQ(held_st.code(), TStatusCode::INTERNAL_ERROR) << held_st;
+    EXPECT_EQ(fake.closes(), 1);
+
+    // The held read failed on the old handle; the reader keeps using the new one.
+    st = reader->read_at(0, {buf, sizeof(buf)}, &bytes_read, nullptr);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(fake.opens(), 2);
+    EXPECT_EQ(fake.pread_calls(), 4U);
+    EXPECT_EQ(reader->size(), 4096U);
 }
 
 } // namespace doris::io

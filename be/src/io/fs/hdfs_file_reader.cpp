@@ -45,10 +45,14 @@ bvar::PerSecond<bvar::Adder<uint64_t>> hdfs_read_througthput("hdfs_file_reader",
 
 namespace {
 
-Result<FileHandleCache::Accessor> get_file(const hdfsFS& fs, const Path& file, int64_t mtime,
-                                           int64_t file_size) {
+FileHandleCache& hdfs_file_handle_cache() {
     static FileHandleCache cache(config::max_hdfs_file_handle_cache_num, 16,
                                  config::max_hdfs_file_handle_cache_time_sec);
+    return cache;
+}
+
+Result<FileHandleCache::Accessor> get_file(FileHandleCache& cache, const hdfsFS& fs,
+                                           const Path& file, int64_t mtime, int64_t file_size) {
     bool cache_hit;
     FileHandleCache::Accessor accessor;
     RETURN_IF_ERROR_RESULT(cache.get_file_handle(fs, file.native(), mtime, file_size, false,
@@ -61,23 +65,36 @@ Result<FileHandleCache::Accessor> get_file(const hdfsFS& fs, const Path& file, i
 Result<FileReaderSPtr> HdfsFileReader::create(Path full_path, const hdfsFS& fs, std::string fs_name,
                                               const FileReaderOptions& opts) {
     auto path = convert_path(full_path, fs_name);
-    return get_file(fs, path, opts.mtime, opts.file_size).transform([&](auto&& accessor) {
-        return std::make_shared<HdfsFileReader>(std::move(path), std::move(fs_name),
+    auto& cache = hdfs_file_handle_cache();
+    return get_file(cache, fs, path, opts.mtime, opts.file_size).transform([&](auto&& accessor) {
+        return std::make_shared<HdfsFileReader>(std::move(path), std::move(fs_name), &cache,
                                                 std::move(accessor), opts.mtime);
     });
 }
 
-HdfsFileReader::HdfsFileReader(Path path, std::string fs_name, FileHandleCache::Accessor accessor,
-                               int64_t mtime)
+HdfsFileReader::HdfsFileReader(Path path, std::string fs_name, FileHandleCache* handle_cache,
+                               FileHandleCache::Accessor accessor, int64_t mtime)
         : _path(std::move(path)),
           _fs_name(std::move(fs_name)),
-          _accessor(std::move(accessor)),
+          _handle_cache(handle_cache),
           _mtime(mtime) {
-    _handle = _accessor.get();
+    DORIS_CHECK(_handle_cache != nullptr);
+    DORIS_CHECK(accessor.get() != nullptr);
+    _fs = accessor.get()->fs();
+    _file_size = static_cast<size_t>(accessor.get()->file_size());
+    _handle = std::make_shared<SharedHandle>(std::move(accessor));
 }
 
 HdfsFileReader::~HdfsFileReader() {
     static_cast<void>(close());
+}
+
+HdfsFileReader::SharedHandle::~SharedHandle() {
+    // A handle that failed a read may be broken: remove it from the cache and close it instead
+    // of handing it to the next reader. ~Accessor returns a healthy handle to the cache.
+    if (_broken) {
+        _accessor.destroy();
+    }
 }
 
 Status HdfsFileReader::close() {
@@ -90,29 +107,51 @@ Status HdfsFileReader::read_at_impl(size_t offset, Slice result, size_t* bytes_r
     if (closed()) [[unlikely]] {
         return Status::InternalError("read closed file: {}", _path.native());
     }
-    if (_handle == nullptr) [[unlikely]] {
-        return Status::InternalError("cached hdfs file handle has been destroyed: {}",
-                                     _path.native());
-    }
-    RETURN_IF_ERROR(_handle->ensure_open());
-    auto st = do_read_at_impl(offset, result, bytes_read, io_ctx);
+    // Keep the handle alive until this read ends, even if a read in another thread fails and
+    // drops it from the reader.
+    std::shared_ptr<SharedHandle> handle;
+    RETURN_IF_ERROR(_get_handle(&handle));
+    RETURN_IF_ERROR(handle->get()->ensure_open());
+    auto st = do_read_at_impl(*handle->get(), offset, result, bytes_read, io_ctx);
     if (!st.ok()) {
-        _handle = nullptr;
-        _accessor.destroy();
+        _drop_failed_handle(handle);
     }
     return st;
 }
 
-Status HdfsFileReader::do_read_at_impl(size_t offset, Slice result, size_t* bytes_read,
-                                       const IOContext* /*io_ctx*/) {
-    if (offset > _handle->file_size()) {
+Status HdfsFileReader::_get_handle(std::shared_ptr<SharedHandle>* handle) {
+    std::scoped_lock lock(_handle_lock);
+    // After a failed read dropped the handle, take a new one from the cache, so that a reader
+    // shared by many queries, such as an index file reader, keeps working.
+    if (_handle == nullptr) {
+        auto accessor = DORIS_TRY(
+                get_file(*_handle_cache, _fs, _path, _mtime, static_cast<int64_t>(_file_size)));
+        _handle = std::make_shared<SharedHandle>(std::move(accessor));
+    }
+    *handle = _handle;
+    return Status::OK();
+}
+
+void HdfsFileReader::_drop_failed_handle(const std::shared_ptr<SharedHandle>& handle) {
+    handle->mark_broken();
+    std::scoped_lock lock(_handle_lock);
+    // Drop the handle only while it is still the current one. For example, reads A and B share
+    // handle 1; A fails and read C takes handle 2; when B then fails, the reader keeps handle 2.
+    if (_handle == handle) {
+        _handle.reset();
+    }
+}
+
+Status HdfsFileReader::do_read_at_impl(const HdfsFileHandle& handle, size_t offset, Slice result,
+                                       size_t* bytes_read, const IOContext* /*io_ctx*/) {
+    if (offset > _file_size) {
         return Status::IOError("offset exceeds file size(offset: {}, file size: {}, path: {})",
-                               offset, _handle->file_size(), _path.native());
+                               offset, _file_size, _path.native());
     }
 
     size_t bytes_req = result.size;
     char* to = result.data;
-    bytes_req = std::min(bytes_req, (size_t)(_handle->file_size() - offset));
+    bytes_req = std::min(bytes_req, _file_size - offset);
     *bytes_read = 0;
     if (UNLIKELY(bytes_req == 0)) {
         return Status::OK();
@@ -128,8 +167,10 @@ Status HdfsFileReader::do_read_at_impl(size_t offset, Slice result, size_t* byte
         tSize loop_read;
         {
             SCOPED_BVAR_LATENCY(hdfs_bvar::hdfs_read_latency);
-            loop_read = hdfsPread(_handle->fs(), _handle->file(), offset + has_read, to + has_read,
-                                  to_read);
+            loop_read = SYNC_POINT_HOOK_RETURN_VALUE(
+                    hdfsPread(handle.fs(), handle.file(), offset + has_read, to + has_read,
+                              to_read),
+                    "HdfsFileReader::do_read_at_impl::hdfsPread");
         }
         {
             [[maybe_unused]] Status error_ret;
@@ -138,7 +179,8 @@ Status HdfsFileReader::do_read_at_impl(size_t offset, Slice result, size_t* byte
         if (loop_read < 0) {
             // invoker maybe just skip Status.NotFound and continue
             // so we need distinguish between it and other kinds of errors
-            std::string _err_msg = hdfs_error();
+            std::string _err_msg = SYNC_POINT_HOOK_RETURN_VALUE(
+                    hdfs_error(), "HdfsFileReader::do_read_at_impl::hdfs_error");
             if (_err_msg.find("No such file or directory") != std::string::npos) {
                 return Status::NotFound(_err_msg);
             }
