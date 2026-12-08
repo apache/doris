@@ -44,9 +44,15 @@ suite("test_deltalake_uc_write", "p0,external,deltalake,external_docker") {
     test {
         sql """create table failed_copy as select id, assert_true(id < 0, 'UC CTAS failure') as checked
                from managed_rows"""
-        exception "UC CTAS failure"
+        check { result, ex, startTime, endTime ->
+            assert ex != null
+            assert ex.toString().contains("UC CTAS failure")
+            assert ex.toString().contains(". CTAS cleanup:")
+            assert ex.toString().contains("was skipped because Unity Catalog")
+        }
     }
     order_qt_failed_copy "show tables like 'failed_copy'"
+    qt_failed_copy_rows "select count(*) from failed_copy"
 
     String externalPath = warehouse + "/" + UUID.randomUUID()
     sql """create table external_rows (id int) properties ('location'='${externalPath}')"""
@@ -56,6 +62,7 @@ suite("test_deltalake_uc_write", "p0,external,deltalake,external_docker") {
     order_qt_external_unregistered "show tables like 'external_rows'"
     sql "drop table copied_rows"
     sql "drop table managed_rows"
+    sql "drop table failed_copy"
     sql "drop database delta_uc_write.write_p0"
     order_qt_schema_removed "show databases from delta_uc_write like 'write_p0'"
 }

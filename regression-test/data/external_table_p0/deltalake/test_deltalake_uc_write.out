@@ -8,6 +8,10 @@
 3	c
 
 -- !failed_copy --
+failed_copy
+
+-- !failed_copy_rows --
+0
 
 -- !external_rows --
 7
