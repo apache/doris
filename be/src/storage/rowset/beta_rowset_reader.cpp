@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <roaring/roaring.hh>
 #include <set>
@@ -37,6 +38,7 @@
 #include "storage/changelog.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/iterator/vgeneric_iterators.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/olap_define.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
@@ -48,9 +50,70 @@
 #include "storage/segment/segment.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "util/debug_points.h"
 
 namespace doris {
 using namespace ErrorCode;
+
+namespace {
+
+struct EncodedBoundsRange {
+    std::optional<std::string> lower;
+    std::optional<std::string> upper;
+};
+
+std::vector<EncodedBoundsRange> encode_bounds_ranges(
+        const std::vector<StorageReadOptions::KeyRange>& ranges, const TabletSchema& schema) {
+    std::vector<EncodedBoundsRange> result;
+    const auto key_count = schema.num_key_columns();
+    for (const auto& range : ranges) {
+        // A partial logical endpoint does not have the full-key encoding stored in
+        // bounds. Leave that interval to the short-key/PK index instead of padding
+        // variable-length fields with bytes that need not bound the logical range.
+        if ((range.lower_key != nullptr && range.lower_key->field_count() != key_count) ||
+            (range.upper_key != nullptr && range.upper_key->field_count() != key_count)) {
+            return {};
+        }
+        bool equality = range.lower_key != nullptr && range.upper_key != nullptr &&
+                        range.include_lower && range.include_upper;
+        for (size_t cid = 0; equality && cid < key_count; ++cid) {
+            const auto column = cast_set<uint32_t>(cid);
+            equality = range.lower_key->field(column) == range.upper_key->field(column);
+        }
+        // Encoded equality can prove absence even for (VARCHAR, INT). A logical
+        // range cannot: ("a", 0) and ("a\x01z", 0) have reversed byte order.
+        if (!equality && !RowKeyEncoder::full_key_is_order_preserving(schema)) {
+            return {};
+        }
+        EncodedBoundsRange encoded;
+        if (range.lower_key != nullptr) {
+            encoded.lower.emplace();
+            range.lower_key->encode_key<true>(&*encoded.lower, key_count);
+        }
+        if (range.upper_key != nullptr) {
+            encoded.upper.emplace();
+            range.upper_key->encode_key<true>(&*encoded.upper, key_count);
+        }
+        result.push_back(std::move(encoded));
+    }
+    return result;
+}
+
+bool bounds_exclude_ranges(const KeyBoundsPB& bounds, bool truncated,
+                           const std::vector<EncodedBoundsRange>& ranges) {
+    // Ranges form a union. One interval that may intersect is sufficient to keep
+    // the segment. Treat exclusive endpoints as inclusive supersets here.
+    return std::all_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+        return (range.lower.has_value() &&
+                Slice::lhs_is_strictly_less_than_rhs(Slice(bounds.max_key()), truncated,
+                                                     Slice(*range.lower), false)) ||
+               (range.upper.has_value() &&
+                Slice::lhs_is_strictly_less_than_rhs(Slice(*range.upper), false,
+                                                     Slice(bounds.min_key()), truncated));
+    });
+}
+
+} // namespace
 
 BetaRowsetReader::BetaRowsetReader(BetaRowsetSharedPtr rowset)
         : _read_context(nullptr),
@@ -70,6 +133,26 @@ void BetaRowsetReader::reset_read_options() {
 
 RowsetReaderSharedPtr BetaRowsetReader::clone() {
     return RowsetReaderSharedPtr(new BetaRowsetReader(_rowset));
+}
+
+bool BetaRowsetReader::is_merge_iterator() const {
+    if (!_read_context->need_ordered_result || _get_segment_num() <= 1) {
+        return false;
+    }
+    if (_rowset->rowset_meta()->is_segments_overlapping()) {
+        return true;
+    }
+    // MOW's segment ordering uses its existing overlap/cluster-key contract, not
+    // logical primary-key bounds. Keep that decision separate from PK pruning.
+    if (_read_context->enable_unique_key_merge_on_write) {
+        return false;
+    }
+    // An old ordered compactor may have linked byte-disjoint (VARCHAR, INT)
+    // segments in the wrong logical order and declared NONOVERLAPPING. A range
+    // rowset also bypasses is_segments_overlapping(), so it needs this check too.
+    const auto* schema = _read_context->key_bounds_schema;
+    return schema == nullptr || !RowKeyEncoder::full_key_is_order_preserving(*schema) ||
+           !_rowset->rowset_meta()->has_trusted_segments_key_bounds(*schema, false);
 }
 
 void BetaRowsetReader::update_profile(RuntimeProfile* profile) {
@@ -268,8 +351,45 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
                 rowset()->rowset_id(), segment_ids, segment_rows));
     }
 
+    std::vector<EncodedBoundsRange> bounds_ranges;
+    const auto& meta = *_rowset->rowset_meta();
+    const auto* bounds_schema = _read_context->key_bounds_schema;
+    // Provenance must match the query's layout. Testing that both layouts preserve
+    // order does not detect a historical (INT) bound used to read (INT, INT DEFAULT 0).
+    if (_read_context->reader_type == ReaderType::READER_QUERY && bounds_schema != nullptr &&
+        !_read_options.key_ranges.empty() &&
+        meta.has_trusted_segments_key_bounds(*bounds_schema,
+                                             _read_context->enable_unique_key_merge_on_write)) {
+        bounds_ranges = encode_bounds_ranges(_read_options.key_ranges, *bounds_schema);
+    }
+    const bool truncated = meta.is_segments_key_bounds_truncated();
+    if (!bounds_ranges.empty() && meta.is_segments_key_bounds_aggregated()) {
+        // An aggregate is a rowset-wide proof, never the bound of segment 0.
+        if (bounds_exclude_ranges(meta.get_segments_key_bounds().Get(0), truncated,
+                                  bounds_ranges)) {
+            // Distinguish pre-open bounds pruning from later zonemap filtering in SQL tests.
+            DBUG_EXECUTE_IF("BetaRowsetReader::key_bounds_pruned", {
+                return Status::InternalError("segment key bounds pruning reached");
+            });
+            _stats->total_segment_number += seg_end - seg_start;
+            _stats->filtered_segment_number += seg_end - seg_start;
+            return Status::OK();
+        }
+        bounds_ranges.clear();
+    }
     for (int64_t i = seg_start; i < seg_end; i++) {
         const auto pos = cast_set<size_t>(i);
+        // Position, not physical segment id, indexes the bounds (including split
+        // scans and cloud segment-list rowsets with non-contiguous physical ids).
+        if (!bounds_ranges.empty() &&
+            bounds_exclude_ranges(meta.segment(pos).key_bounds(), truncated, bounds_ranges)) {
+            DBUG_EXECUTE_IF("BetaRowsetReader::key_bounds_pruned", {
+                return Status::InternalError("segment key bounds pruning reached");
+            });
+            ++_stats->total_segment_number;
+            ++_stats->filtered_segment_number;
+            continue;
+        }
         const auto seg = _rowset->segment(pos).ref();
         SCOPED_RAW_TIMER(&_stats->rowset_reader_create_iterators_timer_ns);
         std::unique_ptr<RowwiseIterator> iter;

@@ -441,6 +441,15 @@ bool BlockReader::_rowsets_not_mono_asc_disjoint(const ReaderParams& read_params
         if (rs_split.rs_reader->rowset()->num_rows() == 0) {
             continue;
         }
+        // Historical linked rowsets may advertise the new schema but retain old
+        // bounds, e.g. (10) after adding a default key to read (10, 0).
+        const auto& meta = *rs_split.rs_reader->rowset()->rowset_meta();
+        // Both modes store unsuffixed primary keys when there is no cluster key;
+        // the order-preserving check above has already ruled out cluster keys.
+        if (!meta.has_trusted_segments_key_bounds(*read_params.tablet_schema, false) &&
+            !meta.has_trusted_segments_key_bounds(*read_params.tablet_schema, true)) {
+            return true;
+        }
         // The read schema can differ from a historical rowset's physical key layout.
         if (!RowKeyEncoder::full_key_is_order_preserving(
                     *rs_split.rs_reader->rowset()->tablet_schema())) {

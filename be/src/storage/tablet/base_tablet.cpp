@@ -596,8 +596,13 @@ Status BaseTablet::lookup_row_key(const Slice& encoded_key, TabletSchema* latest
                     segments_key_bounds.size(), num_segments);
         }
         std::vector<uint32_t> picked_segments;
+        const bool trusted_bounds =
+                rs->rowset_meta()->has_trusted_segments_key_bounds(*schema, true);
         for (int j = num_segments - 1; j >= 0; j--) {
-            if (_key_is_not_in_segment(key_without_seq, segments_key_bounds[j],
+            // Old metadata may have been copied by linked schema change. An
+            // unverified bound cannot reject a PK probe; let the index answer it.
+            if (trusted_bounds &&
+                _key_is_not_in_segment(key_without_seq, segments_key_bounds[j],
                                        rs->rowset_meta()->is_segments_key_bounds_truncated())) {
                 continue;
             }

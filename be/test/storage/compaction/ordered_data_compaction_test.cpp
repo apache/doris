@@ -486,6 +486,14 @@ protected:
                                UniqueId(1, 2), TTabletType::TABLET_TYPE_DISK,
                                TCompressionType::LZ4F, 0, enable_unique_key_merge_on_write));
 
+        // Use the writer's actual key layout, including VARCHAR, nullability and
+        // defaults. The minimal Thrift columns above omit these facts.
+        TabletMetaPB meta_pb;
+        tablet_meta->to_meta_pb(&meta_pb, false);
+        meta_pb.clear_schema();
+        tablet_schema.to_schema_pb(meta_pb.mutable_schema());
+        tablet_meta = std::make_shared<TabletMeta>();
+        tablet_meta->init_from_pb(meta_pb);
         TabletSharedPtr tablet(new Tablet(*engine_ref, tablet_meta, _data_dir.get()));
         static_cast<void>(tablet->init());
         if (has_delete_handler) {
@@ -788,6 +796,9 @@ TEST_F(OrderedDataCompactionTest, test_version_col_materialized_range_rowsets_ca
     EXPECT_EQ(read_versions(first.get(), tablet_schema), (std::vector<int64_t> {1001, 1001}));
     EXPECT_EQ(read_versions(second.get(), tablet_schema), (std::vector<int64_t> {1003, 1003}));
 
+    ASSERT_TRUE(first->rowset_meta()->has_trusted_segments_key_bounds(*tablet_schema, false));
+    ASSERT_TRUE(
+            first->rowset_meta()->has_trusted_segments_key_bounds(*tablet->tablet_schema(), false));
     CumulativeCompaction compaction(*engine_ref, tablet);
     compaction._input_rowsets = {first, second};
     ASSERT_TRUE(compaction.handle_ordered_data_compaction());

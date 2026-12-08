@@ -40,6 +40,7 @@
 #include "json2pb/json_to_pb.h"
 #include "json2pb/pb_to_json.h"
 #include "runtime/exec_env.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/olap_common.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/base_tablet.h"
@@ -47,6 +48,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_cache.h"
 #include "util/lru_cache.h"
+#include "util/sha.h"
 
 namespace doris {
 
@@ -109,7 +111,9 @@ bool RowsetMeta::init_from_json(const std::string& json_rowset_meta) {
 bool RowsetMeta::json_rowset_meta(std::string* json_rowset_meta) {
     json2pb::Pb2JsonOptions json_options;
     json_options.pretty_json = true;
-    bool ret = json2pb::ProtoMessageToJson(_rowset_meta_pb, json_rowset_meta, json_options);
+    auto exported = _rowset_meta_pb;
+    _encode_legacy_key_bounds(&exported);
+    bool ret = json2pb::ProtoMessageToJson(exported, json_rowset_meta, json_options);
     return ret;
 }
 
@@ -240,6 +244,7 @@ void RowsetMeta::to_rowset_pb(RowsetMetaPB* rs_meta_pb, bool skip_schema) const 
         }
     }
     rs_meta_pb->set_has_variant_type_in_schema(has_variant_type_in_schema());
+    _encode_legacy_key_bounds(rs_meta_pb);
 }
 
 RowsetMetaPB RowsetMeta::get_rowset_pb(bool skip_schema) const {
@@ -317,6 +322,7 @@ bool RowsetMeta::_serialize_to_pb(std::string* value) {
                     rowset_meta_pb.inverted_index_storage_format());
         }
     }
+    _encode_legacy_key_bounds(&rowset_meta_pb);
     return rowset_meta_pb.SerializeToString(value);
 }
 
@@ -327,6 +333,7 @@ void RowsetMeta::_init() {
         _rowset_id.init(_rowset_meta_pb.rowset_id_v2());
     }
     _validate_segment_ids();
+    _verify_key_bounds_fingerprint();
     update_metadata_size();
 }
 
@@ -387,7 +394,125 @@ int64_t RowsetMeta::segment_file_size_by_pos(size_t pos) const {
                    : -1;
 }
 
+namespace {
+
+std::string key_bounds_digest(const RowsetMetaPB& meta) {
+    RowsetMetaPB input;
+    input.set_rowset_id(meta.rowset_id());
+    input.set_rowset_id_v2(meta.rowset_id_v2());
+    input.set_num_segments(meta.num_segments());
+    input.set_segments_overlap_pb(meta.segments_overlap_pb());
+    input.mutable_segment_ids()->CopyFrom(meta.segment_ids());
+    input.mutable_segments_key_bounds()->CopyFrom(meta.segments_key_bounds());
+    input.set_segments_key_bounds_aggregated(meta.segments_key_bounds_aggregated());
+    input.set_segments_key_bounds_truncated(meta.segments_key_bounds_truncated());
+    if (meta.has_reader_key_bounds()) {
+        input.mutable_reader_key_bounds()->CopyFrom(meta.reader_key_bounds());
+    }
+    const auto material = input.SerializeAsString();
+    SHA256Digest digest;
+    digest.reset(material.data(), material.size());
+    return std::string(digest.digest());
+}
+
+std::string key_layout_digest(const TabletSchema& schema, bool mow) {
+    // Value-only ALTER may inherit bounds, but defaults belong to the key layout:
+    // a missing physical key column is read using its default.
+    TabletSchemaPB keys;
+    keys.set_keys_type(schema.keys_type());
+    keys.set_sort_type(schema.sort_type());
+    for (size_t cid = 0; cid < schema.num_key_columns(); ++cid) {
+        schema.column(cid).to_schema_pb(keys.add_column());
+    }
+    for (auto uid : schema.cluster_key_uids()) {
+        keys.add_cluster_key_uids(uid);
+    }
+    auto material = keys.SerializeAsString();
+    material.push_back(mow ? '\1' : '\0');
+    SHA256Digest digest;
+    digest.reset(material.data(), material.size());
+    return std::string(digest.digest());
+}
+
+} // namespace
+
+void RowsetMeta::mark_segments_key_bounds_trusted(const TabletSchema& schema, bool mow) {
+    // An empty envelope is an in-memory marker. Export supplies the precise
+    // payload and replaces legacy bounds with unbounded truncated prefixes.
+    _rowset_meta_pb.clear_reader_key_bounds();
+    if (!mow && !RowKeyEncoder::full_key_is_order_preserving(schema)) {
+        _rowset_meta_pb.mutable_reader_key_bounds();
+    }
+    _verified_key_bounds_fingerprint =
+            "1:" + key_bounds_digest(_rowset_meta_pb) + ":" + key_layout_digest(schema, mow);
+    _rowset_meta_pb.set_segments_key_bounds_fingerprint(_verified_key_bounds_fingerprint);
+}
+
+void RowsetMeta::_verify_key_bounds_fingerprint() {
+    _verified_key_bounds_fingerprint.clear();
+    const auto& fingerprint = _rowset_meta_pb.segments_key_bounds_fingerprint();
+    // Version 1 contains two 64-character SHA256 digests. Check the metadata
+    // binding once on load, not once per row in MOW's primary-key lookup loop.
+    if (fingerprint.size() == 131 && fingerprint.compare(0, 2, "1:") == 0 &&
+        fingerprint[66] == ':' &&
+        fingerprint.compare(2, 64, key_bounds_digest(_rowset_meta_pb)) == 0) {
+        auto layout = fingerprint.substr(67);
+        if (_rowset_meta_pb.has_reader_key_bounds()) {
+            const auto& precise = _rowset_meta_pb.reader_key_bounds();
+            _rowset_meta_pb.mutable_segments_key_bounds()->CopyFrom(precise.bounds());
+            _rowset_meta_pb.set_segments_key_bounds_truncated(precise.truncated());
+            _rowset_meta_pb.set_segments_key_bounds_aggregated(precise.aggregated());
+            // Retain only the export marker in memory; bind the restored view.
+            _rowset_meta_pb.mutable_reader_key_bounds()->Clear();
+            _rowset_meta_pb.set_segments_key_bounds_fingerprint(
+                    "1:" + key_bounds_digest(_rowset_meta_pb) + ":" + layout);
+        }
+        _verified_key_bounds_fingerprint = _rowset_meta_pb.segments_key_bounds_fingerprint();
+    }
+}
+
+void RowsetMeta::_encode_legacy_key_bounds(RowsetMetaPB* output) const {
+    if (!output->has_reader_key_bounds() || output->reader_key_bounds().bounds_size() != 0) {
+        // An unverified on-disk payload stays opaque. Never restore or re-sign it.
+        return;
+    }
+    auto* precise = output->mutable_reader_key_bounds();
+    precise->mutable_bounds()->CopyFrom(output->segments_key_bounds());
+    precise->set_truncated(output->segments_key_bounds_truncated());
+    precise->set_aggregated(output->segments_key_bounds_aggregated());
+    for (auto& bound : *output->mutable_segments_key_bounds()) {
+        bound.set_min_key("");
+        bound.set_max_key("");
+    }
+    output->set_segments_key_bounds_truncated(true);
+    if (!_verified_key_bounds_fingerprint.empty() &&
+        output->segments_key_bounds_fingerprint() == _verified_key_bounds_fingerprint) {
+        output->set_segments_key_bounds_fingerprint("1:" + key_bounds_digest(*output) + ":" +
+                                                    _verified_key_bounds_fingerprint.substr(67));
+    } else {
+        output->clear_segments_key_bounds_fingerprint();
+    }
+}
+
+bool RowsetMeta::has_trusted_segments_key_bounds(const TabletSchema& schema, bool mow) const {
+    const auto& fingerprint = _rowset_meta_pb.segments_key_bounds_fingerprint();
+    // Older readers may forward the unknown field while changing id, layout or
+    // bounds. Such bindings fail verification on load. Setters also invalidate
+    // the cache before changing any bound, position, representation flag or id.
+    if (_verified_key_bounds_fingerprint.empty() ||
+        fingerprint != _verified_key_bounds_fingerprint) {
+        return false;
+    }
+    const auto expected = is_segments_key_bounds_aggregated() ? 1 : num_segments();
+    if (_rowset_meta_pb.segments_key_bounds_size() != expected ||
+        (has_segment_ids() && segment_ids().size() != num_segments())) {
+        return false;
+    }
+    return fingerprint.compare(67, 64, key_layout_digest(schema, mow)) == 0;
+}
+
 void RowsetMeta::copy_segments_key_bounds_from(const RowsetMeta& source) {
+    _verified_key_bounds_fingerprint.clear();
     const auto& pb = source._rowset_meta_pb;
     _rowset_meta_pb.mutable_segments_key_bounds()->CopyFrom(pb.segments_key_bounds());
     // Older metadata may omit these flags; retain presence as well as their values.
@@ -405,6 +530,7 @@ void RowsetMeta::copy_segments_key_bounds_from(const RowsetMeta& source) {
 
 void RowsetMeta::set_segments_key_bounds(const std::vector<KeyBoundsPB>& segments_key_bounds,
                                          bool aggregate_into_single) {
+    _verified_key_bounds_fingerprint.clear();
     _rowset_meta_pb.clear_segments_key_bounds();
     bool did_aggregate = aggregate_into_single && !segments_key_bounds.empty();
     if (did_aggregate) {
@@ -414,8 +540,18 @@ void RowsetMeta::set_segments_key_bounds(const std::vector<KeyBoundsPB>& segment
             if (key_bounds.min_key() < *overall_min) {
                 overall_min = &key_bounds.min_key();
             }
-            if (key_bounds.max_key() > *overall_max) {
-                overall_max = &key_bounds.max_key();
+            const auto& candidate = key_bounds.max_key();
+            bool larger = candidate > *overall_max;
+            // A truncated "ab" may stand for "abz", so it must not lose to
+            // "abc" when aggregating sources with different truncation lengths.
+            // On a shared prefix the shorter, wider upper bound covers both.
+            if (is_segments_key_bounds_truncated()) {
+                const auto common_size = std::min(candidate.size(), overall_max->size());
+                const int cmp = candidate.compare(0, common_size, *overall_max, 0, common_size);
+                larger = cmp > 0 || (cmp == 0 && candidate.size() < overall_max->size());
+            }
+            if (larger) {
+                overall_max = &candidate;
             }
         }
         KeyBoundsPB* aggregated = _rowset_meta_pb.add_segments_key_bounds();
@@ -515,7 +651,8 @@ void RowsetMeta::merge_rowset_meta(const RowsetMeta& other) {
 }
 
 int64_t RowsetMeta::get_metadata_size() const {
-    return sizeof(RowsetMeta) + _rowset_meta_pb.ByteSizeLong();
+    return sizeof(RowsetMeta) + _rowset_meta_pb.ByteSizeLong() +
+           _verified_key_bounds_fingerprint.size();
 }
 
 InvertedIndexFileInfo RowsetMeta::inverted_index_file_info_by_pos(size_t pos) const {

@@ -71,15 +71,22 @@ using namespace ErrorCode;
 
 namespace {
 
-bool is_segment_overlapping(const std::vector<KeyBoundsPB>& segments_encoded_key_bounds) {
+bool is_segment_overlapping(const std::vector<KeyBoundsPB>& segments_encoded_key_bounds,
+                            bool truncated) {
     std::string_view last;
+    bool has_previous = false;
     for (auto&& segment_encode_key : segments_encoded_key_bounds) {
         auto&& cur_min = segment_encode_key.min_key();
         auto&& cur_max = segment_encode_key.max_key();
-        if (cur_min <= last) {
+        // A truncated previous max such as "ab" may exceed the next min "abc".
+        // Only a strict, truncation-aware separation can justify segment union.
+        if (has_previous &&
+            !Slice::lhs_is_strictly_less_than_rhs(Slice(last.data(), last.size()), truncated,
+                                                  Slice(cur_min), truncated)) {
             return true;
         }
         last = cur_max;
+        has_previous = true;
     }
     return false;
 }
@@ -873,6 +880,12 @@ Status BaseBetaRowsetWriter::_add_rowset(RowsetSharedPtr rowset,
     RETURN_IF_ERROR(rowset->link_files_to(_context.tablet_path, _context.rowset_id));
     _num_rows_written += rowset->num_rows();
     const auto& rowset_meta = rowset->rowset_meta();
+    // A copy cannot upgrade historical/unknown bounds. This is an AND across all
+    // linked inputs, including value-only and consecutive linked schema changes.
+    _all_added_key_bounds_trusted &=
+            recomputed_key_bounds != nullptr ||
+            rowset_meta->has_trusted_segments_key_bounds(*_rowset_meta->tablet_schema(),
+                                                         _context.enable_unique_key_merge_on_write);
     auto index_size = rowset_meta->index_disk_size();
     auto total_size = rowset_meta->total_disk_size();
     auto data_size = rowset_meta->data_disk_size();
@@ -903,7 +916,9 @@ Status BaseBetaRowsetWriter::_add_rowset(RowsetSharedPtr rowset,
         _segments_key_bounds_truncated = false;
     } else {
         RETURN_IF_ERROR(rowset->get_segments_key_bounds(&_segments_encoded_key_bounds));
-        _segments_key_bounds_truncated = rowset->rowset_meta()->is_segments_key_bounds_truncated();
+        // Any truncated input makes the combined representation truncated.
+        _segments_key_bounds_truncated = _segments_key_bounds_truncated.value_or(false) ||
+                                         rowset->rowset_meta()->is_segments_key_bounds_truncated();
     }
     rowset->get_num_segment_rows(&_segment_num_rows);
 
@@ -986,6 +1001,12 @@ RowsetSharedPtr BaseBetaRowsetWriter::manual_build(const RowsetMetaSharedPtr& sp
     }
 
     build_rowset_meta_with_spec_field(*_rowset_meta, *spec_rowset_meta);
+    // manual_build links existing files rather than generating bounds from rows.
+    if (spec_rowset_meta->has_trusted_segments_key_bounds(
+                *_rowset_meta->tablet_schema(), _context.enable_unique_key_merge_on_write)) {
+        _rowset_meta->mark_segments_key_bounds_trusted(*_rowset_meta->tablet_schema(),
+                                                       _context.enable_unique_key_merge_on_write);
+    }
     RowsetSharedPtr rowset;
     auto status = RowsetFactory::create_rowset(_context.tablet_schema, _context.tablet_path,
                                                _rowset_meta, &rowset);
@@ -1151,15 +1172,24 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
         // Do not upgrade UNKNOWN/OVERLAPPING based on the new key bounds.
         if (_linked_key_bounds_recomputed &&
             _linked_source_meta->segments_overlap() == NONOVERLAPPING &&
-            is_segment_overlapping(segments_encoded_key_bounds)) {
+            is_segment_overlapping(segments_encoded_key_bounds,
+                                   segments_key_bounds_truncated.value_or(false))) {
             rowset_meta->set_segments_overlap(OVERLAPPING);
         }
+    } else if (!_context.enable_unique_key_merge_on_write &&
+               !RowKeyEncoder::full_key_is_order_preserving(*_rowset_meta->tablet_schema()) &&
+               _context.write_type != DataWriteType::TYPE_COMPACTION) {
+        // Independently flushed segments are only byte-disjoint, not necessarily
+        // logically ordered. Legacy singleton readers must merge them as well.
+        rowset_meta->set_segments_overlap(OVERLAPPING);
     } else if (!segments_encoded_key_bounds.empty() &&
-               !is_segment_overlapping(segments_encoded_key_bounds) &&
+               !is_segment_overlapping(segments_encoded_key_bounds,
+                                       segments_key_bounds_truncated.value_or(false)) &&
                _context.tablet_schema->cluster_key_uids().empty()) {
         rowset_meta->set_segments_overlap(NONOVERLAPPING);
     } else if (!segments_encoded_key_bounds.empty() &&
-               is_segment_overlapping(segments_encoded_key_bounds) &&
+               is_segment_overlapping(segments_encoded_key_bounds,
+                                      segments_key_bounds_truncated.value_or(false)) &&
                _rowset_meta->is_changelog()) {
         // A changelog horizontal merge output can hold the same user key in more than
         // one output segment (a forced segment boundary splits a key range), so the
@@ -1217,6 +1247,15 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     // TODO write zonemap to meta
     rowset_meta->set_empty((num_rows_written + _num_rows_written) == 0);
     rowset_meta->set_creation_time(time(nullptr));
+    // Normal writers generated the bounds from rows. Linked writers may only
+    // inherit a proof if every copied input was already verified for this layout.
+    if (_all_added_key_bounds_trusted) {
+        // VARIANT linking replaces _context.tablet_schema with the physical source
+        // to retain its subcolumns. Bounds describe the logical target captured by
+        // init(), not that older physical layout (e.g. one INT versus two INT keys).
+        rowset_meta->mark_segments_key_bounds_trusted(*_rowset_meta->tablet_schema(),
+                                                      _context.enable_unique_key_merge_on_write);
+    }
     return Status::OK();
 }
 

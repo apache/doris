@@ -143,6 +143,14 @@ public:
                 TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F, 0,
                 enable_unique_key_merge_on_write)};
 
+        // Match the rowset writer's complete key layout rather than the minimal
+        // Thrift columns above, which describe even the VARCHAR key as INT.
+        TabletMetaPB meta_pb;
+        tablet_meta->to_meta_pb(&meta_pb, false);
+        meta_pb.clear_schema();
+        tablet_schema.to_schema_pb(meta_pb.mutable_schema());
+        tablet_meta = std::make_shared<TabletMeta>();
+        tablet_meta->init_from_pb(meta_pb);
         TabletSharedPtr tablet {std::make_shared<Tablet>(*engine_ref, tablet_meta, data_dir.get())};
         EXPECT_TRUE(tablet->init().ok());
         return tablet;

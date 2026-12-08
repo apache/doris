@@ -102,6 +102,7 @@ public:
     RowsetId rowset_id() const { return _rowset_id; }
 
     void set_rowset_id(const RowsetId& rowset_id) {
+        _verified_key_bounds_fingerprint.clear();
         // rowset id is a required field, just set it to 0
         _rowset_meta_pb.set_rowset_id(0);
         _rowset_id = rowset_id;
@@ -309,7 +310,10 @@ public:
         return _rowset_meta_pb.num_segments();
     }
 
-    void set_num_segments(int64_t num_segments) { _rowset_meta_pb.set_num_segments(num_segments); }
+    void set_num_segments(int64_t num_segments) {
+        _verified_key_bounds_fingerprint.clear();
+        _rowset_meta_pb.set_num_segments(num_segments);
+    }
 
     bool has_segment_ids() const { return _rowset_meta_pb.segment_ids_size() > 0; }
 
@@ -357,6 +361,7 @@ public:
     SegmentsOverlapPB segments_overlap() const { return _rowset_meta_pb.segments_overlap_pb(); }
 
     void set_segments_overlap(SegmentsOverlapPB segments_overlap) {
+        _verified_key_bounds_fingerprint.clear();
         _rowset_meta_pb.set_segments_overlap_pb(segments_overlap);
     }
 
@@ -432,12 +437,17 @@ public:
     // Preserve an existing representation without reapplying today's aggregation/truncation.
     void copy_segments_key_bounds_from(const RowsetMeta& source);
 
+    // Call only for bounds generated from rows, or inherited from verified inputs.
+    void mark_segments_key_bounds_trusted(const TabletSchema& schema, bool mow);
+    bool has_trusted_segments_key_bounds(const TabletSchema& schema, bool mow) const;
+
     bool is_segments_key_bounds_truncated() const {
         return _rowset_meta_pb.has_segments_key_bounds_truncated() &&
                _rowset_meta_pb.segments_key_bounds_truncated();
     }
 
     void set_segments_key_bounds_truncated(bool truncated) {
+        _verified_key_bounds_fingerprint.clear();
         _rowset_meta_pb.set_segments_key_bounds_truncated(truncated);
     }
 
@@ -449,6 +459,7 @@ public:
     }
 
     void set_segments_key_bounds_aggregated(bool aggregated) {
+        _verified_key_bounds_fingerprint.clear();
         _rowset_meta_pb.set_segments_key_bounds_aggregated(aggregated);
     }
 
@@ -475,6 +486,7 @@ public:
                                  bool aggregate_into_single = false);
 
     void add_segment_key_bounds(KeyBoundsPB segments_key_bounds) {
+        _verified_key_bounds_fingerprint.clear();
         *_rowset_meta_pb.add_segments_key_bounds() = std::move(segments_key_bounds);
         set_segments_overlap(OVERLAPPING);
     }
@@ -596,6 +608,9 @@ private:
 
     void _init();
 
+    void _verify_key_bounds_fingerprint();
+    void _encode_legacy_key_bounds(RowsetMetaPB* output) const;
+
     void _validate_segment_ids() const;
 
     friend bool operator==(const RowsetMeta& a, const RowsetMeta& b);
@@ -604,6 +619,9 @@ private:
 
 private:
     RowsetMetaPB _rowset_meta_pb;
+    // Populated on load/generation and invalidated by bounds/identity setters.
+    // Immutable together with the rowset metadata while readers hold it.
+    std::string _verified_key_bounds_fingerprint;
     TabletSchemaSPtr _schema;
     Cache::Handle* _handle = nullptr;
     RowsetId _rowset_id;

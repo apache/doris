@@ -61,6 +61,8 @@ struct RowsetReaderContext {
     // limit of rows for read_orderby_key
     size_t read_orderby_key_limit = 0;
     ReadSchemaSPtr read_schema = nullptr;
+    // Logical key layout of this read, not a historical rowset's physical schema.
+    const TabletSchema* key_bounds_schema = nullptr;
     TPushAggOp::type push_down_agg_type_opt = TPushAggOp::NONE;
     // column name -> column predicate
     // adding column_name for predicate to make use of column selectivity

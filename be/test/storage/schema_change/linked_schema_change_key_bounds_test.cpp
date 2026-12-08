@@ -16,6 +16,8 @@
 // under the License.
 
 #include <gen_cpp/olap_file.pb.h>
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/dynamic_message.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -23,10 +25,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "cloud/pb_convert.h"
 #include "common/config.h"
 #include "common/consts.h"
 #include "core/block/block.h"
@@ -43,10 +47,12 @@
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/rowset/beta_rowset.h"
+#include "storage/rowset/beta_rowset_reader.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_reader.h"
+#include "storage/rowset/rowset_reader_context.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/schema_change/schema_change.h"
@@ -337,6 +343,120 @@ protected:
         ASSERT_NO_FATAL_FAILURE(write_rows(target, expected_rows, &reference));
         ASSERT_NO_FATAL_FAILURE(compare_bounds(*reference->rowset_meta(), *output->rowset_meta()));
         ASSERT_NO_FATAL_FAILURE(check_oracle(output, target));
+    }
+
+    struct QueryBoundsRange {
+        std::vector<Field> lower;
+        std::vector<Field> upper;
+    };
+
+    std::vector<Field> int_fields(std::initializer_list<int32_t> values) {
+        std::vector<Field> result;
+        for (auto value : values) {
+            result.push_back(Field::create_field<TYPE_INT>(value));
+        }
+        return result;
+    }
+
+    TabletSchemaSPtr one_short_key(const TabletSchemaSPtr& source) {
+        TabletSchemaPB pb;
+        source->to_schema_pb(&pb);
+        pb.set_num_short_key_columns(1);
+        return from_pb(pb);
+    }
+
+    void scan_bounds(const RowsetSharedPtr& rowset, const TabletSchemaSPtr& target,
+                     const std::vector<QueryBoundsRange>& ranges, size_t iterator_count,
+                     int64_t filtered_count, Rows* rows = nullptr,
+                     std::pair<int64_t, int64_t> offsets = {0, 0}, bool mow = false) {
+        std::vector<std::optional<RowCursor>> lower;
+        std::vector<std::optional<RowCursor>> upper;
+        std::vector<bool> included(ranges.size(), true);
+        for (const auto& range : ranges) {
+            lower.emplace_back();
+            upper.emplace_back();
+            if (!range.lower.empty()) {
+                lower.back().emplace();
+                ASSERT_TRUE(lower.back()->init_scan_key(target, range.lower).ok());
+            }
+            if (!range.upper.empty()) {
+                upper.back().emplace();
+                ASSERT_TRUE(upper.back()->init_scan_key(target, range.upper).ok());
+            }
+        }
+        RowsetReaderContext ctx;
+        ctx.reader_type = ReaderType::READER_QUERY;
+        ctx.version = rowset->version();
+        ctx.key_bounds_schema = target.get();
+        ctx.read_schema = std::make_shared<ReadSchema>(target->columns());
+        ASSERT_TRUE(ctx.read_schema->init_from_tablet_schema(*target, false).ok());
+        ctx.enable_unique_key_merge_on_write = mow;
+        ctx.lower_bound_keys = &lower;
+        ctx.upper_bound_keys = &upper;
+        ctx.is_lower_keys_included = &included;
+        ctx.is_upper_keys_included = &included;
+        OlapReaderStatistics stats;
+        ctx.stats = &stats;
+        RowSetSplits split;
+        split.segment_offsets = offsets;
+        BetaRowsetReader reader(std::static_pointer_cast<BetaRowset>(rowset));
+        ASSERT_TRUE(reader.init(&ctx, split).ok());
+        std::vector<RowwiseIteratorUPtr> iters;
+        ASSERT_TRUE(reader.get_segment_iterators(&ctx, &iters, false).ok());
+        // These counts are checked BEFORE lazy iterators load segments/zone maps.
+        // A fallback that scans everything cannot satisfy this assertion.
+        ASSERT_EQ(iterator_count, iters.size());
+        ASSERT_EQ(filtered_count, stats.filtered_segment_number);
+        ASSERT_EQ(filtered_count, stats.total_segment_number);
+        if (rows == nullptr) {
+            return;
+        }
+        for (auto& iter : iters) {
+            auto block = ctx.read_schema->create_read_block();
+            while (true) {
+                block.clear_column_data();
+                const auto status = iter->next_batch(&block);
+                ASSERT_TRUE(status.ok() || status.is<ErrorCode::END_OF_FILE>()) << status;
+                for (size_t rid = 0; rid < block.rows(); ++rid) {
+                    std::vector<int32_t> row;
+                    for (size_t cid = 0; cid < target->num_columns(); ++cid) {
+                        row.push_back(
+                                cast_set<int32_t>(block.get_by_position(cid).column->get_int(rid)));
+                    }
+                    rows->push_back(std::move(row));
+                }
+                if (status.is<ErrorCode::END_OF_FILE>()) {
+                    break;
+                }
+            }
+        }
+    }
+
+    template <typename ConsumeRow>
+    void read_ordered(const RowsetSharedPtr& rowset, const TabletSchemaSPtr& target,
+                      ConsumeRow consume_row) {
+        RowsetReaderContext ctx;
+        ctx.reader_type = ReaderType::READER_QUERY;
+        ctx.version = rowset->version();
+        ctx.key_bounds_schema = target.get();
+        ctx.is_unique = target->keys_type() == UNIQUE_KEYS;
+        ctx.read_schema = std::make_shared<ReadSchema>(target->columns());
+        ASSERT_TRUE(ctx.read_schema->init_from_tablet_schema(*target, false).ok());
+        BetaRowsetReader reader(std::static_pointer_cast<BetaRowset>(rowset));
+        ASSERT_TRUE(reader.init(&ctx, RowSetSplits {}).ok());
+        EXPECT_TRUE(reader.is_merge_iterator());
+        auto block = ctx.read_schema->create_read_block();
+        while (true) {
+            block.clear_column_data();
+            const auto status = reader.next_batch(&block);
+            ASSERT_TRUE(status.ok() || status.is<ErrorCode::END_OF_FILE>()) << status;
+            for (size_t rid = 0; rid < block.rows(); ++rid) {
+                consume_row(block, rid);
+            }
+            if (status.is<ErrorCode::END_OF_FILE>()) {
+                break;
+            }
+        }
     }
 
     test::ScopedTempDirectory _directory {"linked_schema_change_key_bounds"};
@@ -673,6 +793,530 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, RepeatedLinkedChanges) {
     ASSERT_NO_FATAL_FAILURE(
             write_rows(second, {{{-1, 2, 3, 0, 9, 100}}, {{2, 2, 3, 0, 9, 200}}}, &reference));
     ASSERT_NO_FATAL_FAILURE(compare_bounds(*reference->rowset_meta(), *next->rowset_meta()));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, HistoricalIntPrefixAndTrustedQueryPruning) {
+    auto base = one_short_key(schema({1}));
+    auto target = one_short_key(schema({1, 5}));
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{10}}}, &source));
+    // Simulate the historical linked writer: copy old bounds and link actual files,
+    // without the current LinkedSchemaChange::process recomputation.
+    auto writer = RowsetFactory::create_rowset_writer(_engine, context(target), false);
+    ASSERT_TRUE(writer.has_value()) << writer.error();
+    ASSERT_TRUE(writer.value()->add_rowset(source).ok());
+    RowsetSharedPtr historical;
+    ASSERT_TRUE(writer.value()->build(historical).ok());
+    ASSERT_FALSE(historical->rowset_meta()->has_trusted_segments_key_bounds(*target, false));
+    ASSERT_TRUE(RowKeyEncoder::full_key_is_order_preserving(*base));
+    ASSERT_TRUE(RowKeyEncoder::full_key_is_order_preserving(*target));
+    const auto fields = int_fields({10, 0});
+    RowCursor point;
+    ASSERT_TRUE(point.init_scan_key(target, fields).ok());
+    std::string encoded;
+    point.encode_key<true>(&encoded, 2);
+    const auto& old_max = historical->rowset_meta()->get_segments_key_bounds().Get(0).max_key();
+    ASSERT_LT(old_max.size(), encoded.size());
+    ASSERT_EQ(encoded.substr(0, old_max.size()), old_max);
+    ASSERT_LT(old_max, encoded); // The old max would incorrectly exclude the row.
+    Rows result;
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(historical, target, {{fields, fields}}, 1, 0, &result));
+    ASSERT_EQ((Rows {{10, 0}}), result);
+
+    RowsetSharedPtr trusted;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{20, 0}}}, &trusted));
+    ASSERT_TRUE(trusted->rowset_meta()->has_trusted_segments_key_bounds(*target, false));
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(trusted, target, {{fields, fields}}, 0, 1));
+
+    // Value-only linking must not turn unknown history into a trusted proof.
+    auto with_value = one_short_key(schema({1, 5}, true));
+    RowsetSharedPtr value_linked;
+    ASSERT_NO_FATAL_FAILURE(link(historical, target, with_value, &value_linked));
+    EXPECT_FALSE(value_linked->rowset_meta()->has_trusted_segments_key_bounds(*with_value, false));
+    // A real key-layout rebuild reads the rows and restores trustworthy bounds.
+    auto third = one_short_key(schema({1, 5, 6}));
+    RowsetSharedPtr rebuilt;
+    ASSERT_NO_FATAL_FAILURE(link(historical, target, third, &rebuilt));
+    EXPECT_TRUE(rebuilt->rowset_meta()->has_trusted_segments_key_bounds(*third, false));
+    const auto next_fields = int_fields({10, 0, 9});
+    Rows rebuilt_rows;
+    ASSERT_NO_FATAL_FAILURE(
+            scan_bounds(rebuilt, third, {{next_fields, next_fields}}, 1, 0, &rebuilt_rows));
+    EXPECT_EQ((Rows {{10, 0, 9}}), rebuilt_rows);
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, QueryRangeUnionTruncationAndAggregation) {
+    auto target = one_short_key(schema({1, 5}));
+    RowsetSharedPtr rowset;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}, {{20, 0}}, {{30, 0}}}, &rowset));
+    const auto ten = int_fields({10, 0});
+    const auto thirty = int_fields({30, 0});
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(rowset, target, {{ten, ten}}, 1, 2));
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(rowset, target, {{ten, ten}, {thirty, thirty}}, 2, 1));
+    ASSERT_NO_FATAL_FAILURE(
+            scan_bounds(rowset, target, {{int_fields({11, 0}), int_fields({29, 0})}}, 1, 2));
+    ASSERT_NO_FATAL_FAILURE(
+            scan_bounds(rowset, target, {{int_fields({10}), int_fields({10})}}, 3, 0));
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(rowset, target, {{{}, int_fields({9, 0})}}, 0, 3));
+    // Split offsets address metadata positions, not segment ids.
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(rowset, target, {{ten, ten}}, 0, 2, nullptr, {1, 3}));
+
+    test::set_config(config::segments_key_bounds_truncation_threshold, 5);
+    RowsetSharedPtr truncated;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}, {{20, 0}}}, &truncated));
+    ASSERT_TRUE(truncated->is_segments_key_bounds_truncated());
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(truncated, target, {{ten, ten}}, 1, 1));
+    test::set_config(config::segments_key_bounds_truncation_threshold, 1);
+    RowsetSharedPtr uncertain;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}, {{20, 0}}}, &uncertain));
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(uncertain, target, {{ten, ten}}, 2, 0));
+
+    test::set_config(config::segments_key_bounds_truncation_threshold, -1);
+    test::set_config(config::enable_aggregate_non_mow_key_bounds, true);
+    RowsetSharedPtr aggregated;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}, {{20, 0}}, {{30, 0}}}, &aggregated));
+    ASSERT_TRUE(aggregated->rowset_meta()->is_segments_key_bounds_aggregated());
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(aggregated, target, {{ten, ten}}, 3, 0));
+    const auto absent = int_fields({100, 0});
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(aggregated, target, {{absent, absent}}, 0, 3));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, VarcharIntEqualityButNotLogicalRange) {
+    TabletSchemaPB pb;
+    one_short_key(schema({1, 5}))->to_schema_pb(&pb);
+    pb.mutable_column(0)->set_type("VARCHAR");
+    pb.mutable_column(0)->set_length(32);
+    auto target = from_pb(pb);
+    std::vector<Block> blocks;
+    for (const std::string& key : {std::string("a"), std::string("a\x01z"), std::string("z")}) {
+        auto block = target->create_storage_block();
+        {
+            auto guard = block.mutate_columns_scoped();
+            guard.mutable_columns()[0]->insert_data(key.data(), key.size());
+            guard.mutable_columns()[1]->insert(Field::create_field<TYPE_INT>(0));
+        }
+        blocks.push_back(std::move(block));
+    }
+    RowsetSharedPtr rowset;
+    ASSERT_NO_FATAL_FAILURE(write_blocks(target, std::move(blocks), &rowset));
+    const std::vector<Field> a {Field::create_field<TYPE_STRING>(std::string("a")),
+                                Field::create_field<TYPE_INT>(0)};
+    const std::vector<Field> az {Field::create_field<TYPE_STRING>(std::string("a\x01z")),
+                                 Field::create_field<TYPE_INT>(0)};
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(rowset, target, {{a, a}}, 1, 2));
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(rowset, target, {{a, az}}, 3, 0));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, LegacyEnvelopePreservesPreciseBoundsAcrossPersistence) {
+    const auto target = varchar_unique_schema(true);
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_blocks(
+            target, {varchar_block(target, "a", 2), varchar_block(target, "z", 3)}, &source));
+    ASSERT_EQ(OVERLAPPING, source->rowset_meta()->segments_overlap());
+    const auto persisted = source->rowset_meta()->get_rowset_pb();
+    ASSERT_TRUE(persisted.has_reader_key_bounds());
+    ASSERT_EQ(2, persisted.reader_key_bounds().bounds_size());
+    ASSERT_TRUE(persisted.segments_key_bounds_truncated());
+    for (const auto& bound : persisted.segments_key_bounds()) {
+        EXPECT_TRUE(bound.min_key().empty());
+        EXPECT_TRUE(bound.max_key().empty());
+        EXPECT_FALSE(Slice::lhs_is_strictly_less_than_rhs(Slice(bound.max_key()), true,
+                                                          Slice("target"), false));
+    }
+    RowsetMeta restored;
+    ASSERT_TRUE(restored.init_from_pb(persisted));
+    ASSERT_TRUE(restored.has_trusted_segments_key_bounds(*target, false));
+    ASSERT_NO_FATAL_FAILURE(compare_bounds(*source->rowset_meta(), restored));
+    std::string serialized;
+    ASSERT_TRUE(restored.serialize(&serialized));
+    RowsetMeta reloaded;
+    ASSERT_TRUE(reloaded.init(serialized));
+    ASSERT_TRUE(reloaded.has_trusted_segments_key_bounds(*target, false));
+    ASSERT_NO_FATAL_FAILURE(compare_bounds(restored, reloaded));
+    for (bool moving : {false, true}) {
+        auto input = persisted;
+        auto cloud_pb = moving ? cloud::doris_rowset_meta_to_cloud(std::move(input))
+                               : cloud::doris_rowset_meta_to_cloud(input);
+        auto local = moving ? cloud::cloud_rowset_meta_to_doris(std::move(cloud_pb))
+                            : cloud::cloud_rowset_meta_to_doris(cloud_pb);
+        RowsetMeta cloud_roundtrip;
+        ASSERT_TRUE(cloud_roundtrip.init_from_pb(local));
+        EXPECT_TRUE(cloud_roundtrip.has_trusted_segments_key_bounds(*target, false));
+        ASSERT_NO_FATAL_FAILURE(compare_bounds(restored, cloud_roundtrip));
+    }
+    // An older writer can retain unknown fields while changing known bounds/id.
+    // Neither that stale payload nor a field discarded by it may be restored.
+    for (int mutation = 0; mutation < 4; ++mutation) {
+        auto rewritten = persisted;
+        if (mutation == 0) {
+            rewritten.set_rowset_id_v2(_engine.next_rowset_id().to_string());
+        } else if (mutation == 1) {
+            rewritten.mutable_segments_key_bounds(0)->set_max_key("changed");
+        } else if (mutation == 2) {
+            rewritten.clear_segments_key_bounds_fingerprint();
+        } else {
+            rewritten.clear_reader_key_bounds();
+        }
+        RowsetMeta unknown;
+        ASSERT_TRUE(unknown.init_from_pb(rewritten));
+        EXPECT_FALSE(unknown.has_trusted_segments_key_bounds(*target, false));
+        EXPECT_EQ(rewritten.segments_key_bounds(0).max_key(),
+                  unknown.get_segments_key_bounds().Get(0).max_key());
+    }
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, ProvenanceRejectsUnknownVersionAndLegacyForwarding) {
+    auto target = one_short_key(schema({1, 5}));
+    RowsetSharedPtr rowset;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}}, &rowset));
+    const auto& original = rowset->rowset_meta()->get_rowset_pb();
+    // This deliberately tiny older descriptor knows only rowset identity and bounds.
+    // Protobuf must preserve field 60 as unknown while an old writer edits known fields.
+    google::protobuf::FileDescriptorProto file;
+    file.set_name("old_key_bounds_test.proto");
+    file.set_package("old_key_bounds_test");
+    auto* message = file.add_message_type();
+    message->set_name("RowsetMeta");
+    for (auto [name, number] : {std::pair {"rowset_id_v2", 23}, {"segments_key_bounds", 27}}) {
+        auto* field = message->add_field();
+        field->set_name(name);
+        field->set_number(number);
+        field->set_type(google::protobuf::FieldDescriptorProto::TYPE_BYTES);
+        field->set_label(number == 27 ? google::protobuf::FieldDescriptorProto::LABEL_REPEATED
+                                      : google::protobuf::FieldDescriptorProto::LABEL_OPTIONAL);
+    }
+    google::protobuf::DescriptorPool pool;
+    auto* id_field = message->add_field();
+    id_field->set_name("rowset_id");
+    id_field->set_number(1);
+    id_field->set_type(google::protobuf::FieldDescriptorProto::TYPE_INT64);
+    id_field->set_label(google::protobuf::FieldDescriptorProto::LABEL_REQUIRED);
+    const auto* legacy_file = pool.BuildFile(file);
+    ASSERT_NE(nullptr, legacy_file);
+    const auto* descriptor = legacy_file->message_type(0);
+    google::protobuf::DynamicMessageFactory factory(&pool);
+    std::unique_ptr<google::protobuf::Message> old(factory.GetPrototype(descriptor)->New());
+    ASSERT_TRUE(old->ParseFromString(original.SerializeAsString()));
+    RowsetMeta unchanged;
+    ASSERT_TRUE(unchanged.init(old->SerializeAsString()));
+    ASSERT_TRUE(unchanged.has_trusted_segments_key_bounds(*target, false));
+
+    old->GetReflection()->SetString(old.get(), descriptor->FindFieldByNumber(23),
+                                    _engine.next_rowset_id().to_string());
+    RowsetMeta relinked;
+    ASSERT_TRUE(relinked.init(old->SerializeAsString()));
+    EXPECT_FALSE(relinked.has_trusted_segments_key_bounds(*target, false));
+    ASSERT_TRUE(old->ParseFromString(original.SerializeAsString()));
+    old->GetReflection()->SetInt64(old.get(), descriptor->FindFieldByNumber(1), 1);
+    RowsetMeta legacy_id;
+    ASSERT_TRUE(legacy_id.init(old->SerializeAsString()));
+    EXPECT_FALSE(legacy_id.has_trusted_segments_key_bounds(*target, false));
+    // Also catch a rewritten bound when an old node happens to retain the id.
+    ASSERT_TRUE(old->ParseFromString(original.SerializeAsString()));
+    KeyBoundsPB edited = original.segments_key_bounds(0);
+    edited.set_max_key("rewritten");
+    old->GetReflection()->SetRepeatedString(old.get(), descriptor->FindFieldByNumber(27), 0,
+                                            edited.SerializeAsString());
+    RowsetMeta rewritten;
+    ASSERT_TRUE(rewritten.init(old->SerializeAsString()));
+    EXPECT_FALSE(rewritten.has_trusted_segments_key_bounds(*target, false));
+
+    ASSERT_TRUE(old->ParseFromString(original.SerializeAsString()));
+    old->DiscardUnknownFields();
+    RowsetMeta discarded;
+    ASSERT_TRUE(discarded.init(old->SerializeAsString()));
+    EXPECT_FALSE(discarded.has_trusted_segments_key_bounds(*target, false));
+    RowsetMetaPB future_pb = original;
+    future_pb.set_segments_key_bounds_fingerprint("2:future");
+    RowsetMeta future;
+    ASSERT_TRUE(future.init_from_pb(future_pb));
+    EXPECT_FALSE(future.has_trusted_segments_key_bounds(*target, false));
+    EXPECT_FALSE(rowset->rowset_meta()->has_trusted_segments_key_bounds(*schema({1}), false));
+    EXPECT_FALSE(rowset->rowset_meta()->has_trusted_segments_key_bounds(*target, true));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, AggregatingDifferentTruncationLengthsKeepsWideUpperBound) {
+    auto target = one_short_key(schema({1, 5}));
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}, {{20, 0}}}, &source));
+    std::vector<KeyBoundsPB> full;
+    ASSERT_TRUE(source->get_segments_key_bounds(&full).ok());
+    auto truncated = full;
+    truncated[1].set_min_key(full[1].min_key().substr(0, 1));
+    truncated[1].set_max_key(full[1].max_key().substr(0, 1));
+    // The short upper prefix represents a value above the other, complete max.
+    ASSERT_LT(truncated[1].max_key(), truncated[0].max_key());
+    const auto twenty = int_fields({20, 0});
+    for (int permutation = 0; permutation < 2; ++permutation) {
+        source->rowset_meta()->set_segments_key_bounds_truncated(true);
+        source->rowset_meta()->set_segments_key_bounds(truncated, true);
+        source->rowset_meta()->mark_segments_key_bounds_trusted(*target, false);
+        EXPECT_EQ(full[1].max_key().substr(0, 1),
+                  source->rowset_meta()->get_segments_key_bounds().Get(0).max_key());
+        Rows rows;
+        ASSERT_NO_FATAL_FAILURE(scan_bounds(source, target, {{twenty, twenty}}, 2, 0, &rows));
+        EXPECT_EQ((Rows {{20, 0}}), rows);
+        std::reverse(truncated.begin(), truncated.end());
+    }
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, UnknownRangeRowsetMergesSegmentsForMorDeduplication) {
+    TabletSchemaPB pb;
+    one_short_key(schema({1, 5}, true))->to_schema_pb(&pb);
+    pb.set_keys_type(UNIQUE_KEYS);
+    pb.mutable_column(2)->set_aggregation("REPLACE");
+    auto target = from_pb(pb);
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0, 7}}, {{10, 0, 8}}}, &source));
+    // Historical link compaction can claim NONOVERLAPPING on a range rowset.
+    source->rowset_meta()->set_segments_overlap(NONOVERLAPPING);
+    source->rowset_meta()->set_version({2, 3});
+    source->rowset_meta()->_rowset_meta_pb.clear_segments_key_bounds_fingerprint();
+    ASSERT_FALSE(source->is_segments_overlapping());
+    std::vector<int64_t> values;
+    ASSERT_NO_FATAL_FAILURE(read_ordered(source, target, [&](const Block& block, size_t row) {
+        values.push_back(block.get_by_position(2).column->get_int(row));
+    }));
+    EXPECT_EQ((std::vector<int64_t> {8}), values);
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, KnownVarcharIntBoundsDoNotProveSegmentUnionOrder) {
+    auto target = varchar_unique_schema(true);
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_blocks(target,
+                                         {varchar_block(target, std::string("a\x01z"), 1),
+                                          varchar_block(target, std::string("a"), 2)},
+                                         &source));
+    source->rowset_meta()->set_version({2, 3});
+    ASSERT_FALSE(source->is_segments_overlapping());
+    ASSERT_TRUE(source->rowset_meta()->has_trusted_segments_key_bounds(*target, false));
+    std::vector<std::string> keys;
+    ASSERT_NO_FATAL_FAILURE(read_ordered(source, target, [&](const Block& block, size_t row) {
+        keys.push_back(block.get_by_position(3).column->get_data_at(row).to_string());
+    }));
+    EXPECT_EQ((std::vector<std::string> {"a", "a\x01z"}), keys);
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, WriterDoesNotInferNonOverlapFromTruncatedPrefix) {
+    auto target = one_short_key(schema({1, 5}));
+    auto ctx = context(target);
+    ctx.segments_overlap = OVERLAPPING;
+    auto writer = RowsetFactory::create_rowset_writer(_engine, ctx, false);
+    ASSERT_TRUE(writer.has_value()) << writer.error();
+    test::set_config(config::segments_key_bounds_truncation_threshold, 1);
+    auto first = int_block(target, {{20, 0}});
+    ASSERT_TRUE(writer.value()->add_block(&first).ok());
+    ASSERT_TRUE(writer.value()->flush().ok());
+    test::set_config(config::segments_key_bounds_truncation_threshold, -1);
+    auto second = int_block(target, {{10, 0}});
+    ASSERT_TRUE(writer.value()->add_block(&second).ok());
+    ASSERT_TRUE(writer.value()->flush().ok());
+    RowsetSharedPtr source;
+    ASSERT_TRUE(writer.value()->build(source).ok());
+    ASSERT_TRUE(source->is_segments_key_bounds_truncated());
+    ASSERT_EQ(OVERLAPPING, source->rowset_meta()->segments_overlap());
+    std::vector<int64_t> keys;
+    ASSERT_NO_FATAL_FAILURE(read_ordered(source, target, [&](const Block& block, size_t row) {
+        keys.push_back(block.get_by_position(0).column->get_int(row));
+    }));
+    EXPECT_EQ((std::vector<int64_t> {10, 20}), keys);
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, VariantPhysicalSchemaDoesNotSignLogicalBounds) {
+    auto variant_schema = [&](std::vector<int> keys, bool extra_value) {
+        TabletSchemaPB pb;
+        one_short_key(schema(keys, true))->to_schema_pb(&pb);
+        pb.mutable_column(pb.column_size() - 1)->set_type("VARIANT");
+        if (extra_value) {
+            auto* column = pb.add_column();
+            column->set_unique_id(101);
+            column->set_name("v2");
+            column->set_type("INT");
+            column->set_is_key(false);
+            column->set_is_nullable(false);
+            column->set_length(4);
+            column->set_default_value("7");
+        }
+        return from_pb(pb);
+    };
+    auto base = variant_schema({1}, false);
+    auto first = variant_schema({1, 5}, false);
+    auto value_only = variant_schema({1, 5}, true);
+    auto next = variant_schema({1, 5, 6}, true);
+    auto block = base->create_storage_block();
+    {
+        auto guard = block.mutate_columns_scoped();
+        guard.mutable_columns()[0]->insert(Field::create_field<TYPE_INT>(10));
+        guard.mutable_columns()[1]->insert_default();
+    }
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_blocks(base, {block}, &source));
+    RowsetSharedPtr linked;
+    ASSERT_NO_FATAL_FAILURE(link(source, base, first, &linked));
+    ASSERT_EQ(1, linked->tablet_schema()->num_key_columns());
+    ASSERT_TRUE(linked->rowset_meta()->has_trusted_segments_key_bounds(*first, false));
+    EXPECT_FALSE(linked->rowset_meta()->has_trusted_segments_key_bounds(*base, false));
+    ASSERT_NO_FATAL_FAILURE(check_oracle(linked, first));
+    RowsetSharedPtr copied;
+    ASSERT_NO_FATAL_FAILURE(link(linked, first, value_only, &copied));
+    ASSERT_TRUE(copied->rowset_meta()->has_trusted_segments_key_bounds(*value_only, false));
+    ASSERT_EQ(1, copied->tablet_schema()->num_key_columns());
+    RowsetSharedPtr rebuilt;
+    ASSERT_NO_FATAL_FAILURE(link(copied, value_only, next, &rebuilt));
+    ASSERT_TRUE(rebuilt->rowset_meta()->has_trusted_segments_key_bounds(*next, false));
+    EXPECT_FALSE(rebuilt->rowset_meta()->has_trusted_segments_key_bounds(*base, false));
+    ASSERT_NO_FATAL_FAILURE(check_oracle(rebuilt, next));
+    const auto absent = int_fields({20, 0, 9});
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(rebuilt, next, {{absent, absent}}, 0, 1));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, MowLookupPrunesTrustedButReadsUnknownBounds) {
+    TabletSchemaPB schema_pb;
+    one_short_key(schema({1, 5}, true))->to_schema_pb(&schema_pb);
+    schema_pb.set_keys_type(UNIQUE_KEYS);
+    schema_pb.mutable_column(2)->set_aggregation("REPLACE");
+    auto target = from_pb(schema_pb);
+    auto ctx = context(target);
+    ctx.enable_unique_key_merge_on_write = true;
+    auto writer = RowsetFactory::create_rowset_writer(_engine, ctx, false);
+    ASSERT_TRUE(writer.has_value()) << writer.error();
+    for (auto values : {Rows {{10, 0, 7}}, Rows {{20, 0, 8}}}) {
+        auto block = int_block(target, values);
+        ASSERT_TRUE(writer.value()->add_block(&block).ok());
+        ASSERT_TRUE(writer.value()->flush().ok());
+    }
+    RowsetSharedPtr rowset;
+    ASSERT_TRUE(writer.value()->build(rowset).ok());
+    ASSERT_TRUE(rowset->rowset_meta()->has_trusted_segments_key_bounds(*target, true));
+    TabletMetaPB tablet_pb;
+    tablet_pb.set_tablet_id(823459);
+    tablet_pb.set_enable_unique_key_merge_on_write(true);
+    target->to_schema_pb(tablet_pb.mutable_schema());
+    auto tablet_meta = std::make_shared<TabletMeta>();
+    tablet_meta->init_from_pb(tablet_pb);
+    auto tablet = std::make_shared<Tablet>(_engine, tablet_meta, nullptr);
+    const std::vector<RowsetSharedPtr> rowsets {rowset};
+    auto probe = [&](int32_t key, bool expect_found, bool expect_loaded) {
+        RowCursor cursor;
+        ASSERT_TRUE(cursor.init_scan_key(target, int_fields({key, 0})).ok());
+        std::string encoded;
+        cursor.encode_key<true>(&encoded, 2);
+        std::vector<std::unique_ptr<SegmentCacheHandle>> caches(1);
+        RowLocation location;
+        RowsetSharedPtr found;
+        OlapReaderStatistics stats;
+        const auto status = tablet->lookup_row_key(encoded, nullptr, false, rowsets, &location,
+                                                   rowset->end_version(), caches, &found, false,
+                                                   nullptr, &stats);
+        EXPECT_EQ(expect_found, status.ok()) << status;
+        EXPECT_EQ(expect_loaded, caches[0] != nullptr);
+        if (expect_found) {
+            EXPECT_EQ(rowset, found);
+            EXPECT_EQ(0, location.segment_id);
+        } else {
+            EXPECT_TRUE(status.is<ErrorCode::KEY_NOT_FOUND>()) << status;
+        }
+    };
+    // No cache handle means metadata excluded every segment before PK index loading.
+    ASSERT_NO_FATAL_FAILURE(probe(100, false, false));
+    ASSERT_NO_FATAL_FAILURE(probe(10, true, true));
+    rowset->rowset_meta()->_rowset_meta_pb.clear_segments_key_bounds_fingerprint();
+    ASSERT_NO_FATAL_FAILURE(probe(100, false, true));
+    ASSERT_NO_FATAL_FAILURE(probe(10, true, true));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, BoundsProvenanceInvalidationAndValueOnlyInheritance) {
+    auto target = one_short_key(schema({1, 5}));
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}, {{20, 0}}}, &source));
+    auto check_mutation = [&](auto mutate) {
+        RowsetMeta copy;
+        ASSERT_TRUE(copy.init(source->rowset_meta().get()));
+        ASSERT_TRUE(copy.has_trusted_segments_key_bounds(*target, false));
+        mutate(copy);
+        EXPECT_FALSE(copy.has_trusted_segments_key_bounds(*target, false));
+    };
+    ASSERT_NO_FATAL_FAILURE(
+            check_mutation([&](auto& meta) { meta.set_rowset_id(_engine.next_rowset_id()); }));
+    ASSERT_NO_FATAL_FAILURE(check_mutation([](auto& meta) { meta.set_num_segments(3); }));
+    ASSERT_NO_FATAL_FAILURE(
+            check_mutation([](auto& meta) { meta.set_segments_overlap(OVERLAPPING); }));
+    ASSERT_NO_FATAL_FAILURE(check_mutation([](auto& meta) { meta.set_segment_ids({7, 11}); }));
+    ASSERT_NO_FATAL_FAILURE(
+            check_mutation([](auto& meta) { meta.set_segments_key_bounds_truncated(true); }));
+    ASSERT_NO_FATAL_FAILURE(
+            check_mutation([](auto& meta) { meta.set_segments_key_bounds_aggregated(true); }));
+    ASSERT_NO_FATAL_FAILURE(check_mutation(
+            [&](auto& meta) { meta.copy_segments_key_bounds_from(*source->rowset_meta()); }));
+    ASSERT_NO_FATAL_FAILURE(check_mutation([&](auto& meta) {
+        std::vector<KeyBoundsPB> bounds;
+        ASSERT_TRUE(source->get_segments_key_bounds(&bounds).ok());
+        meta.set_segments_key_bounds(bounds);
+    }));
+    ASSERT_NO_FATAL_FAILURE(check_mutation([&](auto& meta) {
+        meta.add_segment_key_bounds(source->rowset_meta()->get_segments_key_bounds().Get(0));
+    }));
+    auto with_value = one_short_key(schema({1, 5}, true));
+    RowsetSharedPtr first;
+    RowsetSharedPtr second;
+    ASSERT_NO_FATAL_FAILURE(link(source, target, with_value, &first));
+    ASSERT_TRUE(first->rowset_meta()->has_trusted_segments_key_bounds(*with_value, false));
+    // A second unchanged linked operation must retain the guarantee, with its new id.
+    auto back = one_short_key(schema({1, 5}));
+    ASSERT_NO_FATAL_FAILURE(link(first, with_value, back, &second));
+    ASSERT_TRUE(second->rowset_meta()->has_trusted_segments_key_bounds(*back, false));
+    const auto point = int_fields({10, 0});
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(second, back, {{point, point}}, 1, 1));
+
+    // A cloud segment-list rowset indexes bounds by position, never by physical id.
+    // The excluded split must not open its file, while the retained split below
+    // reads the corresponding nonzero physical segment id.
+    for (auto [old_id, new_id] : {std::pair {0, 7}, {1, 11}}) {
+        auto old_path = source->segment_path(old_id);
+        auto new_path = source->segment_path(new_id);
+        ASSERT_TRUE(old_path.has_value());
+        ASSERT_TRUE(new_path.has_value());
+        std::filesystem::create_hard_link(*old_path, *new_path);
+    }
+    source->rowset_meta()->set_segment_ids({7, 11});
+    source->rowset_meta()->mark_segments_key_bounds_trusted(*target, false);
+    const auto absent = int_fields({100, 0});
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(source, target, {{absent, absent}}, 0, 1, nullptr, {1, 2}));
+    Rows retained;
+    ASSERT_NO_FATAL_FAILURE(scan_bounds(source, target, {{point, point}}, 1, 0, &retained, {0, 1}));
+    EXPECT_EQ((Rows {{10, 0}}), retained);
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, UnknownIntBoundsCannotSkipMergeOrOrderedCompaction) {
+    test::set_config(config::enable_ordered_data_compaction, true);
+    test::set_config(config::ordered_data_compaction_min_segment_size, 0);
+    auto target = one_short_key(schema({1, 5}));
+    RowsetSharedPtr first;
+    RowsetSharedPtr second;
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}}, &first));
+    ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{20, 0}}}, &second));
+    TabletReader::ReaderParams params;
+    params.tablet_schema = target;
+    for (const auto& rowset : {first, second}) {
+        RowSetSplits split;
+        ASSERT_TRUE(rowset->create_reader(&split.rs_reader).ok());
+        params.rs_splits.push_back(std::move(split));
+    }
+    BlockReader reader;
+    EXPECT_FALSE(reader._rowsets_not_mono_asc_disjoint(params));
+    first->rowset_meta()->_rowset_meta_pb.clear_segments_key_bounds_fingerprint();
+    EXPECT_TRUE(reader._rowsets_not_mono_asc_disjoint(params));
+    TabletMetaPB tablet_pb;
+    tablet_pb.set_tablet_id(823458);
+    target->to_schema_pb(tablet_pb.mutable_schema());
+    auto tablet_meta = std::make_shared<TabletMeta>();
+    tablet_meta->init_from_pb(tablet_pb);
+    auto tablet = std::make_shared<Tablet>(_engine, tablet_meta, nullptr);
+    tablet->_tablet_path = _directory.path().string();
+    CumulativeCompaction compaction(_engine, tablet);
+    compaction._input_rowsets = {first, second};
+    EXPECT_FALSE(compaction.handle_ordered_data_compaction());
+    EXPECT_EQ(nullptr, compaction._output_rowset);
 }
 
 } // namespace doris

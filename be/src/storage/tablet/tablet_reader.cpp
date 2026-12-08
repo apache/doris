@@ -169,6 +169,7 @@ Status TabletReader::_capture_rs_readers(const ReaderParams& read_params) {
             read_params.use_insert_order_when_same || read_params.read_changelog;
     _reader_context.read_orderby_key_limit = read_params.read_orderby_key_limit;
     _reader_context.read_schema = _read_schema;
+    _reader_context.key_bounds_schema = _tablet_schema.get();
     _reader_context.read_orderby_key_columns =
             !_orderby_key_columns.empty() ? &_orderby_key_columns : nullptr;
     _reader_context.predicates = &_col_predicates;

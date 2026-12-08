@@ -267,6 +267,7 @@ protected:
     // for unique key table with merge-on-write
     std::vector<KeyBoundsPB> _segments_encoded_key_bounds;
     std::optional<bool> _segments_key_bounds_truncated;
+    bool _all_added_key_bounds_trusted = true;
 
     // counters and statistics maintained during add_rowset
     std::atomic<int64_t> _num_rows_written;

@@ -452,6 +452,15 @@ Status IndexBuilder::update_inverted_index_info() {
         std::vector<uint32_t> num_segment_rows;
         input_rowset_meta->get_num_segment_rows(&num_segment_rows);
         rowset_meta->set_num_segment_rows(num_segment_rows);
+        // Index rebuilding links the same data under a new id; it must not
+        // manufacture trustworthy bounds from an unknown historical source.
+        const auto bounds_schema = _tablet->tablet_schema();
+        if (input_rowset_meta->has_trusted_segments_key_bounds(
+                    *bounds_schema, _tablet->enable_unique_key_merge_on_write())) {
+            rowset_meta->set_rowset_id(output_rs_writer->rowset_id());
+            rowset_meta->mark_segments_key_bounds_trusted(
+                    *bounds_schema, _tablet->enable_unique_key_merge_on_write());
+        }
         auto output_rowset = output_rs_writer->manual_build(rowset_meta);
         if (input_rowset_meta->has_delete_predicate()) {
             output_rowset->rowset_meta()->set_delete_predicate(

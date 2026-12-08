@@ -704,9 +704,12 @@ Status CompactionMixin::do_compact_ordered_rowsets() {
     auto seg_id = 0;
     bool segments_key_bounds_truncated {false};
     bool any_input_aggregated {false};
+    bool all_input_bounds_trusted {true};
     std::vector<KeyBoundsPB> segment_key_bounds;
     std::vector<uint32_t> num_segment_rows;
     for (auto rowset : _input_rowsets) {
+        all_input_bounds_trusted &= rowset->rowset_meta()->has_trusted_segments_key_bounds(
+                *_tablet->tablet_schema(), _tablet->enable_unique_key_merge_on_write());
         RETURN_IF_ERROR(
                 rowset->link_files_to(output_rowset_dir, _output_rs_writer->rowset_id(), seg_id));
         seg_id += rowset->num_segments();
@@ -740,6 +743,13 @@ Status CompactionMixin::do_compact_ordered_rowsets() {
             (config::enable_aggregate_non_mow_key_bounds &&
              !_tablet->enable_unique_key_merge_on_write() && !tablet()->is_changelog_tablet());
     rowset_meta->set_segments_key_bounds(segment_key_bounds, aggregate_key_bounds);
+    // Changelog quick merge can link inputs without the normal tidy check. Do not
+    // certify its output if even one input's bounds have unknown provenance.
+    if (all_input_bounds_trusted) {
+        rowset_meta->set_rowset_id(_output_rs_writer->rowset_id());
+        rowset_meta->mark_segments_key_bounds_trusted(*_tablet->tablet_schema(),
+                                                      _tablet->enable_unique_key_merge_on_write());
+    }
     rowset_meta->set_num_segment_rows(num_segment_rows);
     if (auto commit_tso = commit_tso_range(_input_rowsets); commit_tso.has_value()) {
         rowset_meta->set_commit_tso(*commit_tso);
@@ -947,7 +957,12 @@ bool CompactionMixin::handle_ordered_data_compaction() {
         std::string pre_max_key;
         bool pre_rs_key_bounds_truncated {false};
         for (auto i = 0; i < input_size; ++i) {
-            if (!is_rowset_tidy(pre_max_key, pre_rs_key_bounds_truncated, _input_rowsets[i])) {
+            // Individually order-preserving schemas do not prove that historical
+            // bounds use the target layout. Unknown bounds must take the merge path.
+            const bool trusted = _input_rowsets[i]->rowset_meta()->has_trusted_segments_key_bounds(
+                    *_tablet->tablet_schema(), _tablet->enable_unique_key_merge_on_write());
+            if (!trusted ||
+                !is_rowset_tidy(pre_max_key, pre_rs_key_bounds_truncated, _input_rowsets[i])) {
                 if (i <= input_size / 2) {
                     return false;
                 } else {
