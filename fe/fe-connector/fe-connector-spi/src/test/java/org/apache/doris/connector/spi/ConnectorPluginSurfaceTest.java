@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 46 adds retained metadata estimates after API 45 search filters and vector requests.
-        Assertions.assertEquals("46.0", version.getProperty("api.version"));
+        // Major 47 adds ConnectorCapability#SUPPORTS_NESTED_VARBINARY_TYPES after API 46 metadata estimates.
+        Assertions.assertEquals("47.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
