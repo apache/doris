@@ -121,8 +121,10 @@ public:
     void add_block(uint32_t ordinal, std::vector<uint32_t>* gram_codes);
 
     // The most heap bytes the builder holds while add_block(ordinal, gram_codes) runs, so a
-    // writer can reserve them before it does. Sorts and deduplicates the codes as add_block does.
-    size_t add_block_peak_bytes(uint32_t ordinal, std::vector<uint32_t>* gram_codes) const;
+    // writer can reserve them before it does. Sorts and deduplicates the codes as add_block does,
+    // and reports the prospective distinct-gram total in *prospective_grams when non-null.
+    size_t add_block_peak_bytes(uint32_t ordinal, std::vector<uint32_t>* gram_codes,
+                                size_t* prospective_grams = nullptr) const;
 
     uint32_t n_blocks() const { return n_blocks_; }
     size_t n_grams() const { return rows_.size(); }

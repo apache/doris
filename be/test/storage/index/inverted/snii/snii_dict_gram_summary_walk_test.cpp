@@ -612,4 +612,68 @@ TEST(SniiDictGramSummaryWalk, ResidentDictionarySkipsSummaryFileRead) {
     EXPECT_TRUE(file.reads().empty());
 }
 
+namespace {
+
+std::string make_high_entropy_gram_term(char prefix, uint32_t start_id, uint32_t record_count) {
+    std::string out;
+    out.reserve(1 + static_cast<size_t>(record_count) * 4);
+    out.push_back(prefix);
+    for (uint32_t k = 0; k < record_count; ++k) {
+        const uint32_t id = start_id + k;
+        out.push_back(static_cast<char>(2 + (id % 126)));
+        out.push_back(static_cast<char>(2 + ((id / 126) % 126)));
+        out.push_back(static_cast<char>(2 + ((id / (126 * 126)) % 126)));
+        out.push_back('\x01');
+    }
+    return out;
+}
+
+int64_t build_with_spill_reporter_peak(std::vector<std::string> vocab, uint32_t* summary_length) {
+    int64_t live = 0;
+    int64_t peak = 0;
+    writer::MemoryReporter reporter(
+            [&](int64_t delta) {
+                live += delta;
+                peak = std::max(peak, live);
+            },
+            /*cap_bytes=*/512ULL << 20, writer::MemoryReporter::CapPolicy::kSpillThreshold);
+    std::ranges::sort(vocab);
+    writer::SniiIndexInput input = index_input(vocab, /*with_summary=*/true);
+    input.mem_reporter = &reporter;
+
+    MemoryFile file;
+    writer::SniiCompoundWriter compound(&file);
+    assert_ok(compound.add_logical_index(input));
+    assert_ok(compound.finish());
+
+    SniiSegmentReader segment_reader;
+    LogicalIndexReader index_reader;
+    assert_ok(SniiSegmentReader::open(&file, &segment_reader));
+    assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+    *summary_length = index_reader.section_refs().dict_gram_summary.length;
+    return peak;
+}
+
+} // namespace
+
+// Under a spill-threshold reporter (ordinary ingestion, where no cap/64 hard byte limit applies),
+// crossing kDictGramSummaryMaxGrams (131,072) must stop gram collection before doubling block or
+// summary storage past the ceiling, both within a single block and across blocks.
+TEST(SniiDictGramSummaryWalk, HighEntropyGramCeilingStopsBeforeGrowingSummary) {
+    uint32_t single_block_summary_len = 1;
+    const int64_t single_block_peak = build_with_spill_reporter_peak(
+            {make_high_entropy_gram_term('a', 0, 350000), "zcache_probe"},
+            &single_block_summary_len);
+    EXPECT_EQ(single_block_summary_len, 0U);
+    EXPECT_LT(single_block_peak, static_cast<int64_t>(8ULL << 20));
+
+    uint32_t two_block_summary_len = 1;
+    const int64_t two_block_peak = build_with_spill_reporter_peak(
+            {make_high_entropy_gram_term('a', 0, 60000),
+             make_high_entropy_gram_term('b', 200000, 60000), "zcache_probe"},
+            &two_block_summary_len);
+    EXPECT_EQ(two_block_summary_len, 0U);
+    EXPECT_LT(two_block_peak, static_cast<int64_t>(10ULL << 20));
+}
+
 } // namespace doris::snii::reader

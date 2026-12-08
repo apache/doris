@@ -36,19 +36,16 @@ namespace {
 
 #ifdef ADDRESS_SANITIZER
 // Counts the heap bytes the calling thread allocates and frees between start() and stop(), through
-// the AddressSanitizer allocator hooks, so allocations of other threads do not disturb the counts.
+// the global AddressSanitizer weak hook symbols, so allocations of other threads do not disturb the
+// counts and __sanitizer_install_malloc_and_free_hooks slot counts stay untouched for other suites.
 class HeapWatch {
 public:
-    HeapWatch() {
-        static const bool installed = __sanitizer_install_malloc_and_free_hooks(
-                                              &HeapWatch::on_malloc, &HeapWatch::on_free) != 0;
-        installed_ = installed;
-    }
+    HeapWatch() = default;
     ~HeapWatch() { stop(); }
     HeapWatch(const HeapWatch&) = delete;
     HeapWatch& operator=(const HeapWatch&) = delete;
 
-    bool installed() const { return installed_; }
+    bool installed() const { return true; }
     // peak() restarts from the bytes held now.
     void start() {
         peak_ = live_;
@@ -58,7 +55,6 @@ public:
     int64_t live() const { return live_; }
     int64_t peak() const { return peak_; }
 
-private:
     static void on_malloc(const volatile void* /*ptr*/, size_t size) {
         if (HeapWatch* watch = t_watch; watch != nullptr) {
             watch->live_ += static_cast<int64_t>(size);
@@ -71,8 +67,8 @@ private:
         }
     }
 
+private:
     static inline thread_local HeapWatch* t_watch = nullptr;
-    bool installed_ = false;
     int64_t live_ = 0;
     int64_t peak_ = 0;
 };
@@ -383,3 +379,17 @@ TEST(SniiDictGramSummary, RejectsCorruption) {
 }
 
 } // namespace doris::snii::format
+
+#ifdef ADDRESS_SANITIZER
+extern "C" {
+
+void __sanitizer_malloc_hook(const volatile void* ptr, size_t size) {
+    doris::snii::format::HeapWatch::on_malloc(ptr, size);
+}
+
+void __sanitizer_free_hook(const volatile void* ptr) {
+    doris::snii::format::HeapWatch::on_free(ptr);
+}
+
+} // extern "C"
+#endif

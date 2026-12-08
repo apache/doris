@@ -837,12 +837,16 @@ Status LogicalIndexWriter::collect_term_grams(std::string_view term, BlockState*
         if (set.contains(code)) {
             continue;
         }
+        const size_t next_set_count = set.size() + 1;
+        if (next_set_count > format::kDictGramSummaryMaxGrams) {
+            abandon_gram_summary(state);
+            return Status::OK();
+        }
         if (!set.has_room(1) || codes.size() == codes.capacity()) {
             // Grow lazily only when a previously unseen gram needs a slot, so a long repetitive
             // term never pre-reserves storage for all of its duplicate 3-byte windows.
             const size_t set_bytes = set.resident_bytes();
             const size_t codes_bytes = codes.capacity() * sizeof(uint32_t);
-            const size_t next_set_count = set.size() + 1;
             const size_t grown_set_bytes = set.reserved_bytes(next_set_count);
             const size_t codes_capacity = codes.size() < codes.capacity()
                                                   ? codes.capacity()
@@ -879,7 +883,15 @@ Status LogicalIndexWriter::fold_block_grams(BlockState* state) {
     }
     // The block's new rows and closed runs are reserved before add_block allocates them.
     const auto ordinal = static_cast<uint32_t>(blocks_.size() - 1);
-    const size_t peak = gram_summary_.add_block_peak_bytes(ordinal, &state->gram_codes);
+    size_t prospective_grams = 0;
+    const size_t peak =
+            gram_summary_.add_block_peak_bytes(ordinal, &state->gram_codes, &prospective_grams);
+    if (prospective_grams > format::kDictGramSummaryMaxGrams) {
+        // Keys without literal structure (random ids, ideographic pairs): the summary would be
+        // dropped at finish, so abandon before reserving or growing rows_ / row_slots_.
+        abandon_gram_summary(state);
+        return Status::OK();
+    }
     bool reserved = false;
     RETURN_IF_ERROR(reserve_gram_bytes(&gram_summary_reservation_, peak,
                                        peak + block_gram_bytes(*state), state, &reserved));
@@ -887,15 +899,10 @@ Status LogicalIndexWriter::fold_block_grams(BlockState* state) {
         return Status::OK();
     }
     gram_summary_.add_block(ordinal, &state->gram_codes);
+    DORIS_CHECK(!gram_summary_.over_gram_limit());
     DORIS_CHECK_LE(gram_summary_.resident_bytes(), peak);
     state->gram_codes.clear();
     state->gram_set.clear();
-    if (gram_summary_.over_gram_limit()) {
-        // Keys without literal structure (random ids, ideographic pairs): the summary would be
-        // dropped at finish, so the rest of the build does not collect for it.
-        abandon_gram_summary(state);
-        return Status::OK();
-    }
     if (memory_reporter_ != nullptr) {
         RETURN_IF_ERROR(gram_summary_reservation_.set_bytes(gram_summary_.resident_bytes()));
     }

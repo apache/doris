@@ -256,7 +256,8 @@ void DictGramSummaryBuilder::add_block(uint32_t ordinal, std::vector<uint32_t>* 
 // Follows the growth add_block makes: rows_ and row_slots_ once for the new rows, then the runs
 // of each row whose open run the block closes, one row at a time.
 size_t DictGramSummaryBuilder::add_block_peak_bytes(uint32_t ordinal,
-                                                    std::vector<uint32_t>* gram_codes) const {
+                                                    std::vector<uint32_t>* gram_codes,
+                                                    size_t* prospective_grams) const {
     sort_unique(gram_codes);
     size_t new_rows = 0;
     size_t runs_growth = 0;
@@ -279,6 +280,9 @@ size_t DictGramSummaryBuilder::add_block_peak_bytes(uint32_t ordinal,
         }
     }
     const size_t n_rows = rows_.size() + new_rows;
+    if (prospective_grams != nullptr) {
+        *prospective_grams = n_rows;
+    }
     const size_t rows_capacity = grown_capacity(rows_.capacity(), n_rows);
     const size_t slots =
             n_rows * 2 <= row_slots_.size() ? row_slots_.size() : row_slots_for(n_rows);
