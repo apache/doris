@@ -3737,6 +3737,9 @@ TEST_F(ColumnVariantTest, reject_mixed_variant_layouts) {
 
     EXPECT_THROW(v1->insert_indices_from(*v2, selector.data(), selector.data() + 1), Exception);
     EXPECT_THROW(v2->insert_indices_from(*v1, selector.data(), selector.data() + 1), Exception);
+    // Even an empty index range must reject the source before finalizing the destination.
+    EXPECT_THROW(v1->insert_indices_from(*v2, selector.data(), selector.data()), Exception);
+    EXPECT_THROW(v2->insert_indices_from(*v1, selector.data(), selector.data()), Exception);
     EXPECT_THROW(v1->insert_range_from(*v2, 0, 1), Exception);
     EXPECT_THROW(v2->insert_range_from(*v1, 0, 1), Exception);
 
