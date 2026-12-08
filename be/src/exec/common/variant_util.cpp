@@ -889,6 +889,8 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
             } else if (!column->variant_enable_nested_group()) {
                 // NG roots still need type metadata for regular subpaths such as `v.owner`,
                 // but their compaction schema should not be driven by flat path stats.
+                extended_info.has_capped_sparse_input |= source_stats->has_capped_sparse_statistics(
+                        column->variant_max_sparse_column_statistics_size());
                 for (const auto& [path, size] : source_stats->sparse_column_non_null_size) {
                     extended_info.path_to_none_null_values[path] += size;
                     extended_info.sparse_paths.emplace(path);
@@ -1130,7 +1132,8 @@ Status VariantCompactionUtil::get_compaction_nested_columns(
 void VariantCompactionUtil::get_compaction_subcolumns_from_subpaths(
         VariantCompactionPaths& paths_set_info, const TabletColumnPtr parent_column,
         const TabletSchemaSPtr& target, const PathToDataTypes& path_to_data_types,
-        const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema) {
+        const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema,
+        bool has_capped_sparse_input) {
     auto& path_set = paths_set_info.sub_path_set;
     std::vector<StringRef> sorted_subpaths(path_set.begin(), path_set.end());
     std::sort(sorted_subpaths.begin(), sorted_subpaths.end());
@@ -1155,7 +1158,8 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_subpaths(
             output_schema->append_column(sub_column_info.column);
             paths_set_info.subcolumn_indexes.emplace(subpath, std::move(sub_column_info.indexes));
             VLOG_DEBUG << "append typed column " << subpath;
-        } else if (find_data_types == path_to_data_types.end() || find_data_types->second.empty() ||
+        } else if (has_capped_sparse_input || find_data_types == path_to_data_types.end() ||
+                   find_data_types->second.empty() ||
                    sparse_paths.find(std::string(subpath)) != sparse_paths.end() ||
                    sparse_paths.size() >=
                            parent_column->variant_max_sparse_column_statistics_size()) {
@@ -1383,10 +1387,27 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
                                           extended_info.path_to_none_null_values, paths_set_info);
 
         // 4. append subcolumns
-        if (column->variant_max_subcolumns_count() > 0 || !column->get_sub_columns().empty()) {
-            get_compaction_subcolumns_from_subpaths(paths_set_info, column, target,
-                                                    extended_info.path_to_data_types,
-                                                    extended_info.sparse_paths, output_schema);
+        // Mixed rowsets can contribute sparse cells even when the V1 target has no
+        // subcolumn limit. Sparse paths have no reliable type in the input schemas.
+        const bool unlimited_with_sparse_inputs =
+                column->variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V1 &&
+                column->variant_max_subcolumns_count() == 0 && column->get_sub_columns().empty() &&
+                (!extended_info.sparse_paths.empty() || extended_info.has_capped_sparse_input);
+        if (unlimited_with_sparse_inputs) {
+            // Preserve physical paths even if no input recorded a non-null count for them.
+            for (const auto& [path, types] : extended_info.path_to_data_types) {
+                if (!types.empty() && !path.empty() && !path.get_is_typed() &&
+                    !path.has_nested_part()) {
+                    paths_set_info.sub_path_set.emplace(path.get_path());
+                }
+            }
+        }
+        if (column->variant_max_subcolumns_count() > 0 || !column->get_sub_columns().empty() ||
+            unlimited_with_sparse_inputs) {
+            get_compaction_subcolumns_from_subpaths(
+                    paths_set_info, column, target, extended_info.path_to_data_types,
+                    extended_info.sparse_paths, output_schema,
+                    unlimited_with_sparse_inputs && extended_info.has_capped_sparse_input);
         }
         // variant_max_subcolumns_count == 0 and no typed paths materialized
         // under V1 it means that all subcolumns are materialized, may be from old data

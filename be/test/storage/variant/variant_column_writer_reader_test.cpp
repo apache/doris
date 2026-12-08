@@ -1797,6 +1797,47 @@ protected:
         return Status::OK();
     }
 
+    Status read_reopened_variant_path(const segment_v2::SegmentSharedPtr& segment,
+                                      std::string_view path, std::vector<std::string>* rows,
+                                      int root_ordinal = 0) {
+        const auto& root = _tablet_schema->column(root_ordinal);
+        TabletColumn column = root;
+        if (!path.empty()) {
+            column = TabletColumn();
+            const auto name = fmt::format("{}.{}", root.name_lower_case(), path);
+            column.set_name(name);
+            column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+            column.set_unique_id(-1);
+            column.set_parent_unique_id(root.unique_id());
+            column.set_path_info(PathInData(name));
+            column.set_is_nullable(true);
+        }
+
+        OlapReaderStatistics stats;
+        StorageReadOptions read_options(stats);
+        read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        const auto query_type = DataTypeFactory::instance().create_data_type(column);
+        const auto storage_type = segment->get_data_type_of(column, query_type, read_options);
+        if (storage_type == nullptr) {
+            return Status::InternalError("Variant projection has no storage type for {}", path);
+        }
+        ColumnIteratorUPtr iterator;
+        RETURN_IF_ERROR(segment->new_column_iterator(column, &iterator, &read_options));
+        ColumnIteratorOptions options;
+        options.stats = &stats;
+        options.file_reader = segment->file_reader().get();
+        RETURN_IF_ERROR(iterator->init(options));
+        RETURN_IF_ERROR(iterator->seek_to_ordinal(0));
+        auto result = storage_type->create_column();
+        size_t count = segment->num_rows();
+        RETURN_IF_ERROR(iterator->next_batch(&count, result));
+        rows->clear();
+        for (size_t row = 0; row < count; ++row) {
+            rows->push_back(storage_type->to_string(*result, row));
+        }
+        return Status::OK();
+    }
+
     Status append_json_batch(ColumnWriter* writer, const std::vector<std::string>& jsons) {
         if (writer == nullptr) {
             return Status::InvalidArgument("writer is null");
@@ -9554,6 +9595,155 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
     std::ranges::sort(expected_rows);
     EXPECT_EQ(actual_rows, expected_rows);
 }
+
+struct MixedCountZeroSchemaCase {
+    bool legacy_first;
+    int old_schema_version;
+    int new_schema_version;
+    VariantSerializeTypePB expected_type;
+    bool cap_sparse_stats = false;
+};
+
+class MixedCountZeroCompactionTest : public VariantColumnWriterReaderTest,
+                                     public testing::WithParamInterface<MixedCountZeroSchemaCase> {
+};
+
+TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
+    constexpr auto legacy = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
+    constexpr auto current = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+    const auto& test_case = GetParam();
+    const std::vector<std::string> old_rows {test_case.cap_sparse_stats
+                                                     ? R"({"known":1,"old_only":8,"z_known":9})"
+                                                     : R"({"known":1})"};
+    const std::vector<std::string> new_rows {
+            test_case.cap_sparse_stats
+                    ? R"({"known":2.5,"sparse_only":3,"untracked":4,"z_known":9.5})"
+                    : R"({"known":2.5,"sparse_only":3})"};
+    SCOPED_TRACE(testing::Message() << "legacy_first=" << test_case.legacy_first
+                                    << " old_schema_version=" << test_case.old_schema_version
+                                    << " new_schema_version=" << test_case.new_schema_version);
+    ASSERT_TRUE(_data_dir->init(true).ok());
+    test::set_config(config::enable_ordered_data_compaction, false);
+    test::set_config(config::enable_vertical_compaction, true);
+    test::set_config(config::enable_vertical_compact_variant_subcolumns, true);
+    constexpr int64_t tablet_id = 12780;
+    init_variant_tablet(tablet_id, 0);
+    _tablet->tablet_meta()->set_tablet_uid(TabletUid(tablet_id, tablet_id + 1));
+    auto legacy_schema = _tablet_schema;
+    ASSERT_EQ(legacy_schema->column(0).variant_serialize_type(), legacy);
+    legacy_schema->set_schema_version(test_case.old_schema_version);
+    auto old_input = create_variant_rowset({old_rows}, test_case.legacy_first ? 0 : 1);
+    _tablet_schema = std::make_shared<TabletSchema>(*legacy_schema);
+    auto column = legacy_schema->column(0);
+    column.set_variant_serialize_type(current);
+    if (test_case.cap_sparse_stats) {
+        column.set_variant_max_sparse_column_statistics_size(2);
+    }
+    _tablet_schema->replace_column(0, std::move(column));
+    _tablet_schema->set_schema_version(test_case.new_schema_version);
+    auto new_input = create_variant_rowset({new_rows}, test_case.legacy_first ? 1 : 0);
+    _tablet_schema = legacy_schema;
+
+    SegmentFooterPB metas;
+    ASSERT_TRUE(read_rowset_metas(old_input, &metas).ok());
+    ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "known"), nullptr);
+    if (test_case.cap_sparse_stats) {
+        ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "old_only"), nullptr);
+        ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "z_known"), nullptr);
+    }
+    ASSERT_TRUE(read_rowset_metas(new_input, &metas).ok());
+    ASSERT_EQ(find_footer_column_meta_by_relative_path(metas, "sparse_only"), nullptr);
+    if (test_case.cap_sparse_stats) {
+        ASSERT_EQ(find_footer_column_meta_by_relative_path(metas, "z_known"), nullptr);
+        const auto* sparse = find_footer_column_meta_by_relative_path(metas, SPARSE_COLUMN_PATH);
+        ASSERT_NE(sparse, nullptr);
+        const auto& counts = sparse->variant_statistics().sparse_column_non_null_size();
+        ASSERT_EQ(counts.size(), 2);
+        ASSERT_EQ(counts.count("untracked"), 0);
+        ASSERT_EQ(counts.count("z_known"), 0);
+    }
+    std::vector<std::string> before;
+    ASSERT_TRUE(read_rowset_variant_rows(new_input, &before).ok());
+    ASSERT_EQ(before, new_rows);
+
+    ASSERT_TRUE(_tablet->add_rowset(old_input).ok());
+    ASSERT_TRUE(_tablet->add_rowset(new_input).ok());
+    FullCompaction compaction(*_engine_ref, _tablet);
+    ASSERT_TRUE(compaction.prepare_compact().ok());
+    ASSERT_EQ(compaction._input_rowsets.size(), 2);
+    EXPECT_EQ(compaction._input_rowsets.front(), test_case.legacy_first ? old_input : new_input);
+    const auto status = compaction.execute_compact();
+    ASSERT_NE(compaction._cur_tablet_schema, nullptr);
+    EXPECT_EQ(compaction._cur_tablet_schema->schema_version(),
+              std::max(test_case.old_schema_version, test_case.new_schema_version));
+    EXPECT_EQ(compaction._cur_tablet_schema->column(0).variant_serialize_type(),
+              test_case.expected_type);
+    if (test_case.expected_type == current) {
+        EXPECT_TRUE(status.is<ErrorCode::INTERNAL_ERROR>()) << status;
+        EXPECT_NE(status.to_string().find("extract"), std::string::npos) << status;
+        EXPECT_EQ(compaction._output_rowset, nullptr);
+        ASSERT_EQ(_tablet->rowset_map().size(), 2);
+        EXPECT_EQ(_tablet->rowset_map().at(old_input->version()), old_input);
+        EXPECT_EQ(_tablet->rowset_map().at(new_input->version()), new_input);
+        std::vector<std::string> old_actual, new_actual;
+        ASSERT_TRUE(read_rowset_variant_rows(old_input, &old_actual).ok());
+        ASSERT_TRUE(read_rowset_variant_rows(new_input, &new_actual).ok());
+        EXPECT_EQ(old_actual, old_rows);
+        EXPECT_EQ(new_actual, new_rows);
+        return;
+    }
+
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(compaction._output_rowset, nullptr);
+    ASSERT_EQ(_tablet->rowset_map().size(), 1);
+    const auto& output = _tablet->rowset_map().at(Version(0, 1));
+    EXPECT_EQ(output, compaction._output_rowset);
+    EXPECT_EQ(output->tablet_schema()->column(0).variant_serialize_type(), legacy);
+    ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
+    ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "sparse_only"), nullptr);
+    std::vector<std::string> actual;
+    ASSERT_TRUE(read_rowset_variant_rows(output, &actual).ok());
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::vector<std::vector<std::string>> observed;
+    for (const auto& row : actual) {
+        observed.push_back({row});
+    }
+    std::vector<std::string> projections {"sparse_only"};
+    std::vector<std::vector<std::string>> expected {{old_rows[0], "NULL"}, {new_rows[0], "3"}};
+    if (test_case.cap_sparse_stats) {
+        EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, "untracked"), nullptr);
+        projections.insert(projections.end(), {"z_known", "untracked"});
+        expected[0].insert(expected[0].end(), {"9", "NULL"});
+        expected[1].insert(expected[1].end(), {"9.5", "4"});
+    }
+    for (const auto& path : projections) {
+        SCOPED_TRACE(path);
+        std::vector<std::string> values;
+        ASSERT_TRUE(read_reopened_variant_path(segments[0], path, &values).ok());
+        ASSERT_EQ(values.size(), observed.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            observed[i].push_back(values[i]);
+        }
+    }
+    std::sort(observed.begin(), observed.end());
+    EXPECT_EQ(observed, expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+        V2Target, MixedCountZeroCompactionTest,
+        testing::Values(MixedCountZeroSchemaCase {false, 1, 1, VARIANT_SERIALIZE_V2},
+                        MixedCountZeroSchemaCase {true, 1, 2, VARIANT_SERIALIZE_V2}));
+
+INSTANTIATE_TEST_SUITE_P(
+        V1Target, MixedCountZeroCompactionTest,
+        testing::Values(MixedCountZeroSchemaCase {true, 1, 1, VARIANT_SERIALIZE_V1},
+                        MixedCountZeroSchemaCase {false, 2, 1, VARIANT_SERIALIZE_V1}));
+
+INSTANTIATE_TEST_SUITE_P(CappedSparseStats, MixedCountZeroCompactionTest,
+                         testing::Values(MixedCountZeroSchemaCase {true, 2, 1, VARIANT_SERIALIZE_V1,
+                                                                   true}));
 
 TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_large_values) {
     // A large VARIANT subcolumn must be flushed in bounded chunks: a single segment-sized

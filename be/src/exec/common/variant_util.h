@@ -86,6 +86,7 @@ struct VariantExtendedInfo {
             nested_paths;               // nested paths in this variant column
     PathToDataTypes path_to_data_types; // key: path, value: data types
     bool has_nested_group = false;      // whether this variant column has nested group
+    bool has_capped_sparse_input = false;
 };
 
 /// Returns number of dimensions in Array type. 0 if type is not array.
@@ -239,7 +240,8 @@ public:
     static void get_compaction_subcolumns_from_subpaths(
             VariantCompactionPaths& paths_set_info, const TabletColumnPtr parent_column,
             const TabletSchemaSPtr& target, const PathToDataTypes& path_to_data_types,
-            const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema);
+            const std::unordered_set<std::string>& sparse_paths, TabletSchemaSPtr& output_schema,
+            bool has_capped_sparse_input = false);
 
     static void get_compaction_subcolumns_from_data_types(VariantCompactionPaths& paths_set_info,
                                                           const TabletColumnPtr parent_column,
