@@ -416,10 +416,11 @@ Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c
     data_io_ctx.is_index_data = false;
     snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&data_io_ctx);
     Status status = reader.check_data_crc32c(crc32c);
-    // A disk read error here does not mean the file is damaged, but reporting it like damage
-    // lets the scan answer the predicate from the column. Nothing is cached, so the next query
-    // checks again.
-    if (status.is<ErrorCode::IO_ERROR>()) {
+    // A failed read does not mean the file is damaged, but reporting it like damage lets the scan
+    // answer the predicate from the column, and nothing is cached, so the next query checks again.
+    // Local disk errors return IO_ERROR; a local read that hits an unexpected end of file and
+    // failed object storage or HDFS reads return INTERNAL_ERROR.
+    if (status.is<ErrorCode::IO_ERROR>() || status.is<ErrorCode::INTERNAL_ERROR>()) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "reading bkd_data to check its crc32c failed, which is a read failure and not a "
                 "checksum mismatch: {}",

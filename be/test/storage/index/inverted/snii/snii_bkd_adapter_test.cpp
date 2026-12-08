@@ -947,11 +947,12 @@ TEST_F(SniiBkdAdapterTest, BkdDataIsCheckedAsPayloadNotAsIndexMetadata) {
     }
 }
 
-// An IO_ERROR while reading bkd_data for its checksum fails the open with
-// INVERTED_INDEX_FILE_CORRUPTED, so the scan evaluates the predicate on the column instead of
-// failing the query. Nothing is cached, so the next query opens the index and checks it again.
+// Fails the checksum read of bkd_data with `failure` and expects INVERTED_INDEX_FILE_CORRUPTED with
+// `failure`'s code and message, so the scan can evaluate the predicate on the column. Nothing may be
+// cached, so the next query opens the index, checks it again and answers.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
-TEST_F(SniiBkdAdapterTest, ReadFailureWhileCheckingBkdDataLetsTheScanFallBack) {
+void expect_bkd_data_read_failure_to_fall_back(const TabletIndex& meta, const std::string& path,
+                                               const Status& failure) {
     auto* env = ExecEnv::GetInstance();
     auto* previous_searcher_cache = env->get_inverted_index_searcher_cache();
     std::unique_ptr<InvertedIndexSearcherCache> searcher_cache(
@@ -960,16 +961,15 @@ TEST_F(SniiBkdAdapterTest, ReadFailureWhileCheckingBkdDataLetsTheScanFallBack) {
     DEFER(env->set_inverted_index_searcher_cache(previous_searcher_cache));
 
     const std::vector<Row> rows = sample_rows(3000, 500);
-    const std::string path = test_path("crc_read_failure");
-    write_segment(path, _meta, rows);
+    write_segment(path, meta, rows);
     NamedBlobFileRef data;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
     ASSERT_GT(data.length, 0U);
 
     QueryContextFixture fixture(/*enable_searcher_cache=*/true);
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&meta, open_file_reader(path));
     const InvertedIndexSearcherCache::CacheKey searcher_key(
-            reader->get_index_file_reader()->get_index_file_cache_key(&_meta));
+            reader->get_index_file_reader()->get_index_file_cache_key(&meta));
     const auto searcher_cached = [&] {
         InvertedIndexCacheHandle handle;
         return InvertedIndexSearcherCache::instance()->lookup(searcher_key, &handle);
@@ -977,13 +977,14 @@ TEST_F(SniiBkdAdapterTest, ReadFailureWhileCheckingBkdDataLetsTheScanFallBack) {
     const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
     {
         SniiReadRecorder recorder;
-        recorder.fail_reads_of(data, Status::IOError("disk error reading bkd_data"));
+        recorder.fail_reads_of(data, failure);
         const QueryOutcome outcome = query_snii_bkd(reader, &fixture, type, 0);
         EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
                 << outcome.status.to_string();
-        // The status keeps the read error and says it is not a checksum mismatch.
+        // The status keeps the read error's code and message, and says it is not a checksum
+        // mismatch.
         const std::string message = outcome.status.to_string();
-        EXPECT_NE(message.find("disk error reading bkd_data"), std::string::npos) << message;
+        EXPECT_NE(message.find(failure.to_string_no_stack()), std::string::npos) << message;
         EXPECT_NE(message.find("not a checksum mismatch"), std::string::npos) << message;
         EXPECT_FALSE(outcome.cached);
         EXPECT_FALSE(searcher_cached());
@@ -1000,8 +1001,22 @@ TEST_F(SniiBkdAdapterTest, ReadFailureWhileCheckingBkdDataLetsTheScanFallBack) {
     EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
 }
 
-// Only an IO_ERROR becomes INVERTED_INDEX_FILE_CORRUPTED. A cancelled read keeps its own code, so a
-// cancelled query stops instead of scanning the column.
+// Local disk errors return IO_ERROR.
+TEST_F(SniiBkdAdapterTest, IoErrorWhileCheckingBkdDataLetsTheScanFallBack) {
+    ASSERT_NO_FATAL_FAILURE(expect_bkd_data_read_failure_to_fall_back(
+            _meta, test_path("crc_io_error"), Status::IOError("disk error reading bkd_data")));
+}
+
+// A local read that hits an unexpected end of file, and a failed object storage or HDFS read,
+// return INTERNAL_ERROR.
+TEST_F(SniiBkdAdapterTest, InternalErrorWhileCheckingBkdDataLetsTheScanFallBack) {
+    ASSERT_NO_FATAL_FAILURE(expect_bkd_data_read_failure_to_fall_back(
+            _meta, test_path("crc_internal_error"),
+            Status::InternalError("failed to read bkd_data from object storage")));
+}
+
+// Only IO_ERROR and INTERNAL_ERROR become INVERTED_INDEX_FILE_CORRUPTED. A cancelled read keeps its
+// own code, so a cancelled query stops instead of scanning the column.
 TEST_F(SniiBkdAdapterTest, CancelledReadWhileCheckingBkdDataIsReturnedUnchanged) {
     const std::string path = test_path("crc_read_cancelled");
     write_segment(path, _meta, sample_rows(3000, 500));
