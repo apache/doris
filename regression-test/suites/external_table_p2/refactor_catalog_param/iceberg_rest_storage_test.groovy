@@ -304,8 +304,8 @@ suite("iceberg_rest_storage_test", "p2,external") {
         String s3_ak = context.config.otherConfigs.get("AWSAk")
         String s3_sk = context.config.otherConfigs.get("AWSSk")
         String s3_parent_path = requireStorageConfig("AWSS3Bucket")
-        String s3_endpoint = "https://s3.ap-east-1.amazonaws.com"
-        String s3_region = "ap-east-1"
+        String s3_endpoint = "https://${requireStorageConfig("AWSEndpoint")}"
+        String s3_region = requireStorageConfig("AWSRegion")
         String s3_storage_properties = """
           's3.access_key' = '${s3_ak}',
           's3.secret_key' = '${s3_sk}',
@@ -334,8 +334,8 @@ suite("iceberg_rest_storage_test", "p2,external") {
         String cos_ak = context.config.otherConfigs.get("txYunAk")
         String cos_sk = context.config.otherConfigs.get("txYunSk")
         String cos_parent_path = requireStorageConfig("COSS3Bucket");
-        String cos_endpoint = "https://cos.ap-beijing.myqcloud.com"
-        String cos_region = "ap-beijing"
+        String cos_endpoint = "https://${requireStorageConfig("txYunEndpoint")}"
+        String cos_region = requireStorageConfig("txYunRegion")
         String cos_region_param = """
          'cos.region' = '${cos_region}',
         """
@@ -350,9 +350,9 @@ suite("iceberg_rest_storage_test", "p2,external") {
         /****************OBS*******************/
         String obs_ak = context.config.otherConfigs.get("hwYunAk")
         String obs_sk = context.config.otherConfigs.get("hwYunSk")
-        String obs_parent_path = "doris-build"
-        String obs_endpoint = "https://obs.cn-north-4.myhuaweicloud.com"
-        String obs_region = "cn-north-4"
+        String obs_parent_path = requireStorageConfig("hwYunBucket")
+        String obs_endpoint = "https://${requireStorageConfig("hwYunEndpoint")}"
+        String obs_region = requireStorageConfig("hwYunRegion")
         String obs_region_param = """
          'obs.region' = '${obs_region}',
         """

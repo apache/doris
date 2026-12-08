@@ -208,9 +208,9 @@ suite("test_outfile_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("hwYunAk")
         sk = context.config.otherConfigs.get("hwYunSk")
-        s3_endpoint = "obs.cn-north-4.myhuaweicloud.com"
-        region = "cn-north-4"
-        bucket = "doris-build";
+        s3_endpoint = requireStorageConfig("hwYunEndpoint")
+        region = requireStorageConfig("hwYunRegion")
+        bucket = requireStorageConfig("hwYunBucket");
     } finally {
     }
 

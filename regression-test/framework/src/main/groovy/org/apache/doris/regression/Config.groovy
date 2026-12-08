@@ -791,59 +791,27 @@ class Config {
             config.otherConfigs.put("s3Provider", "${s3Provider}")
             log.info("Set s3Provider to '${s3Provider}' because not specify.".toString())
         }
-        if (config.otherConfigs.get("s3BucketName") == null) {
-            def s3BucketName = "doris-regression-hk"
-            if (config.s3Source == "aliyun") {
-                s3BucketName = "doris-regression-hk"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3BucketName = "doris-regression-bj"
-            } else if (config.s3Source == "tencent") {
-                s3BucketName = "doris-build-1308700295"
-            } else if (config.s3Source == "huawei") {
-                s3BucketName = "doris-build"
-            } else if (config.s3Source == "azure") {
-                s3BucketName = "qa-build"
-            } else if (config.s3Source == "gcp") {
-                s3BucketName = "doris-regression"
+        // Reuse provider-specific settings when the job does not set the generic fixture keys.
+        def ossKeys = ["aliYunBucket", "aliYunRegion", "aliYunEndpoint"]
+        def storageKeys = [
+            "aliyun": ossKeys,
+            "aliyun-internal": ossKeys,
+            "tencent": ["txYunBucket", "txYunRegion", "txYunEndpoint"],
+            "huawei": ["hwYunBucket", "hwYunRegion", "hwYunEndpoint"],
+            "azure": ["abfsContainer", "abfsRegion", "abfsEndpoint"],
+            "gcp": ["GCSS3Bucket", "GCSRegion", "GCSEndpoint"],
+        ][config.s3Source]
+        ["s3BucketName", "s3Region", "s3Endpoint"].eachWithIndex { key, index ->
+            if (!config.otherConfigs.get(key)) {
+                def storageKey = storageKeys?.getAt(index)
+                def value = System.getenv(key)
+                if (!value && storageKey != null) {
+                    value = config.otherConfigs.get(storageKey) ?: System.getenv(storageKey)
+                }
+                if (value) {
+                    config.otherConfigs.put(key, value)
+                }
             }
-            config.otherConfigs.put("s3BucketName", "${s3BucketName}")
-            log.info("Set s3BucketName to '${s3BucketName}' because not specify.".toString())
-        }
-        if (config.otherConfigs.get("s3Region") == null) {
-            def s3Region = "oss-cn-hongkong"
-            if (config.s3Source == "aliyun") {
-                s3Region = "oss-cn-hongkong"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3Region = "oss-cn-beijing"
-            } else if (config.s3Source == "tencent") {
-                s3Region = "ap-beijing"
-            } else if (config.s3Source == "huawei") {
-                s3Region = "cn-north-4"
-            } else if (config.s3Source == "azure") {
-                s3Region = "azure-region"
-            } else if (config.s3Source == "gcp") {
-                s3Region = "us-central1"
-            }
-            config.otherConfigs.put("s3Region", "${s3Region}")
-            log.info("Set s3Region to '${s3Region}' because not specify.".toString())
-        }
-        if (config.otherConfigs.get("s3Endpoint") == null) {
-            def s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-            if (config.s3Source == "aliyun") {
-                s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3Endpoint = "oss-cn-beijing-internal.aliyuncs.com"
-            } else if (config.s3Source == "tencent") {
-                s3Endpoint = "cos.ap-beijing.myqcloud.com"
-            } else if (config.s3Source == "huawei") {
-                s3Endpoint = "obs.cn-north-4.myhuaweicloud.com"
-            } else if (config.s3Source == "azure") {
-                s3Endpoint = "azure-endpoint"
-            } else if (config.s3Source == "gcp") {
-                s3Endpoint = "storage.googleapis.com"
-            }
-            config.otherConfigs.put("s3Endpoint", "${s3Endpoint}")
-            log.info("Set s3Endpoint to '${s3Endpoint}' because not specify.".toString())
         }
 
         if (config.caseNamePrefix == null) {

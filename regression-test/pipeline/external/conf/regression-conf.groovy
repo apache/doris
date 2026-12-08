@@ -183,7 +183,6 @@ es_8_port=39200
 cacheDataPath = "/data/regression/"
 
 s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
 
 // for multi cloud test case, eg. paimon_base_filesystem
 aliYunAk="***********"
@@ -279,12 +278,12 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
 // Reviewed defaults for CI using the unmodified framework and rootless runtime.
 // Preserve other environments; addresses, local paths, credentials and build IDs are injected at deployment.
 if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
-    // Use the existing read-only regression fixtures in Hong Kong.
-    s3BucketName = "doris-regression-hk"
-    s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-    s3Region = "oss-cn-hongkong"
     s3FixtureProtocol = "https"
-    ciFixtureBaseUrl = "https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com"
+    def fixtureBucket = System.getenv("s3BucketName") ?: System.getenv("aliYunBucket")
+    def fixtureEndpoint = System.getenv("s3Endpoint") ?: System.getenv("aliYunEndpoint")
+    if (fixtureBucket && fixtureEndpoint) {
+        ciFixtureBaseUrl = "https://${fixtureBucket}.${fixtureEndpoint}"
+    }
     ciFixtureStsEnabled = true
     ciScopedDynamicFixturesEnabled = true
     ciFixtureProfile = "external"

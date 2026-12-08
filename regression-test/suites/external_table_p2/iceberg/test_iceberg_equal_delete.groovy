@@ -22,8 +22,8 @@ suite("test_iceberg_equal_delete", "p2,external") {
     }
 
     String catalog = "test_iceberg_equal_delete"
-    String access_key = context.config.otherConfigs.get("dlf_access_key")
-    String secret_key = context.config.otherConfigs.get("dlf_secret_key")
+    String access_key = requireStorageConfig("aliYunAk")
+    String secret_key = requireStorageConfig("aliYunSk")
 
 
     String bucket = requireStorageConfig("aliYunBucket")

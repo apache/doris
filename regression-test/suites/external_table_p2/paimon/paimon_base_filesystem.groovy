@@ -80,7 +80,7 @@ suite("paimon_base_filesystem", "p2,external") {
             create catalog if not exists ${catalog_obs} properties (
                 "type" = "paimon",
                 "paimon.catalog.type"="filesystem",
-                "warehouse" = "obs://doris-build/regression/paimon1",
+                "warehouse" = "obs://${requireStorageConfig("hwYunBucket")}/regression/paimon1",
                 "obs.access_key"="${hwYunAk}",
                 "obs.secret_key"="${hwYunSk}",
                 "obs.endpoint"="obs.cn-north-4.myhuaweicloud.com"

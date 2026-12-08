@@ -57,16 +57,18 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             // ignore
         }
 
-        String qaBuildBucket = requireStorageConfig("qaBuildBucket")
-        String qaBuildEndpoint = requireStorageConfig("qaBuildEndpoint")
-        sql """CREATE FILE "mysql_ca.pem"
-            IN ${currentDb}
-            PROPERTIES
-            (
-                "url" = "http://${qaBuildBucket}.${qaBuildEndpoint}/jianxu/root.crt",
-                "catalog" = "streaming_job"
-            )
-        """
+        String caBucket = requireStorageConfig("aliYunBucket")
+        String caEndpoint = requireStorageConfig("aliYunEndpoint")
+        withOssCertificateUrl(caBucket, caEndpoint, "jianxu/root.crt") { certificateUrl ->
+            sql """CREATE FILE "mysql_ca.pem"
+                IN ${currentDb}
+                PROPERTIES
+                (
+                    "url" = "${certificateUrl}",
+                    "catalog" = "streaming_job"
+                )
+            """
+        }
 
         sql """CREATE JOB ${jobName}
                 ON STREAMING

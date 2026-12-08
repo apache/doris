@@ -422,13 +422,13 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     /****************COS*******************/
     String cos_ak = context.config.otherConfigs.get("txYunAk")
     String cos_sk = context.config.otherConfigs.get("txYunSk")
-    String cos_endpoint = "cos.ap-beijing.myqcloud.com"
-    String cos_region = "ap-beijing"
+    String cos_endpoint = requireStorageConfig("txYunEndpoint")
+    String cos_region = requireStorageConfig("txYunRegion")
     String cos_region_param = """
               'cos.region' = '${cos_region}',
     """
 
-    String cos_parent_path = "doris-build-1308700295";
+    String cos_parent_path = requireStorageConfig("txYunBucket");
 
     String cos_storage_properties = """
               'cos.access_key' = '${cos_ak}',

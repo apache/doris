@@ -351,8 +351,8 @@ suite("iceberg_and_hive_on_glue", "p2,external") {
     /*--------GLUE START-----------*/
     String s3_ak = context.config.otherConfigs.get("AWSAK")
     String s3_sk = context.config.otherConfigs.get("AWSSK")
-    String s3_endpoint = "http://s3.ap-east-1.amazonaws.com/"
-    String s3_region = "ap-east-1"
+    String s3_endpoint = "http://${requireStorageConfig("AWSEndpoint")}/"
+    String s3_region = requireStorageConfig("AWSRegion")
     String s3_warehouse = "s3://${requireStorageConfig("AWSS3Bucket")}/iceberg-glue/"
 
 
