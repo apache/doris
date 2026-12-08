@@ -111,7 +111,9 @@ suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
                 }
                 jsonResponse(exchange, 200, ["metadata-location": "gs://fixture-bucket/v1.metadata.json",
                         metadata: metadata, "storage-credentials": invalid ? [] : credentials,
-                        config: invalidConfig])
+                        // Refresh controls apply to OAuth scopes without replacing the catalog HMAC identity.
+                        config: ["gcs.oauth2.refresh-credentials-endpoint": endpoint + "/v1/credentials",
+                                "gcs.oauth2.refresh-credentials-enabled": "true"] + invalidConfig])
             } else {
                 boolean nativeApi = path.startsWith("/storage/v1/b/fixture-bucket/o/")
                         || path.startsWith("/download/storage/v1/b/fixture-bucket/o/")
