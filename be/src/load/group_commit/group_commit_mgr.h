@@ -206,10 +206,10 @@ private:
     // fragment_instance_id to load_block_queue
     std::unordered_map<UniqueId, std::shared_ptr<LoadBlockQueue>> _load_block_queues;
     bool _is_creating_plan_fragment = false;
-    // user_load_id -> <create_plan_dep, put_block_dep, base_schema_version, index_size, data_types>
+    // user_load_id -> <create_plan_dep, put_block_dep, base_schema_version, index_size, data_types, pending_at_submission>
     std::unordered_map<UniqueId,
                        std::tuple<std::shared_ptr<Dependency>, std::shared_ptr<Dependency>, int64_t,
-                                  int64_t, DataTypes>>
+                                  int64_t, DataTypes, bool>>
             _create_plan_deps;
     // Requests whose serialized types no longer match a newly created plan.
     std::set<UniqueId> _incompatible_load_ids;

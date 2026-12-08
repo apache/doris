@@ -351,7 +351,7 @@ Status GroupCommitTable::get_first_block_load_queue(
     }
     _create_plan_deps.emplace(load_id,
                               std::make_tuple(create_plan_dep, put_block_dep, base_schema_version,
-                                              index_size, data_types));
+                                              index_size, data_types, false));
     [[maybe_unused]] auto submit_st = _submit_create_group_commit_load();
     RETURN_IF_ERROR(try_to_get_matched_queue(need_create_plan));
     if (need_create_plan) {
@@ -416,6 +416,10 @@ Status GroupCommitTable::_submit_create_group_commit_load() {
 
     auto mem_tracker = _group_commit_mgr->group_commit_mem_tracker();
     int be_exe_version = _create_plan_be_exe_version;
+    // Only requests already pending at submission can be rejected by this plan.
+    for (auto& [_, info] : _create_plan_deps) {
+        std::get<5>(info) = true;
+    }
     _is_creating_plan_fragment = true;
     auto submit_st = _thread_pool->submit_func([&, be_exe_version, mem_tracker] {
         std::shared_ptr<LoadBlockQueue> created_load_block_queue;
@@ -446,7 +450,8 @@ Status GroupCommitTable::_submit_create_group_commit_load() {
                             create_dep->set_ready();
                             success_load_ids.emplace_back(id);
                         }
-                    } else if (created_load_block_queue->schema_version == std::get<2>(load_info) &&
+                    } else if (std::get<5>(load_info) &&
+                               created_load_block_queue->schema_version == std::get<2>(load_info) &&
                                created_load_block_queue->index_size == std::get<3>(load_info)) {
                         // Matching schema but different execution types means the switch raced
                         // this plan. Fail just this request before it can write mixed WAL.
@@ -629,7 +634,8 @@ Status GroupCommitTable::_create_group_commit_load(
                         create_dep->set_ready();
                         success_load_ids.emplace_back(id);
                     }
-                } else if (load_block_queue->schema_version == std::get<2>(load_info) &&
+                } else if (std::get<5>(load_info) &&
+                           load_block_queue->schema_version == std::get<2>(load_info) &&
                            load_block_queue->index_size == std::get<3>(load_info)) {
                     // Do not attach a request planned on the other side of a Variant switch.
                     _incompatible_load_ids.emplace(id);
