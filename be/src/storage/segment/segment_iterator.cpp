@@ -1398,16 +1398,17 @@ bool SegmentIterator::_is_literal_node(const TExprNodeType::type& node_type) {
     }
 }
 
-Status SegmentIterator::_extract_common_expr_columns(const VExprSPtr& expr) {
+Status SegmentIterator::_extract_common_expr_columns(const VExprSPtr& expr,
+                                                     bool runtime_generated) {
     auto& children = expr->children();
     for (int i = 0; i < children.size(); ++i) {
-        RETURN_IF_ERROR(_extract_common_expr_columns(children[i]));
+        RETURN_IF_ERROR(_extract_common_expr_columns(children[i], runtime_generated));
     }
 
     auto node_type = expr->node_type();
     if (node_type == TExprNodeType::SLOT_REF) {
         auto slot_expr = std::dynamic_pointer_cast<doris::VSlotRef>(expr);
-        _mark_common_expr_column(_schema->column_id(slot_expr->column_id()));
+        _mark_common_expr_column(_schema->column_id(slot_expr->column_id()), runtime_generated);
     } else if (node_type == TExprNodeType::VIRTUAL_SLOT_REF) {
         std::shared_ptr<VirtualSlotRef> virtual_slot_ref =
                 std::dynamic_pointer_cast<VirtualSlotRef>(expr);
@@ -1415,18 +1416,23 @@ Status SegmentIterator::_extract_common_expr_columns(const VExprSPtr& expr) {
         // no value, so an expression on the score reads the score column like a stored column.
         if (_score_runtime != nullptr && cast_set<size_t>(virtual_slot_ref->column_id()) ==
                                                  _score_runtime->get_dest_column_idx()) {
-            _mark_common_expr_column(_schema->column_id(virtual_slot_ref->column_id()));
+            _mark_common_expr_column(_schema->column_id(virtual_slot_ref->column_id()),
+                                     runtime_generated);
             return Status::OK();
         }
-        RETURN_IF_ERROR(_extract_common_expr_columns(virtual_slot_ref->get_virtual_column_expr()));
+        RETURN_IF_ERROR(_extract_common_expr_columns(virtual_slot_ref->get_virtual_column_expr(),
+                                                     runtime_generated));
     }
 
     return Status::OK();
 }
 
-void SegmentIterator::_mark_common_expr_column(ColumnId cid) {
+void SegmentIterator::_mark_common_expr_column(ColumnId cid, bool runtime_generated) {
     _is_common_expr_column[cid] = true;
     _common_expr_columns.insert(cid);
+    if (runtime_generated) {
+        _runtime_common_expr_columns.insert(cid);
+    }
 }
 
 bool SegmentIterator::_check_apply_by_inverted_index(std::shared_ptr<ColumnPredicate> pred) {
@@ -2528,7 +2534,11 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
     _is_common_expr_column.resize(_schema->columns().size(), false);
     if (!_common_expr_ctxs_push_down.empty()) {
         for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
-            RETURN_IF_ERROR(_extract_common_expr_columns(expr_ctx->root()));
+            const auto& root = expr_ctx->root();
+            // TopN filters and runtime filters are attached to the scan on BE after the FE
+            // planner computed nested predicate access paths.
+            RETURN_IF_ERROR(_extract_common_expr_columns(
+                    root, root->is_topn_filter() || root->is_rf_wrapper()));
         }
         if (!_common_expr_columns.empty()) {
             _is_need_expr_eval = true;
@@ -2541,7 +2551,12 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
                     _columns_to_filter.push_back(loc);
 
                     const auto field_type = _schema->column(cid)->type();
-                    if (_is_common_expr_column[cid] && _enable_prune_nested_column &&
+                    // Runtime-generated expressions may read fields outside the FE predicate
+                    // paths, e.g. ORDER BY s.a with WHERE on s.b. Keep the NORMAL read phase
+                    // so every access path is materialized before evaluating the expression.
+                    if (_is_common_expr_column[cid] &&
+                        !_runtime_common_expr_columns.contains(cid) &&
+                        _enable_prune_nested_column &&
                         (field_type == FieldType::OLAP_FIELD_TYPE_STRUCT ||
                          field_type == FieldType::OLAP_FIELD_TYPE_ARRAY ||
                          field_type == FieldType::OLAP_FIELD_TYPE_MAP)) {

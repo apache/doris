@@ -312,8 +312,9 @@ private:
 
     bool _can_evaluated_by_vectorized(std::shared_ptr<ColumnPredicate> predicate);
 
-    [[nodiscard]] Status _extract_common_expr_columns(const VExprSPtr& expr);
-    void _mark_common_expr_column(ColumnId cid);
+    [[nodiscard]] Status _extract_common_expr_columns(const VExprSPtr& expr,
+                                                      bool runtime_generated = false);
+    void _mark_common_expr_column(ColumnId cid, bool runtime_generated);
     // same with _extract_common_expr_columns, but only extract columns that can be used for index
     [[nodiscard]] Status _execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& selected_size,
                                               Block* block);
@@ -421,6 +422,9 @@ private:
     // columns to read after predicate evaluation and remaining expr execute
     std::vector<ColumnId> _non_predicate_columns;
     std::set<ColumnId> _common_expr_columns;
+    // BE-generated TopN/runtime filters may access nested fields outside the FE predicate
+    // access paths. Read all access paths before evaluating expressions on these columns.
+    std::set<ColumnId> _runtime_common_expr_columns;
     // remember the rowids we've read for the current row block.
     // could be a local variable of next_batch(), kept here to reuse vector memory
     std::vector<rowid_t> _block_rowids;
