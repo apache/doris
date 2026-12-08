@@ -100,6 +100,6 @@ public class IcebergConnectorProvider implements ConnectorProvider {
                         "gcs.encryption-key", "gcs.decryption-key"))
                 // Standalone DLF proxies open HMS clients too; Hive's surface only covers HMS catalogs.
                 .withSsrfEndpoints("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris")
-                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint");
+                .withSsrfEndpoints(443, "gcs.service.host", "dlf.endpoint", "dlf.catalog.endpoint");
     }
 }

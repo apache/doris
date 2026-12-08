@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.InetSocketAddress;
@@ -702,6 +703,34 @@ class IcebergGcsFileIORoutingTest {
             Assertions.assertEquals(0, rejected.get());
         } finally {
             server.stop(0);
+        }
+    }
+
+    @ParameterizedTest
+    @NullAndEmptySource
+    @ValueSource(strings = {" ", "\t", "\u2003"})
+    void blankHmacKeysPreserveOperatorAdcWithSdkOptions(String accessKey) throws Exception {
+        Map<String, String> raw = hmacProperties();
+        if (accessKey == null) {
+            raw.remove("gs.access_key");
+            raw.remove("gs.secret_key");
+        } else {
+            raw.put("gs.access_key", accessKey);
+            raw.put("gs.secret_key", accessKey);
+        }
+        raw.put("gs.credential_provider_type", "DEFAULT");
+        raw.put("gcs.user-project", "fixture-billing");
+        GcsFileSystemProperties storage = GcsFileSystemProperties.of(raw);
+        Configuration conf = IcebergCatalogFactory.buildHadoopConfiguration(raw, storage.toHadoopConfigurationMap());
+        Assertions.assertEquals("APPLICATION_DEFAULT", conf.get("fs.gs.auth.type"));
+        try (NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO()) {
+            original.setConf(conf);
+            original.initialize(options(raw, storage));
+            Assertions.assertEquals(GCS, original.ioClass(LOCATION).getName());
+            try (ResolvingFileIO restored = SerializationUtil.deserializeFromBytes(
+                    SerializationUtil.serializeToBytes(original))) {
+                Assertions.assertEquals(GCS, restored.ioClass(LOCATION).getName());
+            }
         }
     }
 
