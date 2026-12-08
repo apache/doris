@@ -215,7 +215,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_keeps_block_class) {
     EXPECT_EQ(queue_size(cache, FileCacheType::INDEX), 2 * kBlockSize);
 }
 
-TEST_F(BlockFileCacheTest, ttl_policy_disposable_hit_updates_lru) {
+TEST_F(BlockFileCacheTest, ttl_policy_disposable_hit_preserves_lru_order) {
     TtlPolicyTestGuard guard;
     test::set_config(config::enable_file_cache_async_touch_on_get_or_set, false);
     test::set_config(config::enable_file_cache_query_limit, false);
@@ -237,8 +237,8 @@ TEST_F(BlockFileCacheTest, ttl_policy_disposable_hit_updates_lru) {
     fill(cache, "B", 1, normal);
     cache.get_or_set(BlockFileCache::hash("A"), 0, kBlockSize, disposable);
     fill(cache, "C", 1, normal);
-    EXPECT_TRUE(is_cached(cache, "A", 0));
-    EXPECT_FALSE(is_cached(cache, "B", 0));
+    EXPECT_FALSE(is_cached(cache, "A", 0));
+    EXPECT_TRUE(is_cached(cache, "B", 0));
     EXPECT_TRUE(is_cached(cache, "C", 0));
 }
 

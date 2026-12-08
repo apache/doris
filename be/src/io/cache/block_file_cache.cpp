@@ -713,9 +713,7 @@ FileBlockCell* BlockFileCache::get_cell(const UInt128Wrapper& hash, size_t offse
 }
 
 bool BlockFileCache::need_to_move(FileCacheType cell_type, FileCacheType query_type) const {
-    // Even a disposable read counts as a hit for eviction within the TTL queue.
-    return cell_type == FileCacheType::TTL ||
-           (query_type != FileCacheType::DISPOSABLE && cell_type != FileCacheType::DISPOSABLE);
+    return query_type != FileCacheType::DISPOSABLE && cell_type != FileCacheType::DISPOSABLE;
 }
 
 FileBlocks BlockFileCache::get_impl(const UInt128Wrapper& hash, const CacheContext& context,
