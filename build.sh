@@ -505,7 +505,7 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
     # Compilation images may contain only installed artifacts; never erase them without a rebuild source.
     if [[ ! -f "${DORIS_THIRDPARTY}/build-thirdparty.sh" ]]; then
         echo "Third-party dependencies require a rebuild, but build-thirdparty.sh is missing." >&2
-        echo "Refresh the compilation image or set DORIS_THIRDPARTY to a complete third-party source tree." >&2
+        echo "Refresh the compilation image or set DORIS_THIRDPARTY to a complete third-party source tree matching this Doris revision." >&2
         exit 1
     fi
     echo "Thirdparty libraries need to be build ..."
@@ -517,6 +517,8 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
     else
         bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" --clean
     fi
+    # An external source tree can rebuild successfully with older dependency pins.
+    require_zstd_provenance "${DORIS_THIRDPARTY}/installed"
 fi
 
 update_submodule() {
@@ -1737,20 +1739,6 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
     # library to a UUID-suffixed file and loads that copy for the asking classloader. Each plugin,
     # and libhdfs on the system classpath beside them, gets a binding of its own.
 
-    . "${DORIS_HOME}/build-support/python3.sh"
-    # A native-only rebuild retains managed Java artifacts. Audit them too.
-    # An explicit module exclusion can leave a valid package with no zstd consumers.
-    zstd_jni_dirs=("${DORIS_OUTPUT}/be/lib")
-    for zstd_jni_dir in "${DORIS_OUTPUT}/be/plugins/jni" \
-        "${DORIS_OUTPUT}/be/plugins/jni_fs/jindofs" "${DORIS_OUTPUT}/be/plugins/jni_fs/juicefs"; do
-        if [[ -d "${zstd_jni_dir}" ]]; then
-            zstd_jni_dirs+=("${zstd_jni_dir}")
-        fi
-    done
-    doris_python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 --allow-empty \
-        "${zstd_jni_dirs[@]}"
-    unset zstd_jni_dirs zstd_jni_dir
-
     FLUSS_BE_PLUGIN="${DORIS_OUTPUT}/be/plugins/jni/fluss"
     if [[ -d "${FLUSS_BE_PLUGIN}" ]]; then
         . "${DORIS_HOME}/docker/thirdparties/rocksdb-jni-helpers.sh"
@@ -1817,6 +1805,23 @@ if [[ "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then
     rm -rf "${DORIS_OUTPUT}/be/lib/cdc_client"/*
     cp -r -p "${DORIS_HOME}/fs_brokers/cdc_client/target/cdc-client.jar" "${DORIS_OUTPUT}/be/lib/cdc_client/"
     cd "${DORIS_HOME}"
+fi
+
+# Audit managed BE Java artifacts after the CDC client has been deployed.
+if [[ "${OUTPUT_BE_BINARY}" -eq 1 || "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then
+    . "${DORIS_HOME}/build-support/python3.sh"
+    # Native-only builds retain managed Java artifacts, including the CDC boot JAR.
+    # Explicit module exclusions can leave a valid package with no zstd consumers.
+    zstd_jni_dirs=("${DORIS_OUTPUT}/be/lib")
+    for zstd_jni_dir in "${DORIS_OUTPUT}/be/plugins/jni" \
+        "${DORIS_OUTPUT}/be/plugins/jni_fs/jindofs" "${DORIS_OUTPUT}/be/plugins/jni_fs/juicefs"; do
+        if [[ -d "${zstd_jni_dir}" ]]; then
+            zstd_jni_dirs+=("${zstd_jni_dir}")
+        fi
+    done
+    doris_python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 --allow-empty \
+        "${zstd_jni_dirs[@]}"
+    unset zstd_jni_dirs zstd_jni_dir
 fi
 
 if [[ ${BUILD_CLOUD} -eq 1 ]]; then

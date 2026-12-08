@@ -56,7 +56,7 @@ class PaimonBuildTest(unittest.TestCase):
                               cwd=self.work, text=True, capture_output=True)
 
     def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False,
-                      build_be=1, compile_bench=0, expect_reuse=False, stale=None):
+                      build_be=1, compile_bench=0, expect_reuse=False, stale=None, rebuild_stale=None):
         # Subtests share the fixture directory; a prior rebuild must not mask a later skipped gate.
         (self.work / "build.log").unlink(missing_ok=True)
         if missing is not None:
@@ -82,10 +82,23 @@ class PaimonBuildTest(unittest.TestCase):
                 self.write("installed/lib64/" + archive + ".zstd-1.6.0.sha256", "\n".join(entries) + "\n")
         # Execute the real installation gate, replacing only the expensive build.
         if not installed_only:
-            self.executable("build-thirdparty.sh", 'printf "%s\\n" "$*" > "$BUILD_LOG"\n')
+            self.executable("build-thirdparty.sh", '''
+printf "%s\\n" "$*" > "$BUILD_LOG"
+. "${DORIS_HOME}/thirdparty/zstd-provenance.sh"
+mkdir -p "${DORIS_THIRDPARTY}/installed/lib64"
+for archive in libzstd.a liblance_c.a libpaimon_c.a; do
+    echo rebuilt > "${DORIS_THIRDPARTY}/installed/lib64/${archive}"
+done
+for archive in libzstd.a liblance_c.a libpaimon_c.a; do
+    if [[ "${REBUILD_STALE}" != all && "${REBUILD_STALE}" != "${archive}" ]]; then
+        record_zstd_provenance "${DORIS_THIRDPARTY}/installed" "${archive}"
+    fi
+done
+''')
         self.env.update(DORIS_HOME=str(ROOT), DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
                         CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"),
-                        BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench))
+                        BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench),
+                        REBUILD_STALE=rebuild_stale or "")
         result = self.run_bash(gate)
         rebuild = (missing is not None or expect_rebuild) and not expect_reuse
         if installed_only and rebuild:
@@ -93,15 +106,26 @@ class PaimonBuildTest(unittest.TestCase):
             self.assertIn("Refresh the compilation image", result.stderr)
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
             return
+        if rebuild_stale:
+            self.assertNotEqual(result.returncode, 0, "A successful builder must not admit stale archives")
+            self.assertIn("matching this Doris revision", result.stderr)
+            self.assertTrue((self.work / "build.log").exists())
+            return
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.work / "build.log").exists(), rebuild)
         if rebuild:
             args = (self.work / "build.log").read_text().strip()
             self.assertEqual(args, "-j 2" + (" --clean" if clean else ""))
             # A full rebuild also replaces Lance built with the previous Rust version.
-            self.assertFalse((self.work / "installed/lib64/liblance_c.a").exists())
+            self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "rebuilt\n")
         else:
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
+
+    def test_successful_stale_rebuild_is_rejected(self):
+        for stale in ("all", "libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+            with self.subTest(stale=stale):
+                self.check_install("Linux", None, expect_rebuild=True, stale="libzstd.a",
+                                   rebuild_stale=stale)
 
     def test_each_stale_native_archive_rebuilds(self):
         for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):

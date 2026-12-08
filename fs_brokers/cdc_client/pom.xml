@@ -64,6 +64,7 @@ under the License.
         <spring.version>3.5.7</spring.version>
         <flink.version>1.20.3</flink.version>
         <flink.cdc.version>3.6.0-1.20</flink.cdc.version>
+        <zstd-jni.version>1.6.0-1</zstd-jni.version>
         <slf4j.version>1.7.36</slf4j.version>
         <doris.version>1.2-SNAPSHOT</doris.version>
         <spotless.version>2.43.0</spotless.version>
@@ -82,6 +83,17 @@ under the License.
              surefire/failsafe run the reader path directly without going through that fork. -->
         <test.add.opens>--add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.math=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED</test.add.opens>
     </properties>
+
+    <!-- This reactor does not inherit fe/pom.xml. Pin both the MySQL binlog and Kafka paths. -->
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>com.github.luben</groupId>
+                <artifactId>zstd-jni</artifactId>
+                <version>${zstd-jni.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>

@@ -33,4 +33,7 @@ echo "Install cdc client..."
 cd "${CDC_CLIENT_HOME}"
 "${MVN_CMD}" package -DskipTests
 
+. "${DORIS_HOME}/build-support/python3.sh"
+doris_python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 "${CDC_CLIENT_HOME}/target"
+
 echo "Finished"

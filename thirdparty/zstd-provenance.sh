@@ -24,7 +24,7 @@ record_zstd_provenance() (
     local archive="$2" stamp
     stamp="$(mktemp ".${archive}.zstd-1.6.0.XXXXXX")"
     trap 'rm -f "${stamp}"' EXIT
-    sha256sum "${archive}" libzstd.a > "${stamp}"
+    sha256sum "${archive}" libzstd.a >"${stamp}"
     mv -f "${stamp}" "${archive}.zstd-1.6.0.sha256"
 )
 
@@ -40,3 +40,12 @@ check_zstd_provenance() (
         fi
     done
 )
+
+# Both server and standalone unit-test builds must use this checkout's decoder.
+require_zstd_provenance() {
+    if ! check_zstd_provenance "$1"; then
+        echo "Third-party zstd validation failed for $1; these archives cannot be used by this build." >&2
+        echo "Refresh the compilation image or rebuild zstd, lance_c and paimon_rust from a source tree matching this Doris revision." >&2
+        return 1
+    fi
+}

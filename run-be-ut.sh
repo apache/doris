@@ -261,6 +261,11 @@ if [[ "${JEMALLOC_HOOK}" -eq 1 ]]; then
     exit 0
 fi
 
+# The full BE UT links the same native archives as the server. Check before
+# submodule setup or compilation; the allocator-only test above does not use them.
+. "${DORIS_HOME}/thirdparty/zstd-provenance.sh"
+require_zstd_provenance "${DORIS_THIRDPARTY}/installed"
+
 CMAKE_BUILD_TYPE="${BUILD_TYPE_UT:-ASAN}"
 CMAKE_BUILD_TYPE="$(echo "${CMAKE_BUILD_TYPE}" | awk '{ print(toupper($0)) }')"
 

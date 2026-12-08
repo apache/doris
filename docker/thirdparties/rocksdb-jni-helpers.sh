@@ -24,11 +24,14 @@ FROCKSDB_SHA256="ddc8156ac63cd0c9ba19d1b64f41a86281e6f6a4d41fbb070a13f59c12b9497
 
 rocksdb_jni_entry() {
     case "$1/$2" in
-        Linux/x86_64) echo librocksdbjni-linux64.so ;;
-        Linux/aarch64) echo librocksdbjni-linux-aarch64.so ;;
-        Darwin/x86_64) echo librocksdbjni-osx-x86_64.jnilib ;;
-        Darwin/arm64|Darwin/aarch64) echo librocksdbjni-osx-arm64.jnilib ;;
-        *) echo "Unsupported RocksDB JNI target: $1/$2" >&2; return 1 ;;
+    Linux/x86_64) echo librocksdbjni-linux64.so ;;
+    Linux/aarch64) echo librocksdbjni-linux-aarch64.so ;;
+    Darwin/x86_64) echo librocksdbjni-osx-x86_64.jnilib ;;
+    Darwin/arm64 | Darwin/aarch64) echo librocksdbjni-osx-arm64.jnilib ;;
+    *)
+        echo "Unsupported RocksDB JNI target: $1/$2" >&2
+        return 1
+        ;;
     esac
 }
 
@@ -59,14 +62,15 @@ rocksdb_jni_build_locked() (
     } | sha256sum | awk '{print $1}')
     build_dir="${cache_dir}/build-${fingerprint}"
     library="${build_dir}/${entry}"
-    if [[ ! -f "${build_dir}/complete" ]]; then
+    if [[ ! -s "${build_dir}/complete" ]] ||
+        ! (cd "${build_dir}" && sha256sum --check --status complete); then
         archive=$(lance_native_download "${cache_dir}" "frocksdb-${FROCKSDB_REVISION}.tar.gz" \
             "https://codeload.github.com/ververica/frocksdb/tar.gz/${FROCKSDB_REVISION}" "${FROCKSDB_SHA256}")
         rm -rf "${build_dir}"
         mkdir -p "${build_dir}/source"
         tar xzf "${archive}" --strip-components=1 -C "${build_dir}/source"
         cd "${build_dir}/source"
-        patch --batch --fuzz=0 -p1 < "${patch_file}" >&2
+        patch --batch --fuzz=0 -p1 <"${patch_file}" >&2
         # Disable host compression detection. These flags and archives supply all five codecs.
         export ROCKSDB_DISABLE_SNAPPY=1 ROCKSDB_DISABLE_ZLIB=1 ROCKSDB_DISABLE_BZIP=1
         export ROCKSDB_DISABLE_LZ4=1 ROCKSDB_DISABLE_ZSTD=1
@@ -75,7 +79,7 @@ rocksdb_jni_build_locked() (
         unset ROCKSDB_USE_IO_URING ROCKSDB_USE_LIBRADOS
         local jdk_home="${JAVA_HOME:-}"
         if [[ -z "${jdk_home}" ]]; then
-            jdk_home=$("${JAVA:-java}" -XshowSettings:properties -version 2>&1 | \
+            jdk_home=$("${JAVA:-java}" -XshowSettings:properties -version 2>&1 |
                 sed -n 's/^[[:space:]]*java.home = //p')
         fi
         export JAVA_HOME="${jdk_home}" PATH="${jdk_home}/bin:${PATH}"
@@ -107,9 +111,9 @@ version = library.ZSTD_versionString()
 if version != b"1.6.0":
     sys.exit("RocksDB JNI contains unexpected zstd: " + repr(version))
 PYTHON
-        (cd "${build_dir}" && sha256sum "${entry}" > complete)
+        # The build lock protects this directory. Publish only a complete checksum.
+        (cd "${build_dir}" && sha256sum "${entry}" >complete.tmp && mv -f complete.tmp complete)
     fi
-    (cd "${build_dir}" && sha256sum --check --status complete)
     printf '%s\n' "${library}"
 )
 

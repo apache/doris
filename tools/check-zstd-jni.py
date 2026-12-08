@@ -19,9 +19,29 @@
 """Reject old or embedded zstd-jni copies in the directories of a distribution."""
 
 import argparse
+import io
 from pathlib import Path
 import re
 import zipfile
+
+
+def check_archive(archive, location, name, version, errors):
+    entries = archive.namelist()
+    classes = any(re.search(r"(^|/)com/github/luben/zstd/", entry) for entry in entries)
+    natives = [entry for entry in entries if re.search(r"(^|/)libzstd-jni-", entry)]
+    providers = int(classes or bool(natives))
+    if providers:
+        if name != f"zstd-jni-{version}.jar":
+            errors.append(f"{location}: embedded or unmanaged zstd-jni")
+        for entry in natives:
+            if not re.search(r"/libzstd-jni-" + re.escape(version) + r"\.(so|dylib|dll)$", entry):
+                errors.append(f"{location}!/{entry}: unexpected native version")
+    for entry in entries:
+        if entry.endswith(".jar"):
+            with zipfile.ZipFile(io.BytesIO(archive.read(entry))) as nested:
+                providers += check_archive(nested, f"{location}!/{entry}",
+                                           entry.rsplit("/", 1)[-1], version, errors)
+    return providers
 
 
 def check(paths, version, allow_empty=False):
@@ -32,16 +52,7 @@ def check(paths, version, allow_empty=False):
             errors.append(f"{root}: missing distribution directory")
         for jar in sorted(root.rglob("*.jar")):
             with zipfile.ZipFile(jar) as archive:
-                entries = archive.namelist()
-            classes = any(re.search(r"(^|/)com/github/luben/zstd/", name) for name in entries)
-            natives = [name for name in entries if re.search(r"(^|/)libzstd-jni-", name)]
-            if classes or natives:
-                providers += 1
-                if jar.name != f"zstd-jni-{version}.jar":
-                    errors.append(f"{jar}: embedded or unmanaged zstd-jni")
-                for name in natives:
-                    if not re.search(r"/libzstd-jni-" + re.escape(version) + r"\.(so|dylib|dll)$", name):
-                        errors.append(f"{jar}!/{name}: unexpected native version")
+                providers += check_archive(archive, str(jar), jar.name, version, errors)
     if providers == 0 and not allow_empty:
         errors.append("No zstd-jni provider found")
     for error in errors:
