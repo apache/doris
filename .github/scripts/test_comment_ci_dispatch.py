@@ -50,23 +50,24 @@ else:
     replies = json.loads((root / "replies").read_text())
     status, reply = replies.pop(0)
     (root / "replies").write_text(json.dumps(replies))
+    if status == 0:
+        sys.exit(28)
     pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(reply))
     print(status, end="")
 """)
-            (root / "sleep").write_text("#!/bin/sh\nexit 0\n")
-            for name in ("sleep", "curl"):
-                (root / name).chmod(0o755)
+            (root / "curl").chmod(0o755)
             env = dict(os.environ, PATH=temp + os.pathsep + os.environ["PATH"], RUNNER_TEMP=temp,
                        GITHUB_EVENT_PATH=str(root / "event"), GITHUB_STEP_SUMMARY=str(root / "summary"),
                        ACTIONS_ID_TOKEN_REQUEST_TOKEN="fixture", ACTIONS_ID_TOKEN_REQUEST_URL="https://issuer.invalid")
             process = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=15)
             remaining = json.loads((root / "replies").read_text())
             summary = (root / "summary").read_text() if (root / "summary").exists() else ""
+            self.stderr = process.stderr
             return process.returncode, remaining, summary
 
-    def test_transient_error_retries_and_reports_build_ids(self):
+    def test_success_reports_build_ids(self):
         receipt = {"head": "a"*40, "repeat": 2, "build_ids": {"p0": [401, 402]}, "skip": []}
-        code, remaining, summary = self.run_step([[503, {}], [200, receipt]])
+        code, remaining, summary = self.run_step([[200, receipt]])
         self.assertEqual((code, remaining), (0, []))
         self.assertEqual(json.loads(summary)["build_ids"], receipt["build_ids"])
 
@@ -77,8 +78,15 @@ else:
         self.assertNotEqual(code, 0)
         self.assertFalse(summary)
 
-    def test_conflict_stops_without_resubmitting(self):
-        code, remaining, summary = self.run_step([[409, {"error": "reconciliation_required"}], [200, {}]])
-        self.assertNotEqual(code, 0)
-        self.assertEqual(remaining, [[200, {}]])
-        self.assertFalse(summary)
+    def test_failure_stops_without_resubmitting(self):
+        skip_error = {"error": "skip_status_failed", "head": "a"*40, "lane": "beut", "upstream_status": 429}
+        for status, body in ((502, skip_error), (503, {}), (409, {"error": "reconciliation_required"}), (0, {})):
+            with self.subTest(status=status):
+                code, remaining, summary = self.run_step([[status, body], [200, {}]])
+                self.assertNotEqual(code, 0)
+                self.assertEqual(remaining, [[200, {}]])
+                self.assertFalse(summary)
+                if body == skip_error:
+                    self.assertIn('"upstream_status":429', self.stderr)
+                    self.assertIn('"lane":"beut"', self.stderr)
+                    self.assertIn(body["head"], self.stderr)

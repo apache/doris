@@ -61,29 +61,23 @@ jobs:
           endpoint='https://doris-cigger-hk-rcyzovlhbu.cn-hongkong.fcapp.run/trigger'
           payload=$(jq -ce '{pr: .issue.number, comment_id: .comment.id, updated_at: .comment.updated_at}' "$GITHUB_EVENT_PATH")
           response="$RUNNER_TEMP/ci-receipt.json"
-          for attempt in 1 2 3; do
-            token=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
-              curl -qfsS --proto '=https' --max-time 20 -H @- --get \
-                --data-urlencode 'audience=urn:apache:doris:ci:comment-trigger' "$ACTIONS_ID_TOKEN_REQUEST_URL" |
-              jq -er '.value | select(type == "string" and length > 0)')
-            echo "::add-mask::$token"
-            code=$(printf 'Authorization: Bearer %s\n' "$token" |
-              curl -qsS --proto '=https' --max-time 300 --header @- -H 'Content-Type: application/json' \
-                --data-binary "$payload" --output "$response" --write-out '%{http_code}' "$endpoint") || code=000
-            case "$code" in
-              200) break ;;
-              000|429|5??) if [[ "$attempt" != 3 ]]; then sleep "$((attempt * 3))"; continue; fi ;;
-            esac
+          token=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+            curl -qfsS --proto '=https' --max-time 20 -H @- --get \
+              --data-urlencode 'audience=urn:apache:doris:ci:comment-trigger' "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+            jq -er '.value | select(type == "string" and length > 0)')
+          echo "::add-mask::$token"
+          code=$(printf 'Authorization: Bearer %s\n' "$token" |
+            curl -qsS --proto '=https' --max-time 300 --header @- -H 'Content-Type: application/json' \
+              --data-binary "$payload" --output "$response" --write-out '%{http_code}' "$endpoint")
+          if [[ "$code" != 200 ]]; then
             echo "Community CI returned HTTP $code" >&2
-            if [[ "$code" != 000 ]]; then
-              jq -c '{error,request_key,completed,failures}' "$response" >&2
-              if [[ "$code" == 403 ]] && jq -e '.error == "sensitive_pipeline_change"' "$response" >/dev/null; then
-                pr=$(jq -er '.pr' <<< "$payload")
-                gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -f body='This PR changes CI pipeline scripts. A committer can review those changes and use `run buildall` to authorize the build.' >/dev/null
-              fi
+            jq -c '{error,lane,head,upstream_status,request_key,completed,failures}' "$response" >&2
+            if [[ "$code" == 403 ]] && jq -e '.error == "sensitive_pipeline_change"' "$response" >/dev/null; then
+              pr=$(jq -er '.pr' <<< "$payload")
+              gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -f body='This PR changes CI pipeline scripts. A committer can review those changes and use `run buildall` to authorize the build.' >/dev/null
             fi
             exit 1
-          done
+          fi
           jq -e '
             (.head | strings | test("^[0-9a-f]{40}$")) and
             (.repeat | type == "number" and floor == . and . >= 1 and . <= 20) and
