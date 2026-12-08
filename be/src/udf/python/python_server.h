@@ -52,15 +52,31 @@ public:
     bool is_uninitialized();
     bool is_idle();
 
+    // Register/unregister a client lease to track active_clients and idle LRU transitions.
     Status acquire_client();
     void release_client();
+
+    // Acquire a usable worker: reuse an idle one, expand by 1 on demand, cold-start, or repair.
     Status acquire_process(ProcessPtr* process);
-    bool begin_initialization(size_t target_pool_size, uint64_t* generation);
+
+    // Reserve placeholder slots and transition UNINITIALIZED -> INITIALIZING with a new generation.
+    bool try_reserve_init_slot(size_t target_pool_size, uint64_t* generation);
+
+    // Reserve 1 expand slot under mutex when all alive workers are busy and below pool_size.
+    bool try_reserve_expand_slot(uint64_t* generation);
+
+    // Launch async init workers and a coordinator that finalizes state or releases failed quota.
     void launch_init_workers(uint64_t generation, std::chrono::milliseconds init_timeout,
                              size_t target_pool_size);
+
+    // Collect alive worker PIDs under mutex so /proc RSS reads happen without touching objects.
     std::vector<pid_t> snapshot_alive_pids();
+
+    // Suspend an idle unrepairing pool back to UNINITIALIZED and detach its workers for shutdown.
     size_t reclaim_if_idle(std::vector<ProcessPtr>* detached_processes,
                            std::optional<std::chrono::steady_clock::time_point> now = std::nullopt);
+
+    // Recreate dead slots in an INITIALIZED pool (no-op if already repairing or not initialized).
     int repair();
 
     // Stop acquisition and publication; the caller releases processes outside its locks.
@@ -72,8 +88,17 @@ private:
 
     bool _has_alive_process_locked() const;
     size_t _detach_processes_locked(std::vector<ProcessPtr>* detached_processes);
+
+    // Publish an initialized/repaired worker into processes[index] if generation still matches.
     bool _publish_process(ProcessPtr process, size_t index, uint64_t generation);
-    bool _select_alive_process_from_pool(ProcessPtr* process);
+
+    // Pick the alive worker with the lowest use_count; is_idle is true iff use_count == 1.
+    bool _select_alive_process_from_pool(ProcessPtr* process, bool* is_idle = nullptr);
+
+    // Reserve 1 global slot and create 1 worker synchronously; returns nullptr in *process if capped.
+    Status _expand_process(ProcessPtr* process);
+
+    // Schedule a background repair thread for an all-dead INITIALIZED pool.
     void _start_pool_repair();
     int _repair_process_pool(uint64_t generation);
 
@@ -99,6 +124,7 @@ private:
     std::vector<ProcessPtr> processes;
     PoolState state = PoolState::UNINITIALIZED;
     bool repairing = false;
+    size_t _pending_expands = 0;
     // Initialization workers from before idle suspension cannot publish into a reopened pool.
     uint64_t pool_generation = 0;
 };
@@ -114,6 +140,7 @@ public:
         return instance;
     }
 
+    // Acquire an Arrow Flight client backed by a function-isolated worker pool.
     template <typename T>
     Status get_client(const PythonUDFMeta& func_meta, const PythonVersion& version,
                       std::shared_ptr<T>* client,
@@ -125,6 +152,7 @@ public:
                       const PythonUDFMeta& func_meta, std::shared_ptr<T>* client,
                       const std::shared_ptr<arrow::Schema>& data_schema = nullptr);
 
+    // Look up or register a function's runtime after validating meta and pending-deletion status.
     Result<std::shared_ptr<PythonFunctionRuntime>> get_runtime(
             const PythonUDFMeta& meta, const PythonVersion& version,
             std::shared_ptr<UserFunctionCacheEntry> package_cache_entry);
@@ -132,6 +160,7 @@ public:
     // Remove the pool. Existing clients retain their processes until they release them.
     void drop_function(int64_t function_id);
 
+    // Stop all pools, join the health-check thread, and shut down detached workers.
     void shutdown();
 
 private:
@@ -143,7 +172,11 @@ private:
     };
 
     void _start_health_check_thread();
+
+    // Suspend expired pools from the normal idle LRU list and release their quota.
     void _reclaim_idle_pools(std::chrono::steady_clock::time_point now);
+
+    // Repair dead worker slots across active registered pools.
     void _check_and_recreate_processes();
 
     /**
@@ -151,17 +184,33 @@ private:
      * proc_pidinfo())
      */
     Status _read_process_memory(pid_t pid, size_t* rss_bytes);
+
+    // Sum RSS across all live processes (including retained dropped pools) into _mem_tracker.
     void _refresh_memory_stats();
 
     std::vector<std::shared_ptr<PythonFunctionRuntime>> _snapshot_process_pools(
             bool include_dropped = false);
 
     static std::optional<size_t> _get_max_process_num();
+
+    // Cold-start a pool with 1 initial worker after reserving global quota.
     Status _start_pool_with_limit(PythonFunctionRuntime* runtime,
                                   std::chrono::milliseconds init_timeout);
+
+    // Reserve 1 global slot (evicting idle LRU pools first if full) for cold start or expand.
+    Status _reserve_one_slot(PythonFunctionRuntime* runtime, bool cold_start, uint64_t* generation,
+                             bool* reserved);
+
+    // Remove pool from idle LRU when its active client count rises above zero.
     void _on_pool_active(int64_t function_id);
+
+    // Add an active pool to the normal/resident idle LRU when its last client closes.
     void _on_pool_idle(PythonFunctionRuntime* runtime);
+
+    // Clean up idle LRU state and release reserved quota when all init workers fail.
     void _on_pool_init_failed(int64_t function_id, size_t released);
+
+    // Subtract freed worker slots from _used_processes after processes have been shut down.
     void _release_process_slots(size_t count);
 
     void _add_idle_locked(int64_t function_id, int64_t auto_suspend);

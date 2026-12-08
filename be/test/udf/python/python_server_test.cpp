@@ -697,9 +697,6 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSuccess) {
 }
 
 TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUsableWorker) {
-    if (CpuInfo::num_cores() < 2) {
-        GTEST_SKIP() << "A stuck worker and a usable worker require a pool of at least two";
-    }
     setup_doris_home();
     std::string python_path = create_fake_python_with_one_stuck_and_others_socket("python3.mixed");
 
@@ -708,8 +705,14 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUs
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
 
-    auto result = initialize_runtime(mgr, test_meta(version), version);
+    // Cold start launches 1 worker first; the stuck first attempt fails and resets the pool cleanly.
+    auto first_attempt = initialize_runtime(mgr, test_meta(version), version);
+    ASSERT_FALSE(first_attempt.has_value());
+    ASSERT_TRUE(wait_for_pool_initialization_finished(mgr, test_meta(version).id,
+                                                      std::chrono::seconds(5)));
 
+    // Retry starts the usable worker and succeeds.
+    auto result = initialize_runtime(mgr, test_meta(version), version);
     ASSERT_TRUE(result.has_value()) << result.error().to_string();
 
     ProcessPtr process;
@@ -717,8 +720,6 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUs
     ASSERT_NE(process, nullptr);
     EXPECT_TRUE(process->is_alive());
 
-    // Wait on the same condition variable used by the production coordinator instead of polling
-    // or asserting on a racy intermediate state.
     EXPECT_TRUE(
             wait_for_pool_initialized(mgr, test_meta(version).id, std::chrono::milliseconds(8000)));
     EXPECT_TRUE(
@@ -802,19 +803,22 @@ TEST_F(PythonServerTest, GetProcessSkipsDeadProcessWhenAliveProcessExists) {
     PythonServerManager mgr;
     ProcessPtr alive_process;
     create_alive_process(version, &alive_process);
+    pid_t alive_pid = alive_process->get_child_pid();
 
     ProcessPtr dead_process;
     create_dead_process(version, &dead_process);
     pid_t dead_pid = dead_process->get_child_pid();
 
     set_process_pool(mgr, test_meta(version), version, {alive_process, dead_process});
+    alive_process.reset();
     std::shared_ptr<PythonFunctionRuntime> pool;
     start_pool(mgr, test_meta(version), version, &pool);
 
     ProcessPtr selected;
     Status status = pool->acquire_process(&selected);
     EXPECT_TRUE(status.ok()) << status.to_string();
-    EXPECT_EQ(selected, alive_process);
+    ASSERT_NE(selected, nullptr);
+    EXPECT_EQ(selected->get_child_pid(), alive_pid);
     auto pool_snapshot = process_pool_snapshot(mgr, test_meta(version).id);
     ASSERT_EQ(pool_snapshot.size(), 2);
     EXPECT_FALSE(pool_snapshot[1]->is_alive());
@@ -869,14 +873,14 @@ TEST_F(PythonServerTest, DefaultAutoSuspendReclaimsAfterFourHoursWithoutClients)
         std::scoped_lock lock(mgr._pools_mutex);
         EXPECT_EQ(pool, mgr._process_pools.at(meta.id));
     }
-    EXPECT_EQ(std::min(3, CpuInfo::num_cores()), used_process_count(mgr));
+    EXPECT_EQ(1, used_process_count(mgr));
     release_test_client(mgr, pool);
     mgr._reclaim_idle_pools(pool->idle_since + std::chrono::seconds(14399));
     {
         std::scoped_lock lock(mgr._pools_mutex);
         EXPECT_EQ(pool, mgr._process_pools.at(meta.id));
     }
-    EXPECT_EQ(std::min(3, CpuInfo::num_cores()), used_process_count(mgr));
+    EXPECT_EQ(1, used_process_count(mgr));
     mgr._reclaim_idle_pools(pool->idle_since + std::chrono::seconds(14400));
     EXPECT_EQ(pool, mgr.get_runtime(meta, version, nullptr).value());
     EXPECT_EQ(PythonFunctionRuntime::PoolState::UNINITIALIZED, pool->state);
@@ -1048,15 +1052,30 @@ TEST_F(PythonServerTest, FunctionsWithSameRuntimeHaveIndependentFixedPools) {
     auto first_pool = process_pool_snapshot(mgr, 101);
     auto second_pool = process_pool_snapshot(mgr, 102);
     ASSERT_EQ(first_pool.size(), 1);
-    ASSERT_EQ(second_pool.size(), std::min(second.pool_size, CpuInfo::num_cores()));
-    for (const auto& process : second_pool) {
+    ASSERT_EQ(second_pool.size(), 1);
+    EXPECT_NE(first_pool[0]->get_child_pid(), second_pool[0]->get_child_pid());
+
+    ProcessPtr first_client, second_client_1, second_client_2, second_client_3;
+    ASSERT_TRUE(first_runtime->acquire_process(&first_client).ok());
+    ASSERT_TRUE(second_runtime->acquire_process(&second_client_1).ok());
+    EXPECT_NE(first_client, second_client_1);
+
+    // Holding second_client_1 makes slot 0 busy, so the next acquisition expands pool 102 to 2.
+    ASSERT_TRUE(second_runtime->acquire_process(&second_client_2).ok());
+    auto scaled_second_pool = process_pool_snapshot(mgr, 102);
+    ASSERT_EQ(scaled_second_pool.size(), std::min(second.pool_size, CpuInfo::num_cores()));
+    if (CpuInfo::num_cores() >= 2) {
+        EXPECT_NE(second_client_1->get_child_pid(), second_client_2->get_child_pid());
+    }
+    for (const auto& process : scaled_second_pool) {
         ASSERT_NE(process, nullptr);
         EXPECT_NE(first_pool[0]->get_child_pid(), process->get_child_pid());
     }
-    ProcessPtr first_client, second_client;
-    ASSERT_TRUE(first_runtime->acquire_process(&first_client).ok());
-    ASSERT_TRUE(second_runtime->acquire_process(&second_client).ok());
-    EXPECT_NE(first_client, second_client);
+
+    // Once pool 102 reaches pool_size, additional concurrent calls share existing processes.
+    ASSERT_TRUE(second_runtime->acquire_process(&second_client_3).ok());
+    EXPECT_EQ(process_pool_snapshot(mgr, 102).size(),
+              std::min(second.pool_size, CpuInfo::num_cores()));
 }
 
 TEST_F(PythonServerTest, DroppedInlineRuntimeRejectsAllClientTypesAndAllowsFreshAcquisition) {
@@ -1796,7 +1815,7 @@ TEST_F(PythonServerTest, MaxPythonProcessNumReleasesQuotaAcrossReclaimDropFailur
 
     auto meta1 = make_meta(4041, 2, 0);
     start_pool(mgr, meta1, version);
-    EXPECT_EQ(std::min(2, CpuInfo::num_cores()), used_process_count(mgr));
+    EXPECT_EQ(1, used_process_count(mgr));
 
     mgr._reclaim_idle_pools(std::chrono::steady_clock::now());
     EXPECT_EQ(0, used_process_count(mgr));
@@ -1864,10 +1883,14 @@ TEST_F(PythonServerTest, MaxPythonProcessNumKeepsRetainedDroppedProcessChargedUn
         PythonServerManager mgr2;
         std::shared_ptr<PythonFunctionRuntime> pool3;
         start_pool(mgr2, make_meta(4063, 2), version, &pool3);
-        ASSERT_EQ(2, used_process_count(mgr2));
+        ASSERT_EQ(1, used_process_count(mgr2));
         ASSERT_TRUE(acquire_test_client(mgr2, pool3).ok());
-        ProcessPtr held_proc;
+        ProcessPtr held_proc, extra_proc;
         ASSERT_TRUE(pool3->acquire_process(&held_proc).ok());
+        ASSERT_TRUE(pool3->acquire_process(&extra_proc).ok());
+        ASSERT_EQ(2, used_process_count(mgr2));
+        EXPECT_NE(held_proc->get_child_pid(), extra_proc->get_child_pid());
+        extra_proc.reset();
         std::weak_ptr<PythonUDFProcess> held_lifetime = held_proc;
         std::weak_ptr<PythonUDFProcess> unheld_lifetime;
         {
@@ -1925,6 +1948,59 @@ TEST_F(PythonServerTest, MaxPythonProcessNumShutsDownEvictedProcessBeforeStartin
     EXPECT_EQ(1, process_pool_snapshot(mgr, 4072).size());
     EXPECT_EQ(1, used_process_count(mgr));
 
+    mgr.shutdown();
+    EXPECT_EQ(0, used_process_count(mgr));
+}
+
+TEST_F(PythonServerTest, MaxPythonProcessNumOnDemandAllowsMultipleFunctionsInSameQuery) {
+    test::set_config(config::max_python_process_num, 3);
+    auto version = fake_socket_version();
+    PythonServerManager mgr;
+
+    // Simulates SELECT f(k), g(k) FROM t on a BE with cap=3 where each function has pool_size=3.
+    std::shared_ptr<PythonFunctionRuntime> pool1, pool2;
+    start_pool(mgr, make_meta(4081, 3), version, &pool1);
+    ASSERT_TRUE(acquire_test_client(mgr, pool1).ok());
+    ProcessPtr p1_a;
+    ASSERT_TRUE(pool1->acquire_process(&p1_a).ok());
+    EXPECT_EQ(1, used_process_count(mgr));
+
+    start_pool(mgr, make_meta(4082, 3), version, &pool2);
+    ASSERT_TRUE(acquire_test_client(mgr, pool2).ok());
+    ProcessPtr p2_a;
+    ASSERT_TRUE(pool2->acquire_process(&p2_a).ok());
+    EXPECT_EQ(2, used_process_count(mgr));
+    EXPECT_NE(p1_a->get_child_pid(), p2_a->get_child_pid());
+
+    if (CpuInfo::num_cores() >= 2) {
+        // Busy pool1 expands by 1 when cap allows.
+        ProcessPtr p1_b;
+        ASSERT_TRUE(pool1->acquire_process(&p1_b).ok());
+        EXPECT_EQ(2, process_pool_snapshot(mgr, 4081).size());
+        EXPECT_EQ(3, used_process_count(mgr));
+        EXPECT_NE(p1_a->get_child_pid(), p1_b->get_child_pid());
+
+        // Cap (3) is now full: busy pool2 shares its existing process instead of failing.
+        ProcessPtr p2_b;
+        ASSERT_TRUE(pool2->acquire_process(&p2_b).ok());
+        EXPECT_EQ(p2_a->get_child_pid(), p2_b->get_child_pid());
+        EXPECT_EQ(1, process_pool_snapshot(mgr, 4082).size());
+        EXPECT_EQ(3, used_process_count(mgr));
+
+        // Releasing p1_b frees an idle worker in pool1, so acquiring again reuses it directly.
+        p1_b.reset();
+        ProcessPtr p1_reused;
+        ASSERT_TRUE(pool1->acquire_process(&p1_reused).ok());
+        EXPECT_EQ(2, process_pool_snapshot(mgr, 4081).size());
+        EXPECT_EQ(3, used_process_count(mgr));
+        p1_reused.reset();
+        p2_b.reset();
+    }
+
+    p1_a.reset();
+    p2_a.reset();
+    release_test_client(mgr, pool1);
+    release_test_client(mgr, pool2);
     mgr.shutdown();
     EXPECT_EQ(0, used_process_count(mgr));
 }
