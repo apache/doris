@@ -136,6 +136,24 @@ RowKeyEncoder::RowKeyEncoder(const TabletSchema& schema, bool mow)
     }
 }
 
+bool RowKeyEncoder::full_key_is_order_preserving(const TabletSchema& schema) {
+    // Bounds on primary keys cannot prove cluster-key order or non-lexical row order.
+    if (schema.sort_type() != SortType::LEXICAL || !schema.cluster_key_uids().empty()) {
+        return false;
+    }
+    for (size_t cid = 0; cid + 1 < schema.num_key_columns(); ++cid) {
+        const auto type = schema.column(cid).type();
+        // VARCHAR/STRING append raw bytes without a terminator. For example, adding
+        // an INT key after VARCHAR reverses the byte order of "a" and "a\x01z".
+        // Byte extrema still bound encoded keys, but cannot justify union/link reads.
+        if (type == FieldType::OLAP_FIELD_TYPE_VARCHAR ||
+            type == FieldType::OLAP_FIELD_TYPE_STRING) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void RowKeyEncoder::_init_mow(const TabletSchema& schema) {
     // encode the sequence id into the primary key index
     if (schema.has_sequence_col()) {

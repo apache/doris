@@ -79,6 +79,7 @@
 #include "storage/index/inverted/snii/compaction/snii_index_compaction.h"
 #include "storage/index/inverted/snii/writer/memory_reporter.h"
 #include "storage/index/inverted/snii/writer/snii_build_memory_tracker.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/row_ttl.h"
@@ -143,6 +144,11 @@ bool is_rowset_tidy(std::string& pre_max_key, bool& pre_rs_key_bounds_truncated,
     size_t min_tidy_size = config::ordered_data_compaction_min_segment_size;
     if (rhs->num_segments() == 0) {
         return true;
+    }
+    // Rebuilt bounds after appending a key to VARCHAR can be byte-disjoint while
+    // the rowsets are logically reversed. Linking them would persist unsorted rows.
+    if (!RowKeyEncoder::full_key_is_order_preserving(*rhs->tablet_schema())) {
+        return false;
     }
     if (rhs->is_segments_overlapping()) {
         return false;
@@ -932,6 +938,11 @@ bool CompactionMixin::handle_ordered_data_compaction() {
     } else {
         // Check if rowsets are tidy so we can just modify meta and do link files to handle
         // ordered data compaction.
+        // Linked VARIANT rowsets can retain an old physical schema. Check the target
+        // layout too, rather than proving order using only that older schema.
+        if (!RowKeyEncoder::full_key_is_order_preserving(*_tablet->tablet_schema())) {
+            return false;
+        }
         auto input_size = _input_rowsets.size();
         std::string pre_max_key;
         bool pre_rs_key_bounds_truncated {false};

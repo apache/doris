@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -34,7 +35,9 @@
 #include "core/field.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
+#include "storage/compaction/cumulative_compaction.h"
 #include "storage/delete/delete_handler.h"
+#include "storage/iterator/block_reader.h"
 #include "storage/iterators.h"
 #include "storage/key/row_key_encoder.h"
 #include "storage/olap_common.h"
@@ -53,6 +56,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
+#include "storage/tablet/tablet_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
@@ -100,6 +104,34 @@ protected:
             column->set_default_value("7");
         }
         return from_pb(pb);
+    }
+
+    TabletSchemaSPtr varchar_unique_schema(bool add_key) {
+        TabletSchemaPB pb;
+        schema(add_key ? std::vector<int> {1, 2, 3, 4, 5} : std::vector<int> {1, 2, 3, 4}, true)
+                ->to_schema_pb(&pb);
+        pb.set_keys_type(UNIQUE_KEYS);
+        pb.mutable_column(3)->set_type("VARCHAR");
+        pb.mutable_column(3)->set_length(32);
+        pb.mutable_column(pb.column_size() - 1)->set_aggregation("REPLACE");
+        return from_pb(pb);
+    }
+
+    Block varchar_block(const TabletSchemaSPtr& tablet_schema, const std::string& key, int value) {
+        auto block = tablet_schema->create_storage_block();
+        {
+            auto guard = block.mutate_columns_scoped();
+            auto& columns = guard.mutable_columns();
+            for (size_t cid = 0; cid < tablet_schema->num_columns(); ++cid) {
+                if (cid == 3) {
+                    columns[cid]->insert_data(key.data(), key.size());
+                } else {
+                    columns[cid]->insert(Field::create_field<TYPE_INT>(
+                            cid < 3 ? 1 : (cid == tablet_schema->num_columns() - 1 ? value : 0)));
+                }
+            }
+        }
+        return block;
     }
 
     RowsetWriterContext context(const TabletSchemaSPtr& tablet_schema) {
@@ -424,7 +456,7 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, ScanVariableLengthKeysForExtremaAcrossBa
             for (int cid = 0; cid < 3; ++cid) {
                 columns[cid]->insert(Field::create_field<TYPE_INT>(1));
             }
-            std::string value = row == 0 ? "a" : (row == 1 ? std::string("a\x01z", 3) : "b");
+            std::string value = row <= 4064 ? "a" : (row == 4065 ? std::string("a\x01z", 3) : "b");
             columns[3]->insert_data(value.data(), value.size());
         }
     }
@@ -436,8 +468,109 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, ScanVariableLengthKeysForExtremaAcrossBa
     ASSERT_NO_FATAL_FAILURE(check_oracle(output, target, &keys));
     ASSERT_EQ(keys.size(), 1);
     ASSERT_EQ(keys[0].size(), 4100);
+    EXPECT_LT(keys[0][4065], keys[0][0]);
+    EXPECT_EQ(output->rowset_meta()->get_segments_key_bounds()[0].min_key(), keys[0][4065]);
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, FullKeyOrderProof) {
+    EXPECT_TRUE(RowKeyEncoder::full_key_is_order_preserving(*schema({1, 2, 3, 4, 5})));
+    EXPECT_TRUE(RowKeyEncoder::full_key_is_order_preserving(*varchar_unique_schema(false)));
+    EXPECT_FALSE(RowKeyEncoder::full_key_is_order_preserving(*varchar_unique_schema(true)));
+    TabletSchemaPB pb;
+    varchar_unique_schema(true)->to_schema_pb(&pb);
+    pb.mutable_column(3)->set_type("STRING");
+    EXPECT_FALSE(RowKeyEncoder::full_key_is_order_preserving(*from_pb(pb)));
+    schema({1, 2, 3})->to_schema_pb(&pb);
+    pb.add_cluster_key_uids(2);
+    EXPECT_FALSE(RowKeyEncoder::full_key_is_order_preserving(*from_pb(pb)));
+    pb.clear_cluster_key_uids();
+    pb.set_sort_type(SortType::ZORDER);
+    EXPECT_FALSE(RowKeyEncoder::full_key_is_order_preserving(*from_pb(pb)));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, NormalWriterAccumulatesExtremaAcrossAppends) {
+    auto target = varchar_unique_schema(true);
+    auto writer = RowsetFactory::create_rowset_writer(_engine, context(target), false);
+    ASSERT_TRUE(writer.has_value()) << writer.error();
+    for (const auto& key : {std::string("a"), std::string("a\x01z", 3), std::string("b")}) {
+        auto block = varchar_block(target, key, 1);
+        ASSERT_TRUE(writer.value()->add_block(&block).ok());
+    }
+    ASSERT_TRUE(writer.value()->flush().ok());
+    RowsetSharedPtr output;
+    ASSERT_TRUE(writer.value()->build(output).ok());
+    ASSERT_EQ(output->num_segments(), 1);
+    std::vector<std::vector<std::string>> keys;
+    ASSERT_NO_FATAL_FAILURE(check_oracle(output, target, &keys));
+    ASSERT_EQ(keys.size(), 1);
+    ASSERT_EQ(keys[0].size(), 3);
     EXPECT_LT(keys[0][1], keys[0][0]);
     EXPECT_EQ(output->rowset_meta()->get_segments_key_bounds()[0].min_key(), keys[0][1]);
+    EXPECT_EQ(output->rowset_meta()->get_segments_key_bounds()[0].max_key(), keys[0][2]);
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, NonOrderPreservingBoundsRequireMerge) {
+    test::set_config(config::enable_ordered_data_compaction, true);
+    test::set_config(config::ordered_data_compaction_min_segment_size, 0);
+    auto base = varchar_unique_schema(false);
+    auto target = varchar_unique_schema(true);
+    RowsetSharedPtr source_a;
+    RowsetSharedPtr source_b;
+    ASSERT_NO_FATAL_FAILURE(
+            write_blocks(base, {varchar_block(base, std::string("a\x01z", 3), 1)}, &source_a));
+    ASSERT_NO_FATAL_FAILURE(write_blocks(base, {varchar_block(base, "a", 2)}, &source_b));
+    source_a->rowset_meta()->set_version({2, 3});
+    source_b->rowset_meta()->set_version({4, 5});
+    RowsetSharedPtr linked_a;
+    RowsetSharedPtr linked_b;
+    ASSERT_NO_FATAL_FAILURE(link(source_a, base, target, &linked_a));
+    ASSERT_NO_FATAL_FAILURE(link(source_b, base, target, &linked_b));
+    ASSERT_NO_FATAL_FAILURE(check_oracle(linked_a, target));
+    ASSERT_NO_FATAL_FAILURE(check_oracle(linked_b, target));
+    const auto& a = linked_a->rowset_meta()->get_segments_key_bounds()[0];
+    const auto& b = linked_b->rowset_meta()->get_segments_key_bounds()[0];
+    // These bytes appear ordered/disjoint, but the logical VARCHAR keys are reversed.
+    ASSERT_LT(a.max_key(), b.min_key());
+    TabletReader::ReaderParams params;
+    params.tablet_schema = target;
+    for (auto rowset : {linked_a, linked_b}) {
+        RowsetReaderSharedPtr reader;
+        ASSERT_TRUE(rowset->create_reader(&reader).ok());
+        RowSetSplits split;
+        split.rs_reader = std::move(reader);
+        params.rs_splits.push_back(std::move(split));
+    }
+    BlockReader reader;
+    EXPECT_TRUE(reader._rowsets_not_mono_asc_disjoint(params));
+
+    TabletMetaPB tablet_pb;
+    tablet_pb.set_tablet_id(823457);
+    target->to_schema_pb(tablet_pb.mutable_schema());
+    auto tablet_meta = std::make_shared<TabletMeta>();
+    tablet_meta->init_from_pb(tablet_pb);
+    auto tablet = std::make_shared<Tablet>(_engine, tablet_meta, nullptr);
+    tablet->_tablet_path = _directory.path().string();
+    CumulativeCompaction compaction(_engine, tablet);
+    compaction._input_rowsets = {linked_a, linked_b};
+    EXPECT_FALSE(compaction.handle_ordered_data_compaction());
+    EXPECT_EQ(compaction._output_rowset, nullptr);
+    EXPECT_EQ(compaction._input_rowsets.size(), 2);
+
+    // A historical physical schema must not override the actual target/read layout.
+    params.rs_splits.clear();
+    for (auto rowset : {source_a, source_b}) {
+        RowsetReaderSharedPtr rs_reader;
+        ASSERT_TRUE(rowset->create_reader(&rs_reader).ok());
+        RowSetSplits split;
+        split.rs_reader = std::move(rs_reader);
+        params.rs_splits.push_back(std::move(split));
+    }
+    EXPECT_TRUE(reader._rowsets_not_mono_asc_disjoint(params));
+    // Conversely an order-preserving read schema does not make unsafe stored bounds usable.
+    params.tablet_schema = base;
+    params.rs_splits.front().rs_reader = nullptr;
+    ASSERT_TRUE(linked_a->create_reader(&params.rs_splits.front().rs_reader).ok());
+    EXPECT_TRUE(reader._rowsets_not_mono_asc_disjoint(params));
 }
 
 TEST_F(LinkedSchemaChangeKeyBoundsTest, ValueOnlyChangePreservesAggregatedTruncatedBounds) {

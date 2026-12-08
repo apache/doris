@@ -36,6 +36,10 @@ class RowKeyEncoder {
 public:
     RowKeyEncoder(const TabletSchema& schema, bool mow);
 
+    // Whether unsuffixed full-key bounds can prove logical key order. Variable-length
+    // strings are not prefix-free, so they must be the last key column.
+    static bool full_key_is_order_preserving(const TabletSchema& schema);
+
     // Encode the sort key columns at `pos` with full length.
     std::string full_encode(const std::vector<const IColumn*>& key_columns, size_t pos) const;
 

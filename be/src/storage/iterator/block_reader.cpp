@@ -44,6 +44,7 @@
 #include "storage/changelog.h"
 #include "storage/iterator/changelog_block_reader_utils.h"
 #include "storage/iterator/vcollect_iterator.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/row_ttl.h"
@@ -428,12 +429,22 @@ Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
 }
 
 bool BlockReader::_rowsets_not_mono_asc_disjoint(const ReaderParams& read_params) {
+    // Appending a key after VARCHAR can reverse encoded order without changing row
+    // order. Union would then break MOR deduplication, including during compaction.
+    if (!RowKeyEncoder::full_key_is_order_preserving(*read_params.tablet_schema)) {
+        return true;
+    }
     std::string pre_rs_last_key;
     bool pre_rs_key_bounds_truncated {false};
     const std::vector<RowSetSplits>& rs_splits = read_params.rs_splits;
     for (const auto& rs_split : rs_splits) {
         if (rs_split.rs_reader->rowset()->num_rows() == 0) {
             continue;
+        }
+        // The read schema can differ from a historical rowset's physical key layout.
+        if (!RowKeyEncoder::full_key_is_order_preserving(
+                    *rs_split.rs_reader->rowset()->tablet_schema())) {
+            return true;
         }
         if (rs_split.rs_reader->rowset()->is_segments_overlapping()) {
             return true;

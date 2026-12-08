@@ -335,6 +335,7 @@ public:
             rs_splits.emplace_back(rs_split);
         }
         reader_params.rs_splits = std::move(rs_splits);
+        reader_params.tablet_schema = tablet_schema;
         return reader_params;
     }
 };
