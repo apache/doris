@@ -132,6 +132,16 @@ bool is_cached(BlockFileCache& cache, const std::string& key, size_t index) {
 
 } // namespace
 
+TEST_F(BlockFileCacheTest, ttl_policy_opening_cache_does_not_start_refresh) {
+    TabletCachePolicyRegistry registry;
+    auto settings = ttl_policy_test_settings();
+    settings.storage = "memory";
+    BlockFileCache cache(cache_base_path, settings);
+    cache._policy_registry = &registry;
+    open_cache(cache);
+    EXPECT_FALSE(registry._refresh_thread.joinable());
+}
+
 TEST_F(BlockFileCacheTest, ttl_policy_decides_queue_on_write) {
     TtlPolicyTestGuard guard;
     if (fs::exists(cache_base_path)) {

@@ -395,24 +395,12 @@ void TabletCachePolicyRegistry::_refresh(size_t budget) {
     }
 }
 
-void TabletCachePolicyRegistry::register_cache() {
-    std::lock_guard lock(_thread_mutex);
-    if (_open_caches++ > 0) {
-        return;
-    }
-    {
-        std::lock_guard stop_lock(_stop_mutex);
-        _stop_refresh = false;
-    }
+void TabletCachePolicyRegistry::start_refresh() {
+    _stop_refresh = false;
     _refresh_thread = std::thread(&TabletCachePolicyRegistry::_refresh_loop, this);
 }
 
-void TabletCachePolicyRegistry::unregister_cache() {
-    std::lock_guard lock(_thread_mutex);
-    DCHECK_GT(_open_caches, 0);
-    if (--_open_caches > 0) {
-        return;
-    }
+void TabletCachePolicyRegistry::stop_refresh() {
     {
         std::lock_guard stop_lock(_stop_mutex);
         _stop_refresh = true;

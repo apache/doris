@@ -515,7 +515,6 @@ BlockFileCache::~BlockFileCache() {
     }
     if (_cache_background_queue_sweep_thread.joinable()) {
         _cache_background_queue_sweep_thread.join();
-        _policy_registry->unregister_cache();
     }
 }
 
@@ -641,7 +640,6 @@ Status BlockFileCache::initialize_unlocked(std::lock_guard<std::mutex>& cache_lo
     _cache_background_monitor_thread = std::thread(&BlockFileCache::run_background_monitor, this);
     _cache_background_queue_sweep_thread =
             std::thread(&BlockFileCache::run_background_queue_sweep, this);
-    _policy_registry->register_cache();
     _cache_background_gc_thread = std::thread(&BlockFileCache::run_background_gc, this);
     _cache_background_evict_in_advance_thread =
             std::thread(&BlockFileCache::run_background_evict_in_advance, this);
@@ -1949,10 +1947,13 @@ bool BlockFileCache::try_reserve_from_other_queue_by_time_interval(
             size_t cell_size = cell->size();
             DCHECK(entry_size == cell_size);
 
-            // A hot block moved from the TTL queue to the front can precede colder blocks.
-            // Keep looking for cold blocks within the same skip budget.
-            const bool cold =
-                    cell->atime != 0 && cell->atime + queue.get_hot_data_interval() <= cur_time;
+            // A restored queue can start with thousands of untouched blocks. Stop this donor
+            // scan at the first one so self-LRU can still use the shared reservation budget.
+            if (cell->atime == 0) {
+                break;
+            }
+            // A hot block moved from TTL can precede older blocks with known access times.
+            const bool cold = cell->atime + queue.get_hot_data_interval() <= cur_time;
             if (cold && try_collect_evict_candidate(*cell, now, to_evict, to_relocate, &in_use)) {
                 removed_size += cell_size;
                 remove_size_per_type += cell_size;

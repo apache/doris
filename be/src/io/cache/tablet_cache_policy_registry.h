@@ -88,10 +88,9 @@ public:
     // Never waits for a fetch.
     void report_cached_tablets(const std::vector<int64_t>& tablet_ids);
 
-    // The background refresh runs while at least one cache is open, so that it never outlives
-    // what it fetches for. The fetches are remote calls; they never hold up a cache path.
-    void register_cache();
-    void unregister_cache();
+    // ExecEnv starts and joins this worker within the lifetime of the storage engine it queries.
+    void start_refresh();
+    void stop_refresh();
 
     // Bumped whenever some tablet gains protection (TTL added or deadline moved later), and
     // whenever some tablet loses it (TTL removed or deadline moved earlier). A cache path
@@ -185,8 +184,6 @@ private:
     int64_t _next_prune_s = 0;
     Fetcher _fetcher;
 
-    std::mutex _thread_mutex;
-    size_t _open_caches = 0;
     std::thread _refresh_thread;
     std::mutex _stop_mutex;
     std::condition_variable _stop_cv;

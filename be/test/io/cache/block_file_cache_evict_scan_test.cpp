@@ -317,6 +317,37 @@ TEST_F(BlockFileCacheTest, evict_scan_by_time_stops_at_bound) {
     EXPECT_FALSE(cached_offsets(cache, disposable_key).contains(3 * kBlockSize));
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_untouched_donor_allows_self_eviction) {
+    config::file_cache_evict_max_scan_entries = 3;
+}
+
+TEST_F(BlockFileCacheTest, evict_scan_untouched_donor_allows_self_eviction) {
+    auto settings = disposable_and_normal_settings();
+    settings.storage = "memory";
+    BlockFileCache cache((caches_dir / "untouched_donor").string(), settings);
+    ASSERT_TRUE(cache.initialize());
+    wait_until_cache_ready(cache);
+
+    auto disposable = BlockFileCache::hash("restored_disposable");
+    auto normal = BlockFileCache::hash("normal");
+    fill_disposable_and_normal(cache, disposable, normal, /*held=*/0);
+    {
+        std::lock_guard cache_lock(cache._mutex);
+        // Restored blocks have no access time until first touched.
+        for (auto& [offset, cell] : cache._files.at(disposable)) {
+            cell.atime = 0;
+        }
+    }
+
+    const auto before = counters(cache);
+    auto holder = insert_block(cache, BlockFileCache::hash("new_normal"), 0);
+    ASSERT_EQ(holder.file_blocks.size(), 1);
+    EXPECT_EQ(holder.file_blocks.front()->state(), FileBlock::State::DOWNLOADED);
+    EXPECT_EQ(cached_offsets(cache, disposable).size(), 5);
+    EXPECT_EQ(cached_offsets(cache, normal).size(), 4);
+    EXPECT_EQ(counters(cache).scanned - before.scanned, 2);
+}
+
 DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_succeeds_at_exact_budget) {
     config::file_cache_evict_max_scan_entries = 6;
 }

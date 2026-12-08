@@ -300,18 +300,29 @@ TEST_F(TabletCachePolicyRegistryTest, report_does_not_wait_for_fetch) {
     EXPECT_EQ(_registry.deadline(2), 0);
 }
 
-// The background refresh runs while a cache is open, and stops with the last one.
-TEST_F(TabletCachePolicyRegistryTest, background_refresh_follows_open_caches) {
-    _remote[1] = TabletCachePolicy {0, 1000};
-    _registry.register_cache();
-    _registry.register_cache();
-    _registry.unregister_cache();
+TEST_F(TabletCachePolicyRegistryTest, stop_refresh_waits_for_in_flight_fetch) {
+    std::promise<void> entered, release;
+    auto released = release.get_future();
+    _registry.set_fetcher([&](int64_t, TabletCachePolicy* policy) {
+        entered.set_value();
+        released.wait();
+        *policy = {.ttl_seconds = 0, .ctime = 1000};
+        return Status::OK();
+    });
     _registry.note_tablet(1);
-    for (int i = 0; i < 100 && !_registry.deadline(1).has_value(); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    _registry.start_refresh();
+    EXPECT_EQ(entered.get_future().wait_for(std::chrono::seconds(10)), std::future_status::ready);
+
+    auto stopped = std::async(std::launch::async, [&] { _registry.stop_refresh(); });
+    {
+        std::unique_lock lock(_registry._stop_mutex);
+        EXPECT_TRUE(_registry._stop_cv.wait_for(lock, std::chrono::seconds(10),
+                                                [&] { return _registry._stop_refresh; }));
     }
+    EXPECT_EQ(stopped.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    release.set_value();
+    stopped.get();
     EXPECT_EQ(_registry.deadline(1), 0);
-    _registry.unregister_cache();
     EXPECT_FALSE(_registry._refresh_thread.joinable());
 }
 
