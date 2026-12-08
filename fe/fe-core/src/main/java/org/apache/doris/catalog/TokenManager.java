@@ -238,7 +238,6 @@ public class TokenManager {
         }
         request.setTokens(tokens);
         request.setActiveSigningTokenId(current.activeSigningTokenId);
-        request.setTokenJournalId(current.journalId);
         request.setAuthToken(current.getActiveToken());
         return clock.getAsLong();
     }

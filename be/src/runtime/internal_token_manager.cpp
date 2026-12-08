@@ -31,8 +31,7 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
     }
     const bool has_tokens = master_info.__isset.tokens;
     const bool has_active = master_info.__isset.active_signing_token_id;
-    const bool has_journal = master_info.__isset.token_journal_id;
-    if (!has_tokens && !has_active && !has_journal) {
+    if (!has_tokens && !has_active) {
         if (_has_snapshot) {
             return Status::InvalidArgument(
                     "Missing internal token snapshot after protocol upgrade");
@@ -49,17 +48,9 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
         _epoch = master_info.epoch;
         return Status::OK();
     }
-    if (!has_tokens || !has_active || !has_journal || !master_info.__isset.auth_token ||
-        master_info.tokens.empty() || master_info.token_journal_id < 0) {
+    if (!has_tokens || !has_active || !master_info.__isset.auth_token ||
+        master_info.tokens.empty()) {
         return Status::InvalidArgument("Incomplete internal token snapshot");
-    }
-
-    // A delayed heartbeat must not undo activation or reintroduce an evicted token.
-    if (_has_snapshot && master_info.token_journal_id < _journal_id) {
-        if (master_info.epoch > _epoch) {
-            return Status::InvalidArgument("New Master has an older internal token snapshot");
-        }
-        return Status::OK();
     }
 
     std::unordered_map<std::string, std::string> tokens;
@@ -85,17 +76,12 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
         active == tokens.end() || active->second != master_info.auth_token) {
         return Status::InvalidArgument("Invalid active internal token");
     }
-    if (_has_snapshot && master_info.token_journal_id == _journal_id &&
-        (tokens != _tokens || master_info.active_signing_token_id != _active_signing_token_id)) {
-        return Status::InvalidArgument(
-                "Conflicting internal token snapshots at the same journal position");
-    }
-
+    // Within one epoch, install snapshots in processing order. A delayed preparation
+    // heartbeat may restore the previous active token or an evicted token; a later
+    // heartbeat carrying the Master's current snapshot repairs that state.
     _tokens = std::move(tokens);
-    _active_signing_token_id = master_info.active_signing_token_id;
     _curr_auth_token = master_info.auth_token;
     _last_auth_token.clear();
-    _journal_id = master_info.token_journal_id;
     _epoch = master_info.epoch;
     _has_snapshot = true;
     return Status::OK();

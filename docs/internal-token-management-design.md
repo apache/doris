@@ -2,7 +2,7 @@
 
 本文描述 FE、BE 内部 token 的统一管理、轮转、持久化和滚动升级方案。管理、持久化、心跳兼容部分随本变更实现。签名接口的具体业务接入仍按第 7.2 节单独实施。
 
-整理日期：2026-12-02。实现基于 Doris master `f54166de14b59582ed81c94bad0fc059f8b67a53`。
+整理日期：2026-12-08。实现基于 Doris master `f54166de14b59582ed81c94bad0fc059f8b67a53`。
 ## 当前TokenManager 机制存在的问题
 
 - 轮转后，FE 已经使用新 token，BE 尚未收到，BE 到FE 一些请求会失败，如果用于签名的验证，也会失败；
@@ -41,9 +41,10 @@ flowchart LR
 
 本方案采用以下约定：
 
-- Master 主动从列表中淘汰旧 token，接收端同步删除。
+- Master 主动从列表中淘汰旧 token，接收端通过完整快照同步删除。同 epoch 的迟到心跳可能暂时带回旧状态，由后续当前快照修正。
 - 先持久化新 token，再分发；所有目标节点满足统一的心跳请求时间条件，或者等待超时后，再持久化启用状态。FE 不通过 journalId 判断轮转是否可以推进。
-- 不增加专门的 token ACK；BE 成功返回心跳意味着已安装该心跳携带的有效快照。
+- 不增加专门的 token ACK；BE 成功返回心跳意味着已安装该心跳携带的有效快照，但不保证之后不会被同 epoch 的迟到快照覆盖。
+- FE 不向 BE 发送 journalId。BE 拒绝更小 epoch，同 epoch 内按取得更新锁后的处理顺序安装快照，接受暂时回退。
 - FE 的 token 状态只由日志回放更新，不再通过 FE ping 覆盖。
 - 不把 token 安装完成加入 FE、BE 的全局 ready 条件。
 - 现有 BE 导入、事务调用继续直接发送 token，不改成发送前签名。
@@ -59,6 +60,7 @@ flowchart LR
 - 新机制启用后，旧版本 FE 再次当选 Master。按升级失败处理，不增加兼容接管流程。
 - 人工使用丢失已提交日志的副本恢复集群。
 - 承诺所有离线或落后节点始终认证成功。
+- 承诺同 epoch 内 BE 的 active 和 token 列表永不回退；异常乱序可能暂时恢复旧 active 或已淘汰的 token，恢复依赖后续有效心跳，没有独立的时间上界。
 - 承诺首次从旧机制切换时，恢复旧 Master 从未持久化、也未交接的完整历史 token 队列。
 
 ## 2. 当前机制与改造对象
@@ -134,14 +136,14 @@ Master 还需要保存少量运行时信息，但不新增轮转实体：
 
 | 信息 | 用途 | 是否单独持久化 |
 |---|---|---|
-| 当前快照对应的 journalId | BE 拒绝乱序快照 | 随日志位置、Image checkpoint 位置恢复 |
+| FE 当前快照对应的 journalId | FE 本地持久化恢复和回放顺序校验；不发送给 BE | 随日志位置、Image checkpoint 位置恢复 |
 | `tokenChangeTime` | 记录待启用 token 发布时间，判断等待超时 | 否 |
 | 各 FE、BE 的 `lastSuccessfulHeartbeatRequestTime` | 统一判断该节点是否在 token 变更后成功完成过一次心跳 | 否 |
 | 节点进程标识、当前 Master epoch | 防止跨进程、跨任期复用确认记录 | 使用现有信息，确认记录不持久化 |
 
 Master 本地时间使用单调时钟。不同节点之间不比较物理时钟；切主后重新建立等待时间和确认记录。
 
-`journalId` 是已有元数据日志的位置，不是另行分配的 `rotationId`。本方案仍用它处理持久化恢复和 BE 快照乱序，但 FE、BE 的轮转推进条件都不比较 journalId。
+`journalId` 是已有元数据日志的位置，不是另行分配的 `rotationId`。本方案只在 FE 内部用它处理持久化恢复和回放顺序校验，不用于 BE 快照排序；FE、BE 的轮转推进条件也都不比较 journalId。
 
 ## 4. 持久化与 FE 状态复制
 
@@ -216,7 +218,7 @@ FE ping 成功后，与 BE 一样记录 Master 本地的请求时间，按第 6.
 - 延续现有序列化边界及校验规则，不能因追加 token 字段而单方面改变旧 reader 计算的 checksum。
 - 从 Image 恢复时，可用 Image 的 checkpoint journalId 作为该快照的顺序下界；之后的 token 日志使用自身 journalId。不同快照内容的日志顺序仍必须递增。
 
-新 Master 完成恢复后，使用本次恢复完成的 journalId 作为首次发布快照的位置，即使最近一次 token 变更发生得更早。这样不会因为各 FE 使用了不同 checkpoint，导致切主后发布位置倒退。该位置必须对应已经完整恢复的状态，不能直接拿尚未回放的最大日志 ID。
+新 Master 完成恢复后，使用本次恢复完成的 journalId 更新 FE 内部快照的日志位置下界，即使最近一次 token 变更发生得更早。该位置只用于 FE 内部恢复校验，不发送给 BE；不能直接拿尚未回放的最大日志 ID。
 
 这是为兼容现有格式选择的实现方式，需要对目标升级版本验证 Gson 字段忽略、Image 读写和 checksum 行为。当前未知 Image 模块默认不一定允许跳过，不能直接新增模块并假定回滚无影响。
 
@@ -237,10 +239,9 @@ FE ping 成功后，与 BE 一样记录 Master 本地的请求时间，按第 6.
 新增可选字段：
     tokens
     activeSigningTokenId
-    tokenJournalId         // 该快照对应的现有日志位置
 ```
 
-`auth_token`、列表、active ID、tokenJournalId 从同一已提交快照生成：
+`auth_token`、列表和 active ID 从同一已提交快照生成：
 
 ```text
 tokens = [(T0, A), (T1, B), (T2, C)]
@@ -258,8 +259,9 @@ auth_token = B
 | 完整的新字段和兼容 `auth_token` | 校验一致性，原子安装完整快照；不再执行一次独立的 current/last 轮转 |
 | 新字段只出现一部分 | 返回错误，不做部分安装 |
 | active 不存在、token 为空、同一 ID 对应不同值 | 返回错误，保留上一个有效快照 |
-| 同 epoch、同 journalId、同内容 | 幂等成功 |
-| 同 epoch、同 journalId、不同内容 | 拒绝并报告状态冲突 |
+| 同 epoch、同内容 | 重复安装，幂等成功 |
+| 同 epoch、不同的有效快照 | 按处理顺序完整替换，允许暂时回退 |
+| 更小 epoch，包括同一 Master 地址 | 拒绝，保留已有状态 |
 
 新 BE 安装完整快照后，既有取 token 的代码通过线程安全 getter 获得 active 值。现有请求内容不变；本地原始 token 校验改为在完整列表中查找。
 
@@ -271,12 +273,14 @@ auth_token = B
 
 1. 检查现有集群认证、请求参数和 Master 信息。
 2. 校验 epoch：低于已接受 epoch 的请求不能修改 token，包括 Master 地址相同的情况。
-3. 检查快照完整性和 journalId 顺序。
+3. 检查快照完整性、active 与 auth_token 一致性，以及仍保留的同一 token ID 对应值是否一致。
 4. 安装快照后，才返回成功。
 
-同 epoch 下，较小 tokenJournalId 的快照丢弃；不能回退 active，不能重新加入已淘汰的 token。更高 epoch 表示新 Master，正常恢复必须带来不低于已知提交状态的日志位置；若出现更低位置，拒绝覆盖并报告异常恢复情况。
+同 epoch 下，BE 不比较快照版本，按取得更新锁后的处理顺序安装有效快照。正常成功路径中，FE 等本轮心跳任务结束后才启动下一轮；超时重连后，旧请求可能仍在 BE 端等待处理。若旧请求晚于新请求执行，active 可以回退，已淘汰的 token 也可以暂时重新出现。后续携带 Master 当前快照的有效心跳完整覆盖状态，修正 active 和列表；不合并新旧列表。
 
-tokenJournalId 解决的是 BE 接收端乱序问题，Master 本地时间比较决定是否推进轮转，二者不能互相替代。无需 BE 在响应中回传 tokenJournalId，Master 也不使用它作为 FE 或 BE 的轮转完成判断条件。
+更高 epoch 表示新 Master，BE 接受其有效快照并记录新 epoch。之后更小 epoch 的请求一律拒绝，包括地址相同的旧任期请求。新 Master 的状态恢复完整性由 FE 的元数据复制、回放和服务开放顺序保证，BE 不再通过 FE 日志位置检查它。
+
+这是明确接受的可用性取舍：同 epoch 回退期间可能发生认证失败，或暂时接受已淘汰的 token。后续心跳修正依赖通信和请求处理恢复，不承诺固定时间内收敛；更小 epoch 拒绝检查并不能阻止同 epoch 内的回退。Master 本地时间比较仍只决定是否推进轮转。
 
 已有 epoch 不能单独提供密码学身份认证；请求还需通过现有集群认证。掌握共享 token 也不等于拥有 Master 身份。
 
@@ -512,7 +516,7 @@ Master 角色变化后，原任期的定时任务、心跳回调不得继续触�
 
 ## 11. 边界案例
 
-以下时间和 journalId 都是示意值，A、B、C 为 token 值占位符。
+以下时间和 journalId 都是示意值，A、B、C 为 token 值占位符。J100 等编号仅用于说明 FE 日志与快照的对应关系，不随心跳发送给 BE。
 
 ### Case 1：正常轮转，节点切换时间不同
 
@@ -564,13 +568,13 @@ BE-A 已安装 T2，BE-B 网络不通，只有 `[T0,T1]`。等待超时，Master
 
 BE 已安装 J101，active=T2。此前携带 J100、active=T1 的心跳由于排队随后才处理。
 
-**结果：** BE 根据 tokenJournalId 丢弃 J100，不回退 active。若仅按到达顺序覆盖列表，就会回退。
+**结果：** 若两个心跳属于同一 epoch，BE 安装 J100 对应的快照，active 暂时回退到 T1。后续携带当前快照的心跳将 active 恢复为 T2。这个窗口内可能发生认证失败，属于接受的策略；不声称通过 epoch 避免了同任期乱序。
 
 ### Case 7：延迟心跳重新带回被淘汰的 token
 
 BE 已安装 J120：`[T1,T2,T3]`。随后收到 J110：`[T0,T1,T2]`。
 
-**结果：** 丢弃 J110，T0 不会被重新加入。不能用“把收到的所有 token 合并起来”的实现，否则主动淘汰失效。
+**结果：** 若两个心跳属于同一 epoch，J110 对应的快照会完整替换列表：暂时恢复 T0，同时丢失 T3。后续当前快照恢复 `[T1,T2,T3]`，再次删除 T0。期间可能接受已淘汰的 T0，或拒绝 T3 请求；这属于接受的边界。仍不能合并所有收到的 token，否则后续完整快照无法完成淘汰。
 
 ### Case 8：Master 地址相同，但 epoch 已变化
 
@@ -736,14 +740,14 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 | `HeartbeatMgr` | FE、BE 共用成功请求时间判断，进程变化失效，BE 心跳携带新旧字段；不通过 FE 回放位置推进轮转 |
 | `Env` 的切主和 Image 路径 | 先恢复再服务，checkpoint 状态一致性 |
 | `MasterInfo` Image JSON | 作为可选 token 状态载体，不改变运行时 token 所有权 |
-| `HeartbeatService.thrift` | 保留旧字段编号；新增可选列表、active ID、tokenJournalId |
-| BE `heartbeat_server.cpp` | 新旧协议分支、epoch 与快照顺序检查、原子安装后返回 |
+| `HeartbeatService.thrift` | 保留旧字段编号；新增可选列表、active ID；不发送 token 日志位置 |
+| BE `heartbeat_server.cpp` | 新旧协议分支、epoch 检查、有效快照原子安装后返回 |
 | BE `ClusterInfo` / `ExecEnv` | 线程安全存储、active getter、完整列表本地验证 |
 | BE 原始 token 读取点 | 必要时改用 getter，不改导入或事务协议 |
 
 新签名接口的业务接入单独实施，不把它混入现有调用的机械替换。
 
-实际 Thrift 字段使用 `tokens`（16）、`active_signing_token_id`（17）、`token_journal_id`（18），兼容字段仍为 `auth_token`（13）。BE heartbeat 和 FE ping 响应增加可选能力字段 `supports_internal_token_list`、`supportsInternalTokenList`；它们只表示协议能力，不是某轮 token 的安装 ACK。BE 的线程安全状态封装在 `runtime/internal_token_manager.h/.cpp` 中。
+实际 Thrift 字段使用 `tokens`（16）、`active_signing_token_id`（17），兼容字段仍为 `auth_token`（13）。原方案的 `token_journal_id`（18）已移除，编号保留、不复用。BE heartbeat 和 FE ping 响应增加可选能力字段 `supports_internal_token_list`、`supportsInternalTokenList`；它们只表示协议能力，不是某轮 token 的安装 ACK。BE 的线程安全状态封装在 `runtime/internal_token_manager.h/.cpp` 中。
 
 ## 14. 实现后的验证清单
 
@@ -755,7 +759,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 - 准备、启用、淘汰三个位置的故障注入与切主恢复。
 - Image 保存后清理旧日志，再重启恢复。
 - checkpoint 与服务 Master 并发轮转时的状态对应关系。
-- BE 心跳乱序、重复、响应丢失、旧 epoch 和同地址重启。
+- BE 同 epoch 迟到快照导致 active 回退、恢复已淘汰 token，以及后续当前快照修正状态；重复、响应丢失、旧 epoch 和同地址重启。
 - FE 回放落后、新旧 FE 混合运行及原始 token 校验路径。
 - FE、BE 共用的请求时间判断与 token 发布并发、相等时间、旧请求晚返回。
 - FE 时间条件达标但日志仍落后时，原始 token 向 Master 校验、签名暂时失败及追上后的恢复行为。
@@ -766,7 +770,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 - 多线程下读取到的 active 和列表始终来自同一快照。
 - 日志、错误信息、调试输出不泄露 token 值。
 
-可观测信息限于 active ID、快照 journalId、token 数量、等待节点、超时启用次数和认证失败类别，不记录 token 值。
+可观测信息限于 active ID、FE 内部快照 journalId、Master epoch、token 数量、等待节点、超时启用次数和认证失败类别，不记录 token 值；BE 不保存 token journalId。
 
 ## 15. 本地代码参考
 

@@ -58,10 +58,10 @@ struct TMasterInfo {
     // Cleanup reference only; this is not an active-query safe point.
     // ATTN(changelog-rename): formerly "row_binlog_ttl_reference_tso"
     15: optional i64 changelog_ttl_reference_tso;
-    // All three fields are present together. auth_token remains the active token value.
+    // Both fields are present together. auth_token remains the active token value.
     16: optional list<TInternalToken> tokens;
     17: optional string active_signing_token_id;
-    18: optional i64 token_journal_id;
+    // 18: reserved for the removed optional i64 token_journal_id. Do not reuse.
 }
 
 struct TBackendInfo {

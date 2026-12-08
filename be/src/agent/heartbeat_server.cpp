@@ -129,8 +129,7 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     if (master_info.epoch < _fe_epoch) {
         return Status::InvalidArgument("Stale Master heartbeat epoch");
     }
-    if ((master_info.__isset.tokens || master_info.__isset.active_signing_token_id ||
-         master_info.__isset.token_journal_id) &&
+    if ((master_info.__isset.tokens || master_info.__isset.active_signing_token_id) &&
         (!master_info.__isset.token || master_info.token.empty())) {
         return Status::InvalidArgument("Internal token snapshot requires cluster authentication");
     }

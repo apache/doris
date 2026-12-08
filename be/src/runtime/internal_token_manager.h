@@ -41,11 +41,9 @@ public:
 private:
     mutable std::mutex _mutex;
     std::unordered_map<std::string, std::string> _tokens;
-    std::string _active_signing_token_id;
     std::string _curr_auth_token;
     std::string _last_auth_token;
     int64_t _epoch = -1;
-    int64_t _journal_id = -1;
     bool _has_snapshot = false;
 };
 

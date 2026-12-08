@@ -29,12 +29,11 @@
 namespace doris {
 namespace {
 
-TMasterInfo snapshot(int64_t epoch, int64_t journal,
+TMasterInfo snapshot(int64_t epoch,
                      std::initializer_list<std::pair<std::string, std::string>> entries,
                      const std::string& active) {
     TMasterInfo request;
     request.__set_epoch(epoch);
-    request.__set_token_journal_id(journal);
     request.__set_active_signing_token_id(active);
     std::vector<TInternalToken> tokens;
     for (const auto& [id, value] : entries) {
@@ -67,7 +66,7 @@ TEST(InternalTokenManagerTest, LegacyHeartbeatAndUpgrade) {
     EXPECT_TRUE(manager.check_auth_token("B"));
     EXPECT_EQ("C", manager.get_auth_token());
 
-    ASSERT_TRUE(manager.update(snapshot(2, 10, {{"T1", "B"}, {"T2", "C"}}, "T2")).ok());
+    ASSERT_TRUE(manager.update(snapshot(2, {{"T1", "B"}, {"T2", "C"}}, "T2")).ok());
     EXPECT_EQ("C", manager.get_auth_token());
     EXPECT_TRUE(manager.check_auth_token("B"));
     // A late legacy heartbeat must not downgrade a full snapshot.
@@ -76,20 +75,27 @@ TEST(InternalTokenManagerTest, LegacyHeartbeatAndUpgrade) {
     EXPECT_EQ("C", manager.get_auth_token());
 }
 
-TEST(InternalTokenManagerTest, PrepareActivateEvictAndIgnoreDelayedSnapshot) {
+TEST(InternalTokenManagerTest, DelayedSnapshotCanRegressAndNextHeartbeatRepairsState) {
     InternalTokenManager manager;
-    auto prepared = snapshot(1, 10, {{"T0", "A"}, {"T1", "B"}, {"T2", "C"}}, "T1");
+    auto prepared = snapshot(1, {{"T0", "A"}, {"T1", "B"}, {"T2", "C"}}, "T1");
     ASSERT_TRUE(manager.update(prepared).ok());
     EXPECT_EQ("B", manager.get_auth_token());
     EXPECT_TRUE(manager.check_auth_token("C"));
     EXPECT_EQ("C", manager.get_token("T2").value());
-    ASSERT_TRUE(
-            manager.update(snapshot(1, 11, {{"T0", "A"}, {"T1", "B"}, {"T2", "C"}}, "T2")).ok());
-    auto evicted = snapshot(1, 12, {{"T1", "B"}, {"T2", "C"}}, "T2");
+    ASSERT_TRUE(manager.update(snapshot(1, {{"T0", "A"}, {"T1", "B"}, {"T2", "C"}}, "T2")).ok());
+    auto evicted = snapshot(1, {{"T1", "B"}, {"T2", "C"}}, "T2");
     ASSERT_TRUE(manager.update(evicted).ok());
     ASSERT_TRUE(manager.update(evicted).ok());
+    EXPECT_EQ("C", manager.get_auth_token());
     EXPECT_FALSE(manager.check_auth_token("A"));
+    // The delayed preparation restores both the old active token and an evicted token.
     ASSERT_TRUE(manager.update(prepared).ok());
+    EXPECT_EQ("B", manager.get_auth_token());
+    EXPECT_TRUE(manager.check_auth_token("A"));
+    EXPECT_EQ("A", manager.get_token("T0").value());
+
+    // A subsequent heartbeat with the current snapshot restores activation and eviction.
+    ASSERT_TRUE(manager.update(evicted).ok());
     EXPECT_EQ("C", manager.get_auth_token());
     EXPECT_FALSE(manager.check_auth_token("A"));
     EXPECT_FALSE(manager.get_token("T0").has_value());
@@ -97,7 +103,7 @@ TEST(InternalTokenManagerTest, PrepareActivateEvictAndIgnoreDelayedSnapshot) {
 
 TEST(InternalTokenManagerTest, RejectsConflictsWithoutReplacingValidState) {
     InternalTokenManager manager;
-    auto good = snapshot(1, 10, {{"T1", "B"}, {"T2", "C"}}, "T2");
+    auto good = snapshot(1, {{"T1", "B"}, {"T2", "C"}}, "T2");
     ASSERT_TRUE(manager.update(good).ok());
     auto bad = good;
     bad.__set_auth_token("B");
@@ -105,11 +111,9 @@ TEST(InternalTokenManagerTest, RejectsConflictsWithoutReplacingValidState) {
     bad = good;
     bad.__isset.active_signing_token_id = false;
     EXPECT_FALSE(manager.update(bad).ok());
-    bad = snapshot(1, 11, {{"T1", "changed"}, {"T2", "C"}}, "T2");
+    bad = snapshot(1, {{"T1", "changed"}, {"T2", "C"}}, "T2");
     EXPECT_FALSE(manager.update(bad).ok());
-    bad = snapshot(1, 10, {{"T1", "B"}, {"T2", "C"}}, "T1");
-    EXPECT_FALSE(manager.update(bad).ok());
-    bad = snapshot(1, 11, {{"T1", "B"}, {"T1", "C"}}, "T1");
+    bad = snapshot(1, {{"T1", "B"}, {"T1", "C"}}, "T1");
     EXPECT_FALSE(manager.update(bad).ok());
     EXPECT_EQ("C", manager.get_auth_token());
     EXPECT_TRUE(manager.check_auth_token("B"));
@@ -118,22 +122,27 @@ TEST(InternalTokenManagerTest, RejectsConflictsWithoutReplacingValidState) {
 
 TEST(InternalTokenManagerTest, FencesOldMasterEvenAtSameAddress) {
     InternalTokenManager manager;
-    auto request = snapshot(7, 100, {{"T1", "B"}}, "T1");
-    ASSERT_TRUE(manager.update(request).ok());
-    request.__set_epoch(8);
-    request.__set_token_journal_id(99);
-    EXPECT_FALSE(manager.update(request).ok());
-    request.__set_token_journal_id(120);
-    ASSERT_TRUE(manager.update(request).ok());
-    request.__set_epoch(7);
-    request.__set_token_journal_id(121);
-    EXPECT_FALSE(manager.update(request).ok());
+    auto old = snapshot(7, {{"T1", "B"}, {"T2", "C"}}, "T2");
+    old.network_address.__set_hostname("master");
+    old.network_address.__set_port(9020);
+    ASSERT_TRUE(manager.update(old).ok());
+
+    auto current = snapshot(8, {{"T1", "B"}}, "T1");
+    current.__set_network_address(old.network_address);
+    ASSERT_TRUE(manager.update(current).ok());
     EXPECT_EQ("B", manager.get_auth_token());
+    EXPECT_FALSE(manager.check_auth_token("C"));
+
+    // The old epoch cannot restore T2, even though the Master address is unchanged.
+    EXPECT_FALSE(manager.update(old).ok());
+    EXPECT_EQ("B", manager.get_auth_token());
+    EXPECT_FALSE(manager.check_auth_token("C"));
+    EXPECT_FALSE(manager.get_token("T2").has_value());
 }
 
 TEST(InternalTokenManagerTest, ConcurrentReadersAndHeartbeatUpdates) {
     InternalTokenManager manager;
-    ASSERT_TRUE(manager.update(snapshot(1, 1, {{"T1", "B"}, {"T2", "C"}}, "T1")).ok());
+    ASSERT_TRUE(manager.update(snapshot(1, {{"T1", "B"}, {"T2", "C"}}, "T1")).ok());
     std::atomic<bool> stop = false;
     std::atomic<bool> valid = true;
     std::thread reader([&] {
@@ -145,10 +154,10 @@ TEST(InternalTokenManagerTest, ConcurrentReadersAndHeartbeatUpdates) {
             }
         }
     });
-    for (int64_t journal = 2; journal < 1000; ++journal) {
-        EXPECT_TRUE(manager.update(snapshot(1, journal, {{"T1", "B"}, {"T2", "C"}},
-                                            journal % 2 == 0 ? "T2" : "T1"))
-                            .ok());
+    for (int i = 0; i < 1000; ++i) {
+        EXPECT_TRUE(
+                manager.update(snapshot(1, {{"T1", "B"}, {"T2", "C"}}, i % 2 == 0 ? "T2" : "T1"))
+                        .ok());
     }
     stop.store(true);
     reader.join();
