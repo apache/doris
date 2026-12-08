@@ -1391,7 +1391,7 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
         // subcolumn limit. Sparse paths have no reliable type in the input schemas.
         const bool unlimited_with_sparse_inputs =
                 column->variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V1 &&
-                column->variant_max_subcolumns_count() == 0 && column->get_sub_columns().empty() &&
+                column->variant_max_subcolumns_count() == 0 &&
                 (!extended_info.sparse_paths.empty() || extended_info.has_capped_sparse_input);
         if (unlimited_with_sparse_inputs) {
             // Preserve physical paths even if no input recorded a non-null count for them.

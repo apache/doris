@@ -9602,6 +9602,7 @@ struct MixedCountZeroSchemaCase {
     int new_schema_version;
     VariantSerializeTypePB expected_type;
     bool cap_sparse_stats = false;
+    bool has_typed_definition = false;
 };
 
 class MixedCountZeroCompactionTest : public VariantColumnWriterReaderTest,
@@ -9631,6 +9632,10 @@ TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
     _tablet->tablet_meta()->set_tablet_uid(TabletUid(tablet_id, tablet_id + 1));
     auto legacy_schema = _tablet_schema;
     ASSERT_EQ(legacy_schema->column(0).variant_serialize_type(), legacy);
+    if (test_case.has_typed_definition) {
+        auto typed = make_int_typed_path_template("optional_typed");
+        legacy_schema->mutable_column_by_uid(1).add_sub_column(typed);
+    }
     legacy_schema->set_schema_version(test_case.old_schema_version);
     auto old_input = create_variant_rowset({old_rows}, test_case.legacy_first ? 0 : 1);
     _tablet_schema = std::make_shared<TabletSchema>(*legacy_schema);
@@ -9741,9 +9746,10 @@ INSTANTIATE_TEST_SUITE_P(
         testing::Values(MixedCountZeroSchemaCase {true, 1, 1, VARIANT_SERIALIZE_V1},
                         MixedCountZeroSchemaCase {false, 2, 1, VARIANT_SERIALIZE_V1}));
 
-INSTANTIATE_TEST_SUITE_P(CappedSparseStats, MixedCountZeroCompactionTest,
-                         testing::Values(MixedCountZeroSchemaCase {true, 2, 1, VARIANT_SERIALIZE_V1,
-                                                                   true}));
+INSTANTIATE_TEST_SUITE_P(
+        CappedSparseStats, MixedCountZeroCompactionTest,
+        testing::Values(MixedCountZeroSchemaCase {true, 2, 1, VARIANT_SERIALIZE_V1, true},
+                        MixedCountZeroSchemaCase {true, 2, 1, VARIANT_SERIALIZE_V1, true, true}));
 
 TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_large_values) {
     // A large VARIANT subcolumn must be flushed in bounded chunks: a single segment-sized
