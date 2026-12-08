@@ -1148,8 +1148,8 @@ TEST_F(AnnIndexWriterTest, TestIVFOnDiskMinTrainRows) {
 // ---- ivf_cluster_rows: per-segment nlist ----
 
 TEST(AnnIndexAdaptiveNlistTest, RoundsRowsPerClusterAndClamps) {
-    // nlist = round(rows / ivf_cluster_rows), at least 1, at most ivf_max_nlist.
-    const int64_t max = AnnIndexColumnWriter::DEFAULT_IVF_MAX_NLIST;
+    // nlist = round(rows / ivf_cluster_rows), at least 1, at most the BE cap.
+    const int64_t max = config::ann_index_ivf_max_nlist;
     EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(384 * 3, 384, max), 3);
     EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, max), 260); // 260.4 -> 260
     EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(50000, 384, max), 130);  // 130.2 -> 130
@@ -1157,7 +1157,7 @@ TEST(AnnIndexAdaptiveNlistTest, RoundsRowsPerClusterAndClamps) {
     EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100, 384, max), 1); // fewer rows than a list
     EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(1, 384, max), 1);
     EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t {1} << 40, 1, max), max);
-    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, 100), 100); // property cap
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, 100), 100); // configured cap
 }
 
 namespace {
@@ -1203,7 +1203,6 @@ TEST_F(AnnIndexWriterTest, IvfWithoutNlistUsesDefaultClusterRows) {
     EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
     ASSERT_TRUE(writer->init().ok());
     EXPECT_EQ(writer->_ivf_cluster_rows, AnnIndexColumnWriter::DEFAULT_IVF_CLUSTER_ROWS);
-    EXPECT_EQ(writer->_ivf_max_nlist, AnnIndexColumnWriter::DEFAULT_IVF_MAX_NLIST);
 }
 
 TEST_F(AnnIndexWriterTest, IvfWithNlistKeepsFixedNlist) {
@@ -1257,15 +1256,17 @@ TEST_F(AnnIndexWriterTest, IvfClusterRowsSizesNlistFromSegmentRowsAndBuilds) {
 }
 
 TEST_F(AnnIndexWriterTest, IvfMaxNlistCapsDerivedNlist) {
-    // 10 rows, 1 vector per list would give nlist 10; ivf_max_nlist=4 caps it.
-    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "1"}, {"ivf_max_nlist", "4"}});
+    // 10 rows, 1 vector per list would give nlist 10; the BE config caps it at 4.
+    const int32_t old_max_nlist = config::ann_index_ivf_max_nlist;
+    config::ann_index_ivf_max_nlist = 4;
+    Defer restore_config([&] { config::ann_index_ivf_max_nlist = old_max_nlist; });
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "1"}});
     auto writer =
             std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
     auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
     fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
     EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
     ASSERT_TRUE(writer->init().ok());
-    ASSERT_EQ(writer->_ivf_max_nlist, 4);
 
     const size_t rows = 10;
     auto vectors = make_vectors(rows);
@@ -1297,6 +1298,30 @@ TEST_F(AnnIndexWriterTest, IvfClusterRowsFullWorkflow) {
                                          offsets.data(), rows)
                         .ok());
     ASSERT_TRUE(writer->finish().ok());
+}
+
+TEST_F(AnnIndexWriterTest, IvfClusterRowsSkipsSmallSegment) {
+    const int64_t old_min_rows = config::ann_index_build_min_segment_rows;
+    config::ann_index_build_min_segment_rows = 20;
+    Defer restore_config([&] { config::ann_index_build_min_segment_rows = old_min_rows; });
+
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "1"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         offsets.data(), rows)
+                        .ok());
+    ASSERT_TRUE(writer->finish().ok());
+    EXPECT_EQ(writer->_vector_index, nullptr);
 }
 
 // ---- ivf_nprobe_ratio: per-segment nprobe ----

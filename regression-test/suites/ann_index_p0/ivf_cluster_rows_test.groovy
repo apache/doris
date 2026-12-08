@@ -45,13 +45,13 @@ suite ("ivf_cluster_rows_test") {
     createTable("ivf_cluster_rows_default", "")
     def ddl = sql "show create table ivf_cluster_rows_default"
     assertTrue(ddl[0][1].contains('"ivf_cluster_rows" = "384"'), ddl[0][1])
-    assertTrue(ddl[0][1].contains('"ivf_max_nlist" = "65536"'), ddl[0][1])
+    assertFalse(ddl[0][1].contains('"ivf_max_nlist"'), ddl[0][1])
 
     // Explicit ivf_cluster_rows is kept as given; an explicit nlist adds no ivf_cluster_rows.
     createTable("ivf_cluster_rows_explicit", ''',"ivf_cluster_rows"="2"''')
     ddl = sql "show create table ivf_cluster_rows_explicit"
     assertTrue(ddl[0][1].contains('"ivf_cluster_rows" = "2"'), ddl[0][1])
-    assertTrue(ddl[0][1].contains('"ivf_max_nlist" = "65536"'), ddl[0][1])
+    assertFalse(ddl[0][1].contains('"ivf_max_nlist"'), ddl[0][1])
     createTable("ivf_cluster_rows_fixed", ''',"nlist"="3"''')
     ddl = sql "show create table ivf_cluster_rows_fixed"
     // match the quoted property key: the table name itself contains "ivf_cluster_rows"
@@ -68,18 +68,9 @@ suite ("ivf_cluster_rows_test") {
         exception "ivf_cluster_rows of ann index must be in [1, 65536]"
     }
     test {
-        sql ddlOf("ivf_cluster_rows_bad", ''',"nlist"="3","ivf_max_nlist"="8"''')
-        exception "nlist and ivf_max_nlist of ann index are mutually exclusive"
+        sql ddlOf("ivf_cluster_rows_bad", ''',"ivf_max_nlist"="2"''')
+        exception "unknown ann index property: ivf_max_nlist"
     }
-    test {
-        sql ddlOf("ivf_cluster_rows_bad", ''',"ivf_max_nlist"="65537"''')
-        exception "ivf_max_nlist of ann index must be in [1, 65536]"
-    }
-    // ivf_max_nlist alone keeps the given cap and adds the default ivf_cluster_rows
-    createTable("ivf_cluster_rows_capped", ''',"ivf_max_nlist"="2"''')
-    ddl = sql "show create table ivf_cluster_rows_capped"
-    assertTrue(ddl[0][1].contains('"ivf_max_nlist" = "2"'), ddl[0][1])
-    assertTrue(ddl[0][1].contains('"ivf_cluster_rows" = "384"'), ddl[0][1])
     test {
         sql """
         CREATE TABLE ivf_cluster_rows_bad (
@@ -132,10 +123,4 @@ suite ("ivf_cluster_rows_test") {
     sql "set ivf_nprobe = 4"
     assertEquals(allLists, sql(topn))
     sql "set ivf_nprobe = 32"
-
-    sql "drop table if exists ivf_cluster_rows_default"
-    sql "drop table if exists ivf_cluster_rows_explicit"
-    sql "drop table if exists ivf_cluster_rows_fixed"
-    sql "drop table if exists ivf_cluster_rows_capped"
-    sql "drop table if exists ivf_cluster_rows_bad"
 }

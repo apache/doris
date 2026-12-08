@@ -47,10 +47,6 @@ public:
     // index properties; the BE default only covers metadata created without it.
     static constexpr const char* IVF_CLUSTER_ROWS = "ivf_cluster_rows";
     static constexpr int64_t DEFAULT_IVF_CLUSTER_ROWS = 384;
-    // Cap on the derived nlist, from the index properties (FE persists it with ivf_cluster_rows).
-    static constexpr const char* IVF_MAX_NLIST = "ivf_max_nlist";
-    // Fallbacks for index metadata created without these keys; FE writes both defaults.
-    static constexpr int64_t DEFAULT_IVF_MAX_NLIST = 65536;
     static constexpr const char* QUANTIZER = "quantizer";
     static constexpr const char* PQ_M = "pq_m";
     static constexpr const char* PQ_NBITS = "pq_nbits";
@@ -95,7 +91,6 @@ private:
     int64_t _num_rows_in_index_file = 0;
     // > 0 when the index sizes nlist per segment from ivf_cluster_rows (IVF without a fixed nlist).
     int64_t _ivf_cluster_rows = 0;
-    int64_t _ivf_max_nlist = DEFAULT_IVF_MAX_NLIST;
     IndexFileWriter* _index_file_writer;
     const TabletIndex* _index_meta;
     std::shared_ptr<AnnIndexSink> _sink;

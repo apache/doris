@@ -80,8 +80,6 @@ Status AnnIndexColumnWriter::init() {
     if (is_ivf && properties.find(NLIST) == properties.end()) {
         _ivf_cluster_rows = std::stoll(get_or_default(properties, IVF_CLUSTER_ROWS,
                                                       std::to_string(DEFAULT_IVF_CLUSTER_ROWS)));
-        _ivf_max_nlist = std::stoll(
-                get_or_default(properties, IVF_MAX_NLIST, std::to_string(DEFAULT_IVF_MAX_NLIST)));
     }
     if (_ivf_cluster_rows > 0) {
         // Placeholder until finish() knows the segment's row count.
@@ -216,12 +214,22 @@ Status AnnIndexColumnWriter::finish() {
         return _index_file_writer->delete_index(_index_meta);
     }
 
+    const Int64 configured_min_rows = cast_set<Int64>(config::ann_index_build_min_segment_rows);
+    if (_num_rows_in_index_file != 0 && _num_rows_in_index_file < configured_min_rows) {
+        LOG_INFO(
+                "Skip ANN index build: insufficient non-empty vectors, index_id={}, "
+                "index_name={}, rows_in_index_file={}, configured_min_rows={}",
+                _index_meta->index_id(), _index_meta->index_name(), _num_rows_in_index_file,
+                configured_min_rows);
+        _release_build_resources();
+        return _index_file_writer->delete_index(_index_meta);
+    }
+
     if (_ivf_cluster_rows > 0 && _num_rows_in_index_file > 0) {
         RETURN_IF_ERROR(_apply_adaptive_nlist());
     }
 
     const Int64 min_train_rows = _vector_index->get_min_train_rows();
-    const Int64 configured_min_rows = cast_set<Int64>(config::ann_index_build_min_segment_rows);
     const Int64 effective_min_rows = std::max(min_train_rows, configured_min_rows);
     // An all-empty segment has a complete, empty index and requires no training.
     if (_num_rows_in_index_file != 0 && _num_rows_in_index_file < effective_min_rows) {
@@ -250,8 +258,8 @@ int64_t AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t num_vectors, int64_t cl
 Status AnnIndexColumnWriter::_apply_adaptive_nlist() {
     auto* faiss_index = dynamic_cast<FaissVectorIndex*>(_vector_index.get());
     DORIS_CHECK(faiss_index != nullptr);
-    const int64_t nlist =
-            adaptive_ivf_nlist(_num_rows_in_index_file, _ivf_cluster_rows, _ivf_max_nlist);
+    const int64_t nlist = adaptive_ivf_nlist(_num_rows_in_index_file, _ivf_cluster_rows,
+                                             config::ann_index_ivf_max_nlist);
     try {
         faiss_index->rebuild_ivf_with_nlist(cast_set<int>(nlist));
     } catch (const std::exception& e) {
