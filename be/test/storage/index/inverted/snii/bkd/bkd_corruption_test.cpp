@@ -481,6 +481,45 @@ TEST(BkdCorruptionTest, BkdDataChecksumIsComparedExactly) {
     EXPECT_TRUE(outcome.query_status.ok()) << outcome.query_status;
 }
 
+// check_data_crc32c reads bkd_data in pieces of 1 MiB. With more than that, the checksum must
+// cover every piece, so flips at the end of the first piece, at the start of the second and in the
+// last byte are all caught.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST(BkdCorruptionTest, BkdDataLongerThanOneCheckReadIsCheckedToItsLastByte) {
+    constexpr uint64_t kCheckReadBytes = 1U << 20;
+    constexpr uint32_t kRows = 160000;
+    std::vector<Point> points;
+    points.reserve(kRows);
+    for (uint32_t i = 0; i < kRows; ++i) {
+        // Values spread over the whole int64 range keep leaves from packing into a few bytes.
+        points.push_back(
+                Point {.value = static_cast<int64_t>(i * 0x9E3779B97F4A7C15ULL), .doc_id = i});
+    }
+    Image original;
+    ASSERT_TRUE(build_image(points, 512, &original).ok());
+    ASSERT_GT(original.data_size, kCheckReadBytes);
+    const uint32_t expected = data_crc32c_of(original);
+    {
+        MemoryFileReader file(original.bytes);
+        std::unique_ptr<BkdReader> reader;
+        ASSERT_TRUE(BkdReader::open(&file, original.sections, kRows, &reader).ok());
+        const Status status = reader->check_data_crc32c(expected);
+        ASSERT_TRUE(status.ok()) << status;
+    }
+
+    for (const uint64_t offset :
+         std::vector<uint64_t> {kCheckReadBytes - 1, kCheckReadBytes, original.data_size - 1}) {
+        std::vector<uint8_t> damaged = original.bytes;
+        damaged[original.data_begin + offset] ^= 0x01;
+        MemoryFileReader file(std::move(damaged));
+        std::unique_ptr<BkdReader> reader;
+        // open() reads only bkd_index, so the flip is left to the checksum.
+        ASSERT_TRUE(BkdReader::open(&file, original.sections, kRows, &reader).ok());
+        EXPECT_TRUE(is_rejected(reader->check_data_crc32c(expected),
+                                "flip at data byte " + std::to_string(offset)));
+    }
+}
+
 TEST(BkdCorruptionTest, EveryReframedPayloadFlipIsAStatusNeverACrash) {
     Image original;
     ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
