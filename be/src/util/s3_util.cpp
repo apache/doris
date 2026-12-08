@@ -89,7 +89,8 @@ doris::Status is_s3_conf_valid(const S3ClientConf& conf) {
     // caller gets an error instead of a crash in _create_azure_client.
     if (conf.provider == io::ObjStorageType::AZURE) {
         return Status::NotSupported<false>(
-                "BE is not compiled with azure support, export BUILD_AZURE=ON before building");
+                "BE is not compiled with azure support; use a BE built with Azure (build.sh: "
+                "DISABLE_BUILD_AZURE=OFF)");
     }
 #endif
     if (conf.endpoint.empty()) {
@@ -306,7 +307,9 @@ std::shared_ptr<io::ObjStorageClient> S3ClientFactory::_create_azure_client(
 #else
     // Not reachable through create(): is_s3_conf_valid() rejects the Azure provider in this
     // build. Return nullptr so a caller sees a client initialization error, never a crash.
-    LOG_WARNING("BE is not compiled with azure support, export BUILD_AZURE=ON before building");
+    LOG_WARNING(
+            "BE is not compiled with azure support; use a BE built with Azure (build.sh: "
+            "DISABLE_BUILD_AZURE=OFF)");
     return nullptr;
 #endif
 }
