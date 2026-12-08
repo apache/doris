@@ -528,7 +528,7 @@ public class NereidsPlanner extends Planner {
         statementContext.getPlannerHooks().forEach(hook -> hook.beforeAnalyze(this));
         keepOrShowPlanProcess(showPlanProcess, () -> {
             cascadesContext.newAnalyzer().analyze();
-            if (statementContext.getIvmRewriteContext().isPresent()) {
+            if (statementContext.isIvmMTMVRewrite()) {
                 Analyzer.newIvmAnalyzer(cascadesContext).analyze();
             }
         });
