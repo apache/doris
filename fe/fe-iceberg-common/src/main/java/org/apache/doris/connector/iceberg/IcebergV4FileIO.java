@@ -210,15 +210,16 @@ public final class IcebergV4FileIO implements FileIO {
     public void prepareManifest(ManifestFile file) {
         String location = file.path().startsWith("/") ? metadataLocation(file) : resolve(tableLocation, file.path());
         if (file.keyMetadata() != null && FileFormat.fromFileName(file.path()) == FileFormat.AVRO) {
-            locations().compute(file.path(), (path, previous) -> {
-                if (previous != null && previous.formatVersion != null) {
-                    return previous;
-                }
-                // Keep only the producer version, never the decrypted bytes or keys. Later content-file
-                // identity checks have no manifest descriptor from which to recover this key chain.
-                int version = readAvroHeader(delegate.newInputFile(DorisRelocatedFiles.at(file, location))).version;
-                return new MetadataLocation(location, file.snapshotId(), version);
-            });
+            MetadataLocation known = locations().get(file.path());
+            if (known != null && known.formatVersion != null) {
+                return;
+            }
+            // Remote IO and AGS1 authentication must not hold a hash-bin lock: unrelated manifest
+            // names can collide in that bin. Only the short provenance publication is atomic.
+            int version = readAvroHeader(delegate.newInputFile(DorisRelocatedFiles.at(file, location))).version;
+            locations().compute(file.path(), (path, previous) ->
+                    previous != null && previous.formatVersion != null ? previous
+                            : new MetadataLocation(location, file.snapshotId(), version));
         }
     }
 
@@ -298,24 +299,30 @@ public final class IcebergV4FileIO implements FileIO {
     }
 
     private void checkEncryptedManifestHeader(String location) {
-        InputFile raw = delegate.newInputFile(location);
-        if (!raw.exists()) {
-            return;
-        }
-        // Namespace collisions can fail in AGS1 before Avro opens. Inspect only the public header;
-        // valid AGS1 followed by truncation or a bad tag must still fail rather than probe another file.
-        if (raw.getLength() < 8) {
-            throw new MetadataFormatMismatch();
-        }
-        try (org.apache.iceberg.io.SeekableInputStream input = raw.newStream()) {
-            byte[] header = input.readNBytes(8);
-            if (header.length != 8) {
-                throw new IOException("Cannot read encrypted manifest header");
+        try {
+            InputFile raw = delegate.newInputFile(location);
+            if (!raw.exists()) {
+                return;
             }
-            if (header[0] != 'A' || header[1] != 'G' || header[2] != 'S' || header[3] != '1'
-                    || header[4] != 0 || header[5] != 0 || header[6] != 16 || header[7] != 0) {
+            // Namespace collisions can fail in AGS1 before Avro opens. Inspect only the public header;
+            // valid AGS1 followed by truncation or a bad tag must still fail rather than probe another file.
+            if (raw.getLength() < 8) {
                 throw new MetadataFormatMismatch();
             }
+            try (org.apache.iceberg.io.SeekableInputStream input = raw.newStream()) {
+                byte[] header = input.readNBytes(8);
+                if (header.length != 8) {
+                    throw new IOException("Cannot read encrypted manifest header");
+                }
+                if (header[0] != 'A' || header[1] != 'G' || header[2] != 'S' || header[3] != '1'
+                        || header[4] != 0 || header[5] != 0 || header[6] != 16 || header[7] != 0) {
+                    throw new MetadataFormatMismatch();
+                }
+            }
+        } catch (NotFoundException missing) {
+            // exists() cannot pin an unrelated candidate: it may disappear before stat/open. Match
+            // existingAvroHeader's missing-object behavior while leaving permission and auth failures terminal.
+            return;
         } catch (IOException failure) {
             throw new RuntimeIOException(failure, "Cannot read encrypted manifest header");
         }
