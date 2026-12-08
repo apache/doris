@@ -711,14 +711,10 @@ public final class IcebergCatalogFactory {
     // ---------------------------------------------------------------------
 
     /**
-     * Mirrors legacy {@code IcebergGlueMetaStoreProperties}: the 5 {@code s3.*} FileIO keys emitted
-     * UNCONDITIONALLY from the chosen S3 store (legacy plain puts allow empty strings), {@code glue.endpoint},
-     * exactly one credential branch (AK/SK provider OR assume-role), {@code client.region} (always, with the
-     * endpoint-regex / us-east-1 fallback), and a {@code putIfAbsent} warehouse placeholder. {@code conf=null}.
-     * PURE. NOTE (D-061): the s3.* values come from the fe-filesystem typed store, not legacy's
-     * {@code S3Properties.of(origProps)}; for a glue catalog whose creds were supplied ONLY via {@code glue.*}
-     * aliases (which fe-filesystem does not read into the S3 store) the s3.* FileIO creds may be absent — a
-     * UT-invisible edge handled at the P6.6 docker gate (the glue-client creds below still come from glue.*).
+     * Emits bound S3 FileIO options and configures Glue metadata authentication separately.
+     * The storage binder selects AK/SK/token from one source; Glue-only credentials remain the fallback.
+     * Connection options retain legacy endpoint/region derivation and the warehouse placeholder.
+     * PURE: reads only the supplied options, Glue properties and bound storage.
      */
     public static void appendGlueProperties(Map<String, String> opts, IcebergGlueMetaStoreProperties glue,
             Optional<S3CompatibleFileSystemProperties> chosenS3) {

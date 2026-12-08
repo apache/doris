@@ -46,6 +46,16 @@ public class IcebergGlueMetaStorePropertiesTest {
         }
     }
 
+    @Test
+    public void providerSpecificSessionTokenIsBoundAndMasked() {
+        String key = "client.credentials-provider.glue.session_token";
+        IcebergGlueMetaStoreProperties properties = IcebergGlueMetaStoreProperties.of(Map.of(key, "glue-test-token"));
+        Assertions.assertEquals("glue-test-token", properties.getGlueSessionToken());
+        Assertions.assertFalse(ConnectorPropertiesUtils.toMaskedString(properties).contains("glue-test-token"));
+        Assertions.assertTrue(ConnectorPropertiesUtils.getSensitiveKeys(IcebergGlueMetaStoreProperties.class)
+                .contains(key));
+    }
+
     private static Map<String, String> raw(String... kv) {
         Map<String, String> m = new HashMap<>();
         for (int i = 0; i < kv.length; i += 2) {
