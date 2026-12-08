@@ -187,7 +187,6 @@ public class HeartbeatMgr extends MasterDaemon {
             return;
         }
         List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
-        long epoch = masterInfo.get().getEpoch();
         clearRemovedBackendHeartbeatPools();
         for (Backend backend : bes) {
             BackendHeartbeatHandler handler = new BackendHeartbeatHandler(backend, feInfos);
@@ -244,10 +243,6 @@ public class HeartbeatMgr extends MasterDaemon {
         } // end for all results
 
         Env env = Env.getCurrentEnv();
-        // A round may finish after this FE loses its Master term.
-        if (!env.isMaster() || env.getEpoch() != epoch) {
-            return;
-        }
         env.getTokenManager().advance(env);
         persistHeartbeat(env, hbPackage);
     }

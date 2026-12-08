@@ -394,7 +394,7 @@ BE 刚重启、尚未收到 token 时，正常心跳仍可执行；需要 token 
 
 写日志失败时继续保留上一个已发布状态，不将失败候选用于发请求或心跳。
 
-Master 角色变化后，原任期的心跳轮次不得继续触发 token 变更。BE 拒绝已经过期的 epoch，但在尚未观察到新 epoch 前，仍可能接收旧 epoch 请求；共享 token 机制本身不能替代集群 fencing。
+FE 从 Master 转为其他角色时，现有状态切换流程直接退出进程，不会在同一进程中作为 Follower 继续运行；心跳轮次末尾不另做 Master/epoch 检查。BE 拒绝已经过期的 epoch，但在尚未观察到新 epoch 前，仍可能接收旧 epoch 请求；共享 token 机制本身不能替代集群 fencing。
 
 ## 10. 滚动升级和回滚边界
 
