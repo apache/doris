@@ -29,10 +29,6 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
     const bool has_tokens = master_info.__isset.tokens;
     const bool has_active = master_info.__isset.active_signing_token_id;
     if (!has_tokens && !has_active) {
-        if (_has_snapshot) {
-            return Status::InvalidArgument(
-                    "Missing internal token snapshot after protocol upgrade");
-        }
         if (master_info.__isset.auth_token) {
             if (master_info.auth_token.empty()) {
                 return Status::InvalidArgument("Empty internal auth token");
@@ -41,6 +37,9 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
                 _last_auth_token = _curr_auth_token;
                 _curr_auth_token = master_info.auth_token;
             }
+            // A Master sending only auth_token replaces the previous list with current/last.
+            // Do not retain token IDs from an earlier Master's snapshot indefinitely.
+            _tokens.clear();
         }
         return Status::OK();
     }
@@ -78,7 +77,6 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
     _tokens = std::move(tokens);
     _curr_auth_token = master_info.auth_token;
     _last_auth_token.clear();
-    _has_snapshot = true;
     return Status::OK();
 }
 
@@ -92,8 +90,8 @@ bool InternalTokenManager::check_auth_token(const std::string& token) const {
         return false;
     }
     std::lock_guard lock(_mutex);
-    if (!_has_snapshot) {
-        return token == _curr_auth_token || token == _last_auth_token;
+    if (token == _curr_auth_token || token == _last_auth_token) {
+        return true;
     }
     for (const auto& entry : _tokens) {
         if (entry.second == token) {

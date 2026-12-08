@@ -147,6 +147,20 @@ TEST(HeartbeatServerTest, RejectsStaleEpochAfterMasterSelection) {
     server.heartbeat(result, master);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
     EXPECT_EQ("master-b", cluster.master_fe_addr.hostname);
+
+    // During a rolling upgrade, another Master may send only the existing auth_token field.
+    address.__set_hostname("master-c");
+    master.__set_network_address(address);
+    master.__set_epoch(13);
+    master.__isset.tokens = false;
+    master.__isset.active_signing_token_id = false;
+    master.__set_auth_token("token-c");
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_EQ("master-c", cluster.master_fe_addr.hostname);
+    EXPECT_EQ("token-c", cluster.get_auth_token());
+    EXPECT_TRUE(cluster.auth_token_manager.check_auth_token("token-a"));
+    EXPECT_FALSE(cluster.auth_token_manager.get_token("T1").has_value());
 }
 
 TEST(HeartbeatServerTest, TokenSnapshotUsesExistingClusterTokenChecks) {

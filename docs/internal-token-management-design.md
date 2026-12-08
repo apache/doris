@@ -57,7 +57,7 @@ flowchart LR
 
 以下场景不在保证范围内：
 
-- 新机制启用后，旧版本 FE 再次当选 Master。按升级失败处理，不增加兼容接管流程。
+- 旧版本 FE 接管时恢复完整的持久化 token 队列。BE 可以接收其 `auth_token` 心跳，但旧 FE 不理解新增的持久化状态。
 - 人工使用丢失已提交日志的副本恢复集群。
 - 承诺所有离线或落后节点始终认证成功。
 - 承诺同 epoch 内 BE 的 active 和 token 列表永不回退；异常乱序可能暂时恢复旧 active 或已淘汰的 token，恢复依赖后续有效心跳，没有独立的时间上界。
@@ -253,7 +253,7 @@ auth_token = B
 
 | 收到的字段 | 新 BE 行为 |
 |---|---|
-| 只有原有 `auth_token` | 按现有 current/last 逻辑更新，不把缺失的新字段解释为空列表 |
+| 只有原有 `auth_token` | 按现有 current/last 逻辑更新，并清除此前的 token ID 列表，不因曾收到完整列表而拒绝 |
 | 完整的新字段和兼容 `auth_token` | 校验一致性，原子安装完整快照；不再执行一次独立的 current/last 轮转 |
 | 新字段只出现一部分 | 返回错误，不做部分安装 |
 | active 不存在、token 为空、同一 ID 对应不同值 | 返回错误，保留上一个有效快照 |
@@ -263,7 +263,7 @@ auth_token = B
 
 新 BE 安装完整快照后，既有取 token 的代码通过线程安全 getter 获得 active 值。现有请求内容不变；本地原始 token 校验改为在完整列表中查找。
 
-未安装过新快照的新 BE，继续支持旧 Master 的心跳。一旦进入新快照模式，缺少新字段的心跳不能将它拉回 legacy 状态；拒绝该 token 更新并返回错误。旧版本重新当选 Master 的协议降级不在本方案范围内。
+BE 不保存“是否已进入快照模式”的标志。通过外层 Master 检查后，每次按请求实际携带的 token 字段处理：完整列表原子替换，只有 `auth_token` 时沿用 current/last 轮转并清除之前的 ID 列表；重复的 `auth_token` 不推进 last。完全没有 token 字段的心跳不修改 token 状态。完整列表仍会清除旧 last，避免已经淘汰的 token 通过兼容校验继续生效。
 
 ### 5.3 快照顺序与 Master 检查
 
@@ -393,7 +393,7 @@ J101 提交成功后才发布：
 | Master 验证原始 token | 检查 token 是否属于当前保留列表 |
 | 新非 Master FE 验证原始 token | 可本地命中即通过；未命中保留向 Master 校验的路径 |
 | 旧 FE 验证原始 token | 保持原有向 Master 校验的行为 |
-| 新 BE 验证原始 token | 检查完整列表；legacy 模式仍检查 current/last |
+| 新 BE 验证原始 token | 检查 current/last 和当前下发的完整列表；完整列表更新清除旧 last，只有 `auth_token` 的更新清除旧列表 |
 | BE 既有发送路径 | 从 getter 获取 active token 值，继续写原来的请求字段 |
 
 向 Master 校验的结果只用于当前认证决策，不把请求携带的 token 自动写入 FE 列表。列表仍由日志决定。
@@ -498,7 +498,7 @@ Master 角色变化后，原任期的定时任务、心跳回调不得继续触�
 | 新 Master、新 BE | 完整快照和 `auth_token` 同时广播，BE 原子安装 |
 | 新 Master、旧 FE | 旧 FE 忽略新 JSON 字段；其已有获取、校验 RPC 继续请求新 Master |
 | 新 Master、旧 BE | 不属于支持的升级组合；必须先完成全部 BE 升级 |
-| 新机制启用后旧 FE 再当选 Master | 排除在保证范围之外，按升级失败处理 |
+| 新机制启用后旧 FE 再当选 Master | BE 接收其 `auth_token` 并继续 current/last 轮转；不保证旧 FE 恢复完整历史队列 |
 
 必须先升级全部 BE，因为旧 BE 无法接收准备阶段的新 token。例如准备 T2 时 `auth_token` 仍是 T1，旧 BE 即使心跳成功也只有 T1。实现依赖这一升级前提，不增加能力协商或版本判断。
 

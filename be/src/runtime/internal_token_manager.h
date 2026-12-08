@@ -42,7 +42,6 @@ private:
     std::unordered_map<std::string, std::string> _tokens;
     std::string _curr_auth_token;
     std::string _last_auth_token;
-    bool _has_snapshot = false;
 };
 
 } // namespace doris

@@ -47,7 +47,7 @@ TMasterInfo snapshot(std::initializer_list<std::pair<std::string, std::string>> 
     return request;
 }
 
-TEST(InternalTokenManagerTest, LegacyHeartbeatAndUpgrade) {
+TEST(InternalTokenManagerTest, LegacyHeartbeatAndSnapshotTransitions) {
     InternalTokenManager manager;
     EXPECT_FALSE(manager.check_auth_token(""));
     TMasterInfo legacy;
@@ -66,9 +66,35 @@ TEST(InternalTokenManagerTest, LegacyHeartbeatAndUpgrade) {
     ASSERT_TRUE(manager.update(snapshot({{"T1", "B"}, {"T2", "C"}}, "T2")).ok());
     EXPECT_EQ("C", manager.get_auth_token());
     EXPECT_TRUE(manager.check_auth_token("B"));
-    // A late legacy heartbeat must not downgrade a full snapshot.
-    EXPECT_FALSE(manager.update(legacy).ok());
+    // A Master sending only auth_token remains supported after a full snapshot.
+    ASSERT_TRUE(manager.update(legacy).ok());
     EXPECT_EQ("C", manager.get_auth_token());
+    EXPECT_FALSE(manager.check_auth_token("B"));
+    EXPECT_FALSE(manager.get_token("T1").has_value());
+    EXPECT_FALSE(manager.get_token("T2").has_value());
+    legacy.__set_auth_token("D");
+    ASSERT_TRUE(manager.update(legacy).ok());
+    ASSERT_TRUE(manager.update(legacy).ok());
+    EXPECT_EQ("D", manager.get_auth_token());
+    EXPECT_TRUE(manager.check_auth_token("C"));
+    legacy.__set_auth_token("E");
+    ASSERT_TRUE(manager.update(legacy).ok());
+    EXPECT_FALSE(manager.check_auth_token("C"));
+    EXPECT_TRUE(manager.check_auth_token("D"));
+
+    // A later full snapshot replaces current/last without retaining the legacy tokens.
+    ASSERT_TRUE(manager.update(snapshot({{"T3", "F"}, {"T4", "G"}}, "T4")).ok());
+    EXPECT_EQ("G", manager.get_auth_token());
+    EXPECT_TRUE(manager.check_auth_token("F"));
+    EXPECT_FALSE(manager.check_auth_token("D"));
+    EXPECT_FALSE(manager.check_auth_token("E"));
+
+    // Missing token metadata is a no-op; an explicitly empty auth_token is invalid.
+    ASSERT_TRUE(manager.update(TMasterInfo {}).ok());
+    legacy.__set_auth_token("");
+    EXPECT_FALSE(manager.update(legacy).ok());
+    EXPECT_EQ("G", manager.get_auth_token());
+    EXPECT_EQ("F", manager.get_token("T3").value());
 }
 
 TEST(InternalTokenManagerTest, DelayedSnapshotCanRegressAndNextHeartbeatRepairsState) {
