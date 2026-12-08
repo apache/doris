@@ -387,7 +387,8 @@ TEST_F(FileExprTest, FileToStructCastIsUnsupported) {
 TEST_F(FileExprTest, CastRejectsStructInputsAndNestedFileTypes) {
     auto source_file = make_nullable(public_struct());
     auto target_file = make_nullable(file_type);
-    auto good = public_value("s3://b/key");
+    const auto good =
+            structure({string("s3://b/key"), Field(), Field(), Field(), Field(), Field()});
     ColumnPtr output;
     EXPECT_FALSE(cast(column(source_file, {good}), target_file, true, output).ok());
     auto array_source = std::make_shared<DataTypeArray>(source_file);
