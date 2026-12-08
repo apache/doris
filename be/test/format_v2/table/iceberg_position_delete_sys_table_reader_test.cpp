@@ -661,7 +661,7 @@ TEST(IcebergPositionDeleteSysTableV2ReaderTest, OrcRowUsesAnyFieldIdMapping) {
 }
 
 #if __has_include(<parquet/encryption/encryption_internal.h>)
-TEST(IcebergPositionDeleteSysTableV2ReaderTest, RejectsEncryptedOrcAndPuffinBeforeIo) {
+TEST(IcebergPositionDeleteSysTableV2ReaderTest, RejectsEncryptedOrcAndMalformedDvBeforeIo) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("unsupported_encrypted_metadata_delete");
     TFileScanRangeParams params;
@@ -671,6 +671,7 @@ TEST(IcebergPositionDeleteSysTableV2ReaderTest, RejectsEncryptedOrcAndPuffinBefo
     reader._scanner_profile = &profile;
     reader._scan_params = &params;
     reader._file_slot_descs = &slots;
+    reader._io_ctx = std::make_shared<io::IOContext>();
     TFileEncryptionInfo info;
     info.__set_version(1);
     info.__set_key(std::string(16, 'p'));
@@ -682,10 +683,16 @@ TEST(IcebergPositionDeleteSysTableV2ReaderTest, RejectsEncryptedOrcAndPuffinBefo
         descriptor.__set_file_format(deletion_vector ? TFileFormatType::FORMAT_PARQUET
                                                      : TFileFormatType::FORMAT_ORC);
         descriptor.__set_encryption_info(info);
+        if (deletion_vector) {
+            descriptor.__set_referenced_data_file_path("missing-data.parquet");
+        }
         reader._current_range = range_with_delete_file(descriptor);
         const auto status = reader._init_split();
         EXPECT_FALSE(status.ok());
-        EXPECT_NE(status.to_string().find("UNSUPPORTED_FILE_FORMAT"), std::string::npos);
+        // Encrypted Puffin is supported, but missing logical ranges must fail before opening it.
+        EXPECT_NE(status.to_string().find(deletion_vector ? "descriptor misses"
+                                                          : "UNSUPPORTED_FILE_FORMAT"),
+                  std::string::npos);
         EXPECT_EQ(reader._position_reader, nullptr);
     }
 }

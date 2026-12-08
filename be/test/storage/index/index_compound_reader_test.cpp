@@ -44,6 +44,7 @@
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
 using namespace lucene::index;
@@ -52,6 +53,9 @@ using doris::segment_v2::IndexFileWriter;
 namespace doris::segment_v2 {
 
 class DorisCompoundReaderTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     const std::string kTestDir = "./ut_dir/index_compound_reader_test";
 
@@ -67,7 +71,7 @@ public:
         if (!st.ok()) {
             return;
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
     }
 
     void TearDown() override {}

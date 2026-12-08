@@ -33,6 +33,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
 import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
@@ -46,6 +47,7 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TExternalSearchRequest;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -152,8 +154,8 @@ public class ExternalSearchTableValuedFunctionTest {
         properties.put("COLUMN", "embedding");
         properties.put("query_vector", " [1, 2] ");
 
-        VectorSearchTableValuedFunction function = new VectorSearchTableValuedFunction(properties,
-                ImmutableSet.of("top_k"));
+        ExternalSearchTableValuedFunction function = new VectorSearchTableValuedFunction(
+                properties, ImmutableSet.of("top_k"));
 
         ArgumentCaptor<ConnectorSearchRequest> request = ArgumentCaptor.forClass(ConnectorSearchRequest.class);
         Mockito.verify(searchOps()).prepareSearch(Mockito.any(), Mockito.same(tableHandle), request.capture());
@@ -295,12 +297,12 @@ public class ExternalSearchTableValuedFunctionTest {
 
     @Test
     public void testATableArgumentCannotSelectAVersionTagOrBranch() {
-        // A search reads the latest version: the selector, not the name, is what the message points at.
+        // Snapshot arguments are connector-specific; selectors cannot be appended to the table name.
         for (String table : new String[] {"ctl.db.t@tag(v1)", "ctl.db.t@branch(dev)", "ctl.db.t FOR VERSION AS OF 2",
                 "ctl.db.t for time as of '2026-09-19 13:06:10'"}) {
             assertRejected(ImmutableMap.of("table", table), ImmutableSet.of(),
-                    "'table' of a search function cannot select a version, tag or branch; it always searches the"
-                            + " latest version");
+                    "'table' must be a fully qualified name without a selector suffix; use the snapshot selector"
+                            + " properties supported by the search function");
         }
         assertRejected(ImmutableMap.of("table", "ctl.db.t extra"), ImmutableSet.of(),
                 "'table' must be a fully qualified catalog.database.table name");
@@ -345,6 +347,52 @@ public class ExternalSearchTableValuedFunctionTest {
         search = searchWith(column(Column.GLOBAL_ROWID_COL + "x", "BIGINT"), column("_distance", "FLOAT"));
         assertRejected(ImmutableMap.of("table", "ctl.db.t"), ImmutableSet.of(),
                 "using reserved Doris internal column prefix");
+    }
+
+    @Test
+    public void sourceWithoutPoliciesIsAllowed() throws Exception {
+        Assertions.assertDoesNotThrow(this::vectorSearch);
+        UserIdentity user = ConnectContext.get().getCurrentUserIdentity();
+        Mockito.verify(accessManager).evalRowFilterPolicies(user, "ctl", "db", "t");
+        Mockito.verify(accessManager).evalDataMaskPolicies(user, "ctl", "db", "t",
+                ImmutableSet.of("id", "Embedding"));
+    }
+
+    @Test
+    public void sourceRowFilterIsRejectedBeforeMaterialization() {
+        Mockito.when(accessManager.evalRowFilterPolicies(Mockito.any(), Mockito.eq("ctl"),
+                Mockito.eq("db"), Mockito.eq("t"))).thenReturn(
+                        Collections.singletonList(RowFilterSpec.restrictive("policy", "id > 0")));
+        Assertions.assertThrows(AnalysisException.class, this::vectorSearch);
+    }
+
+    @Test
+    public void sourceColumnMaskIsRejectedBeforeMaterialization() {
+        Mockito.when(accessManager.evalDataMaskPolicies(Mockito.any(), Mockito.eq("ctl"),
+                Mockito.eq("db"), Mockito.eq("t"), Mockito.anySet())).thenReturn(
+                        Collections.singletonMap("Embedding", new DataMaskSpec("mask", "NULL")));
+        Assertions.assertThrows(AnalysisException.class, this::vectorSearch);
+    }
+
+    @Test
+    public void systemAccountKeepsTheOrdinaryScanPolicyExemption() throws Exception {
+        ConnectContext.get().setCurrentUserIdentity(UserIdentity.ROOT);
+        Assertions.assertDoesNotThrow(this::vectorSearch);
+        Mockito.verify(accessManager, Mockito.never()).evalRowFilterPolicies(Mockito.any(),
+                Mockito.any(), Mockito.any(), Mockito.any());
+        Mockito.verify(accessManager, Mockito.never()).evalDataMaskPolicies(Mockito.any(),
+                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anySet());
+    }
+
+    @Test
+    public void nativeVectorSearchKeepsTheFileScannerV2AdmissionGate() throws Exception {
+        search = new ConnectorSearch(scanHandle, search.getColumns(), 5, 2, ConnectorSearchLazyMaterialization.NONE,
+                Optional.empty(), Optional.of(new ConnectorVectorSearch(new TExternalSearchRequest(), "_distance",
+                        true, Optional.empty())), false);
+        ConnectContext.get().getSessionVariable().enableFileScannerV2 = false;
+        assertRejected(ImmutableMap.of("table", "ctl.db.t"), ImmutableSet.of(), "requires FileScannerV2");
+        ConnectContext.get().getSessionVariable().enableFileScannerV2 = true;
+        Assertions.assertEquals(3, vectorSearch().getTableColumns().size());
     }
 
     private VectorSearchTableValuedFunction vectorSearch() throws AnalysisException {

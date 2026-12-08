@@ -51,6 +51,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -1416,13 +1417,11 @@ TEST_F(ScannerContextTest, thread_pool_submit_failure_policy) {
 }
 
 TEST_F(ScannerContextTest, run_context_publishes_admission_failure) {
-    const bool old_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("ThreadPoolSimplifiedScanScheduler._run_context.inject_failure");
     Defer cleanup_debug_point = [&] {
         DebugPoints::instance()->remove(
                 "ThreadPoolSimplifiedScanScheduler._run_context.inject_failure");
-        config::enable_debug_points = old_enable_debug_points;
     };
 
     const int parallel_tasks = 2;

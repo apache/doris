@@ -122,6 +122,8 @@
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/tablet.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 #include "util/time.h"
@@ -396,6 +398,9 @@ struct PhaseResult {
 };
 
 class DISABLED_SniiVsV3BenchmarkTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     static constexpr int kDefaultQueryIterations = 30;
     // build_rowsets() asserts num_segments == num_rows / max_rows_per_segment, so this must divide
@@ -481,7 +486,7 @@ protected:
         paths.emplace_back(std::string(kTmpDir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         doris::EngineOptions options;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -491,11 +496,10 @@ protected:
         ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
 
         // Match the existing index-compaction perf test so the two are comparable.
-        config::enable_segcompaction = false;
-        config::enable_ordered_data_compaction = false;
-        config::total_permits_for_compaction_score = 200000;
-        config::inverted_index_ram_dir_enable = true;
-        _origin_string_soft_limit = config::string_type_length_soft_limit_bytes;
+        test::set_config(config::enable_segcompaction, false);
+        test::set_config(config::enable_ordered_data_compaction, false);
+        test::set_config(config::total_permits_for_compaction_score, 200000);
+        test::set_config(config::inverted_index_ram_dir_enable, true);
 
         // The query path goes through InvertedIndexQueryCache::instance() unconditionally, and
         // ExecEnv hands out a null pointer unless something installs one. Own them here and put the
@@ -523,15 +527,8 @@ protected:
         _engine_ref = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
 
-        config::enable_segcompaction = true;
-        config::enable_ordered_data_compaction = true;
-        config::total_permits_for_compaction_score = 1000000;
-        config::string_type_length_soft_limit_bytes = _origin_string_soft_limit;
         // do_compaction() raises this; the sibling DISABLED_IndexCompactionPerformanceTest
         // restores it the same way. Leaving it set changes later tests in the same binary.
-        config::compaction_batch_size = _origin_compaction_batch_size;
-        config::inverted_index_compaction_enable = _origin_index_compaction_enable;
-        config::inverted_index_ram_dir_enable = _origin_ram_dir_enable;
 
         ExecEnv::GetInstance()->set_inverted_index_searcher_cache(_previous_searcher_cache);
         ExecEnv::GetInstance()->set_inverted_index_query_cache(_previous_query_cache);
@@ -557,7 +554,7 @@ protected:
             // destroying it here frees the caches out from under those threads.
             static_cast<void>(_owned_file_cache_factory.release());
         }
-        config::enable_file_cache = _origin_enable_file_cache;
+        test::set_config(config::enable_file_cache, _origin_enable_file_cache);
     }
 
     // Process CPU time, which is what the verdict is based on; wall time is kept only to detect a
@@ -867,7 +864,7 @@ protected:
         }
 
         _origin_enable_file_cache = config::enable_file_cache;
-        config::enable_file_cache = true;
+        test::set_config(config::enable_file_cache, true);
 
         // Disk-backed, not memory-backed: production caches to disk, and a cold query has to be
         // able to evict the cache's own backing pages as well.
@@ -1166,8 +1163,9 @@ protected:
         // cache off, ObjStorageFileSystem hands out a plain reader instead of a CachedRemoteFileReader, so
         // every read is a real GET.
         const bool saved_enable_file_cache = config::enable_file_cache;
-        config::enable_file_cache = write_back;
-        Defer restore_cache_cfg {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+        test::set_config(config::enable_file_cache, write_back);
+        Defer restore_cache_cfg {
+                [&] { test::set_config(config::enable_file_cache, saved_enable_file_cache); }};
         _build_tablet(storage_format);
 
         // Both formats must start from the same cache state. _setup_remote() runs once per test and
@@ -1869,10 +1867,6 @@ protected:
     std::unique_ptr<io::FileCacheFactory> _owned_file_cache_factory;
     io::FileCacheFactory* _origin_file_cache_factory = nullptr;
     bool _origin_file_cache_factory_saved = false;
-    int64_t _origin_compaction_batch_size = config::compaction_batch_size;
-    decltype(config::string_type_length_soft_limit_bytes) _origin_string_soft_limit = 0;
-    bool _origin_index_compaction_enable = config::inverted_index_compaction_enable;
-    bool _origin_ram_dir_enable = config::inverted_index_ram_dir_enable;
     std::string _file_cache_dir;
     bool _origin_enable_file_cache = false;
     std::vector<std::string> _corpus_files;

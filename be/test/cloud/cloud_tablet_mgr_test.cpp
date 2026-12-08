@@ -36,6 +36,7 @@
 #include "cloud/config.h"
 #include "cpp/sync_point.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -95,15 +96,13 @@ TEST_F(CloudTabletMgrTest, VacuumReclaimsWarmupStatesWithoutStaleOrUnusedRowsets
 }
 
 TEST_F(CloudTabletMgrTest, DeleteBitmapCheckDoesNotHoldTabletMapLock) {
-    const bool old_check = config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap;
     auto sp = SyncPoint::get_instance();
     sp->clear_all_call_backs();
     Defer cleanup([&] {
         sp->disable_processing();
         sp->clear_all_call_backs();
-        config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap = old_check;
     });
-    config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap = true;
+    test::set_config(config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap, true);
 
     CloudTabletMgr mgr(_engine);
     auto tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);

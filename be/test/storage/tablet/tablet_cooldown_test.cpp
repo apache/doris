@@ -70,6 +70,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
 
@@ -209,10 +210,6 @@ private:
 class TabletCooldownTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
-        // The fixture reads cooled-down rowsets from its mock remote filesystem and has no cache.
-        _saved_enable_file_cache = config::enable_file_cache;
-        config::enable_file_cache = false;
-
         s_fs.reset(new RemoteFileSystemMock("", std::to_string(kResourceId),
                                             io::FileSystemType::OBJECT_STORAGE));
         StorageResource resource {s_fs};
@@ -223,12 +220,6 @@ public:
         storage_policy->resource_id = kResourceId;
         storage_policy->cooldown_datetime = UnixSeconds() - 1;
         put_storage_policy(kStoragePolicyId, storage_policy);
-
-        constexpr uint32_t MAX_PATH_LEN = 1024;
-        char buffer[MAX_PATH_LEN];
-        EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = std::string(buffer) + "/" + kTestDir;
-        config::min_file_descriptor_number = 1000;
 
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
@@ -263,12 +254,16 @@ public:
         exec_env->set_memtable_memory_limiter(nullptr);
         delete_storage_policy(kStoragePolicyId);
         delete_storage_resource(kResourceId);
-        config::enable_file_cache = _saved_enable_file_cache;
     }
-
-private:
-    inline static bool _saved_enable_file_cache = false;
 };
+
+// The suite's storage engine lives in ./ut_dir/tablet_cooldown_test. No file cache is set up here,
+// so it is off, and the cooled-down rowsets are read from the remote filesystem directly.
+DORIS_TEST_SUITE_CONFIG(TabletCooldownTest) {
+    config::enable_file_cache = false;
+    config::min_file_descriptor_number = 1000;
+    config::storage_root_path = std::filesystem::current_path().string() + "/" + kTestDir;
+}
 
 static void create_tablet_request_with_sequence_col(int64_t tablet_id, int32_t schema_hash,
                                                     TCreateTabletReq* request) {

@@ -179,6 +179,15 @@ public class Config extends ConfigBase {
             + "traversal and prefix confusion are rejected.")
     public static String jdbc_driver_secure_path = "*";
 
+    @ConfField(description = "Comma-separated, case-insensitive MySQL JDBC URL parameter "
+            + "names restricted during CREATE CATALOG and when ALTER CATALOG sets the effective URL. "
+            + "The list is loaded at FE startup, with fe_custom.conf overriding fe.conf. "
+            + "Changes require an FE restart. "
+            + "The two default LOCAL INFILE flags only allow disabled values, the directory option only allows "
+            + "an empty value, and other listed names are blocked.")
+    public static String[] jdbc_mysql_restricted_url_parameters = {
+            "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"};
+
     @ConfField(description = "Functions that MySQL JDBC Catalog does not support pushing down")
     public static String[] jdbc_mysql_unsupported_pushdown_functions = {"date_trunc", "money_format", "negative"};
 
@@ -429,6 +438,18 @@ public class Config extends ConfigBase {
     @ConfField(description = "Whether to enable https, if enabled, http port will not be available",
             varType = VariableAnnotation.EXPERIMENTAL)
     public static boolean enable_https = false;
+
+    @ConfField(description = "SNI Host check of the FE https connector, which rejects a request whose Host does not "
+            + "match the server certificate with 400 Invalid SNI. Only takes effect when enable_https is true. "
+            + "default: keep the connector's existing policy (Jetty enables the check; a custom "
+            + "HttpServerTlsProvider may set its own). true/false: explicitly enable/disable it. Setting false "
+            + "applies to every https route, including requests that send SNI. It only lets the server accept "
+            + "a Host that is not in the certificate, such as https://127.0.0.1:8050/metrics from a local "
+            + "metrics agent; a client that verifies the endpoint still needs a matching certificate SAN "
+            + "(an IP SAN for an IP URL). Prefer letting a local client use the certificate's DNS name resolved "
+            + "to the local address, which works with the check enabled.",
+            options = {"default", "true", "false"}, callback = OptionsConfHandler.class)
+    public static String https_sni_host_check = "default";
 
     @ConfField(description = "The number of acceptor threads for Jetty. Jetty's thread architecture model is very "
             + "simple, divided into three thread pools: acceptor, selector and worker. The acceptor is "
@@ -1739,11 +1760,11 @@ public class Config extends ConfigBase {
     public static boolean enable_restore_snapshot_rpc_compression = true;
 
     /**
-     * A internal config, to indicate whether to reset the index id when restore olap table.
-     *
-     * The inverted index saves the index id in the file path/header, so the index id between
-     * two clusters must be the same.
+     * @deprecated No-op: secondary table index IDs are table-scoped and embedded in inverted index
+     *     file names and compound headers, so restore never resets them. Retained so existing
+     *     fe.conf files and external callers (e.g. ccr-syncer) that set it do not fail.
      */
+    @Deprecated
     @ConfField(mutable = true, masterOnly = true)
     public static boolean restore_reset_index_id = false;
 
@@ -2114,8 +2135,13 @@ public class Config extends ConfigBase {
     // file-local one and fetch the wrong rows. The lance connector keeps its own copy of this number.
     public static final int LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION = 20;
 
+    // Version 20 adds Lance row locations and retains the existing nullable intermediate protocols.
+    // Unary requests with the old V2 flag can still use native columns below version 21.
+    // Version 21 unifies the native protocol for unary and variadic nullable aggregation.
+    public static final int UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION = 21;
+
     @ConfField(mutable = false)
-    public static int max_be_exec_version = LANCE_ROW_LOCATION_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.

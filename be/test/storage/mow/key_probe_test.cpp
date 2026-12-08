@@ -31,6 +31,7 @@
 #include "storage/partial_update_info.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -44,8 +45,7 @@ protected:
     MowKeyProbe make_probe(const TabletSchemaSPtr& schema, const TabletSharedPtr& tablet,
                            const std::shared_ptr<MowContext>& mow, MowKeyProbe::Policy policy,
                            uint32_t writing_segment_id = 0) {
-        RowsetId writing_rowset_id;
-        writing_rowset_id.init(kWritingRowsetId);
+        const auto writing_rowset_id = this->writing_rowset_id();
         return MowKeyProbe {tablet.get(), schema.get(),      schema->has_sequence_col(),
                             mow,          writing_rowset_id, writing_segment_id,
                             policy};
@@ -80,11 +80,7 @@ protected:
                                             row_id);
     }
 
-    static RowsetId writing_rowset_id() {
-        RowsetId rsid;
-        rsid.init(kWritingRowsetId);
-        return rsid;
-    }
+    RowsetId writing_rowset_id() const { return fixture_rowset_id(kWritingRowsetId); }
 };
 
 // A key that no rowset holds: brand-new row, nothing marked, and the caller is told to fill
@@ -476,12 +472,10 @@ protected:
         _saved_cache = ExecEnv::GetInstance()->get_row_cache();
         _cache = new RowCache(1024 * 1024, 1);
         ExecEnv::GetInstance()->_row_cache = _cache;
-        _saved_disable_row_cache = config::disable_storage_row_cache;
-        config::disable_storage_row_cache = false;
+        test::set_config(config::disable_storage_row_cache, false);
     }
 
     void TearDown() override {
-        config::disable_storage_row_cache = _saved_disable_row_cache;
         ExecEnv::GetInstance()->_row_cache = _saved_cache;
         delete _cache;
         KeyProbeTest::TearDown();
@@ -518,7 +512,6 @@ protected:
 
     RowCache* _cache = nullptr;
     RowCache* _saved_cache = nullptr;
-    bool _saved_disable_row_cache = false;
 };
 
 TEST_F(RowCacheProbeTest, InvalidatesTheSeqlessKeyAndReturnsTheSuffixedKey) {

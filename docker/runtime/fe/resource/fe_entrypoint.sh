@@ -419,21 +419,24 @@ update_conf_from_configmap()
         add_fqdn_config
         return 0
     fi
-    if ! test -d $CONFIGMAP_MOUNT_PATH ; then
+    if [[ ! -d "${CONFIGMAP_MOUNT_PATH}" ]]; then
         log_stderr "[info] $CONFIGMAP_MOUNT_PATH not exist or not a directory, ignore ..."
         add_fqdn_config
         return 0
     fi
-    local tgtconfdir=$DORIS_HOME/conf
-    for conffile in `ls $CONFIGMAP_MOUNT_PATH`
-    do
-        log_stderr "[info] Process conf file $conffile ..."
-        local tgt=$tgtconfdir/$conffile
-        if test -e $tgt ; then
-            # make a backup
-            mv -f $tgt ${tgt}.bak
+    local source target file
+    for source in "${CONFIGMAP_MOUNT_PATH}"/*; do
+        [[ -e "${source}" ]] || continue
+        file=${source##*/}
+        target="${DORIS_HOME}/conf/${file}"
+        if [[ -e "${target}" || -L "${target}" ]]; then
+            mv -fT -- "${target}" "${target}.bak" || return 1
         fi
-        ln -sfT $CONFIGMAP_MOUNT_PATH/$conffile $tgt
+        if [[ "${file}" == fe.conf ]]; then
+            cp -- "${source}" "${target}" && chmod u+w "${target}" || return 1
+        else
+            ln -sfT -- "${source}" "${target}" || return 1
+        fi
     done
     add_fqdn_config
 }
@@ -445,6 +448,16 @@ mount_kerberos_config()
     fi
 
     KRB5_CONFIG_DIR=$(dirname "$KRB5_CONFIG")
+    # Resolve only the first link: the conf file may already link to a read-only ConfigMap.
+    if [[ -L "$KRB5_CONFIG" ]]; then
+        local config_link
+        config_link=$(readlink "$KRB5_CONFIG")
+        if [[ "$config_link" == /* ]]; then
+            KRB5_CONFIG_DIR=$(dirname "$config_link")
+        else
+            KRB5_CONFIG_DIR="$KRB5_CONFIG_DIR/$(dirname "$config_link")"
+        fi
+    fi
     # If the krb5 directory does not exist, need to create it.
     if [[ ! -d "$KRB5_CONFIG_DIR" ]]; then
         log_stderr "[info] Creating krb5 directory: $KRB5_CONFIG_DIR"
@@ -604,7 +617,7 @@ if [[ "x$fe_addrs" == "x" ]]; then
 fi
 
 #first upate config
-update_conf_from_configmap
+update_conf_from_configmap || exit 1
 collect_env_info
 wait_for_fqdn_ready || exit 1
 mount_kerberos_config

@@ -29,6 +29,7 @@
 #include "runtime/query_context.h"
 #include "storage/iterators.h"
 #include "testutil/mock/mock_query_context.h"
+#include "testutil/test_config.h"
 #include "util/threadpool.h"
 
 namespace doris {
@@ -56,12 +57,6 @@ private:
 class QueryContextReadAheadTest : public testing::Test {
 protected:
     void SetUp() override {
-        _saved_deploy_mode = config::deploy_mode;
-        _saved_cloud_id = config::cloud_unique_id;
-        _saved_async_write = config::enable_async_file_cache_write;
-        _saved_window = config::read_ahead_eager_window_bytes;
-        config::deploy_mode = "cloud";
-        config::enable_async_file_cache_write = true;
         auto* env = ExecEnv::GetInstance();
         _saved_scheduler = std::move(env->_file_range_read_scheduler);
         ASSERT_TRUE(ThreadPoolBuilder("QueryReadAheadTest").set_max_threads(4).build(&_pool).ok());
@@ -74,10 +69,6 @@ protected:
     void TearDown() override {
         _pool->wait();
         ExecEnv::GetInstance()->_file_range_read_scheduler = std::move(_saved_scheduler);
-        config::deploy_mode = _saved_deploy_mode;
-        config::cloud_unique_id = _saved_cloud_id;
-        config::enable_async_file_cache_write = _saved_async_write;
-        config::read_ahead_eager_window_bytes = _saved_window;
     }
 
     static std::shared_ptr<MockQueryContext> create_query(bool enabled = true) {
@@ -88,21 +79,23 @@ protected:
 
     std::unique_ptr<ThreadPool> _pool;
     std::unique_ptr<io::FileRangeReadScheduler> _saved_scheduler;
-    std::string _saved_deploy_mode;
-    std::string _saved_cloud_id;
-    bool _saved_async_write = false;
-    int64_t _saved_window = 0;
 };
+
+// Query read-ahead needs cloud mode and async file cache writes.
+DORIS_TEST_SUITE_CONFIG(QueryContextReadAheadTest) {
+    config::deploy_mode = "cloud";
+    config::enable_async_file_cache_write = true;
+}
 
 TEST_F(QueryContextReadAheadTest, SessionSwitchDefaultsOffAndRequiresAsyncCloudIO) {
     EXPECT_EQ(MockQueryContext::create()->io_context().query_read_ahead, nullptr);
     EXPECT_EQ(create_query(false)->io_context().query_read_ahead, nullptr);
     ASSERT_NE(create_query()->io_context().query_read_ahead, nullptr);
-    config::enable_async_file_cache_write = false;
+    test::set_config(config::enable_async_file_cache_write, false);
     EXPECT_EQ(create_query()->io_context().query_read_ahead, nullptr);
-    config::enable_async_file_cache_write = true;
-    config::deploy_mode.clear();
-    config::cloud_unique_id.clear();
+    test::set_config(config::enable_async_file_cache_write, true);
+    test::set_config(config::deploy_mode, "");
+    test::set_config(config::cloud_unique_id, "");
     EXPECT_EQ(create_query()->io_context().query_read_ahead, nullptr);
 }
 
@@ -144,6 +137,8 @@ TEST_F(QueryContextReadAheadTest, QueryDestructionCancelsRetainedScanResources) 
 }
 
 TEST_F(QueryContextReadAheadTest, InvalidWindowFallsBackToSynchronousReads) {
+    // A window the validator rejects, which only a direct write gets into the field.
+    test::expect_config_change(config::read_ahead_eager_window_bytes);
     config::read_ahead_eager_window_bytes = 0;
     EXPECT_EQ(create_query()->io_context().query_read_ahead, nullptr);
 }

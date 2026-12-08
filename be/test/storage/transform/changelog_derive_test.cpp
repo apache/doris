@@ -48,6 +48,7 @@
 #include "storage/mow/mow_transform_test_base.h"
 #include "storage/partial_update_info.h"
 #include "storage/transform/block_transform.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -286,9 +287,9 @@ protected:
     Status apply_no_correctness_check(const segment_v2::BlockTransformChain& chain,
                                       TransformExecContext& ctx, Block* block) {
         auto saved = config::enable_merge_on_write_correctness_check;
-        config::enable_merge_on_write_correctness_check = false;
+        test::set_config(config::enable_merge_on_write_correctness_check, false);
         auto st = chain.apply(ctx, block);
-        config::enable_merge_on_write_correctness_check = saved;
+        test::set_config(config::enable_merge_on_write_correctness_check, saved);
         return st;
     }
 

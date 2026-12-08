@@ -87,6 +87,9 @@ from datetime import timedelta
 from pathlib import Path
 
 import lance
+from lance_build_legacy_vector_index import LEGACY_DIR, check as check_legacy_vector_index
+from lance_build_search_snapshot import check as check_search_snapshot
+from lance_build_unicode_branch import UNICODE_BRANCH_DIR, check as check_unicode_branch
 import lance_namespace
 import pyarrow as pa
 import pyarrow.ipc as ipc
@@ -1648,6 +1651,9 @@ def check_catalog(root: Path) -> None:
             f"{COMMITTED_TABLES[table_name]}; see lance_build_predicate_pushdown.py"
         )
     check_search_tables(root)
+    check_search_snapshot(root)
+    check_legacy_vector_index(root / LEGACY_DIR)
+    check_unicode_branch(root / UNICODE_BRANCH_DIR)
     print(f"self-check OK: {root}")
 
 

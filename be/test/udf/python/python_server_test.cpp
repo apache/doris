@@ -33,6 +33,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
+#include "testutil/test_config.h"
 #include "udf/python/python_env.h"
 #include "udf/python/python_udf_client.h"
 #include "udf/python/python_udf_meta.h"
@@ -47,7 +48,6 @@ class PythonServerTest : public ::testing::Test {
 protected:
     std::string test_dir_;
     std::optional<std::string> original_doris_home_;
-    int original_max_python_process_num_ = 0;
 
     void SetUp() override {
         test_dir_ = fs::temp_directory_path().string() + "/python_server_test_" +
@@ -57,12 +57,10 @@ protected:
         if (const char* doris_home = std::getenv("DORIS_HOME")) {
             original_doris_home_ = doris_home;
         }
-        original_max_python_process_num_ = config::max_python_process_num;
     }
 
     void TearDown() override {
         // Restore configuration
-        config::max_python_process_num = original_max_python_process_num_;
 
         if (!test_dir_.empty() && fs::exists(test_dir_)) {
             fs::remove_all(test_dir_);
@@ -75,100 +73,66 @@ protected:
         }
     }
 
-    // Create a fake Python script that creates a socket file and keeps running
-    // Arg: script prints "Python X.Y.Z" for version detection
-    std::string create_fake_python_with_socket_creation(const std::string& version = "3.9.16") {
-        std::string bin_dir = test_dir_ + "/bin";
-        std::string python_path = bin_dir + "/python3";
-        fs::create_directories(bin_dir);
-
-        // Create fake Python script
-        // Behavior: 1. If the arg is --version, print the version
-        //            2. Otherwise, create the socket file and wait
-        std::ofstream ofs(python_path);
-        ofs << "#!/bin/bash\n";
-        ofs << "if [ \"$1\" = \"--version\" ]; then\n";
-        ofs << "    echo 'Python " << version << "'\n";
-        ofs << "    exit 0\n";
-        ofs << "fi\n";
-        ofs << "if [ ! -f \"$2\" ]; then exit 2; fi\n";
-        // Extract socket path prefix from args and create the socket file
-        // Arg format: -u script.py grpc+unix:///tmp/doris_python_udf
-        ofs << "SOCKET_PREFIX=\"$3\"\n";
-        ofs << "# Extract path part (strip grpc+unix://)\n";
-        ofs << "SOCKET_BASE=\"${SOCKET_PREFIX#grpc+unix://}\"\n";
-        ofs << "SOCKET_FILE=\"${SOCKET_BASE}_$$.sock\"\n";
-        ofs << "# Create socket file\n";
-        ofs << "touch \"$SOCKET_FILE\"\n";
-        ofs << "# Wait to be terminated\n";
-        ofs << "trap 'rm -f \"$SOCKET_FILE\"; exit 0' TERM INT\n";
-        ofs << "while true; do sleep 1; done\n";
-        ofs.close();
-        fs::permissions(python_path, fs::perms::owner_all);
-
-        return python_path;
-    }
-
-    std::string create_fake_python_without_socket_creation(const std::string& binary_name,
-                                                           const std::string& version) {
+    // A stand-in for a Python installation. The interpreter is a link to /bin/bash, so the
+    // product's `<python> -u <DORIS_HOME>/plugins/python_udf/python_server.py <socket prefix>`
+    // runs the fake server below with the socket prefix in $1, as Python runs the real one, and a
+    // missing server makes it exit at once. A link to an installed program rather than a new
+    // executable file: macOS checks every new executable on its first launch, which takes
+    // 0.2-0.5s, as long as the 500 ms that BE_TEST gives a process to create its socket.
+    std::string install_fake_python(const std::string& binary_name = "python3") {
         std::string bin_dir = test_dir_ + "/bin";
         std::string python_path = bin_dir + "/" + binary_name;
         fs::create_directories(bin_dir);
-
-        std::ofstream ofs(python_path);
-        ofs << "#!/bin/bash\n";
-        ofs << "if [ \"$1\" = \"--version\" ]; then\n";
-        ofs << "    echo 'Python " << version << "'\n";
-        ofs << "    exit 0\n";
-        ofs << "fi\n";
-        ofs << "if [ ! -f \"$2\" ]; then exit 2; fi\n";
-        ofs << "trap '' TERM\n";
-        ofs << "while true; do sleep 1; done\n";
-        ofs.close();
-        fs::permissions(python_path, fs::perms::owner_all);
-
+        fs::remove(python_path);
+        fs::create_symlink("/bin/bash", python_path);
         return python_path;
     }
 
-    std::string create_fake_python_with_one_stuck_and_others_socket(const std::string& binary_name,
-                                                                    const std::string& version) {
-        std::string bin_dir = test_dir_ + "/bin";
-        std::string python_path = bin_dir + "/" + binary_name;
-        std::string first_start_dir = test_dir_ + "/first_python_start";
-        fs::create_directories(bin_dir);
+    // Replace what the fake interpreters run. Renamed into place: a running one may still be
+    // reading the file it started with.
+    void write_fake_server(const std::string& script) {
+        std::string server_path = test_dir_ + "/plugins/python_udf/python_server.py";
+        fs::create_directories(fs::path(server_path).parent_path());
+        {
+            std::ofstream ofs(server_path + ".tmp");
+            ofs << script;
+        }
+        fs::rename(server_path + ".tmp", server_path);
+    }
 
-        std::ofstream ofs(python_path);
-        ofs << "#!/bin/bash\n";
-        ofs << "if [ \"$1\" = \"--version\" ]; then\n";
-        ofs << "    echo 'Python " << version << "'\n";
-        ofs << "    exit 0\n";
-        ofs << "fi\n";
-        ofs << "if [ ! -f \"$2\" ]; then exit 2; fi\n";
-        ofs << "if mkdir \"" << first_start_dir << "\" 2>/dev/null; then\n";
-        ofs << "    trap '' TERM\n";
-        ofs << "    while true; do sleep 1; done\n";
-        ofs << "fi\n";
-        ofs << "SOCKET_PREFIX=\"$3\"\n";
-        ofs << "SOCKET_BASE=\"${SOCKET_PREFIX#grpc+unix://}\"\n";
-        ofs << "SOCKET_FILE=\"${SOCKET_BASE}_$$.sock\"\n";
-        ofs << ": > \"$SOCKET_FILE\"\n";
-        ofs << "trap 'rm -f \"$SOCKET_FILE\"; exit 0' TERM INT\n";
-        ofs << "while true; do sleep 1; done\n";
-        ofs.close();
-        fs::permissions(python_path, fs::perms::owner_all);
+    // Creates the socket file the product waits for, then runs until SIGTERM or SIGINT.
+    static constexpr const char* kServerCreatingSocket =
+            "SOCKET_FILE=\"${1#grpc+unix://}_$$.sock\"\n"
+            ": > \"$SOCKET_FILE\"\n"
+            "trap 'rm -f \"$SOCKET_FILE\"; exit 0' TERM INT\n"
+            "while true; do sleep 1; done\n";
+    // Never creates the socket file and ignores SIGTERM: only SIGKILL ends it.
+    static constexpr const char* kServerStuck = "trap '' TERM\nwhile true; do sleep 1; done\n";
 
-        return python_path;
+    std::string create_fake_python_with_socket_creation(
+            const std::string& binary_name = "python3") {
+        write_fake_server(kServerCreatingSocket);
+        return install_fake_python(binary_name);
+    }
+
+    std::string create_fake_python_without_socket_creation(const std::string& binary_name) {
+        write_fake_server(kServerStuck);
+        return install_fake_python(binary_name);
+    }
+
+    // The first process started gets stuck without a socket; every later one creates its socket.
+    std::string create_fake_python_with_one_stuck_and_others_socket(
+            const std::string& binary_name) {
+        write_fake_server("if mkdir \"" + test_dir_ + "/first_python_start\" 2>/dev/null; then\n" +
+                          kServerStuck + "fi\n" + kServerCreatingSocket);
+        return install_fake_python(binary_name);
     }
 
     // Set DORIS_HOME and create flight server script directory
     void setup_doris_home() {
         setenv("DORIS_HOME", test_dir_.c_str(), 1);
-        std::string plugin_dir = test_dir_ + "/plugins/python_udf";
-        fs::create_directories(plugin_dir);
-        // Create an empty python_server.py (won't be executed because we use fake Python)
-        std::ofstream ofs(plugin_dir + "/python_server.py");
-        ofs << "# fake server\n";
-        ofs.close();
+        // A server that exits at once. Cases that start processes write the one they need.
+        write_fake_server("exit 0\n");
     }
 
     ProcessPtr create_sleep_process() {
@@ -228,7 +192,7 @@ TEST_F(PythonServerTest, ForkWithNonExistentPythonReturnsError) {
 TEST_F(PythonServerTest, ForkWithMissingFlightServerReturnsError) {
     PythonServerManager mgr;
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
     PythonVersion version("3.9.16", test_dir_, python_path);
 
     // Prove that the same executable and arguments start correctly while the production server
@@ -248,29 +212,10 @@ TEST_F(PythonServerTest, ForkWithMissingFlightServerReturnsError) {
 
 TEST_F(PythonServerTest, ForkWithProcessThatExitsImmediatelyReturnsError) {
     PythonServerManager mgr;
-
-    // Set DORIS_HOME
-    setenv("DORIS_HOME", test_dir_.c_str(), 1);
-
-    // Create flight server directory structure
-    std::string plugin_dir = test_dir_ + "/plugins/python_udf";
-    fs::create_directories(plugin_dir);
-
-    // Create a fake python_server.py (will be executed by Python but exits immediately)
-    std::string server_path = plugin_dir + "/python_server.py";
-    {
-        std::ofstream ofs(server_path);
-        ofs << "import sys; sys.exit(1)";
-    }
-
-    // Create a fake python executable
-    std::string python_path = test_dir_ + "/bin/python3";
-    fs::create_directories(test_dir_ + "/bin");
-    {
-        std::ofstream ofs(python_path);
-        ofs << "#!/bin/bash\nexit 1"; // exits immediately, does not create socket file
-    }
-    fs::permissions(python_path, fs::perms::owner_all);
+    setup_doris_home();
+    // The server exits immediately and does not create the socket file.
+    write_fake_server("exit 1\n");
+    std::string python_path = install_fake_python();
 
     PythonVersion version("3.9.16", test_dir_, python_path);
 
@@ -288,7 +233,7 @@ TEST_F(PythonServerTest, ForkWithProcessThatExitsImmediatelyReturnsError) {
 TEST_F(PythonServerTest, ForkWithoutSocketCreationReturnsAfterBoundedTerminate) {
     setup_doris_home();
     std::string python_path =
-            create_fake_python_without_socket_creation("python3.no_socket_direct", "3.9.16");
+            create_fake_python_without_socket_creation("python3.no_socket_direct");
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -307,8 +252,7 @@ TEST_F(PythonServerTest, ForkWithoutSocketCreationReturnsAfterBoundedTerminate) 
 
 TEST_F(PythonServerTest, ForkEnqueuesBackgroundReapWhenKilledStartFailureIsNotReaped) {
     setup_doris_home();
-    std::string python_path =
-            create_fake_python_without_socket_creation("python3.no_socket_reap", "3.9.16");
+    std::string python_path = create_fake_python_without_socket_creation("python3.no_socket_reap");
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -339,7 +283,7 @@ TEST_F(PythonServerTest, ForkEnqueuesBackgroundReapWhenKilledStartFailureIsNotRe
 
 TEST_F(PythonServerTest, EnsurePoolInitializedWithInvalidVersionFails) {
     PythonServerManager mgr;
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonVersion invalid_version("3.99.99", "/non/existent/path", "/non/existent/python");
 
@@ -355,11 +299,11 @@ TEST_F(PythonServerTest, EnsurePoolInitializedWithInvalidVersionFails) {
 
 TEST_F(PythonServerTest, EnsurePoolInitializedRetriesAfterRuntimeIsRepaired) {
     setup_doris_home();
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     // The first executable starts but never publishes its Flight socket. This reproduces a real
     // worker-start failure and verifies that the pool does not remain stuck in INITIALIZING.
-    std::string python_path = create_fake_python_without_socket_creation("python3", "3.9.16");
+    std::string python_path = create_fake_python_without_socket_creation("python3");
     PythonVersion version("3.9.16", test_dir_, python_path);
     PythonServerManager mgr;
 
@@ -423,7 +367,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedRetriesAfterRuntimeIsRepaired) {
 
     // Repair the runtime in place and retry the same version key. Production can hit this when an
     // environment or server entry is fixed after a transient initialization failure.
-    ASSERT_EQ(create_fake_python_with_socket_creation("3.9.16"), python_path);
+    ASSERT_EQ(create_fake_python_with_socket_creation(), python_path);
     auto recovered_result = mgr._ensure_pool_initialized(version);
     ASSERT_TRUE(recovered_result.has_value()) << recovered_result.error().to_string();
 
@@ -440,7 +384,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedAfterShutdownReturnsServiceUnavail
     mgr.shutdown();
 
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
     PythonVersion version("3.9.16", test_dir_, python_path);
 
     auto result = mgr._ensure_pool_initialized(version);
@@ -466,7 +410,7 @@ TEST_F(PythonServerTest, ShutdownCalledMultipleTimesDoesNotCrash) {
 
 TEST_F(PythonServerTest, ShutdownAfterFailedInitializationDoesNotCrash) {
     PythonServerManager mgr;
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     // Try initialization first (expected to fail)
     PythonVersion invalid_version("3.99.99", "/bad/path", "/bad/python");
@@ -479,9 +423,9 @@ TEST_F(PythonServerTest, ShutdownAfterFailedInitializationDoesNotCrash) {
 
 TEST_F(PythonServerTest, GetProcessFromStoppedPoolReturnsUnavailable) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -537,7 +481,7 @@ TEST_F(PythonServerTest, BroadcastActionWithInvalidProcessUriReturnsError) {
 
 TEST_F(PythonServerTest, GetClientWithInvalidVersionFails) {
     PythonServerManager mgr;
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonVersion invalid_version("3.9.16", "/invalid/path", "/invalid/python");
     PythonUDFMeta meta;
@@ -561,8 +505,8 @@ TEST_F(PythonServerTest, GetClientWithInvalidVersionFails) {
 
 TEST_F(PythonServerTest, DestructorCleansUpResources) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
-    config::max_python_process_num = 1;
+    std::string python_path = create_fake_python_with_socket_creation();
+    test::set_config(config::max_python_process_num, 1);
 
     ProcessPtr process;
     std::string socket_path;
@@ -589,7 +533,7 @@ TEST_F(PythonServerTest, DestructorCleansUpResources) {
 
 TEST_F(PythonServerTest, ForkSuccessWithFakePython) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -614,10 +558,10 @@ TEST_F(PythonServerTest, ForkSuccessWithFakePython) {
 
 TEST_F(PythonServerTest, EnsurePoolInitializedSuccess) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
     // Limit process pool to 1 to speed up the test
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -633,10 +577,9 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSuccess) {
 
 TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUsableWorker) {
     setup_doris_home();
-    std::string python_path =
-            create_fake_python_with_one_stuck_and_others_socket("python3.mixed", "3.9.16");
+    std::string python_path = create_fake_python_with_one_stuck_and_others_socket("python3.mixed");
 
-    config::max_python_process_num = 2;
+    test::set_config(config::max_python_process_num, 2);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -661,9 +604,9 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUs
 
 TEST_F(PythonServerTest, EnsurePoolInitializedIdempotent) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -690,9 +633,9 @@ TEST_F(PythonServerTest, EnsurePoolInitializedIdempotent) {
 
 TEST_F(PythonServerTest, GetProcessFromInitializedPool) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -714,9 +657,9 @@ TEST_F(PythonServerTest, GetProcessFromInitializedPool) {
 
 TEST_F(PythonServerTest, GetProcessRecreatesDeadProcessWhenNoAliveProcess) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -746,9 +689,9 @@ TEST_F(PythonServerTest, GetProcessRecreatesDeadProcessWhenNoAliveProcess) {
 
 TEST_F(PythonServerTest, GetProcessSkipsDeadProcessWhenAliveProcessExists) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 3;
+    test::set_config(config::max_python_process_num, 3);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -804,9 +747,9 @@ TEST_F(PythonServerTest, GetProcessSelectsLeastSharedProcess) {
 
 TEST_F(PythonServerTest, ShutdownWithRunningProcesses) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 2;
+    test::set_config(config::max_python_process_num, 2);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -830,36 +773,11 @@ TEST_F(PythonServerTest, ShutdownWithRunningProcesses) {
 TEST_F(PythonServerTest, MultipleVersionPools) {
     setup_doris_home();
 
-    // Create two fake Pythons with different versions
-    std::string python39_path = test_dir_ + "/bin/python3.9";
-    std::string python310_path = test_dir_ + "/bin/python3.10";
-    fs::create_directories(test_dir_ + "/bin");
+    // Two interpreters of different versions running the same server.
+    std::string python39_path = create_fake_python_with_socket_creation("python3.9");
+    std::string python310_path = install_fake_python("python3.10");
 
-    // Python 3.9
-    {
-        std::ofstream ofs(python39_path);
-        ofs << "#!/bin/bash\n";
-        ofs << "if [ \"$1\" = \"--version\" ]; then echo 'Python 3.9.16'; exit 0; fi\n";
-        ofs << "SOCKET_BASE=\"${3#grpc+unix://}\"\n";
-        ofs << "touch \"${SOCKET_BASE}_$$.sock\"\n";
-        ofs << "trap 'rm -f \"${SOCKET_BASE}_$$.sock\"; exit 0' TERM INT\n";
-        ofs << "while true; do sleep 1; done\n";
-    }
-    fs::permissions(python39_path, fs::perms::owner_all);
-
-    // Python 3.10
-    {
-        std::ofstream ofs(python310_path);
-        ofs << "#!/bin/bash\n";
-        ofs << "if [ \"$1\" = \"--version\" ]; then echo 'Python 3.10.0'; exit 0; fi\n";
-        ofs << "SOCKET_BASE=\"${3#grpc+unix://}\"\n";
-        ofs << "touch \"${SOCKET_BASE}_$$.sock\"\n";
-        ofs << "trap 'rm -f \"${SOCKET_BASE}_$$.sock\"; exit 0' TERM INT\n";
-        ofs << "while true; do sleep 1; done\n";
-    }
-    fs::permissions(python310_path, fs::perms::owner_all);
-
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version39("3.9.16", test_dir_, python39_path);
@@ -885,12 +803,10 @@ TEST_F(PythonServerTest, MultipleVersionPools) {
 TEST_F(PythonServerTest, EnsurePoolInitializedForDifferentVersionsDoesNotShareVersionLock) {
     setup_doris_home();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
-    std::string python39_path = create_fake_python_with_socket_creation("3.9.16");
-    std::string python310_path = test_dir_ + "/bin/python3.10";
-    ASSERT_TRUE(fs::copy_file(python39_path, python310_path));
-    fs::permissions(python310_path, fs::perms::owner_all);
+    std::string python39_path = create_fake_python_with_socket_creation();
+    std::string python310_path = install_fake_python("python3.10");
 
     PythonServerManager mgr;
     PythonVersion version39("3.9.16", test_dir_, python39_path);
@@ -971,9 +887,9 @@ TEST_F(PythonServerTest, EnsurePoolInitializedForDifferentVersionsDoesNotShareVe
 
 TEST_F(PythonServerTest, CheckAndRecreateProcessesRecreatesDeadProcess) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 3;
+    test::set_config(config::max_python_process_num, 3);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -1010,9 +926,9 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesRecreatesDeadProcess) {
 
 TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsRepairingPool) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -1049,9 +965,9 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsRepairingPool) {
 
 TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsUninitializedPool) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -1078,9 +994,9 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsUninitializedPool) {
 
 TEST_F(PythonServerTest, CheckAndRecreateProcessesKeepsDeadSlotsWhenRecreateFails) {
     setup_doris_home();
-    std::string python_path = create_fake_python_with_socket_creation("3.9.16");
+    std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 2;
+    test::set_config(config::max_python_process_num, 2);
 
     PythonServerManager mgr;
     PythonVersion live_version("3.9.16", test_dir_, python_path);

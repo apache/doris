@@ -56,6 +56,7 @@
 #include "storage/schema.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -356,7 +357,7 @@ ReadSchemaSPtr make_read_schema(const std::vector<std::string>& names = {
 void configure_reader(BlockReader& reader, std::shared_ptr<Block> source, size_t batch_size,
                       TabletSchemaSPtr schema = make_test_tablet_schema(),
                       ReadSchema::ChangelogValueColumnPairs pairs = {{1, 2}}) {
-    config::enable_adaptive_batch_size = false;
+    test::set_config(config::enable_adaptive_batch_size, false);
     reader._reader_context.batch_size = batch_size;
 
     // The fixture supplies explicit pairs as Scanner does. The fake source block supplies
@@ -450,9 +451,6 @@ void expect_out_rows(const std::vector<OutRow>& actual, const std::vector<OutRow
 
 class BlockReaderChangeNextBlockTest : public testing::Test {
 protected:
-    void SetUp() override { _saved_adaptive = config::enable_adaptive_batch_size; }
-    void TearDown() override { config::enable_adaptive_batch_size = _saved_adaptive; }
-    bool _saved_adaptive = false;
 };
 
 TEST_F(BlockReaderChangeNextBlockTest, ChangelogSchemaWithoutBeforeUsesCurrentColumn) {

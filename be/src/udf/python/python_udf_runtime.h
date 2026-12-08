@@ -17,8 +17,11 @@
 
 #pragma once
 
+#include <unistd.h>
+
 #include <boost/process.hpp>
 #include <chrono>
+#include <cstdlib>
 
 #include "udf/python/python_env.h"
 
@@ -31,8 +34,19 @@ static const char* UNIX_SOCKET_PATH_TEMPLATE = "{}_{}.sock";
 static const char* FLIGHT_SERVER_PATH_TEMPLATE = "{}/plugins/python_udf/{}";
 static const char* FLIGHT_SERVER_FILENAME = "python_server.py";
 
+inline std::string get_base_unix_socket_file_path() {
+#ifdef BE_TEST
+    // Parallel workers own this short directory. Include the test process's PID so a stale
+    // marker from an earlier batch cannot advertise readiness for a reused child PID.
+    if (const char* dir = std::getenv("DORIS_BE_UT_PYTHON_SOCKET_DIR")) {
+        return fmt::format("{}/doris_python_udf_{}", dir, getpid());
+    }
+#endif
+    return BASE_UNIX_SOCKET_PATH_TEMPLATE;
+}
+
 inline std::string get_base_unix_socket_path() {
-    return fmt::format("{}{}", UNIX_SOCKET_PREFIX, BASE_UNIX_SOCKET_PATH_TEMPLATE);
+    return fmt::format("{}{}", UNIX_SOCKET_PREFIX, get_base_unix_socket_file_path());
 }
 
 inline std::string get_unix_socket_path(pid_t child_pid) {
@@ -40,7 +54,7 @@ inline std::string get_unix_socket_path(pid_t child_pid) {
 }
 
 inline std::string get_unix_socket_file_path(pid_t child_pid) {
-    return fmt::format(UNIX_SOCKET_PATH_TEMPLATE, BASE_UNIX_SOCKET_PATH_TEMPLATE, child_pid);
+    return fmt::format(UNIX_SOCKET_PATH_TEMPLATE, get_base_unix_socket_file_path(), child_pid);
 }
 
 inline std::string get_fight_server_path() {

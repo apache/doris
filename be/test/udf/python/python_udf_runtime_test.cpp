@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <boost/process.hpp>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -73,9 +74,13 @@ protected:
 // ============================================================================
 
 TEST_F(PythonUDFRuntimeTest, UnixSocketPathsMatchFlightContract) {
-    EXPECT_EQ(get_base_unix_socket_path(), "grpc+unix:///tmp/doris_python_udf");
-    EXPECT_EQ(get_unix_socket_path(12345), "grpc+unix:///tmp/doris_python_udf_12345.sock");
-    EXPECT_EQ(get_unix_socket_file_path(12345), "/tmp/doris_python_udf_12345.sock");
+    const char* worker_dir = std::getenv("DORIS_BE_UT_PYTHON_SOCKET_DIR");
+    const std::string base = worker_dir == nullptr
+                                     ? "/tmp/doris_python_udf"
+                                     : fmt::format("{}/doris_python_udf_{}", worker_dir, getpid());
+    EXPECT_EQ(get_base_unix_socket_path(), "grpc+unix://" + base);
+    EXPECT_EQ(get_unix_socket_path(12345), "grpc+unix://" + base + "_12345.sock");
+    EXPECT_EQ(get_unix_socket_file_path(12345), base + "_12345.sock");
 }
 
 TEST_F(PythonUDFRuntimeTest, GetFightServerPath) {
@@ -135,7 +140,8 @@ TEST_F(PythonUDFRuntimeTest, WaitChildExitReturnsTimeoutForRunningChild) {
 
 TEST_F(PythonUDFRuntimeTest, WaitChildExitReturnsAlreadyReapedForReapedChild) {
     bp::ipstream output;
-    bp::child child("/bin/true", bp::std_out > output);
+    // /bin/true is missing on macOS.
+    bp::child child("/bin/bash", "-c", "exit 0", bp::std_out > output);
     ASSERT_TRUE(child.valid());
     pid_t child_pid = child.id();
     child.wait();

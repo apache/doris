@@ -79,6 +79,8 @@ public:
         int32_t doc_hash_shard_count = 64;
 
         bool enable_nested_group = false;
+
+        VariantSerializeTypePB serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     };
 
     TabletColumn();
@@ -284,6 +286,10 @@ public:
     bool variant_enable_nested_group() const { return _variant.enable_nested_group; }
 
     void set_variant_enable_nested_group(bool val) { _variant.enable_nested_group = val; }
+
+    VariantSerializeTypePB variant_serialize_type() const { return _variant.serialize_type; }
+
+    void set_variant_serialize_type(VariantSerializeTypePB val) { _variant.serialize_type = val; }
 
     bool is_decimal() const { return _is_decimal; }
 
@@ -643,8 +649,6 @@ public:
     const TabletIndex* get_ngram_bf_index(int32_t col_unique_id) const;
     double get_bloom_filter_fpp(int32_t col_unique_id) const;
     double get_bloom_filter_fpp(const TabletColumn& column) const;
-    const TabletIndex* get_index(int32_t col_unique_id, IndexType index_type,
-                                 const std::string& suffix_path) const;
     void update_indexes_from_thrift(const std::vector<doris::TOlapTableIndex>& indexes);
     // If schema version is not set, it should be -1
     int32_t schema_version() const { return _schema_version; }

@@ -36,6 +36,16 @@ import java.util.concurrent.TimeUnit;
 
 class BackendFileEncryptionCapabilityTest {
     @Test
+    void legacyBooleanCannotAuthorizeExpandedEncryption() {
+        Backend backend = backend();
+        BackendHbResponse legacy = heartbeat(System.currentTimeMillis(), true);
+        legacy.setNativeFileEncryptionVersion(0);
+        backend.handleHbResponse(legacy, false);
+        Assertions.assertFalse(backend.isNativeFileEncryptionSupported(),
+                "Legacy PME does not prove encrypted DV or independent-column-key execution");
+    }
+
+    @Test
     void freshCapabilityIsRuntimeStateAndDoesNotSurviveAnImage() {
         Backend backend = backend();
         Assertions.assertFalse(backend.isNativeFileEncryptionSupported());
@@ -43,6 +53,20 @@ class BackendFileEncryptionCapabilityTest {
         Assertions.assertTrue(backend.isNativeFileEncryptionSupported());
         Backend restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(backend), Backend.class);
         Assertions.assertFalse(restored.isNativeFileEncryptionSupported());
+    }
+
+    @Test
+    void downgradeOrMissingVersionRevokesAnOtherwiseLiveBackend() throws IOException {
+        for (int version : new int[] {0, 1}) {
+            Backend backend = backend();
+            backend.handleHbResponse(heartbeat(System.currentTimeMillis(), true), false);
+            Assertions.assertTrue(backend.isNativeFileEncryptionSupported());
+            BackendHbResponse downgrade = heartbeat(System.currentTimeMillis(), true);
+            downgrade.setNativeFileEncryptionVersion(version);
+            Assertions.assertTrue(backend.handleHbResponse(roundTrip(downgrade), true));
+            Assertions.assertTrue(backend.isAlive());
+            Assertions.assertFalse(backend.isNativeFileEncryptionSupported());
+        }
     }
 
     @Test
@@ -95,6 +119,7 @@ class BackendFileEncryptionCapabilityTest {
             BackendHbResponse success = new BackendHbResponse(1, 9060, 8040, 8060, time, time - 1000,
                     "fixture-version", Tag.VALUE_COMPUTATION, 7, time - 500, true, 8070, 16384);
             success.setNativeFileEncryptionSupported(true);
+            success.setNativeFileEncryptionVersion(2);
             success.setPaimonRustReaderSupported(true);
             leader.handleHbResponse(success, false);
             follower.handleHbResponse(roundTrip(success), true);
@@ -156,6 +181,7 @@ class BackendFileEncryptionCapabilityTest {
         BackendHbResponse response = new BackendHbResponse(1, 9060, 8040, 8060, time, time,
                 "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
         response.setNativeFileEncryptionSupported(supported);
+        response.setNativeFileEncryptionVersion(2);
         return response;
     }
 }

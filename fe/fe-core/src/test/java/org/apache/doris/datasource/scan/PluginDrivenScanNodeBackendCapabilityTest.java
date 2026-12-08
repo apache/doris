@@ -18,7 +18,9 @@
 package org.apache.doris.datasource.scan;
 
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.BackendHbResponse;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -58,6 +60,29 @@ public class PluginDrivenScanNodeBackendCapabilityTest {
 
         Assertions.assertTrue(common.remove(PAIMON_RUST_READER));
         Assertions.assertTrue(capable.getConnectorCapabilities().contains(PAIMON_RUST_READER));
+    }
+
+    @Test
+    public void lanceApproximationRequiresEveryCandidateToHaveAFreshLease() {
+        Backend first = new Backend(1, "127.0.0.1", 9050);
+        Backend second = new Backend(2, "127.0.0.2", 9050);
+        long now = System.currentTimeMillis();
+        BackendHbResponse response = new BackendHbResponse(1, 9060, 8040, 8060, now, now,
+                "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
+        response.setLanceApproxModeSupported(true);
+        first.handleHbResponse(response, false);
+        Assertions.assertEquals(Collections.emptySet(),
+                PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)));
+        second.handleHbResponse(response, false);
+        Assertions.assertEquals(Collections.singleton("lance-approx-mode"),
+                PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)));
+        Set<String> common = PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second));
+        common.clear();
+        Assertions.assertTrue(first.getConnectorCapabilities().contains("lance-approx-mode"));
+        response.setLanceApproxModeSupported(false);
+        second.handleHbResponse(response, false);
+        Assertions.assertEquals(Collections.emptySet(),
+                PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)));
     }
 
     private static Backend capableBackend(long id) {

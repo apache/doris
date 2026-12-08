@@ -330,7 +330,7 @@ public:
         return wkb;
     }
 
-    void consume(size_t row) {
+    void consume(size_t row, bool eos) {
         auto column = type->create_column();
         if (std::get<1>(GetParam()) && row % 7 == 0) {
             column->insert_default();
@@ -341,7 +341,7 @@ public:
         Block input {
                 {std::move(column), type, "shape"},
                 ColumnHelper::create_column_with_name<DataTypeInt64>({static_cast<int64_t>(row)})};
-        ASSERT_TRUE(sink->sink(state.get(), &input, row == 299).ok());
+        ASSERT_TRUE(sink->sink(state.get(), &input, eos).ok());
     }
 
     void verify_output(const Block& result) {
@@ -379,13 +379,15 @@ public:
 
 TEST_P(SpatialWindowTest, FirstAndLastValuesSurviveRowTrimming) {
     configure();
-    for (size_t row = 0; row < 300; ++row) {
-        consume(row);
+    // The second NULL is at row 7. first_value returns it at row 8 and a non-NULL at row 9.
+    constexpr size_t row_count = 10;
+    for (size_t row = 0; row < row_count; ++row) {
+        consume(row, row + 1 == row_count);
         drain();
     }
-    EXPECT_EQ(seen, 300);
+    EXPECT_EQ(seen, row_count);
     EXPECT_GT(sink_local_state->_have_removed_rows, 0);
-    EXPECT_GT(sink_local_state->_removed_block_index, 0);
+    EXPECT_GT(sink_local_state->_removed_block_index, 1);
     EXPECT_TRUE(sink_local_state->close(state.get(), Status::OK()).ok());
     EXPECT_TRUE(source_local_state->close(state.get()).ok());
 }
@@ -574,6 +576,30 @@ TEST_F(AnalyticSinkOperatorTest, SpillEligibilityKeepsRangeToCurrentRowWithOrder
 
     EXPECT_FALSE(sink->_enable_spill_analytic);
     EXPECT_EQ(sink->_window_spill_unsupported_reason, "Streaming");
+}
+
+TEST_F(AnalyticSinkOperatorTest, SpillEligibilityPreservesLegacyNullablePartitionReduction) {
+    // Eligibility needs no input rows. A nullable full-partition aggregate at version 19
+    // uses the String codec, but still has the same spill strategy as its V2 function.
+    auto type = make_nullable(std::make_shared<DataTypeFloat64>());
+    for (const auto* name : {"sum", "avg", "min", "max"}) {
+        SCOPED_TRACE(name);
+        Initialize(1);
+        state->_query_options.__set_enable_spill(true);
+        create_operator(false, 1, name, {type}, type);
+        auto& function = sink->_agg_functions[0]->_function;
+        function->set_version(19);
+        function = make_nullable_wire_compatible_function(std::move(function), 19, false);
+        ASSERT_EQ(function->get_serialized_type()->get_primitive_type(), TYPE_STRING);
+
+        sink->_prepare_spill(state.get());
+
+        EXPECT_TRUE(sink->_enable_spill_analytic);
+        EXPECT_TRUE(sink->_spillable);
+        ASSERT_EQ(sink->_window_spill_strategies.size(), 1);
+        EXPECT_EQ(sink->_window_spill_strategies[0], WindowSpillStrategy::PARTITION_REDUCE);
+        EXPECT_EQ(sink->_window_spill_peer_functions[0], WindowSpillPeerFunction::NONE);
+    }
 }
 
 TEST_F(AnalyticSinkOperatorTest, SpillPathFullPartitionSumInMemory) {

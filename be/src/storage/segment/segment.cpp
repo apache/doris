@@ -1094,7 +1094,11 @@ Status Segment::_get_column_reader_for_read(const TabletColumn& col,
     if (!_column_meta_accessor->has_column_uid(col_uid)) {
         Field field;
         RETURN_IF_ERROR(get_default_value_field(col, &field));
-        *column_reader = std::make_shared<ConstantColumnReader>(std::move(field), col.type());
+        const auto item_type = col.type() == FieldType::OLAP_FIELD_TYPE_ARRAY
+                                       ? col.get_sub_column(0).type()
+                                       : FieldType::OLAP_FIELD_TYPE_NONE;
+        *column_reader =
+                std::make_shared<ConstantColumnReader>(std::move(field), col.type(), item_type);
         return Status::OK();
     }
 

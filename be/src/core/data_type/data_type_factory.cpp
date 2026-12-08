@@ -260,11 +260,21 @@ DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
     case PGenericType::STRING:
         nested = std::make_shared<DataTypeString>();
         break;
-    case PGenericType::VARIANT:
-        nested = std::make_shared<DataTypeVariantV2>(pcolumn.variant_max_subcolumns_count(),
-                                                     pcolumn.variant_enable_doc_mode(),
-                                                     pcolumn.variant_is_v2());
+    case PGenericType::VARIANT: {
+        using WireFormat = DataTypeVariantV2::WireFormat;
+        // Older V1 writers omit the doc-mode field and end at the sparse map.
+        // The later V1 layout includes a doc-value map even for doc_mode=false.
+        auto wire_format = WireFormat::V1;
+        if (pcolumn.variant_is_v2()) {
+            wire_format = WireFormat::V2;
+        } else if (pcolumn.has_variant_enable_doc_mode()) {
+            wire_format = WireFormat::V1_WITH_DOC_VALUE;
+        }
+        nested =
+                std::make_shared<DataTypeVariantV2>(pcolumn.variant_max_subcolumns_count(),
+                                                    pcolumn.variant_enable_doc_mode(), wire_format);
         break;
+    }
     case PGenericType::JSONB:
         nested = std::make_shared<DataTypeJsonb>();
         break;

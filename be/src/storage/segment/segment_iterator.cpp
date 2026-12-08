@@ -579,7 +579,10 @@ void SegmentIterator::_initialize_predicate_results() {
 
 Status SegmentIterator::init_iterators() {
     RETURN_IF_ERROR(_init_column_iterators());
-    RETURN_IF_ERROR(_init_index_iterators());
+    // BUILD INDEX reads column values while the new index container is still being written.
+    if (!_opts.skip_index_iterators) {
+        RETURN_IF_ERROR(_init_index_iterators());
+    }
     return Status::OK();
 }
 

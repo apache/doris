@@ -28,19 +28,13 @@
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/workload_group/workload_group.h"
 #include "testutil/mock/mock_query_context.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
 
 class ResourceContextLeakCheckTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _saved_graceful_exit_check = config::enable_graceful_exit_check;
-        config::enable_graceful_exit_check = true;
-    }
-
-    void TearDown() override { config::enable_graceful_exit_check = _saved_graceful_exit_check; }
-
     static TUniqueId make_task_id(int64_t lo) {
         TUniqueId task_id;
         task_id.__set_hi(0x1eac0c4ec4ec0000);
@@ -60,8 +54,11 @@ protected:
     }
 
 private:
-    bool _saved_graceful_exit_check = false;
 };
+
+DORIS_TEST_SUITE_CONFIG(ResourceContextLeakCheckTest) {
+    config::enable_graceful_exit_check = true;
+}
 
 TEST_F(ResourceContextLeakCheckTest, DescribesContextUntilItIsReleased) {
     TUniqueId task_id = make_task_id(1);
@@ -113,13 +110,16 @@ TEST_F(ResourceContextLeakCheckTest, ShowsTheWorkloadGroup) {
     EXPECT_NE(line.find("mem_tracker=none"), std::string::npos) << line;
 }
 
-TEST_F(ResourceContextLeakCheckTest, DoesNotTrackContextsCreatedOutsideLeakCheckMode) {
+DORIS_TEST_CONFIG(ResourceContextLeakCheckTest, DoesNotTrackContextsCreatedOutsideLeakCheckMode) {
     config::enable_graceful_exit_check = false;
+}
+
+TEST_F(ResourceContextLeakCheckTest, DoesNotTrackContextsCreatedOutsideLeakCheckMode) {
     TUniqueId task_id = make_task_id(2);
     auto context = ResourceContext::create_shared();
     context->task_controller()->set_task_id(task_id);
 
-    config::enable_graceful_exit_check = true;
+    test::set_config(config::enable_graceful_exit_check, true);
     EXPECT_EQ("", line_of(ResourceContext::describe_live_contexts(1000), task_id));
     // Must not try to unregister a context that was never registered.
     context.reset();

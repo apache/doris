@@ -35,6 +35,7 @@
 #include "core/types.h"
 #include "exprs/function/function.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
 #include "testutil/any_type.h"
 #include "testutil/column_helper.h"

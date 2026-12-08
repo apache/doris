@@ -43,6 +43,7 @@
 #include "storage/index/inverted/snii/writer/posting_window_emitter.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/slice.h"
 
@@ -263,12 +264,12 @@ uint64_t golden_digest(const std::string& name, const TabletIndex& meta) {
 // writer chose between dense and sparse norms.
 uint64_t dense_norms_digest(const std::string& name, const TabletIndex& meta) {
     const bool debug_points_were_enabled = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->clear();
     DebugPoints::instance()->add("LogicalIndexWriter::build_norms_section.dense_norms");
     const uint64_t digest = golden_digest(name, meta);
     DebugPoints::instance()->clear();
-    config::enable_debug_points = debug_points_were_enabled;
+    test::set_config(config::enable_debug_points, debug_points_were_enabled);
     return digest;
 }
 
@@ -296,32 +297,23 @@ protected:
     void SetUp() override {
         // Pin every live config the write path reads, so the digests do not move
         // under future default changes.
-        _saved_dict_lvl = config::snii_dict_block_zstd_level;
-        _saved_prx_lvl = config::snii_prx_zstd_level;
-        _saved_prx_load_lvl = config::snii_prx_zstd_level_direct_load;
-        _saved_prx_saving = config::snii_prx_zstd_min_saving_percent;
         assert_ok(io::global_local_filesystem()->delete_directory(kTestDir));
         assert_ok(io::global_local_filesystem()->create_directory(kTestDir));
-        config::snii_dict_block_zstd_level = 3;
-        config::snii_prx_zstd_level = 3;
-        config::snii_prx_zstd_level_direct_load = 3;
-        config::snii_prx_zstd_min_saving_percent = 0;
     }
 
     void TearDown() override {
-        config::snii_dict_block_zstd_level = _saved_dict_lvl;
-        config::snii_prx_zstd_level = _saved_prx_lvl;
-        config::snii_prx_zstd_level_direct_load = _saved_prx_load_lvl;
-        config::snii_prx_zstd_min_saving_percent = _saved_prx_saving;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
 private:
-    int32_t _saved_dict_lvl = 3;
-    int32_t _saved_prx_lvl = 3;
-    int32_t _saved_prx_load_lvl = 3;
-    int32_t _saved_prx_saving = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(SniiWriterGoldenBytes) {
+    config::snii_dict_block_zstd_level = 3;
+    config::snii_prx_zstd_level = 3;
+    config::snii_prx_zstd_level_direct_load = 3;
+    config::snii_prx_zstd_min_saving_percent = 0;
+}
 
 // Whole-image digests re-harvested after core metadata stopped writing an empty
 // norms section reference (SniiSectionRefsPB.norms is optional; production writers
@@ -348,9 +340,8 @@ TEST(SniiWriterPrxZstdSaving, DefaultLetsEachIndexSpendItsBudget) {
 }
 
 TEST(SniiWriterPrxZstdSaving, NegativeConfigGivesEachIndexABudget) {
-    const int32_t saved = config::snii_prx_zstd_min_saving_percent;
     const auto resolve = [](int32_t value) {
-        config::snii_prx_zstd_min_saving_percent = value;
+        test::set_config(config::snii_prx_zstd_min_saving_percent, value);
         doris::snii::writer::SniiIndexInput input;
         input.config = doris::snii::format::IndexConfig::kDocsPositions;
         snii_resolve_index_write_params(/*is_direct_load=*/true, /*has_norms=*/false, &input);
@@ -362,7 +353,6 @@ TEST(SniiWriterPrxZstdSaving, NegativeConfigGivesEachIndexABudget) {
     EXPECT_FALSE(resolve(30).prx_zstd_budget);
     EXPECT_EQ(resolve(30).prx_window_limits.zstd_min_saving_percent, 30);
     EXPECT_EQ(resolve(150).prx_window_limits.zstd_min_saving_percent, 100);
-    config::snii_prx_zstd_min_saving_percent = saved;
 }
 
 // Every document repeats the same positions, so a window is far smaller as zstd than as PFOR.
@@ -380,13 +370,13 @@ TEST_F(SniiWriterGoldenBytes, PrxZstdMinSavingConfigReachesTheWriter) {
     }
     const TabletIndex meta =
             make_meta({{"parser", "unicode"}, {"lower_case", "true"}, {"support_phrase", "true"}});
-    config::snii_prx_zstd_min_saving_percent = 0;
+    test::set_config(config::snii_prx_zstd_min_saving_percent, 0);
     const size_t smallest = written_size("saving_0", meta, rows);
-    config::snii_prx_zstd_min_saving_percent = 30;
+    test::set_config(config::snii_prx_zstd_min_saving_percent, 30);
     const size_t thirty = written_size("saving_30", meta, rows);
-    config::snii_prx_zstd_min_saving_percent = 100;
+    test::set_config(config::snii_prx_zstd_min_saving_percent, 100);
     const size_t never_zstd = written_size("saving_100", meta, rows);
-    config::snii_prx_zstd_min_saving_percent = -1;
+    test::set_config(config::snii_prx_zstd_min_saving_percent, -1);
     const size_t budgeted = written_size("saving_budget", meta, rows);
     EXPECT_EQ(thirty, smallest);
     EXPECT_EQ(budgeted, smallest);

@@ -40,6 +40,7 @@
 #include "io/fs/path.h"
 #include "io/fs/read_ahead_metrics.h"
 #include "io/fs/read_io_trace_test_util.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -352,7 +353,8 @@ protected:
         auto cache =
                 std::make_unique<BlockFileCache>(path.string(), partial_writeback_cache_settings());
         EXPECT_TRUE(cache->initialize().ok());
-        wait_until_cache_ready(*cache);
+        const auto ready = wait_until_cache_ready(*cache);
+        CHECK(ready) << ready.message();
         auto* manager = cache->async_write_manager();
         EXPECT_NE(manager, nullptr);
         EXPECT_TRUE(manager->start().ok());
@@ -393,6 +395,10 @@ protected:
 private:
     std::vector<fs::path> _paths;
 };
+
+DORIS_TEST_SUITE_CONFIG(PartialBlockWritebackManagerTest) {
+    declare_block_file_cache_test_config();
+}
 
 TEST_F(PartialBlockWritebackManagerTest, SkipsDownloadedBlockWithoutAllocating) {
     auto cache = create_cache("partial_block_already_cached");
@@ -474,7 +480,7 @@ TEST_F(PartialBlockWritebackManagerTest, FillsRestoredIrregularCacheGap) {
     auto cache = std::make_unique<BlockFileCache>((caches_dir / name).string(),
                                                   partial_writeback_cache_settings());
     ASSERT_TRUE(cache->initialize().ok());
-    wait_until_cache_ready(*cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
     const auto restored = cache->get_blocks_by_key(hash);
     ASSERT_EQ(restored.size(), 1);
     EXPECT_EQ(restored.begin()->second->range().left, kBlockSize / 2);
@@ -1135,7 +1141,7 @@ TEST_F(PartialBlockWritebackManagerTest, TracesDelayedScansAndMergedFragments) {
         EXPECT_EQ(counts["capacity_check_ns"].GetInt64(), 0);
     }
     EXPECT_EQ(reader->read_calls(), 0);
-    config::enable_read_io_trace = false;
+    test::set_config(config::enable_read_io_trace, false);
     EXPECT_EQ(manager->try_submit(make_request(writer, nullptr, reader, hash, content, 0, 1024)),
               PartialBlockSubmitResult::MERGED);
     EXPECT_EQ(trace.events("hole_submit").size(), pending_blocks + 1);
@@ -1751,14 +1757,10 @@ TEST(PartialBlockWritebackOptionsTest, AcceptsProductionDefaults) {
 }
 
 TEST(PartialBlockWritebackOptionsTest, WorkerConfigIsMutableAndBounded) {
+    test::expect_config_change(config::hole_fill_workers_per_be);
+    test::expect_config_change(config::hole_fill_merge_delay_ms);
     const int32_t old_worker_count = config::hole_fill_workers_per_be;
     const int32_t old_merge_delay = config::hole_fill_merge_delay_ms;
-    Defer restore_worker_count {[&]() {
-        EXPECT_TRUE(config::set_config("hole_fill_workers_per_be", std::to_string(old_worker_count))
-                            .ok());
-        EXPECT_TRUE(config::set_config("hole_fill_merge_delay_ms", std::to_string(old_merge_delay))
-                            .ok());
-    }};
 
     EXPECT_FALSE(config::set_config("hole_fill_workers_per_be", "0").ok());
     EXPECT_FALSE(config::set_config("hole_fill_workers_per_be", "129").ok());
@@ -1776,12 +1778,8 @@ TEST(PartialBlockWritebackOptionsTest, WorkerConfigIsMutableAndBounded) {
 }
 
 TEST(PartialBlockWritebackOptionsTest, RemoteReadThreadConfigIsMutableAndPositive) {
+    test::expect_config_change(config::hole_fill_remote_read_threads_per_be);
     const int32_t old_count = config::hole_fill_remote_read_threads_per_be;
-    Defer restore {[&]() {
-        EXPECT_TRUE(config::set_config("hole_fill_remote_read_threads_per_be",
-                                       std::to_string(old_count))
-                            .ok());
-    }};
     EXPECT_FALSE(config::set_config("hole_fill_remote_read_threads_per_be", "0").ok());
     EXPECT_FALSE(config::set_config("hole_fill_remote_read_threads_per_be", "-1").ok());
     EXPECT_EQ(config::hole_fill_remote_read_threads_per_be, old_count);

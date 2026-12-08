@@ -28,6 +28,7 @@
 
 #include "common/config.h"
 #include "core/column/column_vector.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -49,25 +50,24 @@ MutableColumns make_int64_columns(size_t rows) {
 
 class BlockReaderBatchMaxRowsTest : public testing::Test {
 protected:
-    void SetUp() override { _saved_enable_adaptive = config::enable_adaptive_batch_size; }
-
-    void TearDown() override { config::enable_adaptive_batch_size = _saved_enable_adaptive; }
-
-    bool _saved_enable_adaptive = false;
 };
 
-TEST_F(BlockReaderBatchMaxRowsTest, FallbackToBatchSizeWhenAdaptiveDisabled) {
+DORIS_TEST_CONFIG(BlockReaderBatchMaxRowsTest, FallbackToBatchSizeWhenAdaptiveDisabled) {
     config::enable_adaptive_batch_size = false;
+}
 
+TEST_F(BlockReaderBatchMaxRowsTest, FallbackToBatchSizeWhenAdaptiveDisabled) {
     BlockReader reader;
     reader._reader_context.batch_size = 4096;
 
     EXPECT_EQ(reader.batch_max_rows(), 4096);
 }
 
-TEST_F(BlockReaderBatchMaxRowsTest, UseBatchSizeWhenAdaptiveEnabled) {
+DORIS_TEST_CONFIG(BlockReaderBatchMaxRowsTest, UseBatchSizeWhenAdaptiveEnabled) {
     config::enable_adaptive_batch_size = true;
+}
 
+TEST_F(BlockReaderBatchMaxRowsTest, UseBatchSizeWhenAdaptiveEnabled) {
     BlockReader reader;
     reader._reader_context.batch_size = 4096;
     reader._reader_context.preferred_block_size_bytes = 8388608; // byte budget must be active
@@ -75,9 +75,11 @@ TEST_F(BlockReaderBatchMaxRowsTest, UseBatchSizeWhenAdaptiveEnabled) {
     EXPECT_EQ(reader.batch_max_rows(), 4096);
 }
 
-TEST_F(BlockReaderBatchMaxRowsTest, BatchMaxRowsIgnoresByteBudget) {
+DORIS_TEST_CONFIG(BlockReaderBatchMaxRowsTest, BatchMaxRowsIgnoresByteBudget) {
     config::enable_adaptive_batch_size = true;
+}
 
+TEST_F(BlockReaderBatchMaxRowsTest, BatchMaxRowsIgnoresByteBudget) {
     BlockReader reader;
     reader._reader_context.batch_size = 1024;
     reader._reader_context.preferred_block_size_bytes = 8388608;
@@ -85,27 +87,33 @@ TEST_F(BlockReaderBatchMaxRowsTest, BatchMaxRowsIgnoresByteBudget) {
     EXPECT_EQ(reader.batch_max_rows(), 1024);
 }
 
-TEST_F(BlockReaderBatchMaxRowsTest, PreferredBlockSizeBytesWhenEnabled) {
+DORIS_TEST_CONFIG(BlockReaderBatchMaxRowsTest, PreferredBlockSizeBytesWhenEnabled) {
     config::enable_adaptive_batch_size = true;
+}
 
+TEST_F(BlockReaderBatchMaxRowsTest, PreferredBlockSizeBytesWhenEnabled) {
     BlockReader reader;
     reader._reader_context.preferred_block_size_bytes = 8388608; // 8MB
 
     EXPECT_EQ(reader.preferred_block_size_bytes(), 8388608);
 }
 
-TEST_F(BlockReaderBatchMaxRowsTest, PreferredBlockSizeBytesWhenDisabled) {
+DORIS_TEST_CONFIG(BlockReaderBatchMaxRowsTest, PreferredBlockSizeBytesWhenDisabled) {
     config::enable_adaptive_batch_size = false;
+}
 
+TEST_F(BlockReaderBatchMaxRowsTest, PreferredBlockSizeBytesWhenDisabled) {
     BlockReader reader;
     reader._reader_context.preferred_block_size_bytes = 8388608;
 
     EXPECT_EQ(reader.preferred_block_size_bytes(), 0);
 }
 
-TEST_F(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsFalseWhenDisabled) {
+DORIS_TEST_CONFIG(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsFalseWhenDisabled) {
     config::enable_adaptive_batch_size = false;
+}
 
+TEST_F(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsFalseWhenDisabled) {
     BlockReader reader;
     reader._reader_context.preferred_block_size_bytes = kMinPublicBlockBudgetBytes;
 
@@ -114,9 +122,11 @@ TEST_F(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsFalseWhenDisabled) {
     EXPECT_FALSE(reader._reached_byte_budget(columns));
 }
 
-TEST_F(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsTrueWhenExceeded) {
+DORIS_TEST_CONFIG(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsTrueWhenExceeded) {
     config::enable_adaptive_batch_size = true;
+}
 
+TEST_F(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsTrueWhenExceeded) {
     BlockReader reader;
     reader._reader_context.preferred_block_size_bytes = kMinPublicBlockBudgetBytes;
 
@@ -125,9 +135,11 @@ TEST_F(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsTrueWhenExceeded) {
     EXPECT_TRUE(reader._reached_byte_budget(columns));
 }
 
-TEST_F(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsFalseWhenUnderBudget) {
+DORIS_TEST_CONFIG(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsFalseWhenUnderBudget) {
     config::enable_adaptive_batch_size = true;
+}
 
+TEST_F(BlockReaderBatchMaxRowsTest, ReachedByteBudgetReturnsFalseWhenUnderBudget) {
     BlockReader reader;
     reader._reader_context.preferred_block_size_bytes = kMinPublicBlockBudgetBytes;
 

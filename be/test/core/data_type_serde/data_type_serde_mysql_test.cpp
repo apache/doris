@@ -65,6 +65,7 @@
 #include "core/value/quantile_state.h"
 #include "exec/sink/writer/vmysql_result_writer.h"
 #include "exprs/vexpr.h"
+#include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
 #include "gtest/gtest_pred_impl.h"
 #include "runtime/descriptors.h"

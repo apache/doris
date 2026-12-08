@@ -840,6 +840,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String FORCE_JNI_SCANNER = "force_jni_scanner";
 
     public static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
+    public static final String ENABLE_PAIMON_RUST_WRITER = "enable_paimon_rust_writer";
 
     public static final String ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE = "enable_count_push_down_for_external_table";
 
@@ -1049,7 +1050,6 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String DEBUG_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE =
                                                             "debug_variant_max_sparse_column_statistics_size";
-    public static final String DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT = "debug_variant_sparse_hash_shard_count";
 
     public static final String DEBUG_VARIANT_ENABLE_DOC_MODE = "debug_variant_enable_doc_mode";
 
@@ -1758,7 +1758,9 @@ public class SessionVariable implements Serializable, Writable {
             needForward = true)
     private boolean enableParallelScan = true;
 
-    @VarAttrDef.VarAttr(name = ENABLE_AGGREGATE_FUNCTION_NULL_V2, fuzzy = true, needForward = true)
+    // Accepted for saved sessions and old clients; nullable aggregation always executes V2.
+    @Deprecated
+    @VarAttrDef.VarAttr(name = ENABLE_AGGREGATE_FUNCTION_NULL_V2, flag = VarAttrDef.INVISIBLE)
     private boolean enableAggregateFunctionNullV2 = true;
 
     @VarAttrDef.VarAttr(name = OPTIMIZE_INDEX_SCAN_PARALLELISM,
@@ -3186,6 +3188,10 @@ public class SessionVariable implements Serializable, Writable {
             description = "Prefer paimon-rust for eligible Paimon reads")
     private boolean enablePaimonRustReader = false;
 
+    @VarAttrDef.VarAttr(name = ENABLE_PAIMON_RUST_WRITER, needForward = true,
+            description = "Prefer the Paimon Rust writer; unsupported writes use JNI")
+    private boolean enablePaimonRustWriter = true;
+
     @VarAttrDef.VarAttr(name = ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE,
             fuzzy = true,
             description = "enable count(*) pushdown optimization for external table")
@@ -3929,15 +3935,6 @@ public class SessionVariable implements Serializable, Writable {
             description = "Whether to fall back to RE2 when Hyperscan cannot compile a regular expression")
     public boolean enableHyperscanFallback = true;
 
-    @VarAttrDef.VarAttr(
-            name = DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT,
-            flag = VarAttrDef.INVISIBLE,
-            needForward = true,
-            checker = "checkDefaultVariantSettable",
-            fuzzy = true
-    )
-    public int defaultVariantSparseHashShardCount = 0;
-
     @VarAttrDef.VarAttr(name = CLOUD_PARTITIONS_TABLE_USE_CACHED_VISIBLE_VERSION, needForward = false,
             description = "Whether cache is used for the visible_version column"
                     + "in the partitions system table on cloud mode")
@@ -3961,6 +3958,7 @@ public class SessionVariable implements Serializable, Writable {
     )
     public long defaultVariantDocMaterializationMinRows = 0L;
 
+    // the shard count with and without doc mode
     @VarAttrDef.VarAttr(
             name = DEBUG_VARIANT_DOC_HASH_SHARD_COUNT,
             flag = VarAttrDef.INVISIBLE,
@@ -3968,7 +3966,7 @@ public class SessionVariable implements Serializable, Writable {
             checker = "checkDefaultVariantSettable",
             fuzzy = true
     )
-    public int defaultVariantDocHashShardCount = 64;
+    public int defaultVariantDocHashShardCount = 0;
 
     @VarAttrDef.VarAttr(
             name = DEBUG_VARIANT_ENABLE_NESTED_GROUP,
@@ -4062,19 +4060,14 @@ public class SessionVariable implements Serializable, Writable {
         int maxBytes = 10 * 1024 * 1024;
         this.exchangeMultiBlocksByteSize = minBytes + (int) (random.nextDouble() * (maxBytes - minBytes));
         this.defaultVariantMaxSubcolumnsCount = random.nextInt(10);
-        this.defaultVariantSparseHashShardCount = random.nextInt(5) + 1;
+        this.defaultVariantDocHashShardCount = random.nextInt(5) + 1;
         this.useV3StorageFormat = random.nextBoolean();
         this.defaultVariantEnableDocMode = random.nextBoolean();
-        this.defaultVariantDocHashShardCount = random.nextInt(5);
         boolean zeroOrOne = random.nextBoolean();
+        // the row threshold applies with and without doc mode
         this.defaultVariantDocMaterializationMinRows = zeroOrOne ? 0 : random.nextInt(20);
-        if (this.defaultVariantEnableDocMode) {
-            this.defaultVariantMaxSubcolumnsCount = 0;
-            this.defaultEnableTypedPathsToSparse = false;
-        } else {
-            this.defaultVariantDocMaterializationMinRows = 0L;
-            this.defaultVariantDocHashShardCount = 0;
-        }
+        // Deprecated and ignored on newly created V2 columns; dedicated suites enable it explicitly.
+        this.defaultEnableTypedPathsToSparse = false;
         int randomInt = random.nextInt(4);
         if (randomInt % 2 == 0) {
             this.rewriteOrToInPredicateThreshold = 100000;
@@ -6121,7 +6114,9 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setCteMaxRecursionDepth(cteMaxRecursionDepth);
         tResult.setEnableParallelScan(enableParallelScan);
         tResult.setEnableLeftSemiDirectReturnOpt(enableLeftSemiDirectReturnOpt);
-        tResult.setEnableAggregateFunctionNullV2(enableAggregateFunctionNullV2);
+        // String is the common codec for old V1-only BEs and old BEs with the V2 switch.
+        // Version 21 ignores this compatibility field and always uses native V2 columns.
+        tResult.setEnableAggregateFunctionNullV2(false);
         tResult.setParallelScanMaxScannersCount(parallelScanMaxScannersCount);
         tResult.setParallelScanMinRowsPerScanner(parallelScanMinRowsPerScanner);
         tResult.setOptimizeIndexScanParallelism(optimizeIndexScanParallelism);
@@ -6980,6 +6975,14 @@ public class SessionVariable implements Serializable, Writable {
         return enablePaimonRustReader;
     }
 
+    public boolean isEnablePaimonRustWriter() {
+        return enablePaimonRustWriter;
+    }
+
+    public void setEnablePaimonRustWriter(boolean enable) {
+        enablePaimonRustWriter = enable;
+    }
+
     public String getIgnoreSplitType() {
         return ignoreSplitType;
     }
@@ -7199,10 +7202,6 @@ public class SessionVariable implements Serializable, Writable {
 
     public int getDefaultVariantMaxSparseColumnStatisticsSize() {
         return defaultVariantMaxSparseColumnStatisticsSize;
-    }
-
-    public int getDefaultVariantSparseHashShardCount() {
-        return defaultVariantSparseHashShardCount;
     }
 
     public boolean getCloudPartitionsTableUseCachedVisibleVersion() {

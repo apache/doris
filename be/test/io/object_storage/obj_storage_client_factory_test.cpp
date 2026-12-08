@@ -95,6 +95,7 @@
 #include "io/object_storage/obj_storage_rate_limiter_manager.h"
 #include "testutil/container_credentials_endpoint.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/s3_uri.h"
 
 #ifdef USE_AZURE
@@ -131,10 +132,7 @@ protected:
         return AwsCredentialFactory::create(config.auth, config.connection);
     }
 
-    std::string previous_version = config::aws_credentials_provider_version;
-
     void TearDown() override {
-        config::aws_credentials_provider_version = previous_version;
         ObjStorageClientFactory::instance().clear_client_creator_for_test();
     }
 };
@@ -169,13 +167,13 @@ class CloudModeConfigGuard {
 public:
     explicit CloudModeConfigGuard(bool cloud_mode)
             : _deploy_mode(config::deploy_mode), _cloud_unique_id(config::cloud_unique_id) {
-        config::deploy_mode = cloud_mode ? "cloud" : "";
-        config::cloud_unique_id.clear();
+        test::set_config(config::deploy_mode, cloud_mode ? "cloud" : "");
+        test::set_config(config::cloud_unique_id, "");
     }
 
     ~CloudModeConfigGuard() {
-        config::deploy_mode = _deploy_mode;
-        config::cloud_unique_id = _cloud_unique_id;
+        test::set_config(config::deploy_mode, _deploy_mode);
+        test::set_config(config::cloud_unique_id, _cloud_unique_id);
     }
 
 private:
@@ -183,19 +181,18 @@ private:
     std::string _cloud_unique_id;
 };
 
-class RateLimiterConfigGuard {
+// Puts back the process's GET limiters, which the tests set directly (not through config).
+class RateLimiterStateGuard {
 public:
-    RateLimiterConfigGuard()
-            : _enabled(config::enable_s3_rate_limiter),
-              _qps_max_speed(_qps()->get_max_speed()),
+    RateLimiterStateGuard()
+            : _qps_max_speed(_qps()->get_max_speed()),
               _qps_max_burst(_qps()->get_max_burst()),
               _qps_limit(_qps()->get_limit()),
               _bytes_max_speed(_bytes()->get_max_speed()),
               _bytes_max_burst(_bytes()->get_max_burst()),
               _bytes_limit(_bytes()->get_limit()) {}
 
-    ~RateLimiterConfigGuard() {
-        config::enable_s3_rate_limiter = _enabled;
+    ~RateLimiterStateGuard() {
         _qps()->reset(_qps_max_speed, _qps_max_burst, _qps_limit);
         _bytes()->reset(_bytes_max_speed, _bytes_max_burst, _bytes_limit);
     }
@@ -208,7 +205,6 @@ private:
         return ObjStorageRateLimiterManager::instance().bytes_limiter(ObjStorageRateLimitType::GET);
     }
 
-    bool _enabled;
     size_t _qps_max_speed;
     size_t _qps_max_burst;
     size_t _qps_limit;
@@ -687,7 +683,7 @@ TEST_F(S3ClientFactoryTest, ObjClientHolderKeepsBucketScopeWhenCredentialsChange
 }
 
 TEST_F(S3ClientFactoryTest, SelectsRateLimiterByDeploymentAndBucketType) {
-    RateLimiterConfigGuard rate_limiter_guard;
+    RateLimiterStateGuard rate_limiter_guard;
     SyncPointProcessingGuard sync_point_guard;
     auto* sync_point = SyncPoint::get_instance();
     SyncPoint::CallbackGuard create_client_callback;
@@ -709,7 +705,7 @@ TEST_F(S3ClientFactoryTest, SelectsRateLimiterByDeploymentAndBucketType) {
             },
             &head_object_callback);
 
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
     auto check_selection = [&](bool cloud_mode, bool internal_bucket, bool expect_limited,
                                std::string endpoint) {
         CloudModeConfigGuard cloud_mode_guard(cloud_mode);
@@ -741,7 +737,7 @@ TEST_F(S3ClientFactoryTest, SelectsRateLimiterByDeploymentAndBucketType) {
 }
 
 TEST_F(S3ClientFactoryTest, RateLimitResponseDistinguishesBytesFromProviderThrottling) {
-    RateLimiterConfigGuard rate_limiter_guard;
+    RateLimiterStateGuard rate_limiter_guard;
     SyncPointProcessingGuard sync_point_guard;
     SyncPoint::CallbackGuard create_client_callback;
     SyncPoint::get_instance()->set_call_back(
@@ -753,7 +749,7 @@ TEST_F(S3ClientFactoryTest, RateLimitResponseDistinguishesBytesFromProviderThrot
             &create_client_callback);
 
     CloudModeConfigGuard cloud_mode_guard(false);
-    config::enable_s3_rate_limiter = true;
+    test::set_config(config::enable_s3_rate_limiter, true);
     auto& manager = ObjStorageRateLimiterManager::instance();
     manager.qps_limiter(ObjStorageRateLimitType::GET)->reset(0, 0, 0);
     manager.bytes_limiter(ObjStorageRateLimitType::GET)
@@ -837,8 +833,8 @@ TEST_F(S3ClientFactoryTest, AzureLegacyPoolSizeAllowsHolderCredentialRotation) {
 
 TEST_F(S3ClientFactoryTest, CredentialRotationPreservesQuotaAndInFlightClient) {
     CloudModeConfigGuard cloud_mode_guard(true);
-    RateLimiterConfigGuard rate_limiter_guard;
-    config::enable_s3_rate_limiter = true;
+    RateLimiterStateGuard rate_limiter_guard;
+    test::set_config(config::enable_s3_rate_limiter, true);
     auto& manager = ObjStorageRateLimiterManager::instance();
     manager.qps_limiter(ObjStorageRateLimitType::GET)->reset(0, 0, 1);
     manager.bytes_limiter(ObjStorageRateLimitType::GET)->reset(0, 0, 0);
@@ -1107,7 +1103,7 @@ TEST_F(S3ClientFactoryTest, AwsCredentialsProvider) {
     Properties web_identity_conf;
     web_identity_conf["AWS_CREDENTIALS_PROVIDER_TYPE"] = "WEB_IDENTITY";
 
-    config::aws_credentials_provider_version = "v2";
+    test::set_config(config::aws_credentials_provider_version, "v2");
     {
         auto provider_v2 = create_credentials_provider(anonymous_conf).provider;
         auto custom_chain_v2 =
@@ -1144,7 +1140,7 @@ TEST_F(S3ClientFactoryTest, AwsCredentialsProvider) {
         ASSERT_NE(web_identity_v2, nullptr);
     }
 
-    config::aws_credentials_provider_version = "v1";
+    test::set_config(config::aws_credentials_provider_version, "v1");
     {
         auto provider_v1 = create_credentials_provider(anonymous_conf).provider;
         auto default_chain_v1 =
@@ -1173,8 +1169,6 @@ TEST_F(S3ClientFactoryTest, AwsCredentialsProvider) {
                 std::dynamic_pointer_cast<Aws::Auth::STSAssumeRoleCredentialsProvider>(provider_v1);
         ASSERT_NE(default_chain_v1, nullptr);
     }
-
-    config::aws_credentials_provider_version = "v2";
 }
 
 TEST_F(S3ClientFactoryTest, RefreshCaCertForCredentialsProvider) {
@@ -1250,11 +1244,9 @@ TEST_F(S3ClientFactoryTest, BeS3HttpRedirectPolicy) {
     const Properties properties {{"AWS_ENDPOINT", "https://s3.example.com"},
                                  {"AWS_REGION", "us-east-1"}};
     auto by_default = parse_be_obj_storage_config(properties, "bucket");
-    const bool saved = std::exchange(config::s3_client_follow_redirects, true);
+    EXPECT_FALSE(config::s3_client_follow_redirects);
+    test::set_config(config::s3_client_follow_redirects, true);
     auto opted_in = parse_be_obj_storage_config(properties, "bucket");
-    config::s3_client_follow_redirects = saved;
-
-    EXPECT_FALSE(saved);
     ASSERT_TRUE(by_default.has_value());
     ASSERT_TRUE(opted_in.has_value());
     const auto& defaults = std::get<AwsObjStorageConfig>(by_default.value().client);
@@ -1277,7 +1269,7 @@ TEST_F(S3ClientFactoryTest, ConvertPropertiesToS3ConfRoleArnProviderType) {
     S3URI s3_uri("s3://test-bucket/test-prefix");
     ASSERT_TRUE(s3_uri.parse().ok());
 
-    config::aws_credentials_provider_version = "v2";
+    test::set_config(config::aws_credentials_provider_version, "v2");
     auto resource_result = ObjStorageConfigParser::from_properties(
             properties, s3_uri.get_bucket(),
             aws_credential_implementation(config::aws_credentials_provider_version),
@@ -1329,7 +1321,7 @@ TEST_F(S3ClientFactoryTest, ConvertPropertiesToS3ConfProviderTypeMatrix) {
             {"ANONYMOUS", AnonymousObjStorageAuth {}},
     };
 
-    config::aws_credentials_provider_version = "v2";
+    test::set_config(config::aws_credentials_provider_version, "v2");
     for (const auto& test_case : cases) {
         auto properties = base_properties;
         properties["AWS_CREDENTIALS_PROVIDER_TYPE"] = test_case.provider_type;
@@ -1601,9 +1593,11 @@ TEST_F(S3ClientFactoryTest, ConvertPropertiesToS3ConfCredentialValidation) {
     }
 }
 
-TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV2ProviderTypeWithoutRoleArn) {
+DORIS_TEST_CONFIG(S3ClientFactoryTest, AwsCredentialsProviderV2ProviderTypeWithoutRoleArn) {
     config::aws_credentials_provider_version = "v2";
+}
 
+TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV2ProviderTypeWithoutRoleArn) {
     Properties default_conf;
     default_conf["AWS_CREDENTIALS_PROVIDER_TYPE"] = "DEFAULT";
     auto provider = create_credentials_provider(default_conf).provider;
@@ -1653,9 +1647,11 @@ TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV2ProviderTypeWithoutRoleArn) 
               nullptr);
 }
 
-TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV2WithRoleArnAlwaysAssumeRole) {
+DORIS_TEST_CONFIG(S3ClientFactoryTest, AwsCredentialsProviderV2WithRoleArnAlwaysAssumeRole) {
     config::aws_credentials_provider_version = "v2";
+}
 
+TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV2WithRoleArnAlwaysAssumeRole) {
     const std::vector<std::string> provider_types = {"DEFAULT",           "ENV",
                                                      "SYSTEM_PROPERTIES", "WEB_IDENTITY",
                                                      "CONTAINER",         "INSTANCE_PROFILE",
@@ -1672,9 +1668,11 @@ TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV2WithRoleArnAlwaysAssumeRole)
     }
 }
 
-TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV2SimpleWithoutAkSkUsesDefaultChain) {
+DORIS_TEST_CONFIG(S3ClientFactoryTest, AwsCredentialsProviderV2SimpleWithoutAkSkUsesDefaultChain) {
     config::aws_credentials_provider_version = "v2";
+}
 
+TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV2SimpleWithoutAkSkUsesDefaultChain) {
     Properties conf;
     conf["AWS_CREDENTIALS_PROVIDER_TYPE"] = "SIMPLE";
     auto result = create_credentials_provider(conf);
@@ -1692,35 +1690,35 @@ TEST_F(S3ClientFactoryTest, AwsCredentialsProviderAkSkTakePrecedenceOverRoleArn)
     conf["AWS_EXTERNAL_ID"] = "external-id";
     conf["AWS_CREDENTIALS_PROVIDER_TYPE"] = "INSTANCE_PROFILE";
 
-    config::aws_credentials_provider_version = "v2";
+    test::set_config(config::aws_credentials_provider_version, "v2");
     auto provider_v2 = create_credentials_provider(conf).provider;
     ASSERT_NE(std::dynamic_pointer_cast<Aws::Auth::SimpleAWSCredentialsProvider>(provider_v2),
               nullptr);
 
-    config::aws_credentials_provider_version = "v1";
+    test::set_config(config::aws_credentials_provider_version, "v1");
     auto provider_v1 = create_credentials_provider(conf).provider;
     ASSERT_NE(std::dynamic_pointer_cast<Aws::Auth::SimpleAWSCredentialsProvider>(provider_v1),
               nullptr);
+}
 
-    config::aws_credentials_provider_version = "v2";
+DORIS_TEST_CONFIG(S3ClientFactoryTest, AwsCredentialsProviderV1RoleArnDefaultFallback) {
+    config::aws_credentials_provider_version = "v1";
 }
 
 TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV1RoleArnDefaultFallback) {
-    config::aws_credentials_provider_version = "v1";
-
     Properties conf;
     conf["AWS_CREDENTIALS_PROVIDER_TYPE"] = "DEFAULT";
     conf["AWS_ROLE_ARN"] = "arn:aws:iam::123456789012:role/test-role";
     auto provider = create_credentials_provider(conf).provider;
     ASSERT_NE(std::dynamic_pointer_cast<Aws::Auth::AnonymousAWSCredentialsProvider>(provider),
               nullptr);
+}
 
-    config::aws_credentials_provider_version = "v2";
+DORIS_TEST_CONFIG(S3ClientFactoryTest, AwsCredentialsProviderV1PartialCredentialsUseDefaultChain) {
+    config::aws_credentials_provider_version = "v1";
 }
 
 TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV1PartialCredentialsUseDefaultChain) {
-    config::aws_credentials_provider_version = "v1";
-
     for (bool provide_access_key : {false, true}) {
         Properties conf;
         conf["AWS_CREDENTIALS_PROVIDER_TYPE"] = "DEFAULT";
@@ -1733,8 +1731,6 @@ TEST_F(S3ClientFactoryTest, AwsCredentialsProviderV1PartialCredentialsUseDefault
                 std::dynamic_pointer_cast<Aws::Auth::DefaultAWSCredentialsProviderChain>(provider),
                 nullptr);
     }
-
-    config::aws_credentials_provider_version = "v2";
 }
 
 namespace {
@@ -1799,9 +1795,11 @@ TEST_F(S3ClientFactoryTest, CustomChainReadsRotatedTokenFileForPodIdentity) {
 // default chain, which is the whole point of a public provider mode. Reading only
 // AWS_CONTAINER_CREDENTIALS_RELATIVE_URI leaves this provider with an empty URI, no HTTP client and
 // no credentials on every standard EKS deployment.
-TEST_F(S3ClientFactoryTest, ContainerProviderTypeReadsRotatedTokenFileForPodIdentity) {
+DORIS_TEST_CONFIG(S3ClientFactoryTest, ContainerProviderTypeReadsRotatedTokenFileForPodIdentity) {
     config::aws_credentials_provider_version = "v2";
+}
 
+TEST_F(S3ClientFactoryTest, ContainerProviderTypeReadsRotatedTokenFileForPodIdentity) {
     ContainerCredentialsEndpoint endpoint;
     ASSERT_TRUE(endpoint.start());
 
@@ -1829,9 +1827,11 @@ TEST_F(S3ClientFactoryTest, ContainerProviderTypeReadsRotatedTokenFileForPodIden
     EXPECT_EQ(auth_headers.back(), "token-two");
 }
 
-TEST_F(S3ClientFactoryTest, ContainerProviderTypeForwardsInlineAuthorizationToken) {
+DORIS_TEST_CONFIG(S3ClientFactoryTest, ContainerProviderTypeForwardsInlineAuthorizationToken) {
     config::aws_credentials_provider_version = "v2";
+}
 
+TEST_F(S3ClientFactoryTest, ContainerProviderTypeForwardsInlineAuthorizationToken) {
     ContainerCredentialsEndpoint endpoint;
     ASSERT_TRUE(endpoint.start());
 
@@ -1851,9 +1851,11 @@ TEST_F(S3ClientFactoryTest, ContainerProviderTypeForwardsInlineAuthorizationToke
     EXPECT_EQ(auth_headers.front(), "inline-token");
 }
 
-TEST_F(S3ClientFactoryTest, ContainerProviderTypeStillHonoursEcsRelativeUri) {
+DORIS_TEST_CONFIG(S3ClientFactoryTest, ContainerProviderTypeStillHonoursEcsRelativeUri) {
     config::aws_credentials_provider_version = "v2";
+}
 
+TEST_F(S3ClientFactoryTest, ContainerProviderTypeStillHonoursEcsRelativeUri) {
     ContainerCredentialsEnvGuard env;
     env.set_ecs_task_role("/v2/credentials/mock");
 
@@ -1867,9 +1869,11 @@ TEST_F(S3ClientFactoryTest, ContainerProviderTypeStillHonoursEcsRelativeUri) {
 // With neither URI exported there is nothing to talk to, and the provider says so. This pins the
 // discriminator the two tests above rely on: IsValid() really does distinguish a wired provider
 // from an inert one, so their assertions cannot pass vacuously.
-TEST_F(S3ClientFactoryTest, ContainerProviderTypeIsUnusableWithoutAnyUri) {
+DORIS_TEST_CONFIG(S3ClientFactoryTest, ContainerProviderTypeIsUnusableWithoutAnyUri) {
     config::aws_credentials_provider_version = "v2";
+}
 
+TEST_F(S3ClientFactoryTest, ContainerProviderTypeIsUnusableWithoutAnyUri) {
     // Constructing the guard is the whole setup: it clears all four AWS_CONTAINER_* variables, so
     // this runs as if on a host that is not a container at all.
     ContainerCredentialsEnvGuard env;
@@ -1895,7 +1899,7 @@ TEST_F(S3ClientFactoryTest, ContainerProviderTypeIsUsableAsStsBaseProvider) {
     env.write_token_file(token_path, "token-one");
     env.set_pod_identity(endpoint.url(), token_path);
 
-    config::aws_credentials_provider_version = "v2";
+    test::set_config(config::aws_credentials_provider_version, "v2");
     Properties properties {{"AWS_CREDENTIALS_PROVIDER_TYPE", "CONTAINER"}};
     // role_arn stays empty on purpose: that is what makes create() hand back the base provider
     // itself instead of the STS wrapper built on top of it.

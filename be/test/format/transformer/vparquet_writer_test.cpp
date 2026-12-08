@@ -62,7 +62,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 #include "util/timezone_utils.h"
 #include "util/uid_util.h"
 
@@ -230,9 +230,7 @@ protected:
     }
 
     void check_split_offsets(int row_groups, bool dictionary) {
-        const auto previous_row_group_size = config::min_row_group_size;
-        config::min_row_group_size = 0;
-        Defer restore_row_group_size([&] { config::min_row_group_size = previous_row_group_size; });
+        test::set_config(config::min_row_group_size, 0);
         auto type = std::make_shared<DataTypeInt32>();
         auto output_exprs = MockSlotRef::create_mock_contexts(DataTypes {type});
         const std::string json =

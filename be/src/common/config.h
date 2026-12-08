@@ -123,6 +123,10 @@ DECLARE_Int32(arrow_flight_sql_port);
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DECLARE_Bool(enable_arrow_input_validation);
 
+// Only permit creating low-compression quantile states after every reader has been upgraded.
+// Disabling creation does not make existing low-compression data readable by older binaries.
+DECLARE_Bool(enable_low_compression_quantile_state);
+
 // port for cdc client scan oltp cdc data
 DECLARE_Int32(cdc_client_port);
 
@@ -1308,10 +1312,13 @@ DECLARE_Int32(blocking_pipeline_executor_size);
 // Lance shared session and optional Foyer data-file cache.
 DECLARE_Int64(lance_index_cache_size_bytes);
 DECLARE_Int64(lance_metadata_cache_size_bytes);
+// Runtime BTree selection uses page metadata and preserves the explicit fragment domain.
+DECLARE_Bool(enable_lance_scalar_index_auto_selection);
 DECLARE_Bool(enable_lance_data_cache);
 DECLARE_String(lance_data_cache_path);
 DECLARE_Int64(lance_data_cache_disk_capacity_bytes);
 DECLARE_Int64(lance_data_cache_read_block_size_bytes);
+DECLARE_Int64(lance_data_cache_memory_capacity_bytes);
 
 // I/O buffering budget per Lance scanner, applied when a new scanner is created.
 DECLARE_mInt64(lance_io_buffer_size_bytes);
@@ -1916,6 +1923,9 @@ DECLARE_mInt64(iceberg_sink_max_file_size);
 /** Paimon sink configurations **/
 // Hard upper bound for Doris-managed Paimon write-buffer memory per JNI writer.
 DECLARE_mInt64(paimon_jni_writer_memory_pool_limit_bytes);
+// Fixed reservation budget, not an actual-allocation or RSS limit.
+DECLARE_mInt64(paimon_rust_writer_memory_limit_bytes);
+DECLARE_mInt32(paimon_rust_writer_max_concurrency);
 
 // Number of open tries, default 1 means only try to open once.
 // Retry the Open num_retries time waiting 100 milliseconds between retries.

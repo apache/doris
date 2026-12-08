@@ -57,6 +57,7 @@
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris::segment_v2 {
@@ -630,12 +631,12 @@ TEST_F(SniiAnnContainerTest, LargeAnnOutputUsesBoundedHeapForStaging) {
 class ScopedDebugPoints {
 public:
     ScopedDebugPoints() : _was_enabled(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->clear();
     }
     ~ScopedDebugPoints() {
         DebugPoints::instance()->clear();
-        config::enable_debug_points = _was_enabled;
+        test::set_config(config::enable_debug_points, _was_enabled);
     }
     void enable(const std::string& name) { DebugPoints::instance()->add(name); }
 

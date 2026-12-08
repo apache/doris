@@ -44,6 +44,7 @@
 #include "benchmark_hybrid_set.hpp"
 #include "benchmark_json_extract.hpp"
 #include "benchmark_md5.hpp"
+#include "benchmark_nullable_aggregation.hpp"
 #include "benchmark_relative_day.hpp"
 #include "benchmark_rowid_conversion.hpp"
 #include "benchmark_timestamptz_round.hpp"

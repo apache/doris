@@ -22,11 +22,14 @@
 #include <future>
 
 #include "io/cache/block_file_cache_test_common.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::io {
 
-namespace {
+// Named after the file: BE unit tests compile in unity batches, where an anonymous namespace is
+// shared with the other test files of the directory.
+namespace evict_io_test {
 
 constexpr size_t kBlockSize = 10;
 
@@ -115,7 +118,7 @@ void run_eviction_lock_probe() {
 
     BlockFileCache cache(base, normal_only_settings(3 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key1 = BlockFileCache::hash("evict_io_lock_key1");
     auto key2 = BlockFileCache::hash("evict_io_lock_key2");
@@ -153,8 +156,6 @@ void run_eviction_lock_probe() {
     EXPECT_EQ(cache._pending_storage_removes.size(), 0U);
 }
 
-} // namespace
-
 TEST_F(BlockFileCacheTest, evict_io_storage_remove_runs_after_cache_lock_released) {
     run_eviction_lock_probe();
 }
@@ -175,7 +176,7 @@ TEST_F(BlockFileCacheTest, evict_io_remove_if_cached_removes_after_unlock) {
 
     BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
     auto key = BlockFileCache::hash("evict_io_remove_if_cached");
     insert_block(cache, key, 0, 3 * kBlockSize);
 
@@ -212,7 +213,7 @@ TEST_F(BlockFileCacheTest, evict_io_lookup_proceeds_while_remove_stalls) {
 
     BlockFileCache cache(base, normal_only_settings(2 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto victim = BlockFileCache::hash("evict_io_stall_victim");
     auto other = BlockFileCache::hash("evict_io_stall_other");
@@ -276,7 +277,7 @@ TEST_F(BlockFileCacheTest, evict_io_load_skips_block_pending_removal) {
 
     BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_io_load_pending");
     FileCacheKey pending = normal_key(key, 0);
@@ -308,7 +309,7 @@ TEST_F(BlockFileCacheTest, evict_io_batch_load_skips_record_pending_removal) {
 
     BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_io_batch_load_pending");
     CacheContext context;
@@ -356,7 +357,7 @@ TEST_F(BlockFileCacheTest, evict_io_fs_load_cleans_position_pending_removal) {
     settings.index_queue_elements = 10;
     BlockFileCache cache(base, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_io_fs_load_pending");
     insert_block(cache, key, kBlockSize, kBlockSize);
@@ -396,7 +397,7 @@ TEST_F(BlockFileCacheTest, evict_io_sync_remove_waits_for_competing_owner) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_io_competing_owner");
     insert_block(cache, key, 0, kBlockSize);
@@ -459,7 +460,7 @@ TEST_F(BlockFileCacheTest, evict_io_recreated_block_survives_stale_remove) {
 
     BlockFileCache cache(base, normal_only_settings(2 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto victim = BlockFileCache::hash("evict_io_victim");
     auto other = BlockFileCache::hash("evict_io_other");
@@ -530,6 +531,11 @@ TEST_F(BlockFileCacheTest, evict_io_recreated_block_survives_stale_remove) {
     EXPECT_EQ(cache._pending_storage_removes.size(), 0U);
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_io_queued_remove_drained_by_new_download) {
+    // Keep the background GC thread from draining the queue during the test.
+    config::file_cache_background_gc_interval_ms = 3600 * 1000;
+}
+
 // A removal that is queued but not yet claimed is run by the downloader of the replacement
 // block before it writes, so the queued item later finds nothing to do.
 TEST_F(BlockFileCacheTest, evict_io_queued_remove_drained_by_new_download) {
@@ -538,14 +544,9 @@ TEST_F(BlockFileCacheTest, evict_io_queued_remove_drained_by_new_download) {
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
 
-    auto old_interval = config::file_cache_background_gc_interval_ms;
-    // Keep the background GC thread from draining the queue during the test.
-    config::file_cache_background_gc_interval_ms = 3600 * 1000;
-    Defer restore {[&] { config::file_cache_background_gc_interval_ms = old_interval; }};
-
     BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
     auto key = BlockFileCache::hash("evict_io_queued");
     insert_block(cache, key, 0, kBlockSize, 'a');
 
@@ -567,6 +568,11 @@ TEST_F(BlockFileCacheTest, evict_io_queued_remove_drained_by_new_download) {
     EXPECT_EQ(content, std::string(kBlockSize, 'b'));
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_io_drained_remove_records_latency) {
+    // Keep the background GC thread from draining the queue during the test.
+    config::file_cache_background_gc_interval_ms = 3600 * 1000;
+}
+
 // A pending removal run by a replacement block's downloader still records its latency, into the
 // recorder of the path that marked it: an async removal drained before GC reaches it is sampled
 // by the async recorder exactly once, and GC later skips the key without a second sample.
@@ -576,14 +582,9 @@ TEST_F(BlockFileCacheTest, evict_io_drained_remove_records_latency) {
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
 
-    auto old_interval = config::file_cache_background_gc_interval_ms;
-    // Keep the background GC thread from draining the queue during the test.
-    config::file_cache_background_gc_interval_ms = 3600 * 1000;
-    Defer restore {[&] { config::file_cache_background_gc_interval_ms = old_interval; }};
-
     BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
     auto key = BlockFileCache::hash("evict_io_drain_latency");
     insert_block(cache, key, 0, kBlockSize);
     auto path = block_path(base, key, 0);
@@ -617,7 +618,7 @@ TEST_F(BlockFileCacheTest, evict_io_concurrent_reserve_evict_reinsert) {
     constexpr size_t kBlocksInCache = 8;
     BlockFileCache cache(base, normal_only_settings(kBlocksInCache * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     constexpr int kThreads = 16;
     constexpr int kIterations = 400;
@@ -704,6 +705,11 @@ TEST_F(BlockFileCacheTest, evict_io_concurrent_reserve_evict_reinsert) {
     EXPECT_GT(downloaded, 0U);
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_io_throwing_storage_remove_is_contained) {
+    // Keep the background GC thread from draining the queue during the test.
+    config::file_cache_background_gc_interval_ms = 3600 * 1000;
+}
+
 // A storage removal that throws is a failed removal: it neither escapes the lock scope's
 // destructor (which would terminate) nor leaves its position claimed forever.
 TEST_F(BlockFileCacheTest, evict_io_throwing_storage_remove_is_contained) {
@@ -712,14 +718,9 @@ TEST_F(BlockFileCacheTest, evict_io_throwing_storage_remove_is_contained) {
     fs::create_directories(base);
     Defer cleanup {[&] { fs::remove_all(base); }};
 
-    auto old_interval = config::file_cache_background_gc_interval_ms;
-    // Keep the background GC thread from draining the queue during the test.
-    config::file_cache_background_gc_interval_ms = 3600 * 1000;
-    Defer restore {[&] { config::file_cache_background_gc_interval_ms = old_interval; }};
-
     BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
     auto sync_key = BlockFileCache::hash("evict_io_throw_sync");
     auto async_key = BlockFileCache::hash("evict_io_throw_async");
     insert_block(cache, sync_key, 0, kBlockSize);
@@ -763,7 +764,7 @@ TEST_F(BlockFileCacheTest, evict_io_remove_missing_file_is_ok) {
 
     BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     // Never written: neither the file nor its directory exists.
     FileCacheKey key = normal_key(BlockFileCache::hash("evict_io_never_written"), 0);
@@ -835,5 +836,7 @@ TEST(PendingStorageRemovesTest, wait_and_claim_waits_for_running_remove) {
     // The running removal finished the job; nothing is left to claim.
     EXPECT_FALSE(waiter_claimed);
 }
+
+} // namespace evict_io_test
 
 } // namespace doris::io
