@@ -118,9 +118,6 @@ public:
 
     static Result<TFileType::type> outfile_file_type(TStorageBackendType::type type) {
         switch (type) {
-        case TStorageBackendType::LOCAL:
-            return ResultError(Status::NotSupported(
-                    "Writing query results to local storage is not supported"));
         case TStorageBackendType::S3:
             return TFileType::FILE_S3;
         case TStorageBackendType::AZURE:
@@ -131,7 +128,8 @@ public:
         case TStorageBackendType::JFS:
             return TFileType::FILE_HDFS;
         default:
-            return ResultError(Status::FatalError("not match type to convert, from type:{}", type));
+            return ResultError(
+                    Status::NotSupported("Unsupported storage type for OUTFILE: {}", type));
         }
     }
 
