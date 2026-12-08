@@ -124,10 +124,6 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
 Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     std::lock_guard<std::mutex> lk(_hb_mtx);
 
-    // Also reject an old epoch when the Master address has not changed.
-    if (master_info.epoch < _fe_epoch) {
-        return Status::InvalidArgument("Stale Master heartbeat epoch");
-    }
     if ((master_info.__isset.tokens || master_info.__isset.active_signing_token_id) &&
         (!master_info.__isset.token || master_info.token.empty())) {
         return Status::InvalidArgument("Internal token snapshot requires cluster authentication");
@@ -244,6 +240,12 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
             need_report = true;
             LOG(INFO) << "master restarted. epoch: " << _fe_epoch;
         }
+    }
+
+    // A delayed heartbeat from the same address must not overwrite the current Master's state.
+    // For example, after accepting epoch 10, reject epoch 9 even if the address is unchanged.
+    if (master_info.epoch < _fe_epoch) {
+        return Status::InvalidArgument("Stale Master heartbeat epoch");
     }
 
     if (master_info.__isset.http_port) {

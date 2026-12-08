@@ -89,4 +89,53 @@ TEST(HeartbeatServerTest, DoesNotExposeTokens) {
     }
 }
 
+TEST(HeartbeatServerTest, RejectsStaleEpochAfterMasterSelection) {
+    ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    Defer reset_engine([] { ExecEnv::GetInstance()->set_storage_engine(nullptr); });
+    ClusterInfo cluster;
+    cluster.cluster_id = 7;
+    HeartbeatServer server(&cluster);
+    TMasterInfo master;
+    master.__set_cluster_id(7);
+    master.__set_epoch(10);
+    TNetworkAddress address;
+    address.__set_hostname("master-a");
+    address.__set_port(9020);
+    master.__set_network_address(address);
+    master.__set_token("cluster_secret");
+    master.__set_auth_token("token-a");
+    master.__set_http_port(8030);
+    THeartbeatResult result;
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+
+    // Same-address restart advances the epoch; equal-epoch heartbeats still succeed.
+    master.__set_epoch(11);
+    master.__set_auth_token("token-b");
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+
+    auto stale = master;
+    stale.__set_epoch(10);
+    stale.__set_auth_token("token-a");
+    stale.__set_http_port(8031);
+    server.heartbeat(result, stale);
+    EXPECT_EQ(TStatusCode::INVALID_ARGUMENT, result.status.status_code);
+    EXPECT_EQ(8030, cluster.master_fe_http_port);
+    EXPECT_EQ("token-b", cluster.get_auth_token());
+
+    // A different address still requires a strictly higher epoch.
+    address.__set_hostname("master-b");
+    master.__set_network_address(address);
+    server.heartbeat(result, master);
+    EXPECT_EQ(TStatusCode::INTERNAL_ERROR, result.status.status_code);
+    EXPECT_EQ("master-a", cluster.master_fe_addr.hostname);
+    master.__set_epoch(12);
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_EQ("master-b", cluster.master_fe_addr.hostname);
+}
+
 } // namespace doris
