@@ -61,7 +61,8 @@ suite("test_paimon_hms_catalog", "p2,external") {
         // system table
         sql """SELECT * FROM external_test_table\$snapshots;"""
     }
-    if (!isStorageSuiteEnabled("enablePaimonTest")) {
+    String enabled = context.config.otherConfigs.get("enablePaimonTest")
+    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         return
     }
     String extHiveHmsHost = context.config.otherConfigs.get("externalEnvIp")

@@ -16,7 +16,8 @@
 // under the License.
 
 suite("test_iceberg_equal_delete", "p2,external") {
-    if (!isStorageSuiteEnabled("enableIcebergTest")) {
+    String enabled = context.config.otherConfigs.get("enableIcebergTest")
+    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         return
     }
 
