@@ -794,6 +794,15 @@ Status FSFileCacheStorage::parse_filename_suffix_to_cache_type(
 bool FSFileCacheStorage::handle_already_loaded_block(
         BlockFileCache* mgr, const UInt128Wrapper& hash, size_t offset, size_t new_size,
         int64_t tablet_id, std::lock_guard<std::mutex>& cache_lock) const {
+    // A record at a position whose removal is still pending describes the evicted block, not the
+    // cell that may already be cached there again: a reader can reserve a new EMPTY block at that
+    // position while the evicted file is still being removed. Reconciling that block with the
+    // evicted block's size would shrink the range its downloader is about to fill, so the record
+    // is dropped here, as add_cell() drops it when no cell is cached at the position.
+    if (mgr->_pending_storage_removes.contains(hash, offset)) {
+        return true;
+    }
+
     auto file_it = mgr->_files.find(hash);
     if (file_it == mgr->_files.end()) {
         return false;
@@ -1824,6 +1833,14 @@ void FSFileCacheStorage::cleanup_leaked_files(BlockFileCache* mgr, size_t metada
 
                         // If the file is present in metadata and not a tmp file, skip it.
                         if (!is_tmp && metadata_index.find(meta_key) != metadata_index.end()) {
+                            continue;
+                        }
+
+                        // An evicted block leaves the cache before its file is removed, so its
+                        // file looks orphaned until the pending removal runs. That removal deletes
+                        // it; queueing it here as well could delete the file of a block that is
+                        // downloaded to the same position before the queued batch is removed.
+                        if (mgr->_pending_storage_removes.contains(hash, offset)) {
                             continue;
                         }
 

@@ -652,6 +652,45 @@ TEST_F(FSFileCacheLeakCleanerTest, cleanup_flush_candidates_remove_directories) 
     EXPECT_FALSE(fs::exists(prefix_dir));
 }
 
+// An evicted block is out of the cache before its file is removed. The scan leaves that file to
+// the pending removal, and treats it as an orphan only once nothing is pending at its position.
+TEST_F(FSFileCacheLeakCleanerTest, cleanup_skips_file_pending_removal) {
+    ScopedLeakCleanerConfig guard;
+    config::file_cache_leak_grace_seconds = 0;
+    config::file_cache_leak_scan_interval_seconds = 1;
+
+    auto dir = prepare_test_dir();
+    FileCacheSettings settings = default_settings();
+    BlockFileCache mgr(dir.string(), settings);
+
+    FSFileCacheStorage storage;
+    setup_storage(storage, mgr, dir);
+
+    auto hash = BlockFileCache::hash("cleanup_pending_removal");
+    auto key_dir = storage.get_path_in_local_cache_v3(hash);
+    fs::create_directories(key_dir);
+    auto evicted_path = FSFileCacheStorage::get_path_in_local_cache_v3(key_dir, 4, false);
+    create_regular_file(evicted_path, 'e');
+
+    FileCacheKey key {};
+    key.hash = hash;
+    key.offset = 4;
+    key.meta.type = FileCacheType::NORMAL;
+    key.meta.expiration_time = 0;
+    bvar::LatencyRecorder recorder;
+    mgr._pending_storage_removes.mark(key, &recorder);
+
+    storage.cleanup_leaked_files(&mgr, 0);
+    EXPECT_TRUE(fs::exists(evicted_path));
+
+    PendingStorageRemoves::Removal removal;
+    ASSERT_TRUE(mgr._pending_storage_removes.claim(hash, 4, &removal));
+    ASSERT_FALSE(mgr._pending_storage_removes.finish(hash, 4));
+
+    storage.cleanup_leaked_files(&mgr, 0);
+    EXPECT_FALSE(fs::exists(evicted_path));
+}
+
 TEST_F(FSFileCacheLeakCleanerTest, estimate_file_count_handles_statvfs_failure) {
     ScopedInodeTestHooks hooks_guard;
     hooks_guard.hooks.statvfs_override = [](const std::string&, struct statvfs* vfs) {

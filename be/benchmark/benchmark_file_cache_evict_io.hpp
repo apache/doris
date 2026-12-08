@@ -118,13 +118,15 @@ public:
         const int64_t start = MonotonicNanos();
         auto holder = _cache->get_or_set(hash, 0, kEvictIoBlock, context);
         const int64_t elapsed = MonotonicNanos() - start;
-        for (auto& block : holder.file_blocks) {
-            if (block->state() == io::FileBlock::State::EMPTY &&
-                block->get_or_set_downloader() == io::FileBlock::get_caller_id()) {
-                CHECK(block->append(Slice(_payload.data(), _payload.size())).ok());
-                CHECK(block->finalize().ok());
-            }
-        }
+        // Every name is inserted once, so the block must be admitted and downloaded by this
+        // caller. A block the cache skipped (SKIP_CACHE) would otherwise be timed and counted as
+        // an insert that evicted a file, and would leave the cache short of full after the fill.
+        CHECK_EQ(holder.file_blocks.size(), 1);
+        auto& block = holder.file_blocks.front();
+        CHECK(block->state() == io::FileBlock::State::EMPTY) << "block was not admitted: " << name;
+        CHECK(block->get_or_set_downloader() == io::FileBlock::get_caller_id());
+        CHECK(block->append(Slice(_payload.data(), _payload.size())).ok());
+        CHECK(block->finalize().ok());
         return elapsed;
     }
 

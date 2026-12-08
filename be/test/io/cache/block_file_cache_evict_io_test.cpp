@@ -297,6 +297,43 @@ TEST_F(BlockFileCacheTest, evict_io_load_skips_block_pending_removal) {
               nullptr);
 }
 
+// The startup batch loaders reconcile a record with the cell already cached at its position. The
+// record of an evicted block must not resize the block a reader reserved at that position while
+// the evicted file is still being removed.
+TEST_F(BlockFileCacheTest, evict_io_batch_load_skips_record_pending_removal) {
+    auto base = evict_io_cache_path("batch_load_pending");
+    fs::remove_all(base);
+    fs::create_directories(base);
+    Defer cleanup {[&] { fs::remove_all(base); }};
+
+    BlockFileCache cache(base, normal_only_settings(10 * kBlockSize, kBlockSize));
+    ASSERT_TRUE(cache.initialize());
+    wait_until_cache_ready(cache);
+
+    auto key = BlockFileCache::hash("evict_io_batch_load_pending");
+    CacheContext context;
+    ReadStatistics rstats;
+    context.stats = &rstats;
+    context.cache_type = FileCacheType::NORMAL;
+    // The replacement block: reserved and held, not downloaded yet.
+    auto holder = cache.get_or_set(key, 0, kBlockSize, context);
+    ASSERT_EQ(holder.file_blocks.size(), 1);
+    auto block = holder.file_blocks.front();
+    ASSERT_EQ(block->state(), FileBlock::State::EMPTY);
+
+    auto* storage = dynamic_cast<FSFileCacheStorage*>(cache._storage.get());
+    ASSERT_NE(storage, nullptr);
+    cache._pending_storage_removes.mark(normal_key(key, 0),
+                                        cache._storage_sync_remove_latency_us.get());
+    {
+        SCOPED_CACHE_LOCK(cache._mutex, (&cache));
+        // The evicted block was half the size of the block reserved in its place.
+        EXPECT_TRUE(storage->handle_already_loaded_block(&cache, key, 0, kBlockSize / 2, 0,
+                                                         cache_lock));
+    }
+    EXPECT_EQ(block->range().size(), kBlockSize);
+}
+
 // A synchronous removal whose position another thread (a replacement block's downloader, or GC)
 // is already removing waits for that owner, so the file is gone when it returns. Driven through
 // remove_if_cached, whose lock scope runs the removal after the cache lock is released.
