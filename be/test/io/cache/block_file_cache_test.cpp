@@ -174,7 +174,7 @@ size_t count_cached_remote_reader_tmp_files(const fs::path& cache_path) {
 FileCacheKey make_test_file_cache_key(std::string_view key_name, size_t offset = 0) {
     return FileCacheKey {.hash = io::BlockFileCache::hash(std::string(key_name)),
                          .offset = offset,
-                         .meta = {.expiration_time = 0, .type = FileCacheType::NORMAL}};
+                         .meta = {.expiration_time = 0, .lru_queue_type = FileCacheType::NORMAL}};
 }
 
 struct MockFallbackAppendvWriterState {
@@ -2953,7 +2953,7 @@ TEST_F(BlockFileCacheTest, ttl_normal) {
         ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
         download(blocks[0]);
         assert_range(1, blocks[0], io::FileBlock::Range(50, 59), io::FileBlock::State::DOWNLOADED);
-        EXPECT_EQ(blocks[0]->cache_type(), io::FileCacheType::TTL);
+        EXPECT_EQ(blocks[0]->lru_queue_type(), io::FileCacheType::TTL);
     }
     {
         auto holder = cache.get_or_set(key2, 50, 10, context); /// Add range [50, 59]
@@ -2963,7 +2963,7 @@ TEST_F(BlockFileCacheTest, ttl_normal) {
         ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
         download(blocks[0]);
         assert_range(1, blocks[0], io::FileBlock::Range(50, 59), io::FileBlock::State::DOWNLOADED);
-        EXPECT_EQ(blocks[0]->cache_type(), io::FileCacheType::TTL);
+        EXPECT_EQ(blocks[0]->lru_queue_type(), io::FileCacheType::TTL);
     }
     {
         context.cache_type = io::FileCacheType::INDEX;
@@ -2975,7 +2975,7 @@ TEST_F(BlockFileCacheTest, ttl_normal) {
         ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
         download(blocks[0]);
         assert_range(1, blocks[0], io::FileBlock::Range(60, 69), io::FileBlock::State::DOWNLOADED);
-        EXPECT_EQ(blocks[0]->cache_type(), io::FileCacheType::TTL);
+        EXPECT_EQ(blocks[0]->lru_queue_type(), io::FileCacheType::TTL);
     }
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -3029,7 +3029,7 @@ TEST_F(BlockFileCacheTest, ttl_modify) {
         ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
         download(blocks[0]);
         assert_range(1, blocks[0], io::FileBlock::Range(50, 59), io::FileBlock::State::DOWNLOADED);
-        EXPECT_EQ(blocks[0]->cache_type(), io::FileCacheType::TTL);
+        EXPECT_EQ(blocks[0]->lru_queue_type(), io::FileCacheType::TTL);
     }
     {
         auto holder = cache.get_or_set(key2, 50, 10, context); /// Add range [50, 59]
@@ -3039,7 +3039,7 @@ TEST_F(BlockFileCacheTest, ttl_modify) {
         ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
         download(blocks[0]);
         assert_range(1, blocks[0], io::FileBlock::Range(50, 59), io::FileBlock::State::DOWNLOADED);
-        EXPECT_EQ(blocks[0]->cache_type(), io::FileCacheType::TTL);
+        EXPECT_EQ(blocks[0]->lru_queue_type(), io::FileCacheType::TTL);
     }
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -3088,7 +3088,7 @@ TEST_F(BlockFileCacheTest, ttl_modify_memory_storage) {
         ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
         download_into_memory(blocks[0]);
         assert_range(1, blocks[0], io::FileBlock::Range(50, 59), io::FileBlock::State::DOWNLOADED);
-        EXPECT_EQ(blocks[0]->cache_type(), io::FileCacheType::TTL);
+        EXPECT_EQ(blocks[0]->lru_queue_type(), io::FileCacheType::TTL);
     }
     {
         auto holder = cache.get_or_set(key2, 50, 10, context); /// Add range [50, 59]
@@ -3098,7 +3098,7 @@ TEST_F(BlockFileCacheTest, ttl_modify_memory_storage) {
         ASSERT_TRUE(blocks[0]->get_or_set_downloader() == io::FileBlock::get_caller_id());
         download_into_memory(blocks[0]);
         assert_range(1, blocks[0], io::FileBlock::Range(50, 59), io::FileBlock::State::DOWNLOADED);
-        EXPECT_EQ(blocks[0]->cache_type(), io::FileCacheType::TTL);
+        EXPECT_EQ(blocks[0]->lru_queue_type(), io::FileCacheType::TTL);
     }
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -4400,7 +4400,7 @@ TEST_F(BlockFileCacheTest, late_holder_remove_skips_missing_cache_cell) {
         auto& cell = cell_it->second;
         ASSERT_TRUE(cell.queue_iterator.has_value());
 
-        auto& queue = cache.get_queue(file_block->cache_type());
+        auto& queue = cache.get_queue(file_block->lru_queue_type());
         queue.remove(*cell.queue_iterator, cache_lock);
         cache._cur_cache_size -= file_block->range().size();
 
@@ -4471,7 +4471,7 @@ TEST_F(BlockFileCacheTest, late_holder_remove_skips_replaced_cache_cell) {
         auto& cell = cell_it->second;
         ASSERT_TRUE(cell.queue_iterator.has_value());
 
-        auto& queue = cache.get_queue(old_file_block->cache_type());
+        auto& queue = cache.get_queue(old_file_block->lru_queue_type());
         queue.remove(*cell.queue_iterator, cache_lock);
         cache._cur_cache_size -= old_file_block->range().size();
 
@@ -5023,7 +5023,7 @@ TEST_F(BlockFileCacheTest, append_many_time) {
             auto dir = storage->get_path_in_local_cache_v3(blocks[0]->get_hash_value());
             EXPECT_TRUE(fs::exists(storage->get_path_in_local_cache_v3(dir, blocks[0]->offset())));
         }
-        EXPECT_EQ(blocks[0]->cache_type(), FileCacheType::NORMAL);
+        EXPECT_EQ(blocks[0]->lru_queue_type(), FileCacheType::NORMAL);
         std::string buffer;
         buffer.resize(5);
         EXPECT_TRUE(blocks[0]->read(Slice(buffer.data(), 5), 0).ok());
@@ -6970,14 +6970,14 @@ TEST_F(BlockFileCacheTest, reset_capacity) {
      EXPECT_EQ(cache._normal_queue.cache_size, 0);
      auto& offset = cache._files[key1];
      for (auto& [offset, cell] : offset) {
-         EXPECT_EQ(cell.file_block->cache_type(), FileCacheType::TTL);
+         EXPECT_EQ(cell.file_block->lru_queue_type(), FileCacheType::TTL);
          std::string cur_path;
          if (auto storage = dynamic_cast<FSFileCacheStorage*>(cache._storage.get());
              storage != nullptr) {
              std::string dir =
                      storage->get_path_in_local_cache(key1, cell.file_block->expiration_time());
              cur_path = storage->get_path_in_local_cache(dir, cell.file_block->offset(),
-                                                         cell.file_block->cache_type());
+                                                         cell.file_block->lru_queue_type());
          }
          EXPECT_EQ(cur_path, cache_base_path + key1.to_string().substr(0, 3) + "/" +
                                      key1.to_string() + "_" + std::to_string(expiration_time) + "/" +
@@ -7013,14 +7013,14 @@ TEST_F(BlockFileCacheTest, reset_capacity) {
      }
      auto& offset = cache._files[key1];
      for (auto& [offset, cell] : offset) {
-         EXPECT_EQ(cell.file_block->cache_type(), FileCacheType::NORMAL);
+         EXPECT_EQ(cell.file_block->lru_queue_type(), FileCacheType::NORMAL);
          std::string cur_path;
          if (auto storage = dynamic_cast<FSFileCacheStorage*>(cache._storage.get());
              storage != nullptr) {
              std::string dir =
                      storage->get_path_in_local_cache(key1, cell.file_block->expiration_time());
              cur_path = storage->get_path_in_local_cache(dir, cell.file_block->offset(),
-                                                         cell.file_block->cache_type());
+                                                         cell.file_block->lru_queue_type());
          }
          EXPECT_EQ(cur_path, cache_base_path + key1.to_string().substr(0, 3) + "/" +
                                      key1.to_string() + "_0/" + std::to_string(offset));
@@ -7091,7 +7091,7 @@ TEST_F(BlockFileCacheTest, DISABLE_test_load) {
         ASSERT_EQ(blocks.size(), 1);
         assert_range(1, blocks[0], io::FileBlock::Range(10086, 10086 + 3 - 1),
                      io::FileBlock::State::DOWNLOADED);
-        ASSERT_TRUE(blocks[0]->cache_type() == io::FileCacheType::TTL);
+        ASSERT_TRUE(blocks[0]->lru_queue_type() == io::FileCacheType::TTL);
         // OK, looks like old format is correctly loaded, let's read it
         std::string buffer;
         buffer.resize(3);
@@ -7112,7 +7112,7 @@ TEST_F(BlockFileCacheTest, DISABLE_test_load) {
         ASSERT_EQ(blocks.size(), 1);
         assert_range(1, blocks[0], io::FileBlock::Range(20086, 20086 + 3 - 1),
                      io::FileBlock::State::DOWNLOADED);
-        ASSERT_TRUE(blocks[0]->cache_type() == io::FileCacheType::NORMAL);
+        ASSERT_TRUE(blocks[0]->lru_queue_type() == io::FileCacheType::NORMAL);
         // OK, looks like old format is correctly loaded, let's read it
         std::string buffer;
         buffer.resize(3);
@@ -10204,7 +10204,7 @@ TEST_F(BlockFileCacheTest, set_downloaded_empty_block_branch) {
     FileCacheKey key;
     key.hash = io::BlockFileCache::hash("set_downloaded_empty_block_branch");
     key.offset = 0;
-    key.meta.type = io::FileCacheType::NORMAL;
+    key.meta.lru_queue_type = io::FileCacheType::NORMAL;
     key.meta.expiration_time = 0;
 
     // mgr is intentionally nullptr: this branch returns before touching storage.

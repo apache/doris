@@ -123,10 +123,10 @@ public:
 
     bool is_downloader() const;
 
-    // The queue the block is in: its class, or TTL while its tablet's TTL protects it.
-    FileCacheType cache_type() const { return _key.meta.type; }
+    // Current LRU queue, including TTL while the block is protected.
+    FileCacheType lru_queue_type() const { return _key.meta.lru_queue_type; }
 
-    // The class of the block, fixed when it was written.
+    // Assigned at admission. The block returns to this class when TTL protection ends.
     FileCacheType cache_class() const { return _key.meta.cache_class; }
 
     int64_t tablet_id() const { return _key.meta.tablet_id; }

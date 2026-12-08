@@ -889,7 +889,7 @@ TEST_P(FileCacheLazyRestoreTest, RestoreAllFileBlocksBeforeBackgroundLoad) {
         EXPECT_EQ(block->offset(), expected_offset);
         EXPECT_EQ(block->range().size(), block_size);
         EXPECT_EQ(block->tablet_id(), tablet_id);
-        EXPECT_EQ(block->cache_type(),
+        EXPECT_EQ(block->lru_queue_type(),
                   expected_offset == block_size ? FileCacheType::INDEX : FileCacheType::NORMAL);
         expected_offset += block_size;
     }

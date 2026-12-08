@@ -53,9 +53,7 @@ inline size_t file_cache_type_index(FileCacheType type) {
     return static_cast<size_t>(type);
 }
 
-// A block has a class (INDEX, NORMAL or DISPOSABLE) that is fixed when it is written, and it sits
-// in the TTL queue while its tablet's TTL protects it. TTL is a queue, never a class: a block
-// recorded as TTL by an older version lost its class there, and NORMAL is what it was put back to.
+// Older TTL records do not identify the original queue and fall back to NORMAL.
 inline FileCacheType cache_class_of(FileCacheType type) {
     return type == FileCacheType::TTL ? FileCacheType::NORMAL : type;
 }
@@ -163,10 +161,10 @@ struct KeyMeta {
     // is decided by its tablet's current policy (TabletCachePolicyRegistry); this is only the
     // fallback for a tablet whose policy is not known, and what an older version reads back.
     uint64_t expiration_time;
-    // The queue the block is in right now: its class, or TTL while it is protected.
-    FileCacheType type;
+    // Current in-memory LRU queue.
+    FileCacheType lru_queue_type;
     int64_t tablet_id {0};
-    // The class of the block, see cache_class_of(). Persisted; never TTL.
+    // Persisted block class assigned at admission (NORMAL, INDEX or DISPOSABLE).
     FileCacheType cache_class {FileCacheType::NORMAL};
 };
 

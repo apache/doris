@@ -155,10 +155,10 @@ TEST_F(BlockFileCacheTest, ttl_policy_decides_queue_on_write) {
     // Outside any tablet: no TTL to go by but the stamped one.
     fill(cache, "external", 2, context_of(0, FileCacheType::NORMAL, 0, &stats));
 
-    EXPECT_EQ(block_of(cache, "protected", 0)->cache_type(), FileCacheType::TTL);
-    EXPECT_EQ(block_of(cache, "revoked", 0)->cache_type(), FileCacheType::NORMAL);
-    EXPECT_EQ(block_of(cache, "unknown", 0)->cache_type(), FileCacheType::TTL);
-    EXPECT_EQ(block_of(cache, "external", 0)->cache_type(), FileCacheType::NORMAL);
+    EXPECT_EQ(block_of(cache, "protected", 0)->lru_queue_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "revoked", 0)->lru_queue_type(), FileCacheType::NORMAL);
+    EXPECT_EQ(block_of(cache, "unknown", 0)->lru_queue_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "external", 0)->lru_queue_type(), FileCacheType::NORMAL);
     EXPECT_EQ(queue_size(cache, FileCacheType::TTL), 4 * kBlockSize);
     EXPECT_EQ(queue_size(cache, FileCacheType::NORMAL), 4 * kBlockSize);
 }
@@ -179,9 +179,11 @@ TEST_F(BlockFileCacheTest, ttl_policy_keeps_block_class) {
     registry->upsert(1, {3600, now});
     fill(cache, "index", 2, context_of(1, FileCacheType::INDEX, 0, &stats));
     fill(cache, "disposable", 1, context_of(1, FileCacheType::DISPOSABLE, 0, &stats));
-    EXPECT_EQ(block_of(cache, "index", 0)->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "index", 0)->lru_queue_type(), FileCacheType::TTL);
     EXPECT_EQ(block_of(cache, "index", 0)->cache_class(), FileCacheType::INDEX);
 
+    EXPECT_EQ(block_of(cache, "disposable", 0)->lru_queue_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "disposable", 0)->cache_class(), FileCacheType::DISPOSABLE);
     const auto disposable_hash = BlockFileCache::hash("disposable");
     auto read_context = context_of(1, FileCacheType::NORMAL, 0, &stats);
     cache.get_or_set(disposable_hash, 0, kBlockSize, read_context);
@@ -195,8 +197,8 @@ TEST_F(BlockFileCacheTest, ttl_policy_keeps_block_class) {
     // The TTL is removed: the blocks go back to the queue of their own class.
     registry->upsert(1, {0, now});
     sweep_all(cache, now);
-    EXPECT_EQ(block_of(cache, "index", 0)->cache_type(), FileCacheType::INDEX);
-    EXPECT_EQ(block_of(cache, "disposable", 0)->cache_type(), FileCacheType::DISPOSABLE);
+    EXPECT_EQ(block_of(cache, "index", 0)->lru_queue_type(), FileCacheType::INDEX);
+    EXPECT_EQ(block_of(cache, "disposable", 0)->lru_queue_type(), FileCacheType::DISPOSABLE);
     EXPECT_TRUE(cache.get_hot_blocks_meta(disposable_hash).empty());
     EXPECT_EQ(queue_size(cache, FileCacheType::TTL), 0);
     EXPECT_EQ(queue_size(cache, FileCacheType::INDEX), 2 * kBlockSize);
@@ -315,8 +317,8 @@ TEST_F(BlockFileCacheTest, ttl_policy_eviction_skips_and_relocates_protected_blo
         EXPECT_EQ(cell->file_block->tablet_id(), 2);
     }
     EXPECT_EQ(cache._evict_rotated_in_use_metrics->get_value() - rotated, 1);
-    EXPECT_EQ(pinned_protected->cache_type(), FileCacheType::TTL);
-    EXPECT_EQ(pinned_normal->cache_type(), FileCacheType::NORMAL);
+    EXPECT_EQ(pinned_protected->lru_queue_type(), FileCacheType::TTL);
+    EXPECT_EQ(pinned_normal->lru_queue_type(), FileCacheType::NORMAL);
     EXPECT_EQ(queue_size(cache, FileCacheType::TTL), 3 * kBlockSize);
 }
 
@@ -414,15 +416,15 @@ TEST_F(BlockFileCacheTest, ttl_policy_restart_recomputes_queues) {
     EXPECT_EQ(registry->deadline(2), 0);
 
     auto t1 = block_of(cache, "t1", 0);
-    EXPECT_EQ(t1->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(t1->lru_queue_type(), FileCacheType::TTL);
     EXPECT_EQ(t1->cache_class(), FileCacheType::INDEX);
     EXPECT_EQ(t1->tablet_id(), 1);
-    EXPECT_EQ(block_of(cache, "t2", 0)->cache_type(), FileCacheType::NORMAL);
+    EXPECT_EQ(block_of(cache, "t2", 0)->lru_queue_type(), FileCacheType::NORMAL);
 
     // Tablet 2 gets a TTL again while blocks wait in its class queue.
     registry->upsert(2, {3600, now});
     sweep_all(cache, now);
-    EXPECT_EQ(block_of(cache, "t2", 0)->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "t2", 0)->lru_queue_type(), FileCacheType::TTL);
 }
 
 // The TTL queue is dumped and restored like the other queues. A restored block only gets its
@@ -455,11 +457,11 @@ TEST_F(BlockFileCacheTest, ttl_policy_restored_ttl_queue_follows_policy) {
     BlockFileCache cache(cache_base_path, ttl_policy_test_settings());
     open_cache(cache);
     auto t1 = block_of(cache, "t1", 0);
-    EXPECT_EQ(t1->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(t1->lru_queue_type(), FileCacheType::TTL);
     EXPECT_EQ(t1->cache_class(), FileCacheType::INDEX);
     EXPECT_EQ(t1->tablet_id(), 1);
     auto t2 = block_of(cache, "t2", 0);
-    EXPECT_EQ(t2->cache_type(), FileCacheType::NORMAL);
+    EXPECT_EQ(t2->lru_queue_type(), FileCacheType::NORMAL);
     EXPECT_EQ(t2->tablet_id(), 2);
 }
 
@@ -567,7 +569,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_sweep_repairs_shuffled_queues) {
             for (size_t index = 0; index < 2; ++index) {
                 auto* cell =
                         cache.get_cell(BlockFileCache::hash(key), index * kBlockSize, cache_lock);
-                ASSERT_EQ(cell->file_block->cache_type(), want) << key;
+                ASSERT_EQ(cell->file_block->lru_queue_type(), want) << key;
                 FileCacheType wrong = types[next++ % types.size()];
                 if (wrong == want) {
                     wrong = types[next++ % types.size()];
@@ -581,7 +583,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_sweep_repairs_shuffled_queues) {
     sweep_all(cache, now);
     for (const auto& [key, want] : expected) {
         for (size_t index = 0; index < 2; ++index) {
-            EXPECT_EQ(block_of(cache, key, index)->cache_type(), want) << key << " " << index;
+            EXPECT_EQ(block_of(cache, key, index)->lru_queue_type(), want) << key << " " << index;
         }
     }
     EXPECT_EQ(queue_size(cache, FileCacheType::TTL), 4 * kBlockSize);
@@ -691,9 +693,9 @@ TEST_F(BlockFileCacheTest, ttl_policy_first_start_judges_by_written_deadlines) {
     BlockFileCache cache(cache_base_path, ttl_policy_test_settings());
     open_cache(cache);
     EXPECT_EQ(registry->size(), 0);
-    EXPECT_EQ(block_of(cache, "t1", 0)->cache_type(), FileCacheType::TTL);
-    EXPECT_EQ(block_of(cache, "legacy", 0)->cache_type(), FileCacheType::TTL);
-    EXPECT_EQ(block_of(cache, "t2", 0)->cache_type(), FileCacheType::NORMAL);
+    EXPECT_EQ(block_of(cache, "t1", 0)->lru_queue_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "legacy", 0)->lru_queue_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "t2", 0)->lru_queue_type(), FileCacheType::NORMAL);
     sweep_all(cache, now);
     EXPECT_EQ(cache._ttl_legacy_v2_protected_bytes->get_value(), 2 * kBlockSize);
 
@@ -706,16 +708,16 @@ TEST_F(BlockFileCacheTest, ttl_policy_first_start_judges_by_written_deadlines) {
     EXPECT_EQ(registry->deadline(1), 0);
     EXPECT_EQ(registry->deadline(2), now + 3600);
     sweep_all(cache, now);
-    EXPECT_EQ(block_of(cache, "t1", 0)->cache_type(), FileCacheType::INDEX);
-    EXPECT_EQ(block_of(cache, "t2", 0)->cache_type(), FileCacheType::TTL);
-    EXPECT_EQ(block_of(cache, "legacy", 0)->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "t1", 0)->lru_queue_type(), FileCacheType::INDEX);
+    EXPECT_EQ(block_of(cache, "t2", 0)->lru_queue_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "legacy", 0)->lru_queue_type(), FileCacheType::TTL);
 
     // No policy change tells when the written deadline passes: a pass starts once it has.
     sweep_all(cache, now + 1800 - 1);
-    EXPECT_EQ(block_of(cache, "legacy", 0)->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "legacy", 0)->lru_queue_type(), FileCacheType::TTL);
     sweep_all(cache, now + 1800 + 1);
-    EXPECT_EQ(block_of(cache, "legacy", 0)->cache_type(), FileCacheType::NORMAL);
-    EXPECT_EQ(block_of(cache, "t2", 0)->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "legacy", 0)->lru_queue_type(), FileCacheType::NORMAL);
+    EXPECT_EQ(block_of(cache, "t2", 0)->lru_queue_type(), FileCacheType::TTL);
     EXPECT_EQ(cache._ttl_legacy_v2_protected_bytes->get_value(), 0);
 }
 
@@ -1022,7 +1024,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_keeps_protected_blocks
     }
     EXPECT_TRUE(is_cached(cache, "t1", 0));
     EXPECT_TRUE(is_cached(cache, "t1", 1));
-    EXPECT_EQ(block_of(cache, "t1", 0)->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(block_of(cache, "t1", 0)->lru_queue_type(), FileCacheType::TTL);
     EXPECT_FALSE(is_cached(cache, "t2", 0));
     EXPECT_FALSE(is_cached(cache, "t2", 1));
     EXPECT_EQ(cache._ttl_protected_evicted_bytes->get_value(), 0);
