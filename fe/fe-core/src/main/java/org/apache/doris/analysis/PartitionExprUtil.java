@@ -283,6 +283,12 @@ public class PartitionExprUtil {
                         result.expectedRanges.put(coveringName, lookup.fullRanges.get(coveringName));
                         continue;
                     }
+                } else if (partitionType == PartitionType.LIST) {
+                    String existingName = lookup.listNames.get(typedKey);
+                    if (existingName != null) {
+                        result.expectedListKeys.computeIfAbsent(existingName, key -> new HashSet<>()).add(typedKey);
+                        continue;
+                    }
                 }
                 for (int i = 0; i < curPartitionValues.size(); i++) {
                     if (curPartitionValues.get(i) != null && partitionColumn.get(i).getType().isTimeStampTz()) {
@@ -294,7 +300,7 @@ public class PartitionExprUtil {
             String filterStr = curPartitionValues.stream()
                     .map(s -> (s == null) ? "X" : (s + s.length()))
                     .reduce("", (s1, s2) -> s1 + s2);
-            // TIMESTAMPTZ LIST keys are deduplicated by lookup.listNames below. Distinct composite
+            // TIMESTAMPTZ LIST keys are deduplicated by lookup.listNames above. Distinct composite
             // keys can have the same encoded text, which is only a candidate partition name.
             if ((!hasTimestampTz || partitionType != PartitionType.LIST) && !filterPartitionValues.add(filterStr)) {
                 continue;
@@ -358,17 +364,9 @@ public class PartitionExprUtil {
                     }
                 }
                 if (hasTimestampTz) {
-                    String existingName = lookup.listNames.get(typedKey);
-                    if (existingName == null) {
-                        partitionName = lookup.allocateName(partitionName);
-                        lookup.listNames.put(typedKey, partitionName);
-                    } else {
-                        partitionName = existingName;
-                    }
+                    partitionName = lookup.allocateName(partitionName);
+                    lookup.listNames.put(typedKey, partitionName);
                     result.expectedListKeys.computeIfAbsent(partitionName, key -> new HashSet<>()).add(typedKey);
-                    if (existingName != null) {
-                        continue;
-                    }
                 }
             } else {
                 throw new AnalysisException("now only support range and list partition");
