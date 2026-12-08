@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <vector>
@@ -29,6 +30,7 @@
 #include "storage/index/inverted/query/engine/all_query/all_query.h"
 #include "storage/index/inverted/query/engine/boolean_query/occur.h"
 #include "storage/index/inverted/query/engine/boolean_query/occur_boolean_weight.h"
+#include "storage/index/inverted/query/engine/empty_query.h"
 #include "storage/index/inverted/query/engine/query.h"
 #include "storage/index/inverted/query/engine/scorer.h"
 #include "storage/index/inverted/query/engine/segment_postings.h"
@@ -121,6 +123,57 @@ public:
 private:
     std::vector<uint32_t> _docs;
     float _score_val;
+};
+
+// A clause that lists its rows, recording the candidates it is asked about.
+struct ListedCalls {
+    std::vector<roaring::Roaring> candidates;
+};
+
+class ListedWeight : public Weight {
+public:
+    ListedWeight(std::vector<uint32_t> docs, std::shared_ptr<ListedCalls> calls)
+            : _docs(std::move(docs)), _calls(std::move(calls)) {}
+
+    ScorerPtr scorer(const QueryExecutionContext& /*context*/) override {
+        return std::make_shared<MockScorer>(_docs);
+    }
+    bool lists_rows(const QueryExecutionContext& /*context*/,
+                    const std::string& /*binding_key*/) const override {
+        return true;
+    }
+    index_query::TruthSet listed_rows(const QueryExecutionContext& context,
+                                      const std::string& /*binding_key*/,
+                                      const roaring::Roaring* candidates) override {
+        roaring::Roaring asked;
+        if (candidates != nullptr) {
+            asked = *candidates;
+        } else {
+            asked.addRange(0, context.segment_num_rows);
+        }
+        _calls->candidates.push_back(asked);
+        index_query::TruthSet result;
+        result.true_rows.addMany(_docs.size(), _docs.data());
+        result.true_rows &= asked;
+        return result;
+    }
+
+private:
+    std::vector<uint32_t> _docs;
+    std::shared_ptr<ListedCalls> _calls;
+};
+
+class ListedQuery : public Query {
+public:
+    ListedQuery(std::vector<uint32_t> docs, std::shared_ptr<ListedCalls> calls)
+            : _docs(std::move(docs)), _calls(std::move(calls)) {}
+    WeightPtr weight(bool /*enable_scoring*/) override {
+        return std::make_shared<ListedWeight>(_docs, _calls);
+    }
+
+private:
+    std::vector<uint32_t> _docs;
+    std::shared_ptr<ListedCalls> _calls;
 };
 
 } // anonymous namespace
@@ -1050,6 +1103,227 @@ TEST_F(OccurBooleanQueryTest, ShouldOnlyAllQueryScoring) {
         }
         doc = scorer->advance();
     }
+}
+
+// Unscored, an OR of SHOULD clauses one of which lists its rows lists the rows its scorer would
+// match, among the candidates when it is given some.
+TEST_F(OccurBooleanQueryTest, ShouldOnlyBooleanListsTheRowsOfItsScorer) {
+    _ctx.segment_num_rows = 1000;
+    auto calls = std::make_shared<ListedCalls>();
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        std::vector<std::pair<Occur, QueryPtr>> clauses;
+        for (uint32_t c = 0; c < 4; ++c) {
+            auto docs = generate_random_docs(30 + 40 * c, 1000, seed * 10 + c);
+            if (c == 1) {
+                clauses.emplace_back(Occur::SHOULD,
+                                     std::make_shared<ListedQuery>(std::move(docs), calls));
+            } else {
+                clauses.emplace_back(Occur::SHOULD, std::make_shared<MockQuery>(std::move(docs)));
+            }
+        }
+        OccurBooleanQuery query(std::move(clauses));
+        auto weight = query.weight(false);
+        ASSERT_TRUE(weight->lists_rows(_ctx, ""));
+        const auto expected = collect_docs(weight->scorer(_ctx));
+        roaring::Roaring rows;
+        rows.addMany(expected.size(), expected.data());
+        const auto listed = weight->listed_rows(_ctx, "", nullptr);
+        EXPECT_EQ(listed.true_rows, rows) << seed;
+        EXPECT_TRUE(listed.null_rows.isEmpty());
+        roaring::Roaring candidates;
+        for (uint32_t row = seed; row < 1000; row += 7) {
+            candidates.add(row);
+        }
+        EXPECT_EQ(weight->listed_rows(_ctx, "", &candidates).true_rows, rows & candidates) << seed;
+    }
+}
+
+// A clause that lists its rows reads only the rows the clauses read through their scorers left
+// unmatched, even when it is written first, and none once every candidate matched.
+TEST_F(OccurBooleanQueryTest, LaterShouldClausesReadOnlyTheRowsLeftUnmatched) {
+    _ctx.segment_num_rows = 100;
+    auto calls = std::make_shared<ListedCalls>();
+    std::vector<std::pair<Occur, QueryPtr>> clauses;
+    clauses.emplace_back(Occur::SHOULD,
+                         std::make_shared<ListedQuery>(generate_range_docs(40, 70), calls));
+    clauses.emplace_back(Occur::SHOULD, std::make_shared<MockQuery>(generate_range_docs(10, 50)));
+    OccurBooleanQuery query(std::move(clauses));
+    auto weight = query.weight(false);
+
+    roaring::Roaring candidates;
+    candidates.addRange(0, 80);
+    roaring::Roaring expected;
+    expected.addRange(10, 70);
+    EXPECT_EQ(weight->listed_rows(_ctx, "", &candidates).true_rows, expected);
+    ASSERT_EQ(calls->candidates.size(), 1);
+    roaring::Roaring left = candidates;
+    left.removeRange(10, 50);
+    EXPECT_EQ(calls->candidates[0], left);
+
+    roaring::Roaring covered;
+    covered.addRange(20, 30);
+    EXPECT_EQ(weight->listed_rows(_ctx, "", &covered).true_rows, covered);
+    EXPECT_EQ(calls->candidates.size(), 1);
+}
+
+// A clause matching every row makes the OR match every candidate; an empty one adds none.
+TEST_F(OccurBooleanQueryTest, ShouldOnlyBooleanListsAllAndEmptyClauses) {
+    _ctx.segment_num_rows = 60;
+    std::vector<std::pair<Occur, QueryPtr>> clauses;
+    clauses.emplace_back(Occur::SHOULD, std::make_shared<MockQuery>(std::vector<uint32_t> {}));
+    clauses.emplace_back(Occur::SHOULD,
+                         std::make_shared<ListedQuery>(std::vector<uint32_t> {5},
+                                                       std::make_shared<ListedCalls>()));
+    clauses.emplace_back(Occur::SHOULD, std::make_shared<AllQuery>());
+    OccurBooleanQuery query(std::move(clauses));
+    auto weight = query.weight(false);
+    ASSERT_TRUE(weight->lists_rows(_ctx, ""));
+    const auto expected = collect_docs(weight->scorer(_ctx));
+    EXPECT_EQ(expected.size(), 60);
+    roaring::Roaring all;
+    all.addRange(0, 60);
+    EXPECT_EQ(weight->listed_rows(_ctx, "", nullptr).true_rows, all);
+    const roaring::Roaring some = roaring::Roaring::bitmapOf(3, 1, 5, 59);
+    EXPECT_EQ(weight->listed_rows(_ctx, "", &some).true_rows, some);
+}
+
+// Only an unscored OR of two or more SHOULD clauses that one match satisfies, one of which lists
+// its rows, lists its rows. An OR of clauses read through their scorers keeps its union.
+TEST_F(OccurBooleanQueryTest, OnlyAnUnscoredOrOfShouldClausesListsItsRows) {
+    _ctx.segment_num_rows = 100;
+    const auto make = [](std::vector<Occur> occurs, std::optional<size_t> minimum,
+                         bool listing = true) {
+        std::vector<std::pair<Occur, QueryPtr>> clauses;
+        for (Occur occur : occurs) {
+            const std::vector<uint32_t> docs {1, 2, 3};
+            if (listing && clauses.empty()) {
+                clauses.emplace_back(occur, std::make_shared<ListedQuery>(
+                                                    docs, std::make_shared<ListedCalls>()));
+            } else {
+                clauses.emplace_back(occur, std::make_shared<MockQuery>(docs));
+            }
+        }
+        if (minimum.has_value()) {
+            return std::make_shared<OccurBooleanQuery>(std::move(clauses),
+                                                       std::vector<std::string> {}, *minimum);
+        }
+        return std::make_shared<OccurBooleanQuery>(std::move(clauses));
+    };
+    EXPECT_TRUE(make({Occur::SHOULD, Occur::SHOULD}, std::nullopt)
+                        ->weight(false)
+                        ->lists_rows(_ctx, ""));
+    EXPECT_TRUE(make({Occur::SHOULD, Occur::SHOULD}, 0)->weight(false)->lists_rows(_ctx, ""));
+    EXPECT_FALSE(make({Occur::SHOULD, Occur::SHOULD}, std::nullopt, /*listing=*/false)
+                         ->weight(false)
+                         ->lists_rows(_ctx, ""));
+    EXPECT_FALSE(
+            make({Occur::SHOULD, Occur::SHOULD}, std::nullopt)->weight(true)->lists_rows(_ctx, ""));
+    EXPECT_FALSE(make({Occur::SHOULD, Occur::SHOULD}, 2)->weight(false)->lists_rows(_ctx, ""));
+    EXPECT_FALSE(make({Occur::SHOULD}, std::nullopt)->weight(false)->lists_rows(_ctx, ""));
+    EXPECT_FALSE(
+            make({Occur::MUST, Occur::SHOULD}, std::nullopt)->weight(false)->lists_rows(_ctx, ""));
+    EXPECT_FALSE(make({Occur::SHOULD, Occur::MUST_NOT}, std::nullopt)
+                         ->weight(false)
+                         ->lists_rows(_ctx, ""));
+}
+
+// Unscored, an AND of MUST clauses one of which lists its rows lists the rows its scorer would
+// match: the other clauses first, cheapest first, and the listing clause only on the rows they
+// kept.
+TEST_F(OccurBooleanQueryTest, MustOnlyBooleanListsItsRowsWhenAClauseListsRows) {
+    _ctx.segment_num_rows = 1000;
+    auto calls = std::make_shared<ListedCalls>();
+    const auto wide = generate_random_docs(600, 1000, 1);
+    const auto narrow = generate_random_docs(50, 1000, 2);
+    const auto listed = generate_random_docs(300, 1000, 3);
+    std::vector<std::pair<Occur, QueryPtr>> clauses;
+    clauses.emplace_back(Occur::MUST, std::make_shared<ListedQuery>(listed, calls));
+    clauses.emplace_back(Occur::MUST, std::make_shared<MockQuery>(wide));
+    clauses.emplace_back(Occur::MUST, std::make_shared<MockQuery>(narrow));
+    OccurBooleanQuery query(std::move(clauses));
+    auto weight = query.weight(false);
+    ASSERT_TRUE(weight->lists_rows(_ctx, ""));
+    const auto expected = collect_docs(weight->scorer(_ctx));
+    roaring::Roaring rows;
+    rows.addMany(expected.size(), expected.data());
+    roaring::Roaring kept;
+    const auto both = set_intersection(wide, narrow);
+    kept.addMany(both.size(), both.data());
+
+    calls->candidates.clear();
+    EXPECT_EQ(weight->listed_rows(_ctx, "", nullptr).true_rows, rows);
+    ASSERT_EQ(calls->candidates.size(), 1);
+    EXPECT_EQ(calls->candidates[0], kept);
+
+    roaring::Roaring candidates;
+    for (uint32_t row = 0; row < 1000; row += 3) {
+        candidates.add(row);
+    }
+    calls->candidates.clear();
+    EXPECT_EQ(weight->listed_rows(_ctx, "", &candidates).true_rows, rows & candidates);
+    ASSERT_EQ(calls->candidates.size(), 1);
+    EXPECT_EQ(calls->candidates[0], kept & candidates);
+}
+
+// An AND asked to match a SHOULD clause has none, so it matches no row and keeps its scorer.
+TEST_F(OccurBooleanQueryTest, MustOnlyBooleanWithAMinimumShouldMatchListsNoRows) {
+    _ctx.segment_num_rows = 1000;
+    auto calls = std::make_shared<ListedCalls>();
+    std::vector<std::pair<Occur, QueryPtr>> clauses;
+    clauses.emplace_back(Occur::MUST,
+                         std::make_shared<ListedQuery>(generate_random_docs(300, 1000, 3), calls));
+    clauses.emplace_back(Occur::MUST,
+                         std::make_shared<MockQuery>(generate_random_docs(600, 1000, 1)));
+    OccurBooleanQuery query(std::move(clauses), {}, 1);
+    auto weight = query.weight(false);
+    EXPECT_FALSE(weight->lists_rows(_ctx, ""));
+    EXPECT_TRUE(collect_docs(weight->scorer(_ctx)).empty());
+}
+
+// An empty MUST clause leaves no row, and a clause matching every row constrains none.
+TEST_F(OccurBooleanQueryTest, MustOnlyBooleanListsAllAndEmptyClauses) {
+    _ctx.segment_num_rows = 100;
+    auto calls = std::make_shared<ListedCalls>();
+    const auto listed = generate_range_docs(10, 40);
+    std::vector<std::pair<Occur, QueryPtr>> with_all;
+    with_all.emplace_back(Occur::MUST, std::make_shared<ListedQuery>(listed, calls));
+    with_all.emplace_back(Occur::MUST, std::make_shared<AllQuery>());
+    auto all_weight = OccurBooleanQuery(std::move(with_all)).weight(false);
+    roaring::Roaring rows;
+    rows.addMany(listed.size(), listed.data());
+    EXPECT_EQ(collect_docs(all_weight->scorer(_ctx)), listed);
+    EXPECT_EQ(all_weight->listed_rows(_ctx, "", nullptr).true_rows, rows);
+
+    std::vector<std::pair<Occur, QueryPtr>> with_empty;
+    with_empty.emplace_back(Occur::MUST, std::make_shared<ListedQuery>(listed, calls));
+    with_empty.emplace_back(Occur::MUST, std::make_shared<EmptyQuery>(L"f"));
+    auto empty_weight = OccurBooleanQuery(std::move(with_empty)).weight(false);
+    calls->candidates.clear();
+    EXPECT_TRUE(empty_weight->listed_rows(_ctx, "", nullptr).true_rows.isEmpty());
+    EXPECT_TRUE(calls->candidates.empty());
+}
+
+// An AND whose clauses are all read through their scorers keeps its intersection, and so do
+// Booleans mixing MUST with other clauses.
+TEST_F(OccurBooleanQueryTest, OtherAndsKeepTheirScorer) {
+    _ctx.segment_num_rows = 100;
+    auto calls = std::make_shared<ListedCalls>();
+    const std::vector<uint32_t> docs {1, 2, 3};
+    const auto make = [&](std::vector<std::pair<Occur, bool>> spec) {
+        std::vector<std::pair<Occur, QueryPtr>> clauses;
+        for (const auto& [occur, listing] : spec) {
+            if (listing) {
+                clauses.emplace_back(occur, std::make_shared<ListedQuery>(docs, calls));
+            } else {
+                clauses.emplace_back(occur, std::make_shared<MockQuery>(docs));
+            }
+        }
+        return OccurBooleanQuery(std::move(clauses)).weight(false);
+    };
+    EXPECT_FALSE(make({{Occur::MUST, false}, {Occur::MUST, false}})->lists_rows(_ctx, ""));
+    EXPECT_TRUE(make({{Occur::MUST, false}, {Occur::MUST, true}})->lists_rows(_ctx, ""));
+    EXPECT_FALSE(make({{Occur::MUST, true}, {Occur::SHOULD, true}})->lists_rows(_ctx, ""));
+    EXPECT_FALSE(make({{Occur::MUST, true}, {Occur::MUST_NOT, true}})->lists_rows(_ctx, ""));
 }
 
 } // namespace doris::segment_v2::inverted_index::query_v2
