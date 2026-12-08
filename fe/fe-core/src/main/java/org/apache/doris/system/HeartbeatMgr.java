@@ -243,18 +243,6 @@ public class HeartbeatMgr extends MasterDaemon {
         } // end for all results
 
         Env env = Env.getCurrentEnv();
-        env.getTokenManager().advance(env);
-        persistHeartbeat(env, hbPackage);
-    }
-
-    // Wall-clock milliseconds of the snapshot's first successful log write in this Master term.
-    public OptionalLong getTokenPersistTimeMs(TokenManager.Snapshot snapshot) {
-        PersistedTokens persisted = persistedTokens;
-        return persisted != null && persisted.snapshot() == snapshot
-                ? OptionalLong.of(persisted.timeMs()) : OptionalLong.empty();
-    }
-
-    public void persistHeartbeat(Env env, HbPackage hbPackage) {
         TokenManager.Snapshot snapshot = env.getTokenManager().getSnapshot();
         hbPackage.setTokens(snapshot.getTokens(), snapshot.getActiveToken().getTokenId());
         env.getEditLog().logHeartbeat(hbPackage);
@@ -262,6 +250,14 @@ public class HeartbeatMgr extends MasterDaemon {
         if (persistedTokens == null || persistedTokens.snapshot() != snapshot) {
             persistedTokens = new PersistedTokens(snapshot, System.currentTimeMillis());
         }
+        env.getTokenManager().advance(env);
+    }
+
+    // Wall-clock milliseconds of the snapshot's first successful heartbeat-round log write in this Master term.
+    public OptionalLong getTokenPersistTimeMs(TokenManager.Snapshot snapshot) {
+        PersistedTokens persisted = persistedTokens;
+        return persisted != null && persisted.snapshot() == snapshot
+                ? OptionalLong.of(persisted.timeMs()) : OptionalLong.empty();
     }
 
     private boolean handleHbResponse(HeartbeatResponse response, boolean isReplay) {

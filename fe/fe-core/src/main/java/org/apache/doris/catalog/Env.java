@@ -2029,7 +2029,10 @@ public class Env {
         // heartbeat mgr
         heartbeatMgr.setMaster(clusterId, token, epoch);
         // Persist initial/recovered token state before this Master starts serving requests.
-        heartbeatMgr.persistHeartbeat(this, new HbPackage());
+        TokenManager.Snapshot tokenSnapshot = tokenManager.getSnapshot();
+        HbPackage initialHeartbeat = new HbPackage();
+        initialHeartbeat.setTokens(tokenSnapshot.getTokens(), tokenSnapshot.getActiveToken().getTokenId());
+        editLog.logHeartbeat(initialHeartbeat);
         heartbeatMgr.start();
 
         // alive session of all fes' mgr
