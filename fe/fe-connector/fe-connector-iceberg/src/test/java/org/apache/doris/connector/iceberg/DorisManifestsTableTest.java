@@ -1,0 +1,131 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector.iceberg;
+
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DorisManifestsTable;
+import org.apache.iceberg.FileMetadata;
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.MetadataTableType;
+import org.apache.iceberg.MetadataTableUtils;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.StructLike;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.TableScan;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+class DorisManifestsTableTest {
+    @Test
+    void projectedManifestRowsMatchSdkAcrossContentsAndPinnedSnapshots() throws Exception {
+        try (InMemoryCatalog catalog = new InMemoryCatalog()) {
+            catalog.initialize("fixture", Map.of());
+            catalog.createNamespace(Namespace.of("db"));
+            Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+            PartitionSpec spec = PartitionSpec.builderFor(schema).identity("id").build();
+            Table table = catalog.createTable(TableIdentifier.of("db", "table"), schema, spec,
+                    Map.of("format-version", "2"));
+            table.newFastAppend().appendFile(DataFiles.builder(spec).withPath("memory:///data.parquet")
+                    .withPartitionPath("id=17").withFileSizeInBytes(100).withRecordCount(8).build()).commit();
+            long firstSnapshot = table.currentSnapshot().snapshotId();
+            // V3 writers require DVs; legacy position-delete manifests remain readable after upgrade.
+            table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                    .withPath("memory:///delete.parquet").withPartitionPath("id=17")
+                    .withFileSizeInBytes(50).withRecordCount(2).build()).commit();
+            table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+            Table sdk = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.MANIFESTS);
+            Table streaming = new DorisManifestsTable(table, () -> { });
+            for (long snapshot : List.of(firstSnapshot, table.currentSnapshot().snapshotId())) {
+                Assertions.assertEquals(rows(sdk.newScan().useSnapshot(snapshot)),
+                        rows(streaming.newScan().useSnapshot(snapshot)));
+                Assertions.assertEquals(rows(sdk.newScan().useSnapshot(snapshot)
+                                .select("path", "partition_summaries")),
+                        rows(streaming.newScan().useSnapshot(snapshot)
+                                .select("path", "partition_summaries")));
+                // SDK StructProjection rejects partial list-element structs; preserve that contract.
+                Assertions.assertThrows(IllegalArgumentException.class, () -> rows(sdk.newScan()
+                        .useSnapshot(snapshot).select("path", "partition_summaries.lower_bound")));
+                Assertions.assertThrows(IllegalArgumentException.class, () -> rows(streaming.newScan()
+                        .useSnapshot(snapshot).select("path", "partition_summaries.lower_bound")));
+            }
+            Assertions.assertEquals(2, rows(streaming.newScan()).size());
+            AtomicBoolean cancelled = new AtomicBoolean();
+            Table cancellable = new DorisManifestsTable(table, () -> {
+                if (cancelled.get()) {
+                    throw new CancellationException();
+                }
+            });
+            try (CloseableIterable<FileScanTask> tasks = cancellable.newScan().planFiles();
+                    CloseableIterable<StructLike> records = tasks.iterator().next().asDataTask().rows()) {
+                StructLike row = records.iterator().next();
+                cancelled.set(true);
+                Assertions.assertThrows(CancellationException.class, () -> row.get(1, String.class));
+            }
+        }
+    }
+
+    private static List<Object> rows(TableScan scan) throws Exception {
+        List<Object> result = new ArrayList<>();
+        try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {
+            for (FileScanTask task : tasks) {
+                try (CloseableIterable<StructLike> records = task.asDataTask().rows()) {
+                    for (StructLike row : records) {
+                        result.add(value(row, scan.schema().asStruct()));
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private static Object value(Object source, Type type) {
+        if (source == null) {
+            return null;
+        }
+        if (type.isStructType()) {
+            List<Object> values = new ArrayList<>();
+            List<Types.NestedField> fields = type.asStructType().fields();
+            for (int index = 0; index < fields.size(); index++) {
+                values.add(value(((StructLike) source).get(index, Object.class), fields.get(index).type()));
+            }
+            return values;
+        }
+        if (type.isListType()) {
+            List<Object> values = new ArrayList<>();
+            for (Object element : (List<?>) source) {
+                values.add(value(element, type.asListType().elementType()));
+            }
+            return values;
+        }
+        return source instanceof CharSequence ? source.toString() : source;
+    }
+}

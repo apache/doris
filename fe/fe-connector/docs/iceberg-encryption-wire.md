@@ -53,7 +53,7 @@ within a fresh runtime heartbeat, with no image-persisted proof. Boolean-only
 or downgraded heartbeats revoke authorization. FE, BE and connector plugins
 are deployed together; no caller capability is added to `TFetchSplitBatchRequest`.
 
-Keyed Parquet ranges and shared scan parameters use `FORMAT_PARQUET_PME = 22`.
+Keyed Parquet ranges use `FORMAT_PARQUET_PME = 22`.
 Plaintext ORC data with encrypted deletes uses `FORMAT_ORC_ENCRYPTED_DELETES = 23`;
 a direct encrypted ORC data descriptor is rejected. Avro data with any encrypted
 input uses `FORMAT_AVRO_ENCRYPTED = 24`, including
@@ -64,6 +64,8 @@ coordinates; the AGS1 reader authenticates complete blocks and exposes plaintext
 while the descriptor and disk File Cache retain trusted ciphertext length and bytes.
 Avro does not enable Parquet/ORC physical split refinement. Native
 readers validate both marker and descriptor before I/O or COUNT shortcuts.
+Shared scan parameters retain their first protected marker after publication;
+each range keeps its physical format for mixed Parquet/ORC reader dispatch.
 Plaintext wire values and absent descriptors retain their existing behavior.
 
 The pipeline task builder validates assigned file parameters and ranges before
