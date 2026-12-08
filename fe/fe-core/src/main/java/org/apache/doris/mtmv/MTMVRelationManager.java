@@ -96,12 +96,20 @@ public class MTMVRelationManager implements MTMVHookService {
 
     /** Only discard local rewrite plans; replay must not refresh an MV or load external metadata. */
     public void invalidateRewriteCaches(String catalog, String db, String table) {
+        invalidateRewriteCaches(catalog, db, table, true);
+    }
+
+    /**
+     * Discard local rewrite plans affected by a table or view change. Callers that just rebuilt
+     * an MTMV's own rewrite plans pass {@code includeSelf = false} so only dependent MVs are evicted.
+     */
+    public void invalidateRewriteCaches(String catalog, String db, String table, boolean includeSelf) {
         Set<BaseTableInfo> affected = Sets.newHashSet();
         if (table != null) {
             BaseTableInfo base = new BaseTableInfo(new TableNameInfo(catalog, db, table));
             affected.addAll(getMtmvsByBaseTable(base));
             affected.addAll(getMtmvsByBaseView(base));
-            if (InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalog)) {
+            if (includeSelf && InternalCatalog.INTERNAL_CATALOG_NAME.equals(catalog)) {
                 affected.add(base);
             }
         } else {

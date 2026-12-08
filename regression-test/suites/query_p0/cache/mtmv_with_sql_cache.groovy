@@ -864,7 +864,11 @@ suite("mtmv_with_sql_cache") {
                             sql "alter table ${tb_name1} add partition p6 values[('6'),('7'))"
                             sleep(10 * 1000)
                             assertHasCache "select * from ${mv_name1}"
-                            assertNoCache mtmv_sql1
+                            if (isCloudMode()) {
+                                assertNoCache mtmv_sql1
+                            } else {
+                                assertHasCache mtmv_sql1
+                            }
                             assertHasCache "select * from ${nested_mv_name1}"
                             assertHasCache nested_mtmv_sql1
 

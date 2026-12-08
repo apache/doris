@@ -2040,6 +2040,10 @@ public class InternalCatalog implements CatalogIf<Database> {
             PartitionInfo partitionInfo = olapTable.getPartitionInfo();
             if (info.isTempPartition()) {
                 olapTable.addTempPartition(partition);
+            } else if (Config.isCloudMode()) {
+                // Cloud version sync can install a newer table version before OP_ADD_PARTITION replays,
+                // so cloud replay must bump sqlCacheTopologyVersion to reject stale SQL cache entries.
+                olapTable.addPartition(partition);
             } else {
                 olapTable.addEmptyPartition(partition);
             }
@@ -2150,8 +2154,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                 olapTable.updateVisibleVersionAndTime(version, versionTime);
             }
         }
-        if (partition != null && !isTempPartition) {
-            Env.getCurrentEnv().onTableChanged(olapTable);
+        if (partition != null) {
+            Env.getCurrentEnv().onTableChanged(olapTable,
+                    isTempPartition ? Env.SQL_ONLY_CACHES : Env.ALL_DERIVED_CACHES);
         }
 
         // Here, we only wait for the EventProcessor to finish processing the event,
@@ -2186,15 +2191,16 @@ public class InternalCatalog implements CatalogIf<Database> {
         try {
             Partition partition = null;
             if (info.isTempPartition()) {
-                olapTable.dropTempPartition(info.getPartitionName(), true);
+                partition = olapTable.dropTempPartition(info.getPartitionName(), true);
             } else {
                 partition = olapTable.dropPartition(info.getDbId(), info.getPartitionName(), info.isForceDrop());
                 if (!info.isForceDrop() && partition != null && info.getRecycleTime() != 0) {
                     Env.getCurrentRecycleBin().setRecycleTimeByIdForReplay(partition.getId(), info.getRecycleTime());
                 }
             }
-            if (partition != null && !info.isTempPartition()) {
-                Env.getCurrentEnv().onTableChanged(olapTable);
+            if (partition != null) {
+                Env.getCurrentEnv().onTableChanged(olapTable,
+                        info.isTempPartition() ? Env.SQL_ONLY_CACHES : Env.ALL_DERIVED_CACHES);
             }
             olapTable.updateVisibleVersionAndTime(info.getVersion(), info.getVersionTime());
             // Replay set new partition loaded flag to true for auto analyze.

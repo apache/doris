@@ -26,6 +26,7 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.ThreadPoolManager;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -41,6 +42,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.checkerframework.checker.nullness.qual.NonNull;
 
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -466,6 +468,16 @@ public class SimpleAggCacheMgr {
         return new AutoCloseConnectContext(connectContext);
     }
 
+    @VisibleForTesting
+    public static boolean boundExpectedTable(ConnectContext connectContext, long expectedTableId) {
+        StatementContext statementContext = connectContext.getStatementContext();
+        if (statementContext == null) {
+            return false;
+        }
+        Collection<TableIf> boundTables = statementContext.getTables().values();
+        return boundTables.size() == 1 && boundTables.iterator().next().getId() == expectedTableId;
+    }
+
     /**
      * Async cache loader that issues internal SQL queries to compute exact min/max.
      */
@@ -519,6 +531,9 @@ public class SimpleAggCacheMgr {
             try (AutoCloseConnectContext r = buildConnectContext()) {
                 StmtExecutor stmtExecutor = new StmtExecutor(r.connectContext, sql);
                 rows = stmtExecutor.executeInternalQuery();
+                if (!boundExpectedTable(r.connectContext, olapTable.getId())) {
+                    return Optional.empty();
+                }
             }
             if (rows == null || rows.isEmpty()) {
                 return Optional.empty();
@@ -582,6 +597,9 @@ public class SimpleAggCacheMgr {
             try (AutoCloseConnectContext r = buildConnectContext()) {
                 StmtExecutor stmtExecutor = new StmtExecutor(r.connectContext, sql);
                 rows = stmtExecutor.executeInternalQuery();
+                if (!boundExpectedTable(r.connectContext, olapTable.getId())) {
+                    return Optional.empty();
+                }
             }
             if (rows == null || rows.isEmpty()) {
                 return Optional.empty();

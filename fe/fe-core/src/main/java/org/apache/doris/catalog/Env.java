@@ -7875,6 +7875,17 @@ public class Env {
     public static final Set<DerivedCache> SQL_ONLY_CACHES =
             Collections.unmodifiableSet(EnumSet.of(DerivedCache.SQL));
 
+    /** Invalidate SQL caches and dependent MTMV rewrite plans while preserving a refreshed MTMV's own plans. */
+    public void onMtmvTaskResultAdded(MTMV mtmv) {
+        onTableChanged(mtmv, SQL_ONLY_CACHES);
+        DatabaseIf<?> db = mtmv.getDatabase();
+        if (db != null && db.getCatalog() != null) {
+            invalidateCache("MTMV rewrite", () -> getMtmvService().getRelationManager()
+                    .invalidateRewriteCaches(db.getCatalog().getName(), db.getFullName(),
+                            mtmv.getName(), false));
+        }
+    }
+
     /** Invalidate derived query caches after applying an existing table metadata journal. */
     public void onTableChanged(TableIf table) {
         onTableChanged(table, ALL_DERIVED_CACHES);

@@ -458,7 +458,8 @@ public class EditLog {
                     AddPartitionRecord addPartitionRecord = new AddPartitionRecord(logId, info);
                     env.replayAddPartition(info);
                     if (!info.isTempPartition()) {
-                        env.onTableChanged(info.getDbId(), info.getTableId(), Env.PARTITION_TOPOLOGY_CACHES);
+                        env.onTableChanged(info.getDbId(), info.getTableId(),
+                                Config.isCloudMode() ? Env.ALL_DERIVED_CACHES : Env.PARTITION_TOPOLOGY_CACHES);
                     }
                     env.getBinlogManager().addAddPartitionRecord(addPartitionRecord);
                     break;

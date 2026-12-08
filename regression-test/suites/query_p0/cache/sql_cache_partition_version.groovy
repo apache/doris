@@ -90,9 +90,14 @@ suite("sql_cache_partition_version") {
             assertCached(selfJoin)
             assertCached(history)
 
-            // Partition topology changes invalidate even if all scanned versions stay the same.
+            // Adding an empty partition preserves SQL cache in native mode until data changes;
+            // in cloud mode MetaService advances table version on partition creation.
             sql "alter table sql_cache_partition_version add partition p4 values [('2026-10-30'), ('2026-10-31'))"
-            assertNotCached(history)
+            if (isCloudMode()) {
+                assertNotCached(history)
+            } else {
+                assertCached(history)
+            }
             order_qt_add_partition history
             assertCached(history)
             sql "truncate table sql_cache_partition_version partition(p1)"

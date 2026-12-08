@@ -900,7 +900,9 @@ public class Alter {
                 db.registerTable(view);
                 AlterViewInfo alterViewInfo = new AlterViewInfo(db.getId(), view.getId(),
                         inlineViewDef, newFullSchema, variables, comment);
-                Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
+                if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                    Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
+                }
                 Env.getCurrentEnv().getEditLog().logModifyViewDef(alterViewInfo);
                 if (!Strings.isNullOrEmpty(inlineViewDef)) {
                     Env.getCurrentEnv().onTableChanged(view, Env.QUERY_AND_MTMV_CACHES);
@@ -942,7 +944,9 @@ public class Alter {
 
             db.unregisterTable(viewName);
             db.registerTable(view);
-            Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
+            if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
+            }
             LOG.info("replay modify view[{}] definition to {}", viewName, inlineViewDef);
         } finally {
             view.writeUnlock();
@@ -1396,7 +1400,7 @@ public class Alter {
                     if (isReplay) {
                         mtmv.compatible(Env.getCurrentEnv().getCatalogMgr());
                     } else {
-                        Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
+                        Env.getCurrentEnv().onMtmvTaskResultAdded(mtmv);
                     }
                     return;
                 case ALTER_IVM_INFO:
