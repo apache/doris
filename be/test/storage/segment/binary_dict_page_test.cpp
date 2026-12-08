@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <iostream>
@@ -626,7 +627,8 @@ TEST_F(BinaryDictPageTest, MixedDictionaryIdWidths) {
     ASSERT_TRUE(dict_decoder->get_dict_word_info(dict_words.data()).ok());
 
     MutableColumnPtr codes = ColumnDictI32::create();
-    codes->reserve(values.size());
+    codes->reserve(values.size() + 1);
+    codes->insert_default();
     first_row = 0;
     for (size_t i = 0; i < pages.size(); ++i) {
         Slice page = pages[i].slice();
@@ -636,9 +638,14 @@ TEST_F(BinaryDictPageTest, MixedDictionaryIdWidths) {
         BinaryDictPageDecoder decoder(page, {});
         ASSERT_TRUE(decoder.init().ok());
         decoder.set_dict_decoder(dict_words.size(), dict_words.data());
-        size_t count = page_counts[i];
-        ASSERT_TRUE(decoder.next_batch(&count, codes).ok());
-        ASSERT_EQ(count, page_counts[i]);
+        const size_t count = page_counts[i];
+        for (size_t read = 0; read < count;) {
+            const size_t expected_batch = std::min(size_t {127}, count - read);
+            size_t batch = expected_batch;
+            ASSERT_TRUE(decoder.next_batch(&batch, codes).ok());
+            ASSERT_EQ(batch, expected_batch);
+            read += batch;
+        }
 
         const auto last_row = static_cast<rowid_t>(first_row + count - 1);
         const auto expected = values[last_row].to_string();
@@ -670,9 +677,10 @@ TEST_F(BinaryDictPageTest, MixedDictionaryIdWidths) {
     }
 
     const auto& actual = assert_cast<const ColumnDictI32&>(*codes).get_data();
-    ASSERT_EQ(actual.size(), values.size());
-    for (size_t i = 0; i < actual.size(); ++i) {
-        ASSERT_EQ(actual[i], static_cast<int32_t>(i));
+    ASSERT_EQ(actual.size(), values.size() + 1);
+    EXPECT_EQ(actual[0], -1);
+    for (size_t i = 0; i < values.size(); ++i) {
+        ASSERT_EQ(actual[i + 1], static_cast<int32_t>(i));
     }
 }
 

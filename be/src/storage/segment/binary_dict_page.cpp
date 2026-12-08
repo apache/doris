@@ -28,7 +28,9 @@
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/column/column_dictionary.h"
 #include "core/column/column_string.h"
 #include "storage/segment/binary_plain_page_v2.h"
 #include "storage/segment/binary_plain_page_v3.h"
@@ -41,6 +43,32 @@ namespace doris {
 struct StringRef;
 
 namespace segment_v2 {
+namespace {
+
+Status append_narrow_dictionary_codes(ColumnDictI32& column, const uint8_t* ids, size_t id_size,
+                                      size_t count, const StringRef* dict, uint32_t dict_size) {
+    if (column.dict_size() == 0) {
+        column.insert_many_dict_data(dict, dict_size);
+    }
+
+    auto& codes = column.get_data();
+    const size_t previous_size = codes.size();
+    RETURN_IF_CATCH_EXCEPTION({ codes.resize(previous_size + count); });
+    auto* output = codes.data() + previous_size;
+
+    // Widen directly into the final column, with one width check for the batch.
+    if (id_size == sizeof(uint8_t)) {
+        std::copy_n(ids, count, output);
+    } else {
+        DCHECK_EQ(id_size, sizeof(uint16_t));
+        for (size_t i = 0; i < count; ++i) {
+            output[i] = decode_fixed16_le(ids + i * sizeof(uint16_t));
+        }
+    }
+    return Status::OK();
+}
+
+} // namespace
 
 BinaryDictPageBuilder::BinaryDictPageBuilder(const PageBuilderOptions& options)
         : _options(options),
@@ -325,6 +353,13 @@ Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
         const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
         dst->insert_many_dict_data(data_array, _bit_shuffle_ptr->_cur_index, _dict_word_info,
                                    max_fetch, _num_dict_items);
+    } else if (dst->is_column_dictionary()) {
+        auto& column = assert_cast<ColumnDictI32&>(*dst);
+        const auto id_size = _bit_shuffle_ptr->_size_of_element;
+        const auto* data = reinterpret_cast<const uint8_t*>(_bit_shuffle_ptr->get_data(0));
+        const auto* ids = data + _bit_shuffle_ptr->_cur_index * id_size;
+        RETURN_IF_ERROR(append_narrow_dictionary_codes(column, ids, id_size, max_fetch,
+                                                       _dict_word_info, _num_dict_items));
     } else {
         RETURN_IF_CATCH_EXCEPTION({ _buffer.resize(max_fetch); });
         size_t start_index = _bit_shuffle_ptr->_cur_index;
