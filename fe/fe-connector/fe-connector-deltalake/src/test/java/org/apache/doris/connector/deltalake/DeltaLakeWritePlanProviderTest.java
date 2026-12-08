@@ -65,6 +65,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 class DeltaLakeWritePlanProviderTest {
     private static final Map<String, Object> LEGACY = Map.of("minReaderVersion", 1, "minWriterVersion", 2);
@@ -154,23 +155,30 @@ class DeltaLakeWritePlanProviderTest {
     void creationIdentityNormalizesLocationsAndIncludesEveryTargetCoordinate() {
         var writes = connector.getWritePlanProvider();
         var reference = new DeltaLakeTableReference("s3a://bucket/a//b/../table/", "registration", false);
-        var receipt = new DeltaLakeCreatedTable("db", "t", reference, "uuid", "fingerprint");
+        var receipt = new DeltaLakeCreatedTable("db", "t", reference, "uuid", "fingerprint", UUID.randomUUID());
         String identity = writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), receipt);
         var canonical = new DeltaLakeCreatedTable("db", "t",
-                new DeltaLakeTableReference("s3://bucket/a/table", "registration", false), "uuid", "fingerprint");
+                new DeltaLakeTableReference("s3://bucket/a/table", "registration", false), "uuid", "fingerprint", UUID.randomUUID());
         Assertions.assertEquals(identity, writes.getWriteMetadataIdentity(null, canonical));
         Assertions.assertTrue(identity.startsWith("uuid:0:fingerprint:"));
+        var differentOwner = new DeltaLakeCreatedTable("db", "t", reference, "uuid", "fingerprint", UUID.randomUUID());
+        Assertions.assertNotEquals(receipt.ownerToken(), differentOwner.ownerToken());
+        Assertions.assertEquals(identity,
+                writes.getWriteMetadataIdentity(TestingConnectorSession.receiptSession(), differentOwner));
+        var missingOwner = Assertions.assertThrows(NullPointerException.class,
+                () -> new DeltaLakeCreatedTable("db", "t", reference, "uuid", "fingerprint", null));
+        Assertions.assertEquals("ownerToken", missingOwner.getMessage());
         for (var changed : List.of(
-                new DeltaLakeCreatedTable("db", "t", reference, "replacement", "fingerprint"),
-                new DeltaLakeCreatedTable("db", "t", reference, "uuid", "changed-fingerprint"),
+                new DeltaLakeCreatedTable("db", "t", reference, "replacement", "fingerprint", UUID.randomUUID()),
+                new DeltaLakeCreatedTable("db", "t", reference, "uuid", "changed-fingerprint", UUID.randomUUID()),
                 new DeltaLakeCreatedTable("db", "t",
                         new DeltaLakeTableReference("s3://bucket/elsewhere", "registration", false),
-                        "uuid", "fingerprint"),
+                        "uuid", "fingerprint", UUID.randomUUID()),
                 new DeltaLakeCreatedTable("db", "t",
                         new DeltaLakeTableReference(reference.path, "replacement-registration", false),
-                        "uuid", "fingerprint"),
+                        "uuid", "fingerprint", UUID.randomUUID()),
                 new DeltaLakeCreatedTable("db", "t",
-                        new DeltaLakeTableReference(reference.path, "registration", true), "uuid", "fingerprint"))) {
+                        new DeltaLakeTableReference(reference.path, "registration", true), "uuid", "fingerprint", UUID.randomUUID()))) {
             Assertions.assertNotEquals(identity, writes.getWriteMetadataIdentity(null, changed));
         }
     }

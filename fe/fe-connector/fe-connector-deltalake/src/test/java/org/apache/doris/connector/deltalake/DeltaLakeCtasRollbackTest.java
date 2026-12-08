@@ -36,11 +36,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
@@ -151,6 +156,82 @@ class DeltaLakeCtasRollbackTest {
         Assertions.assertInstanceOf(DeltaLakeCreatedTable.class, original);
         rollback(original);
         Assertions.assertFalse(Files.exists(table));
+    }
+
+    static DorisConnectorException assertRejectedRollback(Executable rollback, Path v0) throws Exception {
+        byte[] original = Files.readAllBytes(v0);
+        Throwable failure = null;
+        try {
+            rollback.execute();
+        } catch (Throwable caught) {
+            failure = caught;
+        }
+        Throwable observed = failure;
+        Assertions.assertAll(
+                () -> Assertions.assertInstanceOf(DorisConnectorException.class, observed),
+                () -> Assertions.assertArrayEquals(original, Files.readAllBytes(v0), "Rollback changed pristine v0"));
+        var rejected = (DorisConnectorException) observed;
+        Assertions.assertTrue(rejected.getMessage().contains("skipped"), rejected::getMessage);
+        Assertions.assertTrue(rejected.getMessage().contains("identity"), rejected::getMessage);
+        return rejected;
+    }
+
+    @Test
+    void serializedReceiptRetainsItsOwnerWithoutRetainingResources() throws Exception {
+        var original = (DeltaLakeCreatedTable) create("original");
+        byte[] bytes;
+        try (var buffer = new ByteArrayOutputStream(); var output = new ObjectOutputStream(buffer)) {
+            output.writeObject(original);
+            bytes = buffer.toByteArray();
+        }
+        DeltaLakeCreatedTable restored;
+        try (var input = new ObjectInputStream(new ByteArrayInputStream(bytes))) {
+            restored = (DeltaLakeCreatedTable) input.readObject();
+        }
+        Assertions.assertNotSame(original.ownerToken(), restored.ownerToken());
+        Assertions.assertEquals(original.ownerToken(), restored.ownerToken());
+        rollback(restored);
+        Assertions.assertFalse(Files.exists(table));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void replacementFilesystemResolverCannotRollBackAnEarlierCreation(boolean sameWarehouse) throws Exception {
+        var receipt = create("original");
+        Path replacementWarehouse = sameWarehouse ? warehouse : Files.createDirectory(warehouse.resolve("second"));
+        try (var replacement = new DeltaLakeConnectorProvider().create(
+                Map.of("warehouse", replacementWarehouse.toString()), new RecordingConnectorContext());
+                var metadata = replacement.getMetadata(null)) {
+            var failure = assertRejectedRollback(() -> metadata.dropTable(null, receipt),
+                    table.resolve("_delta_log/00000000000000000000.json"));
+            Assertions.assertTrue(failure.getMessage().contains("does not belong"));
+            Assertions.assertTrue(Files.isDirectory(table));
+        }
+    }
+
+    @Test
+    void defaultResolverCannotAssumeOwnershipOfAFilesystemCreation() throws Exception {
+        var receipt = (DeltaLakeCreation) create("original");
+        var resolver = new DeltaLakeTableResolver() {
+            @Override
+            public List<String> listDatabases() {
+                throw new AssertionError("Rollback must not resolve names");
+            }
+
+            @Override
+            public List<String> listTables(String database) {
+                throw new AssertionError("Rollback must not resolve names");
+            }
+
+            @Override
+            public Optional<DeltaLakeTableReference> tableLocation(String database, String name) {
+                throw new AssertionError("Rollback must not resolve names");
+            }
+        };
+        try (var fileIO = new DeltaLakeFileIO(new Configuration(), new RecordingConnectorContext())) {
+            assertRejectedRollback(() -> resolver.rollbackCreate(DeltaLakeEngine.create(fileIO), receipt),
+                    table.resolve("_delta_log/00000000000000000000.json"));
+        }
     }
 
     @ParameterizedTest

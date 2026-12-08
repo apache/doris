@@ -35,9 +35,11 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 
 /** Filesystem catalogs expose exactly warehouse/database/table/_delta_log. */
 final class DeltaLakeFileSystemTableResolver implements DeltaLakeTableResolver {
+    private final UUID ownerToken = UUID.randomUUID();
     private final Path warehouse;
     private final DeltaLakeFileIO fileIO;
 
@@ -133,7 +135,7 @@ final class DeltaLakeFileSystemTableResolver implements DeltaLakeTableResolver {
             String path = fileIO.resolvePath(table.toString());
             var result = DeltaLakeDdl.createTable(create, path, request);
             return Optional.of(new DeltaLakeCreatedTable(request.getDbName(), request.getTableName(),
-                    DeltaLakeTableReference.filesystem(path), result.id(), result.writeFingerprint()));
+                    DeltaLakeTableReference.filesystem(path), result.id(), result.writeFingerprint(), ownerToken));
         } catch (TableAlreadyExistsException e) {
             if (!request.isIfNotExists()) {
                 throw new DorisConnectorException("Delta Lake table already exists: " + table, e);
@@ -143,6 +145,17 @@ final class DeltaLakeFileSystemTableResolver implements DeltaLakeTableResolver {
             create.rollback(e);
             throw e;
         }
+    }
+
+    @Override
+    public void rollbackCreate(Engine engine, DeltaLakeCreation receipt) throws IOException {
+        if (receipt instanceof DeltaLakeCreatedTable created && ownerToken.equals(created.ownerToken())) {
+            created.rollback(engine);
+            return;
+        }
+        throw new DorisConnectorException("The creation receipt for failed CTAS " + receipt.database() + "."
+                + receipt.table() + " does not belong to the current filesystem catalog instance; automatic cleanup"
+                + " was skipped. Inspect the current table identity and storage before manual cleanup.");
     }
 
     @Override

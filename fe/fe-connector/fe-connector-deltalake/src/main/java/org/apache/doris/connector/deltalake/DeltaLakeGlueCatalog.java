@@ -230,7 +230,7 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
     }
 
     @Override
-    public Optional<DeltaLakeCreatedTable> createTable(Engine engine, ConnectorCreateTableRequest request)
+    public Optional<DeltaLakeCreation> createTable(Engine engine, ConnectorCreateTableRequest request)
             throws IOException {
         String db = request.getDbName();
         String table = request.getTableName();
@@ -256,7 +256,7 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
         var builder = TableManager.buildCreateTableTransaction(path, spec.schema(), DeltaKernelCompat.ENGINE_INFO);
         var result = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), spec.properties(),
                 request.getComment(), DeltaLakeCatalogType.GLUE);
-        DeltaLakeCreatedTable creation = new DeltaLakeCreatedTable(db, table,
+        Creation creation = new Creation(db, table,
                 DeltaLakeTableReference.filesystem(path), result.id(), result.writeFingerprint());
         Snapshot snapshot = TableManager.loadSnapshot(path).atVersion(0).build(engine);
         var input = DeltaLakeGlueTableMetadata.create(table, path, request.getComment(), parameters, snapshot);
@@ -268,6 +268,10 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
                     failure);
         }
         return Optional.of(creation);
+    }
+
+    private record Creation(String database, String table, DeltaLakeTableReference reference,
+            String id, String writeFingerprint) implements DeltaLakeCreation {
     }
 
     @Override

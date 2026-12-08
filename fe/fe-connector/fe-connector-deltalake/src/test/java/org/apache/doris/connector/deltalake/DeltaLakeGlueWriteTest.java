@@ -458,11 +458,51 @@ class DeltaLakeGlueWriteTest {
     }
 
     @Test
+    void filesystemResolverCannotRollBackAGlueCreation() throws Exception {
+        try (var glue = connect(); var original = glue.getMetadata(null)) {
+            original.createTable(null, DeltaLakeDdlTest.table("t").build());
+            var receipt = original.getTableHandleForDdl(null, "db", "t").orElseThrow();
+            JsonNode registration = tables.get("t").deepCopy();
+            int requestsBefore = calls.size();
+            try (var filesystem = new DeltaLakeConnectorProvider().create(Map.of("warehouse", warehouse.toString()),
+                    new RecordingConnectorContext()); var replacement = filesystem.getMetadata(null)) {
+                Assertions.assertAll(
+                        () -> DeltaLakeCtasRollbackTest.assertRejectedRollback(
+                                () -> replacement.dropTable(null, receipt), warehouse.resolve("db/t").resolve(V0)),
+                        () -> Assertions.assertEquals(registration, tables.get("t"), "Glue registration changed"),
+                        () -> Assertions.assertEquals(requestsBefore, calls.size()));
+            }
+        }
+    }
+
+    @Test
+    void glueRetainsAForeignFilesystemCreationWithoutCatalogRequests() throws Exception {
+        Path filesystemRoot = Files.createDirectories(warehouse.resolve("filesystem/db")).getParent();
+        try (var glue = connect(); var target = glue.getMetadata(null);
+                var filesystem = new DeltaLakeConnectorProvider().create(
+                        Map.of("warehouse", filesystemRoot.toString()), new RecordingConnectorContext());
+                var original = filesystem.getMetadata(null)) {
+            target.createTable(null, DeltaLakeDdlTest.table("t").build());
+            original.createTable(null, DeltaLakeDdlTest.table("t").build());
+            var receipt = original.getTableHandleForDdl(null, "db", "t").orElseThrow();
+            JsonNode registration = tables.get("t").deepCopy();
+            byte[] glueV0 = Files.readAllBytes(warehouse.resolve("db/t").resolve(V0));
+            int requestsBefore = calls.size();
+            DeltaLakeCtasRollbackTest.assertRejectedRollback(() -> target.dropTable(null, receipt),
+                    filesystemRoot.resolve("db/t").resolve(V0));
+            Assertions.assertEquals(requestsBefore, calls.size());
+            Assertions.assertEquals(registration, tables.get("t"));
+            Assertions.assertArrayEquals(glueV0, Files.readAllBytes(warehouse.resolve("db/t").resolve(V0)));
+        }
+    }
+
+    @Test
     void retainsCtasRegistrationAndRejectsCatalogManagedWrites() throws Exception {
         try (var connector = connect(); var metadata = connector.getMetadata(null)) {
             metadata.createTable(null, DeltaLakeDdlTest.table("pristine").build());
             var receipt = metadata.getTableHandleForDdl(null, "db", "pristine").orElseThrow();
             Assertions.assertInstanceOf(DeltaLakeCreation.class, receipt);
+            Assertions.assertFalse(receipt instanceof DeltaLakeCreatedTable);
             Assertions.assertThrows(DorisConnectorException.class, () -> metadata.dropTable(null, receipt));
             Assertions.assertTrue(tables.containsKey("pristine"));
             Assertions.assertTrue(Files.isRegularFile(warehouse.resolve("db/pristine").resolve(V0)));

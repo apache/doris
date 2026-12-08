@@ -41,19 +41,24 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 
 /** Receipt for the v0 written by this CREATE; independent of the nested INSERT statement's scope. */
 record DeltaLakeCreatedTable(String database, String table, DeltaLakeTableReference reference,
-        String id, String writeFingerprint) implements DeltaLakeCreation {
+        String id, String writeFingerprint, UUID ownerToken) implements DeltaLakeCreation {
     private static final Logger LOG = LogManager.getLogger(DeltaLakeCreatedTable.class);
     private static final String ZERO = "00000000000000000000";
     private static final String JSON = ZERO + ".json";
     private static final Set<String> V0_METADATA = Set.of(JSON, ZERO + ".crc", "." + JSON + ".crc",
             "." + ZERO + ".crc.crc");
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    DeltaLakeCreatedTable {
+        Objects.requireNonNull(ownerToken, "ownerToken");
+    }
 
     String path() {
         return reference.path;

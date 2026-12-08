@@ -57,7 +57,9 @@ interface DeltaLakeTableResolver extends Closeable {
     }
 
     default void rollbackCreate(Engine engine, DeltaLakeCreation receipt) throws IOException {
-        ((DeltaLakeCreatedTable) receipt).rollback(engine);
+        throw new DorisConnectorException("Automatic cleanup of failed CTAS " + receipt.database() + "."
+                + receipt.table() + " was skipped because this catalog cannot verify creation ownership."
+                + " Inspect the current table identity and storage before manual cleanup.");
     }
 
     default String writableTablePath(DeltaLakeTableHandle handle) throws IOException {

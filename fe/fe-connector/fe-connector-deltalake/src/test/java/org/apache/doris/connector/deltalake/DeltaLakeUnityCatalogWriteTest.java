@@ -318,6 +318,55 @@ class DeltaLakeUnityCatalogWriteTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void filesystemResolverClearlyRejectsUnityCatalogCreations(boolean catalogManaged) throws Exception {
+        try (var fileIO = new DeltaLakeCtasRollbackTest.GuardedFileIO(); var uc = resolver()) {
+            var engine = DeltaLakeEngine.create(fileIO);
+            var request = DeltaLakeDdlTest.table("t");
+            if (!catalogManaged) {
+                request.properties(Map.of("location", location));
+            }
+            var receipt = uc.createTable(engine, request.build()).orElseThrow();
+            var replacement = new DeltaLakeFileSystemTableResolver(warehouse.toString(), fileIO);
+            int requestsBefore = requests.size();
+            int storageBefore = fileIO.calls;
+            fileIO.armed = true;
+            Assertions.assertAll(
+                    () -> DeltaLakeCtasRollbackTest.assertRejectedRollback(
+                            () -> replacement.rollbackCreate(engine, receipt), logFile(0)),
+                    () -> Assertions.assertEquals(requestsBefore, requests.size()),
+                    () -> Assertions.assertEquals(storageBefore, fileIO.calls),
+                    () -> Assertions.assertTrue(registered.get()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unityCatalogRetainsAForeignFilesystemCreationWithoutIo(boolean catalogManaged) throws Exception {
+        try (var fileIO = new DeltaLakeCtasRollbackTest.GuardedFileIO(); var uc = resolver()) {
+            var engine = DeltaLakeEngine.create(fileIO);
+            var request = DeltaLakeDdlTest.table("t");
+            if (!catalogManaged) {
+                request.properties(Map.of("location", location));
+            }
+            uc.createTable(engine, request.build());
+            Path filesystemRoot = Files.createDirectories(warehouse.resolve("filesystem/db")).getParent();
+            var original = new DeltaLakeFileSystemTableResolver(filesystemRoot.toString(), fileIO);
+            var receipt = original.createTable(engine, DeltaLakeDdlTest.table("t").build()).orElseThrow();
+            byte[] ucV0 = Files.readAllBytes(logFile(0));
+            int requestsBefore = requests.size();
+            int storageBefore = fileIO.calls;
+            fileIO.armed = true;
+            DeltaLakeCtasRollbackTest.assertRejectedRollback(() -> uc.rollbackCreate(engine, receipt),
+                    filesystemRoot.resolve("db/t/_delta_log/00000000000000000000.json"));
+            Assertions.assertEquals(requestsBefore, requests.size());
+            Assertions.assertEquals(storageBefore, fileIO.calls);
+            Assertions.assertTrue(registered.get());
+            Assertions.assertArrayEquals(ucV0, Files.readAllBytes(logFile(0)));
+        }
+    }
+
     @Test
     void creationIdentityRejectsAReplacementRegistrationAtTheSameDeltaLocation() throws Exception {
         try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());

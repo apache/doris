@@ -451,6 +451,24 @@ class DeltaLakeConnectorTest {
     }
 
     @Test
+    void creationReceiptsRemainDistinctFromReadHandlesAndCloseRejectsMetadata() throws Exception {
+        Files.createDirectories(warehouse.resolve("db"));
+        try (Connector connector = connector()) {
+            try (ConnectorMetadata metadata = connector.getMetadata(null)) {
+                metadata.createTable(null, DeltaLakeDdlTest.table("table").build());
+                var receipt = metadata.getTableHandleForDdl(null, "db", "table").orElseThrow();
+                var handle = metadata.getTableHandle(null, "db", "table").orElseThrow();
+                Assertions.assertInstanceOf(DeltaLakeCreation.class, receipt);
+                Assertions.assertFalse(connector.ownsHandle(receipt));
+                Assertions.assertTrue(connector.ownsHandle(handle));
+            }
+            connector.close();
+            var failure = Assertions.assertThrows(DorisConnectorException.class, () -> connector.getMetadata(null));
+            Assertions.assertTrue(failure.getMessage().contains("closed"));
+        }
+    }
+
+    @Test
     void closedUnusedConnectorCannotAllocateResources() throws Exception {
         Connector connector = connector();
         connector.close();
