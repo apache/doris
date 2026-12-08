@@ -66,12 +66,10 @@ import org.apache.logging.log4j.Logger;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
+import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -99,14 +97,9 @@ public class HeartbeatMgr extends MasterDaemon {
     private final Map<Long, BackendHeartbeatAddress> backendHeartbeatAddresses = Maps.newConcurrentMap();
     private long lastChangelogTtlRefreshMs;
 
-    private record HeartbeatProgress(long requestTime, long replayedJournalId, boolean success) {
+    private record PersistedTokens(TokenManager.Snapshot snapshot, long timeNanos) {
     }
 
-    private record PersistedTokens(TokenManager.Snapshot snapshot, long journalId) {
-    }
-
-    // Runtime observations only; never restore confirmations from replayed heartbeat records.
-    private final Map<String, HeartbeatProgress> heartbeatProgress = new HashMap<>();
     private volatile PersistedTokens persistedTokens;
 
     private static volatile AtomicReference<TMasterInfo> masterInfo = new AtomicReference<>();
@@ -124,8 +117,7 @@ public class HeartbeatMgr extends MasterDaemon {
         this.heartbeatFlags = new HeartbeatFlags();
     }
 
-    public synchronized void setMaster(int clusterId, String token, long epoch) {
-        heartbeatProgress.clear();
+    public void setMaster(int clusterId, String token, long epoch) {
         persistedTokens = null;
         TMasterInfo tMasterInfo = new TMasterInfo(
                 new TNetworkAddress(FrontendOptions.getLocalHostAddress(), Config.rpc_port), clusterId, epoch);
@@ -195,16 +187,6 @@ public class HeartbeatMgr extends MasterDaemon {
             return;
         }
         List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
-        Set<String> nodes = new HashSet<>();
-        for (Backend backend : bes) {
-            nodes.add("BE:" + backend.getId());
-        }
-        for (Frontend frontend : frontends) {
-            if (!frontend.getHost().equals(Env.getCurrentEnv().getSelfNode().getHost())) {
-                nodes.add("FE:" + frontend.getNodeName());
-            }
-        }
-        prepareHeartbeatRound(nodes);
         long epoch = masterInfo.get().getEpoch();
         clearRemovedBackendHeartbeatPools();
         for (Backend backend : bes) {
@@ -270,56 +252,20 @@ public class HeartbeatMgr extends MasterDaemon {
         persistHeartbeat(env, hbPackage);
     }
 
-    synchronized void prepareHeartbeatRound(Set<String> nodes) {
-        heartbeatProgress.keySet().retainAll(nodes);
-        for (String node : nodes) {
-            heartbeatProgress.putIfAbsent(node, new HeartbeatProgress(Long.MIN_VALUE, -1, false));
-        }
-    }
-
-    synchronized void updateHeartbeatProgress(String node, long epoch, long requestTime,
-            long replayedJournalId, boolean success) {
-        HeartbeatProgress previous = heartbeatProgress.get(node);
-        if (masterInfo.get().getEpoch() != epoch || previous == null || requestTime <= previous.requestTime()) {
-            return;
-        }
-        // Replace failed or restarted-node observations rather than retaining their old confirmation.
-        heartbeatProgress.put(node, new HeartbeatProgress(requestTime, replayedJournalId, success));
-    }
-
-    public synchronized long getMinBackendHeartbeatTime() {
-        return heartbeatProgress.entrySet().stream().filter(entry -> entry.getKey().startsWith("BE:"))
-                .mapToLong(entry -> entry.getValue().success() ? entry.getValue().requestTime() : Long.MIN_VALUE)
-                .min().orElse(Long.MAX_VALUE);
-    }
-
-    public synchronized long getMinFrontendReplayedJournalId() {
-        return heartbeatProgress.entrySet().stream().filter(entry -> entry.getKey().startsWith("FE:"))
-                .mapToLong(entry -> entry.getValue().success() ? entry.getValue().replayedJournalId() : -1)
-                .min().orElse(Long.MAX_VALUE);
-    }
-
-    public long getTokenJournalId(TokenManager.Snapshot snapshot) {
+    // Monotonic time of the snapshot's first successful log write in this Master term.
+    public OptionalLong getTokenPersistTime(TokenManager.Snapshot snapshot) {
         PersistedTokens persisted = persistedTokens;
-        return persisted != null && persisted.snapshot() == snapshot ? persisted.journalId() : -1;
+        return persisted != null && persisted.snapshot() == snapshot
+                ? OptionalLong.of(persisted.timeNanos()) : OptionalLong.empty();
     }
 
     public void persistHeartbeat(Env env, HbPackage hbPackage) {
         TokenManager.Snapshot snapshot = env.getTokenManager().getSnapshot();
         hbPackage.setTokens(snapshot.getTokens(), snapshot.getActiveSigningTokenId());
-        long journalId = env.getEditLog().logHeartbeat(hbPackage);
-        // Keep the first committed position for this snapshot. Moving it on every heartbeat
-        // would keep a follower that is one round behind waiting for a perpetually newer journal.
+        env.getEditLog().logHeartbeat(hbPackage);
+        // Repeated heartbeat logs must not restart the same snapshot's propagation delay.
         if (persistedTokens == null || persistedTokens.snapshot() != snapshot) {
-            persistedTokens = new PersistedTokens(snapshot, journalId);
-        }
-    }
-
-    private static void recordHeartbeat(String node, long epoch, long requestTime,
-            long replayedJournalId, boolean success) {
-        Env env = Env.getCurrentEnv();
-        if (env.isMaster() && env.getEpoch() == epoch) {
-            env.getHeartbeatMgr().updateHeartbeatProgress(node, epoch, requestTime, replayedJournalId, success);
+            persistedTokens = new PersistedTokens(snapshot, System.nanoTime());
         }
     }
 
@@ -453,12 +399,9 @@ public class HeartbeatMgr extends MasterDaemon {
             String peerHost = backend.getHost();
             TNetworkAddress beAddr = new TNetworkAddress(peerHost, backend.getHeartbeatPort());
             boolean ok = false;
-            // Timestamp before reading the token snapshot, so an older request cannot confirm a newer list.
-            long requestTime = System.nanoTime();
-            long epoch = masterInfo.get().getEpoch();
             try {
                 TMasterInfo copiedMasterInfo = new TMasterInfo(masterInfo.get());
-                epoch = copiedMasterInfo.getEpoch();
+                long epoch = copiedMasterInfo.getEpoch();
                 copiedMasterInfo.setBackendIp(backend.getHost());
                 long flags = heartbeatFlags.getHeartbeatFlags();
                 copiedMasterInfo.setHeartbeatFlags(flags);
@@ -579,7 +522,6 @@ public class HeartbeatMgr extends MasterDaemon {
                 return new BackendHbResponse(backendId, backend.getHost(), backend.getLastUpdateMs(),
                         Strings.isNullOrEmpty(e.getMessage()) ? "got exception" : e.getMessage());
             } finally {
-                recordHeartbeat("BE:" + backendId, epoch, requestTime, -1, ok);
                 if (client != null) {
                     if (ok) {
                         ClientPool.backendHeartbeatPool.returnObject(beAddr, client, peerHost);
@@ -629,10 +571,6 @@ public class HeartbeatMgr extends MasterDaemon {
             FrontendService.Client client = null;
             TNetworkAddress addr = new TNetworkAddress(fe.getHost(), Config.rpc_port);
             boolean ok = false;
-            long requestTime = System.nanoTime();
-            long epoch = Env.getCurrentEnv().getEpoch();
-            boolean heartbeatSuccess = false;
-            long replayedJournalId = -1;
             try {
                 client = ClientPool.frontendHeartbeatPool.borrowObject(addr);
                 TFrontendPingFrontendRequest request = new TFrontendPingFrontendRequest(clusterId, token);
@@ -640,8 +578,6 @@ public class HeartbeatMgr extends MasterDaemon {
                 TFrontendPingFrontendResult result = client.ping(request);
                 ok = true;
                 if (result.getStatus() == TFrontendPingFrontendStatusCode.OK) {
-                    heartbeatSuccess = true;
-                    replayedJournalId = result.getReplayedJournalId();
                     return new FrontendHbResponse(fe.getNodeName(), result.getQueryPort(),
                             result.getRpcPort(), result.getArrowFlightSqlPort(), result.getReplayedJournalId(),
                             System.currentTimeMillis(), result.getVersion(), result.getLastStartupTime(),
@@ -654,8 +590,6 @@ public class HeartbeatMgr extends MasterDaemon {
                 return new FrontendHbResponse(fe.getNodeName(),
                         Strings.isNullOrEmpty(e.getMessage()) ? "got exception" : e.getMessage());
             } finally {
-                recordHeartbeat("FE:" + fe.getNodeName(), epoch, requestTime,
-                        replayedJournalId, heartbeatSuccess);
                 if (ok) {
                     ClientPool.frontendHeartbeatPool.returnObject(addr, client);
                 } else {

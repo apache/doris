@@ -42,7 +42,7 @@ flowchart LR
 本方案采用以下约定：
 
 - Master 主动从列表中淘汰旧 token，接收端通过完整快照同步删除列表项；BE 的 current/last 仍按 `auth_token` 独立维护。同 epoch 的迟到心跳可能暂时带回旧状态，由后续当前快照修正。
-- 先将候选 token 加入列表，保持 active 不变。候选列表持久化后，正常路径等待 BE 完成变更后的成功心跳、FE 回放到候选列表的 journal ID，再切换 active；保留默认 60 秒超时兜底，允许短暂不同步。
+- 先将候选 token 加入列表，保持 active 不变。候选列表首次持久化成功后固定等待，默认 60 秒，再切换 active；不检查各 FE、BE 的同步状态，允许落后节点暂时认证失败。
 - 不增加专门的 token ACK；BE 成功返回心跳意味着已安装该心跳携带的有效快照，但不保证之后不会被同 epoch 的迟到快照覆盖。
 - FE 不向 BE 发送 journalId。BE 拒绝更小 epoch，同 epoch 内按取得更新锁后的处理顺序安装快照，接受暂时回退。
 - FE 的 token 状态只由日志回放更新，不再通过 FE ping 覆盖。
@@ -132,19 +132,11 @@ FE 使用不可变快照发布列表和 active ID。BE 在同一把锁内更新�
 
 ### 3.2 运行时信息
 
-TokenManager 负责列表、active 和轮转决策；HeartbeatMgr 负责心跳观测、日志写入和对应的提交位置。
+TokenManager 负责列表、active 和轮转决策；HeartbeatMgr 负责日志写入和记录当前快照首次持久化成功的本地单调时间。TokenManager 查询这个时间，等待传播间隔结束后启用候选。
 
-| 信息 | 所有者与用途 | 是否持久化 |
-|---|---|---|
-| `tokenChangeTime`、`lastRotationTime` | TokenManager 记录候选发布时间和轮转周期 | 否 |
-| 各节点最新心跳请求时间、成功状态 | HeartbeatMgr 判断 BE 是否在候选发布后成功接收快照；失败使旧确认失效 | 否 |
-| 各 FE 最近成功 ping 返回的 `replayedJournalId` | HeartbeatMgr 提供 FE 回放进度，不能用 ping 时间代替 | 否 |
-| 当前快照首次提交的 journal ID | HeartbeatMgr 将不可变快照与实际提交位置绑定，供 TokenManager 查询 | 否 |
-| 当前 Master epoch | 丢弃旧任期响应；切主清空运行时观测 | 使用现有信息 |
+只需保留 TokenManager 的 `lastRotationTime` 和 HeartbeatMgr 的快照引用、首次持久化时间；都不进入 Image 或日志。当前 Master epoch 沿用现有任期检查。轮转不再维护逐节点确认、请求时间或 journal 回放屏障。
 
-Master 本地时间使用单调时钟，不比较不同节点的物理时钟。FE 的 journal ID 来自现有 ping 返回值，不新增同步 RPC 或 ACK 字段，也不发送给 BE。
-
-TokenManager 的持久化快照仍只有列表和 active ID。回放和 Image 不保存运行时等待状态或候选日志位置；新 Master 重新提交恢复的快照，建立本任期的等待起点和 journal 屏障。
+时间来自同一 Master 进程的 `System.nanoTime()`，不比较不同节点的物理时钟。新 Master 重新提交恢复的快照，从本次成功提交重新计时，不恢复旧进程的时间值。
 
 ## 4. 持久化与 FE 状态复制
 
@@ -172,15 +164,15 @@ HeartbeatMgr 每轮收集节点响应后，调用 TokenManager 推进轮转，�
 ```text
 TokenManager 发布包含 T2 的候选列表，active 仍为 T1
     → HeartbeatMgr 将快照加入本轮 OP_HEARTBEAT，等待写入完成
-    → 记录该快照首次提交位置 J100
-    → 后续轮次确认 BE 心跳时间和 FE 回放位置，或等待超时
+    → 记录该快照首次写入成功的本地单调时间
+    → 等待完整传播间隔（默认 60 秒），期间继续日志复制和 BE 心跳分发
     → TokenManager 切换 active 为 T2
     → HeartbeatMgr 将启用状态随本轮心跳日志记录
 ```
 
-`EditLog.logHeartbeat()` 返回底层 `logEdit()` 的实际 journal ID。直接写入和批量队列两条路径均等待写入完成；不能用入队成功、当前最大日志位置或预计的下一个 ID 代替。HeartbeatMgr 仅在调用正常返回后记录快照对应的位置，同一快照重复写日志时保留第一次提交位置，避免等待目标不断前移。
+`EditLog.logHeartbeat()` 返回 `void`；直接写入和批量队列两条路径均等待写入完成，不能把入队当成提交成功。HeartbeatMgr 仅在调用正常返回后记录时间，同一快照重复写日志不刷新首次成功时间，避免一直等不满传播间隔。
 
-候选可以先在内存可见、被心跳分发，但提交前不能切换为 active，超时也不能绕过此条件。首次初始化的 active 在 Master 开放服务前完成持久化。
+候选可以先在内存可见、被心跳分发，但提交前不能切换为 active，也不能开始传播等待计时。首次初始化的 active 在 Master 开放服务前完成持久化。
 
 active 切换后业务可以开始使用 T2，无需等待本轮启用日志提交：T2 已在此前的候选日志中持久化。此时故障，新 Master 即使恢复 active=T1，仍有 T2 的验证材料；active 不同不等于 token 不兼容。保留配置仍可能淘汰历史 token，长任务需要足够的保留窗口。
 
@@ -188,11 +180,11 @@ active 切换后业务可以开始使用 T2，无需等待本轮启用日志提�
 
 ### 4.3 FE 只通过日志安装状态
 
-Master 写快照；Follower、Observer 回放安装。FE ping 不携带可覆盖 token 的列表，只返回已有的 `replayedJournalId`。
+Master 写快照；Follower、Observer 回放安装。FE ping 不携带可覆盖 token 的列表，现有 `replayedJournalId` 字段保留原有用途，token 轮转不读取它。
 
-正常启用条件是目标 FE 最近一次成功 ping 报告的位置达到候选快照的提交位置。该位置在现有顺序回放完成后推进，因此新 FE 到达 J100 表示候选列表已安装；ping 成功但位置落后仍继续等待。超时兜底允许落后 FE 暂时缺少 T2，原始 token 校验未命中时可请求 Master，未来的本地签名验证可能失败直到回放追上。
+日志写成功不代表所有 FE 已回放，也不代表 BE 已收到。固定等待为正常传播预留时间，不保证所有节点都已安装。长时间回放落后或网络隔离的节点可能暂时缺少 T2；原始 token 校验未命中时可请求 Master，未来的本地签名验证可能失败，直到同步追上。
 
-旧 FE 会忽略新增 JSON 字段，即使报告回放到 J100，也不表示它理解新列表；旧 FE 的原始 token 路径继续请求 Master，不承担新增签名验证。混合版本处理见第 10 节。
+旧 FE 忽略新增 JSON 字段，其原始 token 路径继续请求 Master，不承担新增签名验证。混合版本处理见第 10 节。
 
 ### 4.4 Image 不能遗漏
 
@@ -207,7 +199,7 @@ Master 写快照；Follower、Observer 回放安装。FE ping 不携带可覆盖
 - 延续现有序列化边界及校验规则，不能因追加 token 字段而单方面改变旧 reader 计算的 checksum。
 - Image 的 checkpoint 日志位置和后续日志回放范围由 FE 现有框架管理，TokenManager 不额外保存或比较日志位置。
 
-新 Master 完成恢复后沿用列表和 active ID，重新提交一次快照，使用返回的位置作为本任期的同步屏障，并重建心跳确认和等待时间。
+新 Master 完成恢复后沿用列表和 active ID，重新提交一次快照；如果有待启用 token，从本次提交成功开始重新等待完整传播间隔。
 
 这是为兼容现有格式选择的实现方式，需要对目标升级版本验证 Gson 字段忽略、Image 读写和 checksum 行为。当前未知 Image 模块默认不一定允许跳过，不能直接新增模块并假定回滚无影响。
 
@@ -281,32 +273,28 @@ Master epoch 仅由外层 `HeartbeatServer` 保存和检查。`ClusterInfo` 的 
 
 ### 6.1 准备新 token
 
-初始 `[T0,T1]`、active=T1。TokenManager 生成 T2 并发布 `[T0,T1,T2]`，active 保持 T1，记录 `tokenChangeTime`。HeartbeatMgr 随本轮响应将该快照提交为 J100，并记住对应位置。
+初始 `[T0,T1]`、active=T1。TokenManager 生成 T2 并发布 `[T0,T1,T2]`，active 保持 T1。HeartbeatMgr 随本轮响应将该快照写入日志，例如 J100，成功返回后记录首次持久化时间。
 
 准备阶段不提前淘汰 T0，也不同时生成 T3。FE 通过日志回放得到 T2，BE 通过后续心跳得到 T2。
 
-### 6.2 按 BE 心跳时间、FE 回放位置判断同步
+### 6.2 固定等待传播
 
-HeartbeatMgr 为当前目标节点维护观测，TokenManager 通过两个最小值查询判断同步是否完成：
+TokenManager 只判断：
 
 ```text
-minSuccessfulBackendHeartbeatRequestTime > tokenChangeTime
-minFrontendReplayedJournalId >= candidateJournalId
+候选快照已持久化
+且 now - firstPersistTime >= propagationDelay
 ```
 
-BE 请求先记录 Master 本地单调时钟，再读取快照，防止旧快照使用较新的时间戳。收到成功响应后记录请求起始时间，不使用响应完成时间；恰好相等时等待下一轮。全部 BE 已升级，因此成功响应表示该请求携带的完整列表已安装，但不能排除之后的重启或同 epoch 迟到请求覆盖。
+沿用 `token_rotation_wait_timeout_second` 配置及其默认值 60 秒，其含义改为固定传播等待间隔。所有节点提前收到也不提前启用，时间到达也不因离线或落后节点继续等待。生成候选到日志提交之间的耗时不计入该间隔；重复写日志不重置计时。配置为 0 时也必须先完成候选持久化。
 
-FE ping 保存实际返回的 replayedJournalId，不能用时间较新的成功 ping 替代日志回放。重启后较新的响应可以报告较小的回放位置，不能沿用旧进程的最大值。
+轮转仍由现有 Master 心跳线程每轮调用一次 `advance()`，因此到期后的下一轮推进时切换，不承诺精确到第 60 秒。不增加定时线程或每节点确认状态，节点加入、移除、心跳失败和 FE 回放位置都不参与此判断。
 
-处理响应时，HeartbeatMgr 拒绝旧任期、已移除节点或请求时间不新的观测。最新请求失败时旧确认失效。每轮开始登记当前节点集合，新节点初始为未确认，移除节点不再等待；Master 自身不参与 Follower 回放等待。没有某类目标节点时，该类条件直接满足。
+### 6.3 启用
 
-轮转仍由现有 Master 心跳线程每轮调用一次 `advance()`，不增加定时线程。TokenManager 不接收每个节点的回调，不负责 RPC 字段组装或日志写入；HeartbeatMgr 不决定 token 的生成、启用和淘汰策略。
+传播间隔结束后切换 active=T2。Master 的获取接口立即返回 T2；后续 BE 心跳携带 `auth_token=T2`，其他 FE 通过日志更新 active。HeartbeatMgr 将切换状态与本轮节点响应一起记录，例如 J101。
 
-### 6.3 启用及超时
-
-候选列表已持久化后，全部目标满足上述条件，或者自候选发布起达到 `token_rotation_wait_timeout_second`，即可切换 active=T2。默认超时为 60 秒，FE 回放落后或 BE 不可达都允许超时启用，接受它们追上前短暂认证失败。候选未持久化时，即使超时也继续等待。
-
-切换后 Master 的获取接口立即返回 T2；后续 BE 心跳携带 `auth_token=T2`，其他 FE 通过日志更新 active。HeartbeatMgr 将切换状态与本轮节点响应一起提交，例如 J101。无需所有节点同时切换 active，只需正常路径中提前具备 T2 的验证材料。
+无需所有节点同时切换 active。正常情况下提前分发的 T2 可以用于验证；若某节点仍未同步，则接受暂时认证失败，等待后续同步恢复。
 
 ### 6.4 淘汰旧 token
 
@@ -375,8 +363,8 @@ Follower 在切主前内存落后不代表提交日志不存在；成为可服�
 - 继续使用原 active。
 - 不生成 T3，不删除 T2。
 - 重新记录本地等待起点、重新分发和等待。
-- HeartbeatMgr 重新提交恢复的快照，FE 等待回放到新的 journal ID；BE 等待本任期、起点之后的成功心跳。
-- 不恢复旧 Master 的单调时钟数值或节点确认缓存。
+- HeartbeatMgr 重新提交恢复的快照，从本次写成功开始等待完整传播间隔。
+- 不恢复旧 Master 的单调时钟数值，也不维护节点确认缓存。
 
 如果启用已经提交，则直接恢复 active，不重新轮转。
 
@@ -388,7 +376,7 @@ Follower 在切主前内存落后不代表提交日志不存在；成为可服�
 
 当前进程若确实持有有效的旧队列，可以在初始化时保留其 token 值并分配 ID；但不能假设新进程拥有已退出旧 Master 的完整队列，也不以恢复这部分历史作为保证。
 
-## 9. 节点启动、超时与并发
+## 9. 节点启动、传播等待与并发
 
 ### 9.1 不增加全局 ready 依赖
 
@@ -396,21 +384,17 @@ FE 通过 Image、日志获取状态，不依赖 token ping 才能 ready。BE �
 
 BE 刚重启、尚未收到 token 时，正常心跳仍可执行；需要 token 的业务认证可以失败或由调用方按已有策略重试。不能因为列表为空而放行，也不把整个 BE 全局 ready 绑定到 token。
 
-### 9.2 超时的确切含义
+### 9.2 固定等待的边界
 
-超时只允许 Master 继续启用，不表示所有节点可立即验证新 token。
+固定等待结束只允许 Master 启用，不表示所有节点能立即验证新 token。日志复制、回放、心跳的正常延迟应小于等待间隔；更慢或离线的节点可能暂时认证失败。该方案接受这种边界，不通过轮转检查逐节点确认。
 
-即使没有超时、所有节点都满足时间条件，FE 仍可能因日志回放落后而暂时没有新 token。时间判断不是 FE 回放完成的证明。
-
-同样，已成功安装的节点也可能在确认后立刻重启。心跳等待降低正常轮转失败概率，不提供节点永不丢失内存状态的保证。
-
-日志提交成功和分发成功不同：前者保证新 Master 能恢复，后者决定接收节点当时能否认证。
+已安装的节点也可能立刻重启丢失内存状态。BE 仍依赖后续完整心跳恢复，不新增 token 本地持久化或全局 ready 条件。
 
 ### 9.3 写日志失败与 Master 降级
 
 写日志失败时继续保留上一个已发布状态，不将失败候选用于发请求或心跳。
 
-Master 角色变化后，原任期的定时任务、心跳回调不得继续触发 token 变更或推进确认。BE 拒绝已经过期的 epoch，但在尚未观察到新 epoch 前，仍可能接收旧 epoch 请求；共享 token 机制本身不能替代集群 fencing。
+Master 角色变化后，原任期的心跳轮次不得继续触发 token 变更。BE 拒绝已经过期的 epoch，但在尚未观察到新 epoch 前，仍可能接收旧 epoch 请求；共享 token 机制本身不能替代集群 fencing。
 
 ## 10. 滚动升级和回滚边界
 
@@ -438,7 +422,7 @@ Master 角色变化后，原任期的定时任务、心跳回调不得继续触�
 
 必须先升级全部 BE，因为旧 BE 无法接收准备阶段的新 token。例如准备 T2 时 `auth_token` 仍是 T1，旧 BE 即使心跳成功也只有 T1。实现依赖这一升级前提，不增加能力协商或版本判断。
 
-所有目标 FE 都按 ping 返回的 `replayedJournalId` 等待；对旧 FE，这只能证明日志位置追上，不能证明安装了完整列表。它仍通过既有 Master RPC 使用原始 token，不承担新增签名验证。
+轮转不判断 FE 版本或回放位置。旧 FE 仍通过既有 Master RPC 使用原始 token，不承担新增签名验证。
 
 ### 10.3 不需要第二套 auth token
 
@@ -458,7 +442,7 @@ FE 只维护一份 token 列表和 active。BE 保留兼容的 current/last，�
 
 ### Case 1：正常轮转，节点切换时间不同
 
-初始 `[T0,T1]`、active=T1。Master 提交 J100 加入 T2，所有新节点安装 `[T0,T1,T2]`，active 仍为 T1。Master 随后启用 T2，并随本轮心跳提交 J101。
+初始 `[T0,T1]`、active=T1。Master 提交 J100 加入 T2，所有新节点安装 `[T0,T1,T2]`，active 仍为 T1。Master 在 J100 首次提交成功并等待 60 秒后启用 T2，随本轮心跳提交 J101。
 
 BE-A 已收到 J101，开始发送 T2；BE-B 尚未收到 J101，仍发送 T1。
 
@@ -466,31 +450,25 @@ BE-A 已收到 J101，开始发送 T2；BE-B 尚未收到 J101，仍发送 T1。
 
 ### Case 2：旧心跳晚返回
 
-```text
-10:00:00  Master 取得旧快照 [T0,T1]，发送 H1
-10:00:01  准备 T2 提交并发布，记录 tokenChangeTime
-10:00:02  H1 成功返回
-```
+Master 已持久化 T2，较早携带 `[T0,T1]` 的心跳才返回成功。
 
-**结果：** H1 对应的请求快照时间早于变更时间，不能确认 T2 已安装。若使用响应时间判断，就会误判。
+**结果：** 响应不参与轮转判断，既不会提前启用，也不会延长等待。后续心跳继续分发 T2；若等待结束仍未同步，接受暂时认证失败。
 
-下一次 H2 在变更之后获取 `[T0,T1,T2]` 并成功返回，才记为完成。
+### Case 3：等待边界与重复持久化
 
-### Case 3：时间值恰好相等
+候选首次写入成功时间为 t0，之后每轮又写入相同快照。
 
-准备发布与请求获取快照落在相同的时钟读数，均为 100。
-
-**结果：** BE 使用严格大于判断，本轮不满足条件，等待下一次心跳。时间相等不会被当成变更后的请求；FE 独立比较回放位置。
+**结果：** 重复写入不改变 t0。未满 60 秒仍使用 T1，达到 60 秒后的下一次推进启用 T2。若生成到持久化已经用了 60 秒，仍须从提交成功再等 60 秒。
 
 ### Case 4：FE ping 成功但日志回放落后
 
-候选 T2 的日志为 J100，FE-A 的成功 ping 返回 J99。
+候选 T2 的日志为 J100，等待结束时 FE-A 的 ping 仍返回 J99。
 
-**结果：** 即使 ping 时间较新，也不能正常启用；继续等待 FE-A 返回 J100 或更大位置。若最终按超时兜底启用，FE-A 可暂时落后，原始 token 本地未命中时请求 Master 校验，未来的本地签名验证可能失败直到回放追上。同一候选重复记录为 J101、J102 时，等待目标仍是首次提交的 J100。
+**结果：** Master 不检查该位置，照常启用 T2。FE-A 原始 token 校验未命中时请求 Master；未来的本地签名验证可能失败，直到回放追上。
 
-### Case 5：某个 BE 超时，仍启用
+### Case 5：某个 BE 离线，仍启用
 
-BE-A 已安装 T2，BE-B 网络不通，只有 `[T0,T1]`。等待超时，Master 提交启用 T2。
+BE-A 已安装 T2，BE-B 网络不通，只有 `[T0,T1]`。持久化后等待满 60 秒，Master 启用 T2 并记录日志。
 
 **结果：** BE-B 无法验证到达它的 T2 请求，返回认证错误。BE-B 若仍用 T1 请求 FE，只要 T1 未淘汰，FE 仍可接受。网络恢复后完整心跳使 BE-B 追上。
 
@@ -522,9 +500,9 @@ Master 在内存里生成了 T2，但 J100 尚未成功提交就退出。
 
 ### Case 10：准备已提交，启用未提交
 
-J100 已提交并完成同步（或超时），Master 已在内存启用 T2，但 J101 尚未提交便故障。
+J100 已提交并等待完整传播间隔，Master 已在内存启用 T2，但 J101 尚未提交便故障。
 
-**结果：** 新 Master 恢复 `[T0,T1,T2]`、active=T1，仍能验证旧 Master 已发出的 T2 请求。重新等待同步后继续启用 T2，不生成 T3，也不因为 active 恢复成 T1 删除 T2。
+**结果：** 新 Master 恢复 `[T0,T1,T2]`、active=T1，仍能验证旧 Master 已发出的 T2 请求。重新持久化并等待完整传播间隔后继续启用 T2，不生成 T3，也不因为 active 恢复成 T1 删除 T2。
 
 ### Case 11：Follower 内存缺少已启用的 T2
 
@@ -542,21 +520,21 @@ Master 内存已启用 T2，J101 也已提交，随后发生切主。
 
 ### Case 13：提交返回结果不确定
 
-候选日志提交结果不确定时，HeartbeatMgr 不记录其 journal ID，TokenManager 不启用候选。启用日志结果不确定时，T2 的候选记录已经提交。
+候选日志提交结果不确定时，HeartbeatMgr 不记录其持久化时间，TokenManager 不启用候选。启用日志结果不确定时，T2 的候选记录已经提交。
 
-**结果：** 沿用现有日志错误处理与恢复流程，不立即写反向状态撤销。恢复到 active=T1 或 T2 时均保有 T2 的候选材料；超时和保留策略的边界不变。
+**结果：** 沿用现有日志错误处理与恢复流程，不立即写反向状态撤销。恢复到 active=T1 或 T2 时均保有 T2 的候选材料；传播等待和保留策略的边界不变。
 
 ### Case 14：BE 安装后响应丢失
 
 BE 已安装 J100，但响应因网络中断丢失，Master 未记录成功。
 
-**结果：** 下一轮重复 J100 幂等安装并返回成功。Master 多等一轮；不需要接收端额外 ACK。即使最终按超时启用，这个 BE 实际上已经具备 T2。
+**结果：** 下一轮重复快照幂等安装。响应丢失不改变启用时间；不需要额外 ACK，这个 BE 实际上已经具备 T2。
 
-### Case 15：BE 确认安装后重启
+### Case 15：BE 安装后重启
 
-BE-A 确认安装 T2 后重启，内存快照丢失。Master 尚未发现重启就启用 T2。
+BE-A 安装 T2 后重启，内存快照丢失。Master 尚未发现重启就启用 T2。
 
-**结果：** 重启后的 BE-A 在下一次有效心跳前可能认证失败；成功确认不能排除随后发生的故障。失败心跳使旧确认失效，下一次成功的完整心跳重新安装状态并替换观测。
+**结果：** 重启后的 BE-A 在下一次有效心跳前可能认证失败；下一次成功的完整心跳重新安装状态。轮转不跟踪这些节点状态。
 
 不新增 BE 本地 token 持久化，也不把 token 加入全局 ready 条件。
 
@@ -566,7 +544,7 @@ Image checkpoint 位于 J200，已经包含 active=T2；J200 之前的日志已�
 
 **结果：** 从 Image 恢复 T2，再回放 J200 之后的记录。若 Image 未保存 token，这种情况会丢状态，因此 Image 扩展是必需项。
 
-若另一个 FE 从较老 Image 恢复并接任 Master，HeartbeatMgr 重新记录恢复的快照，用新的提交位置等待其他 FE 回放。BE 不接收或比较这些日志位置。
+若另一个 FE 从较老 Image 恢复并接任 Master，HeartbeatMgr 重新记录恢复的快照，从本次成功写入重新计时。BE 不接收或比较日志位置。
 
 ### Case 17：checkpoint 过程中服务 Master 又轮转了
 
@@ -598,7 +576,7 @@ Master 已删除 T0，离线于心跳链路的 BE 仍保存 T0，并且可能仍
 
 准备阶段心跳为 `tokens=[T0,T1,T2]`、active=T1、`auth_token=B`。旧 BE 忽略列表，只看到 B。
 
-**结果：** 旧 BE 没有 T2，但实现不会区分它的能力，变更后的成功心跳仍会满足等待条件。启用后它首次收到 `auth_token=C` 才能安装 C，期间可能认证失败。因此该组合不在支持范围内，必须先完成全部 BE 升级。
+**结果：** 旧 BE 没有 T2，但实现不会区分它的能力，持久化后的固定等待仍会到期。启用后它首次收到 `auth_token=C` 才能安装 C，期间可能认证失败。因此该组合不在支持范围内，必须先完成全部 BE 升级。
 
 ### Case 22：混合 FE 版本，新 Master 工作正常
 
@@ -632,7 +610,7 @@ FE-A 已升级并成为 Master，FE-B 仍是旧版 Follower。FE-A 提交新 tok
 
 正在等待 T2 同步，新增 BE-C。C 尚未收到任何 token。
 
-**结果：** C 加入相关同步集合，收到完整快照后确认；原有超时截止点不无限延长。若到期仍未安装，按超时规则启用，C 在追上前可能失败。签名调用不能因为 C 注册成功就假定它已经支持并安装签名状态。
+**结果：** C 通过后续心跳接收快照，不改变候选的等待起点。到期仍未安装也照常启用，C 在追上前可能失败。签名调用不能因为 C 注册成功就假定它已经支持并安装签名状态。
 
 ### Case 27：签名错误不能降级放行
 
@@ -668,8 +646,8 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 |---|---|
 | `TokenManager` | 列表、active ID、Master 串行轮转、获取和验证、恢复入口；不让每个新 FE 独立轮转权威状态 |
 | `HbPackage` | 增加可选完整 token 快照字段 |
-| `EditLog.logHeartbeat()` | 保留 opcode，返回完成写入后的实际 journal ID，供 FE 同步判断 |
-| `HeartbeatMgr` | 保存节点心跳时间和 FE 回放进度，组装 BE 请求；每轮记录 token 快照及响应，并保存快照首次提交位置 |
+| `EditLog.logHeartbeat()` | 保留 opcode 和 void 返回值，正常返回表示写入完成 |
+| `HeartbeatMgr` | 组装 BE 请求；每轮记录 token 快照及响应，并保存快照首次写成功的单调时间 |
 | `Env` 的切主和 Image 路径 | 先恢复再服务，checkpoint 状态一致性 |
 | `MasterInfo` Image JSON | 作为可选 token 状态载体，不改变运行时 token 所有权 |
 | `HeartbeatService.thrift` | 保留旧字段编号；新增可选列表、active ID；不发送 token 日志位置 |
@@ -683,26 +661,26 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 
 ## 14. 实现后的验证清单
 
-以下为验证清单，不代表本次已经执行。已增加 FE `catalog/TokenManagerTest`、`system/HeartbeatTokenProgressTest` 和 BE `runtime/cluster_info_test.cpp`，并适配既有 token、心跳和 Routine Load 测试；当前未执行任何构建或测试。
+以下为验证清单，不代表本次已经执行。已增加 FE `catalog/TokenManagerTest`、`system/HeartbeatTokenPersistenceTest` 和 BE `runtime/cluster_info_test.cpp`，并适配既有 token、心跳和 Routine Load 测试；当前未执行任何构建或测试。
 
 - JSON 新字段缺失、完整、部分缺失、无效 active 的读写行为。
 - 目标旧版本读取新增 `HbPackage`、Image 可选字段的行为。
-- 候选日志提交前不能启用，超时也不能绕过；首次 active 在服务开放前完成持久化。
+- 候选日志成功后才开始传播等待；首次 active 在服务开放前完成持久化。
 - 准备、启用、淘汰三个位置的故障注入与切主恢复。
 - Image 保存后清理旧日志，再重启恢复。
 - checkpoint 与服务 Master 并发轮转时的状态对应关系。
 - BE 同 epoch 迟到快照导致 active 回退、恢复已淘汰 token，以及后续当前快照修正状态；重复、响应丢失、旧 epoch 和同地址重启。
 - FE 回放落后、新旧 FE 混合运行及原始 token 校验路径。
-- BE 请求先记录时间再读取快照，相等时间、旧请求晚返回不能误确认。
-- FE ping 成功但回放位置仍落后时正常等待；同一快照首次 journal 屏障不随重复日志前移；超时允许短暂不同步。
-- 节点重启、加入、移除以及超时启用后的预期失败和恢复。
+- 日志写入失败不记录候选持久化时间，重复成功写入不重置等待。
+- 完整等待间隔之前不启用，到期后不检查 FE/BE 进度；零等待配置也必须先持久化。
+- 切主后重新计时，节点重启、加入、移除不影响固定等待；落后节点的预期失败和恢复。
 - 先升级 BE、再升级 FE 的实际版本组合。
 - Group Commit、WAL、Routine Load、事务提交等旧格式请求保持可用。
 - BE HTTP 本地认证仍遵守现有配置，完整列表验证生效。
 - current/last 与列表更新、读取均受同一把锁保护；未携带的字段保持原状。
 - 日志、错误信息、调试输出不泄露 token 值。
 
-可观测信息限于 active ID、Master epoch、token 数量、等待节点、超时启用次数和认证失败类别，不记录 token 值；journal ID 仅作为 HeartbeatMgr 的 FE 同步运行时信息，不加入 token 的持久化快照或 BE 协议。
+诊断信息不得记录 token 值。轮转不保存 journal ID 或逐节点确认；首次持久化时间仅保存在 Master 内存，不加入持久化快照或 BE 协议。
 
 ## 15. 本地代码参考
 

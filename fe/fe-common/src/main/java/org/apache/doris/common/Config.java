@@ -2575,7 +2575,7 @@ public class Config extends ConfigBase {
     @ConfField(mutable = false, masterOnly = true)
     public static int token_generate_period_hour = 12;
 
-    // Maximum wait for heartbeats after publishing a pending internal token.
+    // Propagation delay after a pending internal token is first persisted, before activation.
     @ConfField(mutable = true, masterOnly = true)
     public static int token_rotation_wait_timeout_second = 60;
 

@@ -2181,8 +2181,8 @@ public class EditLog {
         logEdit(OperationType.OP_MODIFY_TABLE_COLOCATE, info);
     }
 
-    public long logHeartbeat(HbPackage hbPackage) {
-        return logEdit(OperationType.OP_HEARTBEAT, hbPackage);
+    public void logHeartbeat(HbPackage hbPackage) {
+        logEdit(OperationType.OP_HEARTBEAT, hbPackage);
     }
 
     public void logAddFunction(Function function) {

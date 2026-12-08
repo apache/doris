@@ -35,6 +35,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -60,15 +61,13 @@ class TokenManagerTest {
         previousTimeout = Config.token_rotation_wait_timeout_second;
         previousCapacity = Config.token_queue_size;
         Config.token_generate_period_hour = 1;
-        Config.token_rotation_wait_timeout_second = 10;
+        Config.token_rotation_wait_timeout_second = 60;
         Config.token_queue_size = 2;
         manager = new TokenManager(now::get);
         Mockito.when(env.isMaster()).thenReturn(true);
         Mockito.when(env.getEpoch()).thenReturn(7L);
         Mockito.when(env.getHeartbeatMgr()).thenReturn(heartbeatMgr);
-        Mockito.when(heartbeatMgr.getTokenJournalId(Mockito.any())).thenReturn(-1L);
-        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(Long.MAX_VALUE);
-        Mockito.when(heartbeatMgr.getMinFrontendReplayedJournalId()).thenReturn(Long.MAX_VALUE);
+        Mockito.when(heartbeatMgr.getTokenPersistTime(Mockito.any())).thenReturn(OptionalLong.empty());
         manager.initializeMaster(env);
     }
 
@@ -86,21 +85,29 @@ class TokenManagerTest {
         return manager.getSnapshot();
     }
 
-    private void persisted(long journalId) {
-        Mockito.when(heartbeatMgr.getTokenJournalId(manager.getSnapshot())).thenReturn(journalId);
+    private void persisted() {
+        Mockito.when(heartbeatMgr.getTokenPersistTime(manager.getSnapshot())).thenReturn(OptionalLong.of(now.get()));
+    }
+
+    private void waitForPropagation() {
+        now.addAndGet(TimeUnit.SECONDS.toNanos(60));
     }
 
     @Test
-    void waitsForCandidatePersistenceAndFrontendReplay() {
+    void waitsForFullDelayAfterPersistenceRatherThanPublication() {
         Snapshot pending = prepare();
         String active = pending.getActiveSigningTokenId();
+        // Time spent before the log commits does not count toward propagation.
+        now.addAndGet(TimeUnit.MINUTES.toNanos(5));
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        persisted(100);
-        Mockito.when(heartbeatMgr.getMinFrontendReplayedJournalId()).thenReturn(99L);
+        persisted();
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        Mockito.when(heartbeatMgr.getMinFrontendReplayedJournalId()).thenReturn(100L);
+        now.addAndGet(TimeUnit.SECONDS.toNanos(60) - 1);
+        manager.advance(env);
+        assertSame(pending, manager.getSnapshot());
+        now.incrementAndGet();
         manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
         assertNotEquals(active, manager.getSnapshot().getActiveSigningTokenId());
@@ -108,30 +115,25 @@ class TokenManagerTest {
     }
 
     @Test
-    void waitsForBackendRequestAfterTokenPublication() {
-        long oldRequest = now.get();
+    void zeroDelayStillRequiresCandidatePersistence() {
+        Config.token_rotation_wait_timeout_second = 0;
         Snapshot pending = prepare();
-        persisted(100);
-        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(oldRequest);
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(now.get());
-        manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
-        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(now.incrementAndGet());
+        persisted();
         manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
     }
 
     @Test
-    void timeoutCannotActivateAnUnpersistedCandidate() {
-        Snapshot pending = prepare();
-        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(Long.MIN_VALUE);
-        Mockito.when(heartbeatMgr.getMinFrontendReplayedJournalId()).thenReturn(-1L);
-        now.addAndGet(TimeUnit.SECONDS.toNanos(10));
+    void acceptsNegativeMonotonicPersistenceTime() {
+        now.set(-TimeUnit.HOURS.toNanos(2));
+        manager.initializeMaster(env);
+        prepare();
+        persisted();
         manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
-        persisted(100);
+        assertTrue(manager.getSnapshot().hasPendingToken());
+        waitForPropagation();
         manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
     }
@@ -139,7 +141,8 @@ class TokenManagerTest {
     @Test
     void masterTermChangeStopsRotation() {
         Snapshot pending = prepare();
-        persisted(100);
+        persisted();
+        waitForPropagation();
         Mockito.when(env.getEpoch()).thenReturn(8L);
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
@@ -148,6 +151,8 @@ class TokenManagerTest {
     @Test
     void imageRecoveryPreservesCandidateAndResetsWait() throws Exception {
         Snapshot pending = prepare();
+        persisted();
+        waitForPropagation();
         MasterInfo image = new MasterInfo("host", 8030, 9020);
         image.setTokens(pending.getTokens(), pending.getActiveSigningTokenId());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -162,11 +167,10 @@ class TokenManagerTest {
         assertTrue(manager.getSnapshot().hasPendingToken());
         manager.advance(env);
         assertTrue(manager.getSnapshot().hasPendingToken());
-        persisted(220);
-        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(now.get());
+        persisted();
         manager.advance(env);
         assertTrue(manager.getSnapshot().hasPendingToken());
-        Mockito.when(heartbeatMgr.getMinBackendHeartbeatTime()).thenReturn(now.incrementAndGet());
+        waitForPropagation();
         manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
     }
@@ -178,7 +182,8 @@ class TokenManagerTest {
         record.setTokens(pending.getTokens(), pending.getActiveSigningTokenId());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         record.write(new DataOutputStream(bytes));
-        persisted(100);
+        persisted();
+        waitForPropagation();
         manager.advance(env);
         String activatedToken = manager.getSnapshot().getActiveToken();
         assertNotEquals(pending.getActiveToken(), activatedToken);
@@ -201,13 +206,15 @@ class TokenManagerTest {
         now.addAndGet(TimeUnit.HOURS.toNanos(1));
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        persisted(100);
+        persisted();
+        waitForPropagation();
         manager.advance(env);
         assertEquals(2, manager.getSnapshot().getTokens().size());
         prepare();
         assertEquals(3, manager.getSnapshot().getTokens().size());
         assertTrue(manager.getSnapshot().contains(original));
-        persisted(200);
+        persisted();
+        waitForPropagation();
         manager.advance(env);
         assertEquals(2, manager.getSnapshot().getTokens().size());
         assertFalse(manager.getSnapshot().contains(original));

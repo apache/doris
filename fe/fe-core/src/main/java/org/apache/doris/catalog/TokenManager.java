@@ -21,7 +21,6 @@ import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
-import org.apache.doris.system.HeartbeatMgr;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TMySqlLoadAcquireTokenResult;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -39,6 +38,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -46,7 +46,7 @@ import java.util.function.LongSupplier;
 
 /**
  * Internal authentication tokens. Only the Master changes the authoritative state,
- * using heartbeat progress to activate candidates. HeartbeatMgr persists snapshots; other FEs replay them.
+ * waiting after candidate persistence before activation. HeartbeatMgr persists snapshots; other FEs replay them.
  */
 public class TokenManager {
     private static final Logger LOG = LogManager.getLogger(TokenManager.class);
@@ -57,7 +57,6 @@ public class TokenManager {
     private volatile Snapshot snapshot;
     private boolean masterInitialized;
     private long masterEpoch;
-    private long tokenChangeTime;
     private long lastRotationTime;
 
     public static final class TokenEntry {
@@ -157,8 +156,7 @@ public class TokenManager {
             TokenEntry token = generateToken();
             snapshot = new Snapshot(ImmutableList.of(token), token.tokenId);
         }
-        tokenChangeTime = clock.getAsLong();
-        lastRotationTime = tokenChangeTime;
+        lastRotationTime = clock.getAsLong();
         masterInitialized = true;
     }
 
@@ -190,21 +188,11 @@ public class TokenManager {
         }
         long now = clock.getAsLong();
         if (snapshot.hasPendingToken()) {
-            HeartbeatMgr heartbeatMgr = env.getHeartbeatMgr();
-            long journalId = heartbeatMgr.getTokenJournalId(snapshot);
-            // Even timeout activation must not expose a token absent from the committed FE journal.
-            if (journalId < 0) {
+            OptionalLong persistedTime = env.getHeartbeatMgr().getTokenPersistTime(snapshot);
+            // Allow the committed candidate to propagate for the full delay, regardless of node readiness.
+            if (persistedTime.isEmpty() || now - persistedTime.getAsLong()
+                    < TimeUnit.SECONDS.toNanos(Math.max(0, Config.token_rotation_wait_timeout_second))) {
                 return;
-            }
-            boolean complete = heartbeatMgr.getMinBackendHeartbeatTime() > tokenChangeTime
-                    && heartbeatMgr.getMinFrontendReplayedJournalId() >= journalId;
-            boolean timedOut = now - tokenChangeTime
-                    >= TimeUnit.SECONDS.toNanos(Math.max(0, Config.token_rotation_wait_timeout_second));
-            if (!complete && !timedOut) {
-                return;
-            }
-            if (!complete) {
-                LOG.warn("Activating internal token after heartbeat wait timed out");
             }
             List<TokenEntry> tokens = snapshot.tokens;
             snapshot = new Snapshot(tokens, tokens.get(tokens.size() - 1).tokenId);
@@ -222,7 +210,6 @@ public class TokenManager {
             List<TokenEntry> tokens = new ArrayList<>(snapshot.tokens);
             tokens.add(generateToken());
             snapshot = new Snapshot(tokens, snapshot.activeSigningTokenId);
-            tokenChangeTime = clock.getAsLong();
         }
     }
 
