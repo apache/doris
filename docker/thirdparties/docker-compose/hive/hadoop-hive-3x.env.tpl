@@ -44,3 +44,10 @@ HIVE_SITE_CONF_fs_AbstractFileSystem_oss_impl=com.aliyun.jindodata.oss.JindoOSS
 HIVE_SITE_CONF_fs_oss_accessKeyId=${OSSAk}
 HIVE_SITE_CONF_fs_oss_accessKeySecret=${OSSSk}
 HIVE_SITE_CONF_fs_oss_endpoint=${OSSEndpoint}
+
+# The image logs HIVE_SITE_CONF_* values. Keep HMAC secrets in separate variables.
+enableGCS=${enableGCS}
+GCSS3Bucket=${GCSS3Bucket}
+GCSEndpoint=${GCSEndpoint}
+GCSAk=${GCSAk}
+GCSSk=${GCSSk}

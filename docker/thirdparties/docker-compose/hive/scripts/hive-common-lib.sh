@@ -55,6 +55,46 @@ prepare_hive_aux_lib() {
     shopt -u nullglob
 }
 
+configure_hive_gcs_hmac() {
+    [[ "${enableGCS:-false}" == "true" ]] || return 0
+
+    local bucket="${GCSS3Bucket:?Set GCSS3Bucket when enableGCS is true}"
+    if [[ ! "${bucket}" =~ ^[a-z0-9][a-z0-9._-]*[a-z0-9]$ ]]; then
+        echo "Invalid GCSS3Bucket for Hive GCS fixtures" >&2
+        return 1
+    fi
+    local conf_file="${HIVE_CONF_DIR:-/opt/hive/conf}/hive-site.xml"
+    local prefix="fs.s3a.bucket.${bucket}"
+    local gcs_xml
+
+    # Hive resolves gs:// locations on the server. Use S3A there and keep the
+    # bucket's endpoint and HMAC keys separate from the existing AWS settings.
+    gcs_xml=$(cat <<EOF
+  <!-- Doris Hive GCS HMAC begin -->
+  <property><name>fs.gs.impl</name><value>org.apache.hadoop.fs.s3a.S3AFileSystem</value></property>
+  <property><name>${prefix}.endpoint</name><value>\${env.GCSEndpoint}</value></property>
+  <property><name>${prefix}.access.key</name><value>\${env.GCSAk}</value></property>
+  <property><name>${prefix}.secret.key</name><value>\${env.GCSSk}</value></property>
+  <property><name>${prefix}.aws.credentials.provider</name><value>org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider</value></property>
+  <property><name>${prefix}.signing-algorithm</name><value>AWSS3V4SignerType</value></property>
+  <property><name>${prefix}.path.style.access</name><value>true</value></property>
+  <property><name>${prefix}.list.version</name><value>1</value></property>
+  <property><name>${prefix}.multiobjectdelete.enable</name><value>false</value></property>
+  <!-- Doris Hive GCS HMAC end -->
+EOF
+)
+    # Replace our block on restart. Hadoop resolves the credential variables.
+    HIVE_GCS_XML="${gcs_xml}" perl -0pi -e '
+        BEGIN {
+            for my $key (qw(GCSEndpoint GCSAk GCSSk)) {
+                die "Set $key when enableGCS is true\n" unless length($ENV{$key} // "");
+            }
+        }
+        s/  <!-- Doris Hive GCS HMAC begin -->.*?<!-- Doris Hive GCS HMAC end -->\n//s;
+        s{</configuration>}{$ENV{HIVE_GCS_XML}\n</configuration>};
+    ' "${conf_file}"
+}
+
 start_hive_metastore_service() {
     nohup /opt/hive/bin/hive --service metastore >/tmp/hive-metastore.log 2>&1 &
 }

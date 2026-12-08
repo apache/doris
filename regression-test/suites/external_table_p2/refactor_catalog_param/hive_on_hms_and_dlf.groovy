@@ -548,6 +548,10 @@ suite("hive_on_hms_and_dlf", "p2,external") {
         String gcs_endpoint = requireStorageConfig("GCSEndpoint")
 
         String gcs_parent_path = requireStorageConfig("GCSS3Bucket")
+        // HMS DDL can perform several GCS requests before returning.
+        String gcs_hms_properties = hms_properties + """
+                  'hive.metastore.client.socket.timeout' = '60s',
+        """
         String gcs_storage_old_properties = """
                   'gs.access_key' = '${gcs_ak}',
                   'gs.secret_key' = '${gcs_sk}',
@@ -560,11 +564,11 @@ suite("hive_on_hms_and_dlf", "p2,external") {
 
         """
         db_location = "gs://${gcs_parent_path}/hive/hms/" + System.currentTimeMillis()
-        testQueryAndInsert(hms_properties + gcs_storage_old_properties, "hive_hms_gcs_test", db_location)
-        testQueryAndInsert(hms_properties + gcs_storage_new_properties, "hive_hms_gcs_test_new", db_location)
+        testQueryAndInsert(gcs_hms_properties + gcs_storage_old_properties, "hive_hms_gcs_test", db_location)
+        testQueryAndInsert(gcs_hms_properties + gcs_storage_new_properties, "hive_hms_gcs_test_new", db_location)
         //GCS - Insert overwrite tests
         db_location = "gs://${gcs_parent_path}/hive/hms/overwrite/" + System.currentTimeMillis()
-        testInsertOverwrite(hms_properties + gcs_storage_new_properties, "hive_hms_gcs_overwrite_test", db_location)
+        testInsertOverwrite(gcs_hms_properties + gcs_storage_new_properties, "hive_hms_gcs_overwrite_test", db_location)
     }
 
     //COS
