@@ -45,6 +45,7 @@
 #include "common/metrics/metrics.h"
 #include "common/metrics/system_metrics.h"
 #include "common/status.h"
+#include "format_v2/table/paimon_rust_mem_watcher.h"
 #include "io/object_storage/obj_storage_rate_limiter_manager.h"
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/be_proc_monitor.h"
@@ -364,6 +365,14 @@ void Daemon::memory_maintenance_thread() {
 
         // step 9. Reset Jemalloc dirty page decay.
         je_reset_dirty_decay();
+
+        // step 10. Publish paimon-rust reader reserved bytes into the query
+        // MemTrackers. Admission control itself happens inside paimon-rust
+        // (row groups are admitted against the query's resource context
+        // before the IO); this tick only closes the visibility gap for a
+        // reader blocked inside one long next(), whose reservation would
+        // otherwise stay invisible until the next block boundary.
+        PaimonRustMemWatcher::instance()->tick();
     }
 }
 
