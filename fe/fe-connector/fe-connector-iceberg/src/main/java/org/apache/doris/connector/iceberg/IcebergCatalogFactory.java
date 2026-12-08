@@ -18,6 +18,8 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.iceberg.glue.ConfigurationAWSCredentialsProvider2x;
+import org.apache.doris.connector.iceberg.glue.GlueAwsClientFactory;
 import org.apache.doris.connector.metastore.iceberg.glue.IcebergGlueMetaStoreProperties;
 import org.apache.doris.connector.metastore.iceberg.jdbc.IcebergJdbcMetaStoreProperties;
 import org.apache.doris.connector.metastore.iceberg.rest.IcebergRestMetaStoreProperties;
@@ -120,9 +122,8 @@ public final class IcebergCatalogFactory {
     private static final String REST_GOOGLE_USER_PROJECT_HEADER = "header.x-goog-user-project";
 
     // GLUE.
-    private static final String GLUE_CREDENTIALS_PROVIDER_KEY = "client.credentials-provider";
-    private static final String GLUE_CREDENTIALS_PROVIDER_2X =
-            "org.apache.doris.connector.iceberg.glue.ConfigurationAWSCredentialsProvider2x";
+    private static final String DEFAULT_S3_CLIENT_FACTORY =
+            "org.apache.iceberg.aws.s3.DefaultS3FileIOAwsClientFactory";
     private static final String GLUE_CREDENTIALS_PROVIDER_ACCESS_KEY =
             "client.credentials-provider.glue.access_key";
     private static final String GLUE_CREDENTIALS_PROVIDER_SECRET_KEY =
@@ -734,8 +735,24 @@ public final class IcebergCatalogFactory {
         String glueAccessKey = glue.getGlueAccessKey();
         String glueSecretKey = glue.getGlueSecretKey();
         if (StringUtils.isNotBlank(glueAccessKey) && StringUtils.isNotBlank(glueSecretKey)) {
-            opts.put(GLUE_CREDENTIALS_PROVIDER_KEY,
-                    GLUE_CREDENTIALS_PROVIDER_2X);
+            // Iceberg gives a global credentials provider precedence over explicit S3 keys. Scope the
+            // Glue provider to metadata clients and keep the FE-only factory out of serialized S3 FileIO.
+            String clientFactory = opts.get(AwsProperties.CLIENT_FACTORY);
+            if (clientFactory == null || GlueAwsClientFactory.class.getName().equals(clientFactory)) {
+                // Glue-only catalogs historically reuse Glue keys for S3; explicit S3 keys still win.
+                if (StringUtils.isBlank(opts.get(S3FileIOProperties.ACCESS_KEY_ID))
+                        && StringUtils.isBlank(opts.get(S3FileIOProperties.SECRET_ACCESS_KEY))) {
+                    opts.put(S3FileIOProperties.ACCESS_KEY_ID, glueAccessKey);
+                    opts.put(S3FileIOProperties.SECRET_ACCESS_KEY, glueSecretKey);
+                    opts.put(S3FileIOProperties.SESSION_TOKEN, nullToEmpty(glue.getGlueSessionToken()));
+                }
+                opts.put(AwsProperties.CLIENT_FACTORY, GlueAwsClientFactory.class.getName());
+                opts.putIfAbsent(S3FileIOProperties.CLIENT_FACTORY, DEFAULT_S3_CLIENT_FACTORY);
+            } else {
+                // Explicit factories own client construction; retain their existing Glue provider contract.
+                opts.put(AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER,
+                        ConfigurationAWSCredentialsProvider2x.class.getName());
+            }
             opts.put(GLUE_CREDENTIALS_PROVIDER_ACCESS_KEY, glueAccessKey);
             opts.put(GLUE_CREDENTIALS_PROVIDER_SECRET_KEY, glueSecretKey);
             putIfNotBlank(opts, GLUE_CREDENTIALS_PROVIDER_SESSION_TOKEN,
