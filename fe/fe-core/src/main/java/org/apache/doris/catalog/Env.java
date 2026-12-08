@@ -678,7 +678,7 @@ public class Env {
         return this.systemInfo;
     }
 
-    private HeartbeatMgr getHeartbeatMgr() {
+    HeartbeatMgr getHeartbeatMgr() {
         return this.heartbeatMgr;
     }
 
