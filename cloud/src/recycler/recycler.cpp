@@ -5158,14 +5158,10 @@ int InstanceRecycler::recycle_tablet(int64_t tablet_id, RecyclerMetricsContext& 
             .tag("tablet_id", tablet_id);
 
     if (should_recycle_versioned_keys()) {
-        int ret = recycle_versioned_tablet(tablet_id, metrics_context);
-        if (ret != 0) {
-            return ret;
-        }
-        // Continue to recycle non-versioned rowsets, if multi-version is set to DISABLED
-        // during the recycle_versioned_tablet process.
-        //
-        // .. And remove restore job rowsets of this tablet too
+        // Return directly in versioned mode to avoid falling through into non-versioned
+        // directory deletion or range-removing recycle_rowset_key.
+        // TODO: handle restore job rowsets safely inside recycle_versioned_tablet.
+        return recycle_versioned_tablet(tablet_id, metrics_context);
     }
 
     int ret = 0;
@@ -5518,29 +5514,75 @@ int InstanceRecycler::recycle_versioned_tablet(int64_t tablet_id,
                 .tag("instance_id", instance_id_)
                 .tag("reason", "failed to create txn");
         ret = -1;
+        return ret;
     }
 
-    // Read the last version of load and compact rowsets, the previous rowsets will be recycled
-    // by the related operation logs.
-    std::vector<std::pair<RowsetMetaCloudPB, Versionstamp>> load_rowset_metas;
-    std::vector<std::pair<RowsetMetaCloudPB, Versionstamp>> compact_rowset_metas;
+    // Read merged rowsets and operation logs in the same snapshot transaction so ownership
+    // classification observes a consistent state (an operation log is deleted atomically with
+    // its input versioned rowset meta keys when consumed).
+    std::vector<VersionedRowsetMeta> rowset_metas;
     MetaReader meta_reader(instance_id_);
-    TxnErrorCode err = meta_reader.get_load_rowset_metas(txn.get(), tablet_id, &load_rowset_metas);
-    if (err == TxnErrorCode::TXN_OK) {
-        err = meta_reader.get_compact_rowset_metas(txn.get(), tablet_id, &compact_rowset_metas);
-    }
+    TxnErrorCode err = meta_reader.get_rowset_metas(
+            txn.get(), tablet_id, 0, std::numeric_limits<int64_t>::max(), &rowset_metas,
+            /*snapshot=*/true);
     if (err != TxnErrorCode::TXN_OK) {
         LOG_WARNING("failed to get rowsets of tablet when recycle tablet")
                 .tag("tablet id", tablet_id)
                 .tag("err", err)
                 .tag("instance id", instance_id_);
         ret = -1;
+        return ret;
     }
 
-    LOG_INFO("recycle versioned tablet get {} load rowsets and {} compact rowsets",
-             load_rowset_metas.size(), compact_rowset_metas.size())
+    LOG_INFO("recycle versioned tablet get {} rowsets", rowset_metas.size())
             .tag("instance_id", instance_id_)
             .tag("tablet_id", tablet_id);
+
+    // Collect rowset_ids still owned by unconsumed CompactionLogPB / SchemaChangeLogPB in the
+    // same read snapshot. On a retry or subsequent recycle_ref_rowsets round, deleting a newer
+    // versionstamp can expose an older versionstamp under the same meta_rowset_compact_key (or
+    // previously covered load rowsets); skipping log-owned rowsets prevents double-decrementing
+    // their ref_count before the operation log consumes them.
+    std::unordered_set<std::string> oplog_input_rowset_ids;
+    if (!rowset_metas.empty()) {
+        std::string log_key_prefix = versioned::log_key(instance_id_);
+        std::string begin_key = encode_versioned_key(log_key_prefix, Versionstamp::min());
+        std::string end_key = encode_versioned_key(log_key_prefix, Versionstamp::max());
+        auto log_iter = blob_get_range(txn.get(), begin_key, end_key, /*snapshot=*/true);
+        for (; log_iter->valid(); log_iter->next()) {
+            OperationLogPB operation_log;
+            if (!log_iter->parse_value(&operation_log)) {
+                LOG_WARNING("failed to parse OperationLogPB when recycling versioned tablet")
+                        .tag("instance_id", instance_id_)
+                        .tag("tablet_id", tablet_id)
+                        .tag("log_key", hex(log_iter->key()));
+                ret = -1;
+                return ret;
+            }
+            if (operation_log.has_compaction() &&
+                operation_log.compaction().tablet_id() == tablet_id) {
+                for (const auto& recycle_rs : operation_log.compaction().recycle_rowsets()) {
+                    oplog_input_rowset_ids.insert(recycle_rs.rowset_meta().rowset_id_v2());
+                }
+            }
+            if (operation_log.has_schema_change() &&
+                operation_log.schema_change().new_tablet_id() == tablet_id) {
+                for (const auto& recycle_rs : operation_log.schema_change().recycle_rowsets()) {
+                    oplog_input_rowset_ids.insert(recycle_rs.rowset_meta().rowset_id_v2());
+                }
+            }
+        }
+        if (log_iter->error_code() != TxnErrorCode::TXN_OK) {
+            LOG_WARNING("failed to scan operation logs when recycling versioned tablet")
+                    .tag("instance_id", instance_id_)
+                    .tag("tablet_id", tablet_id)
+                    .tag("err", log_iter->error_code());
+            ret = -1;
+            return ret;
+        }
+    }
+
+    txn.reset();
 
     SyncExecutor<int> concurrent_delete_executor(
             _thread_pool_group.s3_producer_pool,
@@ -5560,36 +5602,38 @@ int InstanceRecycler::recycle_versioned_tablet(int64_t tablet_id,
     };
 
     std::vector<RowsetDeleteTask> all_tasks;
-    for (const auto& [rs_meta, versionstamp] : load_rowset_metas) {
+    // Only recycle rowsets owned by this tablet; rowsets owned by unconsumed oplogs will be
+    // handed off to recycle_rowset_key and recycled through recycle_versioned_rowsets.
+    for (auto& [rs_meta, versionstamp, is_compact] : rowset_metas) {
+        const std::string& rowset_id = rs_meta.rowset_id_v2();
+        int64_t end_version = rs_meta.end_version();
+        if (oplog_input_rowset_ids.contains(rowset_id)) {
+            LOG_INFO("skip rowset owned by unconsumed operation log")
+                    .tag("instance_id", instance_id_)
+                    .tag("tablet_id", tablet_id)
+                    .tag("rowset_id", rowset_id)
+                    .tag("end_version", end_version);
+            continue;
+        }
         update_rowset_stats(rs_meta);
         // Version 0-1 rowset has no resource_id and no actual data files,
         // but still needs ref_count key cleanup, so we add it to all_tasks.
         // It will be filtered out in Phase 2 when building rowsets_to_delete.
         RowsetDeleteTask task;
-        task.rowset_meta = rs_meta;
-        task.versioned_rowset_key =
-                versioned::meta_rowset_load_key({instance_id_, tablet_id, rs_meta.end_version()});
-        task.non_versioned_rowset_key =
-                meta_rowset_key({instance_id_, tablet_id, rs_meta.end_version()});
+        task.rowset_meta = std::move(rs_meta);
+        if (is_compact) {
+            task.versioned_rowset_key =
+                    versioned::meta_rowset_compact_key({instance_id_, tablet_id, end_version});
+        } else {
+            task.versioned_rowset_key =
+                    versioned::meta_rowset_load_key({instance_id_, tablet_id, end_version});
+        }
+        task.non_versioned_rowset_key = meta_rowset_key({instance_id_, tablet_id, end_version});
         task.versionstamp = versionstamp;
         all_tasks.push_back(std::move(task));
     }
 
-    for (const auto& [rs_meta, versionstamp] : compact_rowset_metas) {
-        update_rowset_stats(rs_meta);
-        // Version 0-1 rowset has no resource_id and no actual data files,
-        // but still needs ref_count key cleanup, so we add it to all_tasks.
-        // It will be filtered out in Phase 2 when building rowsets_to_delete.
-        RowsetDeleteTask task;
-        task.rowset_meta = rs_meta;
-        task.versioned_rowset_key = versioned::meta_rowset_compact_key(
-                {instance_id_, tablet_id, rs_meta.end_version()});
-        task.non_versioned_rowset_key =
-                meta_rowset_key({instance_id_, tablet_id, rs_meta.end_version()});
-        task.versionstamp = versionstamp;
-        all_tasks.push_back(std::move(task));
-    }
-
+    std::vector<std::string> old_recycle_rowset_keys;
     auto handle_recycle_rowset_kv = [&](std::string_view k, std::string_view v) {
         RecycleRowsetPB recycle_rowset;
         if (!recycle_rowset.ParseFromArray(v.data(), v.size())) {
@@ -5622,9 +5666,10 @@ int InstanceRecycler::recycle_versioned_tablet(int64_t tablet_id,
 
             // Old version RecycleRowsetPB lacks full rowset_meta info (num_segments, schema, etc.),
             // so we must use prefix deletion directly instead of batch delete.
+            old_recycle_rowset_keys.emplace_back(k);
             concurrent_delete_executor.add(
                     [tablet_id, resource_id = recycle_rowset.resource_id(), rowset_id, this]() {
-                        // delete by prefix, the recycle rowset key will be deleted by range later.
+                        // delete by prefix, the collected key will be deleted after data removal.
                         return delete_rowset_data(resource_id, tablet_id, rowset_id);
                     });
         } else {
@@ -5747,17 +5792,21 @@ int InstanceRecycler::recycle_versioned_tablet(int64_t tablet_id,
     segment_metrics_context_.report();
     metrics_context.report();
 
-    txn.reset();
     if (txn_kv_->create_txn(&txn) != TxnErrorCode::TXN_OK) {
         LOG_WARNING("failed to recycle tablet ")
                 .tag("tablet id", tablet_id)
                 .tag("instance_id", instance_id_)
                 .tag("reason", "failed to create txn");
         ret = -1;
+        return ret;
     }
-    // delete all rowset kv in this tablet
+    // Delete non-versioned rowset keys and only the old-format recycle_rowset_keys collected above.
+    // Do NOT range-remove [recyc_rs_key0, recyc_rs_key1), as concurrent recycle_operation_logs may
+    // have handed off new recycle_rowset_key entries for skipped rowsets during Phase 1-3.
     txn->remove(rs_key0, rs_key1);
-    txn->remove(recyc_rs_key0, recyc_rs_key1);
+    for (const auto& old_recyc_key : old_recycle_rowset_keys) {
+        txn->remove(old_recyc_key);
+    }
 
     // remove delete bitmap for MoW table
     std::string pending_key = meta_pending_delete_bitmap_key({instance_id_, tablet_id});
@@ -6539,6 +6588,42 @@ int InstanceRecycler::recycle_versioned_rowsets() {
     return ret;
 }
 
+// Verify that the source key backing a RowsetDeleteTask still exists in the current transaction
+// before reading or modifying data_rowset_ref_count_key.
+//
+// Why this check is required:
+// 1. Concurrent recycle_rowset_key consumption: in do_recycle(), recycle_versioned_tablet() and
+//    recycle_versioned_rowsets() run concurrently and both scan recycle_rowset_key. Without
+//    checking that recycle_rowset_key still exists, both paths can process the same key and
+//    decrement data_rowset_ref_count_key twice (e.g. ref_count 2 -> 1 -> deleting S3 data still
+//    referenced by a snapshot/clone).
+// 2. Concurrent versioned meta key removal: if another recycler path (e.g. lease takeover or a
+//    concurrent recycle round) already removed the exact versioned meta rowset document key,
+//    skipping avoids double-decrementing data_rowset_ref_count_key.
+//
+// Reading with snapshot=false both detects already-consumed tasks and adds the source key to
+// FDB's read conflict set, so concurrent removal triggers TXN_CONFLICT and retries cleanly.
+static TxnErrorCode check_rowset_delete_task_key_exists(Transaction* txn,
+                                                        const RowsetDeleteTask& task,
+                                                        bool* exists) {
+    *exists = true;
+    std::string key_to_check;
+    if (!task.recycle_rowset_key.empty()) {
+        key_to_check = task.recycle_rowset_key;
+    } else if (!task.versioned_rowset_key.empty()) {
+        key_to_check = encode_versioned_key(task.versioned_rowset_key, task.versionstamp);
+    } else {
+        return TxnErrorCode::TXN_OK;
+    }
+    std::string value;
+    TxnErrorCode err = txn->get(key_to_check, &value);
+    if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
+        *exists = false;
+        return TxnErrorCode::TXN_OK;
+    }
+    return err;
+}
+
 int InstanceRecycler::recycle_rowset_meta_and_data(const RowsetDeleteTask& task) {
     constexpr int MAX_RETRY = 10;
     const RowsetMetaCloudPB& rowset_meta = task.rowset_meta;
@@ -6560,6 +6645,19 @@ int InstanceRecycler::recycle_rowset_meta_and_data(const RowsetDeleteTask& task)
         if (err != TxnErrorCode::TXN_OK) {
             LOG_WARNING("failed to create txn").tag("err", err);
             return -1;
+        }
+
+        // Ensure this task has not already been consumed by a concurrent recycler before reading or
+        // decrementing rowset_ref_count_key.
+        bool source_key_exists = true;
+        err = check_rowset_delete_task_key_exists(txn.get(), task, &source_key_exists);
+        if (err != TxnErrorCode::TXN_OK) {
+            LOG_WARNING("failed to check source key existence").tag("err", err);
+            return -1;
+        }
+        if (!source_key_exists) {
+            LOG_INFO("rowset meta or recycle key already removed, skip");
+            return 0;
         }
 
         std::string rowset_ref_count_key =
@@ -8596,6 +8694,26 @@ int InstanceRecycler::classify_rowset_task_by_ref_count(
                     .tag("rowset_id", rowset_id)
                     .tag("err", err);
             return -1;
+        }
+
+        // Ensure this task has not already been consumed by a concurrent recycler before classifying
+        // or decrementing rowset_ref_count_key.
+        bool source_key_exists = true;
+        err = check_rowset_delete_task_key_exists(txn.get(), task, &source_key_exists);
+        if (err != TxnErrorCode::TXN_OK) {
+            LOG_WARNING("failed to check source key existence when classifying rowset task")
+                    .tag("instance_id", instance_id_)
+                    .tag("tablet_id", tablet_id)
+                    .tag("rowset_id", rowset_id)
+                    .tag("err", err);
+            return -1;
+        }
+        if (!source_key_exists) {
+            LOG_INFO("rowset meta or recycle key already removed in classification phase, skip")
+                    .tag("instance_id", instance_id_)
+                    .tag("tablet_id", tablet_id)
+                    .tag("rowset_id", rowset_id);
+            return 1; // already handled, not added to batch delete
         }
 
         std::string rowset_ref_count_key =
