@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <map>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -35,6 +36,7 @@
 #include "core/column/column_nothing.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
@@ -47,16 +49,20 @@
 #include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_uuid.h"
+#include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/get_least_supertype.h"
 #include "core/data_type/primitive_type.h"
 #include "core/typeid_cast.h"
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
+#include "core/value/variant/variant_batch_builder.h"
 #include "core/value/vdatetime_value.h"
 #include "exec/common/variant_util.h"
 #include "exprs/function/cast/variant_v2/cast_variant_v2_internal.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
+#include "exprs/function_context.h"
+#include "runtime/runtime_state.h"
 #ifdef BE_TEST
 #include "util/debug_points.h"
 #endif
@@ -1051,6 +1057,176 @@ bool cast_introduced_null(const IColumn& source, const IColumn& target) {
     return false;
 }
 
+namespace variant_cast = CastWrapper::variant_v2_internal;
+
+bool missing_cast_kernel(const Status& status, const DataTypePtr& target) {
+    // The generic CAST fallback in cast_base.h uses RUNTIME_ERROR, as do real execution
+    // failures. Recognize the fallback's diagnostic for this target on the write path.
+    return status.is<ErrorCode::RUNTIME_ERROR>() &&
+           status.msg().starts_with("not support  NonStrictMode: from ") &&
+           status.msg().ends_with(fmt::format(" cast to {} ", target->get_name()));
+}
+
+Status cast_declared_scalar(FunctionContext* context, std::span<const VariantRef> values,
+                            const DataTypePtr& target, ColumnPtr* output) {
+    auto status = variant_cast::cast_variant_refs_to_scalar(context, values, target, {}, output);
+    if (!missing_cast_kernel(status, target)) {
+        return status;
+    }
+
+    // Retry by physical type after a missing kernel so other groups can still be converted.
+    struct Group {
+        DorisVector<VariantRef> values;
+        DorisVector<size_t> rows;
+    };
+    std::map<std::pair<VariantBasicType, VariantPrimitiveId>, Group> groups;
+    for (size_t row = 0; row < values.size(); ++row) {
+        const auto basic_type = values[row].basic_type();
+        const auto primitive = basic_type == VariantBasicType::PRIMITIVE
+                                       ? values[row].primitive_id()
+                                       : VariantPrimitiveId::NULL_VALUE;
+        auto& group = groups[{basic_type, primitive}];
+        group.values.push_back(values[row]);
+        group.rows.push_back(row);
+    }
+
+    auto result = make_nullable(target)->create_column();
+    result->reserve(values.size());
+    IColumn::Permutation permutation(values.size());
+    for (const auto& [key, group] : groups) {
+        const size_t offset = result->size();
+        ColumnPtr converted;
+        status = variant_cast::cast_variant_refs_to_scalar(context, group.values, target, {},
+                                                           &converted);
+        if (missing_cast_kernel(status, target)) {
+            result->insert_many_defaults(group.values.size());
+        } else {
+            RETURN_IF_ERROR(status);
+            result->insert_range_from(*converted, 0, group.values.size());
+        }
+        for (size_t index = 0; index < group.rows.size(); ++index) {
+            permutation[group.rows[index]] = offset + index;
+        }
+    }
+    *output = result->permute(permutation, values.size());
+    return Status::OK();
+}
+
+bool declared_array_dimensions_match(VariantRef value, const DataTypePtr& target) {
+    if (value.is_null()) {
+        return true;
+    }
+    const auto* array = typeid_cast<const DataTypeArray*>(target.get());
+    if (array == nullptr) {
+        return target->get_primitive_type() == TYPE_VARIANT ||
+               value.basic_type() != VariantBasicType::ARRAY;
+    }
+    if (value.basic_type() != VariantBasicType::ARRAY) {
+        return false;
+    }
+    const auto& element_type = array_element_type(*array);
+    const auto elements = value.num_elements();
+    for (uint32_t index = 0; index < elements; ++index) {
+        if (!declared_array_dimensions_match(value.array_at(index), element_type)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Status cast_declared_values(FunctionContext* context, std::span<const VariantRef> values,
+                            const DataTypePtr& type, bool array_element, ColumnPtr* output);
+
+Status cast_declared_array(FunctionContext* context, std::span<const VariantRef> values,
+                           const DataTypePtr& type, bool root, ColumnPtr* output) {
+    const auto& element_type = array_element_type(assert_cast<const DataTypeArray&>(*type));
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->reserve(values.size());
+    auto nulls = ColumnUInt8::create(values.size(), 0);
+    DorisVector<VariantRef> elements;
+    DorisVector<VariantRef> strings;
+    DorisVector<size_t> string_rows;
+    for (size_t row = 0; row < values.size(); ++row) {
+        const auto value = values[row];
+        if (value.basic_type() == VariantBasicType::ARRAY &&
+            (!root || declared_array_dimensions_match(value, type))) {
+            const auto count = value.num_elements();
+            for (uint32_t index = 0; index < count; ++index) {
+                elements.push_back(value.array_at(index));
+            }
+        } else {
+            nulls->get_data()[row] = 1;
+            const auto physical = scalar_physical(value);
+            if (root && (physical.kind == ScalarPhysicalKind::SHORT_STRING ||
+                         physical.primitive_id == VariantPrimitiveId::STRING)) {
+                strings.push_back(value);
+                string_rows.push_back(row);
+            }
+        }
+        offsets->get_data().push_back(elements.size());
+    }
+
+    ColumnPtr converted;
+    RETURN_IF_ERROR(cast_declared_values(context, elements, element_type, true, &converted));
+    auto array = ColumnArray::create(IColumn::mutate(std::move(converted)), std::move(offsets));
+    auto native = ColumnNullable::create(std::move(array), std::move(nulls));
+    if (strings.empty()) {
+        *output = std::move(native);
+        return Status::OK();
+    }
+
+    ColumnPtr parsed;
+    RETURN_IF_ERROR(cast_declared_scalar(context, strings, type, &parsed));
+    auto result = make_nullable(type)->create_column();
+    result->reserve(values.size());
+    size_t string_index = 0;
+    for (size_t row = 0; row < values.size(); ++row) {
+        if (string_index < string_rows.size() && string_rows[string_index] == row) {
+            result->insert_from(*parsed, string_index++);
+        } else {
+            result->insert_from(*native, row);
+        }
+    }
+    *output = std::move(result);
+    return Status::OK();
+}
+
+Status cast_declared_values(FunctionContext* context, std::span<const VariantRef> values,
+                            const DataTypePtr& type, bool array_element, ColumnPtr* output) {
+    const auto primitive = type->get_primitive_type();
+    if (primitive == TYPE_ARRAY) {
+        return cast_declared_array(context, values, type, !array_element, output);
+    }
+    if (primitive == TYPE_STRING ||
+        (array_element && (primitive == TYPE_CHAR || primitive == TYPE_VARCHAR))) {
+        return variant_cast::cast_variant_refs_to_string(context, values, {}, output);
+    }
+    if (array_element && !variant_cast::is_supported_scalar_target(type)) {
+        if (primitive == TYPE_JSONB) {
+            return variant_cast::cast_variant_refs_to_jsonb(context, values, {}, output);
+        }
+        if (primitive == TYPE_VARIANT) {
+            if (typeid_cast<const DataTypeVariantV2*>(type.get()) == nullptr) {
+                return Status::InvalidArgument(
+                        "Variant V2 ARRAY CAST does not support legacy Variant targets");
+            }
+            VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
+            for (const auto value : values) {
+                auto row = builder.begin_row();
+                row.add_value(value);
+                row.finish();
+            }
+            auto column = ColumnVariantV2::create();
+            column->insert_encoded_batch(builder.finish_batch());
+            *output = make_nullable(std::move(column));
+            return Status::OK();
+        }
+        *output = variant_cast::make_all_null_column(type, values.size());
+        return Status::OK();
+    }
+    return cast_declared_scalar(context, values, type, output);
+}
+
 } // namespace
 
 DataTypePtr variant_path_least_common_type(const DataTypePtr& left, const DataTypePtr& right) {
@@ -1323,8 +1499,10 @@ Status VariantPathBuilder::flush_declared() {
             }
         }
         ColumnPtr converted;
-        RETURN_IF_ERROR(CastWrapper::variant_v2_internal::cast_variant_refs_for_storage(
-                {needs_cast.data(), needs_cast.size()}, path.type, &converted));
+        RuntimeState state;
+        auto context = FunctionContext::create_context(&state, {}, {});
+        RETURN_IF_ERROR(
+                cast_declared_values(context.get(), needs_cast, path.type, false, &converted));
         DORIS_CHECK_EQ(converted->size(), needs_cast.size());
         const auto& nullable = assert_cast<const ColumnNullable&>(*converted);
         size_t converted_row = 0;

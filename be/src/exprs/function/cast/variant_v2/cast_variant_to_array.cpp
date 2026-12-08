@@ -112,11 +112,11 @@ ColumnPtr variant_column_from_refs(std::span<const VariantRef> values, ForcedNul
 }
 
 Status finalize_collected_node(FunctionContext* context, const CollectedArrayNode& node,
-                               ColumnPtr* output, UnsupportedCast unsupported) {
+                               ColumnPtr* output) {
     const ForcedNulls nulls {node.nulls.data(), node.nulls.size()};
     if (node.child != nullptr) {
         ColumnPtr child;
-        RETURN_IF_ERROR(finalize_collected_node(context, *node.child, &child, unsupported));
+        RETURN_IF_ERROR(finalize_collected_node(context, *node.child, &child));
         auto offsets = ColumnArray::ColumnOffsets::create();
         offsets->get_data().insert(node.offsets.begin(), node.offsets.end());
         MutableColumnPtr mutable_child = IColumn::mutate(std::move(child));
@@ -144,17 +144,11 @@ Status finalize_collected_node(FunctionContext* context, const CollectedArrayNod
         return cast_variant_refs_to_string(context, node.values, nulls, output);
     }
     if (is_supported_scalar_target(node.type)) {
-        return cast_variant_refs_to_scalar(context, node.values, node.type, nulls, output,
-                                           unsupported);
+        return cast_variant_refs_to_scalar(context, node.values, node.type, nulls, output);
     }
     *output = make_all_null_column(node.type, node.values.size());
     return Status::OK();
 }
-
-template <typename ValueAt>
-Status cast_array_values(FunctionContext* context, const DataTypePtr& target_type, size_t rows,
-                         ForcedNulls forced_nulls, const ValueAt& value_at, ColumnPtr* output,
-                         UnsupportedCast unsupported);
 
 } // namespace
 
@@ -178,26 +172,15 @@ Status cast_variant_to_array(FunctionContext* context, const ColumnVariantV2& so
         return cast_typed_variant_to_scalar(context, source, target_type, rows, forced_nulls,
                                             output);
     }
-    return cast_array_values(
-            context, target_type, rows, forced_nulls,
-            [&](size_t row) { return source.get_value_ref(row); }, output, UnsupportedCast::ERROR);
-}
-
-namespace {
-
-template <typename ValueAt>
-Status cast_array_values(FunctionContext* context, const DataTypePtr& target_type, size_t rows,
-                         ForcedNulls forced_nulls, const ValueAt& value_at, ColumnPtr* output,
-                         UnsupportedCast unsupported) {
     std::unique_ptr<CollectedArrayNode> root = make_collected_node(target_type);
     for (size_t row_index = 0; row_index < rows; ++row_index) {
-        const VariantRef value = value_at(row_index);
+        const VariantRef value = source.get_value_ref(row_index);
         const bool row_is_null = (!forced_nulls.empty() && forced_nulls[row_index] != 0) ||
                                  !array_dimensions_match(value, *root);
         append_collected_value(root.get(), value, row_is_null);
     }
     ColumnPtr direct;
-    RETURN_IF_ERROR(finalize_collected_node(context, *root, &direct, unsupported));
+    RETURN_IF_ERROR(finalize_collected_node(context, *root, &direct));
 
     // An encoded Variant string is allowed to contain the textual representation of an array.
     // V1 delegates that case to the ordinary non-strict String->Array CAST. Parse only those
@@ -213,7 +196,7 @@ Status cast_array_values(FunctionContext* context, const DataTypePtr& target_typ
         if (!forced_nulls.empty() && forced_nulls[row_index] != 0) {
             continue;
         }
-        const VariantRef value = value_at(row_index);
+        const VariantRef value = source.get_value_ref(row_index);
         const VariantBasicType basic_type = value.basic_type();
         if (basic_type == VariantBasicType::SHORT_STRING ||
             (basic_type == VariantBasicType::PRIMITIVE &&
@@ -228,8 +211,8 @@ Status cast_array_values(FunctionContext* context, const DataTypePtr& target_typ
     }
 
     ColumnPtr parsed_strings;
-    RETURN_IF_ERROR(cast_variant_refs_to_scalar(context, string_values, target_type, {},
-                                                &parsed_strings, unsupported));
+    RETURN_IF_ERROR(
+            cast_variant_refs_to_scalar(context, string_values, target_type, {}, &parsed_strings));
     MutableColumnPtr merged = make_nullable(target_type)->create_column();
     merged->reserve(rows);
     size_t string_index = 0;
@@ -243,15 +226,6 @@ Status cast_array_values(FunctionContext* context, const DataTypePtr& target_typ
     DCHECK_EQ(string_index, string_rows.size());
     *output = std::move(merged);
     return Status::OK();
-}
-
-} // namespace
-
-Status cast_variant_refs_to_array(FunctionContext* context, std::span<const VariantRef> values,
-                                  const DataTypePtr& target_type, ColumnPtr* output) {
-    return cast_array_values(
-            context, target_type, values.size(), {}, [&](size_t row) { return values[row]; },
-            output, UnsupportedCast::NULL_VALUE);
 }
 
 } // namespace doris::CastWrapper::variant_v2_internal

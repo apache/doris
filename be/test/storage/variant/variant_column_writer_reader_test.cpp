@@ -38,6 +38,7 @@
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_ipv4.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
@@ -47,6 +48,7 @@
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/data_type_variant_v2_serde.h"
 #include "core/string_buffer.hpp"
+#include "core/value/ipv4_value.h"
 #include "core/value/jsonb_value.h"
 #include "core/value/uuid_value.h"
 #include "core/value/variant/variant_assembler.h"
@@ -65,6 +67,7 @@
 #include "exprs/vmatch_predicate.h"
 #include "exprs/vsearch.h"
 #include "exprs/vslot_ref.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
@@ -349,6 +352,49 @@ TEST(VariantPathBuilderTest, DeclaredIntegerArrayKeepsDirectPathAndChecksRange) 
     EXPECT_EQ(integers.get_element(2), 127);
     EXPECT_TRUE(elements.is_null_at(3));
     EXPECT_EQ(integers.get_element(4), 3);
+}
+
+TEST(VariantPathBuilderTest, DeclaredNestedIpArrayKeepsOtherElements) {
+    DataTypeVariantV2SerDe serde;
+    DataTypeSerDe::FormatOptions options;
+    auto source = ColumnVariantV2::create();
+    for (std::string_view text :
+         {R"([["127.0.0.1",2130706433],null,["bad","192.0.2.1"]])", R"("[[\"198.51.100.1\"]]")",
+          R"([["203.0.113.1"],"wrong depth"])", "[]"}) {
+        Slice slice(text.data(), text.size());
+        ASSERT_TRUE(serde.deserialize_one_cell_from_json(*source, slice, options).ok());
+    }
+
+    segment_v2::VariantPathBuilder builder(PathInData("a"));
+    const auto target = std::make_shared<DataTypeArray>(
+            std::make_shared<DataTypeArray>(std::make_shared<DataTypeIPv4>()));
+    ASSERT_TRUE(builder.bind_declared_type(target).ok());
+    const auto input = source->read_view();
+    for (size_t row = 0; row < source->size(); ++row) {
+        ASSERT_TRUE(builder.append(input.value_at(row), row).ok());
+    }
+    const auto status = builder.flush_declared();
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_THAT(builder.rowids(), testing::ElementsAre(0, 1, 3));
+
+    const auto& rows = assert_cast<const ColumnNullable&>(*builder.column());
+    const auto& outer = assert_cast<const ColumnArray&>(rows.get_nested_column());
+    EXPECT_THAT(outer.get_offsets(), testing::ElementsAre(3, 4, 4));
+    const auto& arrays = assert_cast<const ColumnNullable&>(outer.get_data());
+    EXPECT_TRUE(arrays.is_null_at(1));
+    const auto& inner = assert_cast<const ColumnArray&>(arrays.get_nested_column());
+    EXPECT_THAT(inner.get_offsets(), testing::ElementsAre(2, 2, 4, 5));
+    const auto& elements = assert_cast<const ColumnNullable&>(inner.get_data());
+    EXPECT_TRUE(elements.is_null_at(1));
+    EXPECT_TRUE(elements.is_null_at(2));
+    const auto& addresses = assert_cast<const ColumnIPv4&>(elements.get_nested_column());
+    for (const auto& [index, text] :
+         {std::pair {0, "127.0.0.1"}, std::pair {3, "192.0.2.1"}, std::pair {4, "198.51.100.1"}}) {
+        IPv4 address {};
+        ASSERT_TRUE(IPv4Value::from_string(address, text));
+        EXPECT_FALSE(elements.is_null_at(index));
+        EXPECT_EQ(addresses.get_element(index), address);
+    }
 }
 
 TEST(VariantPathBuilderTest, MemoryFailureBypassesJsonbFallback) {
