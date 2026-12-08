@@ -469,6 +469,24 @@ Status parse_native_index(std::span<const uint8_t> bytes, ParquetColumnCrypto* c
     *parsed = true;
     return Status::OK();
 }
+bool page_index_matches_encoding_stats(const tparquet::OffsetIndex& index,
+                                       const tparquet::ColumnMetaData& metadata) {
+    if (!metadata.__isset.encoding_stats) {
+        return false;
+    }
+    auto remaining_pages = index.page_locations.size();
+    for (const auto& statistics : metadata.encoding_stats) {
+        if (statistics.page_type == tparquet::PageType::DATA_PAGE ||
+            statistics.page_type == tparquet::PageType::DATA_PAGE_V2) {
+            // Negative or excess counts cannot independently confirm the indexed page count.
+            if (statistics.count < 0 || std::cmp_greater(statistics.count, remaining_pages)) {
+                return false;
+            }
+            remaining_pages -= static_cast<size_t>(statistics.count);
+        }
+    }
+    return remaining_pages == 0;
+}
 } // namespace
 
 Status ParquetFileContext::load_native_offset_indexes(
@@ -734,6 +752,17 @@ Status ParquetFileContext::load_native_page_indexes(
                 return Status::Corruption("File encryption [INVALID_INDEX]");
             }
             continue;
+        }
+        // Byte coverage is insufficient: an entry can absorb an omitted page's bytes while
+        // both indexes still agree. Require independent footer page counts before pruning.
+        // Writers without these optional counts retain candidates without scanning every header;
+        // retain OffsetIndex navigation and clear only unproven ColumnIndex statistics.
+        if (!page_index_matches_encoding_stats(indexes.offset_index, chunk.meta_data)) {
+            // Explicit authenticated counts must agree; genuinely absent counts stay optional.
+            if (pending.crypto != nullptr && chunk.meta_data.__isset.encoding_stats) {
+                return Status::Corruption("File encryption [INVALID_INDEX]");
+            }
+            indexes.column_index = {};
         }
         page_indexes->emplace(leaf_column_id, std::move(indexes));
     }
