@@ -27,7 +27,6 @@
 #include <memory>
 #include <random>
 #include <thread>
-#include <unordered_set>
 
 #include "common/bvars.h"
 #include "common/config.h"
@@ -366,25 +365,6 @@ TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
         }
     }
 
-    std::unordered_set<std::string> disappeared_ids;
-    for (const auto& [id, _] : instance_kvs_) {
-        if (new_instance_kvs.find(id) == new_instance_kvs.end()) {
-            disappeared_ids.insert(id);
-        }
-    }
-    for (const auto& id : resource_manager_->get_cached_instance_ids()) {
-        if (new_instance_kvs.find(id) == new_instance_kvs.end()) {
-            disappeared_ids.insert(id);
-        }
-    }
-    for (const auto& id : disappeared_ids) {
-        auto&& [code, msg] = resource_manager_->evict_deleted_instance(id);
-        if (code != MetaServiceCode::OK) {
-            LOG(WARNING) << "failed to evict deleted instance in watch_instance, instance_id=" << id
-                         << " code=" << code << " msg=" << msg;
-            return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
-        }
-    }
     instance_kvs_.swap(new_instance_kvs);
 
     return TxnErrorCode::TXN_OK;

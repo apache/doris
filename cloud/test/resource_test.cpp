@@ -26,7 +26,6 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -229,13 +228,6 @@ public:
 
     void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance) override {
         ResourceManager::refresh_instance(instance_id, instance);
-        after_refresh();
-    }
-
-    void refresh_instance_with_version(const std::string& instance_id,
-                                       const InstanceInfoPB& instance,
-                                       int64_t snapshot_version) override {
-        ResourceManager::refresh_instance_with_version(instance_id, instance, snapshot_version);
         after_refresh();
     }
 
@@ -1381,15 +1373,15 @@ TEST(ResourceTest, RollbackInstance) {
     sp->clear_all_call_backs();
 }
 
-TEST(ResourceManagerTest, OutOfOrderCacheRefreshDoesNotRegress) {
+TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
     auto txn_kv = std::make_shared<MemTxnKv>();
     ASSERT_EQ(txn_kv->init(), 0);
     auto resource_mgr = std::make_shared<ResourceManager>(txn_kv);
     ASSERT_EQ(resource_mgr->init(), 0);
 
-    const std::string inst_id = "inst_ver_guard";
-    const std::string cluster_id = "cluster_ver_guard";
-    const std::string cluster_name = "cluster_ver_guard_name";
+    const std::string inst_id = "inst_concurrent_refresh_lock";
+    const std::string cluster_id = "cluster_concurrent_refresh";
+    const std::string cluster_name = "cluster_name_concurrent_refresh";
 
     auto make_node_pb = [](const std::string& uid, const std::string& ip, int32_t port) {
         NodeInfoPB node;
@@ -1408,6 +1400,13 @@ TEST(ResourceManagerTest, OutOfOrderCacheRefreshDoesNotRegress) {
         return paused.load();
     };
 
+    auto wait_until_started = [](const std::atomic<bool>& started) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!started.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+
     InstanceInfoPB initial_inst;
     initial_inst.set_instance_id(inst_id);
     initial_inst.set_status(InstanceInfoPB::NORMAL);
@@ -1419,14 +1418,12 @@ TEST(ResourceManagerTest, OutOfOrderCacheRefreshDoesNotRegress) {
         *cluster->add_nodes() = make_node_pb("opaque_node_0", "10.0.0.1", 9050);
     }
     {
-        auto publish_guard = resource_mgr->acquire_publish_guard(inst_id);
+        auto refresh_lock = resource_mgr->lock_instance_refresh();
         std::unique_ptr<Transaction> txn;
         ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-        std::string key;
-        instance_key({inst_id}, &key);
-        txn->put(key, initial_inst.SerializeAsString());
+        txn->put(instance_key({inst_id}), initial_inst.SerializeAsString());
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-        resource_mgr->publish_committed_instance(inst_id, initial_inst, txn.get());
+        resource_mgr->refresh_instance(inst_id, initial_inst);
     }
 
     auto* sp = SyncPoint::get_instance();
@@ -1437,7 +1434,9 @@ TEST(ResourceManagerTest, OutOfOrderCacheRefreshDoesNotRegress) {
         sp->disable_processing();
     };
 
-    // Part 1: Pause writer T1 (adding opaque_node_1) after FDB commit and before cache publish.
+    // Part 1: Single-MS concurrent modify_nodes (T1 paused after commit, before publish).
+    // T1 holds refresh_mtx_, so hot-path get_node() stays unblocked while T2 queues behind T1
+    // instead of publishing PB2 before T1 publishes PB1.
     {
         std::atomic<bool> t1_paused {false};
         std::atomic<bool> release_t1 {false};
@@ -1475,452 +1474,207 @@ TEST(ResourceManagerTest, OutOfOrderCacheRefreshDoesNotRegress) {
             FAIL() << "T1 did not pause before publish, err=" << t1_err;
         }
 
-        // While T1 is paused holding PB1 ({node_0, node_1}), T2 commits and publishes PB2
-        // ({node_0, node_1, node_2}), and watcher also refreshes PB2 from KV.
-        NodeInfo n2 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
-                     make_node_pb("opaque_node_2", "10.0.0.3", 9050)};
-        ASSERT_EQ(resource_mgr->modify_nodes(inst_id, {n2}, {}), "");
-        ASSERT_EQ(resource_mgr->refresh_instance(inst_id).first, MetaServiceCode::OK);
+        // Hot-path cache lookup on mtx_ must not be blocked by refresh_mtx_.
+        std::vector<NodeInfo> hot_nodes;
+        EXPECT_EQ(resource_mgr->get_node("opaque_node_0", &hot_nodes), "");
+        EXPECT_EQ(hot_nodes.size(), 1);
 
-        // Resume T1 so it attempts to publish stale PB1; version guard must skip PB1.
+        std::atomic<bool> t2_started {false};
+        std::atomic<bool> t2_done {false};
+        std::string t2_err;
+        std::thread t2([&]() {
+            t2_started.store(true);
+            DORIS_CLOUD_DEFER {
+                t2_done.store(true);
+            };
+            NodeInfo n2 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
+                         make_node_pb("opaque_node_2", "10.0.0.3", 9050)};
+            t2_err = resource_mgr->modify_nodes(inst_id, {n2}, {});
+        });
+        DORIS_CLOUD_DEFER {
+            if (t2.joinable()) {
+                t2.join();
+            }
+        };
+
+        wait_until_started(t2_started);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_FALSE(t2_done.load());
+
         release_t1.store(true);
         t1.join();
+        t2.join();
         ASSERT_EQ(t1_err, "");
+        ASSERT_EQ(t2_err, "");
     }
 
     std::vector<NodeInfo> nodes;
-    EXPECT_EQ(resource_mgr->get_node("opaque_node_0", &nodes), "");
-    EXPECT_EQ(nodes.size(), 1);
-    nodes.clear();
-    EXPECT_EQ(resource_mgr->get_node("opaque_node_1", &nodes), "");
-    EXPECT_EQ(nodes.size(), 1);
-    nodes.clear();
-    EXPECT_EQ(resource_mgr->get_node("opaque_node_2", &nodes), "");
-    EXPECT_EQ(nodes.size(), 1);
-
-    // Part 2: Pause a delayed 1-arg refresh_instance(inst_id) after reading PB2 + read_version
-    // and before publishing, while T3 commits and publishes PB3 ({node_0..node_3}).
-    {
-        std::atomic<bool> reader_paused {false};
-        std::atomic<bool> release_reader {false};
-        std::atomic<bool> reader_done {false};
-        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
-                          [&](auto&&) {
-                              if (!reader_paused.exchange(true)) {
-                                  while (!release_reader.load()) {
-                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                                  }
-                              }
-                          });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
-        };
-
-        std::pair<MetaServiceCode, std::string> reader_ret {MetaServiceCode::OK, ""};
-        std::thread reader([&]() {
-            DORIS_CLOUD_DEFER {
-                reader_done.store(true);
-            };
-            reader_ret = resource_mgr->refresh_instance(inst_id);
-        });
-        DORIS_CLOUD_DEFER {
-            release_reader.store(true);
-            if (reader.joinable()) {
-                reader.join();
-            }
-        };
-
-        if (!wait_until_paused(reader_paused, reader_done)) {
-            release_reader.store(true);
-            reader.join();
-            FAIL() << "delayed refresh_instance did not pause, code=" << reader_ret.first
-                   << " msg=" << reader_ret.second;
-        }
-
-        NodeInfo n3 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
-                     make_node_pb("opaque_node_3", "10.0.0.4", 9050)};
-        ASSERT_EQ(resource_mgr->modify_nodes(inst_id, {n3}, {}), "");
-
-        // Resume delayed reader; its older read_version must not regress opaque_node_3.
-        release_reader.store(true);
-        reader.join();
-        ASSERT_EQ(reader_ret.first, MetaServiceCode::OK) << reader_ret.second;
+    for (const char* uid : {"opaque_node_0", "opaque_node_1", "opaque_node_2"}) {
+        nodes.clear();
+        EXPECT_EQ(resource_mgr->get_node(uid, &nodes), "") << uid;
+        EXPECT_EQ(nodes.size(), 1) << uid;
     }
 
-    nodes.clear();
-    EXPECT_EQ(resource_mgr->get_node("opaque_node_3", &nodes), "");
-    EXPECT_EQ(nodes.size(), 1);
-
-    // An older versioned refresh (e.g. delayed read snapshot at version 0) must also be skipped.
-    resource_mgr->refresh_instance_with_version(inst_id, initial_inst, 0);
-    nodes.clear();
-    EXPECT_EQ(resource_mgr->get_node("opaque_node_3", &nodes), "");
-    EXPECT_EQ(nodes.size(), 1);
-}
-
-TEST(ResourceManagerTest, DeletedInstanceWatermarkReclaimedAfterInFlightPublishers) {
-    auto txn_kv = std::make_shared<MemTxnKv>();
-    ASSERT_EQ(txn_kv->init(), 0);
-    auto resource_mgr = std::make_shared<ResourceManager>(txn_kv);
-    ASSERT_EQ(resource_mgr->init(), 0);
-
-    auto make_node_pb = [](const std::string& uid, const std::string& ip, int32_t port) {
-        NodeInfoPB node;
-        node.set_cloud_unique_id(uid);
-        node.set_ip(ip);
-        node.set_host(ip);
-        node.set_heartbeat_port(port);
-        return node;
-    };
-
-    auto make_instance = [&](const std::string& inst_id, const std::string& node_uid,
-                             const std::string& ip) {
-        InstanceInfoPB inst;
-        inst.set_instance_id(inst_id);
-        inst.set_status(InstanceInfoPB::NORMAL);
-        auto* cluster = inst.add_clusters();
-        cluster->set_cluster_id("cluster_" + inst_id);
-        cluster->set_cluster_name("cluster_name_" + inst_id);
-        cluster->set_type(ClusterPB::COMPUTE);
-        *cluster->add_nodes() = make_node_pb(node_uid, ip, 9050);
-        return inst;
-    };
-
-    auto put_and_publish = [&](const std::string& inst_id, const InstanceInfoPB& pb) {
-        auto publish_guard = resource_mgr->acquire_publish_guard(inst_id);
-        std::unique_ptr<Transaction> txn;
-        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-        txn->put(instance_key({inst_id}), pb.SerializeAsString());
-        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-        resource_mgr->publish_committed_instance(inst_id, pb, txn.get());
-    };
-
-    auto remove_key = [&](const std::string& inst_id) {
-        std::unique_ptr<Transaction> txn;
-        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-        txn->remove(instance_key({inst_id}));
-        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-    };
-
-    auto wait_until_paused = [](const std::atomic<bool>& paused, const std::atomic<bool>& done) {
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!paused.load() && !done.load() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        return paused.load();
-    };
-
-    auto* sp = SyncPoint::get_instance();
-    sp->clear_all_call_backs();
-    sp->enable_processing();
-    DORIS_CLOUD_DEFER {
-        sp->clear_all_call_backs();
-        sp->disable_processing();
-    };
-
-    // Case 1: Delayed reader holds a pre-deletion snapshot across cluster drop and physical
-    // deletion. Eviction keeps the deleted watermark until the reader finishes, rejects the
-    // stale snapshot on resume, and immediately reclaims the watermark once the reader exits.
-    const std::string inst1 = "inst_reclaim_1";
-    put_and_publish(inst1, make_instance(inst1, "uid_reclaim_1", "10.0.1.1"));
-    ASSERT_TRUE(resource_mgr->has_cached_version(inst1));
-
+    // Part 2: Cross-MS update while local writer T3 pauses after commit, before publish.
+    // Another MS commits opaque_node_4 directly to KV and triggers a local refresh_instance(id).
+    // Local refresh_instance(id) waits for T3 to release refresh_mtx_, then opens a fresh KV txn
+    // and publishes opaque_node_4 after T3's opaque_node_3.
     {
-        std::atomic<bool> reader_paused {false};
-        std::atomic<bool> release_reader {false};
-        std::atomic<bool> reader_done {false};
-        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
-                          [&](auto&&) {
-                              if (!reader_paused.exchange(true)) {
-                                  while (!release_reader.load()) {
-                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                                  }
-                              }
-                          });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
-        };
-
-        std::pair<MetaServiceCode, std::string> reader_ret {MetaServiceCode::OK, ""};
-        std::thread reader([&]() {
-            DORIS_CLOUD_DEFER {
-                reader_done.store(true);
-            };
-            reader_ret = resource_mgr->refresh_instance(inst1);
-        });
-        DORIS_CLOUD_DEFER {
-            release_reader.store(true);
-            if (reader.joinable()) {
-                reader.join();
+        std::atomic<bool> t3_paused {false};
+        std::atomic<bool> release_t3 {false};
+        std::atomic<bool> t3_done {false};
+        sp->set_call_back("ResourceManager::modify_nodes:after_commit_before_publish", [&](auto&&) {
+            if (!t3_paused.exchange(true)) {
+                while (!release_t3.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
             }
-        };
-
-        if (!wait_until_paused(reader_paused, reader_done)) {
-            release_reader.store(true);
-            reader.join();
-            FAIL() << "reader did not pause, code=" << reader_ret.first
-                   << " msg=" << reader_ret.second;
-        }
-
-        // Drop the node/cluster at v20 and then physically delete the KV key at v30.
-        InstanceInfoPB empty_pb;
-        empty_pb.set_instance_id(inst1);
-        empty_pb.set_status(InstanceInfoPB::DELETED);
-        put_and_publish(inst1, empty_pb);
-        std::vector<NodeInfo> nodes;
-        EXPECT_NE(resource_mgr->get_node("uid_reclaim_1", &nodes), "");
-
-        remove_key(inst1);
-        ASSERT_EQ(resource_mgr->evict_deleted_instance(inst1).first, MetaServiceCode::OK);
-        // Watermark stays pinned while the paused reader is still in flight.
-        EXPECT_TRUE(resource_mgr->has_cached_version(inst1));
-        ASSERT_EQ(resource_mgr->evict_deleted_instance(inst1).first, MetaServiceCode::OK);
-        EXPECT_TRUE(resource_mgr->has_cached_version(inst1));
-
-        // Resume stale reader: it must NOT resurrect uid_reclaim_1, and exiting must reclaim.
-        release_reader.store(true);
-        reader.join();
-        ASSERT_EQ(reader_ret.first, MetaServiceCode::OK) << reader_ret.second;
-    }
-
-    std::vector<NodeInfo> nodes;
-    EXPECT_NE(resource_mgr->get_node("uid_reclaim_1", &nodes), "");
-    EXPECT_FALSE(resource_mgr->has_cached_version(inst1));
-
-    // Case 2: With no in-flight publisher, eviction is a no-op while the key exists and
-    // reclaims the watermark immediately upon physical deletion (even when idle).
-    const std::string inst2 = "inst_reclaim_2";
-    put_and_publish(inst2, make_instance(inst2, "uid_reclaim_2", "10.0.1.2"));
-    ASSERT_EQ(resource_mgr->evict_deleted_instance(inst2).first, MetaServiceCode::OK);
-    nodes.clear();
-    EXPECT_EQ(resource_mgr->get_node("uid_reclaim_2", &nodes), "");
-    EXPECT_EQ(nodes.size(), 1);
-    EXPECT_TRUE(resource_mgr->has_cached_version(inst2));
-
-    remove_key(inst2);
-    ASSERT_EQ(resource_mgr->evict_deleted_instance(inst2).first, MetaServiceCode::OK);
-    nodes.clear();
-    EXPECT_NE(resource_mgr->get_node("uid_reclaim_2", &nodes), "");
-    EXPECT_FALSE(resource_mgr->has_cached_version(inst2));
-
-    // Case 3: Recreating inst3 while an old reader is still paused across deletion keeps the
-    // newer live watermark and rejects the old reader when it resumes.
-    const std::string inst3 = "inst_reclaim_3";
-    put_and_publish(inst3, make_instance(inst3, "uid_reclaim_3_old", "10.0.1.3"));
-    {
-        std::atomic<bool> reader_paused {false};
-        std::atomic<bool> release_reader {false};
-        std::atomic<bool> reader_done {false};
-        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
-                          [&](auto&&) {
-                              if (!reader_paused.exchange(true)) {
-                                  while (!release_reader.load()) {
-                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                                  }
-                              }
-                          });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
-        };
-
-        std::pair<MetaServiceCode, std::string> reader_ret {MetaServiceCode::OK, ""};
-        std::thread reader([&]() {
-            DORIS_CLOUD_DEFER {
-                reader_done.store(true);
-            };
-            reader_ret = resource_mgr->refresh_instance(inst3);
         });
-        DORIS_CLOUD_DEFER {
-            release_reader.store(true);
-            if (reader.joinable()) {
-                reader.join();
-            }
-        };
-
-        if (!wait_until_paused(reader_paused, reader_done)) {
-            release_reader.store(true);
-            reader.join();
-            FAIL() << "reader did not pause, code=" << reader_ret.first
-                   << " msg=" << reader_ret.second;
-        }
-
-        remove_key(inst3);
-        ASSERT_EQ(resource_mgr->evict_deleted_instance(inst3).first, MetaServiceCode::OK);
-        EXPECT_TRUE(resource_mgr->has_cached_version(inst3));
-
-        put_and_publish(inst3, make_instance(inst3, "uid_reclaim_3_new", "10.0.1.4"));
-
-        release_reader.store(true);
-        reader.join();
-        ASSERT_EQ(reader_ret.first, MetaServiceCode::OK) << reader_ret.second;
-    }
-
-    EXPECT_TRUE(resource_mgr->has_cached_version(inst3));
-    nodes.clear();
-    EXPECT_NE(resource_mgr->get_node("uid_reclaim_3_old", &nodes), "");
-    nodes.clear();
-    EXPECT_EQ(resource_mgr->get_node("uid_reclaim_3_new", &nodes), "");
-    EXPECT_EQ(nodes.size(), 1);
-
-    // Case 4: Delayed committed writer paused across physical deletion is rejected on resume
-    // and releases the deleted watermark upon exit.
-    const std::string inst4 = "inst_reclaim_4";
-    put_and_publish(inst4, make_instance(inst4, "uid_reclaim_4_0", "10.0.1.5"));
-    {
-        std::atomic<bool> writer_paused {false};
-        std::atomic<bool> release_writer {false};
-        std::atomic<bool> writer_done {false};
-        sp->set_call_back("ResourceManager::modify_nodes:after_commit_before_publish",
-                          [&](auto&&) {
-                              if (!writer_paused.exchange(true)) {
-                                  while (!release_writer.load()) {
-                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                                  }
-                              }
-                          });
         DORIS_CLOUD_DEFER {
             sp->clear_call_back("ResourceManager::modify_nodes:after_commit_before_publish");
         };
 
-        std::string writer_err;
-        std::thread writer([&]() {
+        std::string t3_err;
+        std::thread t3([&]() {
             DORIS_CLOUD_DEFER {
-                writer_done.store(true);
+                t3_done.store(true);
             };
-            NodeInfo n1 {Role::COMPUTE_NODE, inst4, "cluster_name_" + inst4, "cluster_" + inst4,
-                         make_node_pb("uid_reclaim_4_1", "10.0.1.6", 9050)};
-            writer_err = resource_mgr->modify_nodes(inst4, {n1}, {});
+            NodeInfo n3 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
+                         make_node_pb("opaque_node_3", "10.0.0.4", 9050)};
+            t3_err = resource_mgr->modify_nodes(inst_id, {n3}, {});
         });
         DORIS_CLOUD_DEFER {
-            release_writer.store(true);
-            if (writer.joinable()) {
-                writer.join();
+            release_t3.store(true);
+            if (t3.joinable()) {
+                t3.join();
             }
         };
 
-        if (!wait_until_paused(writer_paused, writer_done)) {
-            release_writer.store(true);
-            writer.join();
-            FAIL() << "writer did not pause, err=" << writer_err;
+        if (!wait_until_paused(t3_paused, t3_done)) {
+            release_t3.store(true);
+            t3.join();
+            FAIL() << "T3 did not pause before publish, err=" << t3_err;
         }
 
-        remove_key(inst4);
-        ASSERT_EQ(resource_mgr->evict_deleted_instance(inst4).first, MetaServiceCode::OK);
-        EXPECT_TRUE(resource_mgr->has_cached_version(inst4));
+        // Simulate remote MS2 committing opaque_node_4 directly to KV.
+        {
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+            std::string val;
+            ASSERT_EQ(txn->get(instance_key({inst_id}), &val), TxnErrorCode::TXN_OK);
+            InstanceInfoPB remote_pb;
+            ASSERT_TRUE(remote_pb.ParseFromString(val));
+            *remote_pb.mutable_clusters(0)->add_nodes() =
+                    make_node_pb("opaque_node_4", "10.0.0.5", 9050);
+            txn->put(instance_key({inst_id}), remote_pb.SerializeAsString());
+            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        }
 
-        release_writer.store(true);
-        writer.join();
-        ASSERT_EQ(writer_err, "");
-    }
-
-    nodes.clear();
-    EXPECT_NE(resource_mgr->get_node("uid_reclaim_4_0", &nodes), "");
-    nodes.clear();
-    EXPECT_NE(resource_mgr->get_node("uid_reclaim_4_1", &nodes), "");
-    EXPECT_FALSE(resource_mgr->has_cached_version(inst4));
-
-    // Case 5: Second physical deletion while an earlier deleted watermark still has in-flight
-    // publishers must stay discoverable via get_cached_instance_ids() and advance the deleted
-    // watermark so a second incarnation reader paused before publish is also rejected.
-    const std::string inst5 = "inst_reclaim_5";
-    put_and_publish(inst5, make_instance(inst5, "uid_reclaim_5_v1", "10.0.1.7"));
-    {
-        std::atomic<int> paused_count {0};
-        std::atomic<bool> release_all {false};
+        std::atomic<bool> r1_started {false};
         std::atomic<bool> r1_done {false};
-        std::atomic<bool> r2_done {false};
-        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
-                          [&](auto&&) {
-                              paused_count.fetch_add(1);
-                              while (!release_all.load()) {
-                                  std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                              }
-                          });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
-        };
-
-        auto wait_paused_count = [](const std::atomic<int>& count, int target,
-                                    const std::atomic<bool>& done) {
-            auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            while (count.load() < target && !done.load() &&
-                   std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            return count.load() >= target;
-        };
-
         std::pair<MetaServiceCode, std::string> r1_ret {MetaServiceCode::OK, ""};
         std::thread r1([&]() {
+            r1_started.store(true);
             DORIS_CLOUD_DEFER {
                 r1_done.store(true);
             };
-            r1_ret = resource_mgr->refresh_instance(inst5);
+            r1_ret = resource_mgr->refresh_instance(inst_id);
         });
         DORIS_CLOUD_DEFER {
-            release_all.store(true);
             if (r1.joinable()) {
                 r1.join();
             }
         };
 
-        if (!wait_paused_count(paused_count, 1, r1_done)) {
-            release_all.store(true);
-            r1.join();
-            FAIL() << "r1 did not pause, code=" << r1_ret.first << " msg=" << r1_ret.second;
-        }
+        wait_until_started(r1_started);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_FALSE(r1_done.load());
 
-        // First deletion leaves a deleted watermark pinned by r1.
-        remove_key(inst5);
-        ASSERT_EQ(resource_mgr->evict_deleted_instance(inst5).first, MetaServiceCode::OK);
-        EXPECT_EQ(resource_mgr->get_cached_instance_ids().count(inst5), 1);
+        release_t3.store(true);
+        t3.join();
+        r1.join();
+        ASSERT_EQ(t3_err, "");
+        ASSERT_EQ(r1_ret.first, MetaServiceCode::OK) << r1_ret.second;
+    }
 
-        // Recreate inst5 in KV (without publishing) and pause r2 holding the v2 snapshot.
-        {
-            InstanceInfoPB pb5_v2 = make_instance(inst5, "uid_reclaim_5_v2", "10.0.1.8");
-            std::unique_ptr<Transaction> txn;
-            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-            txn->put(instance_key({inst5}), pb5_v2.SerializeAsString());
-            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-        }
+    for (const char* uid : {"opaque_node_3", "opaque_node_4"}) {
+        nodes.clear();
+        EXPECT_EQ(resource_mgr->get_node(uid, &nodes), "") << uid;
+        EXPECT_EQ(nodes.size(), 1) << uid;
+    }
+
+    // Part 3: Delayed 1-arg refresh_instance(inst_id) paused after KV read vs concurrent writer.
+    // Writer T4 queues behind refresh_mtx_ until R2 finishes publishing, then commits and publishes
+    // opaque_node_5 so R2 cannot overwrite T4 afterwards.
+    {
+        std::atomic<bool> r2_paused {false};
+        std::atomic<bool> release_r2 {false};
+        std::atomic<bool> r2_done {false};
+        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
+                          [&](auto&&) {
+                              if (!r2_paused.exchange(true)) {
+                                  while (!release_r2.load()) {
+                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                  }
+                              }
+                          });
+        DORIS_CLOUD_DEFER {
+            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
+        };
 
         std::pair<MetaServiceCode, std::string> r2_ret {MetaServiceCode::OK, ""};
         std::thread r2([&]() {
             DORIS_CLOUD_DEFER {
                 r2_done.store(true);
             };
-            r2_ret = resource_mgr->refresh_instance(inst5);
+            r2_ret = resource_mgr->refresh_instance(inst_id);
         });
         DORIS_CLOUD_DEFER {
-            release_all.store(true);
+            release_r2.store(true);
             if (r2.joinable()) {
                 r2.join();
             }
         };
 
-        if (!wait_paused_count(paused_count, 2, r2_done)) {
-            release_all.store(true);
+        if (!wait_until_paused(r2_paused, r2_done)) {
+            release_r2.store(true);
             r2.join();
-            FAIL() << "r2 did not pause, code=" << r2_ret.first << " msg=" << r2_ret.second;
+            FAIL() << "R2 did not pause before publish, code=" << r2_ret.first
+                   << " msg=" << r2_ret.second;
         }
 
-        // Second physical deletion must still discover inst5 and advance its deleted watermark.
-        remove_key(inst5);
-        ASSERT_EQ(resource_mgr->get_cached_instance_ids().count(inst5), 1);
-        ASSERT_EQ(resource_mgr->evict_deleted_instance(inst5).first, MetaServiceCode::OK);
+        std::atomic<bool> t4_started {false};
+        std::atomic<bool> t4_done {false};
+        std::string t4_err;
+        std::thread t4([&]() {
+            t4_started.store(true);
+            DORIS_CLOUD_DEFER {
+                t4_done.store(true);
+            };
+            NodeInfo n5 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
+                         make_node_pb("opaque_node_5", "10.0.0.6", 9050)};
+            t4_err = resource_mgr->modify_nodes(inst_id, {n5}, {});
+        });
+        DORIS_CLOUD_DEFER {
+            if (t4.joinable()) {
+                t4.join();
+            }
+        };
 
-        release_all.store(true);
+        wait_until_started(t4_started);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_FALSE(t4_done.load());
+
+        release_r2.store(true);
         r2.join();
-        r1.join();
-        ASSERT_EQ(r1_ret.first, MetaServiceCode::OK) << r1_ret.second;
+        t4.join();
         ASSERT_EQ(r2_ret.first, MetaServiceCode::OK) << r2_ret.second;
+        ASSERT_EQ(t4_err, "");
     }
 
     nodes.clear();
-    EXPECT_NE(resource_mgr->get_node("uid_reclaim_5_v1", &nodes), "");
-    nodes.clear();
-    EXPECT_NE(resource_mgr->get_node("uid_reclaim_5_v2", &nodes), "");
-    EXPECT_FALSE(resource_mgr->has_cached_version(inst5));
+    EXPECT_EQ(resource_mgr->get_node("opaque_node_5", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
 }
 
 } // namespace doris::cloud

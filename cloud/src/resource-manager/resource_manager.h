@@ -17,15 +17,14 @@
 
 #pragma once
 
+#include <bthread/mutex.h>
 #include <gen_cpp/cloud.pb.h>
 
 #include <map>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 #include "meta-store/txn_kv.h"
 #include "meta-store/txn_kv_error.h"
@@ -224,83 +223,13 @@ public:
     virtual void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance);
 
     /**
-     * Refreshes the cache of given instance from provided InstanceInfoPB with an optional
-     * monotonic KV snapshot_version (>= 0). Out-of-order snapshots older than the version
-     * already cached for instance_id are ignored so post-commit and watcher publishers cannot
-     * regress the cache to a stale snapshot.
+     * Acquires the control-plane mutex that serializes KV read/commit and local cache
+     * publication across writers and refresh_instance(instance_id) without blocking
+     * hot-path readers on mtx_. Lock order: refresh_mtx_ -> mtx_.
      */
-    virtual void refresh_instance_with_version(const std::string& instance_id,
-                                               const InstanceInfoPB& instance,
-                                               int64_t snapshot_version);
-
-    /**
-     * Publishes a freshly committed InstanceInfoPB using txn->get_committed_version() so
-     * out-of-order commits cannot overwrite newer cache state. Falls back to re-reading from
-     * KV via refresh_instance(instance_id) if no valid committed version is available.
-     */
-    void publish_committed_instance(const std::string& instance_id, const InstanceInfoPB& instance,
-                                    Transaction* txn);
-
-    /**
-     * RAII guard that tracks an in-flight KV read/commit that may publish an InstanceInfoPB
-     * for instance_id. Acquire before reading or committing KV so physical deletion eviction
-     * retains the deleted version watermark until all in-flight publishers finish.
-     */
-    class PublishGuard {
-    public:
-        PublishGuard() = default;
-        PublishGuard(ResourceManager* mgr, std::string instance_id)
-                : mgr_(mgr), instance_id_(std::move(instance_id)) {}
-        ~PublishGuard() { release(); }
-
-        PublishGuard(const PublishGuard&) = delete;
-        PublishGuard& operator=(const PublishGuard&) = delete;
-
-        PublishGuard(PublishGuard&& other) noexcept
-                : mgr_(other.mgr_), instance_id_(std::move(other.instance_id_)) {
-            other.mgr_ = nullptr;
-        }
-
-        PublishGuard& operator=(PublishGuard&& other) noexcept {
-            if (this != &other) {
-                release();
-                mgr_ = other.mgr_;
-                instance_id_ = std::move(other.instance_id_);
-                other.mgr_ = nullptr;
-            }
-            return *this;
-        }
-
-    private:
-        void release() {
-            if (mgr_ != nullptr) {
-                mgr_->release_publish_guard(instance_id_);
-                mgr_ = nullptr;
-            }
-        }
-
-        ResourceManager* mgr_ = nullptr;
-        std::string instance_id_;
-    };
-
-    [[nodiscard]] PublishGuard acquire_publish_guard(const std::string& instance_id);
-
-    /**
-     * Verifies whether instance_id has been physically removed from KV. If absent, evicts its
-     * cached metadata and either reclaims its version watermark immediately (when no publisher
-     * is in flight) or retains a deleted watermark at read_version until all in-flight
-     * publishers finish.
-     */
-    virtual std::pair<MetaServiceCode, std::string> evict_deleted_instance(
-            const std::string& instance_id);
-
-    /**
-     * Returns all instance_ids currently tracked in cache (including startup-seeded entries and
-     * entries with in-flight publishers or pending deleted watermarks).
-     */
-    std::unordered_set<std::string> get_cached_instance_ids() const;
-
-    bool has_cached_version(const std::string& instance_id) const;
+    [[nodiscard]] std::unique_lock<bthread::Mutex> lock_instance_refresh() {
+        return std::unique_lock<bthread::Mutex>(refresh_mtx_);
+    }
 
     virtual bool is_version_read_enabled(std::string_view instance_id) const;
 
@@ -315,26 +244,15 @@ public:
             const std::vector<ClusterPB>& clusters_in_instance);
 
 private:
-    struct InstanceCacheVersion {
-        int64_t version = -1;
-        bool deleted = false;
-        size_t in_flight = 0;
-    };
-
     void add_cluster_to_index_no_lock(const std::string& instance_id, const ClusterPB& cluster);
-
-    void release_publish_guard(const std::string& instance_id);
-
-    void evict_deleted_instance_with_version(const std::string& instance_id, int64_t read_version);
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 
+    // Serializes instance metadata KV read/commit + cache refresh; never held by hot-path readers.
+    bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo
     std::multimap<std::string, NodeInfo> node_info_;
-
-    // instance_id -> highest KV version published/evicted and in-flight count (protected by mtx_)
-    std::unordered_map<std::string, InstanceCacheVersion> instance_cache_version_;
 
     // instance_id -> MultiVersionStatus
     std::unordered_map<std::string, MultiVersionStatus> instance_multi_version_status_;

@@ -2573,14 +2573,16 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_id=" << request->instance_id() << " instance_key=" << hex(key);
-    auto publish_guard = resource_mgr_->acquire_publish_guard(instance_id);
-    err = txn->commit();
-    if (err != TxnErrorCode::TXN_OK) {
-        code = cast_as<ErrCategory::COMMIT>(err);
-        msg = fmt::format("failed to commit kv txn, err={}", err);
-        LOG(WARNING) << msg;
-    } else if (initial_fe_cluster != nullptr) {
-        resource_mgr_->publish_committed_instance(instance_id, instance, txn.get());
+    {
+        auto refresh_lock = resource_mgr_->lock_instance_refresh();
+        err = txn->commit();
+        if (err != TxnErrorCode::TXN_OK) {
+            code = cast_as<ErrCategory::COMMIT>(err);
+            msg = fmt::format("failed to commit kv txn, err={}", err);
+            LOG(WARNING) << msg;
+        } else if (initial_fe_cluster != nullptr) {
+            resource_mgr_->refresh_instance(instance_id, instance);
+        }
     }
 
     const bool include_self = err != TxnErrorCode::TXN_OK || initial_fe_cluster == nullptr;
