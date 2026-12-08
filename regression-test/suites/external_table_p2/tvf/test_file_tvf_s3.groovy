@@ -173,11 +173,10 @@ suite("test_file_tvf_s3", "p2") {
     try {
         ak = context.config.otherConfigs.get("AWSAK")
         sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = requireStorageConfig("AWSEndpoint")
-        region = requireStorageConfig("AWSRegion")
-        bucket = requireStorageConfig("AWSS3Bucket")
-
         if (ak != null && sk != null) {
+            s3_endpoint = requireStorageConfig("AWSEndpoint")
+            region = requireStorageConfig("AWSRegion")
+            bucket = requireStorageConfig("AWSS3Bucket")
             outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
             file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "region", "false");

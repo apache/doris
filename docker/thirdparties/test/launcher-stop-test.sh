@@ -28,11 +28,16 @@ for file in \
     run-thirdparties-docker.sh docker-command.sh docker-health.sh \
     juicefs-helpers.sh custom_settings.env \
     docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh \
+    docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh \
+    docker-compose/hive/scripts/bootstrap/paimon-hms-fixtures.sh \
     docker-compose/hive/hive-3x_settings.env \
     docker-compose/hive/hadoop-hive.env.tpl \
     docker-compose/hive/hadoop-hive-3x.env.tpl \
     docker-compose/hive/hive-3x.yaml.tpl \
-    docker-compose/fluss/fluss.env.tpl docker-compose/fluss/fluss.yaml.tpl; do
+    docker-compose/fluss/fluss.env.tpl docker-compose/fluss/fluss.yaml.tpl \
+    docker-compose/kerberos/hadoop-hive.env.tpl docker-compose/kerberos/kerberos.yaml.tpl \
+    docker-compose/kerberos/kerberos1_settings.env docker-compose/kerberos/kerberos2_settings.env \
+    docker-compose/kerberos/conf/{kdc.conf,krb5.conf,core-site.xml,hdfs-site.xml,hive-site.xml}.tpl; do
     mkdir -p "$(dirname "${fixture}/${file}")"
     cp "${ROOT}/${file}" "${fixture}/${file}"
 done
@@ -77,5 +82,10 @@ grep -q ' down$' "${STOP_TEST_DOCKER_LOG}"
 bash "${fixture}/run-thirdparties-docker.sh" -c fluss --stop \
     >"${test_dir}/fluss-stop.log" 2>&1
 grep -q '/fluss/fluss.yaml ' "${STOP_TEST_DOCKER_LOG}"
+enablePaimonHms=true PAIMON_HMS_PROVIDERS='' \
+    bash "${fixture}/run-thirdparties-docker.sh" -c kerberos --stop \
+    >"${test_dir}/kerberos-stop.log" 2>&1
+grep -q '/kerberos/kerberos.yaml .*down --remove-orphans$' "${STOP_TEST_DOCKER_LOG}"
 echo "Hive stop bypasses data preparation and only tears down compose"
 echo "Fluss stop needs no network-address discovery"
+echo "Kerberos stop bypasses Paimon provider selection"

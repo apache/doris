@@ -136,12 +136,14 @@ suite("test_paimon_hms_catalog", "p2,external") {
     ]
     def defaultProviders = ["hdfs", "kerberos", "oss", "obs", "cos", "s3", "gcs"]
     String configuredProviders = context.config.otherConfigs.get("paimonHmsProviders")
-    def providers = configuredProviders == null ? defaultProviders :
+    def requestedProviders = configuredProviders == null ? defaultProviders :
             configuredProviders.replaceAll(/\s+/, "").split(",", -1).toList()
-    if (!defaultProviders.containsAll(providers) || providers.toSet().size() != providers.size()) {
+    if (!defaultProviders.containsAll(requestedProviders) || requestedProviders.toSet().size() != requestedProviders.size()) {
         throw new IllegalArgumentException("Invalid paimonHmsProviders: ${configuredProviders}. Expected distinct providers from ${defaultProviders}")
     }
 
+    // The golden output reader visits blocks in file order, regardless of the selector order.
+    def providers = defaultProviders.findAll { requestedProviders.contains(it) }
     // Keep the native and JNI checks and existing golden tags for each selected provider.
     ["", "support_"].each { support ->
         if (providers.contains("hdfs")) {

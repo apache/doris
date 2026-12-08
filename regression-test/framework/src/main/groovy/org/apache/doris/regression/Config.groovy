@@ -358,6 +358,7 @@ class Config {
             }
             config = Config.fromConfigObject(configObj)
         }
+        config.otherConfigs.putAll(cmd.getOptionProperties("conf"))
         fillDefaultConfig(config)
 
         config.suitePath = FileUtils.getCanonicalPath(cmd.getOptionValue(pathOpt, config.suitePath))
@@ -605,9 +606,6 @@ class Config {
         } else {
             throw new Exception("The s3Source '${config.s3Source}' is invalid, optional values ${s3SourceList}")
         }
-
-        Properties props = cmd.getOptionProperties("conf")
-        config.otherConfigs.putAll(props)
 
         // mainly auth_xxx cases use defaultDb, these suites better not use defaultDb
         config.createDefaultDb()

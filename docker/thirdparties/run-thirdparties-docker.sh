@@ -1723,9 +1723,11 @@ start_kerberos() {
     # auxlib must exist even when the fixture is off: kerberos1 mounts it read-only.
     mkdir -p "${KERBEROS_DIR}/conf/kerberos1" "${KERBEROS_DIR}/conf/kerberos2" \
         "${KERBEROS_DIR}/two-kerberos-hives" "${KERBEROS_DIR}/auxlib"
-    resolve_kerberos_paimon_env || return
-    if [[ "${enablePaimonHms}" == "true" && "${STOP}" -ne 1 ]]; then
-        download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib" || return
+    if [[ "${STOP}" -ne 1 ]]; then
+        resolve_kerberos_paimon_env || return
+        if [[ "${enablePaimonHms}" == "true" ]]; then
+            download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib" || return
+        fi
     fi
     for i in {1..2}; do
         . "${KERBEROS_DIR}/kerberos${i}_settings.env"
