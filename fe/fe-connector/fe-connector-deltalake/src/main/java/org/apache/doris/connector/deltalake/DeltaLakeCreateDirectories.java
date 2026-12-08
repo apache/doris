@@ -41,6 +41,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
@@ -113,6 +114,7 @@ final class DeltaLakeCreateDirectories extends DefaultFileSystemClient implement
         }
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof CommitStateUnknownException || cause instanceof ConcurrentWriteException
+                    || cause instanceof SQLException sql && "08007".equals(sql.getSQLState())
                     || cause instanceof TableAlreadyExistsException
                     || (cause instanceof CommitFailedException && ((CommitFailedException) cause).isConflict())) {
                 return;

@@ -67,6 +67,13 @@ class DeltaLakeSnapshotPinTest {
         Snapshot snapshot = TableManager.loadSnapshot(table.toString()).build(engine);
         var ordinary = new DeltaLakeTableHandle("db", "table", snapshot);
         var historical = ordinary.withTimeTravel(true);
+        Assertions.assertSame(ordinary, ordinary.withTimeTravel(false));
+        Assertions.assertSame(historical, historical.withTimeTravel(true));
+        var range = new DeltaLakeCdfRange(0, 0, 0);
+        var changes = historical.withCdf(range);
+        Assertions.assertSame(changes, changes.withCdf(new DeltaLakeCdfRange(0, 0, 0)));
+        Assertions.assertNotSame(changes, changes.withCdf(new DeltaLakeCdfRange(1, 0, 0)));
+        Assertions.assertEquals(range, changes.cdf());
         Assertions.assertFalse(ordinary.isTimeTravel());
         Assertions.assertTrue(historical.isTimeTravel());
         Assertions.assertTrue(historical.withoutSnapshot().isTimeTravel());

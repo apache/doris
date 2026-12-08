@@ -577,9 +577,9 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         long version = incremental ? snapshot.getSchemaId() : snapshot.getSnapshotId();
         DeltaLakeTableHandle pinned = delta.getVersion() == version ? delta : loadVersion(session, delta, version);
         pinned.verifySnapshotTableId(snapshot.getProperties().getOrDefault(SNAPSHOT_TABLE_ID, delta.getTableId()));
-        DeltaLakeTableHandle result = incremental ? pinned.withCdf(DeltaLakeCdfRange.fromPin(snapshot)) : pinned;
-        // Per-reference copies keep ordinary and explicit historical reads at the same version independent.
-        result = result.withTimeTravel("time-travel".equals(snapshot.getProperties().get(READ_MODE)));
+        DeltaLakeTableHandle result = DeltaLakeStatementScope.handleView(session, pinned,
+                "time-travel".equals(snapshot.getProperties().get(READ_MODE)),
+                incremental ? DeltaLakeCdfRange.fromPin(snapshot) : null);
         DeltaLakeStatementScope.recordRead(session, result, runtime);
         return result;
     }

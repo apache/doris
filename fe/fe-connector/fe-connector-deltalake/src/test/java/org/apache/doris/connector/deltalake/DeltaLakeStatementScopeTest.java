@@ -18,12 +18,14 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 
@@ -38,6 +40,9 @@ import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -49,6 +54,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 class DeltaLakeStatementScopeTest extends DeltaLakeWriteTestBase {
     private TestingConnectorSession session(String query, long catalog, ConnectorStatementScope scope) {
@@ -73,6 +79,119 @@ class DeltaLakeStatementScopeTest extends DeltaLakeWriteTestBase {
         try (var tx = txn(latest(), "c-e")) {
             report(tx, "c-e", sequence);
             tx.commit();
+        }
+    }
+
+    private ConnectorStatementScope guardedScope(ConnectorStatementScope delegate) {
+        ThreadLocal<Boolean> loading = ThreadLocal.withInitial(() -> false);
+        return new ConnectorStatementScope() {
+            @Override
+            public <T> T computeIfAbsent(String key, Supplier<T> loader) {
+                Assertions.assertFalse(loading.get(), "Host statement loader re-entered");
+                return delegate.computeIfAbsent(key, () -> {
+                    loading.set(true);
+                    try {
+                        return loader.get();
+                    } finally {
+                        loading.remove();
+                    }
+                });
+            }
+
+            @Override
+            public void closeAll() {
+                delegate.closeAll();
+            }
+        };
+    }
+
+    private ConnectorMvccSnapshot viewPin(DeltaLakeTableHandle handle, long version, boolean historical) {
+        return ConnectorMvccSnapshot.builder().snapshotId(version).schemaId(version).retainSchema(true)
+                .property(DeltaLakeConnectorMetadata.TABLE_ID, handle.getTableId())
+                .property(DeltaLakeConnectorMetadata.SNAPSHOT_TABLE_ID, handle.getSnapshotTableId())
+                .property(DeltaLakeConnectorMetadata.READ_MODE, historical ? "time-travel" : "ordinary").build();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void appliedViewsReuseVersionsWithoutMixingReadModes(boolean sameVersion, boolean historicalFirst)
+            throws Exception {
+        create();
+        append();
+        var handle = new DeltaLakeTableHandle("db", "t", latest());
+        long version = sameVersion ? 1 : 0;
+        var scope = guardedScope(new TestingConnectorSession(QUERY).getStatementScope());
+        var statement = session(QUERY, 1, scope);
+        var raw = Map.of("warehouse", warehouse.toString());
+        AtomicInteger reads = new AtomicInteger();
+        AtomicBoolean denied = new AtomicBoolean();
+        try (var cache = CatalogMetaCache.unmanaged(); var caller = countingRuntime(reads, denied);
+                var metadata = new DeltaLakeConnectorMetadata(caller, caller.properties,
+                        new DeltaLakeSnapshotCache(cache, raw), new DeltaLakeStatisticsCache(cache, raw),
+                        new DeltaLakePartitionFreshness(cache, raw), cache)) {
+            var firstPin = viewPin(handle, version, historicalFirst);
+            var secondPin = viewPin(handle, version, !historicalFirst);
+            var first = (DeltaLakeTableHandle) metadata.applySnapshot(statement, handle, firstPin);
+            int loaded = reads.get();
+            Assertions.assertEquals(!sameVersion, loaded > 0);
+            denied.set(true); // Neither a repeated apply nor changing only mode may reload the version.
+            var second = (DeltaLakeTableHandle) metadata.applySnapshot(statement, handle, secondPin);
+            Assertions.assertNotSame(first, second);
+            Assertions.assertEquals(historicalFirst, first.isTimeTravel());
+            Assertions.assertEquals(!historicalFirst, second.isTimeTravel());
+            Assertions.assertFalse(handle.isTimeTravel());
+            Assertions.assertSame(first, metadata.applySnapshot(statement, handle, firstPin));
+            Assertions.assertSame(second, metadata.applySnapshot(statement, handle, secondPin));
+            Assertions.assertSame(first, metadata.applySnapshot(statement, first, firstPin));
+            Assertions.assertSame(second, metadata.applySnapshot(statement, second, secondPin));
+            Assertions.assertSame(first.snapshot(null, null), second.snapshot(null, null));
+            Assertions.assertSame(first.reference(), second.reference());
+            Assertions.assertEquals(loaded, reads.get());
+            Assertions.assertTrue(DeltaLakeStatementScope.readFence(statement, handle, caller).isSelfRead(version));
+        } finally {
+            scope.closeAll();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void handleViewsDoNotCacheWithoutAStatementScope(boolean noneScope) throws Exception {
+        var base = new DeltaLakeTableHandle("db", "t", create()).asSystemTable(DeltaLakeTableKind.CHANGES);
+        var noScope = noneScope ? new TestingConnectorSession(QUERY) {
+            @Override
+            public ConnectorStatementScope getStatementScope() {
+                return ConnectorStatementScope.NONE;
+            }
+
+            @Override
+            public String getQueryId() {
+                throw new AssertionError("No-scope decoration must not access a statement memo");
+            }
+        } : null;
+        var range = new DeltaLakeCdfRange(0, 0, 0);
+        var first = DeltaLakeStatementScope.handleView(noScope, base, true, range);
+        var second = DeltaLakeStatementScope.handleView(noScope, base, true, new DeltaLakeCdfRange(0, 0, 0));
+        Assertions.assertNotSame(first, second);
+        Assertions.assertSame(first.snapshot(null, null), second.snapshot(null, null));
+        Assertions.assertTrue(first.isTimeTravel());
+        Assertions.assertEquals(range, first.cdf());
+        Assertions.assertFalse(base.isTimeTravel());
+    }
+
+    @Test
+    void viewKeysRetainBaseIdentityAndQueryIsolation() throws Exception {
+        Snapshot snapshot = create();
+        var base = new DeltaLakeTableHandle("db", "t", snapshot);
+        var twin = new DeltaLakeTableHandle("db", "t", base.reference(), snapshot);
+        var statement = new TestingConnectorSession(QUERY);
+        try {
+            var first = DeltaLakeStatementScope.handleView(statement, base, true, null);
+            Assertions.assertSame(first, DeltaLakeStatementScope.handleView(statement, base, true, null));
+            Assertions.assertNotSame(first, DeltaLakeStatementScope.handleView(statement, twin, true, null));
+            var next = session("next-query", 1, statement.getStatementScope());
+            Assertions.assertNotSame(first, DeltaLakeStatementScope.handleView(next, base, true, null));
+        } finally {
+            statement.getStatementScope().closeAll();
         }
     }
 

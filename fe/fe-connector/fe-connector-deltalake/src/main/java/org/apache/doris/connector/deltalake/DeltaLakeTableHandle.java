@@ -28,6 +28,7 @@ import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.engine.Engine;
 
+import java.util.Objects;
 import java.util.Optional;
 
 /** Immutable statement coordinates; the in-memory snapshot avoids replay throughout planning. */
@@ -92,6 +93,9 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     }
 
     DeltaLakeTableHandle withCdf(DeltaLakeCdfRange range) {
+        if (Objects.equals(cdf, range)) {
+            return this;
+        }
         return new DeltaLakeTableHandle(database, table, reference, tableId, getSnapshotTableId(), version,
                 snapshot, kind, range, timeTravel);
     }
@@ -101,6 +105,9 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     }
 
     DeltaLakeTableHandle withTimeTravel(boolean explicit) {
+        if (timeTravel == explicit) {
+            return this;
+        }
         return new DeltaLakeTableHandle(database, table, reference, tableId, getSnapshotTableId(), version,
                 snapshot, kind, cdf, explicit);
     }

@@ -41,6 +41,7 @@ final class DeltaLakeStatementScope {
 
     static final String DATA_SNAPSHOT_NAMESPACE = "deltalake.data-snapshot";
     static final String FILE_COUNT_NAMESPACE = "deltalake.file-count";
+    static final String HANDLE_VIEW_NAMESPACE = "deltalake.handle-view";
 
     /** Observed only at this statement's fixed table identity/version; never a cross-query cache. */
     static final class FileCount {
@@ -53,6 +54,26 @@ final class DeltaLakeStatementScope {
     }
 
     private DeltaLakeStatementScope() {
+    }
+
+    // DeltaLakeTableHandle uses Object identity; distinct references must not borrow each other's views.
+    private record HandleView(DeltaLakeTableHandle base, boolean timeTravel, DeltaLakeCdfRange cdf) {
+        DeltaLakeTableHandle decorate() {
+            return (cdf == null ? base : base.withCdf(cdf)).withTimeTravel(timeTravel);
+        }
+    }
+
+    static DeltaLakeTableHandle handleView(ConnectorSession session, DeltaLakeTableHandle base,
+            boolean timeTravel, DeltaLakeCdfRange cdf) {
+        HandleView key = new HandleView(base, timeTravel, cdf);
+        if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
+            return key.decorate();
+        }
+        // Only allocate the private memo in the host loader. Version IO has already completed, and
+        // decorating a view neither resolves another scope entry nor records a read dependency.
+        Map<HandleView, DeltaLakeTableHandle> views = session.getStatementScope().computeIfAbsent(
+                HANDLE_VIEW_NAMESPACE + ":" + session.getQueryId(), ConcurrentHashMap::new);
+        return views.computeIfAbsent(key, HandleView::decorate);
     }
 
     private record Coordinate(String tableId, long version) {

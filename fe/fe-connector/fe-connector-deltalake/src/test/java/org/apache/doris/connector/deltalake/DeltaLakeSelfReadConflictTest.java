@@ -218,7 +218,8 @@ class DeltaLakeSelfReadConflictTest extends DeltaLakeWriteTestBase {
                     pin = metadata.beginQuerySnapshot(pending.session(), handle).orElseThrow();
                 }
                 // FE can prune missing B without calling planScan/streamSplits. COUNT(B) is still a dependency.
-                metadata.applySnapshot(pending.session(), handle, pin);
+                var restored = metadata.applySnapshot(pending.session(), handle, pin);
+                Assertions.assertSame(restored, metadata.applySnapshot(pending.session(), handle, pin));
                 Assertions.assertTrue(DeltaLakeStatementScope.readFence(pending.session(),
                         (DeltaLakeTableHandle) handle, runtime).isSelfRead(1));
                 Assertions.assertFalse(coldRows().containsKey("B"));
