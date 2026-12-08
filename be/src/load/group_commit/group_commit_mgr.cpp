@@ -450,14 +450,6 @@ Status GroupCommitTable::_submit_create_group_commit_load() {
                             create_dep->set_ready();
                             success_load_ids.emplace_back(id);
                         }
-                    } else if (std::get<5>(load_info) &&
-                               created_load_block_queue->schema_version == std::get<2>(load_info) &&
-                               created_load_block_queue->index_size == std::get<3>(load_info)) {
-                        // Matching schema but different execution types means the switch raced
-                        // this plan. Fail just this request before it can write mixed WAL.
-                        _incompatible_load_ids.emplace(id);
-                        create_dep->set_ready();
-                        success_load_ids.emplace_back(id);
                     } else if (created_load_block_queue->schema_version > std::get<2>(load_info) ||
                                (created_load_block_queue->schema_version ==
                                         std::get<2>(load_info) &&

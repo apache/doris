@@ -2501,8 +2501,7 @@ void ColumnVariant::insert_indices_from(const IColumn& src, const uint32_t* indi
         throw_incompatible_variant_layout();
     }
 
-    bool src_can_do_quick_insert =
-            src_v != nullptr && src_v->is_scalar_variant() && src_v->is_finalized();
+    bool src_can_do_quick_insert = src_v->is_scalar_variant() && src_v->is_finalized();
     // num_rows == 0 means this column is empty, we not need to check it type
     if (num_rows == 0 && src_can_do_quick_insert) {
         // add a new root column, and insert from src root column
