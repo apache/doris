@@ -293,7 +293,7 @@ public class IcebergWritePlanProviderTest {
                             WriteOperation.UPDATE, WriteOperation.MERGE, WriteOperation.REWRITE)) {
                         // Even an INSERT into id alone writes a data file with the full spatial target schema.
                         WriteHandle handle = operation == WriteOperation.INSERT ? insertOnlyId(table, "spatial")
-                                : new WriteHandle(new IcebergTableHandle("db1", "spatial"));
+                                : new WriteHandle(pinnedTableHandle(table, "spatial"));
                         handle.writeOperation(operation).overwrite(operation == WriteOperation.OVERWRITE);
                         String message = IcebergWriterHelper.getFormatVersion(table) < 3
                                 ? "spatial columns require format-version >= 3" : "spatial columns require Parquet";
