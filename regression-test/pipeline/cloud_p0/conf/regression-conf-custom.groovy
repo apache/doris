@@ -51,7 +51,6 @@ excludeSuites = "000_the_start_sentinel_do_not_touch," + // keep this line as th
     "test_nereids_show_backup," +
     "check_meta,"+
     "test_checker,"+
-    "test_recycler_expired_stage_objects," +
     "test_recycler_inverted_index," +
     "test_recycler_with_drop_column," +
     "test_recycler_with_drop_db," +

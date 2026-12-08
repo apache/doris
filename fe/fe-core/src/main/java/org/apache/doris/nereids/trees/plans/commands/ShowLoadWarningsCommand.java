@@ -22,9 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.cloud.load.CloudLoadManager;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
@@ -257,13 +255,7 @@ public class ShowLoadWarningsCommand extends ShowCommand {
     private ShowResultSet handleShowLoadWarningV2(Database db) throws AnalysisException {
         LoadManager loadManager = Env.getCurrentEnv().getLoadManager();
         if (label != null) {
-            List<List<Comparable>> loadJobInfosByDb;
-            if (!Config.isCloudMode()) {
-                loadJobInfosByDb = loadManager.getLoadJobInfosByDb(db.getId(), label, true, null);
-            } else {
-                loadJobInfosByDb = ((CloudLoadManager) loadManager)
-                    .getLoadJobInfosByDb(db.getId(), label, true, null, null, null, false, null, false, null, false);
-            }
+            List<List<Comparable>> loadJobInfosByDb = loadManager.getLoadJobInfosByDb(db.getId(), label, true, null);
             if (CollectionUtils.isEmpty(loadJobInfosByDb)) {
                 throw new AnalysisException("job does not exist");
             }

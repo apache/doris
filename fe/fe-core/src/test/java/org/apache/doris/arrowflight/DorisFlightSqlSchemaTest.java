@@ -544,7 +544,7 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     void commandsWithUnknownOrDynamicMetadataKeepThePlaceholder() throws Exception {
         for (String query : Arrays.asList("SHOW PYTHON PACKAGES IN '3.11'", "DESC schema_input ALL",
                 "SHOW DATA FROM schema_input", "SHOW PARTITIONS FROM schema_input", "SHOW QUERY STATS",
-                "COPY INTO schema_input FROM @~", "WARM UP CLUSTER target WITH CLUSTER source",
+                "WARM UP CLUSTER target WITH CLUSTER source",
                 "WARM UP SELECT * FROM schema_input", "SET @multi = 2; SELECT @multi")) {
             assertKeepsPlaceholder(query);
         }
