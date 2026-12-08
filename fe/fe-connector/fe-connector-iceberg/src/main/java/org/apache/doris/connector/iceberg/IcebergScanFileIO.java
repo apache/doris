@@ -22,6 +22,8 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestListFile;
+import org.apache.iceberg.encryption.NativeEncryptionInputFile;
+import org.apache.iceberg.encryption.NativeEncryptionKeyMetadata;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
@@ -83,66 +85,98 @@ final class IcebergScanFileIO implements IcebergV4FileIO.Delegating {
     }
 
     private InputFile guarded(InputFile input) {
-        return new InputFile() {
-            @Override
-            public long getLength() {
-                checkCancelled.run();
-                return input.getLength();
-            }
+        // The SDK recognizes Parquet module encryption by this interface, before opening any stream.
+        // Guard the underlying encrypted input too, so preserving the type cannot bypass cancellation.
+        return input instanceof NativeEncryptionInputFile
+                ? new GuardedNativeInputFile((NativeEncryptionInputFile) input) : new GuardedInputFile(input);
+    }
 
-            @Override
-            public boolean exists() {
-                checkCancelled.run();
-                return input.exists();
-            }
+    private class GuardedInputFile implements InputFile {
+        private final InputFile input;
 
-            @Override
-            public String location() {
-                return input.location();
-            }
+        private GuardedInputFile(InputFile input) {
+            this.input = input;
+        }
 
-            @Override
-            public SeekableInputStream newStream() {
-                checkCancelled.run();
-                SeekableInputStream stream = input.newStream();
-                return new SeekableInputStream() {
-                    @Override
-                    public long getPos() throws IOException {
-                        return stream.getPos();
-                    }
+        @Override
+        public long getLength() {
+            checkCancelled.run();
+            return input.getLength();
+        }
 
-                    @Override
-                    public void seek(long position) throws IOException {
-                        checkCancelled.run();
-                        stream.seek(position);
-                    }
+        @Override
+        public boolean exists() {
+            checkCancelled.run();
+            return input.exists();
+        }
 
-                    @Override
-                    public int read() throws IOException {
-                        checkCancelled.run();
-                        return stream.read();
-                    }
+        @Override
+        public String location() {
+            return input.location();
+        }
 
-                    @Override
-                    public int read(byte[] bytes, int offset, int length) throws IOException {
-                        checkCancelled.run();
-                        return stream.read(bytes, offset, length);
-                    }
+        @Override
+        public SeekableInputStream newStream() {
+            checkCancelled.run();
+            SeekableInputStream stream = input.newStream();
+            return new SeekableInputStream() {
+                @Override
+                public long getPos() throws IOException {
+                    return stream.getPos();
+                }
 
-                    @Override
-                    public long skip(long count) throws IOException {
-                        checkCancelled.run();
-                        return stream.skip(count);
-                    }
+                @Override
+                public void seek(long position) throws IOException {
+                    checkCancelled.run();
+                    stream.seek(position);
+                }
 
-                    @Override
-                    public void close() throws IOException {
-                        // Closing belongs to the SDK reader, including when cancelled.
-                        stream.close();
-                    }
-                };
-            }
-        };
+                @Override
+                public int read() throws IOException {
+                    checkCancelled.run();
+                    return stream.read();
+                }
+
+                @Override
+                public int read(byte[] bytes, int offset, int length) throws IOException {
+                    checkCancelled.run();
+                    return stream.read(bytes, offset, length);
+                }
+
+                @Override
+                public long skip(long count) throws IOException {
+                    checkCancelled.run();
+                    return stream.skip(count);
+                }
+
+                @Override
+                public void close() throws IOException {
+                    // Closing belongs to the SDK reader, including when cancelled.
+                    stream.close();
+                }
+            };
+        }
+    }
+
+    private final class GuardedNativeInputFile extends GuardedInputFile implements NativeEncryptionInputFile {
+        private final NativeEncryptionInputFile input;
+
+        private GuardedNativeInputFile(NativeEncryptionInputFile input) {
+            super(input);
+            this.input = input;
+        }
+
+        @Override
+        public NativeEncryptionKeyMetadata keyMetadata() {
+            checkCancelled.run();
+            return input.keyMetadata();
+        }
+
+        @Override
+        public InputFile encryptedInputFile() {
+            checkCancelled.run();
+            return new GuardedInputFile(input.encryptedInputFile());
+        }
     }
 
     @Override

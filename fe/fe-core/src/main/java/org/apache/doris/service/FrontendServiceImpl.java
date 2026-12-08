@@ -1154,6 +1154,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TFetchSplitBatchResult fetchSplitBatch(TFetchSplitBatchRequest request) throws TException {
         TFetchSplitBatchResult result = new TFetchSplitBatchResult();
+        // Source ids restart from zero with the FE. An old query must not drain a new query's
+        // same-numbered source after reconnecting; absent/zero UUIDs preserve legacy callers.
+        if (request.isSetFeProcessUuid() && request.getFeProcessUuid() != 0
+                && request.getFeProcessUuid() != exeEnv.getProcessUUID()) {
+            result.status = new TStatus(TStatusCode.NOT_FOUND);
+            result.status.addToErrorMsgs("Split source belongs to a different frontend process");
+            return result;
+        }
         SplitSource splitSource =
                 Env.getCurrentEnv().getSplitSourceManager().getSplitSource(request.getSplitSourceId());
         if (splitSource == null) {

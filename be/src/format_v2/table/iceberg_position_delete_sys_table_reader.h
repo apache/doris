@@ -71,6 +71,7 @@ private:
     Status _build_delete_file_projected_columns(std::vector<ColumnDefinition>* columns) const;
     const std::string& _delete_file_output_path() const;
 
+    ShardedKVCache* _deletion_vector_cache = nullptr;
     TFileRangeDesc _current_range;
     const TIcebergFileDesc* _iceberg_file_desc = nullptr;
     const TIcebergDeleteFileDesc* _delete_file_desc = nullptr;

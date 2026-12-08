@@ -296,22 +296,22 @@ Status read_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file,
     DBUG_EXECUTE_IF("IcebergDeleteFileReader.read_deletion_vector.should_stop",
                     { return Status::EndOfFile("stop read."); });
 
-    TFileRangeDesc delete_range = build_iceberg_delete_file_range(
-            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1);
-    if (options.fs_name != nullptr && !options.fs_name->empty()) {
-        delete_range.__set_fs_name(*options.fs_name);
-    }
-    delete_range.start_offset = delete_file.content_offset;
-    delete_range.size = delete_file.content_size_in_bytes;
-
-    // Iceberg v3 deletion-vector-v1 blobs are uncompressed and metadata provides the exact range.
-    // Parse the Puffin footer first if future blob types or compression codecs are supported.
-    DeletionVectorReader dv_reader(options.state, options.profile, *options.scan_params,
-                                   delete_range, options.io_ctx);
+    DeleteFileDesc desc;
+    desc.path = delete_file.path;
+    desc.file_size = delete_file.__isset.file_size ? delete_file.file_size : -1;
+    desc.fs_name = options.fs_name == nullptr ? "" : *options.fs_name;
+    desc.start_offset = delete_file.content_offset;
+    desc.size = delete_file.content_size_in_bytes;
+    desc.format = DeleteFileDesc::Format::ICEBERG;
+    desc.encryption_info =
+            delete_file.__isset.encryption_info ? &delete_file.encryption_info : nullptr;
+    // Puffin ranges address decrypted bytes; the shared reader translates them to authenticated AGS1 blocks.
+    DeletionVectorReader dv_reader(options.state, options.profile, *options.scan_params, desc,
+                                   options.io_ctx, options.cache);
     RETURN_IF_ERROR(dv_reader.open());
 
     std::vector<char> buf(bytes_read);
-    const auto read_status = dv_reader.read_at(delete_range.start_offset, {buf.data(), bytes_read});
+    const auto read_status = dv_reader.read_at(desc.start_offset, {buf.data(), bytes_read});
     if (options.deletion_vector_file_cache_stats != nullptr) {
         options.deletion_vector_file_cache_stats->merge_from(dv_reader.file_cache_statistics());
     }
