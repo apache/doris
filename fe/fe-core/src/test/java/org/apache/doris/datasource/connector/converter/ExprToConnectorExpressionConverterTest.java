@@ -17,7 +17,12 @@
 
 package org.apache.doris.datasource.connector.converter;
 
+import org.apache.doris.analysis.CastExpr;
+import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.connector.spi.pushdown.ConnectorFunctionCall;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -59,6 +64,25 @@ public class ExprToConnectorExpressionConverterTest {
         ConnectorExpression converted = ExprToConnectorExpressionConverter.convert(literal.toLegacyLiteral());
         Assertions.assertInstanceOf(ConnectorLiteral.class, converted);
         return (ConnectorLiteral) converted;
+    }
+
+    @Test
+    public void timestampCastsDoNotBecomeDirectColumnBounds() {
+        SlotRef column = new SlotRef(null, "ts");
+        column.setType(ScalarType.createTimeStampTzType(6));
+        Assertions.assertInstanceOf(ConnectorColumnRef.class,
+                ExprToConnectorExpressionConverter.convert(column));
+        Assertions.assertInstanceOf(ConnectorColumnRef.class, ExprToConnectorExpressionConverter.convert(
+                new CastExpr(column.getType(), column, true)));
+        CastExpr reduced = new CastExpr(ScalarType.createTimeStampTzType(0), column, true);
+        Assertions.assertInstanceOf(ConnectorFunctionCall.class,
+                ExprToConnectorExpressionConverter.convert(reduced));
+        // Widening again cannot restore the fractional digits discarded by the inner cast.
+        Assertions.assertInstanceOf(ConnectorFunctionCall.class, ExprToConnectorExpressionConverter.convert(
+                new CastExpr(column.getType(), reduced, true)));
+        CastExpr text = new CastExpr(ScalarType.createVarcharType(64), column, true);
+        Assertions.assertInstanceOf(ConnectorFunctionCall.class, ExprToConnectorExpressionConverter.convert(
+                new CastExpr(column.getType(), text, true)));
     }
 
     @Test

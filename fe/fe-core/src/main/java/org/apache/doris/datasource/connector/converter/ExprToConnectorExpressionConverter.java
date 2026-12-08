@@ -108,6 +108,12 @@ public final class ExprToConnectorExpressionConverter {
         } else if (expr instanceof LiteralExpr) {
             return convertLiteral((LiteralExpr) expr);
         } else if (expr instanceof CastExpr) {
+            // Instant casts can change precision or apply the session zone. Removing them
+            // would let a connector treat a transformed value as a direct column bound.
+            if (!((CastExpr) expr).isNoOp()
+                    && expr.contains((Expr child) -> child.getType().isTimeStampTz())) {
+                return fallback(expr);
+            }
             return convert(expr.getChild(0));
         } else if (expr instanceof ArithmeticExpr) {
             return convertArithmeticExpr((ArithmeticExpr) expr);

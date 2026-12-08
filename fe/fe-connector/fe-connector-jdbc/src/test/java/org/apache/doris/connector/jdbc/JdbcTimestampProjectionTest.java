@@ -19,6 +19,7 @@ package org.apache.doris.connector.jdbc;
 
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
@@ -259,6 +260,66 @@ class JdbcTimestampProjectionTest {
                     new ConnectorColumnRef("ts", INSTANT), literal)), dialect.name());
             Assertions.assertFalse(pushedDown(builder, new ConnectorIn(new ConnectorColumnRef("ts", INSTANT),
                     Collections.singletonList(literal), false)), dialect.name());
+        }
+    }
+
+    @Test
+    void clickHouseTimestampBoundsUseUtcConstantsWithoutShadowingTheColumn() {
+        ConnectorColumnRef column = new ConnectorColumnRef("ts", INSTANT);
+        ConnectorLiteral lower = new ConnectorLiteral(INSTANT, LocalDateTime.of(2020, 1, 2, 4, 1));
+        ConnectorLiteral upper = new ConnectorLiteral(INSTANT, LocalDateTime.of(2020, 1, 2, 4, 2));
+        for (boolean reversed : new boolean[] {false, true}) {
+            ConnectorExpression filter = new ConnectorAnd(Arrays.asList(
+                    new ConnectorComparison(reversed ? ConnectorComparison.Operator.LE : ConnectorComparison.Operator.GE,
+                            reversed ? lower : column, reversed ? column : lower),
+                    new ConnectorComparison(reversed ? ConnectorComparison.Operator.GT : ConnectorComparison.Operator.LT,
+                            reversed ? upper : column, reversed ? column : upper)));
+            String sql = new JdbcQueryBuilder(JdbcDbType.CLICKHOUSE).buildQuery("db", "tbl",
+                    FILTER_COLUMNS, Optional.of(filter), 1);
+            String lowerSql = "fromUnixTimestamp64Micro(toInt64(1577937660000000), 'UTC')";
+            String upperSql = "fromUnixTimestamp64Micro(toInt64(1577937720000000), 'UTC')";
+            Assertions.assertTrue(sql.contains(reversed ? lowerSql + " <= \"ts\"" : "\"ts\" >= " + lowerSql), sql);
+            Assertions.assertTrue(sql.contains(reversed ? upperSql + " > \"ts\"" : "\"ts\" < " + upperSql), sql);
+            Assertions.assertTrue(sql.contains("LIMIT 1"), sql);
+            Assertions.assertTrue(sql.contains("toUnixTimestamp64Micro(toDateTime64(\"ts\", 6))"), sql);
+            Assertions.assertFalse(sql.contains("AS \"ts\""), sql);
+        }
+    }
+
+    @Test
+    void unsafeClickHouseTimestampBoundsKeepFilteringAndLimitLocal() {
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.CLICKHOUSE);
+        ConnectorColumnRef column = new ConnectorColumnRef("ts", INSTANT);
+        for (LocalDateTime value : Arrays.asList(LocalDateTime.of(1970, 1, 1, 0, 0),
+                LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999999000),
+                LocalDateTime.of(2106, 2, 7, 6, 28, 16),
+                LocalDateTime.of(2020, 1, 2, 4, 1, 0, 1))) {
+            ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.GE,
+                    column, new ConnectorLiteral(INSTANT, value));
+            String sql = builder.buildQuery("db", "tbl", FILTER_COLUMNS, Optional.of(filter), 1);
+            Assertions.assertFalse(sql.contains("WHERE"), sql);
+            Assertions.assertFalse(sql.contains("LIMIT"), sql);
+        }
+        ConnectorLiteral literal = new ConnectorLiteral(INSTANT, LocalDateTime.of(2020, 1, 2, 4, 1));
+        for (ConnectorComparison.Operator operator : Arrays.asList(ConnectorComparison.Operator.LE,
+                ConnectorComparison.Operator.GT, ConnectorComparison.Operator.EQ, ConnectorComparison.Operator.NE)) {
+            ConnectorExpression filter = new ConnectorComparison(operator, column, literal);
+            Assertions.assertFalse(pushedDown(builder, filter), operator.name());
+        }
+        ConnectorExpression cast = new ConnectorFunctionCall("CAST(ts AS TIMESTAMPTZ(0))",
+                ConnectorType.of("TIMESTAMPTZ", 0, 0), Collections.emptyList());
+        ConnectorExpression mixed = new ConnectorAnd(Arrays.asList(
+                new ConnectorComparison(ConnectorComparison.Operator.GE, column, literal),
+                new ConnectorComparison(ConnectorComparison.Operator.LT, cast, literal)));
+        String partial = builder.buildQuery("db", "tbl", FILTER_COLUMNS, Optional.of(mixed), 1);
+        Assertions.assertTrue(partial.contains("WHERE"), partial);
+        Assertions.assertFalse(partial.contains("CAST(ts"), partial);
+        Assertions.assertFalse(partial.contains("LIMIT"), partial);
+        for (JdbcDbType dialect : JdbcDbType.values()) {
+            if (dialect != JdbcDbType.CLICKHOUSE) {
+                Assertions.assertFalse(pushedDown(new JdbcQueryBuilder(dialect),
+                        new ConnectorComparison(ConnectorComparison.Operator.GE, column, literal)), dialect.name());
+            }
         }
     }
 
