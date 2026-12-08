@@ -156,14 +156,10 @@ public class AggCombinerFunctionBuilder extends FunctionBuilder {
         String nestedName = getNestedName(name);
         if (combinatorSuffix.equalsIgnoreCase(STATE)) {
             AggregateFunction nestedFunction = buildState(nestedName, arguments);
-            // distinct will be passed as 1st boolean true arg. remove it
-            if (hasDistinctArgument(arguments)) {
-                arguments = arguments.subList(1, arguments.size());
-            }
-            return Pair.of(new StateCombinator((List<Expression>) arguments, nestedFunction), nestedFunction);
+            return Pair.of(StateCombinator.create(nestedFunction), nestedFunction);
         } else if (combinatorSuffix.equalsIgnoreCase(COMBINE)) {
             AggregateFunction nestedFunction = buildState(nestedName, arguments);
-            return Pair.of(new CombineCombinator((List<Expression>) arguments, nestedFunction), nestedFunction);
+            return Pair.of(new CombineCombinator(nestedFunction.getArguments(), nestedFunction), nestedFunction);
         } else if (combinatorSuffix.equalsIgnoreCase(MERGE)) {
             AggregateFunction nestedFunction = buildFromState(nestedName, arguments);
             return Pair.of(new MergeCombinator((List<Expression>) arguments, nestedFunction), nestedFunction);
