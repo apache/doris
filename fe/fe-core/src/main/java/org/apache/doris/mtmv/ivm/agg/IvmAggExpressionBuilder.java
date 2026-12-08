@@ -38,7 +38,9 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
 
@@ -56,8 +58,24 @@ public class IvmAggExpressionBuilder {
 
     /** Returns {@code expr} for inserts and {@code -expr} for deletes. */
     Expression signedDeltaValue(Expression expr, Slot dmlFactorSlot) {
-        return new If(factorPositive(dmlFactorSlot), expr,
-                new Subtract(zeroOf(expr.getDataType()), expr));
+        // Negating the most-negative value of a two's-complement integer type overflows in that
+        // type: 0 - INT_MIN wraps back to INT_MIN instead of reaching +2147483648. The aggregate
+        // accumulator is one step wider for TINYINT/SMALLINT/INT (SUM returns BIGINT for all of
+        // them, see Sum#SIGNATURES), so the signed delta is widened to it before the subtraction.
+        // BIGINT/LARGEINT have no wider integer accumulator and DECIMAL/FLOAT/DOUBLE negation
+        // cannot overflow, so those keep their own type.
+        DataType negationType = negationType(expr.getDataType());
+        Expression operand = TypeCoercionUtils.castIfNotMatchType(expr, negationType);
+        return new If(factorPositive(dmlFactorSlot), operand,
+                new Subtract(zeroOf(negationType), operand));
+    }
+
+    /** Type in which the signed delta negation is safe from integer overflow. */
+    private static DataType negationType(DataType dataType) {
+        if (dataType.isTinyIntType() || dataType.isSmallIntType() || dataType.isIntegerType()) {
+            return BigIntType.INSTANCE;
+        }
+        return dataType;
     }
 
     /** Returns {@code dmlFactorSlot > 0}; selects insert rows of the delta stream. */
