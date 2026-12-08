@@ -707,8 +707,16 @@ ParquetReader::~ParquetReader() {
 
 void ParquetReader::_clear_decryption_parameters() {
     if (_encryption_info.has_value()) {
-        ::arrow::util::SecureString::SecureClear(&_encryption_info->key);
+        _wipe_decryption_keys(*_encryption_info);
         _encryption_info.reset();
+    }
+}
+
+void ParquetReader::_wipe_decryption_keys(TFileEncryptionInfo& info) {
+    ::arrow::util::SecureString::SecureClear(&info.key);
+    // The descriptor owns temporary column DEKs as well as the footer DEK.
+    for (auto& [ordinal, key] : info.column_keys) {
+        ::arrow::util::SecureString::SecureClear(&key);
     }
 }
 

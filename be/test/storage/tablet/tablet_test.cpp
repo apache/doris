@@ -371,7 +371,6 @@ TEST_F(TestTablet, cooldown_policy) {
     _tablet->_rs_version_map[ptr5->version()] = rowset5;
 
     _tablet->set_cumulative_layer_point(20);
-    sleep(30);
 
     {
         auto storage_policy = std::make_shared<StoragePolicy>();
@@ -382,7 +381,7 @@ TEST_F(TestTablet, cooldown_policy) {
         int64_t cooldown_timestamp = -1;
         size_t file_size = -1;
         auto ret = _tablet->need_cooldown(&cooldown_timestamp, &file_size);
-        ASSERT_TRUE(ret != nullptr);
+        ASSERT_EQ(ret, rowset1);
         ASSERT_EQ(cooldown_timestamp, 250);
         ASSERT_EQ(file_size, 84699);
     }
@@ -396,14 +395,16 @@ TEST_F(TestTablet, cooldown_policy) {
         int64_t cooldown_timestamp = -1;
         size_t file_size = -1;
         auto ret = _tablet->need_cooldown(&cooldown_timestamp, &file_size);
-        ASSERT_TRUE(ret != nullptr);
+        ASSERT_EQ(ret, rowset1);
         ASSERT_EQ(cooldown_timestamp, 3800);
         ASSERT_EQ(file_size, 84699);
     }
 
+    // Use one reference time for both the policy inputs and the expected deadline.
+    const int64_t now = UnixSeconds();
     {
         auto storage_policy = std::make_shared<StoragePolicy>();
-        storage_policy->cooldown_datetime = UnixSeconds() + 100;
+        storage_policy->cooldown_datetime = now + 100;
         storage_policy->cooldown_ttl = -1;
         put_storage_policy(storage_policy_id, storage_policy);
 
@@ -417,18 +418,15 @@ TEST_F(TestTablet, cooldown_policy) {
 
     {
         auto storage_policy = std::make_shared<StoragePolicy>();
-        storage_policy->cooldown_datetime = UnixSeconds() + 100;
-        storage_policy->cooldown_ttl = UnixSeconds() - 250;
+        storage_policy->cooldown_datetime = now + 100;
+        storage_policy->cooldown_ttl = now - 250;
         put_storage_policy(storage_policy_id, storage_policy);
 
         int64_t cooldown_timestamp = -1;
         size_t file_size = -1;
         auto ret = _tablet->need_cooldown(&cooldown_timestamp, &file_size);
-        // the rowset with earliest version woule be picked up to do cooldown of which the timestamp
-        // is UnixSeconds() - 250
-        int64_t expect_cooldown_timestamp = UnixSeconds() - 50;
-        ASSERT_TRUE(ret != nullptr);
-        ASSERT_EQ(cooldown_timestamp, expect_cooldown_timestamp);
+        ASSERT_EQ(ret, rowset1);
+        ASSERT_EQ(cooldown_timestamp, now - 50);
         ASSERT_EQ(file_size, 84699);
     }
 }

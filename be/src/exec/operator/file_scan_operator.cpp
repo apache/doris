@@ -127,8 +127,8 @@ bool FileScanLocalState::_can_generate_physical_splits(bool is_load,
     const auto format = range.__isset.format_type ? range.format_type : scan_params.format_type;
     // PME retains Parquet row groups: one coarse encrypted range must not cap the scan to one
     // scanner before refinement can publish its row-group children.
-    if (format == TFileFormatType::FORMAT_PARQUET ||
-        format == TFileFormatType::FORMAT_PARQUET_PME || format == TFileFormatType::FORMAT_ORC) {
+    if (format == TFileFormatType::FORMAT_PARQUET || is_file_encryption_format(format) ||
+        format == TFileFormatType::FORMAT_ORC) {
         // Keep scanner creation aligned with the downstream refinement guard. Otherwise an
         // Iceberg delete split creates idle scanners even though it can never publish children.
         return FileScannerV2::can_refine_source_split(range);

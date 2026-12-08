@@ -330,7 +330,7 @@ public:
         return wkb;
     }
 
-    void consume(size_t row) {
+    void consume(size_t row, bool eos) {
         auto column = type->create_column();
         if (std::get<1>(GetParam()) && row % 7 == 0) {
             column->insert_default();
@@ -341,7 +341,7 @@ public:
         Block input {
                 {std::move(column), type, "shape"},
                 ColumnHelper::create_column_with_name<DataTypeInt64>({static_cast<int64_t>(row)})};
-        ASSERT_TRUE(sink->sink(state.get(), &input, row == 299).ok());
+        ASSERT_TRUE(sink->sink(state.get(), &input, eos).ok());
     }
 
     void verify_output(const Block& result) {
@@ -379,13 +379,15 @@ public:
 
 TEST_P(SpatialWindowTest, FirstAndLastValuesSurviveRowTrimming) {
     configure();
-    for (size_t row = 0; row < 300; ++row) {
-        consume(row);
+    // The second NULL is at row 7. first_value returns it at row 8 and a non-NULL at row 9.
+    constexpr size_t row_count = 10;
+    for (size_t row = 0; row < row_count; ++row) {
+        consume(row, row + 1 == row_count);
         drain();
     }
-    EXPECT_EQ(seen, 300);
+    EXPECT_EQ(seen, row_count);
     EXPECT_GT(sink_local_state->_have_removed_rows, 0);
-    EXPECT_GT(sink_local_state->_removed_block_index, 0);
+    EXPECT_GT(sink_local_state->_removed_block_index, 1);
     EXPECT_TRUE(sink_local_state->close(state.get(), Status::OK()).ok());
     EXPECT_TRUE(source_local_state->close(state.get()).ok());
 }

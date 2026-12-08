@@ -18,10 +18,12 @@
 import groovy.json.JsonSlurper
 
 suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurrent") {
-    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest"))
-            || !"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergEncryptionNativeRead"))) {
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergEncryptionNativeRead"))) {
         return
     }
+    assertTrue("true".equalsIgnoreCase(context.config.otherConfigs.get("enableIcebergTest")),
+            "Enabled native encryption regression requires enableIcebergTest=true")
+    withIcebergEncryptionCluster { String fixtureJdbcUrl, Closure restartFrontend ->
     String host = context.config.otherConfigs.get("externalEnvIp")
     String hms = context.config.otherConfigs.get("iceberg_encryption_metastore_port")
     String fixturePort = context.config.otherConfigs.get("iceberg_encryption_fixture_port")
@@ -38,6 +40,7 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
             connection.disconnect()
         }
     }
+    fixture("/kms/fault/clear", "POST")
     assertTrue(fixture("/reset", "POST").created)
     assertTrue(fixture("/native-deletes/reset", "POST").created)
     def reference = fixture("/verify", "GET")
@@ -48,6 +51,27 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
     assertEquals(16, deletes.tables)
     assertEquals([1, 3, 4, 6, 8], deletes.rows)
     assertTrue(deletes.independentFileKeys)
+    assertTrue(fixture("/encrypted-dv/reset", "POST").created)
+    def vectors = fixture("/encrypted-dv/verify", "GET")
+    assertEquals(14, vectors.tables.size())
+    assertTrue(vectors.independentFileKeys)
+    assertTrue(vectors.sharedEncryptedPuffin)
+    assertTrue(fixture("/pme-variants/reset", "POST").created)
+    def variants = fixture("/pme-variants/verify", "GET")
+    assertEquals(8, variants.tables.size())
+    assertTrue(variants.independentColumnKeys)
+    assertTrue(fixture("/pme-evolution/reset", "POST").created)
+    def evolution = fixture("/pme-evolution/verify", "GET")
+    assertEquals([3, 4], evolution.versions)
+    assertTrue(evolution.fieldIdsPreserved)
+    assertTrue(fixture("/kms-rotation/reset", "POST").created)
+    def rotation = fixture("/kms-rotation/verify", "GET")
+    assertEquals(3, rotation.generations)
+    assertTrue(rotation.oldKeyNegativeControls)
+    assertTrue(rotation.failedPreparationUnchanged)
+    assertTrue(rotation.staleCasRolledBack)
+    def metadataReference = fixture("/metadata/verify", "GET")
+    assertEquals(2, metadataReference.tables.size())
     assertTrue(fixture("/benchmark/reset", "POST").created)
     def benchmark = fixture("/benchmark/verify", "GET")
     assertEquals(1048576, benchmark.rows)
@@ -55,13 +79,30 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
     assertTrue(benchmark.independentFileKeys)
     fixture("/kms/access/allow", "POST")
 
+    def expectedResults = [:]
+    def checkStableQuery = { String tag, String query ->
+        def actual = sql query
+        if (!expectedResults.containsKey(tag)) {
+            // Record each deterministic result once; all catalog/cache/planning variants must agree.
+            quickTest(tag, query)
+            expectedResults[tag] = actual
+        } else {
+            assertEquals(expectedResults[tag], actual, "Query variants differ for ${tag}")
+        }
+    }
+
     def variables = ["enable_file_scanner_v2", "enable_external_table_batch_mode", "num_files_in_batch_mode",
                      "enable_count_push_down_for_external_table", "enable_parquet_file_page_cache",
                      "enable_parquet_filter_by_min_max", "enable_parquet_filter_by_bloom_filter", "enable_profile",
                      "ignore_iceberg_dangling_delete", "enable_sql_cache", "enable_hive_sql_cache"]
     def previous = sql "SELECT ${variables.collect { '@@' + it }.join(', ')}"
     def catalogs = []
-    try {
+    withIcebergEncryptionCleanup(fixture, {
+        for (int index = 0; index < variables.size(); index++) {
+            sql "SET ${variables[index]}=${previous[0][index]}"
+        }
+        catalogs.each { sql "DROP CATALOG IF EXISTS ${it}" }
+    }) {
         sql "SET enable_file_scanner_v2=true"
         sql "SET num_files_in_batch_mode=1"
         sql "SET enable_profile=true"
@@ -87,16 +128,44 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                 'client.credentials-provider.glue.access_key' = 'admin',
                 'client.credentials-provider.glue.secret_key' = 'password',
                 's3.endpoint' = 'http://${host}:${minio}', 's3.region' = 'us-east-1',
+                'enable.mapping.varbinary' = 'true',
                 's3.access_key' = 'admin', 's3.secret_key' = 'password', 'use_path_style' = 'true',
                 'hadoop.username' = 'hadoop', 'meta.cache.iceberg.table.enable' = '${cached}'
             )"""
             String base = "${catalog}.iceberg_encryption_metadata_db"
             String encrypted = "${base}.encrypted_v3"
+            def beforeWrites = fixture("/objects/state", "GET")
+            for (String statement : ["INSERT INTO ${encrypted} VALUES (5)",
+                                     "INSERT OVERWRITE TABLE ${encrypted} SELECT 5",
+                                     "DELETE FROM ${encrypted} WHERE id=1",
+                                     "UPDATE ${encrypted} SET id=9 WHERE id=1",
+                                     "MERGE INTO ${encrypted} t USING (SELECT 1 AS id) s ON t.id=s.id WHEN MATCHED THEN DELETE",
+                                     "ALTER TABLE ${encrypted} EXECUTE rewrite_data_files('rewrite-all'='true')",
+                                     "ALTER TABLE ${encrypted} EXECUTE rewrite_manifests()",
+                                     "ALTER TABLE ${encrypted} EXECUTE expire_snapshots('retain_last'='1')",
+                                     "ALTER TABLE ${encrypted} EXECUTE rollback_to_snapshot('snapshot_id'='${reference.snapshotIds[0]}')",
+                                     "ALTER TABLE ${encrypted} EXECUTE remove_orphan_files('older_than'='0', 'dry_run'='false')"]) {
+                test {
+                    sql statement
+                    exception "Iceberg encryption [WRITE_UNAVAILABLE]"
+                }
+            }
+            assertEquals(beforeWrites, fixture("/objects/state", "GET"),
+                    "Rejected encrypted writes must preserve snapshots and all remote objects")
             for (int index = 0; index < reference.snapshotIds.size(); index++) {
                 def rows = sql "SELECT id FROM ${encrypted} FOR VERSION AS OF ${reference.snapshotIds[index]} ORDER BY id"
                 assertEquals(reference.snapshots[index], rows.collect { it[0] as Integer })
             }
             sql "SET enable_parquet_file_page_cache=${cached}"
+            for (int version : evolution.versions) {
+                for (String kind : ["plain", "encrypted"]) {
+                    // TIME has no Doris Iceberg mapping; encryption must preserve that existing refusal.
+                    test {
+                        sql "SELECT event_time FROM ${catalog}.iceberg_encryption_evolution_db.${kind}_v${version}"
+                        exception "type UNSUPPORTED is unsupported for Nereids"
+                    }
+                }
+            }
             for (String batch : ["false", "true"]) {
                 sql "SET enable_external_table_batch_mode=${batch}"
                 for (String pushdown : ["false", "true"]) {
@@ -116,6 +185,18 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                             assertEquals([1L, 6L], (sql "SELECT pos FROM ${table}\$position_deletes ORDER BY pos")
                                     .collect { it[0] as Long })
                         }
+                        for (def vector : vectors.tables) {
+                            String table = "${catalog}.iceberg_encryption_dv_db.${vector.name}"
+                            assertEquals(vector.history[-1].rows,
+                                    (sql "SELECT id FROM ${table} ORDER BY id").collect { it[0] as Integer })
+                            checkStableQuery("dv_${vector.name}_aggregate",
+                                    "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM ${table}")
+                            checkStableQuery("dv_${vector.name}_count", "SELECT COUNT(*) FROM ${table}")
+                            checkStableQuery("dv_${vector.name}_filtered",
+                                    "SELECT id FROM ${table} WHERE id BETWEEN 2 AND 8 ORDER BY id")
+                            checkStableQuery("dv_${vector.name}_positions",
+                                    "SELECT pos FROM ${table}\$position_deletes ORDER BY pos")
+                        }
                         for (String kind : ["plain", "encrypted"]) {
                             String table = "${base}.benchmark_${kind}_v3"
                             assertEquals([1048576L, 549756338176L, 1L, 1048576L],
@@ -126,19 +207,118 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                                     (sql "SELECT id FROM ${table} WHERE id IN (1, 262144, 262145, 1048576) ORDER BY id")
                                             .collect { it[0] as Integer })
                         }
+                        for (String name : variants.tables) {
+                            String table = "${catalog}.iceberg_encryption_variants_db.${name}"
+                            checkStableQuery("variant_${name}_aggregate",
+                                    "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM ${table}")
+                            checkStableQuery("variant_${name}_count", "SELECT COUNT(*) FROM ${table}")
+                            checkStableQuery("variant_${name}_rows",
+                                    "SELECT id, nested.value, `literal.dot` FROM ${table} ORDER BY id")
+                            checkStableQuery("variant_${name}_nulls",
+                                    "SELECT id FROM ${table} WHERE `literal.dot` IS NULL ORDER BY id")
+                        }
+                        for (int version : evolution.versions) {
+                            String encryptedRich = "${catalog}.iceberg_encryption_evolution_db.encrypted_v${version}"
+                            String plainRich = "${catalog}.iceberg_encryption_evolution_db.plain_v${version}"
+                            def normalized = { def rows ->
+                                rows.collect { row -> row.collect { value ->
+                                    value instanceof byte[] ? Arrays.toString((byte[]) value) : value?.toString()
+                                } }
+                            }
+                            String projection = "record_id, flag, fraction, amount, event_date, event_ts, event_tz, " +
+                                    "renamed_payload, `bytes`, fixed_bytes, uuid_value, labels, attributes, nested, added_text"
+                            assertEquals(normalized(sql("SELECT ${projection} FROM ${plainRich} ORDER BY record_id")),
+                                    normalized(sql("SELECT ${projection} FROM ${encryptedRich} ORDER BY record_id")))
+                            checkStableQuery("rich_v${version}_aggregate",
+                                    "SELECT COUNT(*), SUM(record_id) FROM ${encryptedRich}")
+                            checkStableQuery("rich_v${version}_topn",
+                                    "SELECT record_id FROM ${encryptedRich} ORDER BY record_id DESC LIMIT 2")
+                            checkStableQuery("rich_v${version}_filtered",
+                                    "SELECT record_id FROM ${encryptedRich} WHERE record_id IN (1, 4, 6) ORDER BY record_id")
+                            checkStableQuery("rich_v${version}_nulls",
+                                    "SELECT record_id FROM ${encryptedRich} WHERE renamed_payload IS NULL ORDER BY record_id")
+                            checkStableQuery("rich_v${version}_join",
+                                    "SELECT COUNT(*) FROM ${encryptedRich} e JOIN ${plainRich} p ON e.record_id=p.record_id")
+                            checkStableQuery("rich_v${version}_defaults",
+                                    "SELECT added_text FROM ${encryptedRich} ORDER BY record_id")
+                        }
                     }
                 }
             }
-            test {
-                sql "SELECT COUNT(*) FROM ${encrypted}\$files"
-                exception "Iceberg encryption [UNSUPPORTED_METADATA_TABLE]"
-            }
-            for (String statement : ["INSERT INTO ${encrypted} VALUES (5)",
-                                     "INSERT OVERWRITE TABLE ${encrypted} SELECT 5"]) {
-                test {
-                    sql statement
-                    exception "Iceberg encryption [WRITE_UNAVAILABLE]"
+            for (def vector : vectors.tables) {
+                String table = "${catalog}.iceberg_encryption_dv_db.${vector.name}"
+                for (def snapshot : vector.history) {
+                    assertEquals(snapshot.rows,
+                            (sql "SELECT id FROM ${table} FOR VERSION AS OF ${snapshot.snapshotId} ORDER BY id")
+                                    .collect { it[0] as Integer })
                 }
+            }
+            for (def rotated : rotation.tables) {
+                String table = "${catalog}.iceberg_encryption_rotation_db.${rotated.name}"
+                for (def snapshot : rotated.history) {
+                    assertEquals(snapshot.rows,
+                            (sql "SELECT id FROM ${table} FOR VERSION AS OF ${snapshot.snapshotId} ORDER BY id")
+                                    .collect { it[0] as Integer })
+                }
+                for (int generation = 1; generation <= 3; generation++) {
+                    assertEquals(rotated.history[generation * 2 - 1].rows,
+                            (sql "SELECT id FROM ${table}@tag(generation_${generation}) ORDER BY id")
+                                    .collect { it[0] as Integer })
+                }
+                checkStableQuery("rotation_${rotated.name}_count", "SELECT COUNT(*) FROM ${table}")
+            }
+            for (String batch : ["false", "true"]) {
+                sql "SET enable_external_table_batch_mode=${batch}"
+                for (def metadataTable : metadataReference.tables) {
+                    String table = "${catalog}.${metadataTable.database}.${metadataTable.name}"
+                    assertEquals(15, metadataTable.rows.size())
+                    metadataTable.rows.each { String suffix, def count ->
+                        assertEquals(count as Long, (sql "SELECT COUNT(*) FROM ${table}\$${suffix}")[0][0] as Long,
+                                "Encrypted ${suffix} metadata rows must match the SDK reference")
+                    }
+                }
+            }
+            checkStableQuery("metadata_files_count", "SELECT COUNT(*) FROM ${encrypted}\$files")
+            checkStableQuery("metadata_files_records", "SELECT SUM(record_count) FROM ${encrypted}\$files")
+            checkStableQuery("metadata_files_key_redaction",
+                    "SELECT COUNT(*) FROM ${encrypted}\$files WHERE key_metadata IS NOT NULL")
+            checkStableQuery("metadata_files_redacted_nulls",
+                    "SELECT COUNT(*) FROM ${encrypted}\$files WHERE key_metadata IS NULL")
+            assertEquals(reference.snapshotIds.size() as Long,
+                    (sql "SELECT COUNT(*) FROM ${encrypted}\$snapshots")[0][0] as Long)
+            checkStableQuery("metadata_entries_count", "SELECT COUNT(*) FROM ${encrypted}\$entries")
+            checkStableQuery("metadata_files_binary_bounds",
+                    "SELECT HEX(lower_bounds[1]), HEX(upper_bounds[1]) FROM ${encrypted}\$files ORDER BY 1, 2")
+            checkStableQuery("metadata_entries_binary_bounds",
+                    "SELECT HEX(data_file.lower_bounds[1]), HEX(data_file.upper_bounds[1]) FROM ${encrypted}\$entries ORDER BY 1, 2")
+            checkStableQuery("metadata_entries_key_redaction",
+                    "SELECT COUNT(*) FROM ${encrypted}\$entries WHERE data_file.key_metadata IS NOT NULL")
+            checkStableQuery("metadata_entries_redacted_nulls",
+                    "SELECT COUNT(*) FROM ${encrypted}\$entries WHERE data_file.key_metadata IS NULL")
+            long injected = fixture("/kms/fault", "GET").injectedFailures as Long
+            long delayed = fixture("/kms/fault", "GET").delayedRequests as Long
+            try {
+                fixture("/kms/fault/throttle/1/25", "POST")
+                assertEquals(4L, (sql "SELECT COUNT(*) FROM ${encrypted}")[0][0] as Long)
+                assertEquals(injected + 1L, fixture("/kms/fault", "GET").injectedFailures as Long)
+                assertEquals(delayed + 1L, fixture("/kms/fault", "GET").delayedRequests as Long,
+                        "Only the injected fault may delay; successful retries must not sleep")
+                fixture("/kms/fault/throttle/0/25", "POST")
+                sql "SELECT COUNT(*) FROM ${encrypted}"
+                assertEquals(delayed + 1L, fixture("/kms/fault", "GET").delayedRequests as Long,
+                        "A zero fault budget must not delay later decrypt requests")
+                for (String mode : ["internal", "credentials"]) {
+                    fixture("/kms/fault/${mode}/100/0", "POST")
+                    test {
+                        sql "SELECT id FROM ${encrypted} ORDER BY id"
+                        exception "Fixture KMS temporary failure"
+                    }
+                    fixture("/kms/fault/clear", "POST")
+                    assertEquals([1, 2, 3, 4],
+                            (sql "SELECT id FROM ${encrypted} ORDER BY id").collect { it[0] as Integer })
+                }
+            } finally {
+                fixture("/kms/fault/clear", "POST")
             }
             if (flavor == "rest") {
                 String reader = "${catalog}_reader"
@@ -147,16 +327,11 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                     sql "DROP USER IF EXISTS '${reader}'@'%'"
                     sql "CREATE USER '${reader}'@'%' IDENTIFIED BY '${password}'"
                     sql "GRANT SELECT_PRIV ON ${base}.* TO '${reader}'@'%'"
-                    if (isCloudMode()) {
-                        def groups = sql "SHOW CLUSTERS"
-                        assertTrue(!groups.isEmpty())
-                        sql "GRANT USAGE_PRIV ON COMPUTE GROUP `${groups[0][0]}` TO '${reader}'@'%'"
-                    }
                     // Keep the harness's default internal database outside this reader's required grants.
-                    def jdbc = new java.net.URI(context.config.jdbcUrl.substring("jdbc:".length()))
+                    def jdbc = new java.net.URI(fixtureJdbcUrl.substring("jdbc:".length()))
                     String readerUrl = "jdbc:${jdbc.scheme}://${jdbc.rawAuthority}/" +
                             (jdbc.rawQuery == null ? "" : "?${jdbc.rawQuery}")
-                    connect(reader, password, readerUrl) {
+                    withIcebergEncryptionConnection(reader, password, readerUrl) {
                         quickTest("rest_reader_cache_${cached}", "SELECT id FROM ${encrypted} ORDER BY id")
                         // Successful catalog/KMS access cannot substitute for the querying user's table grant.
                         test {
@@ -197,11 +372,37 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
             assertEquals([1, 2, 3, 4], (sql "SELECT id FROM ${encrypted} ORDER BY id").collect { it[0] as Integer })
             assertEquals(4L, (sql "SELECT COUNT(*) FROM ${encrypted}")[0][0] as Long)
         }
-    } finally {
-        fixture("/kms/access/allow", "POST")
-        for (int index = 0; index < variables.size(); index++) {
-            sql "SET ${variables[index]}=${previous[0][index]}"
+        long beforeRestart = fixture("/kms/access", "GET").decryptRequests as Long
+        restartFrontend.call()
+        sql "SET enable_file_scanner_v2=true"
+        sql "SET enable_external_table_batch_mode=true"
+        sql "SET enable_count_push_down_for_external_table=true"
+        long restartDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60)
+        String coldTable = "${catalogs[-1]}.iceberg_encryption_rotation_db.rotated_v4"
+        while (true) {
+            try {
+                assertEquals(9L, (sql "SELECT COUNT(*) FROM ${coldTable}")[0][0] as Long)
+                break
+            } catch (Exception unavailable) {
+                // Restored backend images cannot grant a capability lease before fresh heartbeats arrive.
+                boolean missingLease = unavailable.message?.contains("BACKEND_CAPABILITY_UNAVAILABLE")
+                        || unavailable.message?.contains("File encryption [READ_UNAVAILABLE]")
+                if (!missingLease || System.nanoTime() >= restartDeadline) {
+                    throw unavailable
+                }
+                Thread.sleep(500)
+            }
         }
-        catalogs.each { sql "DROP CATALOG IF EXISTS ${it}" }
+        assertTrue((fixture("/kms/access", "GET").decryptRequests as Long) > beforeRestart)
+        for (def rotated : rotation.tables) {
+            String table = "${catalogs[-1]}.iceberg_encryption_rotation_db.${rotated.name}"
+            for (def snapshot : rotated.history) {
+                assertEquals(snapshot.rows,
+                        (sql "SELECT id FROM ${table} FOR VERSION AS OF ${snapshot.snapshotId} ORDER BY id")
+                                .collect { it[0] as Integer })
+            }
+        }
+        assertTrue(fixture("/kms-rotation/verify", "GET").oldKeyNegativeControls)
+    }
     }
 }

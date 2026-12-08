@@ -36,12 +36,14 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.UpdateRequirement;
 import org.apache.iceberg.UpdateRequirements;
+import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.rest.CatalogHandlers;
 import org.apache.iceberg.rest.requests.CommitTransactionRequest;
 import org.apache.iceberg.rest.requests.CommitTransactionRequestParser;
 import org.apache.iceberg.rest.requests.UpdateTableRequest;
@@ -56,6 +58,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -417,6 +421,90 @@ class IcebergRestSchemaCompatibilityTest {
 
     private JsonNode wire(UpdateTableRequest request) throws Exception {
         return mapper.readTree(mapper.writeValueAsString(request));
+    }
+
+    @Test
+    void realRestApplyAcceptsPlaintextSnapshotAfterAnEncryptionOnlySwitch() throws Exception {
+        try (InMemoryCatalog catalog = new InMemoryCatalog()) {
+            catalog.initialize("rest-apply", Map.of());
+            catalog.createNamespace(Namespace.of("db"));
+            TableIdentifier id = TableIdentifier.of("db", "table");
+            Table table = catalog.createTable(id, schema(1), PartitionSpec.unpartitioned(),
+                    null, Map.of(TableProperties.FORMAT_VERSION, "3"));
+            table.newFastAppend().appendFile(DataFiles.builder(table.spec()).withPath("memory:///first.parquet")
+                    .withRecordCount(1).withFileSizeInBytes(100).build()).commit();
+            TableOperations real = ((BaseTable) table).operations();
+            TableMetadata base = real.current();
+            AtomicReference<TableMetadata> captured = new AtomicReference<>();
+            TableOperations client = (TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                    new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("commit")) {
+                            captured.set((TableMetadata) args[1]);
+                        }
+                        try {
+                            return method.invoke(real, args);
+                        } catch (InvocationTargetException failure) {
+                            throw failure.getCause();
+                        }
+                    });
+            new BaseTable(client, "client").newFastAppend().appendFile(
+                    DataFiles.builder(table.spec()).withPath("memory:///staged.parquet")
+                    .withRecordCount(1).withFileSizeInBytes(100).build()).commit();
+            TableMetadata staged = captured.get();
+            Assertions.assertTrue(staged.changes().stream().anyMatch(MetadataUpdate.AddSnapshot.class::isInstance));
+            UpdateTableRequest request = UpdateTableRequest.create(id,
+                    UpdateRequirements.forUpdateTable(base, staged.changes()), staged.changes());
+            // Exercise the real wire parser and server merge, not client-side CAS semantics.
+            request = UpdateTableRequestParser.fromJson(UpdateTableRequestParser.toJson(request));
+            AtomicReference<TableMetadata> server = new AtomicReference<>(TableMetadata.buildFrom(base)
+                    .setProperties(Map.of(TableProperties.ENCRYPTION_TABLE_KEY, "fixture-master-key")).build());
+            TableOperations operations = new TableOperations() {
+                @Override
+                public TableMetadata current() {
+                    return server.get();
+                }
+
+                @Override
+                public TableMetadata refresh() {
+                    return server.get();
+                }
+
+                @Override
+                public void commit(TableMetadata expected, TableMetadata updated) {
+                    if (!server.compareAndSet(expected, updated)) {
+                        throw new CommitFailedException("Concurrent server metadata change");
+                    }
+                }
+
+                @Override
+                public FileIO io() {
+                    return real.io();
+                }
+
+                @Override
+                public String metadataFileLocation(String name) {
+                    return real.metadataFileLocation(name);
+                }
+
+                @Override
+                public LocationProvider locationProvider() {
+                    return real.locationProvider();
+                }
+            };
+            Catalog endpoint = (Catalog) Proxy.newProxyInstance(Catalog.class.getClassLoader(),
+                    new Class<?>[] {Catalog.class}, (proxy, method, args) -> {
+                        if (method.getName().equals("loadTable")) {
+                            return new BaseTable(operations, "server");
+                        }
+                        throw new AssertionError("Unexpected REST catalog method: " + method.getName());
+                    });
+            CatalogHandlers.updateTable(endpoint, id, request);
+            Assertions.assertEquals("fixture-master-key", server.get().properties()
+                    .get(TableProperties.ENCRYPTION_TABLE_KEY));
+            Assertions.assertEquals(staged.currentSnapshot().snapshotId(), server.get().currentSnapshot().snapshotId());
+            Assertions.assertTrue(server.get().currentSnapshot().dataManifests(real.io()).stream()
+                    .allMatch(manifest -> manifest.keyMetadata() == null));
+        }
     }
 
     private static UpdateTableRequest update(TableMetadata base, Schema... schemas) {

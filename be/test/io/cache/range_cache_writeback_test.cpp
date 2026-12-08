@@ -158,7 +158,8 @@ protected:
         auto cache =
                 std::make_unique<BlockFileCache>(path.string(), range_writeback_cache_settings());
         EXPECT_TRUE(cache->initialize().ok());
-        wait_until_cache_ready(*cache);
+        const auto ready = wait_until_cache_ready(*cache);
+        CHECK(ready) << ready.message();
         auto* manager = cache->async_write_manager();
         EXPECT_TRUE(manager->start().ok());
         auto options = manager->options();

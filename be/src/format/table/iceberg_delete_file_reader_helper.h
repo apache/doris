@@ -33,6 +33,7 @@
 namespace doris {
 
 class FileMetaCache;
+class ShardedKVCache;
 class RuntimeProfile;
 class RuntimeState;
 
@@ -50,6 +51,7 @@ struct IcebergDeleteFileReaderOptions {
     const TFileScanRangeParams* scan_params = nullptr;
     io::IOContext* io_ctx = nullptr;
     FileMetaCache* meta_cache = nullptr;
+    ShardedKVCache* cache = nullptr;
     const std::string* fs_name = nullptr;
     // Optional per-DV attribution. The reader still merges these values into io_ctx so the
     // scanner-wide File Cache profile remains complete.

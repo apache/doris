@@ -42,6 +42,7 @@
 
 #include "common/config.h"
 #include "core/block/block.h"
+#include "cpp/sync_point.h"
 #include "information_schema/schema_scanner_helper.h"
 #include "io/cache/async_cache_write_manager.h"
 #include "io/cache/file_cache_common.h"
@@ -66,6 +67,22 @@ struct BuiltFileCache {
     std::unique_ptr<BlockFileCache> cache;
 };
 
+int read_file_cache_disk_capacity(const std::string& path, size_t& capacity) {
+    struct statfs stat;
+    const int result = statfs(path.c_str(), &stat);
+    if (result < 0) {
+        return result;
+    }
+#if defined(__APPLE__)
+    const auto block_size = stat.f_bsize;
+#else
+    const auto block_size = stat.f_frsize ? stat.f_frsize : stat.f_bsize;
+#endif
+    capacity = static_cast<size_t>(stat.f_blocks) * static_cast<size_t>(block_size);
+    TEST_SYNC_POINT_CALLBACK("FileCacheFactory::disk_capacity", &path, &capacity);
+    return result;
+}
+
 Status build_file_cache(const std::string& cache_base_path, FileCacheSettings file_cache_settings,
                         BuiltFileCache* built_cache) {
     if (file_cache_settings.storage == "memory") {
@@ -86,17 +103,11 @@ Status build_file_cache(const std::string& cache_base_path, FileCacheSettings fi
             RETURN_IF_ERROR(fs->create_directory(cache_base_path));
         }
 
-        struct statfs stat;
-        if (statfs(cache_base_path.c_str(), &stat) < 0) {
+        size_t disk_capacity = 0;
+        if (read_file_cache_disk_capacity(cache_base_path, disk_capacity) < 0) {
             LOG_ERROR("").tag("file cache path", cache_base_path).tag("error", strerror(errno));
             return Status::IOError("{} statfs error {}", cache_base_path, strerror(errno));
         }
-#if defined(__APPLE__)
-        const auto block_size = stat.f_bsize;
-#else
-        const auto block_size = stat.f_frsize ? stat.f_frsize : stat.f_bsize;
-#endif
-        size_t disk_capacity = static_cast<size_t>(stat.f_blocks) * static_cast<size_t>(block_size);
         if (file_cache_settings.capacity == 0 || disk_capacity < file_cache_settings.capacity) {
             LOG_INFO(
                     "The cache {} config size {} is larger than disk size {} or zero, recalc "
@@ -456,19 +467,13 @@ std::vector<std::string> FileCacheFactory::get_base_paths() {
 
 std::string validate_capacity(const std::string& path, int64_t new_capacity,
                               int64_t& valid_capacity) {
-    struct statfs stat;
-    if (statfs(path.c_str(), &stat) < 0) {
+    size_t disk_capacity = 0;
+    if (read_file_cache_disk_capacity(path, disk_capacity) < 0) {
         auto ret = fmt::format("reset capacity {} statfs error {}. ", path, strerror(errno));
         LOG_ERROR(ret);
         valid_capacity = 0; // caller will handle the error
         return ret;
     }
-#if defined(__APPLE__)
-    const auto block_size = stat.f_bsize;
-#else
-    const auto block_size = stat.f_frsize ? stat.f_frsize : stat.f_bsize;
-#endif
-    size_t disk_capacity = static_cast<size_t>(stat.f_blocks) * static_cast<size_t>(block_size);
     if (new_capacity == 0 || disk_capacity < new_capacity) {
         auto ret = fmt::format(
                 "The cache {} config size {} is larger than disk size {} or zero, recalc "

@@ -1654,9 +1654,7 @@ protected:
     RowsetSharedPtr create_variant_rowset(const std::vector<std::vector<std::string>>& batches,
                                           int64_t version, int64_t max_rows_per_segment = 200) {
         RowsetWriterContext ctx;
-        RowsetId rowset_id;
-        rowset_id.init(version + 1000);
-        ctx.rowset_id = rowset_id;
+        ctx.rowset_id = _engine_ref->next_rowset_id();
         ctx.rowset_type = BETA_ROWSET;
         ctx.data_dir = _data_dir.get();
         ctx.rowset_state = VISIBLE;
@@ -1746,13 +1744,13 @@ protected:
     }
 
     Status compact_escaped_rowsets(const std::vector<RowsetSharedPtr>& inputs, int group_width,
-                                   int64_t rowset_id, RowsetSharedPtr* output) {
+                                   RowsetSharedPtr* output) {
         auto schema = std::make_shared<TabletSchema>(*_tablet_schema);
         auto paths = std::make_shared<VariantCompactionPathsMap>();
         RETURN_IF_ERROR(variant_util::VariantCompactionUtil::get_extended_compaction_schema(
                 inputs, schema, *paths));
         RowsetWriterContext context;
-        context.rowset_id.init(rowset_id);
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -1802,8 +1800,7 @@ protected:
 
     Status load_variant_segment_fixture(std::string_view fixture, int64_t version, int64_t num_rows,
                                         RowsetSharedPtr* rowset) {
-        RowsetId id;
-        id.init(12000 + version);
+        const auto id = _engine_ref->next_rowset_id();
         const auto path = local_segment_path(_tablet->tablet_path(), id.to_string(), 0);
         auto fs = io::global_local_filesystem();
         RETURN_IF_ERROR(fs->copy_path(std::string(fixture), path));
@@ -9628,9 +9625,7 @@ TEST_F(VariantColumnWriterReaderTest, test_compaction_nokey_variant_uid0) {
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     RowsetWriterContext ctx;
-    RowsetId rowset_id;
-    rowset_id.init(9999);
-    ctx.rowset_id = rowset_id;
+    ctx.rowset_id = _engine_ref->next_rowset_id();
     ctx.rowset_type = BETA_ROWSET;
     ctx.data_dir = _data_dir.get();
     ctx.rowset_state = VISIBLE;
@@ -9711,9 +9706,7 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
     ASSERT_TRUE(status.ok()) << status;
 
     RowsetWriterContext context;
-    RowsetId output_rowset_id;
-    output_rowset_id.init(12004);
-    context.rowset_id = output_rowset_id;
+    context.rowset_id = _engine_ref->next_rowset_id();
     context.rowset_type = BETA_ROWSET;
     context.data_dir = _data_dir.get();
     context.rowset_state = VISIBLE;
@@ -9975,7 +9968,7 @@ TEST_P(HistoricalThreeBucketRewriteTest, DISABLED_PreservesRowsAcrossTwoVertical
     for (int pass = 0; pass < 2; ++pass) {
         SCOPED_TRACE(pass);
         RowsetSharedPtr output;
-        auto status = compact_escaped_rowsets({input}, 1, 23240 + pass, &output);
+        auto status = compact_escaped_rowsets({input}, 1, &output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_NE(input->rowset_id(), output->rowset_id());
         ASSERT_EQ(output->num_rows(), 3);
@@ -10156,7 +10149,7 @@ TEST_P(VariantBucketMarkerFieldTest, DISABLED_KeepsUserPathsWhenCompactionRewrit
     _tablet_schema = std::make_shared<TabletSchema>(*_tablet_schema);
     _tablet_schema->set_storage_format(GetParam());
     RowsetSharedPtr output;
-    const auto status = compact_escaped_rowsets({first, second}, 1, 23221, &output);
+    const auto status = compact_escaped_rowsets({first, second}, 1, &output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_NE(output, nullptr);
     EXPECT_EQ(output->version(), Version(1, 2));
@@ -10223,7 +10216,7 @@ TEST_F(VariantColumnWriterReaderTest, LargeSparsePathSetSurvivesVerticalRewrite)
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
     RowsetSharedPtr output;
-    const auto status = compact_escaped_rowsets({first, second}, 1, 23222, &output);
+    const auto status = compact_escaped_rowsets({first, second}, 1, &output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_NE(output, nullptr);
     ASSERT_EQ(output->num_rows(), expected_rows.size());
@@ -10352,7 +10345,7 @@ TEST_F(VariantColumnWriterReaderTest, HistoricalV1DottedSegmentsSurviveV3Compact
     target_schema->set_storage_format(TABLET_STORAGE_FORMAT_V3);
     _tablet_schema = std::move(target_schema);
     RowsetSharedPtr output;
-    auto status = compact_escaped_rowsets(inputs, 1, 23120, &output);
+    auto status = compact_escaped_rowsets(inputs, 1, &output);
     ASSERT_TRUE(status.ok()) << status;
     std::vector<segment_v2::SegmentSharedPtr> segments;
     ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
@@ -11037,7 +11030,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysSurviveWholeValueAndDocCompacti
                                 .ok());
         }
         RowsetWriterContext context;
-        context.rowset_id.init(doc ? 12345 : 12344);
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -11091,7 +11084,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysChangeLayoutAcrossTwoRealCompac
         const std::vector<std::string> percent(5, R"({"a%2Eb":302})");
         auto second = create_variant_rowset({percent}, 2);
         RowsetSharedPtr output;
-        auto status = compact_escaped_rowsets({first, second}, width, 22400, &output);
+        auto status = compact_escaped_rowsets({first, second}, width, &output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
         EXPECT_EQ(metas.columns(0).variant_path_encoding(), 1);
@@ -11107,7 +11100,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysChangeLayoutAcrossTwoRealCompac
         const std::vector<std::string> dot(8, R"({"a.b":103})");
         auto third = create_variant_rowset({dot}, 3);
         RowsetSharedPtr final_output;
-        status = compact_escaped_rowsets({output, third}, width, 22401, &final_output);
+        status = compact_escaped_rowsets({output, third}, width, &final_output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_TRUE(read_rowset_metas(final_output, &metas).ok());
         EXPECT_EQ(metas.columns(0).variant_path_encoding(), 1);
@@ -11154,7 +11147,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedDocCompactionMixesHybridAndDocOnlyS
         EXPECT_EQ(stats.materialized_columns, 0);
     }
     RowsetSharedPtr output;
-    auto status = compact_escaped_rowsets({first, second}, 1, 22420, &output);
+    auto status = compact_escaped_rowsets({first, second}, 1, &output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
     VariantStorageParseWriteResult stats;
@@ -11167,7 +11160,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedDocCompactionMixesHybridAndDocOnlyS
     EXPECT_EQ(actual, std::vector<std::string>(6, json));
     auto third = create_variant_rowset({{json}}, 3);
     RowsetSharedPtr final_output;
-    status = compact_escaped_rowsets({output, third}, 2, 22421, &final_output);
+    status = compact_escaped_rowsets({output, third}, 2, &final_output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(read_rowset_metas(final_output, &metas).ok());
     collect_variant_footer_stats(metas, 0, &stats);
@@ -11189,7 +11182,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedUnlimitedAndFiniteCapsUseVerticalGr
             auto first = create_variant_rowset({{jsons[0], jsons[1]}}, 1);
             auto second = create_variant_rowset({{jsons[2]}}, 2);
             RowsetSharedPtr output;
-            auto status = compact_escaped_rowsets({first, second}, width, 22430, &output);
+            auto status = compact_escaped_rowsets({first, second}, width, &output);
             ASSERT_TRUE(status.ok()) << status;
             SegmentFooterPB metas;
             ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
@@ -11543,7 +11536,7 @@ TEST_F(VariantColumnWriterReaderTest, CrossEncodingVariantSinkPreservesObjectsAn
                     _tablet_schema = target;
                     init_tablet_from_current_schema(12611, format);
                     RowsetWriterContext context;
-                    context.rowset_id.init(12612);
+                    context.rowset_id = _engine_ref->next_rowset_id();
                     context.rowset_type = BETA_ROWSET;
                     context.rowset_state = VISIBLE;
                     context.data_dir = _data_dir.get();
