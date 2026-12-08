@@ -33,21 +33,15 @@ import org.junit.jupiter.api.Test;
 public class ConnectorMvccSnapshotTest {
 
     @Test
-    public void snapshotRowCountIsOptional() {
-        ConnectorMvccSnapshot unknown = ConnectorMvccSnapshot.builder().snapshotId(7).build();
-        ConnectorMvccSnapshot measured = ConnectorMvccSnapshot.builder().snapshotId(7).rowCount(4096).build();
-        Assertions.assertEquals(-1, unknown.getRowCount());
-        Assertions.assertEquals(4096, measured.getRowCount());
-    }
-
-    @Test
-    public void statisticsVersionIsOptionalAndPartOfThePin() {
+    public void snapshotStatisticsAreOptionalAndPartOfThePin() {
         ConnectorMvccSnapshot unknown = fullSnapshot();
-        ConnectorMvccSnapshot v1 = fullSnapshotBuilder().statisticsVersion("table:1:2").build();
-        ConnectorMvccSnapshot v2 = fullSnapshotBuilder().statisticsVersion("other-table:1:2").build();
+        ConnectorMvccSnapshot measured = fullSnapshotBuilder().statistics(4096, "table:1:2").build();
+        ConnectorMvccSnapshot replaced = fullSnapshotBuilder().statistics(4096, "other-table:1:2").build();
+        Assertions.assertEquals(-1, unknown.getRowCount());
         Assertions.assertFalse(unknown.getStatisticsVersion().isPresent());
-        Assertions.assertEquals("table:1:2", v1.getStatisticsVersion().orElseThrow());
-        Assertions.assertNotEquals(v1, v2);
+        Assertions.assertEquals(4096, measured.getRowCount());
+        Assertions.assertEquals("table:1:2", measured.getStatisticsVersion().orElseThrow());
+        Assertions.assertNotEquals(measured, replaced);
     }
 
     @Test

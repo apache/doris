@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.Optional;
 
@@ -69,12 +70,26 @@ public class IcebergConnectorMetadataStatisticsTest {
 
     /** A fresh (empty) v2 InMemoryCatalog table db1.t1 — v2 so row-level delete files are legal. */
     private static Table newTable() {
+        return newTable("2");
+    }
+
+    private static Table newTable(String formatVersion) {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db1"));
         return catalog.createTable(
                 TableIdentifier.of("db1", "t1"), SCHEMA, PartitionSpec.unpartitioned(),
-                Collections.singletonMap("format-version", "2"));
+                Collections.singletonMap("format-version", formatVersion));
+    }
+
+    private static ObjectNode metadataJson(Table table) throws IOException {
+        return (ObjectNode) JsonUtil.mapper().readTree(
+                TableMetadataParser.toJson(((BaseTable) table).operations().current()));
+    }
+
+    private static Table tableFromMetadata(Table table, ObjectNode json) {
+        return new BaseTable(new StaticTableOperations(
+                TableMetadataParser.fromJson(json.toString()), table.io()), table.name());
     }
 
     private static DataFile dataFile(String path, long records) {
@@ -148,17 +163,33 @@ public class IcebergConnectorMetadataStatisticsTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"invalid", "-1", "101"})
-    public void unusablePositionDeleteCountLeavesThePinReadable(String deletes) throws Exception {
+    public void unusablePositionDeleteCountLeavesThePinReadable(String deletes) throws IOException {
         Table table = newTable();
         table.newAppend().appendFile(dataFile("/data/f1.parquet", 100)).commit();
-        ObjectNode json = (ObjectNode) JsonUtil.mapper().readTree(
-                TableMetadataParser.toJson(((BaseTable) table).operations().current()));
+        ObjectNode json = metadataJson(table);
         ((ObjectNode) json.at("/snapshots/0/summary")).put("total-position-deletes", deletes);
-        Table retained = new BaseTable(new StaticTableOperations(
-                TableMetadataParser.fromJson(json.toString()), table.io()), table.name());
-        IcebergConnectorMetadata metadata = metadataFor(retained, new RecordingIcebergCatalogOps());
+        IcebergConnectorMetadata metadata = metadataFor(tableFromMetadata(table, json), new RecordingIcebergCatalogOps());
 
         Assertions.assertEquals(-1L, metadata.beginQuerySnapshot(null, handle()).orElseThrow().getRowCount());
+    }
+
+    @Test
+    public void v1SnapshotWithoutUuidCanBePinnedWithoutStatisticsVersion() throws IOException {
+        Table table = newTable("1");
+        table.newAppend().appendFile(dataFile("/data/f1.parquet", 100)).commit();
+        ObjectNode json = metadataJson(table);
+        json.remove("table-uuid");
+        IcebergConnectorMetadata metadata = metadataFor(tableFromMetadata(table, json), new RecordingIcebergCatalogOps());
+        TestStatementScope scope = new TestStatementScope();
+        try {
+            ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(
+                    new IcebergStatementScopeTest.ScopeSession(1L, "uuidless", scope), handle()).orElseThrow();
+            Assertions.assertEquals(table.currentSnapshot().snapshotId(), pin.getSnapshotId());
+            Assertions.assertEquals(100L, pin.getRowCount());
+            Assertions.assertFalse(pin.getStatisticsVersion().isPresent());
+        } finally {
+            scope.closeAll();
+        }
     }
 
     @Test

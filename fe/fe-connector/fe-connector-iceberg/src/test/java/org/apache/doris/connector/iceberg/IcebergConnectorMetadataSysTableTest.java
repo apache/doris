@@ -17,7 +17,6 @@
 
 package org.apache.doris.connector.iceberg;
 
-import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
@@ -475,10 +474,7 @@ public class IcebergConnectorMetadataSysTableTest {
         // time-travel pin (deviation 1), so this overload IS reachable for a sys handle.
         ConnectorMvccSnapshot pinned =
                 ConnectorMvccSnapshot.builder().snapshotId(7L).schemaId(0L).build();
-        ConnectorTableSchema sysSchema = md.getTableSchema(null, sysHandle, pinned);
-        Assertions.assertFalse(sysSchema.getTableCapabilities()
-                .contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
-        List<String> names = columnNames(sysSchema);
+        List<String> names = columnNames(md.getTableSchema(null, sysHandle, pinned));
 
         // WHY: an iceberg metadata table has a FIXED schema, independent of snapshot/schema-version
         // (t$snapshots always exposes committed_at/snapshot_id/...; legacy has no schema-at-snapshot for

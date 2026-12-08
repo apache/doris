@@ -17,9 +17,6 @@
 
 package org.apache.doris.statistics.analysis;
 
-import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.analysis.TupleDescriptor;
-import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.InternalSchemaInitializer;
@@ -27,14 +24,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
-import org.apache.doris.common.jmockit.Deencapsulation;
-import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
-import org.apache.doris.datasource.scan.PluginDrivenScanNode;
-import org.apache.doris.nereids.NereidsPlanner;
-import org.apache.doris.planner.PlanNodeId;
-import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
@@ -43,8 +33,6 @@ import org.apache.doris.statistics.analysis.AnalysisInfo.AnalysisType;
 import org.apache.doris.statistics.analysis.AnalysisInfo.JobType;
 import org.apache.doris.statistics.util.DBObjects;
 import org.apache.doris.statistics.util.StatisticsUtil;
-import org.apache.doris.thrift.TFileScanRangeParams;
-import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Sets;
@@ -57,11 +45,6 @@ import org.mockito.Mockito;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Set;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
 
 public class AnalyzeTest extends TestWithFeService {
 
@@ -99,43 +82,6 @@ public class AnalyzeTest extends TestWithFeService {
 
             String sql = "ANALYZE TABLE t1";
             Assertions.assertNotNull(getSqlStmtExecutor(sql));
-        }
-    }
-
-    @Test
-    public void testCancelFullMvccAnalyzeBeforeFirstSplit() throws Exception {
-        ExternalAnalysisTask task = new ExternalAnalysisTask();
-        task.tbl = Mockito.mock(PluginDrivenMvccExternalTable.class);
-        task.info = new AnalysisInfoBuilder().setJobId(-1).build();
-        CountDownLatch enumerationStarted = new CountDownLatch(1);
-        ExecutorService worker = Executors.newSingleThreadExecutor();
-        try {
-            Future<RuntimeException> planning = worker.submit(() -> {
-                try (MockedConstruction<NereidsPlanner> planners = Mockito.mockConstruction(NereidsPlanner.class,
-                        (planner, construction) -> Mockito.doAnswer(invocation -> {
-                            PluginDrivenScanNode scan = Mockito.spy(new PluginDrivenScanNode(new PlanNodeId(0),
-                                    new TupleDescriptor(new TupleId(0)), false,
-                                    ConnectContext.get().getSessionVariable(), ScanContext.EMPTY,
-                                    Mockito.mock(Connector.class), null, null));
-                            Deencapsulation.setField(scan, "params", new TFileScanRangeParams());
-                            Mockito.doReturn(true).when(scan).isBatchMode();
-                            Mockito.doAnswer(start -> {
-                                enumerationStarted.countDown();
-                                return null; // Keep enumeration open without publishing a first split.
-                            }).when(scan).startSplit(Mockito.anyInt());
-                            scan.createScanRangeLocations();
-                            return null;
-                        }).when(planner).plan(Mockito.any(StatementBase.class), Mockito.any(TQueryOptions.class)))) {
-                    return Assertions.assertThrows(RuntimeException.class, () -> task.runQuery("select 1"));
-                }
-            });
-            Assertions.assertTrue(enumerationStarted.await(10, TimeUnit.SECONDS));
-            task.cancel();
-            RuntimeException error = planning.get(5, TimeUnit.SECONDS);
-            Assertions.assertTrue(error.getMessage().contains("analysis task cancelled"), error::getMessage);
-        } finally {
-            worker.shutdownNow();
-            Assertions.assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 

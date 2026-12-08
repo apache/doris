@@ -95,7 +95,7 @@ public class PluginDrivenExternalTableTest {
         Assertions.assertFalse(table.getBlockAggregationSnapshot().isPresent());
 
         ConnectorMvccSnapshot connectorPin = ConnectorMvccSnapshot.builder()
-                .snapshotId(12L).rowCount(4096L).statisticsVersion("example-generation").build();
+                .snapshotId(12L).statistics(4096L, "example-generation").build();
         PluginDrivenMvccSnapshot snapshot = Mockito.mock(PluginDrivenMvccSnapshot.class);
         Mockito.when(snapshot.getConnectorSnapshot()).thenReturn(connectorPin);
         Mockito.when(statement.getSnapshot(table, Optional.empty(), Optional.empty()))
@@ -107,13 +107,11 @@ public class PluginDrivenExternalTableTest {
         PluginDrivenSchemaCacheValue noCapability = table.toSchemaCacheValue(metadata, null, "db", "t", unmarked);
         Mockito.when(snapshot.getPinnedSchema()).thenReturn(noCapability);
         Assertions.assertFalse(table.getBlockAggregationSnapshot().isPresent());
-        Assertions.assertFalse(table.getPinnedStatisticsVersion().isPresent());
         ConnectorTableSchema optedIn = new ConnectorTableSchema("t", List.of(), "custom", Map.of(),
                 EnumSet.of(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
         PluginDrivenSchemaCacheValue converted = table.toSchemaCacheValue(metadata, null, "db", "t", optedIn);
         Mockito.when(snapshot.getPinnedSchema()).thenReturn(converted);
         Assertions.assertSame(connectorPin, table.getBlockAggregationSnapshot().orElseThrow());
-        Assertions.assertEquals(Optional.of("example-generation"), table.getPinnedStatisticsVersion());
         Mockito.verify(table, Mockito.never()).getSchemaCacheValue();
 
         PluginDrivenSysExternalTable system = Mockito.mock(PluginDrivenSysExternalTable.class,
@@ -121,7 +119,6 @@ public class PluginDrivenExternalTableTest {
         Mockito.when(statement.getSnapshot(system, Optional.empty(), Optional.empty()))
                 .thenReturn(Optional.of(snapshot));
         Assertions.assertFalse(system.getBlockAggregationSnapshot().isPresent());
-        Assertions.assertFalse(system.getPinnedStatisticsVersion().isPresent());
     }
 
     @Test

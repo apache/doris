@@ -31,6 +31,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.SqlUtils;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.metric.MetricRepo;
@@ -705,7 +706,9 @@ public abstract class BaseAnalysisTask {
             ResultRow result = stmtExecutor.executeInternalQuery().get(0);
             // Use the completed ANALYZE query's own pin. Another writer can advance latest before publication.
             String snapshot = trackBlockAggregationStats
-                    ? ((PluginDrivenMvccExternalTable) tbl).getPinnedStatisticsVersion().orElse(null) : null;
+                    ? ((PluginDrivenMvccExternalTable) tbl).getBlockAggregationSnapshot()
+                            .flatMap(ConnectorMvccSnapshot::getStatisticsVersion).orElse(null)
+                    : null;
             ColStatsData colStatsData = new ColStatsData(result, snapshot);
             if (!colStatsData.isValid()) {
                 if (MetricRepo.isInit) {

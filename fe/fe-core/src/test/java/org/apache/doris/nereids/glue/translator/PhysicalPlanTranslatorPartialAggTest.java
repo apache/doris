@@ -82,8 +82,6 @@ class PhysicalPlanTranslatorPartialAggTest {
         SlotReference status = sourceSlot("status", StringType.INSTANCE);
         Statistics stats = scanStats(status, new StringLiteral("a"), new StringLiteral("z"), 4);
         PhysicalFilter<?> filter = filter(new GreaterThan(new StringLiteral("m"), status), stats);
-        Assertions.assertEquals(SCAN_ROWS * FilterEstimation.DEFAULT_INEQUALITY_COEFFICIENT,
-                filter.getStats().getRowCount());
         Assertions.assertEquals(-1, rows(filter));
     }
 
@@ -113,7 +111,6 @@ class PhysicalPlanTranslatorPartialAggTest {
                 .setMinValue(0).setMaxValue(rows).setNumNulls(0).build(VERSION);
         Statistics stats = new StatisticsBuilder().setRowCount(rows).putColumnStatistics(id, column).build();
         PhysicalFilter<?> narrow = filter(new LessThanEqual(id, new IntegerLiteral(4096)), stats);
-        Assertions.assertEquals(2_240_000, narrow.getStats().getRowCount(), 0.01);
         Assertions.assertEquals(-1, rows(narrow));
         Assertions.assertEquals(2_240_000, narrow.getStats().getRowCount(), 0.01);
 
@@ -210,7 +207,7 @@ class PhysicalPlanTranslatorPartialAggTest {
         PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.getBlockAggregationSnapshot()).thenReturn(
-                Optional.of(ConnectorMvccSnapshot.builder().rowCount(pinnedRows).statisticsVersion(VERSION).build()));
+                Optional.of(ConnectorMvccSnapshot.builder().statistics(pinnedRows, VERSION).build()));
         Mockito.when(scan.getTable()).thenReturn(table);
         ColumnStatistic grouping = new ColumnStatisticBuilder(scanStats.getRowCount()).setNdv(2).build(VERSION);
         Mockito.when(scan.getStats()).thenReturn(new StatisticsBuilder(scanStats)

@@ -589,16 +589,6 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return connector.getCapabilities().contains(capability) || tableCapabilities().contains(capability);
     }
 
-    /** Reads only this statement's ordinary main-table pin; ANALYZE does not load metadata to tag its result. */
-    private Optional<PluginDrivenMvccSnapshot> getPinnedDataSnapshot() {
-        if (this instanceof PluginDrivenSysExternalTable) {
-            return Optional.empty();
-        }
-        return MvccUtil.getSnapshotFromContext(this, Optional.empty(), Optional.empty())
-                .filter(PluginDrivenMvccSnapshot.class::isInstance)
-                .map(PluginDrivenMvccSnapshot.class::cast);
-    }
-
     /** Resolve the analysis column and its schema's block aggregation capability with one schema lookup. */
     public Pair<Column, Boolean> getBlockAggregationAnalysisColumn(String name) {
         return getSchemaCacheValue().map(schema -> {
@@ -608,14 +598,15 @@ public class PluginDrivenExternalTable extends ExternalTable {
         }).orElseGet(() -> Pair.of(null, false));
     }
 
-    /** Return a statistics version only for the opted-in snapshot actually read by the analysis. */
-    public Optional<String> getPinnedStatisticsVersion() {
-        return getBlockAggregationSnapshot().flatMap(ConnectorMvccSnapshot::getStatisticsVersion);
-    }
-
     /** Only an already materialized per-table capability can opt the selected data scan into this cost rule. */
     public Optional<ConnectorMvccSnapshot> getBlockAggregationSnapshot() {
-        return getPinnedDataSnapshot().filter(pin -> supportsBlockAggregation(pin.getPinnedSchema()))
+        if (this instanceof PluginDrivenSysExternalTable) {
+            return Optional.empty();
+        }
+        return MvccUtil.getSnapshotFromContext(this, Optional.empty(), Optional.empty())
+                .filter(PluginDrivenMvccSnapshot.class::isInstance)
+                .map(PluginDrivenMvccSnapshot.class::cast)
+                .filter(pin -> supportsBlockAggregation(pin.getPinnedSchema()))
                 .map(PluginDrivenMvccSnapshot::getConnectorSnapshot);
     }
 

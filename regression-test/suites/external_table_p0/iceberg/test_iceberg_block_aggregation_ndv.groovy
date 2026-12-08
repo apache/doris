@@ -87,11 +87,10 @@ suite("test_iceberg_block_aggregation_ndv", "p0,external,iceberg,external_docker
             " FROM inputs GROUP BY k1 ORDER BY k1"
     def floating = "SELECT k1,SUM(CAST(k1 AS DOUBLE)) FROM inputs GROUP BY k1 ORDER BY k1"
     sql "SET enable_local_exchange_before_streaming_agg=true, parallel_pipeline_task_num=4"
-    qt_one one
-    qt_two two
-    qt_three three
     def groupingQueries = [one, two, three, four]
     def expected = groupingQueries.collectEntries { [(it): sql(it)] }
+    assertEquals([733334L, 733333L, 733333L, 733334L, 733333L, 733333L],
+            expected[two].collect { it[2] as long })
     def mixedExpected = sql(mixed)
     assertEquals(expected[three], expected[four].collect { it[0..2] + [it[4]] })
     [2, 4, 8].each { tasks ->

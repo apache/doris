@@ -20,19 +20,13 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.SupportsDistributedScanPlanning;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -289,34 +283,6 @@ class IcebergTableHandleReuseTest {
         Assertions.assertEquals(0, existenceCalls(ops));
         scope.closeAll();
         cache.close();
-    }
-
-    @Test
-    void nonEmptyV1TableWithoutUuidCanPinWithoutDeclaringStatisticsCurrent() throws Exception {
-        InMemoryCatalog catalog = new InMemoryCatalog();
-        catalog.initialize("uuidless-v1", Collections.emptyMap());
-        catalog.createNamespace(ID.namespace());
-        Table table = catalog.buildTable(ID, SCHEMA).withProperty("format-version", "1").create();
-        append(table, "first.parquet");
-        BaseTable base = (BaseTable) table;
-        ObjectNode json = (ObjectNode) new ObjectMapper().readTree(
-                TableMetadataParser.toJson(base.operations().current()));
-        json.remove("table-uuid");
-        RecordingIcebergCatalogOps ops = ops();
-        ops.table = new BaseTable(new StaticTableOperations(
-                TableMetadataParser.fromJson("s3://bucket/db1/t1/metadata/v1.json", json), base.io()), "legacy");
-        IcebergConnectorMetadata metadata = metadata(ops, null);
-        TestStatementScope scope = new TestStatementScope();
-        ConnectorSession session = session("uuidless", scope);
-        try {
-            ConnectorTableHandle handle = new IcebergTableHandle("db1", "t1");
-            ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(session, handle).orElseThrow();
-            Assertions.assertEquals(table.currentSnapshot().snapshotId(), pin.getSnapshotId());
-            Assertions.assertFalse(pin.getStatisticsVersion().isPresent());
-        } finally {
-            scope.closeAll();
-            catalog.close();
-        }
     }
 
     @Test

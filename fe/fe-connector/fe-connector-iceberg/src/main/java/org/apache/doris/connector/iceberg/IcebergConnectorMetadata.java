@@ -2843,8 +2843,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // SQL result-cache identity and column binding must describe the same read generation. The engine
         // must not combine this snapshot/schema pin with an independently expiring name-keyed schema cache.
         ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder()
-                .snapshotId(pin.snapshotId).schemaId(pin.schemaId).rowCount(pin.rowCount)
-                .statisticsVersion(pin.statisticsVersion).retainSchema(true);
+                .snapshotId(pin.snapshotId).schemaId(pin.schemaId)
+                .statistics(pin.rowCount, pin.statisticsVersion).retainSchema(true);
         if (pin.snapshotId < 0) {
             snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
         }

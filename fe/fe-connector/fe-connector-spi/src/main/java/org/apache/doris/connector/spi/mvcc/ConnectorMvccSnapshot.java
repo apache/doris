@@ -161,15 +161,10 @@ public final class ConnectorMvccSnapshot {
         private boolean lastModifiedFreshness;
         private boolean retainSchema;
 
-        /** Tokens must compare equal only for the same table identity, snapshot and schema. */
-        public Builder statisticsVersion(String statisticsVersion) {
-            this.statisticsVersion = statisticsVersion;
-            return this;
-        }
-
-        /** Records the table population from the same snapshot as the pin. */
-        public Builder rowCount(long rowCount) {
+        /** Records the population and statistics version of the pinned table, data and schema. */
+        public Builder statistics(long rowCount, String statisticsVersion) {
             this.rowCount = rowCount;
+            this.statisticsVersion = statisticsVersion;
             return this;
         }
 
