@@ -3728,10 +3728,20 @@ TEST_F(ColumnVariantTest, reject_mixed_variant_layouts) {
     auto v2_dst = v2->clone_empty();
     EXPECT_THROW(v1->append_data_by_selector(v2_dst, selector), Exception);
 
+    EXPECT_THROW(v1->insert_from(*v2, 0), Exception);
+    EXPECT_THROW(v2->insert_from(*v1, 0), Exception);
+    EXPECT_THROW(v2->append_data_by_selector(v1_dst, selector, 0, 1), Exception);
+    EXPECT_THROW(v1->append_data_by_selector(v2_dst, selector, 0, 1), Exception);
+    EXPECT_EQ(v1_dst->size(), 0);
+    EXPECT_EQ(v2_dst->size(), 0);
+
     EXPECT_THROW(v1->insert_indices_from(*v2, selector.data(), selector.data() + 1), Exception);
     EXPECT_THROW(v2->insert_indices_from(*v1, selector.data(), selector.data() + 1), Exception);
     EXPECT_THROW(v1->insert_range_from(*v2, 0, 1), Exception);
     EXPECT_THROW(v2->insert_range_from(*v1, 0, 1), Exception);
+
+    EXPECT_EQ(v1->size(), 1);
+    EXPECT_EQ(v2->size(), 1);
 
     // The same physical layout keeps working.
     auto v1_ok = v1->clone_empty();
