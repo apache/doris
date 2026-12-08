@@ -41,6 +41,8 @@ Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* con
                                    tparquet::FileMetaData* metadata);
 Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
                                    tparquet::PageHeader* metadata);
+Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
+                                   tparquet::ColumnMetaData* metadata);
 
 Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
                                    tparquet::ColumnIndex* metadata);
@@ -50,6 +52,7 @@ Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* con
                                    tparquet::BloomFilterHeader* metadata);
 
 enum class ParquetMetadataModule : int8_t {
+    COLUMN_METADATA = 1,
     COLUMN_INDEX = 6,
     OFFSET_INDEX = 7,
     BLOOM_FILTER_HEADER = 8,
@@ -67,6 +70,11 @@ public:
     ~ParquetFileCrypto();
 
     Status decrypt_footer(std::span<const uint8_t> bytes, DorisVector<uint8_t>* plaintext) const;
+    Status verify_plaintext_footer(std::span<const uint8_t> bytes,
+                                   std::span<const uint8_t> signature) const;
+    Status decrypt_column_metadata(tparquet::ColumnChunk* column, int row_group,
+                                   int column_ordinal) const;
+    Status validate_column_key_count(size_t expected) const;
     static Status validate_column(const tparquet::ColumnChunk& column, int row_group,
                                   int column_ordinal);
     Status column_crypto(const tparquet::ColumnChunk& column, int row_group, int column_ordinal,

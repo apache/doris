@@ -104,9 +104,7 @@ protected:
 
     RowsetWriterContext rowset_writer_context() {
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        context.rowset_id = rowset_id;
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;

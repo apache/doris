@@ -109,7 +109,8 @@ protected:
         _paths.emplace_back(path);
         auto cache = std::make_unique<BlockFileCache>(path.string(), async_write_cache_settings());
         EXPECT_TRUE(cache->initialize().ok());
-        wait_until_cache_ready(*cache);
+        const auto ready = wait_until_cache_ready(*cache);
+        CHECK(ready) << ready.message();
         EXPECT_TRUE(cache->async_write_manager()->start().ok());
         return cache;
     }
@@ -2414,7 +2415,7 @@ TEST_F(AsyncCacheWriteManagerTest, MutableConfigUpdatesManagersExplicitly) {
     ASSERT_TRUE(factory->create_file_cache(path1.string(), async_write_cache_settings()).ok());
     auto* cache1 = factory->get_by_path(path1.string());
     ASSERT_NE(cache1, nullptr);
-    wait_until_cache_ready(*cache1);
+    ASSERT_TRUE(wait_until_cache_ready(*cache1));
     size_t auto_total_max_pending_bytes = 0;
     ASSERT_TRUE(resolve_async_file_cache_write_max_pending_bytes(-1, MemInfo::mem_limit(),
                                                                  &auto_total_max_pending_bytes)
@@ -2425,7 +2426,7 @@ TEST_F(AsyncCacheWriteManagerTest, MutableConfigUpdatesManagersExplicitly) {
     ASSERT_TRUE(factory->create_file_cache(path2.string(), async_write_cache_settings()).ok());
     auto* cache2 = factory->get_by_path(path2.string());
     ASSERT_NE(cache2, nullptr);
-    wait_until_cache_ready(*cache2);
+    ASSERT_TRUE(wait_until_cache_ready(*cache2));
     const size_t auto_max_pending_bytes_per_instance = auto_total_max_pending_bytes / 2;
     for (auto* cache : {cache1, cache2}) {
         ASSERT_FALSE(cache->async_write_manager()->_started.load(std::memory_order_acquire));
