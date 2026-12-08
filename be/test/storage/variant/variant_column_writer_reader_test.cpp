@@ -3141,6 +3141,77 @@ TEST_F(VariantColumnWriterReaderTest, test_write_column_variant_v2_typed_state) 
     EXPECT_EQ(actual, expected);
 }
 
+TEST_F(VariantColumnWriterReaderTest, LargeSparsePathSetSurvivesVerticalRewrite) {
+    constexpr int rows_per_input = 40;
+    constexpr int keys_per_row = 256;
+    constexpr int shard_count = 3;
+    constexpr int stats_limit = 16;
+    constexpr int64_t tablet_id = 13222;
+    auto key_at = [](int index) { return fmt::format("cold_{:05}", index); };
+    std::vector<std::string> expected_rows;
+    for (int row = 0; row < 2 * rows_per_input; ++row) {
+        std::string json = "{";
+        for (int offset = 0; offset < keys_per_row; ++offset) {
+            const int index = row * keys_per_row + offset;
+            json += fmt::format(R"("{}":{},)", key_at(index), index);
+        }
+        json += fmt::format(R"("hot":{}}})", row);
+        expected_rows.push_back(std::move(json));
+    }
+
+    init_variant_tablet(tablet_id, 1);
+    auto& column = _tablet_schema->mutable_column_by_uid(1);
+    column.set_variant_is_v2(true);
+    column.set_variant_sparse_hash_shard_count(shard_count);
+    column.set_variant_max_sparse_column_statistics_size(stats_limit);
+    ASSERT_NO_FATAL_FAILURE(init_tablet_from_current_schema(tablet_id, TABLET_STORAGE_FORMAT_V3));
+    const auto middle = expected_rows.begin() + rows_per_input;
+    const auto first = create_variant_rowset({{expected_rows.begin(), middle}}, 1);
+    const auto second = create_variant_rowset({{middle, expected_rows.end()}}, 2);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    RowsetSharedPtr output;
+    const auto status = compact_escaped_rowsets({first, second}, 1, 23222, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->num_rows(), expected_rows.size());
+
+    SegmentFooterPB metas;
+    ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
+    EXPECT_NE(find_footer_column_meta_by_relative_path(metas, "hot"), nullptr);
+    const int last = 2 * rows_per_input * keys_per_row - 1;
+    const auto last_key = key_at(last);
+    EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, last_key), nullptr);
+    for (int bucket = 0; bucket < shard_count; ++bucket) {
+        const auto* meta = find_footer_column_meta_by_relative_path(
+                metas, fmt::format("{}.b{}", SPARSE_COLUMN_PATH, bucket));
+        ASSERT_NE(meta, nullptr);
+        const auto& counts = meta->variant_statistics().sparse_column_non_null_size();
+        EXPECT_EQ(counts.size(), stats_limit);
+        EXPECT_EQ(counts.count(last_key), 0);
+    }
+
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(segments[0]->_get_segment_footer(footer, nullptr).ok());
+    EXPECT_TRUE(footer->has_col_meta_region_start());
+    std::vector<std::string> whole, exact;
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "", &whole, /*read_as_v2=*/true).ok());
+    ASSERT_TRUE(
+            read_reopened_variant_path(segments[0], last_key, &exact, /*read_as_v2=*/true).ok());
+    ASSERT_EQ(whole.size(), expected_rows.size());
+    ASSERT_EQ(exact.size(), expected_rows.size());
+    std::sort(whole.begin(), whole.end());
+    for (size_t row = 0; row < expected_rows.size(); ++row) {
+        SCOPED_TRACE(row);
+        EXPECT_EQ(whole[row], expected_rows[row]);
+    }
+    EXPECT_EQ(std::count(exact.begin(), exact.end(), std::to_string(last)), 1);
+    EXPECT_EQ(std::count(exact.begin(), exact.end(), "NULL"), expected_rows.size() - 1);
+}
+
 TEST_F(VariantColumnWriterReaderTest, test_write_column_variant_v2_high_cardinality_is_linear) {
     init_variant_tablet(10005, 1);
 
