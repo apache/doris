@@ -46,6 +46,7 @@
 
 #include "common/config.h"
 #include "common/consts.h"
+#include "common/object_pool.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
@@ -83,8 +84,10 @@
 #include "format/format_common.h"
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/deletion_vector_reader.h"
+#include "format/table/iceberg_delete_file_reader_helper.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_reader.h"
+#include "format_v2/table/iceberg_position_delete_sys_table_reader.h"
 #include "format_v2/table_reader.h"
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/ExternalTableSchema_types.h"
@@ -1469,6 +1472,29 @@ void write_nullable_position_delete_parquet_file(
     PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out,
                                                       static_cast<int64_t>(positions.size()),
                                                       builder.build()));
+}
+
+void write_position_delete_orc_file(const std::string& path, const std::string& data_path) {
+    auto type = ::orc::Type::buildTypeFromString("struct<file_path:string,pos:bigint>");
+    MemoryOutputStream stream(1024 * 1024);
+    ::orc::WriterOptions options;
+    options.setCompression(::orc::CompressionKind_NONE);
+    auto writer = ::orc::createWriter(*type, &stream, options);
+    auto batch = writer->createRowBatch(2);
+    auto& root = dynamic_cast<::orc::StructVectorBatch&>(*batch);
+    auto& paths = dynamic_cast<::orc::StringVectorBatch&>(*root.fields[0]);
+    auto& positions = dynamic_cast<::orc::LongVectorBatch&>(*root.fields[1]);
+    for (size_t row = 0; row < 2; ++row) {
+        paths.data[row] = const_cast<char*>(data_path.data());
+        paths.length[row] = data_path.size();
+        positions.data[row] = static_cast<int64_t>(row * 2 + 1);
+    }
+    root.numElements = paths.numElements = positions.numElements = 2;
+    writer->add(*batch);
+    writer->close();
+    std::ofstream output(path, std::ios::binary);
+    output.write(stream.getData(), static_cast<std::streamsize>(stream.getLength()));
+    ASSERT_TRUE(output.good());
 }
 
 int64_t write_iceberg_deletion_vector_file(const std::string& file_path,
@@ -9346,6 +9372,191 @@ TEST(IcebergV2ReaderTest, ColdS3SplitSharesClientForDeletesAndData) {
         }
         EXPECT_EQ(registry->stats().live, 0);
         EXPECT_EQ(registry->stats().indexed, 0);
+    }
+}
+
+void check_position_delete_blocks(TableReader* reader, const std::vector<ColumnDefinition>& columns,
+                                  const std::string& data_url) {
+    std::vector<int64_t> positions;
+    bool eos = false;
+    while (!eos) {
+        Block block;
+        for (const auto& column : columns) {
+            block.insert(ColumnWithTypeAndName(column.type, column.name));
+        }
+        ASSERT_TRUE(reader->get_block(&block, &eos).ok());
+        for (size_t row = 0; row < block.rows(); ++row) {
+            EXPECT_EQ(columns[0].type->to_string(*block.get_by_position(0).column, row), data_url);
+            positions.push_back(assert_cast<const ColumnNullable&>(*block.get_by_position(1).column)
+                                        .get_nested_column()
+                                        .get_int(row));
+        }
+    }
+    EXPECT_EQ(positions, (std::vector<int64_t> {1, 3}));
+}
+
+void check_position_delete_scan_scope(const std::string& path, const std::string& data_url,
+                                      TIcebergDeleteFileDesc descriptor, TableReadOptions options,
+                                      const std::shared_ptr<S3ClientRegistry>& registry) {
+    const auto before = registry->stats();
+    const auto columns = options.projected_columns;
+    const auto file_format = options.format;
+    {
+        iceberg::IcebergPositionDeleteSysTableV2Reader reader;
+        ASSERT_TRUE(reader.init(std::move(options)).ok());
+        for (int split_index = 0; split_index < 3; ++split_index) {
+            // Different keys force actual IO after each physical reader is destroyed.
+            const auto url = "s3://scope-bucket/" + std::to_string(split_index) +
+                             std::filesystem::path(path).filename().string();
+            descriptor.__set_path(url);
+            auto split = build_split_options(path);
+            split.current_split_format = file_format;
+            split.current_range.__set_path(url);
+            split.current_range.__set_table_format_params(
+                    make_iceberg_table_format_desc(data_url, {descriptor}));
+            ASSERT_TRUE(reader.prepare_split(split).ok());
+            check_position_delete_blocks(&reader, columns, data_url);
+            ASSERT_TRUE(reader.close().ok());
+            EXPECT_EQ(registry->stats().created - before.created, 1);
+            EXPECT_EQ(registry->stats().live, 1);
+            EXPECT_EQ(registry->stats().cached, 0);
+        }
+    }
+    EXPECT_EQ(registry->stats().live, 0);
+    EXPECT_EQ(registry->stats().indexed, 0);
+}
+
+void check_delete_helper_scope(const std::string& path, TIcebergDeleteFileDesc descriptor,
+                               IcebergDeleteFileReaderOptions options,
+                               const std::shared_ptr<S3ClientRegistry>& registry) {
+    // Rewrite operations use the shared helpers without an outer TableReader.
+    const auto before = registry->stats();
+    {
+        options.s3_client_scope = std::make_shared<S3ClientScope>();
+        class Visitor final : public IcebergPositionDeleteVisitor {
+        public:
+            Status visit(const std::string& file_path, int64_t pos) override {
+                EXPECT_EQ(file_path, "s3://scope-bucket/data.parquet");
+                positions.push_back(pos);
+                return Status::OK();
+            }
+            std::vector<int64_t> positions;
+        };
+        for (int split_index = 0; split_index < 3; ++split_index) {
+            descriptor.__set_path("s3://scope-bucket/" + std::to_string(split_index) +
+                                  std::filesystem::path(path).filename().string());
+            std::vector<int64_t> positions;
+            if (is_iceberg_deletion_vector(descriptor)) {
+                DeletionVector rows;
+                ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &rows).ok());
+                for (auto row : rows) {
+                    positions.push_back(static_cast<int64_t>(row));
+                }
+            } else {
+                Visitor visitor;
+                ASSERT_TRUE(read_iceberg_position_delete_file(descriptor, options, &visitor).ok());
+                positions = std::move(visitor.positions);
+            }
+            EXPECT_EQ(positions, (std::vector<int64_t> {1, 3}));
+            EXPECT_EQ(registry->stats().created - before.created, 1);
+            EXPECT_EQ(registry->stats().live, 1);
+        }
+        options.s3_client_scope.reset();
+    }
+    EXPECT_EQ(registry->stats().live, 0);
+    EXPECT_EQ(registry->stats().indexed, 0);
+}
+
+DORIS_TEST_CONFIG(IcebergV2ReaderTest, PositionDeleteSystemTableSharesClientAcrossSplits) {
+    config::enable_file_cache = false;
+}
+
+TEST(IcebergV2ReaderTest, PositionDeleteSystemTableSharesClientAcrossSplits) {
+    const doris::test::ScopedTempDirectory directory("iceberg_system_table_s3_scope");
+    const std::string data_url = "s3://scope-bucket/data.parquet";
+    const auto parquet_path = (directory.path() / "position.parquet").string();
+    const auto orc_path = (directory.path() / "position.orc").string();
+    const auto vector_path = (directory.path() / "vector.puffin").string();
+    write_position_delete_parquet_file(parquet_path, {data_url, data_url}, {1, 3});
+    write_position_delete_orc_file(orc_path, data_url);
+    const auto vector_size = write_iceberg_deletion_vector_file(vector_path, {1, 3});
+    auto files = std::make_shared<std::map<std::string, std::string>>();
+    for (const auto& path : {parquet_path, orc_path, vector_path}) {
+        std::ifstream input(path, std::ios::binary);
+        const std::string contents(std::istreambuf_iterator<char>(input), {});
+        const auto filename = std::filesystem::path(path).filename().string();
+        for (int split_index = 0; split_index < 3; ++split_index) {
+            files->emplace(std::to_string(split_index) + filename, contents);
+        }
+    }
+    auto& factory = ObjStorageClientFactory::instance();
+    auto original_cache = std::move(factory._client_cache);
+    auto registry = std::make_shared<S3ClientRegistry>();
+    registry->init_cache(0, 300);
+    factory.set_client_cache([&](const ObjStorageClientConfig& config, const std::string& bucket) {
+        auto result = registry->get_or_create(
+                {.config = config, .bucket = bucket},
+                [&](const S3ClientKey&) -> Result<S3ClientRegistry::Client> {
+                    return std::make_shared<FixtureS3Client>(files);
+                });
+        DORIS_CHECK(result.has_value());
+        return ObjStorageClientBuildResult {.client = std::move(result).value()};
+    });
+    Defer restore_factory([&] { factory._client_cache.swap(original_cache); });
+    for (const auto& path : {parquet_path, orc_path, vector_path}) {
+        SCOPED_TRACE(path);
+        auto params = make_local_parquet_scan_params();
+        params.__set_file_type(TFileType::FILE_S3);
+        params.properties = {{"AWS_ENDPOINT", "http://scope.invalid"},
+                             {"AWS_REGION", "us-east-1"},
+                             {"AWS_ACCESS_KEY", "scope-ak"},
+                             {"AWS_SECRET_KEY", "scope-sk"}};
+        const auto file_format = path == orc_path ? FileFormat::ORC : FileFormat::PARQUET;
+        auto descriptor = path == vector_path ? make_iceberg_deletion_vector("", 0, vector_size)
+                                              : make_iceberg_position_delete_file("");
+        descriptor.__set_file_format(path == orc_path ? TFileFormatType::FORMAT_ORC
+                                                      : TFileFormatType::FORMAT_PARQUET);
+        descriptor.__set_referenced_data_file_path(data_url);
+        const std::vector<ColumnDefinition> columns {
+                make_table_column(2147483546, "file_path", std::make_shared<DataTypeString>()),
+                make_table_column(2147483545, "pos", std::make_shared<DataTypeInt64>())};
+        ObjectPool pool;
+        std::vector<SlotDescriptor*> slots;
+        for (size_t index = 0; index < columns.size(); ++index) {
+            TSlotDescriptor slot;
+            slot.__set_id(static_cast<int>(index));
+            slot.__set_parent(0);
+            slot.__set_slotType(columns[index].type->to_thrift());
+            slot.__set_columnPos(static_cast<int>(index));
+            slot.__set_byteOffset(0);
+            slot.__set_nullIndicatorByte(0);
+            slot.__set_nullIndicatorBit(static_cast<int>(index));
+            slot.__set_slotIdx(static_cast<int>(index));
+            slot.__set_isMaterialized(true);
+            slot.__set_colName(columns[index].name);
+            slots.push_back(pool.add(new SlotDescriptor(slot)));
+        }
+        RuntimeProfile profile("s3_position_deletes");
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        io::FileReaderStats read_stats;
+        io::FileCacheStatistics cache_stats;
+        auto io_ctx = make_io_context(&read_stats, &cache_stats);
+        check_position_delete_scan_scope(path, data_url, descriptor,
+                                         {.projected_columns = columns,
+                                          .conjuncts = {},
+                                          .format = file_format,
+                                          .scan_params = &params,
+                                          .io_ctx = io_ctx,
+                                          .runtime_state = &state,
+                                          .scanner_profile = &profile,
+                                          .file_slot_descs = &slots},
+                                         registry);
+        check_delete_helper_scope(path, descriptor,
+                                  {.state = &state,
+                                   .profile = &profile,
+                                   .scan_params = &params,
+                                   .io_ctx = io_ctx.get()},
+                                  registry);
     }
 }
 

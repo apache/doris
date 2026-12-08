@@ -38,6 +38,7 @@
 #include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/table/iceberg_reader.h"
 #include "format_v2/table/iceberg_schema_utils.h"
+#include "io/file_factory.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 
@@ -365,6 +366,7 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
             .file_slot_descs = nullptr,
             .push_down_agg_type = TPushAggOp::type::NONE,
             .condition_cache_digest = 0,
+            .s3_client_scope = _system_properties->s3_client_scope,
     }));
     // Keep standalone-reader defaults for scanner-only fields that may be added to
     // SplitReadOptions.
@@ -394,6 +396,7 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_deletion_vector_reader() {
     options.profile = _scanner_profile;
     options.scan_params = _scan_params;
     options.io_ctx = _io_ctx.get();
+    options.s3_client_scope = _system_properties->s3_client_scope;
     if (_current_range.__isset.fs_name) {
         options.fs_name = &_current_range.fs_name;
     }

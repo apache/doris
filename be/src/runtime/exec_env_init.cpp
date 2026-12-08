@@ -75,6 +75,7 @@
 #include "load/group_commit/group_commit_mgr.h"
 #include "load/group_commit/wal/wal_manager.h"
 #include "load/load_path_mgr.h"
+#include "load/memtable/memtable_flush_executor.h"
 #include "load/memtable/memtable_memory_limiter.h"
 #include "load/routine_load/routine_load_task_executor.h"
 #include "load/stream_load/new_load_stream_mgr.h"
@@ -896,6 +897,20 @@ void ExecEnv::clear_wal_mgr() {
 }
 #endif
 void ExecEnv::_shutdown_object_storage() {
+    // Cloud receivers without a workload group use the global flush pools. The
+    // cloud engine's stop() leaves them alive until its destructor, so they can
+    // still be appending to packed contexts here. Drain queued/running flushes
+    // while the packed manager and downstream S3 pools can finish their work.
+    // Local stop() already releases its executor; partial environments have none.
+    if (_storage_engine && _storage_engine->memtable_flush_executor()) {
+        auto* executor = _storage_engine->memtable_flush_executor();
+        for (auto* pool : {executor->flush_pool(), executor->high_prio_flush_pool()}) {
+            TEST_SYNC_POINT_CALLBACK("ExecEnv::_shutdown_object_storage:before_wait", pool);
+            pool->wait();
+            pool->shutdown();
+        }
+    }
+
     // The background manager can submit async closes and report uploads through
     // the storage engine. Join it before draining its downstream worker pools.
     if (_packed_file_manager) {

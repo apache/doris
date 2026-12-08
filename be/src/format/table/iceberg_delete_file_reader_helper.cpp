@@ -262,7 +262,8 @@ Status read_iceberg_position_delete_file(const TIcebergDeleteFileDesc& delete_fi
                                  .scan_params = &params,
                                  .io_ctx = std::move(io_ctx),
                                  .runtime_state = options.state,
-                                 .scanner_profile = options.profile}));
+                                 .scanner_profile = options.profile,
+                                 .s3_client_scope = options.s3_client_scope}));
     // Rewrites request 102400 rows, but native Parquet selections use 16-bit row counts.
     // Split large delete-file row groups rather than overflowing the physical batch contract.
     reader.set_batch_size(
@@ -307,7 +308,7 @@ Status read_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file,
     // Iceberg v3 deletion-vector-v1 blobs are uncompressed and metadata provides the exact range.
     // Parse the Puffin footer first if future blob types or compression codecs are supported.
     DeletionVectorReader dv_reader(options.state, options.profile, *options.scan_params,
-                                   delete_range, options.io_ctx);
+                                   delete_range, options.io_ctx, options.s3_client_scope);
     RETURN_IF_ERROR(dv_reader.open());
 
     std::vector<char> buf(bytes_read);

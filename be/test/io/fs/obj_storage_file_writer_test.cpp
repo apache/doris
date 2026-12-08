@@ -48,6 +48,7 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include "cloud/cloud_storage_engine.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "cpp/obj-storage/client/s3_obj_storage_client.h"
@@ -60,10 +61,12 @@
 #include "io/fs/obj_storage_file_system.h"
 #include "io/fs/packed_file_manager.h"
 #include "io/io_common.h"
+#include "load/memtable/memtable_flush_executor.h"
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
+#include "storage/options.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
@@ -454,6 +457,95 @@ protected:
         EXPECT_EQ(mock_client->contents().at(1), data);
         EXPECT_FALSE(blocked_pool->submit_func([] {}).ok());
     }
+
+    void check_shutdown_with_global_flush(bool high_priority) {
+        auto* env = ExecEnv::GetInstance();
+        auto saved_engine = std::move(env->_storage_engine);
+        env->_storage_engine = std::make_unique<CloudStorageEngine>(EngineOptions {});
+        Defer restore_engine([&] { env->_storage_engine = std::move(saved_engine); });
+        auto& executor = env->_storage_engine->_memtable_flush_executor;
+        executor = std::make_unique<MemTableFlushExecutor>();
+        executor->init(1);
+        auto* flush_pool =
+                high_priority ? executor->high_prio_flush_pool() : executor->flush_pool();
+        // One running and one queued flush must both finish, including the async
+        // close/upload work they create, before any packed context is released.
+        ASSERT_TRUE(flush_pool->set_min_threads(1).ok());
+        ASSERT_TRUE(flush_pool->set_max_threads(1).ok());
+        ShutdownPools pools(env);
+        auto& manager = pools.manager;
+        manager._file_systems["shutdown"] = obj_fs;
+        mock_client = std::make_shared<MockS3Client>();
+        const std::string data(32, 'f');
+        PackedAppendContext info;
+        info.resource_id = "shutdown";
+        info.txn_id = 1;
+        info.write_file_cache = false;
+        std::promise<void> started;
+        std::promise<void> release;
+        auto released = release.get_future().share();
+        std::once_flag start_once;
+        std::once_flag release_once;
+        auto unblock = [&] { std::call_once(release_once, [&] { release.set_value(); }); };
+        auto* sp = SyncPoint::get_instance();
+        std::atomic<int> finished {0};
+        Defer cleanup([&] {
+            unblock();
+            flush_pool->wait();
+            sp->clear_call_back("PackedFileManager::append_small_file:before_append");
+            sp->clear_call_back("ExecEnv::_shutdown_object_storage:before_wait");
+        });
+        sp->set_call_back("PackedFileManager::append_small_file:before_append", [&](auto&&) {
+            std::call_once(start_once, [&] { started.set_value(); });
+            released.wait();
+        });
+        ASSERT_TRUE(flush_pool
+                            ->submit_func([&] {
+                                SCOPED_INIT_THREAD_CONTEXT();
+                                PackedSliceHandlePtr handle;
+                                ASSERT_TRUE(manager.append_small_file("first", Slice(data), info,
+                                                                      &handle)
+                                                    .ok());
+                                ++finished;
+                            })
+                            .ok());
+        started.get_future().wait();
+        ASSERT_TRUE(flush_pool
+                            ->submit_func([&] {
+                                SCOPED_INIT_THREAD_CONTEXT();
+                                PackedSliceHandlePtr handle;
+                                ASSERT_TRUE(manager.append_small_file("second", Slice(data), info,
+                                                                      &handle)
+                                                    .ok());
+                                ASSERT_TRUE(manager._current_packed_files.at("shutdown")
+                                                    ->writer->close(true)
+                                                    .ok());
+                                ++finished;
+                            })
+                            .ok());
+        sp->set_call_back("ExecEnv::_shutdown_object_storage:before_wait", [&](auto&& args) {
+            auto* pool = try_any_cast<ThreadPool*>(args[0]);
+            if (pool == flush_pool) {
+                EXPECT_EQ(flush_pool->get_queue_size(), 1);
+                unblock();
+            } else if (pool == env->obj_storage_file_system_thread_pool()) {
+                EXPECT_EQ(finished.load(), 2);
+                // Let the unfixed path fail its ordering assertion safely,
+                // rather than freeing the context still held by the worker.
+                unblock();
+                flush_pool->wait();
+            }
+        });
+        // Cloud stop leaves the global executor alive; this is the actual
+        // boundary immediately before ExecEnv drains object-storage producers.
+        env->_storage_engine->stop();
+        env->_shutdown_object_storage();
+        EXPECT_EQ(finished.load(), 2);
+        EXPECT_TRUE(manager._current_packed_files.empty());
+        ASSERT_EQ(mock_client->contents().size(), 1);
+        EXPECT_EQ(mock_client->contents().at(1), data + data);
+        EXPECT_FALSE(flush_pool->submit_func([] {}).ok());
+    }
 };
 
 // The writers are created with options, but this suite registers no file cache, so keep
@@ -478,6 +570,28 @@ TEST_F(S3FileWriterTest, ShutdownDrainsQueuedUpload) {
 
 TEST_F(S3FileWriterTest, ShutdownDrainsQueuedFileSystemUpload) {
     check_shutdown_with_queued_writer(ShutdownQueue::FILE_SYSTEM);
+}
+
+DORIS_TEST_CONFIG(S3FileWriterTest, ShutdownDrainsGlobalFlushBeforePackedResources) {
+    config::packed_file_small_file_count_threshold = 0;
+    config::enable_adaptive_flush_threads = false;
+    config::flush_thread_num_per_store = 1;
+    config::high_priority_flush_thread_num_per_store = 1;
+}
+
+DORIS_TEST_CONFIG(S3FileWriterTest, ShutdownDrainsHighPriorityFlushBeforePackedResources) {
+    config::packed_file_small_file_count_threshold = 0;
+    config::enable_adaptive_flush_threads = false;
+    config::flush_thread_num_per_store = 1;
+    config::high_priority_flush_thread_num_per_store = 1;
+}
+
+TEST_F(S3FileWriterTest, ShutdownDrainsGlobalFlushBeforePackedResources) {
+    check_shutdown_with_global_flush(false);
+}
+
+TEST_F(S3FileWriterTest, ShutdownDrainsHighPriorityFlushBeforePackedResources) {
+    check_shutdown_with_global_flush(true);
 }
 
 TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {

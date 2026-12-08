@@ -367,6 +367,7 @@ Status PackedFileManager::append_small_file(const std::string& path, const Slice
     }
 
     PackedFileContext* active_state = current_state.get();
+    TEST_SYNC_POINT("PackedFileManager::append_small_file:before_append");
 
     // Write data to current packed file
     RETURN_IF_ERROR(active_state->writer->append(data));

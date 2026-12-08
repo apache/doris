@@ -709,7 +709,7 @@ Status parse_deletion_vector(const char* buf, size_t buffer_size, DeleteFileDesc
 } // namespace
 
 std::shared_ptr<io::FileSystemProperties> create_system_properties(
-        const TFileScanRangeParams* scan_params) {
+        const TFileScanRangeParams* scan_params, std::shared_ptr<S3ClientScope> s3_client_scope) {
     auto system_properties = std::make_shared<io::FileSystemProperties>();
     if (scan_params == nullptr || !scan_params->__isset.file_type) {
         system_properties->system_type = TFileType::FILE_LOCAL;
@@ -719,7 +719,8 @@ std::shared_ptr<io::FileSystemProperties> create_system_properties(
     // This property holder spans all files of the TableReader, so sequential
     // opens reuse their client even after the preceding file reader is closed.
     if (system_properties->system_type == TFileType::FILE_S3) {
-        system_properties->s3_client_scope = std::make_shared<S3ClientScope>();
+        system_properties->s3_client_scope =
+                s3_client_scope ? std::move(s3_client_scope) : std::make_shared<S3ClientScope>();
     }
     system_properties->properties = scan_params->properties;
     system_properties->hdfs_params = scan_params->hdfs_params;
@@ -1092,7 +1093,7 @@ Status TableReader::init(TableReadOptions&& options) {
             }
         }
     }
-    _system_properties = create_system_properties(_scan_params);
+    _system_properties = create_system_properties(_scan_params, std::move(options.s3_client_scope));
     _mapper_options.mode = TableColumnMappingMode::BY_NAME;
     _conjuncts = std::move(options.conjuncts);
     _predicate_snapshot = options.predicate_snapshot != nullptr
