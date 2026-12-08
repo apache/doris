@@ -24,6 +24,7 @@ import org.apache.paimon.catalog.CatalogUtils;
 import org.apache.paimon.catalog.Database;
 import org.apache.paimon.catalog.DelegateCatalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.format.OrcOptions;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.rest.RESTCatalog;
 import org.apache.paimon.schema.Schema;
@@ -40,6 +41,7 @@ import org.apache.paimon.types.DataField;
 
 import java.io.FileNotFoundException;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -350,7 +352,15 @@ public interface PaimonCatalogOps {
         @Override
         public void createTable(Identifier identifier, Schema schema, boolean ignoreIfExists)
                 throws Catalog.TableAlreadyExistException, Catalog.DatabaseNotExistException {
-            catalog.createTable(identifier, schema, ignoreIfExists);
+            // Legacy ORC LTZ encoding depends on the writer and reader JVM time zones. Persist the
+            // portable default only for new tables, preserving explicit table and effective catalog policy.
+            String legacyKey = OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE.key();
+            Map<String, String> options = new HashMap<>(schema.options());
+            options.putIfAbsent(legacyKey, catalog.options().getOrDefault(
+                    Catalog.TABLE_DEFAULT_OPTION_PREFIX + legacyKey, "false"));
+            Schema createSchema = new Schema(schema.fields(), schema.partitionKeys(), schema.primaryKeys(),
+                    options, schema.comment());
+            catalog.createTable(identifier, createSchema, ignoreIfExists);
         }
 
         @Override

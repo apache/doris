@@ -1338,6 +1338,7 @@ Status OrcReader::init(RuntimeState* state) {
         _batch_size = std::max(1, state->batch_size());
     }
     _state = std::make_unique<OrcReaderScanState>();
+    _uuid_column_ids.clear();
     DORIS_CHECK(TimezoneUtils::find_cctz_time_zone(_state->timezone, _state->timezone_obj));
     if (state != nullptr) {
         _state->enable_lazy_materialization = state->query_options().enable_orc_lazy_mat;
@@ -1573,7 +1574,8 @@ DataTypePtr OrcReader::_convert_to_doris_type(const ::orc::Type& type) const {
         break;
     case ::orc::TypeKind::BINARY:
         // UUID metadata takes precedence over the physical BINARY kind.
-        if ((type.hasAttributeKey("doris.logical_type") &&
+        if (_uuid_column_ids.contains(type.getColumnId()) ||
+            (type.hasAttributeKey("doris.logical_type") &&
              type.getAttributeValue("doris.logical_type") == "uuid") ||
             (type.hasAttributeKey("iceberg.binary-type") &&
              type.getAttributeValue("iceberg.binary-type") == "UUID")) {
@@ -1781,6 +1783,26 @@ Status OrcReader::get_schema(std::vector<format::ColumnDefinition>* const file_s
     if (_global_rowid_context.has_value()) {
         file_schema->push_back(nullable_global_rowid_column_definition());
     }
+    return Status::OK();
+}
+
+void OrcReader::_apply_uuid_types(const ::orc::Type& type, format::ColumnDefinition* column) {
+    if (type.getKind() == ::orc::TypeKind::BINARY &&
+        remove_nullable(column->type)->get_primitive_type() == TYPE_UUID) {
+        // Hudi writes Avro FIXED UUID as unannotated ORC BINARY. Keep this marker local to the
+        // reader so schema discovery, filtering and decoding agree without mutating cached metadata.
+        _uuid_column_ids.insert(type.getColumnId());
+    }
+    DORIS_CHECK(column->children.size() == type.getSubtypeCount());
+    for (size_t i = 0; i < column->children.size(); ++i) {
+        _apply_uuid_types(*type.getSubtype(i), &column->children[i]);
+    }
+    // STRING UUIDs retain the text cast, while complex parents include newly typed binary leaves.
+    column->type = _convert_to_doris_type(type);
+}
+
+Status OrcReader::apply_uuid_types(format::ColumnDefinition* file_column) {
+    _apply_uuid_types(*_state->root_type->getSubtype(file_column->local_id), file_column);
     return Status::OK();
 }
 

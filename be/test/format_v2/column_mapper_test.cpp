@@ -39,6 +39,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "exprs/vectorized_fn_call.h"
@@ -2263,6 +2264,41 @@ TEST(ColumnMapperLocalizeFiltersTest, PartiallyMappedStructRootPredicateStaysAbo
     // No file-local copy of the predicate: the row must be filtered on the materialized
     // {"inner": null} value, not on the physical {"inner": <file value>}.
     EXPECT_TRUE(request.conjuncts.empty());
+}
+
+TEST_F(ColumnMapperCastTest, NullableFileRootsKeepRequiredPredicatesAboveReader) {
+    const auto uuid = make_nullable(std::make_shared<DataTypeUUID>());
+    for (auto type : {TYPE_ARRAY, TYPE_MAP, TYPE_UUID}) {
+        for (bool table_nullable : {false, true}) {
+            auto table_column =
+                    type == TYPE_ARRAY ? array_col("value", -1, name_col("element", uuid))
+                    : type == TYPE_MAP ? map_col("value", -1,
+                                                 {name_col("key", str()), name_col("value", uuid)},
+                                                 str(), uuid)
+                                       : name_col("value", remove_nullable(uuid));
+            if (table_nullable) {
+                table_column.type = make_nullable(table_column.type);
+            }
+            set_name_identifiers(&table_column, -1);
+            auto file_column = table_column;
+            file_column.type = make_nullable(file_column.type);
+            set_name_identifiers(&file_column, 5);
+            auto slot = table_slot(0, 0, table_column.type, "value");
+            auto item = type == TYPE_ARRAY ? array_element_at(slot, uuid, 2)
+                        : type == TYPE_MAP ? element_at(slot, uuid, "absent")
+                                           : slot;
+            TableFilter filter {
+                    .conjunct = VExprContext::create_shared(null_predicate(item, false)),
+                    .global_indices = {GlobalIndex(0)}};
+            TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+            ASSERT_TRUE(mapper.create_mapping({table_column}, {}, {file_column}).ok());
+            FileScanRequest request;
+            auto status = mapper.create_scan_request({filter}, {table_column}, &request, &state);
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(request.conjuncts.empty(), !table_nullable);
+            EXPECT_EQ(request.predicate_columns.size() + request.non_predicate_columns.size(), 1);
+        }
+    }
 }
 
 TEST(ColumnMapperLocalizeFiltersTest, VarbinaryFilterStaysAboveFileReader) {

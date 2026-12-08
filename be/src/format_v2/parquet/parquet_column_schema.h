@@ -90,6 +90,7 @@ Status build_parquet_column_schema(const NativeFieldDescriptor& schema,
 
 Status apply_output_bindings(const std::vector<format::FileColumnReadBinding>& bindings,
                              std::vector<std::unique_ptr<ParquetColumnSchema>>* fields);
+bool apply_uuid_types(format::ColumnDefinition* column, ParquetColumnSchema* schema);
 
 Status apply_variant_schema_overrides(
         const NativeFieldDescriptor& native_schema,

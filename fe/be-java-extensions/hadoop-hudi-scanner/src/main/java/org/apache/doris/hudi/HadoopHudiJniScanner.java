@@ -91,6 +91,7 @@ public class HadoopHudiJniScanner extends JniScanner {
     private final String hudiColumnNames;
     private final String[] hudiColumnTypes;
     private final String[] requiredFields;
+    private final String[] requiredTypeNames;
     private List<Integer> requiredColumnIds;
     private ColumnType[] requiredTypes;
 
@@ -129,6 +130,7 @@ public class HadoopHudiJniScanner extends JniScanner {
 
         this.hudiColumnNames = params.get("hudi_column_names");
         this.hudiColumnTypes = params.get("hudi_column_types").split("#");
+        this.requiredTypeNames = params.get("columns_types").split("#");
         // Required fields will be empty when only partition fields are selected
         // This is because partition fields are not stored in the data files
         if (!params.get("required_fields").equals("")) {
@@ -357,19 +359,15 @@ public class HadoopHudiJniScanner extends JniScanner {
                         .boxed()
                         .collect(Collectors.toMap(i -> splitHudiColumnNames[i], i -> i));
 
-        Map<String, String> hudiColNameToType =
-                IntStream.range(0, splitHudiColumnNames.length)
-                        .boxed()
-                        .collect(Collectors.toMap(i -> splitHudiColumnNames[i], i -> hudiColumnTypes[i]));
-
         requiredTypes = new ColumnType[requiredFields.length];
         for (int i = 0; i < requiredFields.length; i++) {
             String requiredField = requiredFields[i];
-            if (!hudiColNameToType.containsKey(requiredField)) {
+            if (!hudiColNameToIdx.containsKey(requiredField)) {
                 throw new IllegalArgumentException(
                         "Required field " + requiredField + " not found in Hudi column names: " + splitHudiColumnNames);
             }
-            requiredTypes[i] = ColumnType.parseType(requiredField, hudiColNameToType.get(requiredField));
+            // Hive carriers lose logical types such as UUID. JNI must use BE's requested types and order.
+            requiredTypes[i] = ColumnType.parseType(requiredField, requiredTypeNames[i]);
         }
 
         requiredColumnIds = Arrays.stream(requiredFields)

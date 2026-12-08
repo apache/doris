@@ -21,8 +21,10 @@
 #include <arrow/io/api.h>
 #include <gtest/gtest.h>
 #include <parquet/api/reader.h>
+#include <parquet/api/writer.h>
 #include <parquet/arrow/writer.h>
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -36,6 +38,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/field.h"
 #include "format/format_common.h"
 #include "format_v2/column_data.h"
@@ -127,6 +130,36 @@ void write_int_parquet_file(const std::string& file_path, const std::vector<int3
                                                       static_cast<int64_t>(values.size())));
 }
 
+void write_hudi_uuid_parquet_file(const std::string& path, bool dictionary,
+                                  ::parquet::ParquetDataPageVersion page) {
+    const std::array<uint8_t, 16> bytes {0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10,
+                                         0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+    auto output = arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    auto leaf = ::parquet::schema::PrimitiveNode::Make("u", ::parquet::Repetition::OPTIONAL,
+                                                       ::parquet::Type::FIXED_LEN_BYTE_ARRAY,
+                                                       ::parquet::ConvertedType::NONE, 16);
+    auto schema = std::static_pointer_cast<::parquet::schema::GroupNode>(
+            ::parquet::schema::GroupNode::Make("schema", ::parquet::Repetition::REQUIRED, {leaf}));
+    ::parquet::WriterProperties::Builder properties;
+    properties.data_page_version(page);
+    if (!dictionary) {
+        properties.disable_dictionary();
+    }
+    auto writer = ::parquet::ParquetFileWriter::Open(output, schema, properties.build());
+    for (int group = 0; group < 2; ++group) {
+        auto* row_group = writer->AppendRowGroup();
+        auto* column = static_cast<::parquet::FixedLenByteArrayWriter*>(row_group->NextColumn());
+        const int16_t levels[] = {1, 0, 1};
+        const ::parquet::FixedLenByteArray values[] = {::parquet::FixedLenByteArray(bytes.data()),
+                                                       ::parquet::FixedLenByteArray(bytes.data())};
+        ASSERT_EQ(column->WriteBatch(3, levels, nullptr, values), 2);
+        column->Close();
+        row_group->Close();
+    }
+    writer->Close();
+    ASSERT_TRUE(output->Close().ok());
+}
+
 TTableFormatFileDesc hudi_table_format_desc(std::optional<int64_t> schema_id) {
     TTableFormatFileDesc table_format_params;
     table_format_params.__set_table_format_type("hudi");
@@ -136,6 +169,53 @@ TTableFormatFileDesc hudi_table_format_desc(std::optional<int64_t> schema_id) {
     }
     table_format_params.__set_hudi_params(hudi_params);
     return table_format_params;
+}
+
+void read_hudi_uuid_parquet_file(const std::string& path, ShardedKVCache* cache) {
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "u", std::make_shared<DataTypeUUID>())};
+    RuntimeProfile profile("hudi_uuid");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    io::FileReaderStats stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_context = std::make_shared<io::IOContext>();
+    io_context->file_reader_stats = &stats;
+    io_context->file_cache_stats = &cache_stats;
+    hudi::HudiReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = columns,
+                             .conjuncts = {},
+                             .format = FileFormat::PARQUET,
+                             .scan_params = &params,
+                             .io_ctx = io_context,
+                             .runtime_state = &state,
+                             .scanner_profile = &profile})
+                        .ok());
+    SplitReadOptions split;
+    split.cache = cache;
+    split.current_split_format = FileFormat::PARQUET;
+    split.current_range.__set_path(path);
+    split.current_range.__set_file_size(static_cast<int64_t>(std::filesystem::file_size(path)));
+    split.current_range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    split.current_range.__set_table_format_params(hudi_table_format_desc(std::nullopt));
+    auto status = reader.prepare_split(split);
+    ASSERT_TRUE(status.ok()) << status;
+    bool eos = false;
+    size_t rows = 0;
+    while (!eos) {
+        Block block = build_table_block(columns);
+        status = reader.get_block(&block, &eos);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& value = block.get_by_position(0);
+        for (size_t row = 0; row < block.rows(); ++row, ++rows) {
+            EXPECT_EQ(value.type->to_string(*value.column, row),
+                      rows % 3 == 1 ? "NULL" : "fedcba98-7654-3210-8123-456789abcdef");
+        }
+    }
+    EXPECT_EQ(rows, 6);
+    ASSERT_TRUE(reader.close().ok());
 }
 
 class SlowInitTableReader final : public NativeTableReader {
@@ -181,6 +261,46 @@ TEST(HudiReaderTest, NativeReaderRejectsUnmergedDeltaLogs) {
     SplitReadOptions split;
     split.current_range.table_format_params.hudi_params.__set_delta_logs({"delta.log"});
     EXPECT_TRUE(reader.prepare_split(split).is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+}
+
+TEST(HudiReaderTest, UuidLeafSelectionUsesHistoryIdsOrLogicalNames) {
+    const auto text = std::make_shared<DataTypeString>();
+    const auto uuid = std::make_shared<DataTypeUUID>();
+    for (auto mode : {TableColumnMappingMode::BY_NAME, TableColumnMappingMode::BY_FIELD_ID}) {
+        auto target =
+                make_table_column(1, "payload",
+                                  std::make_shared<DataTypeStruct>(DataTypes {text, uuid},
+                                                                   Strings {"plain", "renamed"}));
+        target.children = {make_table_column(8, "plain", text),
+                           make_table_column(7, "renamed", uuid)};
+        auto file =
+                make_file_column(1, "payload",
+                                 std::make_shared<DataTypeStruct>(DataTypes {text, text},
+                                                                  Strings {"old_name", "plain"}));
+        file.children = {
+                make_file_column(
+                        7, mode == TableColumnMappingMode::BY_NAME ? "RENAMED" : "old_name", text),
+                make_file_column(8, "plain", text)};
+        ASSERT_TRUE(hudi::HudiReader::annotate_uuid_leaves(target, &file, mode));
+        EXPECT_EQ(remove_nullable(file.children[0].type)->get_primitive_type(), TYPE_UUID);
+        EXPECT_EQ(remove_nullable(file.children[1].type)->get_primitive_type(), TYPE_STRING);
+    }
+}
+
+TEST(HudiReaderTest, UnannotatedFixedUuidDecodesPlainDictionaryAndNulls) {
+    const doris::test::ScopedTempDirectory directory("hudi_uuid_reader");
+    ShardedKVCache cache(1);
+    for (bool dictionary : {false, true}) {
+        for (auto page :
+             {::parquet::ParquetDataPageVersion::V1, ::parquet::ParquetDataPageVersion::V2}) {
+            const auto path =
+                    (directory.path() / (std::to_string(dictionary) + "-" +
+                                         std::to_string(static_cast<int>(page)) + ".parquet"))
+                            .string();
+            ASSERT_NO_FATAL_FAILURE(write_hudi_uuid_parquet_file(path, dictionary, page));
+            ASSERT_NO_FATAL_FAILURE(read_hudi_uuid_parquet_file(path, &cache));
+        }
+    }
 }
 
 TEST(HudiReaderTest, CustomParquetFactoryReusesScannerCounters) {

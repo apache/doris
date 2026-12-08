@@ -1,0 +1,101 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi") {
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableHudiTest"))) {
+        logger.info("disable hudi test")
+        return
+    }
+    String dockerCommand = context.config.otherConfigs.get("externalDockerCommand") ?: "docker"
+    def executeCommand = { String command ->
+        StringBuilder stdout = new StringBuilder()
+        StringBuilder stderr = new StringBuilder()
+        def process = new ProcessBuilder("/bin/bash", "-c", command).start()
+        process.consumeProcessOutput(stdout, stderr)
+        process.waitForOrKill(300000)
+        assertEquals(0, process.exitValue(), "Command failed: ${stderr}\n${stdout}")
+        stdout.toString()
+    }
+    String container = context.config.otherConfigs.get("hudiSparkContainer")
+    if (!container) {
+        def matches = executeCommand("${dockerCommand} ps --format '{{.ID}}'").readLines().findAll { String id ->
+            def probe = new ProcessBuilder("/bin/bash", "-c", "${dockerCommand} exec ${id} " +
+                    "test -f /opt/hudi-scripts/SUCCESS").start()
+            probe.consumeProcessOutput(new StringBuilder(), new StringBuilder())
+            probe.waitForOrKill(30000)
+            probe.exitValue() == 0
+        }
+        assertEquals(1, matches.size(), "Set hudiSparkContainer to the initialized Hudi Spark container")
+        container = matches[0]
+    }
+    String database = "uuid_transport"
+    String catalog = "hudi_uuid_transport"
+    String fixtureDir = "/tmp/${database}"
+    String source = new File(context.file.parentFile, "uuid_data/CreateHudiUuidFixtures.java").getText("UTF-8")
+    String encoded = source.getBytes("UTF-8").encodeBase64().toString()
+    String javaCommand = "java --add-opens=java.base/java.net=ALL-UNNAMED -cp \"${fixtureDir}:/opt/spark/conf:/opt/spark/jars/*\" CreateHudiUuidFixtures"
+    executeCommand("${dockerCommand} exec ${container} bash -lc 'mkdir -p ${fixtureDir} && " +
+            "echo ${encoded} | base64 -d >${fixtureDir}/CreateHudiUuidFixtures.java && " +
+            "javac -cp \"/opt/spark/jars/*\" ${fixtureDir}/CreateHudiUuidFixtures.java'")
+    sql "DROP CATALOG IF EXISTS ${catalog}"
+    executeCommand("${dockerCommand} exec ${container} bash -lc '${javaCommand} env ${database} cleanup'")
+    def originalJni = sql "SELECT @@force_jni_scanner"
+    def originalBatch = sql "SELECT @@batch_size"
+    try {
+        String output = executeCommand("${dockerCommand} exec ${container} bash -lc " +
+                "'${javaCommand} env ${database} register'")
+        assertEquals(6, output.readLines().count { it.startsWith("HUDI_UUID_VERIFIED ") })
+        String ip = context.config.otherConfigs.get("externalEnvIp")
+        String hmsPort = context.config.otherConfigs.get("hudiHmsPort")
+        String minioPort = context.config.otherConfigs.get("hudiMinioPort")
+        String accessKey = context.config.otherConfigs.get("hudiMinioAccessKey")
+        String secretKey = context.config.otherConfigs.get("hudiMinioSecretKey")
+        sql """CREATE CATALOG ${catalog} PROPERTIES (
+            'type'='hms', 'hive.metastore.uris'='thrift://${ip}:${hmsPort}',
+            's3.endpoint'='http://${ip}:${minioPort}', 's3.access_key'='${accessKey}',
+            's3.secret_key'='${secretKey}', 's3.region'='us-east-1', 'use_path_style'='true')"""
+        sql "SET batch_size = 2"
+        for (String encoding : ["string", "fixed"]) {
+            for (String mode : ["cow", "mor", "orc_cow"]) {
+                String table = "${catalog}.${database}.uuid_${encoding}_${mode}"
+                "qt_${encoding}_${mode}_schema" "DESCRIBE ${table}"
+                // Hudi ORC COW uses the native reader; the Hudi JNI bridge handles Parquet records.
+                for (boolean jni : mode == "orc_cow" ? [false] : [false, true]) {
+                    sql "SET force_jni_scanner = ${jni}"
+                    String tag = "${encoding}_${mode}_jni_${jni}"
+                    "qt_${tag}_values" """SELECT id, CAST(u AS STRING),
+                        CAST(element_at(ids, 1) AS STRING), CAST(element_at(by_name, 'present') AS STRING),
+                        CAST(element_at(payload, 'u') AS STRING) FROM ${table} ORDER BY id"""
+                    // Request order differs from the full Hudi/Hive schema order.
+                    "qt_${tag}_projection" """
+                        SELECT CAST(element_at(ids, 1) AS STRING), CAST(u AS STRING), id
+                        FROM ${table} ORDER BY id"""
+                    // MOR row 1 is updated and row 4 exists only in the uncompacted log.
+                    "qt_${tag}_count" "SELECT COUNT(*) FROM ${table}"
+                    "qt_${tag}_predicate" """SELECT id FROM ${table}
+                        WHERE u = CAST('fedcba98-7654-3210-8123-456789abcdef' AS UUID) ORDER BY id"""
+                    "qt_${tag}_null" "SELECT id FROM ${table} WHERE u IS NULL ORDER BY id"
+                    "qt_${tag}_nested_null" """SELECT COUNT(*) FROM ${table}
+                        WHERE element_at(ids, 2) IS NOT NULL OR element_at(by_name, 'absent') IS NOT NULL"""
+                }
+            }
+        }
+    } finally {
+        sql "SET force_jni_scanner = ${originalJni[0][0]}"
+        sql "SET batch_size = ${originalBatch[0][0]}"
+    }
+}

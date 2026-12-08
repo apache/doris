@@ -61,6 +61,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/primitive_type.h"
 #include "core/data_type_serde/orc_timestamp_decode_context.h"
@@ -4953,6 +4954,30 @@ TEST_F(NewOrcReaderTest, UuidBinaryRequiresLogicalTypeAttribute) {
     const auto array = remove_nullable(reader->_convert_to_doris_type(*list));
     const auto& array_type = assert_cast<const DataTypeArray&>(*array);
     EXPECT_EQ(remove_nullable(array_type.get_nested_type())->get_primitive_type(), TYPE_UUID);
+}
+
+TEST_F(NewOrcReaderTest, TableUuidOverrideIsBinaryOnlyAndReaderLocal) {
+    auto reader = create_reader();
+    auto fresh_reader = create_reader();
+    auto type = ::orc::Type::buildTypeFromString("struct<raw:binary,text:string,plain:binary>");
+    format::ColumnDefinition column;
+    for (int i = 0; i < 3; ++i) {
+        format::ColumnDefinition child;
+        child.local_id = i;
+        child.type = make_nullable(i == 2 ? DataTypePtr(std::make_shared<DataTypeVarbinary>())
+                                          : DataTypePtr(std::make_shared<DataTypeUUID>()));
+        column.children.push_back(std::move(child));
+    }
+    reader->_apply_uuid_types(*type, &column);
+    const auto& converted = assert_cast<const DataTypeStruct&>(*remove_nullable(column.type));
+    EXPECT_EQ(remove_nullable(converted.get_element(0))->get_primitive_type(), TYPE_UUID);
+    EXPECT_EQ(remove_nullable(converted.get_element(1))->get_primitive_type(), TYPE_STRING);
+    EXPECT_EQ(remove_nullable(converted.get_element(2))->get_primitive_type(), TYPE_VARBINARY);
+    EXPECT_EQ(reader->_uuid_column_ids.size(), 1);
+    EXPECT_EQ(remove_nullable(fresh_reader->_convert_to_doris_type(*type->getSubtype(0)))
+                      ->get_primitive_type(),
+              TYPE_VARBINARY);
+    EXPECT_FALSE(type->getSubtype(0)->hasAttributeKey("doris.logical_type"));
 }
 
 TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {

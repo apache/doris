@@ -1321,6 +1321,13 @@ static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
         *can_localize = false;
         return expr;
     }
+    // Required roots must pass table nullability validation before a predicate can discard NULL
+    // rows or cast away the file's Nullable wrapper, just like required nested leaves.
+    if (!can_filter_before_table_nullability_alignment(rewrite_info.file_type,
+                                                       rewrite_info.table_type)) {
+        *can_localize = false;
+        return expr;
+    }
     auto file_slot = create_file_slot_ref(*slot_ref, rewrite_info, rewrite_context);
     if (rewrite_info.file_type->equals(*rewrite_info.table_type)) {
         return file_slot;

@@ -340,6 +340,7 @@ public class HadoopHudiPluginTest {
         params.put("hudi_column_names", String.join(",", COLUMNS));
         params.put("hudi_column_types", "string#string#string#string#string#int#string");
         params.put("required_fields", "id");
+        params.put("columns_types", "int");
         params.put("input_format", "org.apache.hudi.hadoop.HoodieParquetInputFormat");
         params.put("serde", "org.apache.hadoop.hive.ql.io.parquet.serde.ParquetHiveSerDe");
         params.put("time_zone", "UTC");
