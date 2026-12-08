@@ -44,17 +44,25 @@ public abstract class AbstractVendedCredentialsProvider {
             MetastoreProperties metastoreProperties,
             T tableObject) {
 
+        Map<String, String> rawVendedCredentials;
         try {
             if (!isVendedCredentialsEnabled(metastoreProperties) || tableObject == null) {
                 return null;
             }
 
             // 1. Extract original vendored credentials from table objects (such as oss.xxx, s3.xxx format)
-            Map<String, String> rawVendedCredentials = extractRawVendedCredentials(tableObject);
+            rawVendedCredentials = extractRawVendedCredentials(tableObject);
             if (rawVendedCredentials == null || rawVendedCredentials.isEmpty()) {
                 return null;
             }
+        } catch (Exception e) {
+            LOG.warn("Failed to get vended credentials, returning null", e);
+            return null;
+        }
 
+        // Explicit null OAuth fields must not disappear into the fallback to the catalog's base identity.
+        CredentialUtils.validateVendedCredentialPresence(rawVendedCredentials);
+        try {
             // 2. Filter cloud storage properties before format conversion
             Map<String, String> filteredCredentials =
                     CredentialUtils.filterCloudStorageProperties(rawVendedCredentials);

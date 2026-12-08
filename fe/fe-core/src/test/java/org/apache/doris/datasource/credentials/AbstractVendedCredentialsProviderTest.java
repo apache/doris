@@ -67,6 +67,21 @@ public class AbstractVendedCredentialsProviderTest {
     }
 
     @Test
+    public void explicitNullGcsOAuthFieldsCannotFallBackToCatalogCredentials() {
+        for (String key : new String[] {"gs.oauth2.token", "gcs.oauth2.token",
+                "gs.oauth2.token-expires-at", "gcs.oauth2.token-expires-at"}) {
+            TestVendedCredentialsProvider provider = new TestVendedCredentialsProvider();
+            Map<String, String> credentials = new HashMap<>();
+            credentials.put(key, null);
+            provider.setRawVendedCredentialsResult(credentials);
+            IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> provider.getStoragePropertiesMapWithVendedCredentials(null, new Object()));
+            Assertions.assertEquals("Invalid vended GCS credential: " + key, failure.getMessage());
+            Assertions.assertNull(failure.getCause());
+        }
+    }
+
+    @Test
     public void testGetStoragePropertiesMapWithVendedCredentialsSuccess() {
         TestVendedCredentialsProvider provider = new TestVendedCredentialsProvider();
 

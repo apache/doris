@@ -101,11 +101,11 @@ class IcebergRestGcsFileIOTest {
     }
 
     @Test
-    void doesNotChangeNonGcsDefaults() {
+    void restDefaultUsesScopeAwareResolverForDeferredCredentials() {
         IcebergRestProperties properties = properties(ImmutableMap.of());
         Map<String, String> options = new HashMap<>(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        Assertions.assertFalse(options.containsKey(CatalogProperties.FILE_IO_IMPL));
+        Assertions.assertEquals(GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
     }
 
     @ParameterizedTest
@@ -182,11 +182,7 @@ class IcebergRestGcsFileIOTest {
         Map<String, String> options = new HashMap<>(raw);
         options.putAll(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        if (ioProperty.isEmpty()) {
-            Assertions.assertFalse(options.containsKey(CatalogProperties.FILE_IO_IMPL));
-        } else {
-            Assertions.assertEquals("org.apache.iceberg.io.ResolvingFileIO", options.get(CatalogProperties.FILE_IO_IMPL));
-        }
+        Assertions.assertEquals(GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
     }
 
     @Test

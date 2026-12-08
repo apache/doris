@@ -83,4 +83,6 @@ under the License.
     <suppress files="NativeGcsResolvingFileIO\.java" checks="ImportControl"/>
     <!-- Access to SDK metadata-task owners requires the Iceberg runtime package. -->
     <suppress files="DorisMetadataTaskFileIO\.java" checks="ImportControl"/>
+    <!-- SDK package access preserves scoped OAuth refresh and Analytics Core construction. -->
+    <suppress files="PrefixAwareGcsFileIO\.java" checks="ImportControl"/>
 </suppressions>
