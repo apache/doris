@@ -48,6 +48,7 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_slot_ref.h"
 #include "exprs/vslot_ref.h"
+#include "gen_cpp/Types_types.h"
 #include "io/cache/block_file_cache_profile.h"
 #include "runtime/query_cache/query_cache.h"
 #include "runtime/runtime_profile.h"
@@ -577,6 +578,11 @@ Status OlapScanLocalState::_normalize_string_prefix_range(VExprContext* context,
                                                           const VExprSPtr& root,
                                                           const SlotDescriptor* slot,
                                                           ColumnValueRangeType& range) {
+    // A same-name UDF can accept keys outside the builtin prefix range (or NULL).
+    // Pruning those keys before evaluating the UDF would silently lose matching rows.
+    if (root->fn().binary_type != TFunctionBinaryType::BUILTIN) {
+        return Status::OK();
+    }
     const auto& name = root->fn().name.function_name;
     const auto& children = root->children();
     const bool is_like = name == "like";

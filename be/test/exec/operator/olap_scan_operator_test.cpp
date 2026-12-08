@@ -41,6 +41,7 @@
 #include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "gen_cpp/QueryCache_types.h"
+#include "gen_cpp/Types_types.h"
 #include "runtime/descriptors.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_predicate.h"
@@ -572,6 +573,7 @@ protected:
                                          SlotDescriptor* slot = nullptr) {
         slot = slot ? slot : _slot;
         auto expr = MockFnCall::create(name);
+        expr->_fn.__set_binary_type(TFunctionBinaryType::BUILTIN);
         expr->_node_type = TExprNodeType::FUNCTION_CALL;
         expr->_data_type = make_nullable(std::make_shared<DataTypeUInt8>());
         auto ref = std::make_shared<MockSlotRef>(slot->id(), slot->type());
@@ -633,6 +635,45 @@ TEST_F(OlapScanPrefixRangeTest, NormalizeAndBuildTypedScanKeys) {
         ASSERT_EQ(keys[0]->begin_scan_range.size(), 1);
         EXPECT_EQ(keys[0]->begin_scan_range.get_field(0).as_string_view(), "abc");
         EXPECT_EQ(keys[0]->end_scan_range.get_field(0).as_string_view(), "abd");
+    }
+}
+
+TEST_F(OlapScanPrefixRangeTest, SameNameUdfsDoNotDeriveBuiltinRanges) {
+    for (auto binary_type :
+         {TFunctionBinaryType::HIVE, TFunctionBinaryType::NATIVE, TFunctionBinaryType::IR,
+          TFunctionBinaryType::RPC, TFunctionBinaryType::JAVA_UDF, TFunctionBinaryType::AGG_STATE,
+          TFunctionBinaryType::PYTHON_UDF}) {
+        for (const auto& [name, pattern] : std::vector<std::pair<std::string, std::string>> {
+                     {"starts_with", "abc"}, {"like", "abc%tail"}}) {
+            SCOPED_TRACE(testing::Message() << "binary_type=" << binary_type << ", name=" << name);
+            reset();
+            auto root = function(name, pattern);
+            root->_fn.__set_binary_type(binary_type);
+            root->_fn.name.__set_db_name("prefix_udf_db");
+            ASSERT_TRUE(normalize(root).ok());
+            EXPECT_TRUE(range().is_whole_value_range());
+            EXPECT_TRUE(range().contain_null());
+            EXPECT_TRUE(_local->_slot_id_to_predicates.at(_slot->id()).empty());
+
+            // A UDF may accept keys outside [abc, abd), or NULL. It must still be evaluated.
+            reset();
+            auto context = VExprContext::create_shared(root);
+            _local->_conjuncts = {context};
+            ASSERT_TRUE(_local->_normalize_conjuncts(_state.get()).ok());
+            EXPECT_TRUE(range().is_whole_value_range());
+            EXPECT_TRUE(range().contain_null());
+            EXPECT_FALSE(_local->_eos);
+            EXPECT_TRUE(_local->_stale_expr_ctxs.empty());
+            EXPECT_TRUE(_local->_slot_id_to_predicates.at(_slot->id()).empty());
+            const auto& expressions = _local->_common_expr_ctxs_push_down;
+            EXPECT_EQ(_local->_conjuncts.size() + expressions.size(), 1);
+            if (!_local->_conjuncts.empty()) {
+                EXPECT_EQ(_local->_conjuncts.front(), context);
+            } else {
+                ASSERT_EQ(expressions.size(), 1);
+                EXPECT_EQ(expressions.front(), context);
+            }
+        }
     }
 }
 
