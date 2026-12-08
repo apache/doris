@@ -4646,6 +4646,12 @@ TEST(RecyclerTest, recycle_stage) {
 }
 
 TEST(RecyclerTest, recycle_deleted_instance) {
+    auto old_retention_seconds = config::retention_seconds;
+    DORIS_CLOUD_DEFER {
+        config::retention_seconds = old_retention_seconds;
+    };
+    config::retention_seconds = 0;
+
     auto txn_kv = std::dynamic_pointer_cast<TxnKv>(std::make_shared<MemTxnKv>());
     ASSERT_NE(txn_kv.get(), nullptr);
     ASSERT_EQ(txn_kv->init(), 0);
@@ -4687,7 +4693,8 @@ TEST(RecyclerTest, recycle_deleted_instance) {
     }
 
     constexpr int table_id = 10000, index_id = 10001, partition_id = 10002;
-    auto accessor = recycler.accessor_map_.begin()->second;
+    const std::string& resource_id = internal_stage_id;
+    auto accessor = recycler.accessor_map_.at(resource_id);
     int64_t tablet_id_base = 10100;
     int64_t txn_id_base = 114115;
     for (int i = 0; i < 100; ++i) {
@@ -4695,20 +4702,20 @@ TEST(RecyclerTest, recycle_deleted_instance) {
         // create stats key
         create_tablet(txn_kv.get(), table_id, index_id, partition_id, tablet_id);
         for (int j = 0; j < 10; ++j) {
-            auto rowset = create_rowset("recycle_tablet", tablet_id, index_id, 5, schemas[j % 5]);
+            auto rowset = create_rowset(resource_id, tablet_id, index_id, 5, schemas[j % 5]);
             // create recycle key
             create_recycle_rowset(txn_kv.get(), accessor.get(), rowset,
                                   j % 10 < 2 ? RecycleRowsetPB::PREPARE : RecycleRowsetPB::COMPACT,
                                   j & 1, j < 5);
-            auto tmp_rowset = create_rowset("recycle_tmp_rowsets", tablet_id, index_id, 5,
-                                            schemas[j % 5], txn_id_base + j);
+            auto tmp_rowset = create_rowset(resource_id, tablet_id, index_id, 5, schemas[j % 5],
+                                            txn_id_base + j);
             // create meta key
             // create meta , 1, 1, key
             create_tmp_rowset(txn_kv.get(), accessor.get(), tmp_rowset, j & 1, j < 5);
         }
         for (int j = 0; j < 10; ++j) {
             // create meta key
-            create_committed_rowset(txn_kv.get(), accessor.get(), "recycle_indexes", tablet_id, j,
+            create_committed_rowset(txn_kv.get(), accessor.get(), resource_id, tablet_id, j,
                                     index_id, 1, 1, j < 5);
         }
     }
