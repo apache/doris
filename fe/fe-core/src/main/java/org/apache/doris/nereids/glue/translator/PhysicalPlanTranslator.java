@@ -281,6 +281,8 @@ import java.util.stream.Stream;
 public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, PlanTranslatorContext> {
 
     private static final Logger LOG = LogManager.getLogger(PhysicalPlanTranslator.class);
+    // Marginal NDVs of three and two bound the joint groups at six.
+    private static final double MAX_BLOCK_AGGREGATION_GROUPS = 6;
     private final StatsErrorEstimator statsErrorEstimator;
     private final PlanTranslatorContext context;
 
@@ -368,6 +370,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     && hashAggregate.getAggMode() == AggMode.INPUT_TO_BUFFER) {
                 AggregationNode aggregationNode = (AggregationNode) upstreamFragment.getPlanRoot();
                 aggregationNode.setUseStreamingPreagg(hashAggregate.isMaybeUsingStream());
+                if (hashAggregate.isMaybeUsingStream() && !(upstreamFragment instanceof MultiCastPlanFragment)) {
+                    registerBlockAggregation(aggregationNode, hashAggregate, context.getSessionVariable());
+                }
             }
         }
         // all PhysicalDistribute translate to ExchangeNode. upstream as input.
@@ -1331,16 +1336,6 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         setPlanRoot(inputPlanFragment, aggregationNode, aggregate);
         if (aggregate.getStats() != null) {
             aggregationNode.setCardinality((long) aggregate.getStats().getRowCount());
-            Statistics input = aggregate.child().getStats();
-            if (input != null && !aggregate.getGroupByExpressions().isEmpty()
-                    && aggregationNode.getChild(0) instanceof FileQueryScanNode
-                    && ((FileQueryScanNode) aggregationNode.getChild(0)).getTableIf()
-                            instanceof PluginDrivenExternalTable) {
-                Plan inputPlan = aggregate.child();
-                double groups = partialAggGroupNdv(input, aggregate.getGroupByExpressions());
-                context.setBlockAggregationInputRows(aggregationNode.getId(), groups, groupByExpressions,
-                        () -> partialAggInputRows(inputPlan, groupByExpressions));
-            }
         }
         updateLegacyPlanIdToPhysicalPlan(inputPlanFragment.getPlanRoot(), aggregate);
 
@@ -1349,6 +1344,24 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
 
         return inputPlanFragment;
+    }
+
+    private void registerBlockAggregation(AggregationNode node, PhysicalHashAggregate<?> aggregate,
+            SessionVariable session) {
+        Plan input = aggregate.child();
+        List<Expression> keys = aggregate.getGroupByExpressions();
+        if (session == null || !session.isEnableLocalShufflePlanner() || !session.isEnableLocalShuffle()
+                || session.enableLocalExchangeBeforeStreamingAgg || aggregate.getStats() == null
+                || input.getStats() == null || keys.isEmpty()
+                || !(node.getChild(0) instanceof FileQueryScanNode scan)
+                || !(scan.getTableIf() instanceof PluginDrivenExternalTable)) {
+            return;
+        }
+        double groups = partialAggGroupNdv(input.getStats(), keys);
+        if (groups > 0 && groups <= MAX_BLOCK_AGGREGATION_GROUPS && keys.stream().allMatch(
+                key -> key instanceof SlotReference && ((SlotReference) key).getOriginalColumn().isPresent())) {
+            node.setBlockAggregationInputRows(() -> partialAggInputRows(input, keys));
+        }
     }
 
     @VisibleForTesting

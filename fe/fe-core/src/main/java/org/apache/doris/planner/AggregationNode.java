@@ -63,6 +63,10 @@ public class AggregationNode extends PlanNode {
     private static final long MIN_PARTIAL_AGG_INPUT_ROWS = 2_097_152L;
     private static final long MIN_PARTIAL_AGG_INPUT_ROWS_PER_TASK = 524_288L;
 
+    // The exchange producer carries the estimate only until local exchanges are planned.
+    private transient Supplier<Double> blockAggregationInputRows;
+    private boolean useBlockAggregation;
+
     private final AggregateInfo aggInfo;
 
     // Set to true if this aggregation node needs to run the Finalize step. This
@@ -327,10 +331,8 @@ public class AggregationNode extends PlanNode {
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
-                    && parent == null && canDistributePartialGroups(translatorContext)) {
-                requireChild = hasEnoughPartialInput(translatorContext)
-                        ? LocalExchangeTypeRequire.requirePassthrough()
-                        : LocalExchangeTypeRequire.requireHash();
+                    && parent == null && useBlockAggregation) {
+                requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
                     && !childBreaksLocalKeyDistribution(connectContext)) {
                 // PR #66222: keep the inherited distribution by default, but still reshuffle
@@ -503,13 +505,27 @@ public class AggregationNode extends PlanNode {
         return needsFinalize && !getLocalExchangeDistributeExprs(0, false).isEmpty();
     }
 
-    private boolean canDistributePartialGroups(PlanTranslatorContext context) {
-        Supplier<Double> inputRows = context.getBlockAggregationInputRows(getId());
-        if (inputRows == null || context.getBlockAggregationParallelism() <= 1 || queryCacheCandidate
-                || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
+    public void setBlockAggregationInputRows(Supplier<Double> estimate) {
+        blockAggregationInputRows = estimate;
+    }
+
+    Supplier<Double> takeBlockAggregationInputRows() {
+        Supplier<Double> estimate = blockAggregationInputRows;
+        blockAggregationInputRows = null;
+        return estimate;
+    }
+
+    void planBlockAggregation(ConnectContext context, int parallelism, Supplier<Double> estimate) {
+        double rows = canDistributePartialGroups(context) ? estimate.get() : -1;
+        long minRows = Math.max(MIN_PARTIAL_AGG_INPUT_ROWS, MIN_PARTIAL_AGG_INPUT_ROWS_PER_TASK * parallelism);
+        useBlockAggregation = Double.isFinite(rows) && rows >= minRows;
+    }
+
+    private boolean canDistributePartialGroups(ConnectContext context) {
+        if (queryCacheCandidate || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
                 || (projectList != null && !projectList.isEmpty())
                 || !(getChild(0) instanceof FileQueryScanNode) || getChild(0).hasLimit()
-                || !getChild(0).isSerialOperatorOnBe(context.getConnectContext())
+                || !getChild(0).isSerialOperatorOnBe(context)
                 || getFragment() == null || getFragment().getPlanRoot() != this
                 || !(getFragment().getSink() instanceof DataStreamSink)) {
             return false;
@@ -542,13 +558,6 @@ public class AggregationNode extends PlanNode {
         List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
         return !aggregates.isEmpty()
                 && aggregates.stream().allMatch(AggregationNode::isBlockDistributionAggregate);
-    }
-
-    private boolean hasEnoughPartialInput(PlanTranslatorContext context) {
-        double rows = context.getBlockAggregationInputRows(getId()).get();
-        long minRows = Math.max(MIN_PARTIAL_AGG_INPUT_ROWS,
-                MIN_PARTIAL_AGG_INPUT_ROWS_PER_TASK * context.getBlockAggregationParallelism());
-        return Double.isFinite(rows) && rows >= minRows;
     }
 
     private static boolean isBlockDistributionAggregate(FunctionCallExpr call) {

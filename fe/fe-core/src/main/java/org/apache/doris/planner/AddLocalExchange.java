@@ -94,22 +94,23 @@ public class AddLocalExchange {
                     .collect(java.util.stream.Collectors.groupingBy(
                             j -> j.getAssignedWorker().id(), java.util.stream.Collectors.counting()))
                     .values().stream().mapToLong(Long::longValue).max().orElse(0);
+            PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
+            if (fragment.getPlanRoot() instanceof AggregationNode aggregationNode) {
+                Supplier<Double> estimate = aggregationNode.takeBlockAggregationInputRows();
+                if (estimate != null && maxPerBeInstances > 1
+                        && maxPerBeInstances == pipePlan.getInstanceJobs().size()) {
+                    Backend backend = singleWorker.get();
+                    if (backend != null && backend.getPipelineExecutorSize() >= maxPerBeInstances) {
+                        aggregationNode.planBlockAggregation(context.getConnectContext(),
+                                pipePlan.getInstanceJobs().size(), estimate);
+                    }
+                }
+            }
             if (maxPerBeInstances <= 1) {
                 continue;
             }
             context.setCurrentFragmentBucketUpgradeEligible(
                     isBucketUpgradeEligible(pipePlan, maxPerBeInstances, context));
-            PlanFragment fragment = pipePlan.getFragmentJob().getFragment();
-            int blockParallelism = 0;
-            if (maxPerBeInstances == pipePlan.getInstanceJobs().size()
-                    && fragment.getPlanRoot() instanceof AggregationNode
-                    && context.getBlockAggregationInputRows(fragment.getPlanRoot().getId()) != null) {
-                Backend backend = singleWorker.get();
-                if (backend != null && backend.getPipelineExecutorSize() >= maxPerBeInstances) {
-                    blockParallelism = pipePlan.getInstanceJobs().size();
-                }
-            }
-            context.setBlockAggregationParallelism(blockParallelism);
             addLocalExchangeForFragment(fragment, context);
         }
     }

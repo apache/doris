@@ -33,7 +33,6 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.processor.post.TopnFilterContext;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
-import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
@@ -51,8 +50,6 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.thrift.TPushAggOp;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Supplier;
-import com.google.common.base.Suppliers;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -68,9 +65,6 @@ import java.util.stream.Collectors;
  * Context of physical plan.
  */
 public class PlanTranslatorContext {
-    // A query can have four joint groups while its marginal NDVs are three and two.
-    private static final double MAX_BLOCK_AGGREGATION_GROUPS = 6;
-
     private final ConnectContext connectContext;
     private final StatementContext statementContext;
     private final ScanContext scanContext;
@@ -146,8 +140,6 @@ public class PlanTranslatorContext {
     // has one task must not be split by another local exchange, because that would raise only
     // the new source side to N tasks while the paired sink/source operators stay one-to-one.
     private final Map<PlanNodeId, Boolean> serialParentPipelineMap = Maps.newHashMap();
-    // Keep the physical input in the planning context, never on a dispatched plan node.
-    private final Map<PlanNodeId, Supplier<Double>> blockAggregationInputRows = Maps.newHashMap();
 
     // Per-node "is there a downstream operator that depends on hash distribution for
     // correctness, with HASH/NOOP path connecting it to me" flag.  Mirrors BE's
@@ -164,7 +156,6 @@ public class PlanTranslatorContext {
     // plan's LocalShuffleBucketJoinAssignedJob assignments; read by
     // HashJoinNode.enforceAndDeriveLocalExchange.
     private boolean currentFragmentBucketUpgradeEligible = false;
-    private int blockAggregationParallelism;
 
     // Per-node "a bucket join above me in this fragment already upgraded to local hash" flag.
     // An upgraded join marks its direct children so a stacked bucket join below keeps its
@@ -328,29 +319,6 @@ public class PlanTranslatorContext {
 
     public boolean hasShuffleForCorrectnessAncestor(PlanNode node) {
         return shuffledAncestorMap.getOrDefault(node.getId(), false);
-    }
-
-    public int getBlockAggregationParallelism() {
-        return blockAggregationParallelism;
-    }
-
-    /** Register only source columns or simple aliases, since computed keys may inherit an operand's NDV. */
-    public void setBlockAggregationInputRows(PlanNodeId id, double groups, List<Expression> groupingKeys,
-            Supplier<Double> estimate) {
-        if (groups > 0 && groups <= MAX_BLOCK_AGGREGATION_GROUPS && groupingKeys.stream().allMatch(
-                key -> key instanceof SlotReference && ((SlotReference) key).getOriginalColumn().isPresent())) {
-            blockAggregationInputRows.put(id, Suppliers.memoize(estimate));
-        } else {
-            blockAggregationInputRows.remove(id);
-        }
-    }
-
-    public Supplier<Double> getBlockAggregationInputRows(PlanNodeId id) {
-        return blockAggregationInputRows.get(id);
-    }
-
-    public void setBlockAggregationParallelism(int parallelism) {
-        blockAggregationParallelism = parallelism;
     }
 
     public void setCurrentFragmentBucketUpgradeEligible(boolean eligible) {
