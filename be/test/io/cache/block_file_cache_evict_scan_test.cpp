@@ -166,7 +166,7 @@ TEST_F(BlockFileCacheTest, evict_scan_rotates_in_use_entries) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_rotate_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -201,7 +201,7 @@ TEST_F(BlockFileCacheTest, evict_scan_stops_at_bound_and_skips_cache) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_bound_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -239,7 +239,7 @@ TEST_F(BlockFileCacheTest, evict_scan_by_time_rotates_in_use_entries) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, disposable_and_normal_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto disposable_key = BlockFileCache::hash("evict_scan_by_time_disposable");
     auto normal_key = BlockFileCache::hash("evict_scan_by_time_normal");
@@ -286,7 +286,7 @@ TEST_F(BlockFileCacheTest, evict_scan_by_time_stops_at_bound) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, disposable_and_normal_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto disposable_key = BlockFileCache::hash("evict_scan_by_time_bound_disposable");
     auto normal_key = BlockFileCache::hash("evict_scan_by_time_bound_normal");
@@ -327,7 +327,7 @@ TEST_F(BlockFileCacheTest, evict_scan_succeeds_at_exact_budget) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_exact_budget_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -353,7 +353,7 @@ TEST_F(BlockFileCacheTest, evict_scan_evicts_rotated_entries_after_release) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_release_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -388,7 +388,7 @@ TEST_F(BlockFileCacheTest, evict_scan_budget_is_per_block_of_a_request) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_multi_block_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -431,7 +431,7 @@ TEST_F(BlockFileCacheTest, evict_scan_rotation_replays_into_lru_recorder) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto key = BlockFileCache::hash("evict_scan_recorder_key");
     auto held = fill_with_held_head(cache, key, /*held=*/5);
@@ -466,7 +466,7 @@ TEST_F(BlockFileCacheTest, evict_scan_query_limit_rotates_in_use_entries) {
     Defer cleanup {[&] { fs::remove_all(base); }};
     BlockFileCache cache(base, normal_only_settings());
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     TUniqueId query_id;
     query_id.hi = 1;

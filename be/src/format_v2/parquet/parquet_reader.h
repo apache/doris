@@ -97,6 +97,7 @@ protected:
 private:
     void _sync_page_cache_profile();
     void _clear_decryption_parameters();
+    static void _wipe_decryption_keys(TFileEncryptionInfo& info);
     bool _should_stop() const;
     Status _stop_status_if_requested(const Status& status) const;
 

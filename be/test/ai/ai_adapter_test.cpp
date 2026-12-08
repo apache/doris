@@ -1264,6 +1264,256 @@ TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_batch_request) {
     ASSERT_STREQ(contents[1]["video"].GetString(), "https://a/b/c.mp4");
 }
 
+TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_text_and_mixed) {
+    QwenAdapter adapter;
+    TAIResource config;
+    config.model_name = "tongyi-embedding-vision-plus";
+    config.dimensions = 1024;
+    adapter.init(config);
+
+    std::vector<MultimodalType> media_types = {MultimodalType::TEXT, MultimodalType::IMAGE,
+                                               MultimodalType::VIDEO};
+    std::vector<std::string> media_inputs = {"multimodal embedding text", "https://a/b/c.png",
+                                             "https://a/b/c.mp4"};
+    std::string request_body;
+    Status st =
+            adapter.build_multimodal_embedding_request(media_types, media_inputs, {}, request_body);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    rapidjson::Document doc;
+    doc.Parse(request_body.c_str());
+    ASSERT_FALSE(doc.HasParseError()) << request_body;
+    ASSERT_TRUE(doc.IsObject());
+    const auto& contents = doc["input"]["contents"];
+    ASSERT_TRUE(contents.IsArray());
+    ASSERT_EQ(contents.Size(), 3);
+    ASSERT_TRUE(contents[0].HasMember("text"));
+    ASSERT_STREQ(contents[0]["text"].GetString(), "multimodal embedding text");
+    ASSERT_TRUE(contents[1].HasMember("image"));
+    ASSERT_STREQ(contents[1]["image"].GetString(), "https://a/b/c.png");
+    ASSERT_TRUE(contents[2].HasMember("video"));
+    ASSERT_STREQ(contents[2]["video"].GetString(), "https://a/b/c.mp4");
+}
+
+TEST(AI_ADAPTER_TEST, voyage_jina_gemini_multimodal_embedding_request_text) {
+    {
+        VoyageAIAdapter adapter;
+        TAIResource config;
+        config.model_name = "voyage-multimodal-3.5";
+        adapter.init(config);
+
+        std::string request_body;
+        Status st = adapter.build_multimodal_embedding_request(
+                {MultimodalType::TEXT}, {"voyage text"}, {"text"}, request_body);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        rapidjson::Document doc;
+        doc.Parse(request_body.c_str());
+        ASSERT_FALSE(doc.HasParseError()) << request_body;
+        ASSERT_STREQ(doc["inputs"][0]["content"][0]["type"].GetString(), "text");
+        ASSERT_STREQ(doc["inputs"][0]["content"][0]["text"].GetString(), "voyage text");
+    }
+    {
+        JinaAdapter adapter;
+        TAIResource config;
+        config.model_name = "jina-embeddings-v4";
+        adapter.init(config);
+
+        std::string request_body;
+        Status st = adapter.build_multimodal_embedding_request(
+                {MultimodalType::TEXT}, {"jina text"}, {"text"}, request_body);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        rapidjson::Document doc;
+        doc.Parse(request_body.c_str());
+        ASSERT_FALSE(doc.HasParseError()) << request_body;
+        ASSERT_STREQ(doc["input"][0]["text"].GetString(), "jina text");
+    }
+    {
+        GeminiAdapter adapter;
+        TAIResource config;
+        config.model_name = "gemini-embedding-2-preview";
+        config.dimensions = 768;
+        adapter.init(config);
+
+        std::string request_body;
+        Status st = adapter.build_multimodal_embedding_request(
+                {MultimodalType::TEXT}, {"gemini text"}, {"text/plain"}, request_body);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        rapidjson::Document doc;
+        doc.Parse(request_body.c_str());
+        ASSERT_FALSE(doc.HasParseError()) << request_body;
+        const auto& part = doc["requests"][0]["content"]["parts"][0];
+        ASSERT_TRUE(part.HasMember("text"));
+        ASSERT_STREQ(part["text"].GetString(), "gemini text");
+        ASSERT_FALSE(part.HasMember("file_data"));
+    }
+}
+
+TEST(AI_ADAPTER_TEST, qwen_fused_multimodal_embedding_request) {
+    QwenAdapter adapter;
+    TAIResource config;
+    config.model_name = "qwen3-vl-embedding";
+    config.dimensions = 1024;
+    adapter.init(config);
+
+    std::vector<std::vector<MultimodalInputItem>> fused_inputs = {
+            {{MultimodalType::TEXT, "多模态向量模型", "text"},
+             {MultimodalType::IMAGE,
+              "https://img.alicdn.com/imgextra/i3/"
+              "O1CN01rdstgY1uiZWt8gqSL_!!6000000006071-0-tps-1970-356.jpg",
+              "image/jpeg"}},
+            {{MultimodalType::TEXT, "多模态向量模型", "text"},
+             {MultimodalType::IMAGE,
+              "https://img.alicdn.com/imgextra/i3/"
+              "O1CN01rdstgY1uiZWt8gqSL_!!6000000006071-0-tps-1970-356.jpg",
+              "image/jpeg"}}};
+    std::string request_body;
+    Status st = adapter.build_fused_multimodal_embedding_request(fused_inputs, request_body);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    rapidjson::Document doc;
+    doc.Parse(request_body.c_str());
+    ASSERT_FALSE(doc.HasParseError()) << request_body;
+    ASSERT_TRUE(doc.IsObject());
+    ASSERT_STREQ(doc["model"].GetString(), "qwen3-vl-embedding");
+    ASSERT_EQ(doc["parameters"]["dimension"].GetInt(), 1024);
+    const auto& contents = doc["input"]["contents"];
+    ASSERT_TRUE(contents.IsArray());
+    ASSERT_EQ(contents.Size(), 2);
+    for (rapidjson::SizeType i = 0; i < 2; ++i) {
+        ASSERT_TRUE(contents[i].IsObject());
+        ASSERT_STREQ(contents[i]["text"].GetString(), "多模态向量模型");
+        ASSERT_STREQ(contents[i]["image"].GetString(),
+                     "https://img.alicdn.com/imgextra/i3/"
+                     "O1CN01rdstgY1uiZWt8gqSL_!!6000000006071-0-tps-1970-356.jpg");
+    }
+}
+
+TEST(AI_ADAPTER_TEST, qwen_fused_multimodal_embedding_request_errors) {
+    QwenAdapter adapter;
+    TAIResource config;
+    config.model_name = "qwen3-vl-embedding";
+    adapter.init(config);
+
+    std::string request_body;
+    Status empty_st = adapter.build_fused_multimodal_embedding_request({}, request_body);
+    ASSERT_FALSE(empty_st.ok());
+
+    Status empty_row_st = adapter.build_fused_multimodal_embedding_request({{}}, request_body);
+    ASSERT_FALSE(empty_row_st.ok());
+
+    Status dup_st = adapter.build_fused_multimodal_embedding_request(
+            {{{MultimodalType::TEXT, "a", "text"}, {MultimodalType::TEXT, "b", "text"}}},
+            request_body);
+    ASSERT_FALSE(dup_st.ok());
+    ASSERT_THAT(dup_st.to_string(), ::testing::HasSubstr("duplicate 'text' item"));
+
+    Status audio_st = adapter.build_fused_multimodal_embedding_request(
+            {{{MultimodalType::AUDIO, "https://a/b/c.mp3", "audio/mpeg"}}}, request_body);
+    ASSERT_FALSE(audio_st.ok());
+    ASSERT_THAT(audio_st.to_string(),
+                ::testing::HasSubstr("QWEN only supports image/video/text fused multimodal embed"));
+}
+
+TEST(AI_ADAPTER_TEST, fused_multimodal_provider_support) {
+    const std::vector<std::vector<MultimodalInputItem>> fused_inputs = {
+            {{MultimodalType::TEXT, "hello", "text"}}};
+    std::string request_body;
+
+    for (const std::string& provider : {"LOCAL", "OPENAI", "VOYAGEAI", "JINA", "GEMINI"}) {
+        auto adapter = AIAdapterFactory::create_adapter(provider);
+        ASSERT_NE(adapter, nullptr);
+        TAIResource config;
+        config.provider_type = provider;
+        adapter->init(config);
+        Status st = adapter->build_fused_multimodal_embedding_request(fused_inputs, request_body);
+        ASSERT_FALSE(st.ok()) << provider;
+        ASSERT_THAT(st.to_string(), ::testing::HasSubstr("does not support fused multimodal Embed"))
+                << provider;
+    }
+}
+
+TEST(AI_ADAPTER_TEST, multimodal_embedding_preserves_embedded_nul) {
+    const std::string text_with_nul("ab\0cd", 5);
+    auto assert_json_text = [&](const rapidjson::Value& val) {
+        ASSERT_TRUE(val.IsString());
+        ASSERT_EQ(val.GetStringLength(), 5);
+        EXPECT_EQ(std::string(val.GetString(), val.GetStringLength()), text_with_nul);
+    };
+
+    {
+        QwenAdapter adapter;
+        TAIResource config;
+        config.model_name = "qwen3-vl-embedding";
+        adapter.init(config);
+
+        std::string request_body;
+        ASSERT_TRUE(adapter.build_multimodal_embedding_request(
+                                   {MultimodalType::TEXT}, {text_with_nul}, {"text"}, request_body)
+                            .ok());
+        rapidjson::Document doc;
+        doc.Parse(request_body.data(), request_body.size());
+        ASSERT_FALSE(doc.HasParseError());
+        assert_json_text(doc["input"]["contents"][0]["text"]);
+
+        std::string fused_body;
+        ASSERT_TRUE(adapter.build_fused_multimodal_embedding_request(
+                                   {{{MultimodalType::TEXT, text_with_nul, "text"}}}, fused_body)
+                            .ok());
+        rapidjson::Document fused_doc;
+        fused_doc.Parse(fused_body.data(), fused_body.size());
+        ASSERT_FALSE(fused_doc.HasParseError());
+        assert_json_text(fused_doc["input"]["contents"][0]["text"]);
+    }
+    {
+        VoyageAIAdapter adapter;
+        TAIResource config;
+        config.model_name = "voyage-multimodal-3.5";
+        adapter.init(config);
+
+        std::string request_body;
+        ASSERT_TRUE(adapter.build_multimodal_embedding_request(
+                                   {MultimodalType::TEXT}, {text_with_nul}, {"text"}, request_body)
+                            .ok());
+        rapidjson::Document doc;
+        doc.Parse(request_body.data(), request_body.size());
+        ASSERT_FALSE(doc.HasParseError());
+        assert_json_text(doc["inputs"][0]["content"][0]["text"]);
+    }
+    {
+        JinaAdapter adapter;
+        TAIResource config;
+        config.model_name = "jina-embeddings-v4";
+        adapter.init(config);
+
+        std::string request_body;
+        ASSERT_TRUE(adapter.build_multimodal_embedding_request(
+                                   {MultimodalType::TEXT}, {text_with_nul}, {"text"}, request_body)
+                            .ok());
+        rapidjson::Document doc;
+        doc.Parse(request_body.data(), request_body.size());
+        ASSERT_FALSE(doc.HasParseError());
+        assert_json_text(doc["input"][0]["text"]);
+    }
+    {
+        GeminiAdapter adapter;
+        TAIResource config;
+        config.model_name = "gemini-embedding-2-preview";
+        adapter.init(config);
+
+        std::string request_body;
+        ASSERT_TRUE(adapter.build_multimodal_embedding_request(
+                                   {MultimodalType::TEXT}, {text_with_nul}, {"text"}, request_body)
+                            .ok());
+        rapidjson::Document doc;
+        doc.Parse(request_body.data(), request_body.size());
+        ASSERT_FALSE(doc.HasParseError());
+        assert_json_text(doc["requests"][0]["content"]["parts"][0]["text"]);
+    }
+}
+
 TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_audio_not_supported) {
     QwenAdapter adapter;
     TAIResource config;
@@ -1275,7 +1525,7 @@ TEST(AI_ADAPTER_TEST, qwen_multimodal_embedding_request_audio_not_supported) {
                                                            {"https://a/b/c.mp3"}, {}, request_body);
     ASSERT_FALSE(st.ok());
     ASSERT_THAT(st.to_string(),
-                ::testing::HasSubstr("QWEN only supports image/video multimodal embed"));
+                ::testing::HasSubstr("QWEN only supports image/video/text multimodal embed"));
     ASSERT_THAT(st.to_string(), ::testing::HasSubstr("audio"));
 }
 

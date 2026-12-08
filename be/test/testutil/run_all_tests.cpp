@@ -31,13 +31,11 @@
 #include "runtime/memory/thread_mem_tracker_mgr.h"
 #include "runtime/thread_context.h"
 #include "service/backend_options.h"
-#include "service/http_service.h"
 #include "storage/cache/page_cache.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/tablet/tablet_column_object_pool.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema_cache.h"
-#include "testutil/http_utils.h"
 #include "testutil/test_config.h"
 #include "testutil/test_config_report.h"
 #include "testutil/test_util.h"
@@ -54,11 +52,17 @@
 int main(int argc, char** argv) {
     SCOPED_INIT_THREAD_CONTEXT();
     doris::ExecEnv::GetInstance()->init_mem_tracker();
-    // Used for unit test
+    ::testing::InitGoogleTest(&argc, argv);
+    if (GTEST_FLAG_GET(list_tests)) {
+        // The parallel runner needs the registered names without starting BE test services.
+        return RUN_ALL_TESTS();
+    }
+
     std::unique_ptr<doris::ThreadPool> non_block_close_thread_pool;
 
+    // File writers start workers on submission. Most test batches never submit close work.
     std::ignore = doris::ThreadPoolBuilder("NonBlockCloseThreadPool")
-                          .set_min_threads(12)
+                          .set_min_threads(0)
                           .set_max_threads(48)
                           .build(&non_block_close_thread_pool);
     doris::ExecEnv::GetInstance()->set_non_block_close_thread_pool(
@@ -99,8 +103,6 @@ int main(int argc, char** argv) {
 #ifdef USE_AZURE
     doris::initialize_azure_sdk(doris::config::azure_log_level);
 #endif
-    ::testing::InitGoogleTest(&argc, argv);
-
     doris::CpuInfo::init();
     doris::DiskInfo::init();
     doris::MemInfo::init();
@@ -112,14 +114,6 @@ int main(int argc, char** argv) {
     // at 90% each cache refuses every block. 50% is clear of all the enter and exit thresholds
     // (85-90% by default); a test that needs pressure uses io::ScopedSimulatedDiskUsage.
     doris::io::set_simulated_disk_usage(std::pair {50, 50});
-
-    auto service = std::make_unique<doris::HttpService>(doris::ExecEnv::GetInstance(), 0, 1);
-    auto status = service->start();
-    if (!s.ok()) {
-        LOG(WARNING) << "start http service fail.";
-    }
-
-    doris::global_test_http_host = "http://127.0.0.1:" + std::to_string(service->get_real_port());
 
     ::testing::TestEventListeners& listeners = ::testing::UnitTest::GetInstance()->listeners();
     listeners.Append(new TestListener);

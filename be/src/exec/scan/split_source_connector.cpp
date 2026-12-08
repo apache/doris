@@ -169,11 +169,16 @@ Status RemoteSplitSourceConnector::get_next(bool* has_next, TFileRangeDesc* rang
             if (is_stopped() || scanner_stop->load(std::memory_order_acquire)) {
                 return Status::OK();
             }
+            // A locally stopped source need not have a coordinator context yet. Bind the FE
+            // incarnation only after cancellation/stop checks, when a remote fetch is required.
+            auto* query_ctx = _state->get_query_ctx();
+            request.__set_fe_process_uuid(query_ctx->get_fe_process_uuid());
             Status coord_status;
             // Each FE call is bounded by the split-fetch wait interval. Release the client between
             // retries so a slow listing does not reserve a connection for the whole query.
             FrontendServiceConnection coord(_state->exec_env()->frontend_client_cache(),
-                                            _state->get_query_ctx()->coord_addr, &coord_status);
+                                            query_ctx->coord_addr, 0, &coord_status, 3,
+                                            query_ctx->get_fe_process_uuid());
             RETURN_IF_ERROR(coord_status);
             try {
                 coord->fetchSplitBatch(result, request);
@@ -189,6 +194,9 @@ Status RemoteSplitSourceConnector::get_next(bool* has_next, TFileRangeDesc* rang
                                                           : result.status.error_msgs[0]);
                 }
             } catch (std::exception& e) {
+                // fetchSplitBatch consumes a queue; replay is unsafe after an ambiguous failure.
+                // Closing the stream also prevents a late reply from being read by another query.
+                coord.discard();
                 return Status::IOError<false>("Failed to get batch of split source: {}", e.what());
             }
             break;

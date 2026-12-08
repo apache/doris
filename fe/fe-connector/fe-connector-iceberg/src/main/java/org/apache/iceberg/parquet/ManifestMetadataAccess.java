@@ -17,8 +17,13 @@
 
 package org.apache.iceberg.parquet;
 
+import org.apache.iceberg.encryption.NativeEncryptionInputFile;
+import org.apache.iceberg.encryption.NativeEncryptionKeyMetadata;
 import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.util.ByteBuffers;
 
+import org.apache.parquet.ParquetReadOptions;
+import org.apache.parquet.crypto.FileDecryptionProperties;
 import org.apache.parquet.hadoop.ParquetFileReader;
 
 import java.io.IOException;
@@ -29,8 +34,20 @@ public final class ManifestMetadataAccess {
     private ManifestMetadataAccess() {
     }
 
+    /** Read authenticated native Parquet metadata while retaining the SDK file-key descriptor. */
     public static Map<String, String> read(InputFile file) throws IOException {
-        try (ParquetFileReader reader = ParquetFileReader.open(ParquetIO.file(file))) {
+        ParquetReadOptions.Builder options = ParquetReadOptions.builder();
+        if (file instanceof NativeEncryptionInputFile) {
+            NativeEncryptionInputFile encrypted = (NativeEncryptionInputFile) file;
+            NativeEncryptionKeyMetadata key = encrypted.keyMetadata();
+            // The SDK's native wrapper describes Parquet modules; its generic stream is AGS1-only.
+            // Match Parquet.read's native-key handling instead of opening that stream as plaintext.
+            options.withDecryption(FileDecryptionProperties.builder()
+                    .withFooterKey(ByteBuffers.toByteArray(key.encryptionKey()))
+                    .withAADPrefix(ByteBuffers.toByteArray(key.aadPrefix())).build());
+            file = encrypted.encryptedInputFile();
+        }
+        try (ParquetFileReader reader = ParquetFileReader.open(ParquetIO.file(file), options.build())) {
             return reader.getFooter().getFileMetaData().getKeyValueMetaData();
         }
     }

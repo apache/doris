@@ -178,13 +178,8 @@ protected:
                                                      const SegmentsOverlapPB& overlap,
                                                      uint32_t max_rows_per_segment,
                                                      Version version) {
-        // FIXME(plat1ko): If `inc_id` set to 1000, and run `VerticalCompactionTest` before `TestRowIdConversion`,
-        //  will `TestRowIdConversion` will fail. There may be some strange global states here.
-        static int64_t inc_id = 0;
         RowsetWriterContext rowset_writer_context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        rowset_writer_context.rowset_id = rowset_id;
+        rowset_writer_context.rowset_id = engine_ref->next_rowset_id();
         rowset_writer_context.rowset_type = BETA_ROWSET;
         rowset_writer_context.rowset_state = VISIBLE;
         rowset_writer_context.tablet_schema = tablet_schema;
@@ -192,7 +187,6 @@ protected:
         rowset_writer_context.version = version;
         rowset_writer_context.segments_overlap = overlap;
         rowset_writer_context.max_rows_per_segment = max_rows_per_segment;
-        inc_id++;
         return rowset_writer_context;
     }
 

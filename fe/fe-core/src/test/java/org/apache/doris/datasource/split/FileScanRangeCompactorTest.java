@@ -19,6 +19,7 @@ package org.apache.doris.datasource.split;
 
 import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFetchSplitBatchResult;
+import org.apache.doris.thrift.TFileEncryptionInfo;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
@@ -55,6 +56,23 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 public class FileScanRangeCompactorTest {
+    @Test
+    void compactionKeepsFileLevelKeyStorageShared() {
+        Map<Integer, java.nio.ByteBuffer> keys = Map.of(0, java.nio.ByteBuffer.wrap(new byte[32]));
+        TFileEncryptionInfo encryption = new TFileEncryptionInfo().setVersion(2)
+                .setKey(new byte[32]).setAadPrefix(new byte[0]).setColumnKeys(keys);
+        TFileRangeDesc first = new TFileRangeDesc().setPath("encrypted.parquet").setTableFormatParams(
+                new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc().setEncryptionInfo(encryption)));
+        List<TScanRangeLocations> input = List.of(new TScanRangeLocations().setScanRange(scanRange(first)),
+                new TScanRangeLocations().setScanRange(scanRange(first)));
+        List<TScanRangeLocations> output = FileScanRangeCompactor.compactSplitBatch(input);
+        Assertions.assertEquals(1, output.size());
+        List<TFileRangeDesc> files = output.get(0).getScanRange().getExtScanRange().getFileScanRange().getRanges();
+        Assertions.assertSame(keys, files.get(0).getTableFormatParams().getIcebergParams()
+                .getEncryptionInfo().getColumnKeys());
+        Assertions.assertEquals(1, input.get(0).getScanRange().getExtScanRange().getFileScanRange().getRangesSize());
+    }
+
     @Test
     void preservesEveryConnectorDescriptorThroughSplitBatchSerialization() throws Exception {
         List<TFileRangeDesc> expected = connectorRanges();

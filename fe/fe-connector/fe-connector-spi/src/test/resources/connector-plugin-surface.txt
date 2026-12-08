@@ -315,6 +315,7 @@ org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsSystemTabl
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsSystemTableTimeTravel():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsTableSample():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#usesHiveParquetInt96TimeZone():boolean
+org.apache.doris.connector.spi.scan.ConnectorScanRange#estimatedRetainedSizeInBytes():long
 org.apache.doris.connector.spi.scan.ConnectorScanRange#getFileFormat():java.lang.String
 org.apache.doris.connector.spi.scan.ConnectorScanRange#getFileSize():long
 org.apache.doris.connector.spi.scan.ConnectorScanRange#getHosts():java.util.List

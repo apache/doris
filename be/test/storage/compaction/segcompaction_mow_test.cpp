@@ -195,13 +195,9 @@ protected:
         tablet_schema->init_from_pb(tablet_schema_pb);
     }
 
-    // use different id to avoid conflict
-    void create_rowset_writer_context(int64_t id, TabletSchemaSPtr tablet_schema,
+    void create_rowset_writer_context(TabletSchemaSPtr tablet_schema,
                                       RowsetWriterContext* rowset_writer_context) {
-        RowsetId rowset_id;
-        rowset_id.init(id);
-        // rowset_writer_context->data_dir = _data_dir.get();
-        rowset_writer_context->rowset_id = rowset_id;
+        rowset_writer_context->rowset_id = s_engine->next_rowset_id();
         rowset_writer_context->tablet_id = TABLET_ID;
         rowset_writer_context->tablet_schema_hash = 1111;
         rowset_writer_context->partition_id = 10;
@@ -335,8 +331,8 @@ TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
     uint32_t rows_mark_deleted = 0;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        int raw_rsid = rand();
-        create_rowset_writer_context(raw_rsid, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::shared_ptr<RowsetIdUnorderedSet> rsids {std::make_shared<RowsetIdUnorderedSet>()};
         std::vector<RowsetSharedPtr> rowset_ptrs;
         writer_context.mow_context =
@@ -346,6 +342,7 @@ TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
         auto res = RowsetFactory::create_rowset_writer(*s_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
         // for segment "i", row "rid"
         // k1 := rid*10 + i
@@ -380,7 +377,7 @@ TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         size_t total_cardinality1 = 0;
@@ -394,13 +391,13 @@ TEST_P(SegCompactionMoWTest, SegCompactionThenRead) {
         }
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
         std::vector<std::string> ls;
-        ls.push_back(fmt::format("{}_0.dat", raw_rsid));
-        ls.push_back(fmt::format("{}_1.dat", raw_rsid));
-        ls.push_back(fmt::format("{}_2.dat", raw_rsid));
-        ls.push_back(fmt::format("{}_3.dat", raw_rsid));
-        ls.push_back(fmt::format("{}_4.dat", raw_rsid));
-        ls.push_back(fmt::format("{}_5.dat", raw_rsid));
-        ls.push_back(fmt::format("{}_6.dat", raw_rsid));
+        ls.push_back(fmt::format("{}_0.dat", rowset_name));
+        ls.push_back(fmt::format("{}_1.dat", rowset_name));
+        ls.push_back(fmt::format("{}_2.dat", rowset_name));
+        ls.push_back(fmt::format("{}_3.dat", rowset_name));
+        ls.push_back(fmt::format("{}_4.dat", rowset_name));
+        ls.push_back(fmt::format("{}_5.dat", rowset_name));
+        ls.push_back(fmt::format("{}_6.dat", rowset_name));
         EXPECT_TRUE(check_dir(ls));
         // 7 segments plus 1 sentinel mark
         size_t total_cardinality2 = 0;
@@ -438,7 +435,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
     uint32_t total_written_rows = 0;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(20048, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
         std::shared_ptr<RowsetIdUnorderedSet> rsids {std::make_shared<RowsetIdUnorderedSet>()};
         std::vector<RowsetSharedPtr> rowset_ptrs;
         writer_context.mow_context =
@@ -448,6 +445,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
         auto res = RowsetFactory::create_rowset_writer(*s_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -595,7 +593,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
             segid++;
         }
         // these 8 segments should be compacted to 1 segment finally
@@ -632,21 +630,22 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
             segid++;
             total_written_rows += rows_per_segment;
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
         // ooooOOoOooooooooO
-        ls.push_back("20048_0.dat"); // oooo
-        ls.push_back("20048_1.dat"); // O
-        ls.push_back("20048_2.dat"); // O
-        ls.push_back("20048_3.dat"); // o
-        ls.push_back("20048_4.dat"); // O
-        ls.push_back("20048_5.dat"); // oooooooo
-        ls.push_back("20048_6.dat"); // O
+        ls.push_back(rowset_name + "_0.dat"); // oooo
+        ls.push_back(rowset_name + "_1.dat"); // O
+        ls.push_back(rowset_name + "_2.dat"); // O
+        ls.push_back(rowset_name + "_3.dat"); // o
+        ls.push_back(rowset_name + "_4.dat"); // O
+        ls.push_back(rowset_name + "_5.dat"); // oooooooo
+        ls.push_back(rowset_name + "_6.dat"); // O
         EXPECT_TRUE(check_dir(ls));
         EXPECT_EQ(6, delete_bitmap->delete_bitmap.size());
     }
@@ -668,7 +667,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_OoOoO) {
     uint32_t total_written_rows = 0;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(20049, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
         std::shared_ptr<RowsetIdUnorderedSet> rsids {std::make_shared<RowsetIdUnorderedSet>()};
         std::vector<RowsetSharedPtr> rowset_ptrs;
         writer_context.mow_context =
@@ -678,6 +677,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_OoOoO) {
         auto res = RowsetFactory::create_rowset_writer(*s_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -822,18 +822,19 @@ TEST_F(SegCompactionMoWTest, SegCompactionInterleaveWithBig_OoOoO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
             segid++;
             total_written_rows += rows_per_segment;
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("20049_0.dat"); // O
-        ls.push_back("20049_1.dat"); // o
-        ls.push_back("20049_2.dat"); // O
-        ls.push_back("20049_3.dat"); // o
-        ls.push_back("20049_4.dat"); // O
+        ls.push_back(rowset_name + "_0.dat"); // O
+        ls.push_back(rowset_name + "_1.dat"); // o
+        ls.push_back(rowset_name + "_2.dat"); // O
+        ls.push_back(rowset_name + "_3.dat"); // o
+        ls.push_back(rowset_name + "_4.dat"); // O
         EXPECT_TRUE(check_dir(ls));
     }
 
@@ -857,7 +858,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
     uint32_t rows_mark_deleted = 0;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(20050, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
         std::shared_ptr<RowsetIdUnorderedSet> rsids {std::make_shared<RowsetIdUnorderedSet>()};
         std::vector<RowsetSharedPtr> rowset_ptrs;
         writer_context.mow_context =
@@ -867,6 +868,7 @@ TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
         auto res = RowsetFactory::create_rowset_writer(*s_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
         // for segment "i", row "rid"
         // k1 := rid*10 + i
@@ -895,20 +897,21 @@ TEST_F(SegCompactionMoWTest, SegCompactionNotTrigger) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         EXPECT_EQ(num_segments / 2 + num_segments % 2, delete_bitmap->delete_bitmap.size());
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("20050_0.dat");
-        ls.push_back("20050_1.dat");
-        ls.push_back("20050_2.dat");
-        ls.push_back("20050_3.dat");
-        ls.push_back("20050_4.dat");
-        ls.push_back("20050_5.dat");
-        ls.push_back("20050_6.dat");
-        ls.push_back("20050_7.dat");
+        ls.push_back(rowset_name + "_0.dat");
+        ls.push_back(rowset_name + "_1.dat");
+        ls.push_back(rowset_name + "_2.dat");
+        ls.push_back(rowset_name + "_3.dat");
+        ls.push_back(rowset_name + "_4.dat");
+        ls.push_back(rowset_name + "_5.dat");
+        ls.push_back(rowset_name + "_6.dat");
+        ls.push_back(rowset_name + "_7.dat");
         EXPECT_TRUE(check_dir(ls));
         EXPECT_EQ(num_segments / 2 + num_segments % 2, delete_bitmap->delete_bitmap.size());
 
@@ -942,7 +945,7 @@ TEST_F(SegCompactionMoWTest, ExpiredKeysSurviveUntilPublishConflictResolution) {
     schema->init_from_pb(pb);
 
     RowsetWriterContext first_context;
-    create_rowset_writer_context(20060, schema, &first_context);
+    create_rowset_writer_context(schema, &first_context);
     first_context.enable_unique_key_merge_on_write = true;
     auto bitmap = std::make_shared<DeleteBitmap>(TABLET_ID);
     // T1's captured snapshot contains no T2 rowset.
@@ -977,7 +980,7 @@ TEST_F(SegCompactionMoWTest, ExpiredKeysSurviveUntilPublishConflictResolution) {
 
     // T2 becomes visible first, with the same key and sequence but a live TTL.
     RowsetWriterContext second_context;
-    create_rowset_writer_context(20061, schema, &second_context);
+    create_rowset_writer_context(schema, &second_context);
     second_context.tablet = first_context.tablet;
     second_context.enable_unique_key_merge_on_write = true;
     second_context.enable_segcompaction = false;

@@ -353,7 +353,8 @@ protected:
         auto cache =
                 std::make_unique<BlockFileCache>(path.string(), partial_writeback_cache_settings());
         EXPECT_TRUE(cache->initialize().ok());
-        wait_until_cache_ready(*cache);
+        const auto ready = wait_until_cache_ready(*cache);
+        CHECK(ready) << ready.message();
         auto* manager = cache->async_write_manager();
         EXPECT_NE(manager, nullptr);
         EXPECT_TRUE(manager->start().ok());
@@ -479,7 +480,7 @@ TEST_F(PartialBlockWritebackManagerTest, FillsRestoredIrregularCacheGap) {
     auto cache = std::make_unique<BlockFileCache>((caches_dir / name).string(),
                                                   partial_writeback_cache_settings());
     ASSERT_TRUE(cache->initialize().ok());
-    wait_until_cache_ready(*cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
     const auto restored = cache->get_blocks_by_key(hash);
     ASSERT_EQ(restored.size(), 1);
     EXPECT_EQ(restored.begin()->second->range().left, kBlockSize / 2);

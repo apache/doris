@@ -212,6 +212,29 @@ class FileScanEncryptionGuardTest {
     }
 
     @Test
+    void plaintextOrcWithEncryptedDeletesRequiresProtectedInitialAndLazyTransport() {
+        TIcebergFileDesc iceberg = new TIcebergFileDesc().setDeleteFiles(List.of(
+                new TIcebergDeleteFileDesc().setContent(3).setEncryptionInfo(info().setVersion(2))));
+        TScanRangeLocations location = location(iceberg);
+        TFileRangeDesc range = location.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0);
+        range.setFormatType(TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES);
+        Assertions.assertTrue(FileScanEncryptionGuard.checkBatch(List.of(location), () -> true));
+        assertUnavailable(() -> FileScanEncryptionGuard.checkBatch(List.of(location), () -> false));
+        TPipelineFragmentParamsList fragments = fragments(location);
+        fragments.getParamsList().get(0).setFileScanParams(Map.of(1,
+                new TFileScanRangeParams().setFormatType(TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES)));
+        Assertions.assertTrue(FileScanEncryptionGuard.checkFragments(fragments, () -> true, true));
+        assertUnavailable(() -> FileScanEncryptionGuard.checkFragments(fragments, () -> false, true));
+        IllegalStateException remote = Assertions.assertThrows(IllegalStateException.class,
+                () -> FileScanEncryptionGuard.checkFragments(fragments, () -> true, false));
+        Assertions.assertEquals("File encryption [KEY_TRANSPORT_UNAVAILABLE]", remote.getMessage());
+        iceberg.setEncryptionInfo(info().setVersion(2));
+        IllegalStateException unsupported = Assertions.assertThrows(IllegalStateException.class,
+                () -> FileScanEncryptionGuard.checkBatch(List.of(location), () -> true));
+        Assertions.assertEquals("File encryption [UNSUPPORTED_FILE_FORMAT]", unsupported.getMessage());
+    }
+
+    @Test
     void initialFragmentsMustMarkSharedParamsForPhysicalCountHandling() {
         TScanRangeLocations location = location(new TIcebergFileDesc().setEncryptionInfo(info()));
         location.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)

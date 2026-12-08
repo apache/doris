@@ -323,6 +323,9 @@ TEST(ComponentStreamTest, ICUTokenizerReleasesItsCopyOfTheValue) {
 }
 
 TEST(ComponentStreamTest, PinyinTokenizerReleasesItsCandidates) {
+    // Each 13-byte unit adds at least three candidates and three first letters. This still
+    // grows the candidate list past 1 MiB and the first-letter buffer past 64 KiB.
+    constexpr size_t kPinyinLongRowBytes = 384 * 1024;
     DictPathScope dict_path;
     Components components;
     const Settings joined({{"keep_joined_full_pinyin", "true"}, {"keep_original", "true"}});
@@ -332,7 +335,7 @@ TEST(ComponentStreamTest, PinyinTokenizerReleasesItsCandidates) {
         auto tokenizer = components.tokenizer("pinyin", settings);
         auto& pinyin = as<PinyinTokenizer>(*tokenizer);
         expect_released_at_next_row(
-                *tokenizer, repeat_to("刘德华 ab ", kLongRowBytes), "short", true, [&] {
+                *tokenizer, repeat_to("刘德华 ab ", kPinyinLongRowBytes), "short", true, [&] {
                     size_t bytes = pinyin.candidate_.capacity() * sizeof(TermItem) +
                                    pinyin.terms_filter_.bucket_count() * sizeof(void*) +
                                    pinyin.first_letters_.capacity() +
@@ -456,6 +459,8 @@ TEST(ComponentStreamTest, WordDelimiterFilterReleasesItsParts) {
 }
 
 TEST(ComponentStreamTest, PinyinFilterReleasesItsCandidates) {
+    // The repeated row still grows the candidate list beyond the release assertion.
+    constexpr size_t kPinyinFilterLongRowBytes = 384 * 1024;
     DictPathScope dict_path;
     Components components;
     expect_text_stream_contract(
@@ -463,19 +468,21 @@ TEST(ComponentStreamTest, PinyinFilterReleasesItsCandidates) {
             contract_texts());
     auto stream = components.filter("pinyin", whole_value(components));
     auto& pinyin = as<PinyinFilter>(*stream);
-    expect_released_at_next_row(*stream, repeat_to("刘德华ab", kLongRowBytes), "short", true, [&] {
-        size_t bytes = pinyin.candidate_.capacity() * sizeof(TermItem) +
-                       pinyin.terms_filter_.bucket_count() * sizeof(void*) +
-                       pinyin.first_letters_.capacity() + pinyin.full_pinyin_letters_.capacity() +
-                       pinyin.current_source_.capacity() + pinyin.current_token_text_.capacity();
-        for (const TermItem& item : pinyin.candidate_) {
-            bytes += item.term.capacity();
-        }
-        for (const std::string& key : pinyin.terms_filter_) {
-            bytes += sizeof(std::string) + key.capacity();
-        }
-        return bytes + per_token_filter_bytes(pinyin);
-    });
+    expect_released_at_next_row(
+            *stream, repeat_to("刘德华ab", kPinyinFilterLongRowBytes), "short", true, [&] {
+                size_t bytes =
+                        pinyin.candidate_.capacity() * sizeof(TermItem) +
+                        pinyin.terms_filter_.bucket_count() * sizeof(void*) +
+                        pinyin.first_letters_.capacity() + pinyin.full_pinyin_letters_.capacity() +
+                        pinyin.current_source_.capacity() + pinyin.current_token_text_.capacity();
+                for (const TermItem& item : pinyin.candidate_) {
+                    bytes += item.term.capacity();
+                }
+                for (const std::string& key : pinyin.terms_filter_) {
+                    bytes += sizeof(std::string) + key.capacity();
+                }
+                return bytes + per_token_filter_bytes(pinyin);
+            });
 }
 
 TEST(ComponentStreamTest, EmptyTokenFilterIsItsInput) {

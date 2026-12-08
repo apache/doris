@@ -148,7 +148,7 @@ protected:
                             .ok());
         _cache = FileCacheFactory::instance()->_path_to_cache[_cache_path.string()];
         ASSERT_NE(_cache, nullptr);
-        wait_until_cache_ready(*_cache);
+        ASSERT_TRUE(wait_until_cache_ready(*_cache));
     }
 
     // Open the deterministic 10MB fixture file used as the remote source in cache tests.
@@ -1481,7 +1481,7 @@ TEST_F(BlockFileCacheTest,
             FileCacheFactory::instance()->create_file_cache(local_cache_base_path, settings).ok());
     auto* cache = FileCacheFactory::instance()->_path_to_cache[local_cache_base_path];
     ASSERT_NE(cache, nullptr);
-    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(*cache));
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
 
     io::FileReaderOptions opts;
     opts.cache_type = io::cache_type_from_string("file_block_cache");
@@ -1574,7 +1574,7 @@ TEST_F(BlockFileCacheTest, async_write_reuses_inflight_buffer_then_reads_downloa
                         .ok());
     auto* cache = FileCacheFactory::instance()->_path_to_cache[cache_path.string()];
     ASSERT_NE(cache, nullptr);
-    wait_until_cache_ready(*cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
 
     std::mutex mutex;
     std::condition_variable cv;
@@ -1701,7 +1701,7 @@ TEST_F(BlockFileCacheTest, async_write_waits_for_downloading_block_outside_remot
                         .ok());
     auto* cache = FileCacheFactory::instance()->_path_to_cache[cache_path.string()];
     ASSERT_NE(cache, nullptr);
-    wait_until_cache_ready(*cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader).ok());
@@ -1766,7 +1766,7 @@ TEST_F(BlockFileCacheTest, async_write_reads_only_middle_span_between_cached_sid
                         .ok());
     auto* cache = FileCacheFactory::instance()->_path_to_cache[cache_path.string()];
     ASSERT_NE(cache, nullptr);
-    wait_until_cache_ready(*cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader).ok());
@@ -1838,7 +1838,7 @@ TEST_F(BlockFileCacheTest, async_write_middle_hit_uses_one_remote_span_and_submi
                         .ok());
     auto* cache = FileCacheFactory::instance()->_path_to_cache[cache_path.string()];
     ASSERT_NE(cache, nullptr);
-    wait_until_cache_ready(*cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader).ok());
@@ -1917,7 +1917,7 @@ TEST_F(BlockFileCacheTest, async_write_backpressure_rolls_back_inflight_entry) {
                         .ok());
     auto* cache = FileCacheFactory::instance()->_path_to_cache[cache_path.string()];
     ASSERT_NE(cache, nullptr);
-    wait_until_cache_ready(*cache);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
     auto async_write_options = cache->async_write_manager()->options();
     async_write_options.max_pending_bytes = 1_mb;
     ASSERT_TRUE(cache->async_write_manager()->update_options(async_write_options).ok());

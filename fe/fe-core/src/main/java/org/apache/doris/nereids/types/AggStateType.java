@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.types;
 
+import org.apache.doris.catalog.BuiltinAggregateFunctions;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -124,8 +125,17 @@ public class AggStateType extends DataType {
         List<DataType> inputs = subTypes.stream()
                 .map(TypeCoercionUtils::resolveAggStateDeclarations)
                 .collect(ImmutableList.toImmutableList());
-        AggregateFunction nested = bindNestedAggregate(inputs);
-        // SQL declarations can require implicit casts before their signature is saved.
+        return fromAggregateFunction(functionName, bindNestedAggregate(inputs), returnNullable);
+    }
+
+    /** Build the producer's state layout from the arguments the nested aggregate will receive. */
+    public static AggStateType fromAggregateFunction(AggregateFunction nested) {
+        return fromAggregateFunction(nested.getName(), nested,
+                BuiltinAggregateFunctions.INSTANCE.aggFuncNameNullableMap.get(nested.getName()));
+    }
+
+    private static AggStateType fromAggregateFunction(String functionName, AggregateFunction nested,
+            boolean returnNullable) {
         nested = (AggregateFunction) TypeCoercionUtils.implicitCastInputTypes(nested, nested.expectedInputTypes());
         return new AggStateType(functionName,
                 nested.children().stream().map(Expression::getDataType).collect(Collectors.toList()),

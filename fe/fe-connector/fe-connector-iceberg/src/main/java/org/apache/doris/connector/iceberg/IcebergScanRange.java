@@ -129,6 +129,19 @@ public class IcebergScanRange implements ConnectorScanRange {
     private final Long positionDeleteContentSizeInBytes;
 
     @Override
+    public long estimatedRetainedSizeInBytes() {
+        // Charge shared carriers conservatively per range: producer staging precedes queue backpressure.
+        long bytes = 512L + (serializedSplit == null ? 0 : 2L * serializedSplit.length());
+        bytes += encryption == null ? 0 : encryption.cacheWeight();
+        for (DeleteFile delete : deleteFiles) {
+            bytes += 256L + 2L * delete.path.length();
+            bytes += delete.fieldIds == null ? 0 : 16L * delete.fieldIds.size();
+            bytes += delete.encryption == null ? 0 : delete.encryption.cacheWeight();
+        }
+        return bytes;
+    }
+
+    @Override
     public boolean supportsBeSplitRefinement() {
         return serializedSplit == null && !positionDeleteSystemTableSplit && deleteFiles.isEmpty();
     }
@@ -464,7 +477,9 @@ public class IcebergScanRange implements ConnectorScanRange {
         // native reader format (JNI = system tables, P6.5). Leaves the parent's default (FORMAT_JNI) otherwise.
         if (nativeEncryption) {
             // Older readers may ignore optional key fields; a distinct physical wire value must stop them.
-            rangeDesc.setFormatType(TFileFormatType.FORMAT_PARQUET_PME);
+            // Independent delete encryption protects this range without changing its physical data format.
+            rangeDesc.setFormatType("orc".equals(fileFormat) ? TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES
+                    : TFileFormatType.FORMAT_PARQUET_PME);
         } else if ("orc".equals(fileFormat)) {
             rangeDesc.setFormatType(TFileFormatType.FORMAT_ORC);
         } else if ("parquet".equals(fileFormat)) {

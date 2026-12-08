@@ -916,7 +916,9 @@ public class Backend implements Writable {
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
         long previousCapabilityTime = fileEncryptionHeartbeatTimeMs;
         fileEncryptionHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
-                && hbResponse.isNativeFileEncryptionSupported() ? hbResponse.getHbTime() : 0;
+                && hbResponse.isNativeFileEncryptionSupported()
+                && hbResponse.getNativeFileEncryptionVersion() >= 2 ? hbResponse.getHbTime() : 0;
+        // A boolean-only heartbeat proves the legacy subset, not AGS1 or extended Parquet execution.
         // Positive leases must reach followers every round. Missing/failed heartbeats must revoke them
         // immediately, even while the usual liveness grace still considers the backend alive.
         boolean isChanged = previousCapabilityTime != 0 || fileEncryptionHeartbeatTimeMs != 0;

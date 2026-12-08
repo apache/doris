@@ -217,6 +217,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         Table table = transaction.getTable();
         // Shared rewrite transactions can reuse beginWrite; every native sink still enforces this boundary.
         IcebergEncryptionRead.checkWrite(table);
+        IcebergEncryptionRead.checkRestWrite(table, catalogProps.getFlavor(), context);
         validateBoundWriteMetadata(table, handle);
         validateBoundWriteColumns(table, schemaContext, handle, writeContext.getWriteOperation());
 

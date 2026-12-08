@@ -636,9 +636,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
     }
 
     private static boolean isColumnarFormat(TFileFormatType format) {
-        // PME still has Parquet row groups; a coarse encrypted range needs the same BE coalescing target.
+        // Protected markers retain the physical row groups/stripes needed by BE coalescing.
         return format == TFileFormatType.FORMAT_PARQUET || format == TFileFormatType.FORMAT_PARQUET_PME
-                || format == TFileFormatType.FORMAT_ORC;
+                || format == TFileFormatType.FORMAT_ORC || format == TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES;
     }
 
     private void setLocationPropertiesIfNecessary(Backend selectedBackend, TFileType locationType,

@@ -252,7 +252,6 @@ TEST_F(SegmentCacheTest, vec_sequence_col) {
     std::unique_ptr<RuntimeProfile> profile;
     profile = std::make_unique<RuntimeProfile>("CreateTablet");
     TCreateTabletReq request;
-    sleep(20);
     create_tablet_request_with_sequence_col(55555, 270068377, &request, true);
     request.tablet_schema.__set_store_row_column(true);
     TColumn row_store_column;

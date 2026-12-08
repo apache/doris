@@ -63,6 +63,7 @@
 #include "storage/rowset/rowset_reader.h"
 #include "storage/rowset/rowset_reader_context.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
 #include "storage/storage_engine.h"
@@ -200,12 +201,11 @@ protected:
     // The rowset one load wrote when it flushed several memtables: segment i holds the rows
     // (k1, k2, v) of `segments[i]`, and the segments overlap on keys.
     void write_overlapping_rowset(StorageEngine& engine, TabletSchemaSPtr tablet_schema,
-                                  int64_t rowset_id,
                                   const std::vector<std::vector<std::array<int32_t, 3>>>& segments,
                                   RowsetSharedPtr* rowset) {
         RowsetWriterContext context;
         create_rowset_writer_context(tablet_schema, &context);
-        context.rowset_id.init(rowset_id);
+        context.rowset_id = engine.next_rowset_id();
         context.segments_overlap = OVERLAPPING;
         auto writer = RowsetFactory::create_rowset_writer(engine, context, false);
         ASSERT_TRUE(writer.has_value()) << writer.error();
@@ -796,9 +796,7 @@ TEST_F(BetaRowsetTest, GetSegmentNumRowsRetryAfterFailure) {
     auto rowset_meta = std::make_shared<RowsetMeta>();
     init_rs_meta(rowset_meta, 1, 1);
     // Use a dedicated rowset id so that no segment of other tests can be hit in segment cache.
-    RowsetId rowset_id;
-    rowset_id.init(540099);
-    rowset_meta->set_rowset_id(rowset_id);
+    rowset_meta->set_rowset_id(UniqueRowsetIdGenerator(UniqueId::gen_uid()).next_id());
     rowset_meta->set_num_segments(2);
     // No segment rows in meta and no segment files, so loading from segment footer fails.
 
@@ -882,8 +880,7 @@ TEST_F(BetaRowsetTest, OrderByKeyPrefixMergeKeepsRowsEqualOnThePrefix) {
     EngineOptions options;
     StorageEngine engine(options);
     RowsetSharedPtr rowset;
-    ASSERT_NO_FATAL_FAILURE(
-            write_overlapping_rowset(engine, tablet_schema, 10100, segments, &rowset));
+    ASSERT_NO_FATAL_FAILURE(write_overlapping_rowset(engine, tablet_schema, segments, &rowset));
     ASSERT_TRUE(rowset->is_segments_overlapping());
 
     std::vector<uint32_t> orderby_key_columns {0};
@@ -910,8 +907,7 @@ TEST_F(BetaRowsetTest, WholeKeyMergeKeepsOneRowPerKey) {
     EngineOptions options;
     StorageEngine engine(options);
     RowsetSharedPtr rowset;
-    ASSERT_NO_FATAL_FAILURE(
-            write_overlapping_rowset(engine, tablet_schema, 10101, segments, &rowset));
+    ASSERT_NO_FATAL_FAILURE(write_overlapping_rowset(engine, tablet_schema, segments, &rowset));
     ASSERT_TRUE(rowset->is_segments_overlapping());
 
     auto context = unique_merge_context(*tablet_schema, nullptr);

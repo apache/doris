@@ -1154,9 +1154,7 @@ Result<RowsetSharedPtr> IndexStorageTestFixture::write_rowset(const IndexRowsetS
     }
 
     RowsetWriterContext context;
-    RowsetId rowset_id;
-    rowset_id.init(spec.version + 1000);
-    context.rowset_id = rowset_id;
+    context.rowset_id = _engine_ref->next_rowset_id();
     context.rowset_type = BETA_ROWSET;
     context.data_dir = _data_dir.get();
     context.rowset_state = VISIBLE;

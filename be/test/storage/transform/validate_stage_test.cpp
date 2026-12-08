@@ -321,8 +321,7 @@ TEST_F(ValidateStageTest, V5_FixedPartialUpdateAcceptsNarrowWidth) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(8302);
+    const auto new_rsid = fixture_rowset_id(8302);
 
     RowsetWriterContext rwc = direct_rwc(schema);
     rwc.tablet_id = kTabletId;
@@ -374,8 +373,7 @@ TEST_F(ValidateStageTest, V6V7_FixedPartialUpdateRejectsBadWidth) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(8402);
+    const auto new_rsid = fixture_rowset_id(8402);
     RowsetWriterContext rwc = direct_rwc(schema);
     rwc.tablet_id = kTabletId;
     rwc.tablet = tablet;
