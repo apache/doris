@@ -110,7 +110,7 @@ enableKafkaTest=true
 enableTrinoConnectorTest = false
 
 s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
+
 recycleServiceHttpAddress = "127.0.0.1:6000"
 
 pythonUdfRuntimeVersion = "3.12.11"
@@ -129,9 +129,6 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
         "test_s3_load_with_tmp_token"
     ].join(",")
     // Preserve the Hong Kong regression fixtures and their public HTTPS endpoint.
-    s3BucketName = "doris-regression-hk"
-    s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-    s3Region = "oss-cn-hongkong"
     // OSS requires its hostname addressing; CI must not silently replace the S3 provider.
     s3Provider = "OSS"
 }

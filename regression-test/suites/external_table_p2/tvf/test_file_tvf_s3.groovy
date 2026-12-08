@@ -92,9 +92,9 @@ suite("test_file_tvf_s3", "p2") {
     try {
         ak = context.config.otherConfigs.get("txYunAk")
         sk = context.config.otherConfigs.get("txYunSk")
-        s3_endpoint = "cos.ap-beijing.myqcloud.com"
-        region = "ap-beijing"
-        bucket = "doris-build-1308700295";
+        s3_endpoint = requireStorageConfig("txYunEndpoint")
+        region = requireStorageConfig("txYunRegion")
+        bucket = requireStorageConfig("txYunBucket");
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
@@ -147,9 +147,9 @@ suite("test_file_tvf_s3", "p2") {
     try {
         ak = context.config.otherConfigs.get("hwYunAk")
         sk = context.config.otherConfigs.get("hwYunSk")
-        s3_endpoint = "obs.cn-north-4.myhuaweicloud.com"
-        region = "cn-north-4"
-        bucket = "doris-build";
+        s3_endpoint = requireStorageConfig("hwYunEndpoint")
+        region = requireStorageConfig("hwYunRegion")
+        bucket = requireStorageConfig("hwYunBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
@@ -173,9 +173,9 @@ suite("test_file_tvf_s3", "p2") {
     try {
         ak = context.config.otherConfigs.get("AWSAK")
         sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = "s3.ap-northeast-1.amazonaws.com"
-        region = "ap-northeast-1"
-        bucket = "selectdb-qa-datalake-test"
+        s3_endpoint = requireStorageConfig("AWSEndpoint")
+        region = requireStorageConfig("AWSRegion")
+        bucket = requireStorageConfig("AWSS3Bucket")
 
         if (ak != null && sk != null) {
             outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)

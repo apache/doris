@@ -23,6 +23,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import com.sun.net.httpserver.HttpServer
+import com.sun.net.httpserver.HttpHandler
 
 import com.aliyun.oss.ClientException;
 import com.aliyun.oss.OSS;
@@ -40,6 +44,51 @@ import groovy.util.logging.Slf4j
 
 Suite.metaClass.initOssClient = { String accessKeyId, String accessKeySecret, String endpoint ->
     return new OSSClientBuilder().build(endpoint, accessKeyId, accessKeySecret)
+}
+
+Suite.metaClass.readOssFixture = { String bucket, String endpoint, String key, Closure read ->
+    OSS client = delegate.initOssClient(delegate.requireStorageConfig("aliYunAk"),
+            delegate.requireStorageConfig("aliYunSk"), "https://${endpoint}")
+    try {
+        return client.getObject(bucket, key).objectContent.withCloseable(read)
+    } finally {
+        client.shutdown()
+    }
+}
+
+// CREATE FILE sends HEAD followed by GET. Serve the downloaded certificate through both methods.
+Suite.metaClass.withOssCertificateUrl = { String bucket, String endpoint, String key, Closure action ->
+    byte[] certificate = delegate.readOssFixture(bucket, endpoint, key) { input -> input.bytes }
+    String host = delegate.getConf("httpTvfHost")
+    if (!host) {
+        host = delegate.getConf("externalEnvIp")
+        if (!host || InetAddress.getByName(host).isLoopbackAddress()
+                || InetAddress.getByName(host).isAnyLocalAddress()) {
+            host = InetAddress.getLocalHost().getHostAddress()
+        }
+    }
+    HttpServer server = HttpServer.create(new InetSocketAddress(0), 0)
+    server.createContext("/root.crt", { exchange ->
+        try {
+            exchange.responseHeaders.set("Content-Length", Integer.toString(certificate.length))
+            if (exchange.requestMethod == "HEAD") {
+                exchange.sendResponseHeaders(200, -1)
+            } else if (exchange.requestMethod == "GET") {
+                exchange.sendResponseHeaders(200, certificate.length)
+                exchange.responseBody.write(certificate)
+            } else {
+                exchange.sendResponseHeaders(405, -1)
+            }
+        } finally {
+            exchange.close()
+        }
+    } as HttpHandler)
+    server.start()
+    try {
+        action(new URI("http", null, host, server.address.port, "/root.crt", null, null).toASCIIString())
+    } finally {
+        server.stop(0)
+    }
 }
 
 Suite.metaClass.listOssObjectWithPrefix = { OSS client, String bucketName, String prefix="" ->

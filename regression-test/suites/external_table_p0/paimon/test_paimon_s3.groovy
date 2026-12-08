@@ -62,7 +62,7 @@ suite("test_paimon_s3", "p0,external") {
         String s3_warehouse = "s3://${requireStorageConfig("AWSS3Bucket")}/paimon_warehouse"
         String aws_ak = context.config.otherConfigs.get("AWSAK")
         String aws_sk = context.config.otherConfigs.get("AWSSK")
-        String aws_endpoint = "s3.ap-east-1.amazonaws.com"
+        String aws_endpoint = requireStorageConfig("AWSEndpoint")
         String s3_warehouse_properties = """
         'warehouse' = '${s3_warehouse}',
     """

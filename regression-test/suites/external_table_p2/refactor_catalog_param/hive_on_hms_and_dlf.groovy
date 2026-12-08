@@ -396,8 +396,8 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     /*-----S3------*/
     String s3_ak = context.config.otherConfigs.get("AWSAK")
     String s3_sk = context.config.otherConfigs.get("AWSSK")
-    String s3_endpoint = "http://s3.ap-east-1.amazonaws.com/"
-    String s3_region = "ap-east-1"
+    String s3_endpoint = "http://${requireStorageConfig("AWSEndpoint")}/"
+    String s3_region = requireStorageConfig("AWSRegion")
     String s3_parent_path = "${requireStorageConfig("AWSS3Bucket")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
@@ -436,13 +436,13 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     /****************COS*******************/
     String cos_ak = context.config.otherConfigs.get("txYunAk")
     String cos_sk = context.config.otherConfigs.get("txYunSk")
-    String cos_endpoint = "cos.ap-beijing.myqcloud.com"
-    String cos_region = "ap-beijing"
+    String cos_endpoint = requireStorageConfig("txYunEndpoint")
+    String cos_region = requireStorageConfig("txYunRegion")
     String cos_region_param = """
               'cos.region' = '${cos_region}',
     """
 
-    String cos_parent_path = "doris-build-1308700295";
+    String cos_parent_path = requireStorageConfig("txYunBucket");
 
     String cos_storage_properties = """
               'cos.access_key' = '${cos_ak}',

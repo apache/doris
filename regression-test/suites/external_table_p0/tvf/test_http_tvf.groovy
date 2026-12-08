@@ -27,7 +27,7 @@ import java.net.URLDecoder
 
 suite("test_http_tvf", "p0") {
     def dataRoot = Paths.get(context.config.dataPath).toAbsolutePath().normalize()
-    // Served under mutable/: files whose content a case replaces between two queries.
+    // Serve downloaded fixtures and files that change between queries under mutable/.
     def mutableRoot = Files.createTempDirectory("test_http_tvf_mutable").toAbsolutePath().normalize()
     HttpServer httpServer = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
 
@@ -160,8 +160,6 @@ suite("test_http_tvf", "p0") {
     }
     String httpBaseUrl = "http://${httpServerHost}:${httpServer.address.port}"
     def httpUrl = { String relativePath -> "${httpBaseUrl}/${relativePath}" }
-    def stableRemoteDataUrl =
-            "http://${getS3BucketName()}.${getS3Endpoint()}/regression/external_table_p0/tvf/huggingface"
     logger.info("Start local HTTP server for http tvf test: ${httpBaseUrl}, root: ${dataRoot}")
 
     try {
@@ -354,12 +352,23 @@ suite("test_http_tvf", "p0") {
         );
     """
 
-    // Stable mirrors of the HuggingFace fixtures. Keep the regression independent
-    // from public HuggingFace availability and mutable dataset branches.
+    // Keep a fixed 204-row CSV for the HTTP count and schema checks.
+    String fixtureBucket = requireStorageConfig("aliYunBucket")
+    String fixtureEndpoint = requireStorageConfig("aliYunEndpoint")
+    def fixtureUrl = { String key ->
+        def file = mutableRoot.resolve(Paths.get(key).fileName)
+        if (!Files.exists(file)) {
+            readOssFixture(fixtureBucket, fixtureEndpoint, "regression/external_table_p0/tvf/huggingface/${key}") {
+                input -> Files.copy(input, file)
+            }
+        }
+        return httpUrl("mutable/${file.fileName}")
+    }
+    def promptsUrl = fixtureUrl("fixtures/prompts-204.csv")
     qt_sql15 """
         select count(*) from
         http(
-            "uri" = "${stableRemoteDataUrl}/awesome-chatgpt-prompts/61229c8c07ea12c6e219b2b2b728f23f2842901b/prompts.csv",
+            "uri" = "${promptsUrl}",
             "format" = "csv",
             "skip_lines" = "1"
         );
@@ -368,7 +377,7 @@ suite("test_http_tvf", "p0") {
     qt_sql16 """
         select count(*) from
         http(
-            "uri" = "${stableRemoteDataUrl}/awesome-chatgpt-prompts/61229c8c07ea12c6e219b2b2b728f23f2842901b/prompts.csv",
+            "uri" = "${promptsUrl}",
             "format" = "csv",
             "skip_lines" = "1"
         );
@@ -377,7 +386,7 @@ suite("test_http_tvf", "p0") {
     qt_sql17 """
         desc function
         http(
-            "uri" = "${stableRemoteDataUrl}/awesome-chatgpt-prompts/61229c8c07ea12c6e219b2b2b728f23f2842901b/prompts.csv",
+            "uri" = "${promptsUrl}",
             "format" = "csv",
             "skip_lines" = "1"
         );
@@ -386,7 +395,7 @@ suite("test_http_tvf", "p0") {
     qt_sql18 """
         select * from
         http(
-            "uri" = "${stableRemoteDataUrl}/stanfordnlp-imdb/script/dataset_infos.json",
+            "uri" = "${fixtureUrl("stanfordnlp-imdb/script/dataset_infos.json")}",
             "format" = "json"
         );
     """
@@ -394,7 +403,7 @@ suite("test_http_tvf", "p0") {
     qt_sql19 """
         select * from
         http(
-            "uri" = "${stableRemoteDataUrl}/stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet",
+            "uri" = "${fixtureUrl("stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet")}",
             "format" = "parquet"
         ) order by text limit 1;
     """
@@ -402,7 +411,7 @@ suite("test_http_tvf", "p0") {
     qt_sql20 """
         select * from
         http(
-            "uri" = "${stableRemoteDataUrl}/stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet",
+            "uri" = "${fixtureUrl("stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet")}",
             "format" = "parquet"
         ) order by text limit 1;
     """
@@ -410,7 +419,7 @@ suite("test_http_tvf", "p0") {
     qt_sql21 """
         select * from
         http(
-            "uri" = "${stableRemoteDataUrl}/stanfordnlp-imdb/main/plain_text/train-00000-of-00001.parquet",
+            "uri" = "${fixtureUrl("stanfordnlp-imdb/main/plain_text/train-00000-of-00001.parquet")}",
             "format" = "parquet"
         ) order by text limit 1;
     """
@@ -418,11 +427,12 @@ suite("test_http_tvf", "p0") {
     qt_sql21 """
         select * from
         http(
-            "uri" = "${stableRemoteDataUrl}/stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet",
+            "uri" = "${fixtureUrl("stanfordnlp-imdb/main/plain_text/test-00000-of-00001.parquet")}",
             "format" = "parquet"
         ) order by text limit 1;
     """
     } finally {
         httpServer.stop(0)
+        mutableRoot.toFile().deleteDir()
     }
 }

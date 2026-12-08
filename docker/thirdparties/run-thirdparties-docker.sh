@@ -1388,6 +1388,13 @@ maybe_refresh_hive_data() {
     fi
 }
 
+require_fixture_buckets() {
+    : "${AWSS3Bucket:?Set AWSS3Bucket for the AWS fixture}"
+    : "${aliYunBucket:?Set aliYunBucket for the OSS fixture}"
+    : "${hwYunBucket:?Set hwYunBucket for the OBS fixture}"
+    : "${COSS3Bucket:?Set COSS3Bucket or txYunBucket for the COS fixture}"
+}
+
 start_hive_stack() {
     local hive_version="$1"
     local volume_prefix
@@ -1413,6 +1420,7 @@ start_hive_stack() {
         return 0
     fi
     if [[ "${hive_version}" == "hive3" && "${enablePaimonHms:-false}" == "true" ]]; then
+        require_fixture_buckets
         : "${GCSS3Bucket:?Set GCSS3Bucket when enablePaimonHms is true}"
     fi
 
@@ -1862,6 +1870,9 @@ start_iceberg_rest() {
     # generate iceberg-rest.yaml
     export CONTAINER_UID=${CONTAINER_UID}
     . "${ROOT}"/docker-compose/iceberg-rest/iceberg-rest_settings.env
+    if [[ "${STOP}" -ne 1 ]]; then
+        require_fixture_buckets
+    fi
     if [[ "${STOP}" -ne 1 && "${enableGCS:-false}" == "true" ]]; then
         : "${GCSS3Bucket:?Set GCSS3Bucket when enableGCS is true}"
         : "${GCSEndpoint:?Set GCSEndpoint when enableGCS is true}"

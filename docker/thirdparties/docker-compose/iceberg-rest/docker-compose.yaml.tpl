@@ -32,7 +32,7 @@ services:
       - CATALOG_URI=jdbc:sqlite:/tmp/s3_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://selectdb-qa-datalake-test-hk/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${AWSS3Bucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
       - CATALOG_S3_ENDPOINT=https://${AWSEndpoint}
       - CATALOG_S3_REGION=${AWSRegion}
@@ -59,7 +59,7 @@ services:
       - CATALOG_URI=jdbc:sqlite:/tmp/oss_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://doris-regression-bj/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${aliYunBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
       - CATALOG_S3_ENDPOINT=https://${OSSEndpoint}
       - CATALOG_S3_REGION=${OSSRegion}
@@ -86,7 +86,7 @@ services:
       - CATALOG_URI=jdbc:sqlite:/tmp/cos_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://sdb-qa-datalake-test-1308700295/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${COSS3Bucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
       - CATALOG_S3_ENDPOINT=https://${COSEndpoint}
       - CATALOG_S3_REGION=${COSRegion}
@@ -113,7 +113,7 @@ services:
       - CATALOG_URI=jdbc:sqlite:/tmp/obs_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://doris-build/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${hwYunBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
       - CATALOG_S3_ENDPOINT=https://${OBSEndpoint}
       - CATALOG_S3_REGION=${OBSRegion}

@@ -233,9 +233,9 @@ suite("refactor_storage_param_s3_load", "p2,external") {
     /*-----------------Aliyun OSS----------------*/
 /*    ak = context.config.otherConfigs.get("aliYunAk")
     sk = context.config.otherConfigs.get("aliYunSk")
-    endpoint = "oss-cn-hongkong.aliyuncs.com"
-    region = "oss-cn-hongkong"
-    bucket = "doris-regression-hk";
+    endpoint = requireStorageConfig("aliYunEndpoint")
+    region = requireStorageConfig("aliYunRegion")
+    bucket = requireStorageConfig("aliYunBucket");
 
     outfile_path = outfile_to_S3(bucket, endpoint, region, ak, sk);
     filePath = outfile_path.replace("s3://${bucket}", "")

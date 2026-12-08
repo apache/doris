@@ -148,7 +148,6 @@ es_8_port=39200
 cacheDataPath = "/data/regression/"
 
 s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
 
 //arrow flight sql test config
 extArrowFlightSqlHost = "127.0.0.1"
@@ -167,8 +166,5 @@ enableTrinoConnectorTest = false
 // visible. Do not exclude those suites to turn this lane green.
 if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
     // Preserve the Hong Kong regression fixtures and their public HTTPS endpoint.
-    s3BucketName = "doris-regression-hk"
-    s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-    s3Region = "oss-cn-hongkong"
     s3Provider = "S3"
 }

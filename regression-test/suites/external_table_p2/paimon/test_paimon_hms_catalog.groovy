@@ -87,8 +87,8 @@ suite("test_paimon_hms_catalog", "p2,external") {
     /****************COS*******************/
     String cos_ak = context.config.otherConfigs.get("txYunAk")
     String cos_sk = context.config.otherConfigs.get("txYunSk")
-    String cos_endpoint = "cos.ap-beijing.myqcloud.com"
-    String cos_region = "ap-beijing"
+    String cos_endpoint = requireStorageConfig("txYunEndpoint")
+    String cos_region = requireStorageConfig("txYunRegion")
     String cos_warehouse = "cosn://${requireStorageConfig("COSS3Bucket")}/paimon_warehouse"
     String cos_warehouse_properties = """
         'warehouse' = '${cos_warehouse}',
@@ -103,8 +103,8 @@ suite("test_paimon_hms_catalog", "p2,external") {
     /****************OBS*******************/
     String obs_ak = context.config.otherConfigs.get("hwYunAk")
     String obs_sk = context.config.otherConfigs.get("hwYunSk")
-    String obs_endpoint = "obs.cn-north-4.myhuaweicloud.com"
-    String obs_warehouse = "obs://doris-build/regression/paimon_warehouse"
+    String obs_endpoint = requireStorageConfig("hwYunEndpoint")
+    String obs_warehouse = "obs://${requireStorageConfig("hwYunBucket")}/regression/paimon_warehouse"
     String obs_warehouse_properties = """
         'warehouse' = '${obs_warehouse}',
     """
@@ -162,7 +162,7 @@ suite("test_paimon_hms_catalog", "p2,external") {
     String s3_warehouse = "s3://${requireStorageConfig("AWSS3Bucket")}/paimon_warehouse"
     String aws_ak = context.config.otherConfigs.get("AWSAK")
     String aws_sk = context.config.otherConfigs.get("AWSSK")
-    String aws_endpoint = "s3.ap-east-1.amazonaws.com"
+    String aws_endpoint = requireStorageConfig("AWSEndpoint")
     String s3_warehouse_properties = """
         'warehouse' = '${s3_warehouse}',
     """

@@ -141,7 +141,8 @@ calc_module_sha() {
     paimon_hms)
         {
             hash_files "/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql"
-            printf '%s\n' "${GCSS3Bucket:-}"
+            printf '%s\n' "${AWSS3Bucket:-}" "${aliYunBucket:-}" "${hwYunBucket:-}" \
+                "${COSS3Bucket:-}" "${GCSS3Bucket:-}"
         } | sha256sum | awk '{print $1}'
         return
         ;;
@@ -334,10 +335,14 @@ refresh_module() {
         run_hive_hql /mnt/scripts/create_view_scripts/create_view.hql "create_view.hql"
         ;;
     paimon_hms)
-        : "${GCSS3Bucket:?Set GCSS3Bucket to refresh the Paimon HMS fixtures}"
         LAST_REFRESH_DETAIL="create_paimon_tables.hql"
         run_hive_hql /mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql \
-            "create_paimon_tables.hql" --hivevar "gcs_bucket=${GCSS3Bucket}" || return
+            "create_paimon_tables.hql" \
+            --hivevar "aws_bucket=${AWSS3Bucket:?Set AWSS3Bucket to refresh the Paimon HMS fixtures}" \
+            --hivevar "oss_bucket=${aliYunBucket:?Set aliYunBucket to refresh the Paimon HMS fixtures}" \
+            --hivevar "obs_bucket=${hwYunBucket:?Set hwYunBucket to refresh the Paimon HMS fixtures}" \
+            --hivevar "cos_bucket=${COSS3Bucket:?Set COSS3Bucket to refresh the Paimon HMS fixtures}" \
+            --hivevar "gcs_bucket=${GCSS3Bucket:?Set GCSS3Bucket to refresh the Paimon HMS fixtures}" || return
         ;;
     *)
         echo "Unknown module for refresh: ${module}" >&2
