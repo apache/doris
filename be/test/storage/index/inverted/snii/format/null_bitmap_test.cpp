@@ -185,21 +185,6 @@ TEST(SniiNullBitmap, DocCountRoundTrips) {
     EXPECT_TRUE(reader.is_null(42));
 }
 
-// read_doc_count reads the doc count open() reads, and a changed doc count fails the frame's crc32c.
-TEST(SniiNullBitmap, ReadDocCountChecksTheFrame) {
-    auto buf = BuildBitmap({0, 41}, 42);
-    uint32_t doc_count = 0;
-    ASSERT_TRUE(NullBitmapReader::read_doc_count(Slice(buf), &doc_count).ok());
-    EXPECT_EQ(doc_count, 42U);
-
-    // The frame is [type][varint64 payload length][payload], so the payload's leading
-    // varint64 doc count starts at byte 2 while the payload is shorter than 128 bytes.
-    ASSERT_EQ(buf[2], 42);
-    buf[2] ^= 0x01;
-    EXPECT_TRUE(NullBitmapReader::read_doc_count(Slice(buf), &doc_count)
-                        .is<doris::ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
-}
-
 // is_null beyond doc_count is false (docid not in the null set).
 TEST(SniiNullBitmap, IsNullOutsideRangeIsFalse) {
     auto buf = BuildBitmap({1, 2, 3}, 10);

@@ -65,6 +65,7 @@
 #include "storage/index/inverted/snii/writer/snii_build_memory_tracker.h"
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/key_coder.h"
+#include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
@@ -221,7 +222,7 @@ void open_index(const std::string& prefix, OpenedIndex* out) {
             nulls = &blob;
         }
     }
-    // bkd_nulls records the row count that bounds every doc id.
+    // bkd_nulls records the row count the writer saw, which stands in for the segment's row count.
     ASSERT_NE(nulls, nullptr);
     assert_ok(out->file->read_at(nulls->offset, nulls->length, &out->null_bitmap_bytes));
     ::doris::snii::format::NullBitmapReader null_reader;
@@ -529,7 +530,7 @@ TEST_F(SniiBkdAdapterTest, ReaderAnswersComparisonPredicates) {
     write_segment(path, _meta, rows);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
 
     struct Case {
         InvertedIndexQueryType type;
@@ -579,7 +580,7 @@ TEST_F(SniiBkdAdapterTest, ReaderRefusesUnsupportedQueryTypes) {
     write_segment(path, _meta, rows);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     auto bitmap = std::make_shared<roaring::Roaring>();
     const Status status = reader->query(fixture.context(), "c1", int64_field(1),
                                         InvertedIndexQueryType::MATCH_ANY_QUERY, bitmap);
@@ -594,7 +595,7 @@ TEST_F(SniiBkdAdapterTest, ReaderReadsTheNullBitmap) {
     write_segment(path, _meta, rows);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     InvertedIndexQueryCacheHandle handle;
     assert_ok(reader->read_null_bitmap(fixture.context(), &handle));
     ASSERT_NE(handle.get_bitmap(), nullptr);
@@ -612,7 +613,7 @@ TEST_F(SniiBkdAdapterTest, ReaderEstimatesCardinalityWithinTheDocumentedBound) {
     write_segment(path, _meta, rows);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
 
     for (const int64_t bound : {-300, -50, 0, 100, 299}) {
         SCOPED_TRACE("less than " + std::to_string(bound));
@@ -641,9 +642,10 @@ TEST_F(SniiBkdAdapterTest, ReaderEstimatesCardinalityWithinTheDocumentedBound) {
 // exactly this (comparison_predicate.h / in_list_predicate.h check for a BKD
 // reader before pushing a numeric comparison down at all).
 TEST_F(SniiBkdAdapterTest, ReaderIdentifiesAsBkd) {
+    const std::vector<Row> rows = sample_rows(100, 10);
     const std::string path = test_path("read_type");
-    write_segment(path, _meta, sample_rows(100, 10));
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    write_segment(path, _meta, rows);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     EXPECT_EQ(reader->type(), InvertedIndexReaderType::BKD);
 }
 
@@ -674,10 +676,11 @@ QueryOutcome query_snii_bkd(const std::shared_ptr<SniiBkdIndexReader>& reader,
 }
 
 QueryOutcome query_snii_bkd(const std::string& path, const TabletIndex& meta,
-                            QueryContextFixture* fixture, InvertedIndexQueryType type,
-                            int64_t value) {
-    return query_snii_bkd(SniiBkdIndexReader::create_shared(&meta, open_file_reader(path)), fixture,
-                          type, value);
+                            uint64_t rows_of_segment, QueryContextFixture* fixture,
+                            InvertedIndexQueryType type, int64_t value) {
+    return query_snii_bkd(
+            SniiBkdIndexReader::create_shared(&meta, open_file_reader(path), rows_of_segment),
+            fixture, type, value);
 }
 
 std::vector<uint8_t> read_index_bytes(const std::string& prefix) {
@@ -747,7 +750,12 @@ public:
                 },
                 &_guard);
     }
-    ~SniiReadRecorder() { _sync_point->disable_processing(); }
+    // Leaves SyncPoint processing as it was, so a caller that had it on keeps its own callbacks.
+    ~SniiReadRecorder() {
+        if (!_sync_point_was_enabled) {
+            _sync_point->disable_processing();
+        }
+    }
 
     SniiReadRecorder(const SniiReadRecorder&) = delete;
     SniiReadRecorder& operator=(const SniiReadRecorder&) = delete;
@@ -771,6 +779,8 @@ private:
     }
 
     SyncPoint* const _sync_point = SyncPoint::get_instance();
+    // Read before the constructor turns processing on.
+    const bool _sync_point_was_enabled = _sync_point->get_enable();
     SyncPoint::CallbackGuard _guard;
     std::vector<SniiRead> _reads;
     std::optional<std::pair<NamedBlobFileRef, Status>> _failure;
@@ -795,7 +805,7 @@ TEST_F(SniiBkdAdapterTest, DamagedBkdDataFailsTheQuery) {
     const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
     roaring::Roaring all;
     all.addRange(0, rows.size());
-    const QueryOutcome intact = query_snii_bkd(pristine, _meta, &fixture, type, 0);
+    const QueryOutcome intact = query_snii_bkd(pristine, _meta, rows.size(), &fixture, type, 0);
     assert_ok(intact.status);
     ASSERT_TRUE(intact.rows == all);
     // Shows that `cached` below probes the key the reader caches under.
@@ -809,7 +819,7 @@ TEST_F(SniiBkdAdapterTest, DamagedBkdDataFailsTheQuery) {
         damaged[data.offset + i] ^= 0x01;
         const std::string path = test_path("crc_flip_" + std::to_string(i));
         ASSERT_NO_FATAL_FAILURE(write_index_bytes(path, damaged));
-        const QueryOutcome outcome = query_snii_bkd(path, _meta, &fixture, type, 0);
+        const QueryOutcome outcome = query_snii_bkd(path, _meta, rows.size(), &fixture, type, 0);
         if (outcome.status.ok()) {
             ++answered;
             wrong += outcome.rows == all ? 0 : 1;
@@ -860,7 +870,7 @@ TEST_F(SniiBkdAdapterTest, BkdDataChecksumIsCheckedUpToTheSizeLimit) {
     for (uint64_t i = 0; i < data.length && !answered.has_value(); ++i) {
         const std::string path = test_path("crc_limit_unchecked_" + std::to_string(i));
         ASSERT_NO_FATAL_FAILURE(write_index_bytes(path, damaged_at(i)));
-        if (query_snii_bkd(path, _meta, &fixture, type, 0).status.ok()) {
+        if (query_snii_bkd(path, _meta, rows.size(), &fixture, type, 0).status.ok()) {
             answered = i;
         }
     }
@@ -869,7 +879,7 @@ TEST_F(SniiBkdAdapterTest, BkdDataChecksumIsCheckedUpToTheSizeLimit) {
     test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
     const std::string path = test_path("crc_limit_checked");
     ASSERT_NO_FATAL_FAILURE(write_index_bytes(path, damaged_at(*answered)));
-    const QueryOutcome outcome = query_snii_bkd(path, _meta, &fixture, type, 0);
+    const QueryOutcome outcome = query_snii_bkd(path, _meta, rows.size(), &fixture, type, 0);
     EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
             << "byte " << *answered << ": " << outcome.status.to_string();
     EXPECT_FALSE(outcome.cached);
@@ -878,8 +888,9 @@ TEST_F(SniiBkdAdapterTest, BkdDataChecksumIsCheckedUpToTheSizeLimit) {
 // config::set_config stores a new value before its validator runs and puts the old one back when the
 // validator rejects it. An open in between must still use the last accepted limit.
 TEST_F(SniiBkdAdapterTest, RejectedChecksumLimitIsNeverUsed) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
     const std::string path = test_path("crc_rejected_limit");
-    write_segment(path, _meta, sample_rows(3000, 500));
+    write_segment(path, _meta, rows);
     NamedBlobFileRef data;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
     ASSERT_GT(data.length, 0U);
@@ -893,7 +904,8 @@ TEST_F(SniiBkdAdapterTest, RejectedChecksumLimitIsNeverUsed) {
     // Runs while the field holds the rejected value. try_query reads no leaf, so a bkd_data read
     // means the open checked bkd_data.
     validator->second = [&] {
-        auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+        auto reader =
+                SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
         SniiReadRecorder recorder;
         size_t count = 0;
         EXPECT_TRUE(reader->try_query(fixture.context(), "c1", int64_field(0),
@@ -911,21 +923,20 @@ TEST_F(SniiBkdAdapterTest, RejectedChecksumLimitIsNeverUsed) {
 }
 
 // The checksum check reads leaf payload, so it runs under a payload IO context and a cold bkd_data
-// does not fill the file cache's index metadata queue. bkd_index and bkd_nulls stay metadata.
+// does not fill the file cache's index metadata queue. bkd_index stays metadata.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 TEST_F(SniiBkdAdapterTest, BkdDataIsCheckedAsPayloadNotAsIndexMetadata) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
     const std::string path = test_path("crc_io_context");
-    write_segment(path, _meta, sample_rows(3000, 500));
+    write_segment(path, _meta, rows);
     NamedBlobFileRef data;
     NamedBlobFileRef index;
-    NamedBlobFileRef nulls;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_index", &index));
-    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_nulls", &nulls));
     ASSERT_GT(data.length, 0U);
 
     QueryContextFixture fixture;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     SniiReadRecorder recorder;
     // try_query reads no leaf, so every bkd_data read below is the checksum check.
     size_t count = 0;
@@ -938,29 +949,29 @@ TEST_F(SniiBkdAdapterTest, BkdDataIsCheckedAsPayloadNotAsIndexMetadata) {
         checked += read.length;
     }
     EXPECT_EQ(checked, data.length);
-    for (const NamedBlobFileRef* blob : {&index, &nulls}) {
-        const std::vector<SniiRead> reads = recorder.reads_inside(*blob);
-        EXPECT_FALSE(reads.empty()) << blob->name;
-        for (const SniiRead& read : reads) {
-            EXPECT_TRUE(read.is_index_data) << blob->name << " read at " << read.offset;
-        }
+    const std::vector<SniiRead> index_reads = recorder.reads_inside(index);
+    EXPECT_FALSE(index_reads.empty());
+    for (const SniiRead& read : index_reads) {
+        EXPECT_TRUE(read.is_index_data) << "bkd_index read at " << read.offset;
     }
 }
 
 // With the searcher cache off every query opens the index again. Only the first open checks
-// bkd_data, while every open still reads bkd_nulls for the row count. try_query reads no leaf, so a
-// bkd_data read is the checksum check.
+// bkd_data, and no open reads bkd_nulls, because the doc id bound is the segment's row count.
+// try_query reads no leaf, so a bkd_data read is the checksum check.
 TEST_F(SniiBkdAdapterTest, SearcherCacheOffChecksBkdDataOnce) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
     const std::string path = test_path("crc_checked_once");
-    write_segment(path, _meta, sample_rows(3000, 500));
+    write_segment(path, _meta, rows);
     NamedBlobFileRef data;
     NamedBlobFileRef nulls;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_nulls", &nulls));
     ASSERT_GT(data.length, 0U);
+    ASSERT_GT(nulls.length, 0U);
 
     QueryContextFixture fixture(/*enable_searcher_cache=*/false);
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     for (int query = 0; query < 2; ++query) {
         SCOPED_TRACE(query);
         SniiReadRecorder recorder;
@@ -968,21 +979,22 @@ TEST_F(SniiBkdAdapterTest, SearcherCacheOffChecksBkdDataOnce) {
         assert_ok(reader->try_query(fixture.context(), "c1", int64_field(0),
                                     InvertedIndexQueryType::GREATER_EQUAL_QUERY, &count));
         EXPECT_EQ(recorder.reads_inside(data).empty(), query > 0);
-        EXPECT_FALSE(recorder.reads_inside(nulls).empty());
+        EXPECT_TRUE(recorder.reads_inside(nulls).empty());
     }
 }
 
 // A bkd_data skipped for being above the limit has not passed the check, so the first open after
 // the limit is raised checks it, and later opens do not.
 TEST_F(SniiBkdAdapterTest, BkdDataSkippedAboveTheLimitIsCheckedOnceTheLimitAllowsIt) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
     const std::string path = test_path("crc_limit_raised");
-    write_segment(path, _meta, sample_rows(3000, 500));
+    write_segment(path, _meta, rows);
     NamedBlobFileRef data;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
     ASSERT_GT(data.length, 0U);
 
     QueryContextFixture fixture(/*enable_searcher_cache=*/false);
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
     // Each call opens the index again. try_query reads no leaf, so a bkd_data read is the check.
     const auto open_checks_bkd_data = [&] {
         SniiReadRecorder recorder;
@@ -999,12 +1011,44 @@ TEST_F(SniiBkdAdapterTest, BkdDataSkippedAboveTheLimitIsCheckedOnceTheLimitAllow
     EXPECT_FALSE(open_checks_bkd_data());
 }
 
-// Fails the reads of the sub-file `name` with `failure` and expects INVERTED_INDEX_FILE_CORRUPTED with
+// A check that failed does not count as passed, so damaged bkd_data is checked again at every open
+// and every query falls back. The checksum message shows that the check, not the leaf decoder,
+// failed the second query.
+TEST_F(SniiBkdAdapterTest, DamagedBkdDataIsCheckedAgainAtTheNextOpen) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string pristine = test_path("crc_damaged_twice_pristine");
+    write_segment(pristine, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(pristine, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+    std::vector<uint8_t> damaged = read_index_bytes(pristine);
+    damaged[data.offset + data.length / 2] ^= 0x01;
+    const std::string path = test_path("crc_damaged_twice");
+    ASSERT_NO_FATAL_FAILURE(write_index_bytes(path, damaged));
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    for (int query = 0; query < 2; ++query) {
+        SCOPED_TRACE(query);
+        SniiReadRecorder recorder;
+        const QueryOutcome outcome =
+                query_snii_bkd(reader, &fixture, InvertedIndexQueryType::GREATER_EQUAL_QUERY, 0);
+        EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << outcome.status.to_string();
+        EXPECT_NE(outcome.status.to_string().find("bkd_data does not match its crc32c"),
+                  std::string::npos)
+                << outcome.status.to_string();
+        EXPECT_FALSE(recorder.reads_inside(data).empty());
+        EXPECT_FALSE(outcome.cached);
+    }
+}
+
+// Fails the reads of bkd_data with `failure` and expects INVERTED_INDEX_FILE_CORRUPTED with
 // `failure`'s code and message, so the scan can evaluate the predicate on the column. Nothing may be
-// cached, so the next query opens the index, reads `name` again and answers.
+// cached, so the next query opens the index, checks bkd_data again and answers.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string& path,
-                                      const std::string& name, const Status& failure) {
+                                      const Status& failure) {
     auto* env = ExecEnv::GetInstance();
     auto* previous_searcher_cache = env->get_inverted_index_searcher_cache();
     std::unique_ptr<InvertedIndexSearcherCache> searcher_cache(
@@ -1014,12 +1058,12 @@ void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string
 
     const std::vector<Row> rows = sample_rows(3000, 500);
     write_segment(path, meta, rows);
-    NamedBlobFileRef blob;
-    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, name, &blob));
-    ASSERT_GT(blob.length, 0U);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
 
     QueryContextFixture fixture(/*enable_searcher_cache=*/true);
-    auto reader = SniiBkdIndexReader::create_shared(&meta, open_file_reader(path));
+    auto reader = SniiBkdIndexReader::create_shared(&meta, open_file_reader(path), rows.size());
     const InvertedIndexSearcherCache::CacheKey searcher_key(
             reader->get_index_file_reader()->get_index_file_cache_key(&meta));
     const auto searcher_cached = [&] {
@@ -1029,7 +1073,7 @@ void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string
     const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
     {
         SniiReadRecorder recorder;
-        recorder.fail_reads_of(blob, failure);
+        recorder.fail_reads_of(data, failure);
         const QueryOutcome outcome = query_snii_bkd(reader, &fixture, type, 0);
         EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
                 << outcome.status.to_string();
@@ -1041,12 +1085,11 @@ void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string
         EXPECT_FALSE(searcher_cached());
     }
 
-    // try_query reads no leaf, so a read of `name` means it opened the index again. bkd_data is
-    // read only by the checksum check and bkd_nulls only for the row count.
+    // try_query reads no leaf, so a bkd_data read means the open checked bkd_data again.
     SniiReadRecorder recorder;
     size_t count = 0;
     assert_ok(reader->try_query(fixture.context(), "c1", int64_field(0), type, &count));
-    EXPECT_FALSE(recorder.reads_inside(blob).empty());
+    EXPECT_FALSE(recorder.reads_inside(data).empty());
     EXPECT_TRUE(searcher_cached());
     const QueryOutcome answered = query_snii_bkd(reader, &fixture, type, 0);
     assert_ok(answered.status);
@@ -1055,91 +1098,58 @@ void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string
 
 // Local disk errors return IO_ERROR.
 TEST_F(SniiBkdAdapterTest, IoErrorWhileCheckingBkdDataLetsTheScanFallBack) {
-    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("crc_io_error"), "bkd_data", Status::IOError("disk error")));
+    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(_meta, test_path("crc_io_error"),
+                                                             Status::IOError("disk error")));
 }
 
 // A local read that hits an unexpected end of file, and a failed object storage or HDFS read,
 // return INTERNAL_ERROR.
 TEST_F(SniiBkdAdapterTest, InternalErrorWhileCheckingBkdDataLetsTheScanFallBack) {
     ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("crc_internal_error"), "bkd_data",
-            Status::InternalError("failed to read from object storage")));
-}
-
-// The open reads bkd_nulls for the row count, so a failed read there must also leave the predicate
-// to the column, as a query that skipped the index would.
-TEST_F(SniiBkdAdapterTest, IoErrorWhileReadingBkdNullsLetsTheScanFallBack) {
-    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("nulls_io_error"), "bkd_nulls", Status::IOError("disk error")));
-}
-
-TEST_F(SniiBkdAdapterTest, InternalErrorWhileReadingBkdNullsLetsTheScanFallBack) {
-    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("nulls_internal_error"), "bkd_nulls",
+            _meta, test_path("crc_internal_error"),
             Status::InternalError("failed to read from object storage")));
 }
 
 // Object storage returns NETWORK_ERROR when it does not answer, such as when the client times out.
 TEST_F(SniiBkdAdapterTest, NetworkErrorWhileCheckingBkdDataLetsTheScanFallBack) {
     ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("crc_network_error"), "bkd_data",
-            Status::Error<ErrorCode::NETWORK_ERROR, false>("object storage did not answer")));
-}
-
-TEST_F(SniiBkdAdapterTest, NetworkErrorWhileReadingBkdNullsLetsTheScanFallBack) {
-    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("nulls_network_error"), "bkd_nulls",
+            _meta, test_path("crc_network_error"),
             Status::Error<ErrorCode::NETWORK_ERROR, false>("object storage did not answer")));
 }
 
 // Object storage returns NOT_FOUND on HTTP 404, and HDFS when the file no longer exists.
 TEST_F(SniiBkdAdapterTest, NotFoundWhileCheckingBkdDataLetsTheScanFallBack) {
-    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("crc_not_found"), "bkd_data", Status::NotFound("no such object")));
-}
-
-TEST_F(SniiBkdAdapterTest, NotFoundWhileReadingBkdNullsLetsTheScanFallBack) {
-    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("nulls_not_found"), "bkd_nulls", Status::NotFound("no such object")));
+    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(_meta, test_path("crc_not_found"),
+                                                             Status::NotFound("no such object")));
 }
 
 // Object storage returns PERMISSION_DENIED on HTTP 401 and 403.
 TEST_F(SniiBkdAdapterTest, PermissionDeniedWhileCheckingBkdDataLetsTheScanFallBack) {
     ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("crc_permission_denied"), "bkd_data",
+            _meta, test_path("crc_permission_denied"),
             Status::Error<ErrorCode::PERMISSION_DENIED, false>("access denied")));
 }
 
-TEST_F(SniiBkdAdapterTest, PermissionDeniedWhileReadingBkdNullsLetsTheScanFallBack) {
-    ASSERT_NO_FATAL_FAILURE(expect_read_failure_to_fall_back(
-            _meta, test_path("nulls_permission_denied"), "bkd_nulls",
-            Status::Error<ErrorCode::PERMISSION_DENIED, false>("access denied")));
-}
-
-// Only read failures become INVERTED_INDEX_FILE_CORRUPTED. A cancelled read of either sub-file keeps
-// its own code, so a cancelled query stops instead of scanning the column.
+// Only read failures become INVERTED_INDEX_FILE_CORRUPTED. A cancelled read of bkd_data keeps its
+// own code, so a cancelled query stops instead of scanning the column.
 TEST_F(SniiBkdAdapterTest, CancelledReadAtOpenIsReturnedUnchanged) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
     const std::string path = test_path("read_cancelled");
-    write_segment(path, _meta, sample_rows(3000, 500));
-    for (const std::string name : {"bkd_data", "bkd_nulls"}) {
-        SCOPED_TRACE(name);
-        NamedBlobFileRef blob;
-        ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, name, &blob));
-        ASSERT_GT(blob.length, 0U);
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
 
-        QueryContextFixture fixture;
-        auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path));
-        SniiReadRecorder recorder;
-        recorder.fail_reads_of(blob, Status::Cancelled("query cancelled while reading {}", name));
-        const QueryOutcome outcome =
-                query_snii_bkd(reader, &fixture, InvertedIndexQueryType::GREATER_EQUAL_QUERY, 0);
-        EXPECT_TRUE(outcome.status.is<ErrorCode::CANCELLED>()) << outcome.status.to_string();
-        const std::string message = outcome.status.to_string();
-        EXPECT_NE(message.find("query cancelled while reading " + name), std::string::npos)
-                << message;
-        EXPECT_FALSE(outcome.cached);
-    }
+    QueryContextFixture fixture;
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    SniiReadRecorder recorder;
+    recorder.fail_reads_of(data, Status::Cancelled("query cancelled while reading bkd_data"));
+    const QueryOutcome outcome =
+            query_snii_bkd(reader, &fixture, InvertedIndexQueryType::GREATER_EQUAL_QUERY, 0);
+    EXPECT_TRUE(outcome.status.is<ErrorCode::CANCELLED>()) << outcome.status.to_string();
+    const std::string message = outcome.status.to_string();
+    EXPECT_NE(message.find("query cancelled while reading bkd_data"), std::string::npos) << message;
+    EXPECT_FALSE(outcome.cached);
 }
 
 // A hand-made BKD of kCraftedRows rows, kCraftedPointsPerLeaf points per leaf:
@@ -1215,10 +1225,9 @@ struct CraftedBkd {
 };
 
 // Seals `points` (ascending doc ids) into an SNII container the way SniiBkdIndexColumnWriter does,
-// with bkd_nulls recording `row_count` rows, or with no bkd_nulls at all.
+// with bkd_nulls recording kCraftedRows rows, or with no bkd_nulls at all.
 void write_crafted_bkd(const std::string& prefix, const TabletIndex& meta,
-                       const std::vector<CraftedPoint>& points, uint32_t row_count, bool with_nulls,
-                       CraftedBkd* out) {
+                       const std::vector<CraftedPoint>& points, bool with_nulls, CraftedBkd* out) {
     ::doris::snii::bkd::BkdBuilderOptions options;
     options.bytes_per_dim = sizeof(int64_t);
     options.field_type = kFieldType;
@@ -1243,7 +1252,7 @@ void write_crafted_bkd(const std::string& prefix, const TabletIndex& meta,
     if (with_nulls) {
         ::doris::snii::format::NullBitmapWriter null_writer;
         ::doris::snii::ByteSink nulls;
-        assert_ok(null_writer.finish(row_count, &nulls));
+        assert_ok(null_writer.finish(kCraftedRows, &nulls));
         hot.push_back(resident_blob("bkd_nulls", nulls.take()));
     }
 
@@ -1275,9 +1284,10 @@ void decode_crafted_leaf(const CraftedBkd& bkd, uint32_t leaf,
             block.leaf(leaf).count, out));
 }
 
-// A leaf doc id at or past the row count bkd_nulls records must fail the query, whatever the
-// leaf's value mode and whether it is read as a boundary leaf or a whole leaf. One row more makes
-// the same doc id the last row, which must be answered.
+// A leaf doc id at or past the segment's row count must fail the query, whatever the leaf's value
+// mode and whether it is read as a boundary leaf or a whole leaf. In a segment one row longer the
+// same doc id is the last row and must be answered, though bkd_nulls still records kCraftedRows
+// rows: the bound is the segment's row count.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 TEST_F(SniiBkdAdapterTest, LeafDocIdPastTheLastRowFailsTheQuery) {
     using ::doris::snii::bkd::LeafValueMode;
@@ -1301,18 +1311,13 @@ TEST_F(SniiBkdAdapterTest, LeafDocIdPastTheLastRowFailsTheQuery) {
     for (const Case& c : cases) {
         SCOPED_TRACE(c.name);
         const std::vector<CraftedPoint> points = crafted_points(c.moved);
-        const std::string past_end = test_path(std::string("doc_past_end_") + c.name);
+        const std::string path = test_path(std::string("doc_past_end_") + c.name);
         CraftedBkd bkd;
-        ASSERT_NO_FATAL_FAILURE(
-                write_crafted_bkd(past_end, _meta, points, kCraftedRows, true, &bkd));
+        ASSERT_NO_FATAL_FAILURE(write_crafted_bkd(path, _meta, points, true, &bkd));
         ::doris::snii::bkd::DecodedLeafBlock leaf;
         ASSERT_NO_FATAL_FAILURE(decode_crafted_leaf(bkd, c.leaf, &leaf));
         ASSERT_EQ(leaf.value_mode, c.mode);
         ASSERT_NE(std::ranges::find(leaf.doc_ids, kCraftedRows), leaf.doc_ids.end());
-
-        const std::string last_row = test_path(std::string("doc_last_row_") + c.name);
-        ASSERT_NO_FATAL_FAILURE(
-                write_crafted_bkd(last_row, _meta, points, kCraftedRows + 1, true, &bkd));
 
         // `= value` reads that leaf as a boundary leaf; `> 7` reads leaves 1 to 3 whole.
         const std::vector<std::pair<InvertedIndexQueryType, int64_t>> queries = {
@@ -1321,11 +1326,12 @@ TEST_F(SniiBkdAdapterTest, LeafDocIdPastTheLastRowFailsTheQuery) {
         for (const auto& [type, value] : queries) {
             SCOPED_TRACE("type " + std::to_string(static_cast<int>(type)) + " value " +
                          std::to_string(value));
-            const QueryOutcome rejected = query_snii_bkd(past_end, _meta, &fixture, type, value);
+            const QueryOutcome rejected =
+                    query_snii_bkd(path, _meta, kCraftedRows, &fixture, type, value);
             EXPECT_TRUE(rejected.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
                     << rejected.status.to_string() << ", rows " << rejected.rows.toString();
             EXPECT_NE(rejected.status.to_string().find(
-                              InvertedIndexDescriptor::get_index_file_path_v2(past_end)),
+                              InvertedIndexDescriptor::get_index_file_path_v2(path)),
                       std::string::npos)
                     << rejected.status.to_string();
             EXPECT_FALSE(rejected.cached);
@@ -1337,7 +1343,8 @@ TEST_F(SniiBkdAdapterTest, LeafDocIdPastTheLastRowFailsTheQuery) {
                     expected.add(point.doc_id);
                 }
             }
-            const QueryOutcome answered = query_snii_bkd(last_row, _meta, &fixture, type, value);
+            const QueryOutcome answered =
+                    query_snii_bkd(path, _meta, kCraftedRows + 1, &fixture, type, value);
             assert_ok(answered.status);
             EXPECT_TRUE(answered.rows == expected) << answered.rows.toString();
             EXPECT_TRUE(answered.cached);
@@ -1345,26 +1352,49 @@ TEST_F(SniiBkdAdapterTest, LeafDocIdPastTheLastRowFailsTheQuery) {
     }
 }
 
-// Every SNII BKD index has a bkd_nulls sub-file, the only record of its row count, so one without
-// it is damaged.
+// Every SNII BKD writer stores bkd_nulls, so an index without it is damaged.
 TEST_F(SniiBkdAdapterTest, IndexWithoutBkdNullsFailsTheQuery) {
     const std::string path = test_path("no_bkd_nulls");
     CraftedBkd bkd;
-    ASSERT_NO_FATAL_FAILURE(write_crafted_bkd(path, _meta, crafted_points(std::nullopt),
-                                              kCraftedRows, false, &bkd));
+    ASSERT_NO_FATAL_FAILURE(
+            write_crafted_bkd(path, _meta, crafted_points(std::nullopt), false, &bkd));
     QueryContextFixture fixture;
-    const QueryOutcome outcome =
-            query_snii_bkd(path, _meta, &fixture, InvertedIndexQueryType::GREATER_THAN_QUERY, 7);
+    const QueryOutcome outcome = query_snii_bkd(path, _meta, kCraftedRows, &fixture,
+                                                InvertedIndexQueryType::GREATER_THAN_QUERY, 7);
     EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
             << outcome.status.to_string();
     EXPECT_FALSE(outcome.cached);
 }
 
+// ColumnReader builds the SNII BKD reader with the segment's row count, the bound on leaf doc ids,
+// so the reader it builds answers an intact index. A smaller bound would fail every query.
+TEST_F(SniiBkdAdapterTest, ColumnReaderPassesTheSegmentRowCount) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("column_reader");
+    write_segment(path, _meta, rows);
+
+    ColumnReader column_reader;
+    column_reader._meta_type = column_reader._type = kFieldType;
+    std::unique_ptr<IndexIterator> iterator;
+    assert_ok(column_reader.new_index_iterator(open_file_reader(path), &_meta, "column_reader",
+                                               /*segment_id=*/0, rows.size(), &iterator));
+    ASSERT_NE(iterator, nullptr);
+    auto reader = std::dynamic_pointer_cast<SniiBkdIndexReader>(
+            column_reader._index_readers.at(_meta.index_id()));
+    ASSERT_NE(reader, nullptr);
+    QueryContextFixture fixture;
+    const QueryOutcome outcome =
+            query_snii_bkd(reader, &fixture, InvertedIndexQueryType::GREATER_EQUAL_QUERY, 0);
+    assert_ok(outcome.status);
+    EXPECT_TRUE(outcome.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
+}
+
 // An all-NULL column seals a BKD without leaves and a 0-byte bkd_data, which the reader opens and
 // answers with no rows.
 TEST_F(SniiBkdAdapterTest, ReaderAnswersAnAllNullColumnWithNoRows) {
+    const std::vector<Row> rows(500, Row {.is_null = true, .value = 0});
     const std::string path = test_path("read_all_null");
-    write_segment(path, _meta, std::vector<Row>(500, Row {.is_null = true, .value = 0}));
+    write_segment(path, _meta, rows);
     NamedBlobFileRef data;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
     ASSERT_EQ(data.length, 0U);
@@ -1372,7 +1402,7 @@ TEST_F(SniiBkdAdapterTest, ReaderAnswersAnAllNullColumnWithNoRows) {
     QueryContextFixture fixture;
     for (const auto type :
          {InvertedIndexQueryType::GREATER_EQUAL_QUERY, InvertedIndexQueryType::LESS_THAN_QUERY}) {
-        const QueryOutcome outcome = query_snii_bkd(path, _meta, &fixture, type, 0);
+        const QueryOutcome outcome = query_snii_bkd(path, _meta, rows.size(), &fixture, type, 0);
         assert_ok(outcome.status);
         EXPECT_TRUE(outcome.rows.isEmpty());
     }

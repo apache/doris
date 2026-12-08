@@ -104,9 +104,6 @@ public:
     // CRC mismatch, truncation, doc_count overflow, or an oversized roaring_size.
     static Status open(Slice framed, NullBitmapReader* out);
 
-    // Reads the recorded doc count after the checks open() makes, without decoding the bitmap.
-    static Status read_doc_count(Slice framed, uint32_t* doc_count);
-
     // Exact pre-allocation charge for CRoaring::readSafe, excluding the caller's
     // framed input bytes and decoded docid output vector.
     static Status decoded_memory_bytes(Slice framed, uint64_t* out);

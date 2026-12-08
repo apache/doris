@@ -89,10 +89,11 @@ public:
     // (bkd_data / bkd_index / bkd_nulls) into extents through the CONTAINER's own
     // directory and hands back a reader bound to this IndexFileReader's file.
     // The caller must keep this IndexFileReader alive for the reader's lifetime,
-    // exactly as open_snii_index requires. bkd_data is checked against its crc32c
-    // unless *bkd_data_checked is set, and a check that passes sets it.
+    // exactly as open_snii_index requires. `rows_of_segment` bounds the leaf doc ids.
+    // bkd_data is checked against its crc32c unless *bkd_data_checked is set, and a
+    // check that passes sets it.
     Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> open_snii_bkd_index(
-            const TabletIndex* index_meta, const io::IOContext* io_ctx,
+            const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t rows_of_segment,
             std::atomic<bool>* bkd_data_checked) const;
     Result<std::unique_ptr<doris::snii::reader::LogicalIndexReader>> open_snii_index(
             const TabletIndex* index_meta, const io::IOContext* io_ctx = nullptr,

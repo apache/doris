@@ -23,16 +23,13 @@
 #include <memory>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "common/cast_set.h"
 #include "common/config.h"
-#include "core/custom_allocator.h"
 #include "storage/index/ann/ann_index_storage.h"
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_fs_directory.h"
 #include "storage/index/inverted/clucene/lucene_ann_store.h"
-#include "storage/index/inverted/snii/format/null_bitmap.h"
 #include "storage/index/inverted/snii/snii_ann_store.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
@@ -440,31 +437,15 @@ Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c
                                      "failure and not a checksum mismatch");
 }
 
-// Reads the row count that bkd_nulls records. Only the count is kept, so the frame goes into tracked
-// memory that is freed before the BKD reader opens.
-Status read_bkd_row_count(doris::snii::io::FileReader* file,
-                          const doris::snii::format::NamedBlobFileRef& nulls, uint32_t* row_count) {
-    DorisVector<uint8_t> null_bytes(static_cast<size_t>(nulls.length));
-    RETURN_IF_ERROR(fall_back_on_read_failure(
-            file->read_into(nulls.offset, null_bytes.data(), null_bytes.size()),
-            "reading bkd_nulls for the row count failed, which is a read failure and not damage to "
-            "the file"));
-    return doris::snii::format::NullBitmapReader::read_doc_count(
-            doris::snii::Slice(null_bytes.data(), null_bytes.size()), row_count);
-}
-
-// Opens the BKD reader with the row count bkd_nulls records as the bound on leaf doc ids, then
-// checks bkd_data unless it is longer than snii_bkd_data_crc_check_max_bytes or already passed.
+// Opens the BKD reader with the segment's row count as the bound on leaf doc ids, then checks
+// bkd_data unless it is longer than snii_bkd_data_crc_check_max_bytes or already passed.
 Status open_bkd_reader(doris::snii::io::FileReader* file,
-                       const doris::snii::bkd::BkdSections& sections,
-                       const doris::snii::format::NamedBlobFileRef& nulls,
+                       const doris::snii::bkd::BkdSections& sections, uint32_t rows_of_segment,
                        const doris::snii::format::NamedBlobFileRef* data,
                        const io::IOContext& meta_io_ctx, std::atomic<bool>* bkd_data_checked,
                        std::unique_ptr<doris::snii::bkd::BkdReader>* out) {
-    uint32_t row_count = 0;
-    RETURN_IF_ERROR(read_bkd_row_count(file, nulls, &row_count));
     std::unique_ptr<doris::snii::bkd::BkdReader> reader;
-    RETURN_IF_ERROR(doris::snii::bkd::BkdReader::open(file, sections, row_count, &reader));
+    RETURN_IF_ERROR(doris::snii::bkd::BkdReader::open(file, sections, rows_of_segment, &reader));
     // The check reads all of bkd_data before the first answer, so a bkd_data above the limit, such
     // as 100 MiB on a cold remote cache, is opened without it, and without bkd_data there is no
     // checksum to compare. Only a check that ran and passed sets the flag, so with the searcher
@@ -481,7 +462,7 @@ Status open_bkd_reader(doris::snii::io::FileReader* file,
 } // namespace
 
 Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_snii_bkd_index(
-        const TabletIndex* index_meta, const io::IOContext* io_ctx,
+        const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t rows_of_segment,
         std::atomic<bool>* bkd_data_checked) const {
     DCHECK(_storage_format == InvertedIndexStorageFormatPB::SNII);
     const doris::snii::format::LogicalIndexMetadataRef* entry = nullptr;
@@ -526,8 +507,8 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
             nulls = &blob;
         }
     }
-    // Every SNII BKD writer stores bkd_nulls, and its doc count bounds the leaf doc ids, so an entry
-    // without it is damaged.
+    // Every SNII BKD writer stores bkd_nulls, which read_null_bitmap reads, so an entry without it is
+    // damaged.
     if (nulls == nullptr) {
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "SNII BKD index {} in {} has no bkd_nulls", index_meta->index_id(),
@@ -538,8 +519,8 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
     searcher->null_bitmap_length = nulls->length;
     // The segment iterator only logs this status before it evaluates the predicate row by row, so
     // the status names the file to rebuild.
-    if (Status status = open_bkd_reader(file, sections, *nulls, data, meta_io_ctx, bkd_data_checked,
-                                        &searcher->reader);
+    if (Status status = open_bkd_reader(file, sections, rows_of_segment, data, meta_io_ctx,
+                                        bkd_data_checked, &searcher->reader);
         !status.ok()) {
         return ResultError(std::move(status.prepend(
                 fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),

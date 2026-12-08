@@ -33,9 +33,12 @@ class SniiBkdIndexReader final : public InvertedIndexReader {
     ENABLE_FACTORY_CREATOR(SniiBkdIndexReader);
 
 public:
+    // `rows_of_segment` comes from the segment footer and bounds the leaf doc ids, so a damaged
+    // index cannot move it.
     SniiBkdIndexReader(const TabletIndex* index_meta,
-                       const std::shared_ptr<IndexFileReader>& index_file_reader)
-            : InvertedIndexReader(index_meta, index_file_reader) {}
+                       const std::shared_ptr<IndexFileReader>& index_file_reader,
+                       uint64_t rows_of_segment)
+            : InvertedIndexReader(index_meta, index_file_reader, rows_of_segment) {}
     ~SniiBkdIndexReader() override = default;
 
     Status new_iterator(std::unique_ptr<IndexIterator>* iterator) override;
