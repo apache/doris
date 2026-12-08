@@ -67,7 +67,9 @@ struct BkdQueryScratch {
 class BkdReader {
 public:
     // Validates section extents and the full bkd_index before publishing the reader. Unsupported versions return INVERTED_INDEX_NOT_SUPPORTED; malformed data returns INVERTED_INDEX_FILE_CORRUPTED, leaving out unchanged.
-    static Status open(io::FileReader* file, const BkdSections& sections,
+    // `doc_id_end` is the segment's row count. A query that meets a leaf doc id at or past it
+    // fails with INVERTED_INDEX_FILE_CORRUPTED instead of returning a row the segment does not have.
+    static Status open(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end,
                        std::unique_ptr<BkdReader>* out);
 
     ~BkdReader() = default;
@@ -115,7 +117,7 @@ public:
     size_t memory_usage() const { return sizeof(*this) + block_.heap_bytes(); }
 
 private:
-    BkdReader(io::FileReader* file, const BkdSections& sections);
+    BkdReader(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end);
 
     // Reads the extents of leaves [first, end), which lie next to each other in bkd_data, as
     // established by the validated directory.
@@ -131,6 +133,8 @@ private:
 
     io::FileReader* const file_;
     const BkdSections sections_;
+    // Every doc id a query returns is below this.
+    const uint32_t doc_id_end_;
     // The whole hot sub-file, decoded once. Immutable, owns its arrays, holds no
     // cursor.
     BkdIndexBlockReader block_;

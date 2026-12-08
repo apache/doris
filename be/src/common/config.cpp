@@ -1523,6 +1523,11 @@ DEFINE_mInt32(snii_spill_max_run_files_per_buffer, "64");
 DEFINE_mInt64(snii_postings_workspace_bytes, "33554432");
 DEFINE_Validator(snii_postings_workspace_bytes,
                  [](const int64_t value) -> bool { return value > 0; });
+// A longer bkd_data is opened without the crc32c check, which reads all of it before the first
+// answer, and its leaf doc ids are still checked against the row count. 0 turns the check off.
+DEFINE_mInt64(snii_bkd_data_crc_check_max_bytes, "67108864");
+DEFINE_Validator(snii_bkd_data_crc_check_max_bytes,
+                 [](const int64_t value) -> bool { return value >= 0; });
 // dict path for chinese analyzer
 DEFINE_String(inverted_index_dict_path, "${DORIS_HOME}/dict");
 // The kuromoji (Japanese) analyzer

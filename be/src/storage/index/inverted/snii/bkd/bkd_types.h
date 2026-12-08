@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 
 #include "storage/index/inverted/snii/bkd/bkd_format.h"
 #include "storage/index/inverted/snii/common/slice.h"
@@ -121,6 +122,9 @@ struct BkdSections {
     uint64_t index_length = 0;
     uint64_t data_offset = 0;
     uint64_t data_length = 0;
+    // The container directory's crc32c of bkd_data. When set, BkdReader::open reads bkd_data
+    // once and checks it against this.
+    std::optional<uint32_t> data_crc32c;
 };
 
 } // namespace doris::snii::bkd

@@ -253,6 +253,14 @@ Status NullBitmapReader::open(Slice framed, NullBitmapReader* out) {
     return Status::OK();
 }
 
+Status NullBitmapReader::read_doc_count(Slice framed, uint32_t* doc_count) {
+    DORIS_CHECK(doc_count != nullptr);
+    ParsedNullBitmap parsed;
+    RETURN_IF_ERROR(parse_null_bitmap(framed, &parsed));
+    *doc_count = parsed.doc_count;
+    return Status::OK();
+}
+
 Status NullBitmapReader::decoded_memory_bytes(Slice framed, uint64_t* out) {
     if (out == nullptr) {
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(

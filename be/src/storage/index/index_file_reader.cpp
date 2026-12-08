@@ -17,8 +17,12 @@
 
 #include "storage/index/index_file_reader.h"
 
+#include <fmt/format.h>
+
+#include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "common/cast_set.h"
 #include "common/config.h"
@@ -26,6 +30,7 @@
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_fs_directory.h"
 #include "storage/index/inverted/clucene/lucene_ann_store.h"
+#include "storage/index/inverted/snii/format/null_bitmap.h"
 #include "storage/index/inverted/snii/snii_ann_store.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
@@ -401,15 +406,43 @@ Status IndexFileReader::snii_core_metadata(uint64_t index_id, std::string_view s
     return _snii_segment_reader->core_metadata_for_index(index_id, suffix, out);
 }
 
+namespace {
+
+// Opens the BKD reader with the row count bkd_nulls records as the bound on leaf doc ids.
+Status open_bkd_reader(doris::snii::io::FileReader* file,
+                       const doris::snii::bkd::BkdSections& sections,
+                       const doris::snii::format::NamedBlobFileRef& nulls,
+                       std::unique_ptr<doris::snii::bkd::BkdReader>* out) {
+    std::vector<uint8_t> null_bytes;
+    RETURN_IF_ERROR(file->read_at(nulls.offset, nulls.length, &null_bytes));
+    uint32_t row_count = 0;
+    RETURN_IF_ERROR(doris::snii::format::NullBitmapReader::read_doc_count(
+            doris::snii::Slice(null_bytes), &row_count));
+    return doris::snii::bkd::BkdReader::open(file, sections, row_count, out);
+}
+
+} // namespace
+
 Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_snii_bkd_index(
         const TabletIndex* index_meta, const io::IOContext* io_ctx) const {
     DCHECK(_storage_format == InvertedIndexStorageFormatPB::SNII);
-    std::shared_lock<std::shared_mutex> lock(_mutex);
-    if (_snii_segment_reader == nullptr) {
-        return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>(
-                "SNII index file {} is not opened",
-                InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)));
+    const doris::snii::format::LogicalIndexMetadataRef* entry = nullptr;
+    doris::snii::io::FileReader* file = nullptr;
+    {
+        std::shared_lock<std::shared_mutex> lock(_mutex);
+        if (_snii_segment_reader == nullptr) {
+            return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>(
+                    "SNII index file {} is not opened",
+                    InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)));
+        }
+        RETURN_IF_ERROR_RESULT(
+                _snii_segment_reader->blob_entry(cast_set<uint64_t>(index_meta->index_id()),
+                                                 index_meta->get_index_suffix(), &entry));
+        file = _snii_segment_reader->reader();
     }
+    // The reads below run without _mutex, so a long bkd_data check does not block every init() on
+    // this file. Callers open an index only after init() succeeded, and the segment reader never
+    // changes after that.
     io::IOContext meta_io_ctx;
     if (io_ctx != nullptr) {
         meta_io_ctx = *io_ctx;
@@ -418,28 +451,43 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
     meta_io_ctx.is_index_data = true;
     snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&meta_io_ctx);
 
-    const doris::snii::format::LogicalIndexMetadataRef* entry = nullptr;
-    RETURN_IF_ERROR_RESULT(_snii_segment_reader->blob_entry(
-            cast_set<uint64_t>(index_meta->index_id()), index_meta->get_index_suffix(), &entry));
-
     // Placement is the container's decision, so every extent comes from the
     // sealed directory rather than from anything the producer remembered.
     doris::snii::bkd::BkdSections sections;
-    auto searcher = std::make_unique<doris::snii::bkd::BkdSearcher>();
+    const doris::snii::format::NamedBlobFileRef* nulls = nullptr;
     for (const doris::snii::format::NamedBlobFileRef& blob : entry->files) {
         if (blob.name == "bkd_data") {
             sections.data_offset = blob.offset;
             sections.data_length = blob.length;
+            // The check reads all of bkd_data before the first answer, so a bkd_data above the
+            // limit, such as 100 MiB on a cold remote cache, is opened without it.
+            if (std::cmp_less_equal(blob.length, config::snii_bkd_data_crc_check_max_bytes)) {
+                sections.data_crc32c = blob.crc32c;
+            }
         } else if (blob.name == "bkd_index") {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;
         } else if (blob.name == "bkd_nulls") {
-            searcher->null_bitmap_offset = blob.offset;
-            searcher->null_bitmap_length = blob.length;
+            nulls = &blob;
         }
     }
-    RETURN_IF_ERROR_RESULT(doris::snii::bkd::BkdReader::open(_snii_segment_reader->reader(),
-                                                             sections, &searcher->reader));
+    // Every SNII BKD writer stores bkd_nulls, and its doc count bounds the leaf doc ids, so an entry
+    // without it is damaged.
+    if (nulls == nullptr) {
+        return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "SNII BKD index {} in {} has no bkd_nulls", index_meta->index_id(),
+                InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)));
+    }
+    auto searcher = std::make_unique<doris::snii::bkd::BkdSearcher>();
+    searcher->null_bitmap_offset = nulls->offset;
+    searcher->null_bitmap_length = nulls->length;
+    // The segment iterator only logs this status before it evaluates the predicate row by row, so
+    // the status names the file to rebuild.
+    if (Status status = open_bkd_reader(file, sections, *nulls, &searcher->reader); !status.ok()) {
+        return ResultError(std::move(status.prepend(
+                fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),
+                            InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)))));
+    }
     return searcher;
 }
 

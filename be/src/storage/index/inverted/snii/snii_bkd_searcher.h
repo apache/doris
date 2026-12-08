@@ -33,8 +33,8 @@ namespace doris::snii::bkd {
 
 struct BkdSearcher {
     std::unique_ptr<BkdReader> reader;
-    // Extent of the bkd_nulls sub-file inside the container. length == 0 means
-    // the column had no NULL row -- a legal state, not a missing section.
+    // Extent of the bkd_nulls sub-file inside the container. Every SNII BKD index
+    // has one, even when the column has no NULL row.
     uint64_t null_bitmap_offset = 0;
     uint64_t null_bitmap_length = 0;
 

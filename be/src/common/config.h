@@ -1548,6 +1548,9 @@ DECLARE_mInt32(snii_spill_max_run_files_per_buffer);
 // Shared hard posting-workspace budget, captured by new ingestion/compaction
 // reporters. Positive bytes; default 32 MiB. High ZSTD levels may need more.
 DECLARE_mInt64(snii_postings_workspace_bytes);
+// Opening a SNII BKD index reads its whole bkd_data to check it against the container's crc32c.
+// A bkd_data longer than this many bytes is opened without that check. Default 64 MiB.
+DECLARE_mInt64(snii_bkd_data_crc_check_max_bytes);
 // dict path for chinese analyzer
 DECLARE_String(inverted_index_dict_path);
 // The kuromoji (Japanese) analyzer

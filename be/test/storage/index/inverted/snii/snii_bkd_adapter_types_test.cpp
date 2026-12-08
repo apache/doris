@@ -172,13 +172,14 @@ TYPED_TEST(SniiBkdAdapterTypesTest, AdapterPreservesValueToRowAssociation) {
         if (blob.name == "bkd_data") {
             sections.data_offset = blob.offset;
             sections.data_length = blob.length;
+            sections.data_crc32c = blob.crc32c;
         } else if (blob.name == "bkd_index") {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;
         }
     }
     std::unique_ptr<BkdReader> reader;
-    assert_ok(BkdReader::open(&file, sections, &reader));
+    assert_ok(BkdReader::open(&file, sections, static_cast<uint32_t>(values.size()), &reader));
 
     // The width the adapter walked the array with IS the width recorded in the
     // header; if they could differ, everything below would still be consistent
