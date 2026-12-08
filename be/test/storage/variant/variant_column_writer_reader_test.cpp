@@ -10380,6 +10380,7 @@ struct MixedCountZeroSchemaCase {
     int old_schema_version;
     int new_schema_version;
     VariantSerializeTypePB expected_type;
+    bool cap_sparse_stats = false;
 };
 
 class MixedCountZeroCompactionTest : public VariantColumnWriterReaderTest,
@@ -10390,8 +10391,10 @@ TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
     constexpr auto legacy = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     constexpr auto current = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
     const std::vector<std::string> old_rows {R"({"known":1})"};
-    const std::vector<std::string> new_rows {R"({"known":2.5,"sparse_only":3})"};
     const auto& test_case = GetParam();
+    const std::vector<std::string> new_rows {
+            test_case.cap_sparse_stats ? R"({"known":2.5,"sparse_only":3,"untracked":4})"
+                                       : R"({"known":2.5,"sparse_only":3})"};
     SCOPED_TRACE(testing::Message() << "legacy_first=" << test_case.legacy_first
                                     << " old_schema_version=" << test_case.old_schema_version
                                     << " new_schema_version=" << test_case.new_schema_version);
@@ -10409,6 +10412,9 @@ TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
     _tablet_schema = std::make_shared<TabletSchema>(*legacy_schema);
     auto column = legacy_schema->column(0);
     column.set_variant_serialize_type(current);
+    if (test_case.cap_sparse_stats) {
+        column.set_variant_max_sparse_column_statistics_size(2);
+    }
     _tablet_schema->replace_column(0, std::move(column));
     _tablet_schema->set_schema_version(test_case.new_schema_version);
     auto new_input = create_variant_rowset({new_rows}, test_case.legacy_first ? 1 : 0);
@@ -10419,6 +10425,13 @@ TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
     ASSERT_NE(find_footer_column_meta_by_relative_path(metas, "known"), nullptr);
     ASSERT_TRUE(read_rowset_metas(new_input, &metas).ok());
     ASSERT_EQ(find_footer_column_meta_by_relative_path(metas, "sparse_only"), nullptr);
+    if (test_case.cap_sparse_stats) {
+        const auto* sparse = find_footer_column_meta_by_relative_path(metas, SPARSE_COLUMN_PATH);
+        ASSERT_NE(sparse, nullptr);
+        const auto& counts = sparse->variant_statistics().sparse_column_non_null_size();
+        ASSERT_EQ(counts.size(), 2);
+        ASSERT_EQ(counts.count("untracked"), 0);
+    }
     std::vector<std::string> before;
     ASSERT_TRUE(read_rowset_variant_rows(new_input, &before).ok());
     ASSERT_EQ(before, new_rows);
@@ -10469,6 +10482,15 @@ TEST_P(MixedCountZeroCompactionTest, SelectsSchemaAndPreservesValues) {
     for (size_t i = 0; i < actual.size(); ++i) {
         EXPECT_EQ(sparse_values[i], actual[i] == old_rows[0] ? "NULL" : "3");
     }
+    if (test_case.cap_sparse_stats) {
+        EXPECT_EQ(find_footer_column_meta_by_relative_path(metas, "untracked"), nullptr);
+        std::vector<std::string> values;
+        ASSERT_TRUE(read_reopened_variant_path(segments[0], "untracked", &values).ok());
+        ASSERT_EQ(values.size(), actual.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            EXPECT_EQ(values[i], actual[i] == old_rows[0] ? "NULL" : "4");
+        }
+    }
     std::sort(actual.begin(), actual.end());
     EXPECT_EQ(actual, (std::vector<std::string> {old_rows[0], new_rows[0]}));
 }
@@ -10484,6 +10506,10 @@ INSTANTIATE_TEST_SUITE_P(
         testing::Values(MixedCountZeroSchemaCase {true, 1, 1, VARIANT_SERIALIZE_V1},
                         MixedCountZeroSchemaCase {true, 2, 1, VARIANT_SERIALIZE_V1},
                         MixedCountZeroSchemaCase {false, 2, 1, VARIANT_SERIALIZE_V1}));
+
+INSTANTIATE_TEST_SUITE_P(CappedSparseStats, MixedCountZeroCompactionTest,
+                         testing::Values(MixedCountZeroSchemaCase {true, 2, 1, VARIANT_SERIALIZE_V1,
+                                                                   true}));
 
 TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_large_values) {
     // A large VARIANT subcolumn must be flushed in bounded chunks: a single segment-sized
