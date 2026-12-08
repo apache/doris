@@ -23,15 +23,19 @@ suite("test_time_series_compaction_polciy", "p0") {
     def backendId_to_backendHttpPort = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
 
+    def get_tablet_rowset_count = { tablet ->
+        def (code, out, err) = curl("GET", tablet.CompactionStatus)
+        logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
+        assertEquals(code, 0)
+        def tabletJson = parseJson(out.trim())
+        assert tabletJson.rowsets instanceof List
+        return ((List<String>) tabletJson.rowsets).size()
+    }
+
     def get_rowset_count = { tablets ->
         int rowsetCount = 0
         for (def tablet in tablets) {
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
-            logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
-            assertEquals(code, 0)
-            def tabletJson = parseJson(out.trim())
-            assert tabletJson.rowsets instanceof List
-            rowsetCount +=((List<String>) tabletJson.rowsets).size()
+            rowsetCount += get_tablet_rowset_count.call(tablet)
         }
         return rowsetCount
     }
@@ -47,21 +51,26 @@ suite("test_time_series_compaction_polciy", "p0") {
         }
     }
 
-    // Poll get_rowset_count until count <= target or timeout. Returns the last
-    // observed count. Avoids the run_status race in trigger_and_wait_compaction
-    // for time_series mode (BE may have queued the task but not yet acquired
-    // the cumulative lock when first polled).
-    def wait_rowset_count_le = { tabletsList, target, timeoutSec ->
+    // Trigger a cumulative compaction on every replica and wait until the total rowset count
+    // drops to target. A replica only compacts versions it already knows to be visible, and FE
+    // pushes the visible version to BEs asynchronously, so a trigger right after the loads can be
+    // a no-op. Keep re-triggering the replicas whose rowset count has not changed yet. A replica
+    // that already compacted in this step is not triggered again, so it cannot run a second
+    // compaction and go below the step's expected layout.
+    def compact_and_wait = { tabletsList, target, timeoutSec ->
+        def before = tabletsList.collect { get_tablet_rowset_count.call(it) }
+        def counts = before
         long deadline = System.currentTimeMillis() + timeoutSec * 1000
-        int last = -1
-        while (System.currentTimeMillis() < deadline) {
-            last = get_rowset_count.call(tabletsList)
-            if (last <= target) {
-                return last
-            }
+        while (true) {
+            trigger_cumulative_all.call((0..<tabletsList.size())
+                    .findAll { counts[it] == before[it] }.collect { tabletsList[it] })
             Thread.sleep(1000)
+            counts = tabletsList.collect { get_tablet_rowset_count.call(it) }
+            int total = counts.sum()
+            if (total <= target || System.currentTimeMillis() > deadline) {
+                return total
+            }
         }
-        return last
     }
 
     sql """ DROP TABLE IF EXISTS ${tableName}; """
@@ -164,28 +173,50 @@ suite("test_time_series_compaction_polciy", "p0") {
     // after cumulative compaction, there is only 26 rowset.
     // 5 consecutive empty versions are merged into one empty version
     // 34 - 2*4 = 26
-    trigger_cumulative_all.call(tablets)
-    rowsetCount = wait_rowset_count_le.call(tablets, 26 * replicaNum, 60)
+    rowsetCount = compact_and_wait.call(tablets, 26 * replicaNum, 180)
     assert (rowsetCount == 26 * replicaNum) : "expected ${26 * replicaNum} rowsets, got ${rowsetCount}"
 
     // trigger cumulative compactions for all tablets in ${tableName}
     // after cumulative compaction, there is only 22 rowset.
     // 26 - 4 = 22
-    trigger_cumulative_all.call(tablets)
-    rowsetCount = wait_rowset_count_le.call(tablets, 22 * replicaNum, 60)
+    rowsetCount = compact_and_wait.call(tablets, 22 * replicaNum, 180)
     assert (rowsetCount == 22 * replicaNum) : "expected ${22 * replicaNum} rowsets, got ${rowsetCount}"
 
     qt_sql_2 """ select count() from ${tableName}"""
     if (isCloudMode()) {
         return;
     }
-    sql """ alter table ${tableName} set ("time_series_compaction_file_count_threshold"="10")"""
+    int fileCountThreshold = 10
+    sql """ alter table ${tableName} set ("time_series_compaction_file_count_threshold"="${fileCountThreshold}")"""
     sql """sync"""
-    // trigger cumulative compactions for all tablets in ${tableName}
-    // after cumulative compaction, there is only 11 rowset.
-    trigger_cumulative_all.call(tablets)
-    rowsetCount = wait_rowset_count_le.call(tablets, 11 * replicaNum, 60)
-    assert (rowsetCount == 11 * replicaNum) : "expected ${11 * replicaNum} rowsets, got ${rowsetCount}"
+    // Check each replica on its own instead of the exact total (11 rowsets per replica set).
+    // A replica only picks rowsets whose version it already knows to be visible, and FE pushes
+    // the visible version to BEs asynchronously. If the last versions are not visible on that
+    // BE yet, only the first fileCountThreshold rowsets are merged and the leftover can never
+    // reach the threshold again, so the final layout legitimately differs between replicas.
+    // What must hold: a replica with at least fileCountThreshold rowsets after [0-1] runs one
+    // compaction merging at least fileCountThreshold of them; the other replicas do not grow.
+    def beforeCounts = tablets.collect { get_tablet_rowset_count.call(it) }
+    def reached_target = { idx, count ->
+        int before = beforeCounts[idx]
+        return before - 1 >= fileCountThreshold ? count <= before - (fileCountThreshold - 1) : count <= before
+    }
+    def pending = (0..<tablets.size()).toList()
+    long deadline = System.currentTimeMillis() + 180 * 1000
+    while (true) {
+        // Retrying covers replicas that saw fewer than fileCountThreshold visible rowsets and
+        // returned CUMULATIVE_NO_SUITABLE_VERSION without compacting.
+        trigger_cumulative_all.call(pending.collect { tablets[it] })
+        Thread.sleep(1000)
+        pending = pending.findAll { !reached_target.call(it, get_tablet_rowset_count.call(tablets[it])) }
+        if (pending.isEmpty() || System.currentTimeMillis() > deadline) {
+            break
+        }
+    }
+    assertTrue(pending.isEmpty(), "replicas did not compact as expected after setting " +
+            "time_series_compaction_file_count_threshold=${fileCountThreshold}: " +
+            pending.collect { "tablet ${tablets[it].TabletId} on backend ${tablets[it].BackendId}, " +
+                    "rowsets before ${beforeCounts[it]}" })
     qt_sql_3 """ select count() from ${tableName}"""
 
     sql """ DROP TABLE IF EXISTS ${tableName}; """

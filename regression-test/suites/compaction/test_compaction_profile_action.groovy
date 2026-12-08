@@ -64,8 +64,12 @@ suite("test_compaction_profile_action", "p0") {
         def beHttpPort = backendId_to_backendHttpPort[backend_id]
         def baseUrl = "http://${beHost}:${beHttpPort}/api/compaction/profile"
 
-        // Trigger compaction and wait for completion
-        trigger_and_wait_compaction(tableName, "cumulative")
+        // Trigger compaction and wait for completion.
+        // A replica may not have learned the visible version of the last load yet, so it only
+        // sees 4 of the 5 rowsets and returns CUMULATIVE_NO_SUITABLE_VERSION (E-2000) without
+        // running a compaction or recording a profile. Retry on E-2000 instead of ignoring it.
+        trigger_and_wait_compaction(tableName, "cumulative", 300, [] as String[], [],
+                ["e-2000"] as String[])
 
         // Step 3: Basic query - GET /api/compaction/profile - verify JSON response format
         def (code, out, err) = curl("GET", baseUrl)
