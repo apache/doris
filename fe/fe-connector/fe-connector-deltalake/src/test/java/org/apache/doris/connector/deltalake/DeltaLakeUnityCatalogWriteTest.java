@@ -245,8 +245,7 @@ class DeltaLakeUnityCatalogWriteTest {
         String name = String.format("%020d.12345678-1234-1234-1234-123456789abc.json", version);
         Path directory = warehouse.resolve("table/_delta_log/_staged_commits");
         long timestamp = attempted.path("timestamp").asLong();
-        var info = Map.of("commitInfo", Map.of("inCommitTimestamp", timestamp, "timestamp", timestamp,
-                "txnId", "rival-" + version));
+        var info = Map.of("commitInfo", Map.of("inCommitTimestamp", timestamp, "timestamp", timestamp));
         var add = Map.of("add", Map.of("path", "other.parquet", "partitionValues", rivalPartition, "size", Files.exists(warehouse.resolve("table/other.parquet"))
                         ? Files.size(warehouse.resolve("table/other.parquet")) : 1L,
                 "modificationTime", timestamp, "dataChange", true, "stats", "{\"numRecords\":1}"));

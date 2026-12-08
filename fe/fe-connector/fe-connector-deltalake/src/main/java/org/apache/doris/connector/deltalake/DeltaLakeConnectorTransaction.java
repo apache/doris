@@ -327,8 +327,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 }
                 if (attempts.unknown != null) {
                     finish(State.STATE_UNKNOWN);
-                    throw unknownOutcome(new RuntimeException(
-                            "Cannot determine Delta commit ownership", attempts.unknown));
+                    var evidence = new RuntimeException("Cannot determine Delta commit ownership", attempts.unknown);
+                    if (problem != attempts.unknown) {
+                        evidence.addSuppressed(problem);
+                    }
+                    throw unknownOutcome(evidence);
                 }
                 if (problem instanceof Error error) {
                     throw error;
@@ -566,11 +569,12 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     var result = receipt.verify(engine, version, txnId, DeltaKernelCompat.effectiveTableId(metadata));
                     if (result.verdict() == DeltaLakeCommitReceipt.Verdict.OWN) {
                         confirmedWinner = version;
-                        throw new DeltaLakeCommitReceipt.Stop(result);
+                        throw new DeltaLakeCommitReceipt.Stop(e, result);
                     }
                     if (result.verdict() == DeltaLakeCommitReceipt.Verdict.UNKNOWN) {
-                        unknown = result.failure();
-                        throw new DeltaLakeCommitReceipt.Stop(result);
+                        var stop = new DeltaLakeCommitReceipt.Stop(e, result);
+                        unknown = stop;
+                        throw stop;
                     }
                     if (newlyUncertain) {
                         uncertainVersions.remove(version);

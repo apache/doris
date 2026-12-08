@@ -76,8 +76,11 @@ final class DeltaLakeCommitReceipt {
 
     /** Checked and explicitly non-retryable: Kernel must stop without manufacturing a success result/CRC. */
     static final class Stop extends CommitFailedException {
-        Stop(Result result) {
-            super(false, false, "Delta commit requires connector outcome recovery", result.failure());
+        Stop(CommitFailedException original, Result result) {
+            super(false, false, "Delta commit requires connector outcome recovery", original);
+            if (result.failure() != null && result.failure() != original) {
+                addSuppressed(result.failure());
+            }
         }
     }
 
@@ -95,7 +98,7 @@ final class DeltaLakeCommitReceipt {
     }
 
     Result verify(Engine engine, long version, String txnId, String expectedTableId) {
-        if (txnId == null || txnId.isBlank() || expectedTableId == null) {
+        if (txnId == null || txnId.isBlank() || expectedTableId == null || expectedTableId.isBlank()) {
             return Result.unknown("Missing expected Delta transaction or table identity");
         }
         try {
@@ -155,12 +158,22 @@ final class DeltaLakeCommitReceipt {
                 }
             }
             if (malformed || !nonempty || probe.create() && metadataRows != 1
-                    || commitInfos != 1 || loggedTxnId == null || loggedTxnId.isBlank()
-                    || metadataRows > 1 || metadataRows == 1 && !located.tableId().equals(metadataId)) {
+                    || commitInfos > 1 || metadataRows > 1
+                    || metadataRows == 1 && !located.tableId().equals(metadataId)) {
                 return Result.unknown("Missing or contradictory Delta commit identity");
             }
             if (!probe.create() && !expectedTableId.equals(located.tableId())) {
                 return Result.unknown("Delta table identity changed while determining commit ownership");
+            }
+            if (loggedTxnId == null || loggedTxnId.isBlank()) {
+                // Kernel 4.4.1 and our committers always write an ID. External writers may omit it.
+                // Never claim OWN without it; keep operation overlap conservative under this narrow projection.
+                boolean metadataAlter = !probe.create() && probe.addPath() == null && probe.removePath() == null;
+                if (outputMatched || removeMatched || probe.create() && expectedTableId.equals(metadataId)
+                        || metadataAlter && metadataRows == 1) {
+                    return Result.unknown("Delta commit without transaction identity may match our operation");
+                }
+                return new Result(Verdict.OTHER, null);
             }
             if (txnId.equals(loggedTxnId)) {
                 if (!expectedTableId.equals(located.tableId()) || probe.create() && !expectedTableId.equals(metadataId)
@@ -185,6 +198,7 @@ final class DeltaLakeCommitReceipt {
         long confirmedWinner = -1;
         Exception unknown;
         boolean other;
+        CommitFailedException otherFailure;
 
         Guard(Source source, boolean create) {
             receipt = new DeltaLakeCommitReceipt(source, Probe.metadata(create));
@@ -226,13 +240,15 @@ final class DeltaLakeCommitReceipt {
                         DeltaKernelCompat.effectiveTableId(metadata));
                 if (result.verdict() == Verdict.OWN) {
                     confirmedWinner = metadata.getVersion();
-                    throw new Stop(result);
+                    throw new Stop(failure, result);
                 }
                 if (result.verdict() == Verdict.UNKNOWN) {
-                    unknown = result.failure();
-                    throw new Stop(result);
+                    Stop stop = new Stop(failure, result);
+                    unknown = stop;
+                    throw stop;
                 }
-                other = true;
+                other = failure.isConflict();
+                otherFailure = failure;
                 throw failure;
             }
         }

@@ -134,6 +134,48 @@ class DeltaLakeSelfCommitConflictTest extends DeltaLakeWriteTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"no-info", "missing-id", "blank-id"})
+    void appendRetriesARealExternalCommitWithoutTransactionIdentity(String identity) throws Exception {
+        Snapshot base = seed();
+        AtomicInteger attempts = new AtomicInteger();
+        Snapshot intercepted = withCommitter(base, (engine, actions, metadata) -> {
+            if (attempts.incrementAndGet() == 1) {
+                try (var rival = txn(base, "c-e")) {
+                    report(rival, "c-e", 1);
+                    rival.commit();
+                    var lines = new java.util.ArrayList<String>();
+                    for (String line : Files.readAllLines(version(2))) {
+                        var row = JSON.readTree(line);
+                        if (row.has("commitInfo")) {
+                            if ("no-info".equals(identity)) {
+                                continue;
+                            }
+                            var info = (com.fasterxml.jackson.databind.node.ObjectNode) row.get("commitInfo");
+                            if ("missing-id".equals(identity)) {
+                                info.remove("txnId");
+                            } else {
+                                info.put("txnId", "  ");
+                            }
+                        }
+                        lines.add(JSON.writeValueAsString(row));
+                    }
+                    Files.write(version(2), lines);
+                } catch (Exception failure) {
+                    throw new RuntimeException(failure);
+                }
+            }
+            return base.getCommitter().commit(engine, actions, metadata);
+        });
+        try (var tx = txn(intercepted, QUERY)) {
+            report(tx, QUERY, 1);
+            tx.commit();
+            Assertions.assertEquals(2, attempts.get());
+            Assertions.assertEquals(3, latest().getVersion());
+            Assertions.assertEquals(3, coldRows());
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void recoveredAppendHasOneHistoryAndCdfEntryEvenForSelfReads(boolean selfRead) throws Exception {
         table = warehouse.resolve("db/t");

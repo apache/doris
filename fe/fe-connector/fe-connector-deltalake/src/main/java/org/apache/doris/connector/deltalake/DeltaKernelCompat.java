@@ -286,21 +286,30 @@ final class DeltaKernelCompat {
                     return;
                 }
                 if (guard.unknown != null) {
-                    throw ddlUnknown(tablePath, guard.unknown);
+                    throw ddlUnknown(tablePath, guard.unknown, problem);
                 }
-                if (problem instanceof Error error) {
-                    throw error;
-                }
-                if (problem instanceof CommitStateUnknownException) {
-                    throw ddlUnknown(tablePath, problem);
-                }
-                if (!guard.other && !(problem instanceof ConcurrentWriteException)
-                        && !(problem instanceof MaxCommitRetryLimitReachedException limit && versionConflict(limit))) {
-                    throw (RuntimeException) problem;
+                // Once the delegate failure is known, reporting must not change its classification.
+                if (guard.otherFailure != null) {
+                    if (!guard.other) {
+                        throw ddlFailure("Delta ALTER TABLE failed for " + tablePath, guard.otherFailure, problem);
+                    }
+                } else {
+                    if (problem instanceof Error error) {
+                        throw error;
+                    }
+                    if (problem instanceof CommitStateUnknownException) {
+                        throw ddlUnknown(tablePath, problem, problem);
+                    }
+                    if (!(problem instanceof ConcurrentWriteException)
+                            && !(problem instanceof MaxCommitRetryLimitReachedException limit
+                                    && versionConflict(limit))) {
+                        throw (RuntimeException) problem;
+                    }
                 }
                 if (retries == MAX_ALTER_RETRIES) {
-                    throw new DorisConnectorException("Concurrent Delta ALTER TABLE failed after "
-                            + retries + " retries for " + tablePath, problem);
+                    throw ddlFailure("Concurrent Delta ALTER TABLE failed after " + retries
+                            + " retries for " + tablePath,
+                            guard.otherFailure == null ? problem : guard.otherFailure, problem);
                 }
                 // The next attempt must re-run the caller's validation and changes on the winning metadata.
             }
@@ -408,12 +417,19 @@ final class DeltaKernelCompat {
                 return;
             }
             if (guard.unknown != null) {
-                throw ddlUnknown(transaction.getDataPath().toString(), guard.unknown);
+                throw ddlUnknown(transaction.getDataPath().toString(), guard.unknown, problem);
             }
-            if (guard.other) {
+            if (guard.otherFailure != null) {
+                if (!guard.other) {
+                    throw ddlFailure("Delta CREATE TABLE failed for " + transaction.getDataPath(),
+                            guard.otherFailure, problem);
+                }
                 TableAlreadyExistsException exists =
                         new TableAlreadyExistsException(transaction.getDataPath().toString());
-                exists.initCause(problem);
+                exists.initCause(guard.otherFailure);
+                if (problem != guard.otherFailure) {
+                    exists.addSuppressed(problem);
+                }
                 throw exists;
             }
             if (problem instanceof Error error) {
@@ -423,9 +439,22 @@ final class DeltaKernelCompat {
         }
     }
 
-    private static DorisConnectorException ddlUnknown(String path, Throwable cause) {
+    private static DorisConnectorException ddlUnknown(String path, Throwable cause, Throwable observed) {
         String message = "Delta DDL commit state is unknown for " + path + "; verify $history before retrying";
-        return new DorisConnectorException(message, new java.sql.SQLException(message, "08007", cause));
+        var evidence = new java.sql.SQLException(message, "08007", cause);
+        if (observed != cause) {
+            evidence.addSuppressed(observed);
+        }
+        return new DorisConnectorException(message, evidence);
+    }
+
+    private static DorisConnectorException ddlFailure(String message, Throwable original, Throwable observed) {
+        // Attach the wrapper to a fresh root, never back onto its own cause (which would create a cycle).
+        var evidence = new DorisConnectorException(message, original);
+        if (observed != original) {
+            evidence.addSuppressed(observed);
+        }
+        return evidence;
     }
 
     private static void recoveredDdl(Engine engine, TransactionImpl transaction, long version, boolean published) {
