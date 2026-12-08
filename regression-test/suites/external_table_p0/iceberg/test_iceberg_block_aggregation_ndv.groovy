@@ -83,7 +83,9 @@ suite("test_iceberg_block_aggregation_ndv", "p0,external,iceberg,external_docker
     def three = "SELECT k1,k2,k3,COUNT(*) FROM inputs GROUP BY k1,k2,k3 ORDER BY k1,k2,k3"
     def four = "SELECT k1,k2,k3,k4,COUNT(*) FROM inputs GROUP BY k1,k2,k3,k4 ORDER BY k1,k2,k3,k4"
     def many = "SELECT spread,COUNT(*) FROM inputs GROUP BY spread ORDER BY spread"
-    def mixed = "SELECT k1,COUNT(*),SUM(CAST(k1 AS DECIMAL(10,2))) FROM inputs GROUP BY k1 ORDER BY k1"
+    def mixed = "SELECT k1,COUNT(*),SUM(CAST(k1 AS DECIMAL(10,2))),AVG(CAST(k1 AS DECIMAL(10,2)))" +
+            " FROM inputs GROUP BY k1 ORDER BY k1"
+    def floating = "SELECT k1,SUM(CAST(k1 AS DOUBLE)) FROM inputs GROUP BY k1 ORDER BY k1"
     sql "SET enable_local_exchange_before_streaming_agg=true, parallel_pipeline_task_num=4"
     qt_one one
     qt_two two
@@ -99,8 +101,9 @@ suite("test_iceberg_block_aggregation_ndv", "p0,external,iceberg,external_docker
             assertEquals(expected[query], sql(query))
         }
         verifyRoute(many, false)
-        verifyRoute(mixed, false)
+        verifyRoute(mixed, true)
         assertEquals(mixedExpected, sql(mixed))
+        verifyRoute(floating, false)
         sql "SET enable_local_exchange_before_streaming_agg=true"
         verifyRoute(three, false)
         assertEquals(expected[three], sql(three))

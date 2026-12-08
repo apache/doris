@@ -27,6 +27,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.SqlUtils;
@@ -293,6 +294,8 @@ public abstract class BaseAnalysisTask {
 
     protected TableSample tableSample = null;
 
+    private boolean trackBlockAggregationStats;
+
     protected AnalysisJob job;
 
     @VisibleForTesting
@@ -311,9 +314,17 @@ public abstract class BaseAnalysisTask {
         db = dbObjects.db;
         tbl = dbObjects.table;
         tableSample = getTableSample();
+        trackBlockAggregationStats = false;
         if (info.analysisType != null && (info.analysisType.equals(AnalysisType.FUNDAMENTALS)
                 || info.analysisType.equals(AnalysisType.HISTOGRAM))) {
-            col = tbl.getColumn(info.colName);
+            if (tableSample == null && tbl instanceof PluginDrivenMvccExternalTable) {
+                Pair<Column, Boolean> target = ((PluginDrivenMvccExternalTable) tbl)
+                        .getBlockAggregationAnalysisColumn(info.colName);
+                col = target.first;
+                trackBlockAggregationStats = target.second;
+            } else {
+                col = tbl.getColumn(info.colName);
+            }
             if (col == null) {
                 throw new RuntimeException(String.format("Column with name %s not exists in table %s",
                         info.colName, tbl.getName()));
@@ -682,8 +693,7 @@ public abstract class BaseAnalysisTask {
         String queryId = "";
         try (AutoCloseConnectContext a  = StatisticsUtil.buildConnectContext(false)) {
             a.connectContext.getState().setPlanWithUnKnownColumnStats(true);
-            boolean pinAnalysis = tbl instanceof PluginDrivenMvccExternalTable && tableSample == null;
-            if (pinAnalysis) {
+            if (trackBlockAggregationStats) {
                 // The connector scan reads its pin from the connection; plan on that same parsed context.
                 StatementBase parsed = new NereidsParser().parseSQL(sql, a.connectContext.getSessionVariable()).get(0);
                 parsed.setOrigStmt(new OriginStatement(sql, 0));
@@ -694,7 +704,7 @@ public abstract class BaseAnalysisTask {
             }
             ResultRow result = stmtExecutor.executeInternalQuery().get(0);
             // Use the completed ANALYZE query's own pin. Another writer can advance latest before publication.
-            String snapshot = pinAnalysis
+            String snapshot = trackBlockAggregationStats
                     ? ((PluginDrivenMvccExternalTable) tbl).getPinnedStatisticsVersion().orElse(null) : null;
             ColStatsData colStatsData = new ColStatsData(result, snapshot);
             if (!colStatsData.isValid()) {

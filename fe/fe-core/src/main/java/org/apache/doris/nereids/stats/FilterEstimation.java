@@ -83,19 +83,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
     public static final double DEFAULT_LIKE_COMPARISON_SELECTIVITY = 0.2;
     public static final double DEFAULT_ISNULL_SELECTIVITY = 0.005;
 
-    private final double minimumRangeSelectivity;
-
     public FilterEstimation() {
-        this(RANGE_SELECTIVITY_THRESHOLD);
-    }
-
-    private FilterEstimation(double minimumRangeSelectivity) {
-        this.minimumRangeSelectivity = minimumRangeSelectivity;
-    }
-
-    /** Estimate the filtered input for a partial aggregation without the optimizer's positive range floor. */
-    public static Statistics estimateForPartialAggregation(Expression predicate, Statistics inputStats) {
-        return new FilterEstimation(0).estimate(predicate, inputStats);
     }
 
     /**
@@ -485,7 +473,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         selectivity = Math.max(selectivity, 0.0);
 
         if (selectivity > 0.0) {
-            selectivity = Math.max(selectivity, minimumRangeSelectivity);
+            selectivity = Math.max(selectivity, RANGE_SELECTIVITY_THRESHOLD);
         }
 
         selectivity = getNotNullSelectivity(leftStats.numNulls,

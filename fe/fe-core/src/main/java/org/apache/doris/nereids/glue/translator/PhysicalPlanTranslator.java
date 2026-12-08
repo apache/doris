@@ -83,7 +83,6 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.implementation.LogicalWindowToPhysicalWindow.WindowFrameGroup;
 import org.apache.doris.nereids.rules.rewrite.MergeLimits;
 import org.apache.doris.nereids.stats.FilterEstimation;
-import org.apache.doris.nereids.stats.StatsCalculator;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -1333,7 +1332,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (aggregate.getStats() != null) {
             aggregationNode.setCardinality((long) aggregate.getStats().getRowCount());
             Statistics input = aggregate.child().getStats();
-            if (input != null && !aggregate.getGroupByExpressions().isEmpty()) {
+            if (input != null && !aggregate.getGroupByExpressions().isEmpty()
+                    && aggregationNode.getChild(0) instanceof FileQueryScanNode
+                    && ((FileQueryScanNode) aggregationNode.getChild(0)).getTableIf()
+                            instanceof PluginDrivenExternalTable) {
                 Plan inputPlan = aggregate.child();
                 double groups = partialAggGroupNdv(input, aggregate.getGroupByExpressions());
                 context.setBlockAggregationInputRows(aggregationNode.getId(), groups, groupByExpressions,
@@ -1371,15 +1373,20 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     // still be large after a highly selective filter.
     @VisibleForTesting
     static double partialAggInputRows(Plan input, List<Expression> groupingKeys) {
-        if (input.getStats() == null) {
+        Statistics inputStats = input.getStats();
+        if (inputStats == null) {
             return -1;
         }
-        List<Plan> filterInputPath = new ArrayList<>();
+
         Plan node = input;
+        PhysicalFilter<?> filter = null;
         while (node instanceof PhysicalProject || node instanceof PhysicalFilter) {
-            // Projects above the last filter preserve rows and need no column estimates.
-            if (node instanceof PhysicalFilter || !filterInputPath.isEmpty()) {
-                filterInputPath.add(node);
+            if (node instanceof PhysicalFilter) {
+                PhysicalFilter<?> current = (PhysicalFilter<?>) node;
+                if (filter != null || current.getConjuncts().size() != 1) {
+                    return -1;
+                }
+                filter = current;
             }
             node = node.child(0);
         }
@@ -1387,46 +1394,40 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 || node.getStats() == null) {
             return -1;
         }
-        // The table-wide row count can outlive a snapshot change, including after a new ANALYZE.
         ExternalTable table = ((PhysicalFileScan) node).getTable();
         if (!(table instanceof PluginDrivenExternalTable)) {
             return -1;
         }
         Optional<ConnectorMvccSnapshot> pin = ((PluginDrivenExternalTable) table).getBlockAggregationSnapshot();
+        Statistics scanStats = node.getStats();
         if (!pin.isPresent() || pin.get().getRowCount() < 0
-                || pin.get().getRowCount() != node.getStats().getRowCount()) {
+                || pin.get().getRowCount() != scanStats.getRowCount()) {
             return -1;
         }
         String version = pin.get().getStatisticsVersion().orElse(null);
         if (version == null || groupingKeys.stream().anyMatch(
-                key -> !analyzedOnSnapshot(input.getStats().findColumnStatistics(key), version))) {
+                key -> !analyzedOnSnapshot(inputStats.findColumnStatistics(key), version))) {
             return -1;
         }
-        if (filterInputPath.isEmpty()) {
-            return input.getStats().getRowCount();
+        if (filter == null) {
+            return inputStats.getRowCount();
         }
-        Statistics stats = new Statistics(node.getStats());
-        // Only the analyzed population has column statistics. An empty range must not retry
-        // against the unmeasured delta with a default selectivity.
-        stats.setDeltaRowCount(0);
-        for (Plan step : Lists.reverse(filterInputPath)) {
-            if (step instanceof PhysicalProject) {
-                stats = new StatsCalculator(null).computeProject((PhysicalProject<?>) step, stats);
-                continue;
-            }
-            PhysicalFilter<?> filter = (PhysicalFilter<?>) step;
-            if (filter.child().getStats() == null) {
-                return -1;
-            }
-            for (Expression predicate : filter.getConjuncts()) {
-                if (!hasStatsBasedFilterEstimate(predicate, stats, version)) {
-                    return -1;
-                }
-            }
-            // A cardinality floor for plan costing is not evidence of enough rows for block distribution.
-            stats = FilterEstimation.estimateForPartialAggregation(filter.getPredicate(), stats);
+
+        Expression predicate = filter.getPredicate();
+        // A projection may preserve the scan column, but a projected expression has no scan statistics.
+        if (!hasStatsBasedFilterEstimate(predicate, scanStats, version)) {
+            return -1;
         }
-        return Math.min(input.getStats().getRowCount(), stats.getRowCount());
+        Statistics analyzed = new Statistics(scanStats);
+        analyzed.setDeltaRowCount(0);
+        double filteredRows = new FilterEstimation().estimate(predicate, analyzed).getRowCount();
+        // The range estimator applies a positive costing floor before removing nulls. A result
+        // at or below that floor cannot establish enough input for block distribution.
+        if (!(predicate instanceof EqualPredicate)
+                && filteredRows <= scanStats.getRowCount() * FilterEstimation.RANGE_SELECTIVITY_THRESHOLD) {
+            return -1;
+        }
+        return Math.min(inputStats.getRowCount(), filteredRows);
     }
 
     private static boolean analyzedOnSnapshot(ColumnStatistic column, String version) {

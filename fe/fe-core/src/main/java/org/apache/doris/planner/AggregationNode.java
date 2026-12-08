@@ -30,7 +30,6 @@ import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.common.Pair;
-import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
@@ -541,12 +540,8 @@ public class AggregationNode extends PlanNode {
         }
 
         List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
-        if (aggregates.isEmpty() || !aggregates.stream().allMatch(AggregationNode::isBlockDistributionAggregate)
-                || !(scan.getTableIf() instanceof PluginDrivenExternalTable)
-                || !((PluginDrivenExternalTable) scan.getTableIf()).getBlockAggregationSnapshot().isPresent()) {
-            return false;
-        }
-        return true;
+        return !aggregates.isEmpty()
+                && aggregates.stream().allMatch(AggregationNode::isBlockDistributionAggregate);
     }
 
     private boolean hasEnoughPartialInput(PlanTranslatorContext context) {

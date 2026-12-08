@@ -53,7 +53,6 @@ import org.mockito.Mockito;
 
 import java.util.BitSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -93,7 +92,9 @@ class PhysicalPlanTranslatorPartialAggTest {
         SlotReference shipDate = sourceSlot("l_shipdate", DateV2Type.INSTANCE);
         Statistics stats = scanStats(shipDate, new DateV2Literal("1998-09-01"), new DateV2Literal("1998-09-11"), 11);
         PhysicalFilter<?> filter = filter(new LessThanEqual(shipDate, new DateV2Literal("1998-09-09")), stats);
-        Assertions.assertEquals(8_000_000, rows(filter), 0.01);
+        PhysicalProject<?> project = new PhysicalProject<>(List.of(shipDate, GROUP), null, filter);
+        project.setStatistics(new StatsCalculator(null).computeProject(project, filter.getStats()));
+        Assertions.assertEquals(8_000_000, rows(project), 0.01);
     }
 
     @Test
@@ -105,7 +106,7 @@ class PhysicalPlanTranslatorPartialAggTest {
     }
 
     @Test
-    void testLargeScanNarrowRangeDoesNotUseCostingFloor() {
+    void testRangeAtCostingFloorFallsBack() {
         int rows = 1_400_000_000;
         SlotReference id = sourceSlot("id", IntegerType.INSTANCE);
         ColumnStatistic column = new ColumnStatisticBuilder(rows).setNdv(rows)
@@ -113,32 +114,30 @@ class PhysicalPlanTranslatorPartialAggTest {
         Statistics stats = new StatisticsBuilder().setRowCount(rows).putColumnStatistics(id, column).build();
         PhysicalFilter<?> narrow = filter(new LessThanEqual(id, new IntegerLiteral(4096)), stats);
         Assertions.assertEquals(2_240_000, narrow.getStats().getRowCount(), 0.01);
-        Assertions.assertEquals(4096, rows(narrow), 0.01);
+        Assertions.assertEquals(-1, rows(narrow));
         Assertions.assertEquals(2_240_000, narrow.getStats().getRowCount(), 0.01);
 
-        for (int cutoff : List.of(2_097_151, 2_097_152)) {
-            PhysicalFilter<?> boundary = filter(new LessThanEqual(id, new IntegerLiteral(cutoff)), stats);
-            Assertions.assertEquals(cutoff, rows(boundary), 0.01);
-        }
+        PhysicalFilter<?> atFloor = filter(new LessThanEqual(id, new IntegerLiteral(2_240_000)), stats);
+        Assertions.assertEquals(-1, rows(atFloor));
+        PhysicalFilter<?> aboveFloor = filter(new LessThanEqual(id, new IntegerLiteral(2_240_001)), stats);
+        Assertions.assertEquals(2_240_001, rows(aboveFloor), 0.01);
     }
 
     @Test
-    void testCompoundRangesUseHotValuesAndNullsAcrossProject() {
-        int rows = 1_400_000_000;
+    void testCompoundFiltersAndIntermediateProjectsFallBack() {
         SlotReference id = sourceSlot("id", IntegerType.INSTANCE);
-        ColumnStatistic column = new ColumnStatisticBuilder(rows).setNdv(rows / 2)
-                .setMinValue(0).setMaxValue(rows).setNumNulls(rows / 4)
-                .setHotValues(Map.of(new IntegerLiteral(rows), 0.5f)).build(VERSION);
-        Statistics stats = new StatisticsBuilder().setRowCount(rows).putColumnStatistics(id, column).build();
-        PhysicalFilter<?> lower = filter(new LessThanEqual(id, new IntegerLiteral(4096)), stats);
-        // Half the rows have the out-of-range hot value and a quarter of the rows are null.
-        Assertions.assertEquals(1536, rows(lower), 0.01);
+        Statistics stats = scanStats(id, new IntegerLiteral(0), new IntegerLiteral(10), 11);
+        PhysicalFileScan scan = scan(stats, SCAN_ROWS);
+        PhysicalFilter<?> compound = filter(Set.of(new GreaterThan(id, new IntegerLiteral(1)),
+                new LessThanEqual(id, new IntegerLiteral(9))), scan);
+        Assertions.assertEquals(-1, rows(compound));
+
         Alias renamed = new Alias(id, "inner_id");
-        PhysicalProject<?> project = new PhysicalProject<>(List.of(renamed, GROUP), null, lower);
-        project.setStatistics(new StatsCalculator(null).computeProject(project, lower.getStats()));
-        PhysicalFilter<?> upper = filter(Set.of(new GreaterThan(renamed.toSlot(), new IntegerLiteral(2048)),
-                new LessThanEqual(renamed.toSlot(), new IntegerLiteral(3072))), project);
-        Assertions.assertEquals(384, rows(upper), 0.01);
+        PhysicalProject<?> project = new PhysicalProject<>(List.of(renamed, GROUP), null, scan);
+        project.setStatistics(new StatsCalculator(null).computeProject(project, stats));
+        PhysicalFilter<?> overProject = filter(
+                Set.of(new LessThanEqual(renamed.toSlot(), new IntegerLiteral(9))), project);
+        Assertions.assertEquals(-1, rows(overProject));
     }
 
     @Test
