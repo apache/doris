@@ -125,6 +125,17 @@ class JdbcTimestampProjectionTest {
         tvfQuery.setAccessible(true);
         Assertions.assertEquals("SELECT " + columns.get(0)
                 + " FROM (SELECT event_time FROM event_stream\n) doris_jdbc_source", tvfQuery.invoke(node));
+        Field limitField = org.apache.doris.planner.PlanNode.class.getDeclaredField("limit");
+        limitField.setAccessible(true);
+        limitField.setLong(node, -1);
+        setField(node, "tableName", "`event_stream`");
+        String filter = "`event_time` >= fromUnixTimestamp64Micro(toInt64(1), 'UTC')";
+        setField(node, "filters", Collections.singletonList(filter));
+        Method jdbcQuery = JdbcScanNode.class.getDeclaredMethod("getJdbcQueryStr");
+        jdbcQuery.setAccessible(true);
+        Assertions.assertEquals("SELECT " + columns.get(0)
+                + " FROM (SELECT * FROM `event_stream` WHERE (" + filter + ")) doris_jdbc_source",
+                jdbcQuery.invoke(node));
     }
 
     @Test

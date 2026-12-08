@@ -95,6 +95,24 @@ suite("test_clickhouse_jdbc_catalog", "p0,external,clickhouse,external_docker,ex
 
         order_qt_dt_with_tz """ select * from dt_with_tz order by id; """
 
+        // DateTime and DateTime64 bounds must reach ClickHouse without replacing the source column
+        // with the microsecond projection. The fixture has one row exactly at the lower boundary.
+        def timestampRange = """select id, dt1 from dt_with_tz
+            where dt1 >= '2022-01-02 00:00:00' and dt1 < '2022-01-02 00:01:00' order by id"""
+        explain {
+            sql(timestampRange)
+            contains "\"dt1\" >= fromUnixTimestamp64Micro(toInt64(1641052800000000), 'UTC')"
+            contains "\"dt1\" < fromUnixTimestamp64Micro(toInt64(1641052860000000), 'UTC')"
+        }
+        qt_timestamp_range timestampRange
+        qt_timestamp_microsecond_range """select id, dt2 from dt_with_tz
+            where dt2 >= '2022-01-02 00:00:00.000000'
+                and dt2 < '2022-01-02 00:00:00.000001' order by id"""
+        qt_timestamp_upper_excluded """select id from dt_with_tz
+            where dt2 >= '2022-01-01 23:59:59.999999'
+                and dt2 < '2022-01-02 00:00:00.000000' order by id"""
+
+
         sql """ drop catalog if exists ${catalog_name} """
 
 

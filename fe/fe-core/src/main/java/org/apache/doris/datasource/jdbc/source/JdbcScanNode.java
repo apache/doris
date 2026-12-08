@@ -59,6 +59,7 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.TimeZone;
 import java.util.stream.Collectors;
 
 public class JdbcScanNode extends ExternalScanNode {
@@ -420,12 +421,22 @@ public class JdbcScanNode extends ExternalScanNode {
         }
 
         sql.append(Joiner.on(", ").join(columns));
-        sql.append(" FROM ").append(tableName);
+        // Filter source columns before introducing same-name timestamp projections.
+        boolean filterBeforeProjection = jdbcType == TOdbcTableType.CLICKHOUSE && projectsTimestamps;
+        if (filterBeforeProjection) {
+            sql.append(" FROM (SELECT * FROM ").append(tableName);
+        } else {
+            sql.append(" FROM ").append(tableName);
+        }
 
         if (!filters.isEmpty()) {
             sql.append(" WHERE (");
             sql.append(Joiner.on(") AND (").join(filters));
             sql.append(")");
+        }
+
+        if (filterBeforeProjection) {
+            sql.append(") doris_jdbc_source");
         }
 
         // Other DataBase use limit do top n
@@ -528,6 +539,9 @@ public class JdbcScanNode extends ExternalScanNode {
                 && expr.contains((Expr child) -> child.getType().isTimeStampTz())) {
             return false;
         }
+        if (tableType == TOdbcTableType.CLICKHOUSE && isClickHouseTimestampRange(expr)) {
+            return true;
+        }
         // JDBC dialects do not share Doris' zoned literal syntax or session timezone.
         // Keep instant comparisons local until each dialect has a lossless literal serializer.
         List<DateLiteral> dates = Lists.newArrayList();
@@ -581,6 +595,39 @@ public class JdbcScanNode extends ExternalScanNode {
         }
     }
 
+    private static boolean isClickHouseTimestampRange(Expr expr) {
+        if (!(expr instanceof BinaryPredicate)) {
+            return false;
+        }
+        BinaryPredicate predicate = (BinaryPredicate) expr;
+        Expr column = predicate.getChild(0);
+        Expr literal = predicate.getChild(1);
+        BinaryPredicate.Operator op = predicate.getOp();
+        boolean forward = op == BinaryPredicate.Operator.GE || op == BinaryPredicate.Operator.LT;
+        if (column instanceof DateLiteral) {
+            column = predicate.getChild(1);
+            literal = predicate.getChild(0);
+            forward = op == BinaryPredicate.Operator.LE || op == BinaryPredicate.Operator.GT;
+        }
+        if (!forward || !(column instanceof SlotRef) || !column.getType().isTimeStampTz()
+                || !(literal instanceof DateLiteral) || !literal.getType().isTimeStampTz()) {
+            return false;
+        }
+        // These half-open bounds remain equivalent when DateTime64(7..9) is truncated
+        // to Doris' microsecond precision. Keep other comparisons local.
+        long micros = ((DateLiteral) literal).getUnixTimestampWithMicroseconds(TimeZone.getTimeZone("UTC"));
+        return micros > 0 && micros <= 4294967295000000L;
+    }
+
+    private static String clickHouseTimestampOperand(Expr expr, TableIf tbl) {
+        if (expr instanceof DateLiteral) {
+            // TimestampTzLiteral.toLegacyLiteral stores UTC fields, independent of the session zone.
+            long micros = ((DateLiteral) expr).getUnixTimestampWithMicroseconds(TimeZone.getTimeZone("UTC"));
+            return "fromUnixTimestamp64Micro(toInt64(" + micros + "), 'UTC')";
+        }
+        return expr.toExternalSql(TableType.JDBC_EXTERNAL_TABLE, tbl);
+    }
+
     private static boolean containsFunctionCallExpr(Expr expr) {
         List<FunctionCallExpr> fnExprList = Lists.newArrayList();
         expr.collect(FunctionCallExpr.class, fnExprList);
@@ -605,6 +652,12 @@ public class JdbcScanNode extends ExternalScanNode {
                 String opString = compoundPredicate.getOp().toString();
                 return "(" + leftString + " " + opString + " " + rightString + ")";
             }
+        }
+
+        if (tableType == TOdbcTableType.CLICKHOUSE && isClickHouseTimestampRange(expr)) {
+            return clickHouseTimestampOperand(expr.getChild(0), tbl)
+                    + " " + ((BinaryPredicate) expr).getOp().toString() + " "
+                    + clickHouseTimestampOperand(expr.getChild(1), tbl);
         }
 
         if (expr.contains(DateLiteral.class) && expr instanceof BinaryPredicate) {
