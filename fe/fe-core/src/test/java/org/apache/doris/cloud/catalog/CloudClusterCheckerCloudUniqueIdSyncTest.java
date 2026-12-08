@@ -71,12 +71,29 @@ public class CloudClusterCheckerCloudUniqueIdSyncTest {
             envStatic.when(Env::getCurrentEnv).thenReturn(mockEnv);
 
             checker.updateIfComputeNodeEndpointChanged(clusterPb, rotatedNode, be);
+            Assertions.assertNotSame(tags, be.getTagMap());
             Assertions.assertEquals("1:inst1:be-B", be.getCloudUniqueId());
             Mockito.verify(mockEditLog, Mockito.times(1)).logModifyBackend(be);
 
             // Second tick with unchanged ID does not emit redundant edit logs.
             checker.updateIfComputeNodeEndpointChanged(clusterPb, rotatedNode, be);
             Mockito.verify(mockEditLog, Mockito.times(1)).logModifyBackend(be);
+
+            // Endpoint-only changes must also use copy-on-write without mutating the previously published map.
+            Map<String, String> tagsAfterRotation = be.getTagMap();
+            Cloud.ClusterPB updatedEndpointsCluster = Cloud.ClusterPB.newBuilder()
+                    .setClusterId("cg_1")
+                    .setClusterName("cg_name")
+                    .setPublicEndpoint("pub-2")
+                    .setPrivateEndpoint("priv-2")
+                    .build();
+            checker.updateIfComputeNodeEndpointChanged(updatedEndpointsCluster, rotatedNode, be);
+            Assertions.assertNotSame(tagsAfterRotation, be.getTagMap());
+            Assertions.assertEquals("pub-1", tagsAfterRotation.get(Tag.PUBLIC_ENDPOINT));
+            Assertions.assertEquals("priv-1", tagsAfterRotation.get(Tag.PRIVATE_ENDPOINT));
+            Assertions.assertEquals("pub-2", be.getTagMap().get(Tag.PUBLIC_ENDPOINT));
+            Assertions.assertEquals("priv-2", be.getTagMap().get(Tag.PRIVATE_ENDPOINT));
+            Mockito.verify(mockEditLog, Mockito.times(2)).logModifyBackend(be);
         }
     }
 

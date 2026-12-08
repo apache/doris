@@ -73,7 +73,8 @@ public:
     }
 
     std::string modify_nodes(const std::string& instance_id, const std::vector<NodeInfo>& to_add,
-                             const std::vector<NodeInfo>& to_del) override {
+                             const std::vector<NodeInfo>& to_del,
+                             MetaServiceCode* code = nullptr) override {
         return "";
     }
 };

@@ -30,8 +30,10 @@ std::string get_cloud_unique_id();
 void set_cloud_unique_id(const std::string& new_id, bool from_rotate = false);
 bool is_cloud_unique_id_rotated();
 // Atomically persist and publish a cloud_unique_id pushed by FE heartbeat unless a local
-// rotation has already occurred or runtime already matches. On persistence failure runtime
-// state is left unchanged so subsequent heartbeats retry.
+// rotation is still awaiting FE convergence or runtime already matches. Once FE heartbeat
+// delivers the active runtime ID, the local-rotation fence clears so later authoritative
+// rotations propagate normally. On persistence failure runtime state is left unchanged so
+// subsequent heartbeats retry.
 Status update_cloud_unique_id_from_heartbeat(const std::string& new_id, bool* updated = nullptr);
 // Atomically read effective config (be.conf overlaid by be_custom.conf) and publish a
 // locally rotated cloud_unique_id, serialized against FE heartbeat updates.

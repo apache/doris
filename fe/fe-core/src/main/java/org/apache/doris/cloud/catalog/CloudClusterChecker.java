@@ -237,42 +237,46 @@ public class CloudClusterChecker extends MasterDaemon {
 
     void updateIfComputeNodeEndpointChanged(ClusterPB remoteClusterPb, Cloud.NodeInfoPB node, Backend be) {
         // check PublicEndpoint、PrivateEndpoint、cloud_unique_id tag is changed?
-        boolean tagChanged = false;
+        Map<String, String> currentTagMap = be.getTagMap();
+        Map<String, String> updatedTagMap = null;
         String remotePublicEndpoint = node.hasPublicEndpoint() && !node.getPublicEndpoint().isEmpty()
                 ? node.getPublicEndpoint()
                 : remoteClusterPb.getPublicEndpoint();
-        String localPublicEndpoint = be.getTagMap().get(Tag.PUBLIC_ENDPOINT);
+        String localPublicEndpoint = currentTagMap.get(Tag.PUBLIC_ENDPOINT);
         if ((localPublicEndpoint == null && !Strings.isNullOrEmpty(remotePublicEndpoint))
                 || (localPublicEndpoint != null && !localPublicEndpoint.equals(remotePublicEndpoint))) {
             LOG.info("be {} has changed public_endpoint from {} to {}",
                     be, localPublicEndpoint, remotePublicEndpoint);
-            be.getTagMap().put(Tag.PUBLIC_ENDPOINT, remotePublicEndpoint);
-            tagChanged = true;
+            updatedTagMap = new HashMap<>(currentTagMap);
+            updatedTagMap.put(Tag.PUBLIC_ENDPOINT, remotePublicEndpoint);
         }
 
         String remotePrivateEndpoint = node.hasPrivateEndpoint() && !node.getPrivateEndpoint().isEmpty()
                 ? node.getPrivateEndpoint()
                 : remoteClusterPb.getPrivateEndpoint();
-        String localPrivateEndpoint = be.getTagMap().get(Tag.PRIVATE_ENDPOINT);
+        String localPrivateEndpoint = currentTagMap.get(Tag.PRIVATE_ENDPOINT);
         if (localPrivateEndpoint == null && !Strings.isNullOrEmpty(remotePrivateEndpoint)
                 || (localPrivateEndpoint != null && !localPrivateEndpoint.equals(remotePrivateEndpoint))) {
             LOG.info("be {} has changed private_endpoint from {} to {}",
                     be, localPrivateEndpoint, remotePrivateEndpoint);
-            be.getTagMap().put(Tag.PRIVATE_ENDPOINT, remotePrivateEndpoint);
-            tagChanged = true;
+            if (updatedTagMap == null) {
+                updatedTagMap = new HashMap<>(currentTagMap);
+            }
+            updatedTagMap.put(Tag.PRIVATE_ENDPOINT, remotePrivateEndpoint);
         }
         String remoteCloudUniqueId = node.getCloudUniqueId();
-        String localCloudUniqueId = be.getTagMap().get(Tag.CLOUD_UNIQUE_ID);
+        String localCloudUniqueId = currentTagMap.get(Tag.CLOUD_UNIQUE_ID);
         if (!Strings.isNullOrEmpty(remoteCloudUniqueId)
                 && !remoteCloudUniqueId.equals(localCloudUniqueId)) {
             LOG.info("be {}:{} cloud_unique_id changed in MetaService, syncing tag",
                     be.getHost(), be.getHeartbeatPort());
-            Map<String, String> updatedTagMap = new HashMap<>(be.getTagMap());
+            if (updatedTagMap == null) {
+                updatedTagMap = new HashMap<>(currentTagMap);
+            }
             updatedTagMap.put(Tag.CLOUD_UNIQUE_ID, remoteCloudUniqueId);
-            be.setTagMap(updatedTagMap);
-            tagChanged = true;
         }
-        if (tagChanged) {
+        if (updatedTagMap != null) {
+            be.setTagMap(updatedTagMap);
             // edit log
             Env.getCurrentEnv().getEditLog().logModifyBackend(be);
         }

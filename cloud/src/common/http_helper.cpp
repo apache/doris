@@ -1490,15 +1490,33 @@ HttpResponse process_rotate_cloud_unique_id(MetaServiceImpl* service, brpc::Cont
             *out = item[field].GetString();
             return !out->empty();
         };
+        auto get_optional_string = [&](const char* field, std::string* out) -> bool {
+            if (!item.HasMember(field)) {
+                return true;
+            }
+            if (!item[field].IsString()) {
+                return false;
+            }
+            *out = item[field].GetString();
+            return true;
+        };
 
         RotateCloudUniqueIdNodeReq node_req;
         if (!get_required_string("instance_id", &node_req.instance_id)) {
             return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
                                    "instance_id must not be empty");
         }
-        if (!get_required_string("cluster_id", &node_req.cluster_id)) {
+        if (!get_optional_string("cluster_id", &node_req.cluster_id)) {
             return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
-                                   "cluster_id must not be empty");
+                                   "cluster_id must be a string");
+        }
+        if (!get_optional_string("cluster_name", &node_req.cluster_name)) {
+            return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                                   "cluster_name must be a string");
+        }
+        if (node_req.cluster_id.empty() && node_req.cluster_name.empty()) {
+            return http_json_reply(MetaServiceCode::INVALID_ARGUMENT,
+                                   "cluster_id or cluster_name must not be empty");
         }
         if (!get_required_string("host", &node_req.host)) {
             return http_json_reply(MetaServiceCode::INVALID_ARGUMENT, "host must not be empty");
@@ -1532,6 +1550,9 @@ HttpResponse process_rotate_cloud_unique_id(MetaServiceImpl* service, brpc::Cont
         rapidjson::Value obj(rapidjson::kObjectType);
         obj.AddMember("instance_id", rapidjson::Value(n.instance_id.c_str(), alloc), alloc);
         obj.AddMember("cluster_id", rapidjson::Value(n.cluster_id.c_str(), alloc), alloc);
+        if (!n.cluster_name.empty()) {
+            obj.AddMember("cluster_name", rapidjson::Value(n.cluster_name.c_str(), alloc), alloc);
+        }
         obj.AddMember("host", rapidjson::Value(n.host.c_str(), alloc), alloc);
         obj.AddMember("port", n.port, alloc);
         std::string mtime_str = std::to_string(n.mtime);

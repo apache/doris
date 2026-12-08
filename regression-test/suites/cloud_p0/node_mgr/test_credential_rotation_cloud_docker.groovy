@@ -22,6 +22,22 @@ import org.apache.doris.regression.suite.ClusterOptions
 suite("test_credential_rotation_cloud_docker", "docker") {
     def jsonSlurper = new JsonSlurper()
 
+    def readConfKey = { String confPath, String key ->
+        def file = new File(confPath)
+        if (!file.exists()) {
+            return null
+        }
+        def pattern = ~/^\s*${java.util.regex.Pattern.quote(key)}\s*=(.*)$/
+        String val = null
+        file.readLines('UTF-8').each { line ->
+            def m = (line =~ pattern)
+            if (m.matches()) {
+                val = m.group(1).trim()
+            }
+        }
+        return val
+    }
+
     def updateConfKey = { String confPath, String key, String value ->
         def file = new File(confPath)
         def lines = file.exists() ? file.readLines('UTF-8') : []
@@ -326,10 +342,18 @@ suite("test_credential_rotation_cloud_docker", "docker") {
         }
         assertTrue(ms2Synced, "Expected MS2 replica cache to resolve rotated opaque ID rot_opaque_fe_1")
 
-        // 5. Update FE & BE config files and invoke node-local /api/rotate_cloud_unique_id.
+        // 5. Capture pre-rotation FE & BE cloud_unique_ids, then update local config files and
+        //    invoke node-local /api/rotate_cloud_unique_id.
+        def oldFeIds = []
         for (def fe : fes) {
+            def feCustomConf = new File(fe.getBasePath() + "/conf/fe_custom.conf")
+            def oldId = (feCustomConf.exists() ? readConfKey(feCustomConf.getAbsolutePath(), "cloud_unique_id") : null)
+                    ?: readConfKey(fe.getConfFilePath(), "cloud_unique_id")
             def newId = feNewIdByHostPort["${fe.host}:${fe.editLogPort}"]
+            assertNotNull(oldId, "Expected pre-rotation cloud_unique_id for FE ${fe.host}:${fe.editLogPort}")
             assertNotNull(newId, "Expected rotated ID for FE ${fe.host}:${fe.editLogPort}")
+            assertNotEquals(oldId, newId)
+            oldFeIds.add(oldId)
             updateConfKey(fe.getConfFilePath(), "cloud_unique_id", newId)
             httpTest {
                 endpoint "${fe.host}:${fe.httpPort}"
@@ -343,11 +367,17 @@ suite("test_credential_rotation_cloud_docker", "docker") {
             }
         }
 
+        def oldBeIds = []
         for (def be : bes) {
-            def newId = beNewIdByHostPort["${be.host}:${be.heartbeatPort}"]
-            assertNotNull(newId, "Expected rotated ID for BE ${be.host}:${be.heartbeatPort}")
-            updateConfKey(be.getConfFilePath(), "cloud_unique_id", newId)
             def beCustomConf = new File(be.getBasePath() + "/conf/be_custom.conf")
+            def oldId = (beCustomConf.exists() ? readConfKey(beCustomConf.getAbsolutePath(), "cloud_unique_id") : null)
+                    ?: readConfKey(be.getConfFilePath(), "cloud_unique_id")
+            def newId = beNewIdByHostPort["${be.host}:${be.heartbeatPort}"]
+            assertNotNull(oldId, "Expected pre-rotation cloud_unique_id for BE ${be.host}:${be.heartbeatPort}")
+            assertNotNull(newId, "Expected rotated ID for BE ${be.host}:${be.heartbeatPort}")
+            assertNotEquals(oldId, newId)
+            oldBeIds.add(oldId)
+            updateConfKey(be.getConfFilePath(), "cloud_unique_id", newId)
             if (beCustomConf.exists()) {
                 updateConfKey(beCustomConf.getAbsolutePath(), "cloud_unique_id", newId)
             }
@@ -362,22 +392,87 @@ suite("test_credential_rotation_cloud_docker", "docker") {
             }
         }
 
-        // Wait for CloudClusterChecker to sync BE's Tag.CLOUD_UNIQUE_ID from MS.
-        def expectedBeId = beNewIdByHostPort["${bes[0].host}:${bes[0].heartbeatPort}"]
-        boolean beTagSynced = false
-        for (int attempt = 0; attempt < 20; attempt++) {
-            def backendRows = sql """SHOW BACKENDS"""
-            if (backendRows.any { row -> row.toString().contains(expectedBeId) }) {
-                beTagSynced = true
-                break
-            }
-            sleep(1000)
-        }
-        assertTrue(beTagSynced, "Expected SHOW BACKENDS Tag to sync rotated BE cloud_unique_id ${expectedBeId}")
+        // Allow FE CloudClusterChecker and heartbeat (both 1s interval) to converge before expiring
+        // old IDs on MetaService, without depending on plaintext credential display in SHOW BACKENDS.
+        sleep(3000)
 
-        // 6. Zero-restart SQL read/write after rotating all MS, FE, and BE credentials.
-        sql """INSERT INTO test_cloud_cred_rot VALUES (2, 'after_rotate_no_restart')"""
-        qt_after_rotate_no_restart """SELECT k, v FROM test_cloud_cred_rot ORDER BY k"""
+        // 6. Advance the test clock on all MetaService replicas past the 3600s grace window so old
+        //    FE/BE cloud_unique_ids are actively rejected, then run zero-restart SQL read/write to
+        //    prove live FE and BE processes actually send their rotated IDs on outgoing RPCs.
+        long expiredNowMs = firstMtimes.collect { it as long }.max() + 3600000L + 60000L
+        def encodedExpiredNow = URLEncoder.encode("[${expiredNowMs}]", "UTF-8")
+        try {
+            for (def ep : [ms1Endpoint, ms2Endpoint]) {
+                httpTest {
+                    endpoint ep
+                    uri "/MetaService/http/v1/injection_point?token=ms_tok_v2&op=enable"
+                    op "get"
+                    check { code, body ->
+                        assertEquals(200, code)
+                    }
+                }
+                httpTest {
+                    endpoint ep
+                    uri "/MetaService/http/v1/injection_point?token=ms_tok_v2&op=set&name=ResourceManager::now_ms&behavior=change_args&value=${encodedExpiredNow}"
+                    op "get"
+                    check { code, body ->
+                        assertEquals(200, code)
+                    }
+                }
+                // Confirm both old FE and old BE IDs are rejected under the expired grace clock.
+                for (def expiredId : [oldFeIds[0], oldBeIds[0]]) {
+                    httpTest {
+                        endpoint ep
+                        uri "/MetaService/http/get_cluster?token=ms_tok_v2"
+                        op "post"
+                        body JsonOutput.toJson([
+                            cloud_unique_id: expiredId,
+                            instance_id: instanceId,
+                            cluster_id: "RESERVED_CLUSTER_ID_FOR_SQL_SERVER"
+                        ])
+                        check { code, body ->
+                            assertEquals(400, code)
+                            assertEquals("INVALID_ARGUMENT", jsonSlurper.parseText(body).code)
+                        }
+                    }
+                }
+            }
+
+            // Also verify get_cluster omits previous_cloud_unique_id from responses.
+            httpTest {
+                endpoint ms1Endpoint
+                uri "/MetaService/http/get_cluster?token=ms_tok_v2"
+                op "post"
+                body ms2GetClusterBody
+                check { code, body ->
+                    assertEquals(200, code)
+                    assertEquals("OK", jsonSlurper.parseText(body).code)
+                    assertFalse(body.contains("previous_cloud_unique_id"))
+                }
+            }
+
+            sql """INSERT INTO test_cloud_cred_rot VALUES (2, 'after_rotate_no_restart')"""
+            qt_after_rotate_no_restart """SELECT k, v FROM test_cloud_cred_rot ORDER BY k"""
+        } finally {
+            for (def ep : [ms1Endpoint, ms2Endpoint]) {
+                httpTest {
+                    endpoint ep
+                    uri "/MetaService/http/v1/injection_point?token=ms_tok_v2&op=clear"
+                    op "get"
+                    check { code, body ->
+                        assertEquals(200, code)
+                    }
+                }
+                httpTest {
+                    endpoint ep
+                    uri "/MetaService/http/v1/injection_point?token=ms_tok_v2&op=disable"
+                    op "get"
+                    check { code, body ->
+                        assertEquals(200, code)
+                    }
+                }
+            }
+        }
 
         // 7. Restart MS, FE, and BE: rotated http_token & cloud_unique_id persist cleanly.
         cluster.restartMs()

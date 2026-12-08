@@ -45,8 +45,8 @@ std::string g_runtime_cloud_unique_id;
 // True once set_cloud_unique_id() has stored a non-empty runtime ID; directs readers
 // to use g_runtime_cloud_unique_id instead of falling back to config::cloud_unique_id.
 std::atomic<bool> g_cloud_unique_id_overridden {false};
-// True once a local /api/rotate_cloud_unique_id rotation (from_rotate=true) has
-// succeeded; blocks subsequent FE heartbeats with stale metadata from overwriting it.
+// True while a local /api/rotate_cloud_unique_id change (from_rotate=true) is awaiting FE
+// heartbeat convergence; blocks stale FE heartbeats until FE delivers the active ID.
 std::atomic<bool> g_cloud_unique_id_rotated {false};
 } // namespace
 
@@ -90,7 +90,13 @@ Status update_cloud_unique_id_from_heartbeat(const std::string& new_id, bool* up
         return Status::OK();
     }
     std::lock_guard<std::mutex> update_lock(g_cloud_unique_id_update_mtx);
-    if (is_cloud_unique_id_rotated() || get_cloud_unique_id() == new_id) {
+    if (get_cloud_unique_id() == new_id) {
+        // FE heartbeat has converged to our active runtime ID; lift any pending local-rotation
+        // fence so future authoritative rotations can propagate via heartbeat.
+        g_cloud_unique_id_rotated.store(false, std::memory_order_release);
+        return Status::OK();
+    }
+    if (is_cloud_unique_id_rotated()) {
         return Status::OK();
     }
     // Persist before publishing runtime state so transient disk failures leave the old
@@ -123,9 +129,13 @@ Status rotate_cloud_unique_id_from_config(const std::string& base_conf_path,
         return Status::InvalidArgument("Configured cloud_unique_id must not be empty");
     }
     bool is_changed = (new_id != get_cloud_unique_id());
+    if (!is_changed) {
+        // Keep no-op reloads completely side-effect free so future heartbeat updates remain enabled.
+        return Status::OK();
+    }
     set_cloud_unique_id(new_id, /*from_rotate=*/true);
     if (changed != nullptr) {
-        *changed = is_changed;
+        *changed = true;
     }
     return Status::OK();
 }

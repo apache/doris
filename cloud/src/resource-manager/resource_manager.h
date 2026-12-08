@@ -24,6 +24,7 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "meta-store/txn_kv.h"
@@ -50,6 +51,7 @@ struct NodeInfo {
 struct RotateCloudUniqueIdNodeReq {
     std::string instance_id;
     std::string cluster_id;
+    std::string cluster_name;
     std::string host;
     int32_t port = 0;
     std::string new_cloud_unique_id;
@@ -58,6 +60,7 @@ struct RotateCloudUniqueIdNodeReq {
 struct RotateCloudUniqueIdNodeResult {
     std::string instance_id;
     std::string cluster_id;
+    std::string cluster_name;
     std::string host;
     int32_t port = 0;
     int64_t mtime = 0;
@@ -143,7 +146,8 @@ public:
      */
     virtual std::string modify_nodes(const std::string& instance_id,
                                      const std::vector<NodeInfo>& to_add,
-                                     const std::vector<NodeInfo>& to_del);
+                                     const std::vector<NodeInfo>& to_del,
+                                     MetaServiceCode* code = nullptr);
 
     /**
      * Checks the validity of the parameters for a cluster.
@@ -252,6 +256,12 @@ public:
     static constexpr int64_t kCloudUniqueIdGracePeriodMs = kCloudUniqueIdGracePeriodSeconds * 1000;
 
     static int64_t now_ms();
+
+    static std::pair<MetaServiceCode, std::string> check_cross_instance_id_ownership_in_txn(
+            Transaction* txn,
+            const std::unordered_map<std::string_view, std::string_view>& target_id_to_instance,
+            int64_t cur_ms, MetaServiceCode conflict_code, std::string_view conflict_msg_prefix,
+            std::unordered_map<std::string, InstanceInfoPB>* all_instances_out = nullptr);
 
     static bool is_node_cloud_unique_id_valid(const NodeInfoPB& node,
                                               std::string_view cloud_unique_id, int64_t now_ms);

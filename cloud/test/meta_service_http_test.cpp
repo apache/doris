@@ -4407,4 +4407,439 @@ TEST(MetaServiceHttpTest, RotateCloudUniqueIdReviewRegressionFixes) {
     }
 }
 
+TEST(MetaServiceHttpTest, RotateCloudUniqueIdCiReviewFixes) {
+    const bool origin_check_instance_id = config::enable_check_instance_id;
+    config::enable_check_instance_id = true;
+    int64_t fake_now_ms = 1797000000000LL;
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("ResourceManager::now_ms",
+                      [&](auto&& args) { *try_any_cast<int64_t*>(args[0]) = fake_now_ms; });
+    sp->enable_processing();
+    DORIS_CLOUD_DEFER {
+        config::enable_check_instance_id = origin_check_instance_id;
+        SyncPoint::get_instance()->clear_all_call_backs();
+        SyncPoint::get_instance()->disable_processing();
+    };
+
+    HttpContext ctx(false);
+    auto& meta_service = ctx.meta_service_;
+    auto txn_kv = meta_service->txn_kv();
+
+    auto seed_instance = [&](const std::string& inst_id, const InstanceInfoPB& pb) {
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::string key;
+        instance_key({inst_id}, &key);
+        txn->put(key, pb.SerializeAsString());
+        txn->atomic_add(system_meta_service_instance_update_key(), 1);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        meta_service->resource_mgr()->refresh_instance(inst_id, pb);
+    };
+
+    auto send_rotate = [&](const std::string& body) {
+        butil::EndPoint endpoint = ctx.server.listen_address();
+        brpc::Channel channel;
+        brpc::ChannelOptions options;
+        options.protocol = brpc::PROTOCOL_HTTP;
+        EXPECT_EQ(channel.Init(endpoint, &options), 0);
+        brpc::Controller ctrl;
+        ctrl.http_request().set_method(brpc::HTTP_METHOD_POST);
+        ctrl.http_request().uri() =
+                fmt::format("0.0.0.0:{}/MetaService/http/rotate_cloud_unique_id?token={}",
+                            endpoint.port, config::http_token);
+        ctrl.request_attachment().append(body);
+        channel.CallMethod(nullptr, &ctrl, nullptr, nullptr, nullptr);
+        return std::make_pair(ctrl.http_response().status_code(),
+                              ctrl.response_attachment().to_string());
+    };
+
+    InstanceInfoPB inst1;
+    inst1.set_instance_id("inst1");
+    inst1.set_status(InstanceInfoPB::NORMAL);
+    {
+        auto* sql = inst1.add_clusters();
+        sql->set_cluster_id("fe_cluster_1");
+        sql->set_cluster_name("fe_cluster_1_name");
+        sql->set_type(ClusterPB::SQL);
+        auto* fe = sql->add_nodes();
+        fe->set_host("fe-1.internal");
+        fe->set_edit_log_port(9010);
+        fe->set_cloud_unique_id("1:inst1:fe-1");
+
+        // Legacy compute clusters without stored cluster_id (absent vs explicit empty).
+        auto* no_id_cluster = inst1.add_clusters();
+        no_id_cluster->set_cluster_name("legacy_no_id_cluster");
+        no_id_cluster->set_type(ClusterPB::COMPUTE);
+        auto* be_no_id = no_id_cluster->add_nodes();
+        be_no_id->set_ip("10.0.0.1");
+        be_no_id->set_heartbeat_port(9050);
+        be_no_id->set_cloud_unique_id("legacy-be-no-id");
+
+        auto* empty_id_cluster = inst1.add_clusters();
+        empty_id_cluster->set_cluster_id("");
+        empty_id_cluster->set_cluster_name("legacy_empty_id_cluster");
+        empty_id_cluster->set_type(ClusterPB::COMPUTE);
+        auto* be_empty_id = empty_id_cluster->add_nodes();
+        be_empty_id->set_ip("10.0.0.2");
+        be_empty_id->set_heartbeat_port(9050);
+        be_empty_id->set_cloud_unique_id("legacy-be-empty-id");
+    }
+    seed_instance("inst1", inst1);
+
+    InstanceInfoPB inst2;
+    inst2.set_instance_id("inst2");
+    inst2.set_status(InstanceInfoPB::NORMAL);
+    {
+        auto* comp = inst2.add_clusters();
+        comp->set_cluster_id("be_cluster_2");
+        comp->set_cluster_name("be_cluster_2_name");
+        comp->set_type(ClusterPB::COMPUTE);
+        auto* be = comp->add_nodes();
+        be->set_host("be-2.internal");
+        be->set_heartbeat_port(9050);
+        be->set_cloud_unique_id("1:inst2:be-2");
+    }
+    seed_instance("inst2", inst2);
+
+    // 1. Config round-trip validation: reject whitespace, control chars, backslash, dollar, hash.
+    for (const std::string& bad_id :
+         {std::string("opaque-trailing "), std::string(" opaque-lead"), std::string("opaque mid"),
+          std::string("opaque\nid"), std::string("opaque\\id"), std::string("opaque$id"),
+          std::string("opaque#id")}) {
+        rapidjson::Document req_doc;
+        req_doc.SetObject();
+        auto& alloc = req_doc.GetAllocator();
+        rapidjson::Value nodes(rapidjson::kArrayType);
+        rapidjson::Value obj(rapidjson::kObjectType);
+        obj.AddMember("instance_id", "inst1", alloc);
+        obj.AddMember("cluster_id", "fe_cluster_1", alloc);
+        obj.AddMember("host", "fe-1.internal", alloc);
+        obj.AddMember("port", 9010, alloc);
+        obj.AddMember("new_cloud_unique_id", rapidjson::Value(bad_id.c_str(), alloc), alloc);
+        nodes.PushBack(obj, alloc);
+        req_doc.AddMember("nodes", nodes, alloc);
+        rapidjson::StringBuffer buf;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buf);
+        req_doc.Accept(writer);
+
+        auto [code, body] = send_rotate(buf.GetString());
+        ASSERT_EQ(code, 400) << "bad_id=" << bad_id << " body=" << body;
+        rapidjson::Document resp;
+        ASSERT_FALSE(resp.Parse(body.c_str()).HasParseError());
+        EXPECT_STREQ(resp["code"].GetString(), "INVALID_ARGUMENT");
+    }
+
+    // 2. Legacy clusters with missing or empty cluster_id can be rotated via cluster_name;
+    //    duplicate target via cluster_id + cluster_name in one batch is rejected.
+    {
+        auto [code, body] = send_rotate(
+                R"({"nodes":[{"instance_id":"inst1","cluster_id":"fe_cluster_1","host":"fe-1.internal","port":9010,"new_cloud_unique_id":"opaque-fe-dup1"},)"
+                R"({"instance_id":"inst1","cluster_name":"fe_cluster_1_name","host":"fe-1.internal","port":9010,"new_cloud_unique_id":"opaque-fe-dup2"}]})");
+        ASSERT_EQ(code, 400) << body;
+        rapidjson::Document resp;
+        ASSERT_FALSE(resp.Parse(body.c_str()).HasParseError());
+        EXPECT_STREQ(resp["code"].GetString(), "INVALID_ARGUMENT");
+    }
+    {
+        auto [code, body] = send_rotate(
+                R"({"nodes":[{"instance_id":"inst1","cluster_name":"legacy_no_id_cluster","host":"10.0.0.1","port":9050,"new_cloud_unique_id":"opaque-legacy-no-id"},)"
+                R"({"instance_id":"inst1","cluster_id":"","cluster_name":"legacy_empty_id_cluster","host":"10.0.0.2","port":9050,"new_cloud_unique_id":"opaque-legacy-empty-id"}]})");
+        ASSERT_EQ(code, 200) << body;
+        rapidjson::Document resp;
+        ASSERT_FALSE(resp.Parse(body.c_str()).HasParseError());
+        EXPECT_STREQ(resp["code"].GetString(), "OK");
+        ASSERT_EQ(resp["result"]["nodes"].Size(), 2);
+        EXPECT_STREQ(resp["result"]["nodes"][0]["cluster_name"].GetString(),
+                     "legacy_no_id_cluster");
+        EXPECT_STREQ(resp["result"]["nodes"][1]["cluster_name"].GetString(),
+                     "legacy_empty_id_cluster");
+        EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), "opaque-legacy-no-id"), "inst1");
+        EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), "opaque-legacy-empty-id"), "inst1");
+    }
+
+    // 3. get_cluster must strip previous_cloud_unique_id and cloud_unique_id_mtime even while
+    //    the previous credential is persisted in FDB and active in its grace window.
+    {
+        InstanceInfoPB persisted = ctx.get_instance_info("inst1");
+        ASSERT_EQ(persisted.clusters(1).nodes(0).previous_cloud_unique_id(), "legacy-be-no-id");
+        ASSERT_TRUE(persisted.clusters(1).nodes(0).has_cloud_unique_id_mtime());
+
+        // Get-all-clusters path (used by FE CloudClusterChecker).
+        GetClusterRequest get_all_req;
+        get_all_req.set_cloud_unique_id("1:inst1:fe-1");
+        GetClusterResponse get_all_resp;
+        brpc::Controller cntl;
+        meta_service->get_cluster(&cntl, &get_all_req, &get_all_resp, nullptr);
+        ASSERT_EQ(get_all_resp.status().code(), MetaServiceCode::OK) << get_all_resp.status().msg();
+        ASSERT_EQ(get_all_resp.cluster_size(), 3);
+        for (const auto& c : get_all_resp.cluster()) {
+            for (const auto& n : c.nodes()) {
+                EXPECT_FALSE(n.has_previous_cloud_unique_id());
+                EXPECT_FALSE(n.has_cloud_unique_id_mtime());
+            }
+        }
+
+        // Single-cluster path.
+        GetClusterRequest get_one_req;
+        get_one_req.set_cloud_unique_id("1:inst1:fe-1");
+        get_one_req.set_cluster_name("legacy_no_id_cluster");
+        GetClusterResponse get_one_resp;
+        brpc::Controller cntl2;
+        meta_service->get_cluster(&cntl2, &get_one_req, &get_one_resp, nullptr);
+        ASSERT_EQ(get_one_resp.status().code(), MetaServiceCode::OK) << get_one_resp.status().msg();
+        ASSERT_GE(get_one_resp.cluster_size(), 1);
+        bool saw_legacy_no_id = false;
+        for (const auto& c : get_one_resp.cluster()) {
+            for (const auto& n : c.nodes()) {
+                if (c.cluster_name() == "legacy_no_id_cluster") {
+                    saw_legacy_no_id = true;
+                    EXPECT_EQ(n.cloud_unique_id(), "opaque-legacy-no-id");
+                }
+                EXPECT_FALSE(n.has_previous_cloud_unique_id());
+                EXPECT_FALSE(n.has_cloud_unique_id_mtime());
+            }
+        }
+        EXPECT_TRUE(saw_legacy_no_id);
+    }
+
+    // 4. Transactional ownership between rotate_cloud_unique_id and add_cluster (both commit orders).
+    for (bool rotate_commits_first : {true, false}) {
+        const std::string contested_id =
+                rotate_commits_first ? "opaque-race-add-cluster-1" : "opaque-race-add-cluster-2";
+        const std::string new_cid = rotate_commits_first ? "race_cid_1" : "race_cid_2";
+        const std::string new_cname = rotate_commits_first ? "race_cname_1" : "race_cname_2";
+        const std::string new_host = rotate_commits_first ? "10.1.0.1" : "10.1.0.2";
+
+        std::atomic<bool> rot_paused {false};
+        std::atomic<bool> add_paused {false};
+        std::atomic<bool> release_rot {false};
+        std::atomic<bool> release_add {false};
+
+        sp->set_call_back("ResourceManager::rotate_cloud_unique_id:before_commit", [&](auto&&) {
+            rot_paused.store(true);
+            while (!release_rot.load()) {
+                std::this_thread::yield();
+            }
+        });
+        sp->set_call_back("ResourceManager::add_cluster:before_commit", [&](auto&&) {
+            add_paused.store(true);
+            while (!release_add.load()) {
+                std::this_thread::yield();
+            }
+        });
+
+        MetaServiceCode rot_code = MetaServiceCode::UNDEFINED_ERR;
+        MetaServiceCode add_code = MetaServiceCode::UNDEFINED_ERR;
+        std::thread t_rot([&]() {
+            std::vector<RotateCloudUniqueIdNodeResult> res;
+            rot_code = meta_service->resource_mgr()
+                               ->rotate_cloud_unique_id({{.instance_id = "inst1",
+                                                          .cluster_id = "fe_cluster_1",
+                                                          .host = "fe-1.internal",
+                                                          .port = 9010,
+                                                          .new_cloud_unique_id = contested_id}},
+                                                        &res, nullptr)
+                               .first;
+        });
+        std::thread t_add([&]() {
+            ClusterInfo ci;
+            ci.cluster.set_cluster_id(new_cid);
+            ci.cluster.set_cluster_name(new_cname);
+            ci.cluster.set_type(ClusterPB::COMPUTE);
+            auto* n = ci.cluster.add_nodes();
+            n->set_ip(new_host);
+            n->set_heartbeat_port(9050);
+            n->set_cloud_unique_id(contested_id);
+            add_code = meta_service->resource_mgr()->add_cluster("inst2", ci).first;
+        });
+
+        while (!rot_paused.load() || !add_paused.load()) {
+            std::this_thread::yield();
+        }
+        if (rotate_commits_first) {
+            release_rot.store(true);
+            t_rot.join();
+            release_add.store(true);
+            t_add.join();
+            EXPECT_EQ(rot_code, MetaServiceCode::OK);
+            EXPECT_NE(add_code, MetaServiceCode::OK);
+            EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), contested_id), "inst1");
+        } else {
+            release_add.store(true);
+            t_add.join();
+            release_rot.store(true);
+            t_rot.join();
+            EXPECT_EQ(add_code, MetaServiceCode::OK);
+            EXPECT_NE(rot_code, MetaServiceCode::OK);
+            EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), contested_id), "inst2");
+        }
+        sp->clear_call_back("ResourceManager::rotate_cloud_unique_id:before_commit");
+        sp->clear_call_back("ResourceManager::add_cluster:before_commit");
+
+        // Advance past grace period so the next sub-case can rotate fe-1.internal again.
+        fake_now_ms += ResourceManager::kCloudUniqueIdGracePeriodMs;
+    }
+
+    // 5. Transactional ownership between rotate_cloud_unique_id and modify_nodes (both commit orders).
+    for (bool rotate_commits_first : {true, false}) {
+        const std::string contested_id =
+                rotate_commits_first ? "opaque-race-mod-node-1" : "opaque-race-mod-node-2";
+        const std::string new_host = rotate_commits_first ? "10.2.0.1" : "10.2.0.2";
+
+        std::atomic<bool> rot_paused {false};
+        std::atomic<bool> mod_paused {false};
+        std::atomic<bool> release_rot {false};
+        std::atomic<bool> release_mod {false};
+
+        sp->set_call_back("ResourceManager::rotate_cloud_unique_id:before_commit", [&](auto&&) {
+            rot_paused.store(true);
+            while (!release_rot.load()) {
+                std::this_thread::yield();
+            }
+        });
+        sp->set_call_back("ResourceManager::modify_nodes:before_commit", [&](auto&&) {
+            mod_paused.store(true);
+            while (!release_mod.load()) {
+                std::this_thread::yield();
+            }
+        });
+
+        MetaServiceCode rot_code = MetaServiceCode::UNDEFINED_ERR;
+        MetaServiceCode mod_code = MetaServiceCode::OK;
+        std::string mod_err;
+        std::thread t_rot([&]() {
+            std::vector<RotateCloudUniqueIdNodeResult> res;
+            rot_code = meta_service->resource_mgr()
+                               ->rotate_cloud_unique_id({{.instance_id = "inst1",
+                                                          .cluster_id = "fe_cluster_1",
+                                                          .host = "fe-1.internal",
+                                                          .port = 9010,
+                                                          .new_cloud_unique_id = contested_id}},
+                                                        &res, nullptr)
+                               .first;
+        });
+        std::thread t_mod([&]() {
+            NodeInfo ni;
+            ni.role = Role::COMPUTE_NODE;
+            ni.instance_id = "inst2";
+            ni.cluster_name = "be_cluster_2_name";
+            ni.cluster_id = "be_cluster_2";
+            ni.node_info.set_ip(new_host);
+            ni.node_info.set_heartbeat_port(9050);
+            ni.node_info.set_cloud_unique_id(contested_id);
+            mod_err = meta_service->resource_mgr()->modify_nodes("inst2", {ni}, {}, &mod_code);
+        });
+
+        while (!rot_paused.load() || !mod_paused.load()) {
+            std::this_thread::yield();
+        }
+        if (rotate_commits_first) {
+            release_rot.store(true);
+            t_rot.join();
+            release_mod.store(true);
+            t_mod.join();
+            EXPECT_EQ(rot_code, MetaServiceCode::OK);
+            EXPECT_FALSE(mod_err.empty());
+            EXPECT_EQ(mod_code, MetaServiceCode::KV_TXN_CONFLICT);
+            EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), contested_id), "inst1");
+        } else {
+            release_mod.store(true);
+            t_mod.join();
+            release_rot.store(true);
+            t_rot.join();
+            EXPECT_TRUE(mod_err.empty()) << mod_err;
+            EXPECT_EQ(mod_code, MetaServiceCode::OK);
+            EXPECT_NE(rot_code, MetaServiceCode::OK);
+            EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), contested_id), "inst2");
+        }
+        sp->clear_call_back("ResourceManager::rotate_cloud_unique_id:before_commit");
+        sp->clear_call_back("ResourceManager::modify_nodes:before_commit");
+
+        fake_now_ms += ResourceManager::kCloudUniqueIdGracePeriodMs;
+    }
+
+    // 6. Transactional ownership between rotate_cloud_unique_id and bootstrap_instance
+    //    (initial_fe_cluster registration, both commit orders).
+    for (bool rotate_commits_first : {true, false}) {
+        const std::string contested_id =
+                rotate_commits_first ? "opaque-race-bootstrap-1" : "opaque-race-bootstrap-2";
+        const std::string new_inst_id = rotate_commits_first ? "boot_inst_1" : "boot_inst_2";
+        const std::string new_host = rotate_commits_first ? "10.3.0.1" : "10.3.0.2";
+
+        std::atomic<bool> rot_paused {false};
+        std::atomic<bool> boot_paused {false};
+        std::atomic<bool> release_rot {false};
+        std::atomic<bool> release_boot {false};
+
+        sp->set_call_back("ResourceManager::rotate_cloud_unique_id:before_commit", [&](auto&&) {
+            rot_paused.store(true);
+            while (!release_rot.load()) {
+                std::this_thread::yield();
+            }
+        });
+        sp->set_call_back("MetaServiceImpl::create_instance_impl:before_commit", [&](auto&&) {
+            boot_paused.store(true);
+            while (!release_boot.load()) {
+                std::this_thread::yield();
+            }
+        });
+
+        MetaServiceCode rot_code = MetaServiceCode::UNDEFINED_ERR;
+        MetaServiceCode boot_code = MetaServiceCode::UNDEFINED_ERR;
+        std::thread t_rot([&]() {
+            std::vector<RotateCloudUniqueIdNodeResult> res;
+            rot_code = meta_service->resource_mgr()
+                               ->rotate_cloud_unique_id({{.instance_id = "inst1",
+                                                          .cluster_id = "fe_cluster_1",
+                                                          .host = "fe-1.internal",
+                                                          .port = 9010,
+                                                          .new_cloud_unique_id = contested_id}},
+                                                        &res, nullptr)
+                               .first;
+        });
+        std::thread t_boot([&]() {
+            BootstrapInstanceRequest boot_req;
+            boot_req.set_instance_id(new_inst_id);
+            auto* fe_cluster = boot_req.mutable_initial_fe_cluster();
+            fe_cluster->set_cluster_id("RESERVED_CLUSTER_ID_FOR_SQL_SERVER");
+            fe_cluster->set_cluster_name("RESERVED_CLUSTER_NAME_FOR_SQL_SERVER");
+            fe_cluster->set_type(ClusterPB::SQL);
+            auto* fe_node = fe_cluster->add_nodes();
+            fe_node->set_ip(new_host);
+            fe_node->set_edit_log_port(9010);
+            fe_node->set_node_type(NodeInfoPB::FE_MASTER);
+            fe_node->set_cloud_unique_id(contested_id);
+            CreateInstanceResponse boot_resp;
+            brpc::Controller cntl;
+            meta_service->bootstrap_instance(&cntl, &boot_req, &boot_resp, nullptr);
+            boot_code = boot_resp.status().code();
+        });
+
+        while (!rot_paused.load() || !boot_paused.load()) {
+            std::this_thread::yield();
+        }
+        if (rotate_commits_first) {
+            release_rot.store(true);
+            t_rot.join();
+            release_boot.store(true);
+            t_boot.join();
+            EXPECT_EQ(rot_code, MetaServiceCode::OK);
+            EXPECT_EQ(boot_code, MetaServiceCode::KV_TXN_CONFLICT);
+            EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), contested_id), "inst1");
+        } else {
+            release_boot.store(true);
+            t_boot.join();
+            release_rot.store(true);
+            t_rot.join();
+            EXPECT_EQ(boot_code, MetaServiceCode::OK);
+            EXPECT_NE(rot_code, MetaServiceCode::OK);
+            EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), contested_id), new_inst_id);
+        }
+        sp->clear_call_back("ResourceManager::rotate_cloud_unique_id:before_commit");
+        sp->clear_call_back("MetaServiceImpl::create_instance_impl:before_commit");
+
+        fake_now_ms += ResourceManager::kCloudUniqueIdGracePeriodMs;
+    }
+}
+
 } // namespace doris::cloud

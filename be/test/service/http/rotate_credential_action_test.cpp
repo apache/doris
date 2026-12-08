@@ -448,6 +448,30 @@ TEST(RotateCredentialActionTest, HeartbeatPersistRetryAndRotateSerialization) {
             config::read_effective_string_config("cloud_unique_id", &persisted_id, &found).ok());
     EXPECT_TRUE(found);
     EXPECT_EQ(persisted_id, "1:inst1:be-B");
+
+    // Once FE heartbeat converges to be-B, the fence clears and a later authoritative heartbeat
+    // carrying be-C succeeds and persists.
+    bool ack_updated = true;
+    ASSERT_TRUE(config::update_cloud_unique_id_from_heartbeat("1:inst1:be-B", &ack_updated).ok());
+    EXPECT_FALSE(ack_updated);
+    EXPECT_FALSE(config::is_cloud_unique_id_rotated());
+
+    // A no-op local reload (disk already matches runtime be-B) must stay side-effect free and
+    // must not re-arm the fence.
+    bool noop_changed = true;
+    ASSERT_TRUE(config::rotate_cloud_unique_id_from_config("", "", &noop_changed).ok());
+    EXPECT_FALSE(noop_changed);
+    EXPECT_FALSE(config::is_cloud_unique_id_rotated());
+
+    bool next_hb_updated = false;
+    ASSERT_TRUE(
+            config::update_cloud_unique_id_from_heartbeat("1:inst1:be-C", &next_hb_updated).ok());
+    EXPECT_TRUE(next_hb_updated);
+    EXPECT_EQ(config::get_cloud_unique_id(), "1:inst1:be-C");
+    ASSERT_TRUE(
+            config::read_effective_string_config("cloud_unique_id", &persisted_id, &found).ok());
+    EXPECT_TRUE(found);
+    EXPECT_EQ(persisted_id, "1:inst1:be-C");
 }
 
 TEST(RotateCredentialActionTest, NonCloudModeRejectsCloudUniqueIdRotationEvenWhenConfiguredOnDisk) {
