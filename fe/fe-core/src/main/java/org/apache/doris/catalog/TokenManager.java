@@ -151,22 +151,8 @@ public class TokenManager {
         if (tokens == null && activeSigningTokenId == null) {
             return; // An old heartbeat/Image has no token update.
         }
-        Snapshot next = new Snapshot(tokens, activeSigningTokenId);
-        if (snapshot != null) {
-            validateTokenIds(next.tokens);
-        }
-        snapshot = next;
+        snapshot = new Snapshot(tokens, activeSigningTokenId);
         masterInitialized = false;
-    }
-
-    private void validateTokenIds(List<TokenEntry> tokens) {
-        for (TokenEntry entry : tokens) {
-            for (TokenEntry previous : snapshot.tokens) {
-                if (entry.tokenId.equals(previous.tokenId) && !entry.token.equals(previous.token)) {
-                    throw new IllegalArgumentException("Internal token ID was reused");
-                }
-            }
-        }
     }
 
     public synchronized void advance(Env env) {
