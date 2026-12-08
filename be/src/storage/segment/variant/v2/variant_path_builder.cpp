@@ -58,6 +58,7 @@
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/vdatetime_value.h"
 #include "exec/common/variant_util.h"
+#include "exprs/function/cast/cast_base.h"
 #include "exprs/function/cast/variant_v2/cast_variant_v2_internal.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
 #include "runtime/runtime_state.h"
@@ -1054,77 +1055,132 @@ bool cast_introduced_null(const IColumn& source, const IColumn& target) {
 
 namespace variant_cast = CastWrapper::variant_v2_internal;
 
-bool is_variant_string(const ScalarPhysical& physical) {
-    return physical.kind == ScalarPhysicalKind::SHORT_STRING ||
-           physical.primitive_id == VariantPrimitiveId::STRING;
+bool missing_cast_kernel(const Status& status, const IDataType& source, const IDataType& target) {
+    // The existing CAST wrappers report missing kernels through two generic status codes.
+    // Match those diagnostics at the single-group boundary and propagate actual execution errors.
+    if (status.is<ErrorCode::RUNTIME_ERROR>()) {
+        // The VARIANT timestamp group can dispatch to either of two concrete timestamp kernels.
+        return status.msg().starts_with("not support  NonStrictMode: from ") &&
+               status.msg().ends_with(fmt::format(" cast to {} ", target.get_name()));
+    }
+    if (status.is<ErrorCode::INVALID_ARGUMENT>()) {
+        const auto& message = status.msg();
+        return (message.starts_with("CAST AS ") &&
+                message.ends_with(fmt::format(" not supported {}", source.get_name()))) ||
+               message == fmt::format("Conversion from {} to {} is not supported",
+                                      source.get_name(), target.get_name());
+    }
+    return false;
 }
 
-bool missing_cast_kernel(const Status& status, const DataTypePtr& target) {
-    // The generic CAST fallback in cast_base.h uses RUNTIME_ERROR, as do real execution
-    // failures. Recognize the fallback's diagnostic for this target on the write path.
-    return status.is<ErrorCode::RUNTIME_ERROR>() &&
-           status.msg().starts_with("not support  NonStrictMode: from ") &&
-           status.msg().ends_with(fmt::format(" cast to {} ", target->get_name()));
+Status cast_declared_group(RuntimeState* state, const DataTypePtr& source, const IColumn& values,
+                           const DataTypePtr& target, const DataTypePtr& nullable_target,
+                           ColumnPtr* output) {
+    ColumnWithTypeAndName from {values.get_ptr(), source, "variant-path-source"};
+    ColumnWithTypeAndName to {nullable_target->create_column(), nullable_target,
+                              "variant-path-result"};
+    const auto wrapper = CastWrapper::bind_cast_executor(
+            CastOptions {.string_as_jsonb_string = true, .jsonb_string_as_string = true}, source,
+            nullable_target);
+    auto status = CastWrapper::execute_wrapper(state, wrapper, from, to, values.size());
+    if (!status.ok()) {
+        if (!missing_cast_kernel(status, *source, *target)) {
+            return status;
+        }
+        *output = variant_cast::make_all_null_column(target, values.size());
+        return Status::OK();
+    }
+    *output = make_nullable(std::move(to.column));
+    return Status::OK();
 }
 
 Status cast_declared_scalar(RuntimeState* state, std::span<const VariantRef> values,
                             const DataTypePtr& target, ColumnPtr* output) {
-    const auto target_primitive = target->get_primitive_type();
-    if (target_primitive == TYPE_IPV4 || target_primitive == TYPE_IPV6) {
-        // Variant encodes native IP values as strings too. Give the IP kernel only the rows
-        // it can parse, so expected NULLs never invoke the missing-kernel error path.
-        DorisVector<NullMap::value_type> forced_nulls;
-        for (size_t row = 0; row < values.size(); ++row) {
-            const auto physical = scalar_physical(values[row]);
-            if (is_variant_string(physical)) {
-                continue;
-            }
-            if (physical.kind == ScalarPhysicalKind::PRIMITIVE) {
-                static_cast<void>(values[row].value_size());
-            }
-            if (forced_nulls.empty()) {
-                forced_nulls.resize(values.size(), 0);
-            }
-            forced_nulls[row] = 1;
-        }
-        return variant_cast::cast_variant_refs_to_scalar(state, values, target, forced_nulls,
-                                                         output);
-    }
-
-    auto status = variant_cast::cast_variant_refs_to_scalar(state, values, target, {}, output);
-    if (!missing_cast_kernel(status, target)) {
-        return status;
-    }
-
-    // Retry by physical type after a missing kernel so other groups can still be converted.
-    struct Group {
-        DorisVector<VariantRef> values;
+    struct SourceGroup {
+        MutableColumnPtr column;
         DorisVector<size_t> rows;
     };
-    std::map<std::pair<VariantBasicType, VariantPrimitiveId>, Group> groups;
+    std::map<DataTypePtr, SourceGroup> groups;
+    static const DataTypePtr variant_source = std::make_shared<DataTypeVariantV2>();
+    DorisVector<VariantRef> utc_timestamps;
+    const auto primitive = target->get_primitive_type();
+    const bool ip = primitive == TYPE_IPV4 || primitive == TYPE_IPV6;
+    const bool accepts_jsonb = is_string_type(primitive) || primitive == TYPE_JSONB;
     for (size_t row = 0; row < values.size(); ++row) {
-        const auto basic_type = values[row].basic_type();
-        const auto primitive = basic_type == VariantBasicType::PRIMITIVE
-                                       ? values[row].primitive_id()
-                                       : VariantPrimitiveId::NULL_VALUE;
-        auto& group = groups[{basic_type, primitive}];
-        group.values.push_back(values[row]);
+        const auto value = values[row];
+        const auto kind = value_kind(value);
+        const bool utc_nanos = kind == ValueKind::JSONB_REF &&
+                               value.basic_type() == VariantBasicType::PRIMITIVE &&
+                               value.primitive_id() == VariantPrimitiveId::TIMESTAMP_NANOS;
+        // Binary, TIME and complex values have no concrete scalar CAST input. For example,
+        // the TIMESTAMP_NS JSONB reader expects a string and cannot consume native Binary.
+        const bool opaque_or_complex =
+                kind == ValueKind::ARRAY || (kind == ValueKind::JSONB_REF && !utc_nanos);
+        // Native IPs are encoded as strings. A non-string cannot be stored as IP, and invoking
+        // the missing numeric-to-IP kernel would construct a RuntimeError for every batch.
+        if (kind == ValueKind::NULL_VALUE || (ip && kind != ValueKind::STRING) ||
+            (!accepts_jsonb && opaque_or_complex)) {
+            static_cast<void>(value.value_size());
+            groups[nullptr].rows.push_back(row);
+            continue;
+        }
+        // Doris has no nanosecond WITH TIME ZONE column. Keep the native reference for the
+        // existing timestamp CAST so e.g. TIMESTAMP_NS still applies the zone before writing all
+        // nine digits. STRING and JSONB use the storage representation with the original offset.
+        if (utc_nanos && !accepts_jsonb) {
+            utc_timestamps.push_back(value);
+            groups[variant_source].rows.push_back(row);
+            continue;
+        }
+        // Reuse the inferred writer's source representation without combining different values
+        // into a common type. E.g. TIMESTAMP_NS retains all nine digits and TIME materializes as
+        // the original JSONB string before the concrete CAST is selected.
+        const auto& source = primitive == TYPE_JSONB || kind == ValueKind::ARRAY
+                                     ? jsonb_type()
+                                     : infer_scalar_type(value, kind);
+        auto& group = groups[source];
+        if (!group.column) {
+            group.column = source->create_column();
+        }
+        append_value(value, source, group.column.get());
         group.rows.push_back(row);
     }
 
-    auto result = make_nullable(target)->create_column();
+    if (groups.empty() || (groups.size() == 1 && !groups.begin()->first)) {
+        *output = variant_cast::make_all_null_column(target, values.size());
+        return Status::OK();
+    }
+    const auto nullable_target = make_nullable(target);
+    const auto cast_group = [&](const DataTypePtr& source, const SourceGroup& group,
+                                ColumnPtr* converted) {
+        if (source != variant_source) {
+            return cast_declared_group(state, source, *group.column, target, nullable_target,
+                                       converted);
+        }
+        auto status = variant_cast::cast_variant_refs_to_scalar(state, utc_timestamps, target, {},
+                                                                converted);
+        if (!missing_cast_kernel(status, *source, *target)) {
+            return status;
+        }
+        *converted = variant_cast::make_all_null_column(target, group.rows.size());
+        return Status::OK();
+    };
+    if (groups.size() == 1) {
+        const auto& [source, group] = *groups.begin();
+        return cast_group(source, group, output);
+    }
+
+    auto result = nullable_target->create_column();
     result->reserve(values.size());
     IColumn::Permutation permutation(values.size());
-    for (const auto& [key, group] : groups) {
+    for (const auto& [source, group] : groups) {
         const size_t offset = result->size();
-        ColumnPtr converted;
-        status = variant_cast::cast_variant_refs_to_scalar(state, group.values, target, {},
-                                                           &converted);
-        if (missing_cast_kernel(status, target)) {
-            result->insert_many_defaults(group.values.size());
+        if (source) {
+            ColumnPtr converted;
+            RETURN_IF_ERROR(cast_group(source, group, &converted));
+            result->insert_range_from(*converted, 0, group.rows.size());
         } else {
-            RETURN_IF_ERROR(status);
-            result->insert_range_from(*converted, 0, group.values.size());
+            result->insert_many_defaults(group.rows.size());
         }
         for (size_t index = 0; index < group.rows.size(); ++index) {
             permutation[group.rows[index]] = offset + index;
@@ -1157,7 +1213,7 @@ Status cast_declared_array(RuntimeState* state, std::span<const VariantRef> valu
             }
         } else {
             nulls->get_data()[row] = 1;
-            if (root && is_variant_string(scalar_physical(value))) {
+            if (root && value_kind(value) == ValueKind::STRING) {
                 strings.push_back(value);
                 string_rows.push_back(row);
             }
@@ -1196,40 +1252,16 @@ Status cast_declared_values(RuntimeState* state, std::span<const VariantRef> val
     if (primitive == TYPE_ARRAY) {
         return cast_declared_array(state, values, type, !array_element, output);
     }
-    if (primitive == TYPE_STRING ||
-        (array_element &&
-         (primitive == TYPE_CHAR || primitive == TYPE_VARCHAR || primitive == TYPE_JSONB))) {
-        // Preserve SQL NULL at array element positions during string or JSONB conversion.
-        DorisVector<NullMap::value_type> element_nulls;
-        if (array_element) {
-            for (size_t row = 0; row < values.size(); ++row) {
-                if (values[row].is_null()) {
-                    if (element_nulls.empty()) {
-                        element_nulls.resize(values.size(), 0);
-                    }
-                    element_nulls[row] = 1;
-                }
-            }
+    if (array_element && primitive == TYPE_VARIANT) {
+        VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
+        for (const auto value : values) {
+            auto row = builder.begin_row();
+            row.add_value(value);
+            row.finish();
         }
-        if (primitive == TYPE_JSONB) {
-            return variant_cast::cast_variant_refs_to_jsonb(state, values, element_nulls, output);
-        }
-        return variant_cast::cast_variant_refs_to_string(state, values, element_nulls, output);
-    }
-    if (array_element && !variant_cast::is_supported_scalar_target(type)) {
-        if (primitive == TYPE_VARIANT) {
-            VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
-            for (const auto value : values) {
-                auto row = builder.begin_row();
-                row.add_value(value);
-                row.finish();
-            }
-            auto column = ColumnVariantV2::create();
-            column->insert_encoded_batch(builder.finish_batch());
-            *output = make_nullable(std::move(column));
-            return Status::OK();
-        }
-        *output = variant_cast::make_all_null_column(type, values.size());
+        auto column = ColumnVariantV2::create();
+        column->insert_encoded_batch(builder.finish_batch());
+        *output = make_nullable(std::move(column));
         return Status::OK();
     }
     return cast_declared_scalar(state, values, type, output);

@@ -39,11 +39,14 @@
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_ipv4.h"
+#include "core/data_type/data_type_ipv6.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_timestamp_ns.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type_serde/data_type_serde.h"
@@ -55,6 +58,7 @@
 #include "core/value/variant/variant_assembler.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
+#include "core/value/variant/variant_scalar.h"
 #include "exec/common/variant_util.h"
 #include "exec/rowid_fetcher.h"
 #include "exprs/function/search/function_search.h"
@@ -300,6 +304,347 @@ TEST(VariantPathBuilderTest, DeclaredDatetimeBatchHonorsTargetScale) {
     const auto& column = assert_cast<const ColumnNullable&>(*builder.column());
     const auto& datetimes = assert_cast<const ColumnDateTimeV2&>(column.get_nested_column());
     EXPECT_EQ(datetimes.get_element(0).microsecond(), 124000);
+}
+
+TEST(VariantPathBuilderTest, DeclaredNativeTimestampUsesStorageTimeZoneAndTargetPrecision) {
+    struct TestCase {
+        bool utc_adjusted;
+        DataTypePtr type;
+        std::array<std::string_view, 2> expected;
+    };
+    const auto datetime = std::make_shared<DataTypeDateTimeV2>(6);
+    // The storage RuntimeState uses the default +08:00 zone for a UTC-adjusted timestamp.
+    const std::array<TestCase, 3> cases {{
+            {false, datetime, {"2024-02-29 12:34:56.123457", "1970-01-01 00:00:00.000000"}},
+            {true, datetime, {"2024-02-29 20:34:56.123456", "1970-01-01 07:59:59.999999"}},
+            {true,
+             std::make_shared<DataTypeTimeStampNs>(),
+             {"2024-02-29 20:34:56.123456789", "1970-01-01 07:59:59.999999999"}},
+    }};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.type->get_name());
+        SCOPED_TRACE(test.utc_adjusted);
+        for (bool as_array : {false, true}) {
+            SCOPED_TRACE(as_array);
+            VariantBatchBuilder input;
+            for (int64_t nanos : {1709210096123456789L, -1L}) {
+                auto row = input.begin_row();
+                if (as_array) {
+                    auto array = row.start_array();
+                    row.add_timestamp_nanos(nanos, test.utc_adjusted);
+                    row.add_null();
+                    array.finish();
+                } else {
+                    row.add_timestamp_nanos(nanos, test.utc_adjusted);
+                }
+                row.finish();
+            }
+            const auto values = input.finish_batch();
+            segment_v2::VariantPathBuilder builder(PathInData("dt"));
+            const DataTypePtr type =
+                    as_array ? DataTypePtr(std::make_shared<DataTypeArray>(test.type)) : test.type;
+            ASSERT_TRUE(builder.bind_declared_type(type).ok());
+            for (size_t row = 0; row < values.num_rows(); ++row) {
+                ASSERT_TRUE(builder.append(values.value_at(row), row).ok());
+            }
+            auto status = builder.flush_declared();
+            ASSERT_TRUE(status.ok()) << status;
+            ColumnPtr materialized;
+            ASSERT_TRUE(builder.materialize(&materialized).ok());
+            const auto& rows = assert_cast<const ColumnNullable&>(*materialized);
+            ASSERT_EQ(rows.size(), 2);
+            ASSERT_FALSE(rows.has_null());
+            const IColumn* data = &rows.get_nested_column();
+            size_t second = 1;
+            if (as_array) {
+                const auto& array = assert_cast<const ColumnArray&>(*data);
+                ASSERT_THAT(array.get_offsets(), testing::ElementsAre(2, 4));
+                const auto& elements = assert_cast<const ColumnNullable&>(array.get_data());
+                ASSERT_THAT(elements.get_null_map_data(), testing::ElementsAre(0, 1, 0, 1));
+                data = &elements.get_nested_column();
+                second = 2;
+            }
+            EXPECT_EQ(test.type->to_string(*data, 0), test.expected[0]);
+            EXPECT_EQ(test.type->to_string(*data, second), test.expected[1]);
+        }
+    }
+}
+
+TEST(VariantPathBuilderTest, DeclaredNativeValuesKeepStorageStringFormat) {
+    const auto string = std::make_shared<DataTypeString>();
+    const std::array<std::string_view, 4> expected {"00:00:00.000001", R"("<BINARY>abc<BINARY>")",
+                                                    "2024-02-29 12:34:56.123456789+00:00", "null"};
+    const auto append = [](auto& row, size_t index) {
+        switch (index) {
+        case 0:
+            row.add_time_ntz_micros(1);
+            break;
+        case 1:
+            row.add_binary(StringRef("abc", 3));
+            break;
+        case 2:
+            row.add_timestamp_nanos(1709210096123456789L, true);
+            break;
+        case 3:
+            row.add_string(StringRef("null", 4));
+            break;
+        }
+    };
+    for (bool as_array : {false, true}) {
+        SCOPED_TRACE(as_array);
+        VariantBatchBuilder input;
+        if (as_array) {
+            auto row = input.begin_row();
+            auto array = row.start_array();
+            for (size_t index = 0; index < expected.size(); ++index) {
+                append(row, index);
+            }
+            row.add_null();
+            array.finish();
+            row.finish();
+        } else {
+            for (size_t index = 0; index < expected.size(); ++index) {
+                auto row = input.begin_row();
+                append(row, index);
+                row.finish();
+            }
+        }
+        const auto values = input.finish_batch();
+        const size_t row_count = as_array ? 1 : expected.size();
+        segment_v2::VariantPathBuilder builder(PathInData("s"));
+        const DataTypePtr type =
+                as_array ? DataTypePtr(std::make_shared<DataTypeArray>(string)) : string;
+        ASSERT_TRUE(builder.bind_declared_type(type).ok());
+        for (size_t row = 0; row < row_count; ++row) {
+            ASSERT_TRUE(builder.append(values.value_at(row), row).ok());
+        }
+        auto status = builder.flush_declared();
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& rows = assert_cast<const ColumnNullable&>(*builder.column());
+        ASSERT_EQ(rows.size(), row_count);
+        EXPECT_FALSE(rows.has_null());
+        const ColumnNullable* data = &rows;
+        if (as_array) {
+            const auto& array = assert_cast<const ColumnArray&>(rows.get_nested_column());
+            EXPECT_THAT(array.get_offsets(), testing::ElementsAre(expected.size() + 1));
+            data = &assert_cast<const ColumnNullable&>(array.get_data());
+            EXPECT_TRUE(data->is_null_at(expected.size()));
+        }
+        const auto& strings = assert_cast<const ColumnString&>(data->get_nested_column());
+        for (size_t index = 0; index < expected.size(); ++index) {
+            EXPECT_FALSE(data->is_null_at(index));
+            EXPECT_EQ(strings.get_data_at(index).to_string(), expected[index]);
+        }
+    }
+}
+
+TEST(VariantPathBuilderTest, DeclaredTypeMatrixPreservesValuesAcrossBatchesAndArrays) {
+    // Every physical scalar encoding, including integer/decimal widths and both string encodings.
+    const std::string long_string(VARIANT_MAX_SHORT_STRING_SIZE + 1, 'x');
+    const std::array scalars {
+            VariantScalarRef::null_value(),
+            VariantScalarRef::boolean(true),
+            VariantScalarRef::boolean(false),
+            VariantScalarRef::integer(42, 1),
+            VariantScalarRef::integer(42, 2),
+            VariantScalarRef::integer(42, 4),
+            VariantScalarRef::integer(9007199254740993L, 8),
+            VariantScalarRef::float64(1.25),
+            VariantScalarRef::decimal(125, 2, 4),
+            VariantScalarRef::decimal(125, 2, 8),
+            VariantScalarRef::decimal(1250, 3, 16),
+            VariantScalarRef::date(0),
+            VariantScalarRef::timestamp_micros(123456, true),
+            VariantScalarRef::timestamp_micros(123456, false),
+            VariantScalarRef::float32(1.25F),
+            VariantScalarRef::binary(StringRef("abc", 3)),
+            VariantScalarRef::string(StringRef(long_string.data(), long_string.size())),
+            VariantScalarRef::time_ntz_micros(1),
+            VariantScalarRef::timestamp_nanos(123456789, true),
+            VariantScalarRef::timestamp_nanos(123456789, false),
+            VariantScalarRef::uuid({}),
+            VariantScalarRef::string(StringRef("7", 1)),
+    };
+    static_assert(scalars.size() == VARIANT_MAX_PRIMITIVE_ID + 2);
+
+    VariantBatchBuilder inputs;
+    for (const auto& scalar : scalars) {
+        auto row = inputs.begin_row();
+        row.add_scalar(scalar);
+        row.finish();
+    }
+    const size_t largeint_index = scalars.size();
+    {
+        auto row = inputs.begin_row();
+        row.add_largeint(static_cast<__int128>(1) << 63);
+        row.finish();
+    }
+    for (std::string_view text : {"127.0.0.1", "::1", "550e8400-e29b-41d4-a716-446655440000",
+                                  "2024-02-29", "2024-02-29 12:34:56.123456789"}) {
+        auto row = inputs.begin_row();
+        row.add_string(StringRef(text.data(), text.size()));
+        row.finish();
+    }
+    {
+        auto row = inputs.begin_row();
+        auto object = row.start_object();
+        object.add_key(StringRef("a", 1));
+        row.add_int(1);
+        object.finish();
+        row.finish();
+    }
+    {
+        auto row = inputs.begin_row();
+        auto array = row.start_array();
+        row.add_int(1);
+        row.add_null();
+        array.finish();
+        row.finish();
+    }
+    const auto values = inputs.finish_batch();
+    for (size_t index = 0; index <= VARIANT_MAX_PRIMITIVE_ID; ++index) {
+        EXPECT_EQ(values.value_at(index).primitive_id(), static_cast<VariantPrimitiveId>(index));
+    }
+    EXPECT_EQ(values.value_at(scalars.size() - 1).basic_type(), VariantBasicType::SHORT_STRING);
+
+    const DataTypes targets {
+            std::make_shared<DataTypeBool>(),
+            std::make_shared<DataTypeInt8>(),
+            std::make_shared<DataTypeInt16>(),
+            std::make_shared<DataTypeInt32>(),
+            std::make_shared<DataTypeInt64>(),
+            std::make_shared<DataTypeInt128>(),
+            std::make_shared<DataTypeFloat32>(),
+            std::make_shared<DataTypeFloat64>(),
+            std::make_shared<DataTypeDecimal32>(9, 2),
+            std::make_shared<DataTypeDecimal64>(18, 2),
+            std::make_shared<DataTypeDecimal128>(38, 2),
+            std::make_shared<DataTypeDateV2>(),
+            std::make_shared<DataTypeDateTimeV2>(6),
+            std::make_shared<DataTypeTimeStampNs>(),
+            std::make_shared<DataTypeIPv4>(),
+            std::make_shared<DataTypeIPv6>(),
+            std::make_shared<DataTypeUUID>(),
+            std::make_shared<DataTypeString>(),
+    };
+    for (const auto& target : targets) {
+        SCOPED_TRACE(target->get_name());
+        using Result = std::optional<std::string>;
+        std::vector<Result> single(values.num_rows());
+        for (size_t index = 1; index < values.num_rows(); ++index) {
+            SCOPED_TRACE(index);
+            segment_v2::VariantPathBuilder builder(PathInData("single"));
+            ASSERT_TRUE(builder.bind_declared_type(target).ok());
+            auto status = builder.append(values.value_at(index), 0);
+            ASSERT_TRUE(status.ok()) << status;
+            status = builder.flush_declared();
+            ASSERT_TRUE(status.ok()) << status;
+            if (!builder.is_null_at(0)) {
+                const auto& data = assert_cast<const ColumnNullable&>(*builder.column());
+                single[index] = target->to_string(data.get_nested_column(), 0);
+            }
+        }
+        if (target->get_primitive_type() != TYPE_STRING) {
+            EXPECT_FALSE(single[static_cast<size_t>(VariantPrimitiveId::BINARY)].has_value());
+            EXPECT_FALSE(
+                    single[static_cast<size_t>(VariantPrimitiveId::TIME_NTZ_MICROS)].has_value());
+        } else {
+            EXPECT_EQ(single[largeint_index], "9223372036854775808");
+        }
+
+        segment_v2::VariantPathBuilder mixed(PathInData("mixed"));
+        ASSERT_TRUE(mixed.bind_declared_type(target).ok());
+        VariantBatchBuilder array_input;
+        auto row = array_input.begin_row();
+        auto array = row.start_array();
+        // A reversed batch with gaps covers ordering and makes every NULL position observable.
+        for (size_t index = values.num_rows(); index-- > 0;) {
+            const auto value = values.value_at(index);
+            row.add_value(value);
+            if (!value.is_null()) {
+                const size_t row_id = 2 * (values.num_rows() - index);
+                ASSERT_TRUE(mixed.append(value, row_id).ok());
+            }
+        }
+        array.finish();
+        row.finish();
+        const auto array_values = array_input.finish_batch();
+        ASSERT_TRUE(mixed.complete_rows(2 * values.num_rows() + 1).ok());
+        auto status = mixed.flush_declared();
+        ASSERT_TRUE(status.ok()) << status;
+
+        segment_v2::VariantPathBuilder array_builder(PathInData("arr"));
+        ASSERT_TRUE(array_builder.bind_declared_type(std::make_shared<DataTypeArray>(target)).ok());
+        ASSERT_TRUE(array_builder.append(array_values.value_at(0), 0).ok());
+        status = array_builder.flush_declared();
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(array_builder.non_null_rows(), 1);
+        const auto& array_rows = assert_cast<const ColumnNullable&>(*array_builder.column());
+        const auto& array_column = assert_cast<const ColumnArray&>(array_rows.get_nested_column());
+        ASSERT_THAT(array_column.get_offsets(), testing::ElementsAre(values.num_rows()));
+        const auto& elements = assert_cast<const ColumnNullable&>(array_column.get_data());
+        const auto& mixed_rows = assert_cast<const ColumnNullable&>(*mixed.column());
+        size_t stored = 0;
+        for (size_t index = values.num_rows(); index-- > 0;) {
+            SCOPED_TRACE(index);
+            const size_t position = values.num_rows() - 1 - index;
+            const size_t row_id = 2 * (position + 1);
+            EXPECT_TRUE(mixed.is_null_at(row_id - 1));
+            EXPECT_EQ(mixed.is_null_at(row_id), !single[index].has_value());
+            EXPECT_EQ(elements.is_null_at(position), !single[index].has_value());
+            if (single[index]) {
+                ASSERT_LT(stored, mixed.non_null_rows());
+                EXPECT_EQ(mixed.rowids()[stored], row_id);
+                EXPECT_EQ(target->to_string(mixed_rows.get_nested_column(), stored++),
+                          *single[index]);
+                EXPECT_EQ(target->to_string(elements.get_nested_column(), position),
+                          *single[index]);
+            }
+        }
+        EXPECT_EQ(mixed.non_null_rows(), stored);
+    }
+}
+
+TEST(VariantPathBuilderTest, DeclaredConversionKeepsRowsAtPendingBatchBoundary) {
+    VariantBatchBuilder input;
+    {
+        auto row = input.begin_row();
+        row.add_string(StringRef("42", 2));
+        row.finish();
+    }
+    {
+        auto row = input.begin_row();
+        row.add_int(7);
+        row.finish();
+    }
+    {
+        auto row = input.begin_row();
+        row.add_string(StringRef("bad", 3));
+        row.finish();
+    }
+    const auto values = input.finish_batch();
+    segment_v2::VariantPathBuilder builder(PathInData("n"));
+    ASSERT_TRUE(builder.bind_declared_type(std::make_shared<DataTypeInt64>()).ok());
+    for (size_t row = 0; row < 4097; ++row) {
+        // The first value enters the pending buffer. Include direct values and NULL conversion
+        // results on both sides of its automatic flush at 4096 input rows.
+        ASSERT_TRUE(builder.append(values.value_at(row % values.num_rows()), row).ok());
+    }
+    ASSERT_TRUE(builder.flush_declared().ok());
+    ColumnPtr result;
+    ASSERT_TRUE(builder.materialize(&result).ok());
+    const auto& column = assert_cast<const ColumnNullable&>(*result);
+    ASSERT_EQ(column.size(), 4097);
+    const auto& numbers = assert_cast<const ColumnInt64&>(column.get_nested_column());
+    for (size_t row = 0; row < column.size(); ++row) {
+        SCOPED_TRACE(row);
+        if (row % 3 == 2) {
+            EXPECT_TRUE(column.is_null_at(row));
+        } else {
+            EXPECT_FALSE(column.is_null_at(row));
+            EXPECT_EQ(numbers.get_element(row), row % 3 == 0 ? 42 : 7);
+        }
+    }
 }
 
 TEST(VariantPathBuilderTest, DeclaredIntegerArrayKeepsDirectPathAndChecksRange) {
