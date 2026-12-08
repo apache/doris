@@ -42,6 +42,7 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/iceberg_scan_semantics.h"
+#include "format_v2/avro/avro_encryption_test_util.h"
 #include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/parquet/parquet_reader.h"
 #include "io/io_common.h"
@@ -363,7 +364,8 @@ void run_mixed_id_position_delete_test(
 
     Block block = make_output_block(slots);
     bool eos = false;
-    ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    const auto read_status = reader.get_block(&block, &eos);
+    ASSERT_TRUE(read_status.ok()) << read_status;
     verify_mixed_id_position_delete_row(block, eos);
 
     ASSERT_TRUE(reader.close().ok());
@@ -869,6 +871,70 @@ TEST(IcebergPositionDeleteSysTableV2ReaderTest, IcebergAvroDeletedRowKeepsCivilN
         EXPECT_EQ(values, (std::vector<std::string> {"1970-01-01 00:00:00.000000000",
                                                      "1969-12-31 23:59:59.999999999"}));
         EXPECT_TRUE(reader.close().ok());
+    }
+}
+
+void check_encrypted_avro_position_key(int failure) {
+    const std::string path = std::string(test::AVRO_ENCRYPTION_FIXTURES) + "position.avro";
+    const auto type = make_nullable(std::make_shared<DataTypeInt64>());
+    ObjectPool pool;
+    std::vector<SlotDescriptor*> slots {make_slot(&pool, 0, "pos", type)};
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_avro_position_system_table");
+    TFileScanRangeParams params;
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_1);
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    auto key = test::avro_encryption_key(24, 16, "avro-position");
+    if (failure == 1) {
+        key.key[0] ^= 1;
+    } else if (failure == 2) {
+        key.aad_prefix += "-wrong";
+    }
+    auto range =
+            native_position_delete_range(path, TFileFormatType::FORMAT_AVRO,
+                                         failure == 3 ? std::nullopt : std::optional(key), true);
+    range.table_format_params.iceberg_params.__set_format_version(3);
+    range.table_format_params.iceberg_params.delete_files[0].__set_file_size(
+            std::filesystem::file_size(path));
+    IcebergPositionDeleteSysTableV2Reader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {table_column(2147483545, "pos", type)},
+                             .conjuncts = {},
+                             .format = FileFormat::AVRO,
+                             .scan_params = &params,
+                             .io_ctx = std::make_shared<io::IOContext>(),
+                             .runtime_state = &state,
+                             .scanner_profile = &profile,
+                             .file_slot_descs = &slots})
+                        .ok());
+    SplitReadOptions split;
+    split.current_range = std::move(range);
+    split.current_split_format = FileFormat::AVRO;
+    auto status = reader.prepare_split(split);
+    std::vector<int64_t> positions;
+    bool eos = false;
+    while (status.ok() && !eos) {
+        Block block = make_output_block(slots);
+        status = reader.get_block(&block, &eos);
+        if (status.ok()) {
+            for (size_t row = 0; row < block.rows(); ++row) {
+                positions.push_back(nested_column(block, "pos").get_int(row));
+            }
+        }
+    }
+    if (failure == 0) {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(positions, (std::vector<int64_t> {1, 2}));
+    } else {
+        EXPECT_FALSE(status.ok());
+        EXPECT_TRUE(positions.empty());
+    }
+    EXPECT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergPositionDeleteSysTableV2ReaderTest, EncryptedAvroUsesIndependentDeleteKey) {
+    for (int failure = 0; failure < 4; ++failure) {
+        ASSERT_NO_FATAL_FAILURE(check_encrypted_avro_position_key(failure));
     }
 }
 

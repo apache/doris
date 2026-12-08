@@ -21,6 +21,10 @@
 
 #include "format_v2/file_reader.h"
 
+namespace doris {
+class ShardedKVCache;
+}
+
 namespace doris::format::avro {
 
 // Physical Avro OCF decoding. Field identities and absolute row positions are exposed to the
@@ -32,7 +36,9 @@ public:
                std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                bool enable_mapping_timestamp_tz = false, bool enable_mapping_varbinary = false,
                std::optional<GlobalRowIdContext> global_rowid_context = std::nullopt,
-               bool hive_compatible = false, bool iceberg_compatible = false);
+               bool hive_compatible = false, bool iceberg_compatible = false,
+               std::optional<TFileEncryptionInfo> encryption = std::nullopt,
+               ShardedKVCache* encrypted_file_cache = nullptr);
     ~AvroReader() override;
 
     Status init(RuntimeState* state) override;

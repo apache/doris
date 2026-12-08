@@ -692,7 +692,8 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
         format_type != TFileFormatType::FORMAT_PARQUET_PME &&
         format_type != TFileFormatType::FORMAT_ORC &&
         format_type != TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES &&
-        format_type != TFileFormatType::FORMAT_AVRO) {
+        format_type != TFileFormatType::FORMAT_AVRO &&
+        format_type != TFileFormatType::FORMAT_AVRO_ENCRYPTED) {
         return Status::NotSupported(
                 "FileScannerV2 row-id fetch supports only Parquet, encrypted Parquet, ORC and "
                 "Avro, file format={}",
@@ -1126,6 +1127,7 @@ Status FileScannerV2::_to_file_format(TFileFormatType::type format_type,
         *file_format = format::FileFormat::ORC;
         return Status::OK();
     case TFileFormatType::FORMAT_AVRO:
+    case TFileFormatType::FORMAT_AVRO_ENCRYPTED:
         *file_format = format::FileFormat::AVRO;
         return Status::OK();
     case TFileFormatType::FORMAT_JNI:
@@ -1214,6 +1216,7 @@ bool FileScannerV2::_should_enable_adaptive_batch_size(TFileFormatType::type for
     case TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES:
     // Avro produces materialized blocks and needs the same probe/EWMA byte budget.
     case TFileFormatType::FORMAT_AVRO:
+    case TFileFormatType::FORMAT_AVRO_ENCRYPTED:
     case TFileFormatType::FORMAT_CSV_PLAIN:
     case TFileFormatType::FORMAT_CSV_GZ:
     case TFileFormatType::FORMAT_CSV_BZ2:

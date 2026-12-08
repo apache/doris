@@ -441,13 +441,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             // validate every call before a cached range list can be returned.
             validateMetadataColumnReader(session, request.getColumns());
             if (icebergHandle.isSystemTable()) {
-                return planSystemTableScan(icebergHandle, request.getColumns(), request.getFilter(), session,
-                        request.getScanContext());
+                return validateAvroReaders(request, planSystemTableScan(icebergHandle, request.getColumns(),
+                        request.getFilter(), session, request.getScanContext()));
             }
             if (session == null || !session.isExternalScanTaskReuseEnabled()) {
-                return rejectRowIdScanWithoutPartitionData(request.getColumns(), planScanInternal(session,
-                        icebergHandle, request.getColumns(), request.getFilter(), request.isCountPushdown(),
-                        request.getCoarseSplitSize(), request.getScanContext()));
+                return validateAvroReaders(request, rejectRowIdScanWithoutPartitionData(request.getColumns(),
+                        planScanInternal(session, icebergHandle, request.getColumns(), request.getFilter(),
+                                request.isCountPushdown(), request.getCoarseSplitSize(), request.getScanContext())));
             }
             // Statement-scoped reuse: within one statement the identical scan (same table, same
             // snapshot/ref/schema pin, same filter, same COUNT pushdown) plans once and every
@@ -469,10 +469,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             Map<IcebergScanReuseKey, List<ConnectorScanRange>> scanReuse = session.getStatementScope()
                     .computeIfAbsentForPlanning(memoKey, () -> new ConcurrentHashMap<>());
             IcebergScanReuseKey reuseKey = new IcebergScanReuseKey(icebergHandle, request);
-            return rejectRowIdScanWithoutPartitionData(request.getColumns(), scanReuse.computeIfAbsent(reuseKey,
-                    k -> Collections.unmodifiableList(planScanInternal(session,
-                            icebergHandle, request.getColumns(), request.getFilter(),
-                            request.isCountPushdown(), request.getCoarseSplitSize(), request.getScanContext()))));
+            return validateAvroReaders(request, rejectRowIdScanWithoutPartitionData(request.getColumns(),
+                    scanReuse.computeIfAbsent(reuseKey, k -> Collections.unmodifiableList(planScanInternal(session,
+                            icebergHandle, request.getColumns(), request.getFilter(), request.isCountPushdown(),
+                            request.getCoarseSplitSize(), request.getScanContext())))));
         } catch (RuntimeException e) {
             // Normal data scans and native position_deletes run on File Scanner V2. Keep the serialized JNI
             // system-table route untouched because its deferred reads belong to the V1 scanner contract.
@@ -480,6 +480,24 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 throw IcebergExceptionUtils.wrapMetadataReadFailure(icebergHandle, e);
             }
             throw e;
+        }
+    }
+
+    private static List<ConnectorScanRange> validateAvroReaders(ConnectorScanRequest request,
+            List<ConnectorScanRange> ranges) {
+        // Recheck cached plans as well: backend eligibility belongs to this request, not the memo key.
+        boolean supported = request.allBackendsSupport("native-avro-reader");
+        for (ConnectorScanRange range : ranges) {
+            validateAvroReader(supported, (IcebergScanRange) range);
+        }
+        return ranges;
+    }
+
+    private static void validateAvroReader(boolean supported, IcebergScanRange range) {
+        // FORMAT_AVRO alone is insufficient: older BEs reserve its ID but reject native reads.
+        if (!supported && range.requiresAvroReader()) {
+            throw new DorisConnectorException("Iceberg Avro reads require native-avro-reader support "
+                    + "on every eligible backend; upgrade the selected backends before reading Avro data or deletes");
         }
     }
 
@@ -632,7 +650,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             return new IcebergStreamingSplitSource(tasks, table, scanSchema, formatVersion, partitioned,
                     orderedPartitionKeys, zone, uriNormalizer, sliceSize, request.getCoarseSplitSize(),
                     iceHandle.getRewriteFileScope(), iceHandle, readControl, requiresRowId(columns),
-                    request.getScanContext());
+                    request.getScanContext(), request.allBackendsSupport("native-avro-reader"));
         } catch (RuntimeException e) {
             throw IcebergExceptionUtils.wrapMetadataReadFailure(iceHandle, e);
         }
@@ -832,6 +850,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private final Set<String> rewriteScope;
         private final IcebergTableHandle handle;
         private final boolean requiresRowId;
+        private final boolean supportsAvro;
         // Lazily opened on first hasNext() so the ctor never throws — iceberg's ParallelIterable submits
         // manifest readers in tasks.iterator(), which can fail; opening it eagerly here would throw out of
         // streamSplits() BEFORE the source is returned, leaking the planFiles() iterable (the engine pump's
@@ -852,7 +871,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
                 UnaryOperator<String> uriNormalizer, long sliceSize, long coarseSplitSize, Set<String> rewriteScope,
                 IcebergTableHandle handle, ManifestReadControl readControl, boolean requiresRowId,
-                ConnectorScanContext scanContext) {
+                ConnectorScanContext scanContext, boolean supportsAvro) {
             this.tasks = tasks;
             this.readControl = readControl;
             this.scanContext = scanContext;
@@ -868,6 +887,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             this.rewriteScope = rewriteScope;
             this.handle = handle;
             this.requiresRowId = requiresRowId;
+            this.supportsAvro = supportsAvro;
         }
 
         @Override
@@ -899,6 +919,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                             orderedPartitionKeys, zone, uriNormalizer, sliceSize, coarseSplitSize,
                             rewriteScope, null, scratch, scanContext::checkCancelled);
                     if (range != null) {
+                        validateAvroReader(supportsAvro, range);
                         if (requiresRowId) {
                             rejectRowIdRangeWithoutPartitionData(range);
                         }
@@ -2175,7 +2196,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         IcebergFileEncryption encryption = fileEncryption(dataFile, table, checkCancelled);
         encryptionBudget.addEncryption(encryption);
         // Only a data-file key constrains this format: plaintext ORC may have independently encrypted deletes.
-        if (encryption != null && !"parquet".equals(fileFormat)) {
+        if (encryption != null && !"parquet".equals(fileFormat) && !"avro".equals(fileFormat)) {
             throw new IllegalArgumentException("Iceberg encryption [UNSUPPORTED_FILE_FORMAT]");
         }
         PerFileScratch file = scratch != null ? scratch : new PerFileScratch();
@@ -2242,6 +2263,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
 
     private static IcebergFileEncryption deleteFileEncryption(DeleteFile delete) {
         if (delete.keyMetadata() != null && delete.format() != FileFormat.PARQUET
+                && delete.format() != FileFormat.AVRO
                 && !(delete.format() == FileFormat.PUFFIN && delete.content() == FileContent.POSITION_DELETES)) {
             throw new IllegalArgumentException("Iceberg encryption [UNSUPPORTED_FILE_FORMAT]");
         }

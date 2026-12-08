@@ -33,13 +33,13 @@ public class ConnectorBackendCapabilitiesTest {
     @Test
     public void sessionUsesOnlyBackendsSelectedForThisStatement() {
         Backend selected = Mockito.mock(Backend.class);
-        Mockito.when(selected.getConnectorCapabilities()).thenReturn(Set.of("paimon-rust-reader"));
+        Mockito.when(selected.getConnectorCapabilities()).thenReturn(Set.of("paimon-rust-reader", "native-avro-reader"));
         try (MockedStatic<FederationBackendPolicy> policy = Mockito.mockStatic(FederationBackendPolicy.class)) {
             policy.when(FederationBackendPolicy::getQueryAvailableBackends)
                     .thenReturn(Collections.singletonList(selected));
             ConnectorSessionImpl session = new ConnectorSessionImpl("q", "user", "UTC", "en", 1, "catalog",
                     Collections.emptyMap(), Collections.emptyMap());
-            Assertions.assertEquals(Set.of("paimon-rust-reader"), session.getBackendCapabilities());
+            Assertions.assertEquals(Set.of("paimon-rust-reader", "native-avro-reader"), session.getBackendCapabilities());
             policy.verify(FederationBackendPolicy::getQueryAvailableBackends);
         }
     }
@@ -48,7 +48,7 @@ public class ConnectorBackendCapabilitiesTest {
     public void selectedOldBackendStillPreventsAdmission() {
         Backend current = Mockito.mock(Backend.class);
         Backend old = Mockito.mock(Backend.class);
-        Mockito.when(current.getConnectorCapabilities()).thenReturn(Set.of("paimon-rust-reader"));
+        Mockito.when(current.getConnectorCapabilities()).thenReturn(Set.of("paimon-rust-reader", "native-avro-reader"));
         Mockito.when(old.getConnectorCapabilities()).thenReturn(Collections.emptySet());
         Assertions.assertTrue(ConnectorBackendCapabilities.intersect(List.of(current, old)).isEmpty());
         Assertions.assertTrue(ConnectorBackendCapabilities.intersect(Collections.emptyList()).isEmpty());

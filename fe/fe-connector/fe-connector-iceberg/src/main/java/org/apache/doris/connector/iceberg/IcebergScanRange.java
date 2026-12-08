@@ -235,6 +235,12 @@ public class IcebergScanRange implements ConnectorScanRange {
         return fileFormat;
     }
 
+    boolean requiresAvroReader() {
+        // An otherwise Parquet/ORC range can still open an Avro position/equality delete file.
+        return "avro".equalsIgnoreCase(fileFormat) || positionDeleteFileFormat == TFileFormatType.FORMAT_AVRO
+                || deleteFiles.stream().anyMatch(file -> file.fileFormat == TFileFormatType.FORMAT_AVRO);
+    }
+
     /**
      * The table-format-type string BE uses to select its Iceberg reader, mirroring paimon's
      * {@code "paimon"}. The connector owns this string: fe-core forwards whatever it returns to BE, and
@@ -385,7 +391,11 @@ public class IcebergScanRange implements ConnectorScanRange {
             // (file_scanner.cpp:103-113, file_scanner_v2.cpp:75-125). The top-level content field is otherwise
             // deprecated and unset on ordinary data ranges — which is exactly what keeps them out of this
             // reader. Consequently the data path MUST NEVER set content to 1 or 3.
-            rangeDesc.setFormatType(nativeEncryption ? TFileFormatType.FORMAT_PARQUET_PME : positionDeleteFileFormat);
+            // System scans retain the delete file's physical reader and its protected wire marker.
+            rangeDesc.setFormatType(nativeEncryption
+                    ? (positionDeleteFileFormat == TFileFormatType.FORMAT_AVRO
+                            ? TFileFormatType.FORMAT_AVRO_ENCRYPTED : TFileFormatType.FORMAT_PARQUET_PME)
+                    : positionDeleteFileFormat);
             formatDesc.setTableLevelRowCount(-1);
             fileDesc.setContent(positionDeleteContent);
             if (partitionSpecId != null) {
@@ -478,7 +488,8 @@ public class IcebergScanRange implements ConnectorScanRange {
         if (nativeEncryption) {
             // Older readers may ignore optional key fields; a distinct physical wire value must stop them.
             // Independent delete encryption protects this range without changing its physical data format.
-            rangeDesc.setFormatType("orc".equals(fileFormat) ? TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES
+            rangeDesc.setFormatType("avro".equals(fileFormat) ? TFileFormatType.FORMAT_AVRO_ENCRYPTED
+                    : "orc".equals(fileFormat) ? TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES
                     : TFileFormatType.FORMAT_PARQUET_PME);
         } else if ("orc".equals(fileFormat)) {
             rangeDesc.setFormatType(TFileFormatType.FORMAT_ORC);

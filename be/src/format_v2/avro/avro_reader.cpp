@@ -17,6 +17,8 @@
 
 #include "format_v2/avro/avro_reader.h"
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <array>
 #include <avro/Generic.hh>
@@ -54,6 +56,7 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
+#include "format/encryption/aes_gcm_file_reader.h"
 #include "format_v2/avro/avro_container_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/materialized_reader_util.h"
@@ -1018,6 +1021,16 @@ size_t datum_scratch_bytes(const ::avro::GenericDatum& datum, const AvroTemporal
 } // namespace
 
 struct AvroReader::Impl {
+    std::optional<TFileEncryptionInfo> encryption;
+    ShardedKVCache* encrypted_file_cache = nullptr;
+    void clear_key() {
+        if (encryption.has_value()) {
+            OPENSSL_cleanse(encryption->key.data(), encryption->key.size());
+            encryption.reset();
+        }
+    }
+    ~Impl() { clear_key(); }
+
     std::shared_ptr<MemTrackerLimiter> memory_tracker;
     DorisVector<ReservedMemoryToken> reservations;
     int64_t accounted_scratch = 0;
@@ -1173,9 +1186,12 @@ AvroReader::AvroReader(std::shared_ptr<io::FileSystemProperties>& system_propert
                        std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                        bool enable_mapping_timestamp_tz, bool enable_mapping_varbinary,
                        std::optional<GlobalRowIdContext> global_rowid_context, bool hive_compatible,
-                       bool iceberg_compatible)
+                       bool iceberg_compatible, std::optional<TFileEncryptionInfo> encryption,
+                       ShardedKVCache* encrypted_file_cache)
         : FileReader(system_properties, file_description, std::move(io_ctx), profile),
           _impl(std::make_unique<Impl>()) {
+    _impl->encryption = std::move(encryption);
+    _impl->encrypted_file_cache = encrypted_file_cache;
     _impl->hive_compatible = hive_compatible;
     _impl->temporal.hive_compatible = hive_compatible;
     _impl->iceberg_compatible = iceberg_compatible;
@@ -1193,6 +1209,19 @@ Status AvroReader::init(RuntimeState* state) {
     _impl->temporal.io_context = _io_ctx;
     _impl->memory_tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     RETURN_IF_ERROR(FileReader::init(state));
+    if (_impl->encryption.has_value()) {
+        // OCF splits and row positions address plaintext; the physical descriptor retains ciphertext size.
+        const auto status = AesGcmFileReader::create(_tracing_file_reader,
+                                                     {.properties = *_system_properties,
+                                                      .file = *_file_description,
+                                                      .encryption = *_impl->encryption,
+                                                      .state = state,
+                                                      .profile = _profile,
+                                                      .cache = _impl->encrypted_file_cache},
+                                                     _io_ctx.get(), &_tracing_file_reader);
+        _impl->clear_key();
+        RETURN_IF_ERROR(status);
+    }
     if (_profile != nullptr) {
         file_scan_profile::ensure_hierarchy(_profile);
         _impl->total_time = ADD_CHILD_TIMER_WITH_LEVEL(_profile, "AvroReader",
@@ -1485,6 +1514,7 @@ Status AvroReader::get_block(Block* file_block, size_t* rows, bool* eof) {
 }
 
 Status AvroReader::close() {
+    _impl->clear_key();
     if (_impl->memory_tracker != nullptr) {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_impl->memory_tracker);
         _impl->datum.reset();

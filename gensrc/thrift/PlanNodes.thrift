@@ -136,8 +136,10 @@ enum TFileFormatType {
     FORMAT_MONGODB = 21,
     // Older readers must reject this format instead of ignoring optional file or delete keys.
     FORMAT_PARQUET_PME = 22,
-    // Plaintext ORC data with independently encrypted Parquet deletes or AGS1 deletion vectors.
-    FORMAT_ORC_ENCRYPTED_DELETES = 23
+    // Plaintext ORC data with independently encrypted delete resources.
+    FORMAT_ORC_ENCRYPTED_DELETES = 23,
+    // AGS1 Avro data, or plaintext Avro data with independently encrypted delete resources.
+    FORMAT_AVRO_ENCRYPTED = 24
 }
 
 // In previous versions, the data compression format and file format were stored together, as TFileFormatType,

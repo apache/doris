@@ -544,6 +544,7 @@ protected:
     std::shared_ptr<FileScanRequest> _file_scan_request;
     std::unique_ptr<ScanTask> _current_task;
     std::optional<TFileEncryptionInfo> _current_file_encryption;
+    ShardedKVCache* _encrypted_file_cache = nullptr;
     // Range-level compression has higher priority than scan-param compression. TVF/load can keep
     // the logical format as CSV/TEXT while carrying the concrete compression such as GZ or LZO on
     // each TFileRangeDesc, matching the old FileScanner reader contract.

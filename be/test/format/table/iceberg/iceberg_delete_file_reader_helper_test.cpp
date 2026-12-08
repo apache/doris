@@ -25,6 +25,7 @@
 #include <parquet/arrow/writer.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -44,6 +45,7 @@
 #include "exec/common/endian.h"
 #include "format/format_common.h"
 #include "format/table/deletion_vector_reader.h"
+#include "format_v2/avro/avro_encryption_test_util.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/hdfs_util.h"
 #include "roaring/roaring64map.hh"
@@ -1317,6 +1319,36 @@ TEST(IcebergDeleteFileReaderHelperTest, LocalUriPositionDeletesOpenWithS3OutputP
     }
 }
 
+TEST(IcebergDeleteFileReaderHelperTest, CooperativeStopDoesNotCompleteAnAvroDeleteRewrite) {
+    RuntimeProfile profile("stopped_avro_rewrite");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    IcebergDeleteFileIOContext context(&state);
+    auto token = std::make_shared<std::atomic_bool>(false);
+    context.io_ctx.scan_stop_token = token;
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    TIcebergDeleteFileDesc file;
+    file.__set_path(
+            "./be/test/format_v2/avro/test_data/iceberg_timestamps/iceberg_position_deletes.avro");
+    file.__set_file_format(TFileFormatType::FORMAT_AVRO);
+    auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+    options.batch_size = 1;
+    class StopAfterFirstPosition : public IcebergPositionDeleteVisitor {
+    public:
+        explicit StopAfterFirstPosition(std::atomic_bool& stopped) : token(stopped) {}
+        Status visit(const std::string&, int64_t) override {
+            ++rows;
+            token.store(true);
+            return Status::OK();
+        }
+        std::atomic_bool& token;
+        size_t rows = 0;
+    } visitor(*token);
+    const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+    EXPECT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
+    EXPECT_EQ(visitor.rows, 1);
+}
+
 TEST(IcebergDeleteFileReaderHelperTest, IcebergAvroUnprojectedCivilNanosRowPreservesPositions) {
     RuntimeProfile profile("iceberg_avro_positions");
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
@@ -1342,7 +1374,7 @@ TEST(IcebergDeleteFileReaderHelperTest, IcebergAvroUnprojectedCivilNanosRowPrese
     EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {0, 2}));
 }
 TEST(IcebergDeleteFileReaderHelperTest, EncryptedRewriteRejectsUnsupportedFormatBeforeIo) {
-    for (const auto format : {TFileFormatType::FORMAT_AVRO, TFileFormatType::FORMAT_ORC}) {
+    for (const auto format : {TFileFormatType::FORMAT_ORC}) {
         RuntimeState state {TQueryOptions(), TQueryGlobals()};
         RuntimeProfile profile("encrypted_rewrite");
         IcebergDeleteFileIOContext context(&state);
@@ -1360,18 +1392,52 @@ TEST(IcebergDeleteFileReaderHelperTest, EncryptedRewriteRejectsUnsupportedFormat
         EXPECT_EQ(visitor.total_rows, 0);
     }
 }
-TEST(IcebergDeleteFileReaderHelperTest, EncryptedDeletionVectorRewriteRejectsBeforeIo) {
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedDeletionVectorRewriteRejectsMalformedDescriptor) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("encrypted_vector_rewrite");
     IcebergDeleteFileIOContext context(&state);
     TFileScanRangeParams params;
     params.__set_file_type(TFileType::FILE_LOCAL);
-    auto file = make_iceberg_deletion_vector("missing-encrypted-vector", 4, 16);
+    auto file = make_iceberg_deletion_vector(
+            std::string(test::AVRO_ENCRYPTION_FIXTURES) + "data.avro", 4, 16);
+    file.__set_file_size(std::filesystem::file_size(file.path));
     file.__set_encryption_info(TFileEncryptionInfo {});
     auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
     DeletionVector rows;
     const auto status = read_iceberg_deletion_vector(file, options, &rows);
     EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.to_string().find("UNSUPPORTED_FILE_FORMAT"), std::string::npos) << status;
+    EXPECT_NE(status.to_string().find("INVALID_DESCRIPTOR"), std::string::npos) << status;
 }
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedAvroRewriteUsesIndependentKeyAndTrustedLength) {
+    const std::string path = std::string(test::AVRO_ENCRYPTION_FIXTURES) + "position.avro";
+    for (const bool wrong_key : {false, true}) {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_avro_rewrite");
+        IcebergDeleteFileIOContext context(&state);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        TIcebergDeleteFileDesc file;
+        file.__set_path(path);
+        file.__set_file_format(TFileFormatType::FORMAT_AVRO);
+        file.__set_file_size(std::filesystem::file_size(path));
+        auto key = test::avro_encryption_key(24, 16, "avro-position");
+        if (wrong_key) {
+            key.key[0] ^= 1;
+        }
+        file.__set_encryption_info(key);
+        auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+        options.batch_size = 1;
+        CollectPositionDeleteVisitor visitor;
+        const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+        if (wrong_key) {
+            EXPECT_FALSE(status.ok());
+            EXPECT_EQ(visitor.total_rows, 0);
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(visitor.total_rows, 2);
+            EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {1, 2}));
+        }
+    }
+}
+
 } // namespace doris

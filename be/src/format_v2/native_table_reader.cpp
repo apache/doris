@@ -1602,7 +1602,8 @@ Status NativeTableReader::create_file_reader(std::unique_ptr<FileReader>* reader
              .profile = _scanner_profile,
              .parquet_profile_cache = _file_reader_services == nullptr
                                               ? nullptr
-                                              : _file_reader_services->parquet_profile_cache},
+                                              : _file_reader_services->parquet_profile_cache,
+             .encrypted_file_cache = _encrypted_file_cache},
             decode,
             {.params = _scan_params,
              .slots = _file_slot_descs,
@@ -1693,6 +1694,7 @@ Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
         }
         _current_task.reset();
         _current_file_encryption = options.file_encryption;
+        _encrypted_file_cache = options.cache;
         _condition_cache_source_range = options.condition_cache_source_range;
         _condition_cache_split_context = options.condition_cache_split_context;
         _condition_cache_split_participating = _condition_cache_split_context != nullptr;

@@ -23,7 +23,8 @@
 #include "format_v2/file_reader.h"
 namespace doris {
 class SlotDescriptor;
-}
+class ShardedKVCache;
+} // namespace doris
 namespace doris::format {
 namespace parquet {
 class ParquetProfileCache;
@@ -56,6 +57,7 @@ struct FileReaderServices {
     std::shared_ptr<io::IOContext> io_ctx = nullptr;
     RuntimeProfile* profile = nullptr;
     parquet::ParquetProfileCache* parquet_profile_cache = nullptr;
+    ShardedKVCache* encrypted_file_cache = nullptr;
 };
 struct FileDecodeOptions {
     bool mapping_timestamp_tz = false;

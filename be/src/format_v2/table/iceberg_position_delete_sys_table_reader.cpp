@@ -308,7 +308,8 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_split() {
     if (_delete_file_desc->__isset.encryption_info &&
         !is_iceberg_deletion_vector(*_delete_file_desc) &&
         (!_delete_file_desc->__isset.file_format ||
-         _delete_file_desc->file_format != TFileFormatType::FORMAT_PARQUET)) {
+         (_delete_file_desc->file_format != TFileFormatType::FORMAT_PARQUET &&
+          _delete_file_desc->file_format != TFileFormatType::FORMAT_AVRO))) {
         return Status::NotSupported("File encryption [UNSUPPORTED_FILE_FORMAT]");
     }
     if (is_iceberg_deletion_vector(*_delete_file_desc)) {

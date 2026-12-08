@@ -112,6 +112,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         heartbeat_result.backend_info.__set_supports_native_file_encryption(encryption);
         // The legacy boolean cannot prove the expanded reader contract to a newer FE.
         heartbeat_result.backend_info.__set_native_file_encryption_version(encryption ? 2 : 0);
+        heartbeat_result.backend_info.__set_supports_native_avro_reader(true);
     }
     watch.stop();
     if (watch.elapsed_time() > 1000L * 1000L * 1000L) {

@@ -82,6 +82,7 @@
 #include "format/format_common.h"
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/deletion_vector_reader.h"
+#include "format_v2/avro/avro_encryption_test_util.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_reader.h"
@@ -10328,6 +10329,88 @@ TEST(IcebergV2ReaderTest, AvroDataAndDeletesPreserveHiddenKeysAndAbsoluteRows) {
     EXPECT_TRUE(count_reader.close().ok());
 }
 
+TEST(IcebergV2ReaderTest, StoppedAvroDeletesNeverPublishIncompleteCacheEntries) {
+    for (const bool equality : {false, true}) {
+        for (const bool during_read : {false, true}) {
+            test::ScopedTempDirectory temp("iceberg_avro_stop");
+            const auto path = (temp.path() / "data.avro").string();
+            const auto delete_path = (temp.path() / "delete.avro").string();
+            const auto data_schema = ::avro::compileJsonSchemaFromString(
+                    R"({"type":"record","name":"data","fields":[{"name":"id","type":"int","field-id":1}]})");
+            {
+                ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), data_schema);
+                for (int32_t id : {1, 5000, 5001}) {
+                    ::avro::GenericDatum datum(data_schema);
+                    datum.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = id;
+                    writer.write(datum);
+                }
+                writer.close();
+            }
+            const auto delete_schema =
+                    equality
+                            ? data_schema
+                            : ::avro::compileJsonSchemaFromString(
+                                      R"({"type":"record","name":"del","fields":[{"name":"file_path","type":"string","field-id":2147483546},{"name":"pos","type":"long","field-id":2147483545}]})");
+            {
+                ::avro::DataFileWriter<::avro::GenericDatum> writer(delete_path.c_str(),
+                                                                    delete_schema);
+                // The second batch contains a tombstone for an actual data row absent from the prefix.
+                for (int32_t id = 1; id <= 5000; ++id) {
+                    ::avro::GenericDatum datum(delete_schema);
+                    auto& record = datum.value<::avro::GenericRecord>();
+                    if (equality) {
+                        record.fieldAt(0).value<int32_t>() = id;
+                    } else {
+                        record.fieldAt(0).value<std::string>() = path;
+                        record.fieldAt(1).value<int64_t>() = id <= 4096 ? 0 : 1;
+                    }
+                    writer.write(datum);
+                }
+                writer.close();
+            }
+            auto params = make_local_parquet_scan_params();
+            params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+            const std::vector<ColumnDefinition> columns {
+                    make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            RuntimeProfile profile("iceberg_avro_stop");
+            ShardedKVCache cache(1);
+            auto io_ctx = std::make_shared<io::IOContext>();
+            auto token = std::make_shared<std::atomic_bool>(false);
+            io_ctx->scan_stop_token = token;
+            auto split = build_split_options(path);
+            split.current_split_format = FileFormat::AVRO;
+            split.cache = &cache;
+            auto deletion = equality ? make_iceberg_equality_delete_file(
+                                               delete_path, {1}, TFileFormatType::FORMAT_AVRO)
+                                     : make_iceberg_position_delete_file(delete_path);
+            deletion.__set_file_format(TFileFormatType::FORMAT_AVRO);
+            split.current_range.__set_table_format_params(
+                    make_iceberg_table_format_desc(path, {deletion}));
+            doris::format::iceberg::IcebergTableReader stopped;
+            init_iceberg_reader(&stopped, columns, &params, io_ctx, &state, &profile,
+                                FileFormat::AVRO);
+            {
+                ScopedDebugPoint stop(
+                        during_read ? "IcebergTableReader.delete_file.after_batch"
+                                    : "IcebergTableReader.prepare_split.before_delete_file_scan",
+                        [&] { token->store(true); });
+                const auto status = stopped.prepare_split(split);
+                EXPECT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
+                EXPECT_TRUE(token->load());
+            }
+            ASSERT_TRUE(stopped.close().ok());
+            // Another scanner must reread all deletes, rather than reuse an abandoned prefix.
+            doris::format::iceberg::IcebergTableReader retry;
+            init_iceberg_reader(&retry, columns, &params, std::make_shared<io::IOContext>(), &state,
+                                &profile, FileFormat::AVRO);
+            ASSERT_TRUE(retry.prepare_split(split).ok());
+            EXPECT_EQ(read_iceberg_ids(&retry, columns), std::vector<int32_t> {5001});
+            ASSERT_TRUE(retry.close().ok());
+        }
+    }
+}
+
 TEST(IcebergV2ReaderTest, AvroSchemaEvolutionPromotesRenamedFieldsAndFillsInitialDefaults) {
     test::ScopedTempDirectory temp("iceberg_avro_evolution");
     const auto path = (temp.path() / "old.avro").string();
@@ -11429,5 +11512,129 @@ TEST(IcebergV2ReaderTest, AvroDefaultOnlyStructsPreserveCollectionShapeAndNullEl
         }
     }
 }
+
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+SplitReadOptions encrypted_avro_split(int mode, ShardedKVCache* cache) {
+    const std::string base = test::AVRO_ENCRYPTION_FIXTURES;
+    const auto data = base + ((mode & 1) != 0 ? "data.avro" : "plain.avro");
+    const auto pos = base + ((mode & 2) != 0 ? "position.avro" : "plain_position.avro");
+    const auto eq = base + ((mode & 4) != 0 ? "equality.avro" : "plain_equality.avro");
+    auto position = make_iceberg_position_delete_file(pos);
+    position.__set_file_format(TFileFormatType::FORMAT_AVRO);
+    position.__set_file_size(std::filesystem::file_size(pos));
+    auto equality = make_iceberg_equality_delete_file(eq, {1}, TFileFormatType::FORMAT_AVRO,
+                                                      std::filesystem::file_size(eq));
+    if ((mode & 2) != 0) {
+        position.__set_encryption_info(test::avro_encryption_key(24, 16, "avro-position"));
+    }
+    if ((mode & 4) != 0) {
+        equality.__set_encryption_info(test::avro_encryption_key(32, 32, "avro-equality"));
+    }
+    auto split = build_split_options(data);
+    split.current_split_format = FileFormat::AVRO;
+    split.cache = cache;
+    // Position records retain the logical Iceberg identity independently of fixture transport.
+    auto table = make_iceberg_table_format_desc("data.avro", {position, equality}, 3);
+    if ((mode & 1) != 0) {
+        table.iceberg_params.__set_encryption_info(test::avro_encryption_key(16, 0, "avro-data"));
+    }
+    split.current_range.__set_table_format_params(table);
+    return split;
+}
+
+TFileScanRangeParams encrypted_avro_scan_params() {
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+    params.__set_current_schema_id(100);
+    params.__set_history_schema_info({external_schema(
+            100, {external_schema_field("id", 1, {}, std::nullopt,
+                                        external_primitive_type(TPrimitiveType::INT)),
+                  external_schema_field("payload", 2, {}, std::nullopt,
+                                        external_primitive_type(TPrimitiveType::STRING))})});
+    return params;
+}
+
+TEST(IcebergAvroEncryptionTest, IndependentDataAndDeleteKeysPreserveHiddenEqualityColumns) {
+    for (int mode = 0; mode < 8; ++mode) {
+        SCOPED_TRACE(mode);
+        ShardedKVCache cache(1);
+        auto split = encrypted_avro_split(mode, &cache);
+        auto params = encrypted_avro_scan_params();
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_avro_deletes");
+        auto io_ctx = std::make_shared<io::IOContext>();
+        const std::vector<ColumnDefinition> projected {
+                make_table_column(2, "payload", std::make_shared<DataTypeString>())};
+        iceberg::IcebergTableReader reader;
+        init_iceberg_reader(&reader, projected, &params, io_ctx, &state, &profile,
+                            FileFormat::AVRO);
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            const auto prepared = reader.prepare_split(split);
+            ASSERT_TRUE(prepared.ok()) << prepared;
+            bool eos = false;
+            std::vector<char> surviving;
+            while (!eos) {
+                auto block = build_table_block(projected);
+                const auto status = reader.get_block(&block, &eos);
+                ASSERT_TRUE(status.ok()) << status;
+                for (size_t row = 0; row < block.rows(); ++row) {
+                    const auto value = block.get_by_position(0).column->get_data_at(row);
+                    ASSERT_EQ(value.size, 384 * 1024);
+                    surviving.push_back(value.data[0]);
+                }
+            }
+            EXPECT_EQ(surviving, (std::vector<char> {'A', 'D'}));
+        }
+        ASSERT_TRUE(reader.close().ok());
+    }
+}
+
+TEST(IcebergAvroEncryptionTest, WrongIndependentKeysCannotReuseDeleteCacheOrMetadataCount) {
+    ShardedKVCache cache(1);
+    auto split = encrypted_avro_split(7, &cache);
+    auto params = encrypted_avro_scan_params();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_avro_key_isolation");
+    auto io_ctx = std::make_shared<io::IOContext>();
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile, FileFormat::AVRO);
+    std::vector<int32_t> ids;
+    auto status = scan_delete_encryption_split(&reader, split, columns, &ids);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(ids, (std::vector<int32_t> {1, 4}));
+    for (int resource = 0; resource < 3; ++resource) {
+        for (int failure = 0; failure < 3; ++failure) {
+            auto bad = split;
+            auto& iceberg = bad.current_range.table_format_params.iceberg_params;
+            auto& key = resource == 0 ? iceberg.encryption_info
+                                      : iceberg.delete_files[resource - 1].encryption_info;
+            if (failure == 0) {
+                key.key[0] ^= 1;
+            } else if (failure == 1) {
+                key.aad_prefix += "-wrong";
+            } else if (resource == 0) {
+                iceberg.__isset.encryption_info = false;
+            } else {
+                iceberg.delete_files[resource - 1].__isset.encryption_info = false;
+            }
+            expect_delete_split_rejection(&reader, bad, columns);
+        }
+    }
+    ids.clear();
+    status = scan_delete_encryption_split(&reader, split, columns, &ids);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(ids, (std::vector<int32_t> {1, 4}));
+    ASSERT_TRUE(reader.abort_split().ok());
+    reader._push_down_agg_type = TPushAggOp::type::COUNT;
+    reader._push_down_count_columns = std::vector<GlobalIndex>();
+    set_table_level_row_count(&split, 999);
+    const auto count = reader.prepare_split(split);
+    EXPECT_NE(count.to_string().find("AGGREGATE_UNAVAILABLE"), std::string::npos) << count;
+    ASSERT_TRUE(reader.close().ok());
+}
+#endif
 
 } // namespace doris::format

@@ -39,8 +39,9 @@ Status FileReaderFactory::create(FileFormat format, const FileReadResource& reso
                                  const FileDecodeOptions& decode, const TextFileReadOptions& text,
                                  std::unique_ptr<FileReader>* reader) {
     DORIS_CHECK(reader != nullptr);
-    if (resource.encryption.has_value() && format != FileFormat::PARQUET) {
-        // Reject before I/O: encrypted Avro/ORC bytes must never be parsed as plaintext.
+    if (resource.encryption.has_value() && format != FileFormat::PARQUET &&
+        format != FileFormat::AVRO) {
+        // Reject before I/O: encrypted unsupported-format bytes must never be parsed as plaintext.
         return Status::NotSupported("File encryption [UNSUPPORTED_FILE_FORMAT]");
     }
     auto properties = resource.properties;
@@ -64,7 +65,8 @@ Status FileReaderFactory::create(FileFormat format, const FileReadResource& reso
         *reader = std::make_unique<avro::AvroReader>(
                 properties, file, services.io_ctx, services.profile, decode.mapping_timestamp_tz,
                 true, decode.global_rowid_context, semantics.schema == SchemaInterpretation::HIVE,
-                semantics.schema == SchemaInterpretation::ICEBERG);
+                semantics.schema == SchemaInterpretation::ICEBERG, resource.encryption,
+                services.encrypted_file_cache);
         return Status::OK();
     case FileFormat::CSV:
     case FileFormat::TEXT:

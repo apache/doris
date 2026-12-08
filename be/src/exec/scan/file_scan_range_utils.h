@@ -52,7 +52,8 @@ inline const char* file_encryption_validation_error(const TFileEncryptionInfo& i
 
 inline bool is_file_encryption_format(TFileFormatType::type format) {
     return format == TFileFormatType::FORMAT_PARQUET_PME ||
-           format == TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES;
+           format == TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES ||
+           format == TFileFormatType::FORMAT_AVRO_ENCRYPTED;
 }
 
 inline Status validate_file_scan_support(const TFileScanRangeParams& params,

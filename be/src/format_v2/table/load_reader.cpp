@@ -17,6 +17,8 @@
 
 #include "format_v2/table/load_reader.h"
 
+#include <cmath>
+
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_map.h"
@@ -57,7 +59,12 @@ bool same_load_value_shape(const DataTypePtr& from, const DataTypePtr& to) {
         return true;
     }
     if (source->get_primitive_type() != target->get_primitive_type()) {
-        return false;
+        const auto a = source->get_primitive_type();
+        const auto b = target->get_primitive_type();
+        // Lossless Avro numeric widening must not force a sibling BYTES field through hex text:
+        // STRUCT<blob:BYTES,n:INT> -> STRUCT<blob:STRING,n:BIGINT> retains the original blob.
+        return (a == TYPE_INT && (b == TYPE_BIGINT || b == TYPE_LARGEINT)) ||
+               (a == TYPE_BIGINT && b == TYPE_LARGEINT) || (a == TYPE_FLOAT && b == TYPE_DOUBLE);
     }
     switch (source->get_primitive_type()) {
     case TYPE_ARRAY:
@@ -185,6 +192,26 @@ struct LoadTextNode {
             out.write('"');
             leaf->to_string(*column, row, out, options);
             out.write('"');
+        } else if (json && primitive == TYPE_BOOLEAN) {
+            // Numeric BOOL SerDes emit 1/0, which JSON accepts as integers rather than booleans.
+            const bool value = assert_cast<const ColumnUInt8&>(*column).get_element(row) != 0;
+            out.write(value ? "true" : "false", value ? 4 : 5);
+        } else if (json && (primitive == TYPE_FLOAT || primitive == TYPE_DOUBLE)) {
+            const double value =
+                    primitive == TYPE_FLOAT
+                            ? assert_cast<const ColumnFloat32&>(*column).get_element(row)
+                            : assert_cast<const ColumnFloat64&>(*column).get_element(row);
+            // Match Variant JSON's quoted nonfinite convention; bare NaN/Infinity invalidates
+            // the entire container and error-to-null parsers silently discard valid siblings.
+            if (std::isfinite(value)) {
+                leaf->to_string(*column, row, out, options);
+            } else if (std::isnan(value)) {
+                out.write("\"NaN\"", 5);
+            } else if (value > 0) {
+                out.write("\"Infinity\"", 10);
+            } else {
+                out.write("\"-Infinity\"", 11);
+            }
         } else if (primitive == TYPE_ARRAY) {
             const auto& array = assert_cast<const ColumnArray&>(*column);
             out.write('[');
@@ -304,11 +331,11 @@ struct LoadTableReader::AvroLoadState {
     }
 
     Binding choose_binding(const TExpr& tree, const TupleDescriptor& tuple,
-                           const VExprContextSPtr& expr,
-                           const std::map<size_t, VExprContextSPtr>& defaults) {
-        // Only a single direct consumer can be rebound. SET expressions keep the FE's lexical
-        // input contract, e.g. CONCAT(array_source, 'suffix') must still receive VARCHAR.
-        if (tree.nodes.size() != 2 || tree.nodes[0].num_children != 1 ||
+                           const VExprContextSPtr& expr) {
+        // Rebind only a direct first argument. JSON error-to-value parsers retain their fallback
+        // subtree; SET expressions such as CONCAT(array_source, 'suffix') stay lexical.
+        if (tree.nodes.size() < 2 ||
+            (tree.nodes[0].num_children != 1 && !needs_json(tree.nodes[0], expr)) ||
             tree.nodes[1].node_type != TExprNodeType::SLOT_REF) {
             return {};
         }
@@ -318,8 +345,9 @@ struct LoadTableReader::AvroLoadState {
                 continue;
             }
             auto& source = sources[position];
-            // Missing/defaulted values are synthesized in source-tuple coordinates first.
-            if (!source.file_position.has_value() || defaults.contains(position)) {
+            // FE declares a NULL fallback for present nullable fields too. Only an absent physical
+            // field needs default synthesis; a declaration must not suppress typed/JSON views.
+            if (!source.file_position.has_value()) {
                 return {};
             }
             const auto& root = tree.nodes[0];
@@ -370,17 +398,15 @@ struct LoadTableReader::AvroLoadState {
             const auto type = binding.view == View::TYPED
                                       ? source.type
                                       : make_nullable(std::make_shared<DataTypeString>());
-            TExpr root_only;
-            auto root =
-                    scan_params.expr_of_dest_slot.at(destination_tuple.slots()[i]->id()).nodes[0];
-            root.num_children = 0;
-            root_only.nodes.push_back(std::move(root));
             VExprContextSPtr expr;
-            RETURN_IF_ERROR(VExpr::create_expr_tree(root_only, expr));
+            RETURN_IF_ERROR(VExpr::create_expr_tree(
+                    scan_params.expr_of_dest_slot.at(destination_tuple.slots()[i]->id()), expr));
             const auto* slot = source_tuple.slots()[binding.source];
-            expr->root()->add_child(VSlotRef::create_shared(slot->id(), cast_set<int>(position),
-                                                            slot->col_unique_id(), type,
-                                                            slot->col_name()));
+            auto children = expr->root()->children();
+            children[0] = VSlotRef::create_shared(slot->id(), cast_set<int>(position),
+                                                  slot->col_unique_id(), type, slot->col_name());
+            // Replacing only the source preserves every original fallback expression and policy.
+            expr->root()->set_children(std::move(children));
             // Recreate the original root: CAST/TRY_CAST strictness and parser failure policy
             // belong to the FE expression, independently of the load's strict_mode.
             RETURN_IF_ERROR(expr->prepare(runtime, source_row));
@@ -721,8 +747,14 @@ Status LoadTableReader::prepare_output_materializer() {
     state->bindings.reserve(_destination_exprs.size());
     for (size_t i = 0; i < _destination_exprs.size(); ++i) {
         const auto& tree = _scan_params->expr_of_dest_slot.at(_destination_tuple->slots()[i]->id());
-        const auto binding = state->choose_binding(tree, *_source_tuple, _destination_exprs[i],
-                                                   _source_defaults);
+        const auto binding = state->choose_binding(tree, *_source_tuple, _destination_exprs[i]);
+        // A parser's fallback may refer to another source (or the same source lexically).
+        if (binding.view == AvroLoadState::View::JSON) {
+            const auto& children = _destination_exprs[i]->root()->children();
+            for (size_t child = 1; child < children.size(); ++child) {
+                state->require_lexical(VExprContext::create_shared(children[child]));
+            }
+        }
         if (binding.view == AvroLoadState::View::LEXICAL) {
             state->require_lexical(_destination_exprs[i]);
         }

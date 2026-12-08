@@ -66,4 +66,60 @@ suite("test_stream_load_avro_read", "p0") {
             }
         }
     }
+
+    File reviewFixture = new File(context.config.dataPath, "load_p0/stream_load/avro/review_views.avro")
+    for (boolean strict : [false, true]) {
+        for (boolean chunked : [false, true]) {
+            sql "DROP TABLE IF EXISTS avro_load_same_names"
+            sql """CREATE TABLE avro_load_same_names (id BIGINT, items VARIANT, raw_bool VARIANT,
+                raw_float VARIANT, raw_double VARIANT, raw_record STRUCT<blob:STRING,n:BIGINT>, missing_items VARIANT)
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')"""
+            streamLoad {
+                table 'avro_load_same_names'
+                set 'format', 'avro'
+                set 'strict_mode', strict.toString()
+                if (chunked) {
+                    inputStream new ByteArrayInputStream(reviewFixture.bytes)
+                } else {
+                    file reviewFixture.absolutePath
+                }
+                check { result, exception, startTime, endTime ->
+                    if (exception != null) { throw exception }
+                    def response = new JsonSlurper().parseText(result)
+                    assertEquals('Success', response.Status)
+                    assertEquals(2, response.NumberLoadedRows)
+                    assertEquals(0, response.NumberFilteredRows)
+                }
+            }
+            // A nullable destination's FE fallback must not replace a present physical value.
+            "order_qt_same_names_${strict}_${chunked}" """SELECT id, CAST(items AS STRING),
+                CAST(raw_bool AS STRING), CAST(raw_float AS STRING), CAST(raw_double AS STRING),
+                HEX(raw_record.blob), raw_record.n, missing_items FROM avro_load_same_names ORDER BY id"""
+            sql "DROP TABLE IF EXISTS avro_load_json_fallback"
+            sql """CREATE TABLE avro_load_json_fallback (id BIGINT, parsed JSON, booleans JSON, floats JSON)
+                DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')"""
+            streamLoad {
+                table 'avro_load_json_fallback'
+                set 'format', 'avro'
+                set 'strict_mode', strict.toString()
+                set 'columns', 'id,items,raw_bool,raw_float,raw_double,raw_record,' +
+                    'parsed=json_parse_error_to_value(items,json_object()),' +
+                    'booleans=json_parse(raw_bool),floats=json_parse(raw_double)'
+                if (chunked) {
+                    inputStream new ByteArrayInputStream(reviewFixture.bytes)
+                } else {
+                    file reviewFixture.absolutePath
+                }
+                check { result, exception, startTime, endTime ->
+                    if (exception != null) { throw exception }
+                    def response = new JsonSlurper().parseText(result)
+                    assertEquals('Success', response.Status)
+                    assertEquals(2, response.NumberLoadedRows)
+                    assertEquals(0, response.NumberFilteredRows)
+                }
+            }
+            "order_qt_json_fallback_${strict}_${chunked}" """SELECT id, CAST(parsed AS STRING),
+                CAST(booleans AS STRING), CAST(floats AS STRING) FROM avro_load_json_fallback ORDER BY id"""
+        }
+    }
 }

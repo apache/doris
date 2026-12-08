@@ -185,11 +185,19 @@ Status decode_deletion_vector_buffer(const char* buf, size_t buffer_size,
 
 } // namespace
 
-IcebergDeleteFileIOContext::IcebergDeleteFileIOContext(RuntimeState* state) {
+IcebergDeleteFileIOContext::IcebergDeleteFileIOContext(RuntimeState* state,
+                                                       const io::IOContext* parent) {
     io_ctx.file_cache_stats = &file_cache_stats;
     io_ctx.file_reader_stats = &file_reader_stats;
     if (state != nullptr) {
         init_file_scan_io_context(state, &io_ctx);
+    }
+    // Query-side delete reads belong to the scanner's LIMIT lifetime while retaining their own
+    // I/O statistics. Sink rewrites have no parent scanner and keep an independent context.
+    if (parent != nullptr) {
+        io_ctx.scan_stop_token = parent->scan_stop_token;
+        // Prefer the atomic token: try_stop can concurrently update the parent's legacy flag.
+        io_ctx.should_stop = parent->scan_stopped();
     }
 }
 
@@ -298,6 +306,14 @@ Status read_iceberg_position_delete_file(const TIcebergDeleteFileDesc& delete_fi
         block.insert(ColumnWithTypeAndName(columns[0].type, ICEBERG_FILE_PATH));
         block.insert(ColumnWithTypeAndName(columns[1].type, ICEBERG_ROW_POS));
         RETURN_IF_ERROR(reader.get_block(&block, &eof));
+        // Native readers report cooperative stop as OK/EOF. A rewrite must not commit a prefix
+        // of the old positions as if it had reached the physical end of the delete file.
+        if (options.state->is_cancelled()) {
+            return options.state->cancel_reason();
+        }
+        if (options.io_ctx->scan_stopped()) {
+            return Status::EndOfFile("Iceberg position delete rewrite stopped");
+        }
         RETURN_IF_ERROR(visit_position_delete_block(block, block.rows(), visitor));
     }
     return reader.close();
@@ -309,11 +325,6 @@ Status read_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file,
     if (options.state == nullptr || options.profile == nullptr || options.scan_params == nullptr ||
         options.io_ctx == nullptr || rows_to_delete == nullptr) {
         return Status::InvalidArgument("invalid deletion vector reader options");
-    }
-    // Puffin deletion-vector encryption is unsupported on query and rewrite paths alike;
-    // opening an encrypted blob as plaintext can bypass its independent key contract.
-    if (delete_file.__isset.encryption_info) {
-        return Status::NotSupported("File encryption [UNSUPPORTED_FILE_FORMAT]");
     }
     size_t bytes_read = 0;
     RETURN_IF_ERROR(validate_iceberg_deletion_vector_descriptor(delete_file, bytes_read));

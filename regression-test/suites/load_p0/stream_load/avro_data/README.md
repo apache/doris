@@ -9,3 +9,9 @@ empty binary values, FIXED, nested records and maps. The Stream Load regression
 reads typed, JSON/VARIANT and lexical views from shared source aliases in both
 destination orders, strict modes and fixed-length/chunked HTTP entities. JSON
 binary values use quoted hexadecimal strings such as `"0xAB00"`.
+
+`review_views.avro` uses the same independent write/read procedure and covers
+same-name nullable destinations with FE defaults, explicit NULL and missing fields,
+nested bytes next to an INT-to-BIGINT widening, boolean arrays, FLOAT/DOUBLE
+nonfinite values, and the two-argument JSON error-to-value parser. The standalone
+P0 suite asserts stored values in both strict modes and both HTTP transfer modes.

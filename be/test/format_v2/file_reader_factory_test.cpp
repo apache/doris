@@ -80,7 +80,7 @@ TEST(FileReaderFactoryTest, EncryptionAndUnsupportedFormatsFailBeforeIo) {
     FileReadResource resource;
     resource.file.path = "missing-file";
     resource.encryption.emplace();
-    for (const auto format : {FileFormat::AVRO, FileFormat::ORC, FileFormat::CSV}) {
+    for (const auto format : {FileFormat::ORC, FileFormat::CSV}) {
         std::unique_ptr<FileReader> reader;
         const auto status = FileReaderFactory::create(format, resource, {}, {}, {}, {}, &reader);
         EXPECT_FALSE(status.ok());

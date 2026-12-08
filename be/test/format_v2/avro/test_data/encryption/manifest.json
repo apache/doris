@@ -1,0 +1,62 @@
+{
+  "producer": "Apache Iceberg 1.12.0 Avro.write and AesGcmOutputFile",
+  "oracle": "Apache Iceberg 1.12.0 AesGcmInputFile and Avro.read; every field checked",
+  "test_keys": "Synthetic ascending bytes, never production keys; SDK generates random nonces",
+  "payload_bytes": 393216,
+  "files": [
+    {
+      "file": "plain.avro",
+      "physical_bytes": 1573327,
+      "logical_bytes": 1573327,
+      "records": 4,
+      "key_hex": null,
+      "aad_prefix": "",
+      "sha256": "fd6f4a56fed2882854a129e178a3f6cea2f765e4f88f186bee3553af755a1448"
+    },
+    {
+      "file": "data.avro",
+      "physical_bytes": 1573391,
+      "logical_bytes": 1573327,
+      "records": 4,
+      "key_hex": "000102030405060708090a0b0c0d0e0f",
+      "aad_prefix": "avro-data",
+      "sha256": "693f5367c9e27fde2229aff3e06d2c1acc93566424afcf9aec73a6a8c9853fec"
+    },
+    {
+      "file": "position.avro",
+      "physical_bytes": 487,
+      "logical_bytes": 451,
+      "records": 2,
+      "key_hex": "101112131415161718191a1b1c1d1e1f2021222324252627",
+      "aad_prefix": "avro-position",
+      "sha256": "de75c153d24329ded880f8f25c05cd6f1352dbffd5e79660100c175ac7c0bec3"
+    },
+    {
+      "file": "equality.avro",
+      "physical_bytes": 317,
+      "logical_bytes": 281,
+      "records": 2,
+      "key_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+      "aad_prefix": "avro-equality",
+      "sha256": "b58e013ee19955a2e9a5c76d4579b5d06a2ac107867a11ea4f4ed8f61014558e"
+    },
+    {
+      "file": "plain_position.avro",
+      "physical_bytes": 451,
+      "logical_bytes": 451,
+      "records": 2,
+      "key_hex": null,
+      "aad_prefix": "",
+      "sha256": "7cfcdf79e470334b1c553bd63cf71483647aae76e1652c97acfe76bd109fba39"
+    },
+    {
+      "file": "plain_equality.avro",
+      "physical_bytes": 281,
+      "logical_bytes": 281,
+      "records": 2,
+      "key_hex": null,
+      "aad_prefix": "",
+      "sha256": "629d8fa479dbba9aa1814ff24d75cb5bf40850391867d9558e2c03370f98fc47"
+    }
+  ]
+}

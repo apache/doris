@@ -95,7 +95,70 @@ public class CreateAvroLoadFixtures {
             }
             if (rows != 2) { throw new IllegalStateException("Expected two rows"); }
         }
+        createReviewFixture(args[0]);
     }
+
+    private static void createReviewFixture(String directory) throws Exception {
+        Schema schema = new Schema.Parser().parse("""
+                {"type":"record","name":"review_row","fields":[
+                  {"name":"id","type":"long"},
+                  {"name":"items","type":["null",{"type":"array","items":"string"}]},
+                  {"name":"raw_bool","type":{"type":"array","items":"boolean"}},
+                  {"name":"raw_float","type":{"type":"array","items":"float"}},
+                  {"name":"raw_double","type":{"type":"array","items":"double"}},
+                  {"name":"raw_record","type":{"type":"record","name":"review_payload","fields":[
+                    {"name":"blob","type":"bytes"},{"name":"n","type":"int"}]}}
+                ]}
+                """);
+        File output = new File(directory, "review_views.avro");
+        try (DataFileWriter<GenericData.Record> writer = new DataFileWriter<>(new GenericDatumWriter<>(schema));
+                FileOutputStream stream = new FileOutputStream(output)) {
+            writer.create(schema, stream, "avro-load-review".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            for (long id : new long[] {1, 2}) {
+                GenericData.Record row = new GenericData.Record(schema);
+                row.put("id", id);
+                row.put("items", id == 1 ? Collections.singletonList("O'Reilly") : null);
+                row.put("raw_bool", Arrays.asList(true, false));
+                row.put("raw_float", Arrays.asList(1.5f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY));
+                row.put("raw_double", Arrays.asList(1.5d, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY));
+                GenericData.Record record = new GenericData.Record(schema.getField("raw_record").schema());
+                record.put("blob", ByteBuffer.wrap(new byte[] {(byte) 0xab, 0}));
+                record.put("n", Integer.MAX_VALUE);
+                row.put("raw_record", record);
+                writer.append(row);
+                writer.sync();
+            }
+        }
+        try (DataFileReader<GenericData.Record> reader = new DataFileReader<>(output, new GenericDatumReader<>(schema))) {
+            int rows = 0;
+            while (reader.hasNext()) {
+                GenericData.Record row = reader.next();
+                if (((Long) row.get("id")) != ++rows) { throw new IllegalStateException("Review id mismatch"); }
+                if (rows == 1 ? !((List<?>) row.get("items")).get(0).toString().equals("O'Reilly")
+                        : row.get("items") != null) { throw new IllegalStateException("Review items mismatch"); }
+                if (!row.get("raw_bool").equals(Arrays.asList(true, false))) {
+                    throw new IllegalStateException("Review boolean mismatch");
+                }
+                for (String field : Arrays.asList("raw_float", "raw_double")) {
+                    List<?> values = (List<?>) row.get(field);
+                    if (values.size() != 4 || ((Number) values.get(0)).doubleValue() != 1.5d
+                            || !Double.isNaN(((Number) values.get(1)).doubleValue())
+                            || ((Number) values.get(2)).doubleValue() != Double.POSITIVE_INFINITY
+                            || ((Number) values.get(3)).doubleValue() != Double.NEGATIVE_INFINITY) {
+                        throw new IllegalStateException("Review floating mismatch");
+                    }
+                }
+                GenericData.Record record = (GenericData.Record) row.get("raw_record");
+                if (!Arrays.equals(raw(record.get("blob")), new byte[] {(byte) 0xab, 0})
+                        || ((Integer) record.get("n")) != Integer.MAX_VALUE) {
+                    throw new IllegalStateException("Review record mismatch");
+                }
+                System.out.println(row);
+            }
+            if (rows != 2) { throw new IllegalStateException("Expected two review rows"); }
+        }
+    }
+
     private static byte[] raw(Object value) {
         ByteBuffer bytes = ((ByteBuffer) value).duplicate();
         byte[] result = new byte[bytes.remaining()];
