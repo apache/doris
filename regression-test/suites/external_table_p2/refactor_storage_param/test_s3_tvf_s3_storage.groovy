@@ -89,22 +89,15 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
         assert queryResult.size() == 10
     }
 
-    def getConfigOrDefault = { String key, String defaultValue ->
-        def value = context.config.otherConfigs.get(key)
-        if (value == null || value.isEmpty()) {
-            return defaultValue
-        }
-        return value
-    }
     /*******************************************************************************************************
      *****************************      TEST AWS      *****************************************************
      *******************************************************************************************************/
     try {
         ak = context.config.otherConfigs.get("AWSAK")
         sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = getConfigOrDefault("AWSEndpoint","s3.ap-northeast-1.amazonaws.com")
-        region = getConfigOrDefault ("AWSRegion","ap-northeast-1")
-        bucket = getConfigOrDefault ("AWSS3Bucket","selectdb-qa-datalake-test")
+        s3_endpoint = requireStorageConfig("AWSEndpoint")
+        region = requireStorageConfig("AWSRegion")
+        bucket = requireStorageConfig("AWSS3Bucket")
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
@@ -135,9 +128,9 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("txYunAk")
         sk = context.config.otherConfigs.get("txYunSk")
-        s3_endpoint = getConfigOrDefault("txYunEndpoint","cos.ap-beijing.myqcloud.com")
-        region = getConfigOrDefault ("txYunRegion","ap-beijing");
-        bucket = getConfigOrDefault ("txYunBucket","doris-build-1308700295")
+        s3_endpoint = requireStorageConfig("txYunEndpoint")
+        region = requireStorageConfig("txYunRegion");
+        bucket = requireStorageConfig("txYunBucket")
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
@@ -175,9 +168,9 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("aliYunAk")
         sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
-        region = getConfigOrDefault("aliYunRegion", getS3Region())
-        bucket = getConfigOrDefault("aliYunBucket", getS3BucketName());
+        s3_endpoint = requireStorageConfig("aliYunEndpoint")
+        region = requireStorageConfig("aliYunRegion")
+        bucket = requireStorageConfig("aliYunBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
@@ -227,9 +220,9 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("hwYunAk")
         sk = context.config.otherConfigs.get("hwYunSk")
-        s3_endpoint = getConfigOrDefault("hwYunEndpoint","obs.cn-north-4.myhuaweicloud.com")
-        region = getConfigOrDefault("hwYunRegion","cn-north-4")
-        bucket = getConfigOrDefault("hwYunBucket","doris-build");
+        s3_endpoint = requireStorageConfig("hwYunEndpoint")
+        region = requireStorageConfig("hwYunRegion")
+        bucket = requireStorageConfig("hwYunBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)

@@ -26,8 +26,8 @@ suite("test_iceberg_equal_delete", "p2,external") {
     String secret_key = context.config.otherConfigs.get("dlf_secret_key")
 
 
-    String bucket = getConfigOrDefault("aliYunBucket", getS3BucketName())
-    String endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
+    String bucket = requireStorageConfig("aliYunBucket")
+    String endpoint = requireStorageConfig("aliYunEndpoint")
     sql """drop catalog if exists ${catalog};"""
     sql  """
         create catalog if not exists ${catalog} properties (

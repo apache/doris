@@ -398,7 +398,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     String s3_sk = context.config.otherConfigs.get("AWSSK")
     String s3_endpoint = "http://s3.ap-east-1.amazonaws.com/"
     String s3_region = "ap-east-1"
-    String s3_parent_path = "${getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")}/refactor-test"
+    String s3_parent_path = "${requireStorageConfig("AWSS3Bucket")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
@@ -467,22 +467,6 @@ suite("hive_on_hms_and_dlf", "p2,external") {
               'obs.endpoint' = '${obs_endpoint}'
     """
     /***************GCS*******************/
-    String gcs_ak = context.config.otherConfigs.get("GCSAk")
-    String gcs_sk = context.config.otherConfigs.get("GCSSk")
-    String gcs_endpoint = "storage.googleapis.com"
-
-    String gcs_parent_path = getConfigOrDefault("GCSS3Bucket", "selectdb-qa-datalake-test");
-    String gcs_storage_old_properties = """
-              'gs.access_key' = '${gcs_ak}',
-              'gs.secret_key' = '${gcs_sk}',
-              'gs.endpoint' = '${gcs_endpoint}'
-    """
-    String gcs_storage_new_properties = """
-              'fs.gcs.support' = 'true',
-              'gs.access_key' = '${gcs_ak}',
-              'gs.secret_key' = '${gcs_sk}'
-            
-    """
 
     /****************HDFS*******************/
     //simple
@@ -558,7 +542,23 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     db_location = "obs://${obs_parent_path}/hive/hms/overwrite/" + System.currentTimeMillis()
     testInsertOverwrite(hms_properties + obs_storage_properties, "hive_hms_obs_overwrite_test", db_location)
     //GCS
-    if(context.config.otherConfigs.get("enableGCS")){
+    if ("true".equalsIgnoreCase(context.config.otherConfigs.get("enableGCS")?.toString())) {
+        String gcs_ak = requireStorageConfig("GCSAk")
+        String gcs_sk = requireStorageConfig("GCSSk")
+        String gcs_endpoint = requireStorageConfig("GCSEndpoint")
+
+        String gcs_parent_path = requireStorageConfig("GCSS3Bucket")
+        String gcs_storage_old_properties = """
+                  'gs.access_key' = '${gcs_ak}',
+                  'gs.secret_key' = '${gcs_sk}',
+                  'gs.endpoint' = '${gcs_endpoint}'
+        """
+        String gcs_storage_new_properties = """
+                  'fs.gcs.support' = 'true',
+                  'gs.access_key' = '${gcs_ak}',
+                  'gs.secret_key' = '${gcs_sk}'
+
+        """
         db_location = "gs://${gcs_parent_path}/hive/hms/" + System.currentTimeMillis()
         testQueryAndInsert(hms_properties + gcs_storage_old_properties, "hive_hms_gcs_test", db_location)
         testQueryAndInsert(hms_properties + gcs_storage_new_properties, "hive_hms_gcs_test_new", db_location)

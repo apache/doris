@@ -118,9 +118,9 @@ suite("test_file_tvf_s3", "p2") {
      try {
         ak = context.config.otherConfigs.get("aliYunAk")
         sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
-        region = getConfigOrDefault("aliYunRegion", getS3Region())
-        bucket = getConfigOrDefault("aliYunBucket", getS3BucketName());
+        s3_endpoint = requireStorageConfig("aliYunEndpoint")
+        region = requireStorageConfig("aliYunRegion")
+        bucket = requireStorageConfig("aliYunBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)

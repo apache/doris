@@ -62,8 +62,8 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             // ignore
         }
 
-        String qaBuildBucket = getConfigOrDefault("qaBuildBucket", "qa-build")
-        String qaBuildEndpoint = getConfigOrDefault("qaBuildEndpoint", getS3Endpoint())
+        String qaBuildBucket = requireStorageConfig("qaBuildBucket")
+        String qaBuildEndpoint = requireStorageConfig("qaBuildEndpoint")
         sql """CREATE FILE "ca.pem"
             IN ${currentDb}
             PROPERTIES

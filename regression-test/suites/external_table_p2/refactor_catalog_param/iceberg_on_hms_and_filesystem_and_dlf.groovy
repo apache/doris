@@ -394,7 +394,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     String s3_sk = context.config.otherConfigs.get("AWSSK")
     String s3_endpoint = context.config.otherConfigs.get("AWSEndpoint")
     String s3_region = context.config.otherConfigs.get("AWSRegion")
-    String s3_parent_path = "${getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")}/refactor-test"
+    String s3_parent_path = "${requireStorageConfig("AWSS3Bucket")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
@@ -452,22 +452,28 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
               'obs.endpoint' = '${obs_endpoint}'
     """
     /***************GCS*******************/
-    String gcs_ak = context.config.otherConfigs.get("GCSAk")
-    String gcs_sk = context.config.otherConfigs.get("GCSSk")
-    String gcs_endpoint = "storage.googleapis.com"
-    
-    String gcs_parent_path = getConfigOrDefault("GCSS3Bucket", "selectdb-qa-datalake-test");
-    String gcs_storage_old_properties = """
-              'gs.access_key' = '${gcs_ak}',
-              'gs.secret_key' = '${gcs_sk}',
-              'gs.endpoint' = '${gcs_endpoint}'
-    """
-    String gcs_storage_new_properties = """
-              'fs.gcs.support' = 'true',
-              'gs.access_key' = '${gcs_ak}',
-              'gs.secret_key' = '${gcs_sk}'
-            
-    """
+    boolean enableGcs = "true".equalsIgnoreCase(context.config.otherConfigs.get("enableGCS")?.toString())
+    String gcs_parent_path
+    String gcs_storage_old_properties
+    String gcs_storage_new_properties
+    if (enableGcs) {
+        String gcs_ak = requireStorageConfig("GCSAk")
+        String gcs_sk = requireStorageConfig("GCSSk")
+        String gcs_endpoint = requireStorageConfig("GCSEndpoint")
+
+        gcs_parent_path = requireStorageConfig("GCSS3Bucket")
+        gcs_storage_old_properties = """
+                  'gs.access_key' = '${gcs_ak}',
+                  'gs.secret_key' = '${gcs_sk}',
+                  'gs.endpoint' = '${gcs_endpoint}'
+        """
+        gcs_storage_new_properties = """
+                  'fs.gcs.support' = 'true',
+                  'gs.access_key' = '${gcs_ak}',
+                  'gs.secret_key' = '${gcs_sk}'
+
+        """
+    }
     /****************HDFS*******************/
     //simple
     String hdfs_parent_path = "hdfs://${externalEnvIp}:8320/user/iceberg/warehouse"
@@ -564,7 +570,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
             warehouse + obs_region_param + obs_storage_properties, "iceberg_hms_on_obs")
 
     /*--------HMS on GCS-----------*/
-    if(context.config.otherConfigs.get("enableGCS")){
+    if (enableGcs) {
         warehouse = """
                    'warehouse' = 'gs://${gcs_parent_path}/gcs/iceberg-hms-gcs-warehouse',
     """
@@ -639,7 +645,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
      'warehouse' = 's3://${obs_parent_path}/iceberg-fs-obs-warehouse',
     """
     testQueryAndInsert(iceberg_file_system_catalog_properties + warehouse + obs_storage_properties, "iceberg_fs_on_obs_s3")
-    if(context.config.otherConfigs.get("enableGCS")){
+    if (enableGcs) {
         /** GCS **/
         warehouse = """
      'warehouse' = 'gs://${gcs_parent_path}/gcs/iceberg-fs-gcs-warehouse',
@@ -710,7 +716,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     String dlf_access_key = context.config.otherConfigs.get("dlf_access_key")
     String dlf_secret_key = context.config.otherConfigs.get("dlf_secret_key")
 /**************** DLF *******************/
-    String dlf_warehouse = "oss://${getConfigOrDefault("aliYunBucket", getS3BucketName())}/hive-dlf-oss-warehouse"
+    String dlf_warehouse = "oss://${requireStorageConfig("aliYunBucket")}/hive-dlf-oss-warehouse"
     String hive_dlf_type_properties = """
             'type'='hms',
             'hive.metastore.type'='dlf',

@@ -60,14 +60,6 @@ suite("test_outfile_s3_storage", "p2,external") {
         """
     qt_select_export """ SELECT * FROM ${export_table_name} t ORDER BY user_id; """
 
-    def getConfigOrDefault = { String key, String defaultValue ->
-        def value = context.config.otherConfigs.get(key)
-        if (value == null || value.isEmpty()) {
-            return defaultValue
-        }
-        return value
-    }
-
     String ak = ""
     String sk = ""
     String s3_endpoint = ""
@@ -80,9 +72,9 @@ suite("test_outfile_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("AWSAK")
         sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = getConfigOrDefault("AWSEndpoint","s3.ap-northeast-1.amazonaws.com")
-        region = getConfigOrDefault ("AWSRegion","ap-northeast-1")
-        bucket = getConfigOrDefault ("AWSS3Bucket","selectdb-qa-datalake-test")
+        s3_endpoint = requireStorageConfig("AWSEndpoint")
+        region = requireStorageConfig("AWSRegion")
+        bucket = requireStorageConfig("AWSS3Bucket")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -125,9 +117,9 @@ suite("test_outfile_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("txYunAk")
         sk = context.config.otherConfigs.get("txYunSk")
-        s3_endpoint = getConfigOrDefault("txYunEndpoint","cos.ap-beijing.myqcloud.com")
-        region = getConfigOrDefault ("txYunRegion","ap-beijing");
-        bucket = getConfigOrDefault ("txYunBucket","doris-build-1308700295")
+        s3_endpoint = requireStorageConfig("txYunEndpoint")
+        region = requireStorageConfig("txYunRegion");
+        bucket = requireStorageConfig("txYunBucket")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -170,9 +162,9 @@ suite("test_outfile_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("aliYunAk")
         sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
-        region = getConfigOrDefault("aliYunRegion", getS3Region())
-        bucket = getConfigOrDefault("aliYunBucket", getS3BucketName());
+        s3_endpoint = requireStorageConfig("aliYunEndpoint")
+        region = requireStorageConfig("aliYunRegion")
+        bucket = requireStorageConfig("aliYunBucket");
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
