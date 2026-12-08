@@ -42,7 +42,6 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-import java.util.function.LongSupplier;
 
 /**
  * Internal authentication tokens. Only the Master changes the authoritative state,
@@ -52,12 +51,11 @@ public class TokenManager {
     private static final Logger LOG = LogManager.getLogger(TokenManager.class);
 
     private final int thriftTimeoutMs = 300 * 1000;
-    private final LongSupplier clock;
     private final SecureRandom random = new SecureRandom();
     private volatile Snapshot snapshot;
     private boolean masterInitialized;
     private long masterEpoch;
-    private long lastRotationTime;
+    private long lastRotationTimeMs;
 
     public static final class TokenEntry {
         @SerializedName("tokenId")
@@ -130,14 +128,6 @@ public class TokenManager {
         }
     }
 
-    public TokenManager() {
-        this(System::nanoTime);
-    }
-
-    TokenManager(LongSupplier clock) {
-        this.clock = clock;
-    }
-
     public Snapshot getSnapshot() {
         return snapshot;
     }
@@ -156,7 +146,7 @@ public class TokenManager {
             TokenEntry token = generateToken();
             snapshot = new Snapshot(ImmutableList.of(token), token.tokenId);
         }
-        lastRotationTime = clock.getAsLong();
+        lastRotationTimeMs = System.currentTimeMillis();
         masterInitialized = true;
     }
 
@@ -186,17 +176,17 @@ public class TokenManager {
         if (!env.isMaster() || !masterInitialized || masterEpoch != env.getEpoch()) {
             return;
         }
-        long now = clock.getAsLong();
+        long now = System.currentTimeMillis();
         if (snapshot.hasPendingToken()) {
-            OptionalLong persistedTime = env.getHeartbeatMgr().getTokenPersistTime(snapshot);
+            OptionalLong persistedTimeMs = env.getHeartbeatMgr().getTokenPersistTimeMs(snapshot);
             // Allow the committed candidate to propagate for the full delay, regardless of node readiness.
-            if (persistedTime.isEmpty() || now - persistedTime.getAsLong()
-                    < TimeUnit.SECONDS.toNanos(Math.max(0, Config.token_rotation_wait_timeout_second))) {
+            if (persistedTimeMs.isEmpty() || now - persistedTimeMs.getAsLong()
+                    < TimeUnit.SECONDS.toMillis(Math.max(0, Config.token_rotation_wait_timeout_second))) {
                 return;
             }
             List<TokenEntry> tokens = snapshot.tokens;
             snapshot = new Snapshot(tokens, tokens.get(tokens.size() - 1).tokenId);
-            lastRotationTime = clock.getAsLong();
+            lastRotationTimeMs = now;
         }
 
         int retained = Math.max(1, Config.token_queue_size);
@@ -205,8 +195,8 @@ public class TokenManager {
             snapshot = new Snapshot(tokens.subList(tokens.size() - retained, tokens.size()),
                     snapshot.activeSigningTokenId);
         }
-        if (clock.getAsLong() - lastRotationTime
-                >= TimeUnit.HOURS.toNanos(Math.max(1, Config.token_generate_period_hour))) {
+        if (now - lastRotationTimeMs
+                >= TimeUnit.HOURS.toMillis(Math.max(1, Config.token_generate_period_hour))) {
             List<TokenEntry> tokens = new ArrayList<>(snapshot.tokens);
             tokens.add(generateToken());
             snapshot = new Snapshot(tokens, snapshot.activeSigningTokenId);

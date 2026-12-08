@@ -132,11 +132,11 @@ FE 使用不可变快照发布列表和 active ID。BE 在同一把锁内更新�
 
 ### 3.2 运行时信息
 
-TokenManager 负责列表、active 和轮转决策；HeartbeatMgr 负责日志写入和记录当前快照首次持久化成功的本地单调时间。TokenManager 查询这个时间，等待传播间隔结束后启用候选。
+TokenManager 负责列表、active 和轮转决策；HeartbeatMgr 负责日志写入和记录当前快照首次持久化成功的本地毫秒时间。TokenManager 查询这个时间，等待传播间隔结束后启用候选。
 
-只需保留 TokenManager 的 `lastRotationTime` 和 HeartbeatMgr 的快照引用、首次持久化时间；都不进入 Image 或日志。当前 Master epoch 沿用现有任期检查。轮转不再维护逐节点确认、请求时间或 journal 回放屏障。
+只需保留 TokenManager 的 `lastRotationTimeMs` 和 HeartbeatMgr 的快照引用、首次持久化时间；都不进入 Image 或日志。当前 Master epoch 沿用现有任期检查。轮转不再维护逐节点确认、请求时间或 journal 回放屏障。
 
-时间来自同一 Master 进程的 `System.nanoTime()`，不比较不同节点的物理时钟。新 Master 重新提交恢复的快照，从本次成功提交重新计时，不恢复旧进程的时间值。
+时间统一使用同一 Master 的 `System.currentTimeMillis()`，生成周期和传播等待都按毫秒计算，不比较不同节点的时钟。系统时间调整会影响等待长短。新 Master 重新提交恢复的快照，从本次成功提交重新计时，不恢复旧进程的时间值。
 
 ## 4. 持久化与 FE 状态复制
 
@@ -164,7 +164,7 @@ HeartbeatMgr 每轮收集节点响应后，调用 TokenManager 推进轮转，�
 ```text
 TokenManager 发布包含 T2 的候选列表，active 仍为 T1
     → HeartbeatMgr 将快照加入本轮 OP_HEARTBEAT，等待写入完成
-    → 记录该快照首次写入成功的本地单调时间
+    → 记录该快照首次写入成功的本地毫秒时间
     → 等待完整传播间隔（默认 60 秒），期间继续日志复制和 BE 心跳分发
     → TokenManager 切换 active 为 T2
     → HeartbeatMgr 将启用状态随本轮心跳日志记录
@@ -364,7 +364,7 @@ Follower 在切主前内存落后不代表提交日志不存在；成为可服�
 - 不生成 T3，不删除 T2。
 - 重新记录本地等待起点、重新分发和等待。
 - HeartbeatMgr 重新提交恢复的快照，从本次写成功开始等待完整传播间隔。
-- 不恢复旧 Master 的单调时钟数值，也不维护节点确认缓存。
+- 不恢复旧 Master 的计时状态，也不维护节点确认缓存。
 
 如果启用已经提交，则直接恢复 active，不重新轮转。
 
@@ -647,7 +647,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 | `TokenManager` | 列表、active ID、Master 串行轮转、获取和验证、恢复入口；不让每个新 FE 独立轮转权威状态 |
 | `HbPackage` | 增加可选完整 token 快照字段 |
 | `EditLog.logHeartbeat()` | 保留 opcode 和 void 返回值，正常返回表示写入完成 |
-| `HeartbeatMgr` | 组装 BE 请求；每轮记录 token 快照及响应，并保存快照首次写成功的单调时间 |
+| `HeartbeatMgr` | 组装 BE 请求；每轮记录 token 快照及响应，并保存快照首次写成功的毫秒时间 |
 | `Env` 的切主和 Image 路径 | 先恢复再服务，checkpoint 状态一致性 |
 | `MasterInfo` Image JSON | 作为可选 token 状态载体，不改变运行时 token 所有权 |
 | `HeartbeatService.thrift` | 保留旧字段编号；新增可选列表、active ID；不发送 token 日志位置 |

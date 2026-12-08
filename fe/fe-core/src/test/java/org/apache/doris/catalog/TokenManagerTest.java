@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.catalog.TokenManager.Snapshot;
 import org.apache.doris.catalog.TokenManager.TokenEntry;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.ha.MasterInfo;
 import org.apache.doris.persist.HbPackage;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -37,7 +38,6 @@ import java.io.DataOutputStream;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -47,7 +47,6 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TokenManagerTest {
-    private final AtomicLong now = new AtomicLong(100);
     private final Env env = Mockito.mock(Env.class);
     private final HeartbeatMgr heartbeatMgr = Mockito.mock(HeartbeatMgr.class);
     private TokenManager manager;
@@ -63,11 +62,11 @@ class TokenManagerTest {
         Config.token_generate_period_hour = 1;
         Config.token_rotation_wait_timeout_second = 60;
         Config.token_queue_size = 2;
-        manager = new TokenManager(now::get);
+        manager = new TokenManager();
         Mockito.when(env.isMaster()).thenReturn(true);
         Mockito.when(env.getEpoch()).thenReturn(7L);
         Mockito.when(env.getHeartbeatMgr()).thenReturn(heartbeatMgr);
-        Mockito.when(heartbeatMgr.getTokenPersistTime(Mockito.any())).thenReturn(OptionalLong.empty());
+        Mockito.when(heartbeatMgr.getTokenPersistTimeMs(Mockito.any())).thenReturn(OptionalLong.empty());
         manager.initializeMaster(env);
     }
 
@@ -79,35 +78,36 @@ class TokenManagerTest {
     }
 
     private Snapshot prepare() {
-        now.addAndGet(TimeUnit.HOURS.toNanos(1));
+        Deencapsulation.setField(manager, "lastRotationTimeMs",
+                System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1));
         manager.advance(env);
         assertTrue(manager.getSnapshot().hasPendingToken());
         return manager.getSnapshot();
     }
 
-    private void persisted() {
-        Mockito.when(heartbeatMgr.getTokenPersistTime(manager.getSnapshot())).thenReturn(OptionalLong.of(now.get()));
+    private void persistedAt(long timeMs) {
+        Mockito.when(heartbeatMgr.getTokenPersistTimeMs(manager.getSnapshot())).thenReturn(OptionalLong.of(timeMs));
     }
 
-    private void waitForPropagation() {
-        now.addAndGet(TimeUnit.SECONDS.toNanos(60));
+    private void persisted() {
+        persistedAt(System.currentTimeMillis());
+    }
+
+    private void elapsePropagationDelay() {
+        persistedAt(System.currentTimeMillis() - TimeUnit.SECONDS.toMillis(60));
     }
 
     @Test
-    void waitsForFullDelayAfterPersistenceRatherThanPublication() {
+    void waitsForPropagationAfterPersistenceRatherThanPublication() {
         Snapshot pending = prepare();
         String active = pending.getActiveSigningTokenId();
-        // Time spent before the log commits does not count toward propagation.
-        now.addAndGet(TimeUnit.MINUTES.toNanos(5));
+        // An overdue generation cycle cannot activate a candidate without a successful log write.
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
         persisted();
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
-        now.addAndGet(TimeUnit.SECONDS.toNanos(60) - 1);
-        manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
-        now.incrementAndGet();
+        elapsePropagationDelay();
         manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
         assertNotEquals(active, manager.getSnapshot().getActiveSigningTokenId());
@@ -126,23 +126,18 @@ class TokenManagerTest {
     }
 
     @Test
-    void acceptsNegativeMonotonicPersistenceTime() {
-        now.set(-TimeUnit.HOURS.toNanos(2));
-        manager.initializeMaster(env);
-        prepare();
-        persisted();
+    void futurePersistenceTimeDoesNotActivateCandidate() {
+        Snapshot pending = prepare();
+        persistedAt(System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1));
         manager.advance(env);
-        assertTrue(manager.getSnapshot().hasPendingToken());
-        waitForPropagation();
-        manager.advance(env);
-        assertFalse(manager.getSnapshot().hasPendingToken());
+        assertSame(pending, manager.getSnapshot());
     }
 
     @Test
     void masterTermChangeStopsRotation() {
         Snapshot pending = prepare();
         persisted();
-        waitForPropagation();
+        elapsePropagationDelay();
         Mockito.when(env.getEpoch()).thenReturn(8L);
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
@@ -152,16 +147,15 @@ class TokenManagerTest {
     void imageRecoveryPreservesCandidateAndResetsWait() throws Exception {
         Snapshot pending = prepare();
         persisted();
-        waitForPropagation();
+        elapsePropagationDelay();
         MasterInfo image = new MasterInfo("host", 8030, 9020);
         image.setTokens(pending.getTokens(), pending.getActiveSigningTokenId());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         image.write(new DataOutputStream(bytes));
         MasterInfo loaded = MasterInfo.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
-        manager = new TokenManager(now::get);
+        manager = new TokenManager();
         manager.replay(loaded.getTokens(), loaded.getActiveSigningTokenId());
         Mockito.when(env.getEpoch()).thenReturn(8L);
-        now.incrementAndGet();
         manager.initializeMaster(env);
         assertEquals(pending.getActiveSigningTokenId(), manager.getSnapshot().getActiveSigningTokenId());
         assertTrue(manager.getSnapshot().hasPendingToken());
@@ -170,7 +164,7 @@ class TokenManagerTest {
         persisted();
         manager.advance(env);
         assertTrue(manager.getSnapshot().hasPendingToken());
-        waitForPropagation();
+        elapsePropagationDelay();
         manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
     }
@@ -183,13 +177,13 @@ class TokenManagerTest {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         record.write(new DataOutputStream(bytes));
         persisted();
-        waitForPropagation();
+        elapsePropagationDelay();
         manager.advance(env);
         String activatedToken = manager.getSnapshot().getActiveToken();
         assertNotEquals(pending.getActiveToken(), activatedToken);
 
         HbPackage restored = HbPackage.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
-        TokenManager follower = new TokenManager(now::get);
+        TokenManager follower = new TokenManager();
         follower.replay(restored.getTokens(), restored.getActiveSigningTokenId());
         assertEquals(pending.getActiveToken(), follower.getSnapshot().getActiveToken());
         assertTrue(follower.getSnapshot().contains(activatedToken));
@@ -203,18 +197,19 @@ class TokenManagerTest {
     void evictsOnlyAfterActivationAndKeepsOnePendingToken() {
         String original = manager.getSnapshot().getActiveToken();
         Snapshot pending = prepare();
-        now.addAndGet(TimeUnit.HOURS.toNanos(1));
+        Deencapsulation.setField(manager, "lastRotationTimeMs",
+                System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1));
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
         persisted();
-        waitForPropagation();
+        elapsePropagationDelay();
         manager.advance(env);
         assertEquals(2, manager.getSnapshot().getTokens().size());
         prepare();
         assertEquals(3, manager.getSnapshot().getTokens().size());
         assertTrue(manager.getSnapshot().contains(original));
         persisted();
-        waitForPropagation();
+        elapsePropagationDelay();
         manager.advance(env);
         assertEquals(2, manager.getSnapshot().getTokens().size());
         assertFalse(manager.getSnapshot().contains(original));

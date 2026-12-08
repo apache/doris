@@ -76,8 +76,8 @@ class HeartbeatTokenPersistenceTest {
     void recordsTimeAfterSuccessfulWriteAndPreservesItAcrossHeartbeats() {
         AtomicLong writeCompleted = new AtomicLong();
         Mockito.doAnswer(invocation -> {
-            assertTrue(manager.getTokenPersistTime(pending).isEmpty());
-            writeCompleted.set(System.nanoTime());
+            assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
+            writeCompleted.set(System.currentTimeMillis());
             return null;
         }).when(editLog).logHeartbeat(Mockito.any());
         HbPackage record = new HbPackage();
@@ -87,13 +87,13 @@ class HeartbeatTokenPersistenceTest {
         assertEquals(List.of(response), record.getHbResults());
         assertEquals(pending.getTokens(), record.getTokens());
         assertEquals("T1", record.getActiveSigningTokenId());
-        long firstTime = manager.getTokenPersistTime(pending).orElseThrow();
+        long firstTime = manager.getTokenPersistTimeMs(pending).orElseThrow();
         assertTrue(firstTime - writeCompleted.get() >= 0);
-        assertTrue(System.nanoTime() - firstTime >= 0);
+        assertTrue(System.currentTimeMillis() - firstTime >= 0);
 
         Mockito.doNothing().when(editLog).logHeartbeat(Mockito.any());
         manager.persistHeartbeat(env, new HbPackage());
-        assertEquals(firstTime, manager.getTokenPersistTime(pending).orElseThrow());
+        assertEquals(firstTime, manager.getTokenPersistTimeMs(pending).orElseThrow());
         Mockito.verify(editLog, Mockito.times(2)).logHeartbeat(Mockito.any());
     }
 
@@ -101,27 +101,27 @@ class HeartbeatTokenPersistenceTest {
     void failedWritesDoNotStartTheDelayForANewSnapshot() {
         Mockito.doThrow(new IllegalStateException("journal failure")).when(editLog).logHeartbeat(Mockito.any());
         assertThrows(IllegalStateException.class, () -> manager.persistHeartbeat(env, new HbPackage()));
-        assertTrue(manager.getTokenPersistTime(pending).isEmpty());
+        assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
         Mockito.doNothing().when(editLog).logHeartbeat(Mockito.any());
         manager.persistHeartbeat(env, new HbPackage());
-        long firstTime = manager.getTokenPersistTime(pending).orElseThrow();
+        long firstTime = manager.getTokenPersistTimeMs(pending).orElseThrow();
 
         TokenManager.Snapshot activated = new TokenManager.Snapshot(pending.getTokens(), "T2");
         Mockito.when(tokens.getSnapshot()).thenReturn(activated);
         Mockito.doThrow(new IllegalStateException("journal failure")).when(editLog).logHeartbeat(Mockito.any());
         assertThrows(IllegalStateException.class, () -> manager.persistHeartbeat(env, new HbPackage()));
-        assertTrue(manager.getTokenPersistTime(activated).isEmpty());
-        assertEquals(firstTime, manager.getTokenPersistTime(pending).orElseThrow());
+        assertTrue(manager.getTokenPersistTimeMs(activated).isEmpty());
+        assertEquals(firstTime, manager.getTokenPersistTimeMs(pending).orElseThrow());
     }
 
     @Test
     void masterChangeRequiresTheRecoveredSnapshotToBePersistedAgain() {
         manager.persistHeartbeat(env, new HbPackage());
-        assertTrue(manager.getTokenPersistTime(pending).isPresent());
+        assertTrue(manager.getTokenPersistTimeMs(pending).isPresent());
         manager.setMaster(1, "cluster-token", 8);
-        assertTrue(manager.getTokenPersistTime(pending).isEmpty());
-        long beforeWrite = System.nanoTime();
+        assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
+        long beforeWrite = System.currentTimeMillis();
         manager.persistHeartbeat(env, new HbPackage());
-        assertTrue(manager.getTokenPersistTime(pending).orElseThrow() - beforeWrite >= 0);
+        assertTrue(manager.getTokenPersistTimeMs(pending).orElseThrow() - beforeWrite >= 0);
     }
 }

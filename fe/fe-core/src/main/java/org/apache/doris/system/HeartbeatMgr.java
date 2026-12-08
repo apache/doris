@@ -97,7 +97,7 @@ public class HeartbeatMgr extends MasterDaemon {
     private final Map<Long, BackendHeartbeatAddress> backendHeartbeatAddresses = Maps.newConcurrentMap();
     private long lastChangelogTtlRefreshMs;
 
-    private record PersistedTokens(TokenManager.Snapshot snapshot, long timeNanos) {
+    private record PersistedTokens(TokenManager.Snapshot snapshot, long timeMs) {
     }
 
     private volatile PersistedTokens persistedTokens;
@@ -247,11 +247,11 @@ public class HeartbeatMgr extends MasterDaemon {
         persistHeartbeat(env, hbPackage);
     }
 
-    // Monotonic time of the snapshot's first successful log write in this Master term.
-    public OptionalLong getTokenPersistTime(TokenManager.Snapshot snapshot) {
+    // Wall-clock milliseconds of the snapshot's first successful log write in this Master term.
+    public OptionalLong getTokenPersistTimeMs(TokenManager.Snapshot snapshot) {
         PersistedTokens persisted = persistedTokens;
         return persisted != null && persisted.snapshot() == snapshot
-                ? OptionalLong.of(persisted.timeNanos()) : OptionalLong.empty();
+                ? OptionalLong.of(persisted.timeMs()) : OptionalLong.empty();
     }
 
     public void persistHeartbeat(Env env, HbPackage hbPackage) {
@@ -260,7 +260,7 @@ public class HeartbeatMgr extends MasterDaemon {
         env.getEditLog().logHeartbeat(hbPackage);
         // Repeated heartbeat logs must not restart the same snapshot's propagation delay.
         if (persistedTokens == null || persistedTokens.snapshot() != snapshot) {
-            persistedTokens = new PersistedTokens(snapshot, System.nanoTime());
+            persistedTokens = new PersistedTokens(snapshot, System.currentTimeMillis());
         }
     }
 
