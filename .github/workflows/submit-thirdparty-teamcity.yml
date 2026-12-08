@@ -42,7 +42,6 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TEAMCITY_FC_TRIGGER_URL: ${{ vars.TEAMCITY_FC_TRIGGER_URL }}
           SOURCE_RUN: ${{ github.event.workflow_run.id }}
           SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
@@ -51,17 +50,13 @@ jobs:
           if ! jq -e 'any(.[].jobs[]; .conclusion == "success" and (.name | startswith("Request thirdparty on TeamCity / ")))' <<< "$jobs" >/dev/null; then
             exit 0
           fi
-          expected_endpoint='https://doris-c-trigger-mtjzjrppvu.cn-hongkong.fcapp.run/trigger'
-          if [[ "$TEAMCITY_FC_TRIGGER_URL" != "$expected_endpoint" ]]; then
-            echo "Unexpected TEAMCITY_FC_TRIGGER_URL" >&2
-            exit 1
-          fi
+          endpoint='https://doris-cigger-hk-rcyzovlhbu.cn-hongkong.fcapp.run/trigger'
           token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=urn%3Aapache%3Adoris%3Aci%3Ateamcity-trigger" | jq -er '.value')
           echo "::add-mask::$token"
           payload=$(jq -cn --argjson run "$SOURCE_RUN" --argjson attempt "$SOURCE_ATTEMPT" '{pipeline: "thirdparty", run: $run, attempt: $attempt}')
           receipt=$(curl --fail-with-body --silent --show-error --max-time 45 --retry 2 --retry-all-errors \
             -H "Authorization: Bearer $token" -H 'Content-Type: application/json' --data "$payload" \
-            "$TEAMCITY_FC_TRIGGER_URL")
+            "$endpoint")
           jq -er 'if .status == "superseded" then "Superseded PR snapshot"
                   else (.build_ids | select(type == "array" and length == 1) | .[0] | select(type == "number" and . > 0 and floor == .) | "TeamCity build: https://tc.doris-ci.com/build/\(.)") end' <<< "$receipt" >> "$GITHUB_STEP_SUMMARY"
