@@ -17,7 +17,7 @@
 import groovy.json.JsonSlurper
 import org.codehaus.groovy.runtime.IOGroovyMethods
 
-suite("modify_replica_use_partition_by_hdfs", "p2,nonConcurrent") {
+suite("modify_replica_use_partition_by_hdfs") {
 if (!enableHdfs()) {
     throw new RuntimeException("Hdfs is not enabled, if you want to skip this case, please mute it in regression-conf.groovy");
 }

@@ -734,7 +734,10 @@ suite("test_show_data_with_compaction", "p2") {
                 def result = sql """show data from ${database}.${table_name};"""
                 if (result.size() > 0) {
                     logger.info(table_name + " show data, detail: " + result[0].toString())
-                    size = result[0][2].replace(" KB", "").toDouble()
+                    // SHOW DATA sums all replicas. Compare one replica's size, because a suite
+                    // running in parallel may change force_olap_table_replication_num, so two
+                    // tables created minutes apart can get different replica counts.
+                    size = result[0][2].replace(" KB", "").toDouble() / (result[0][3] as int)
                 }
                 useTime += delta_time
                 Thread.sleep(delta_time)

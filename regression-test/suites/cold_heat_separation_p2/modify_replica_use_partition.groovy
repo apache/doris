@@ -17,7 +17,7 @@
 import groovy.json.JsonSlurper
 import org.codehaus.groovy.runtime.IOGroovyMethods
 
-suite("modify_replica_use_partition", "p2,nonConcurrent") {
+suite("modify_replica_use_partition") {
 
 def replicaNum = getFeConfig("force_olap_table_replication_num")
 setFeConfig("force_olap_table_replication_num", 0)
