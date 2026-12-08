@@ -55,8 +55,15 @@ jobs:
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=urn%3Aapache%3Adoris%3Aci%3Ateamcity-trigger" | jq -er '.value')
           echo "::add-mask::$token"
           payload=$(jq -cn --argjson run "$SOURCE_RUN" --argjson attempt "$SOURCE_ATTEMPT" '{pipeline: "thirdparty", run: $run, attempt: $attempt}')
-          receipt=$(curl --fail-with-body --silent --show-error --max-time 45 --retry 2 --retry-all-errors \
+          response="$RUNNER_TEMP/thirdparty-receipt.json"
+          if ! code=$(curl --silent --show-error --max-time 45 --retry 2 --retry-all-errors \
             -H "Authorization: Bearer $token" -H 'Content-Type: application/json' --data "$payload" \
-            "$endpoint")
+            --output "$response" --write-out '%{http_code}' "$endpoint") || [[ "$code" != 200 ]]; then
+            echo "Thirdparty dispatch for run $SOURCE_RUN attempt $SOURCE_ATTEMPT returned HTTP $code" >&2
+            if [[ -s "$response" ]]; then
+              jq -c '{error,request_key,build_id,upstream_status}' "$response" >&2
+            fi
+            exit 1
+          fi
           jq -er 'if .status == "superseded" then "Superseded PR snapshot"
-                  else (.build_ids | select(type == "array" and length == 1) | .[0] | select(type == "number" and . > 0 and floor == .) | "TeamCity build: https://tc.doris-ci.com/build/\(.)") end' <<< "$receipt" >> "$GITHUB_STEP_SUMMARY"
+                  else (.build_ids | select(type == "array" and length == 1) | .[0] | select(type == "number" and . > 0 and floor == .) | "TeamCity build: https://tc.doris-ci.com/build/\(.)") end' "$response" >> "$GITHUB_STEP_SUMMARY"
