@@ -28,6 +28,7 @@
 #include "core/types.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "format_v2/expr/equality_delete_predicate.h"
 #include "format_v2/file_reader.h"
 #include "io/io_common.h"
 
@@ -94,6 +95,62 @@ ColumnPtr make_column_nullable_if_needed(ColumnPtr column, const DataTypePtr& ta
     return column;
 }
 
+Status detail::validate_ephemeral_expr_result_column(size_t original_columns, int result_column_id,
+                                                     size_t current_columns) {
+    // Delete predicates may erase only a temporary expression result. A bare SlotRef returns an
+    // input column id, which must remain in the block for later predicates and materialization.
+    if (UNLIKELY(result_column_id < 0 || static_cast<size_t>(result_column_id) < original_columns ||
+                 static_cast<size_t>(result_column_id) >= current_columns)) {
+        return Status::InternalError(
+                "Delete conjunct result column {} is not ephemeral (original={}, current={})",
+                result_column_id, original_columns, current_columns);
+    }
+    return Status::OK();
+}
+
+Status apply_delete_conjuncts(const VExprContextSPtrs& delete_conjuncts, Block* file_block,
+                              IColumn::Filter& keep_filter) {
+    std::vector<const Status*> precision_errors;
+    for (const auto& conjunct : delete_conjuncts) {
+        DORIS_CHECK(conjunct != nullptr);
+        ColumnPtr deleted;
+        const auto* equality = dynamic_cast<const EqualityDeletePredicate*>(conjunct->root().get());
+        if (equality != nullptr && equality->has_precision_guards()) {
+            // Allocate per-row error slots only for scans with a potentially lossy comparison.
+            precision_errors.resize(keep_filter.size());
+            RETURN_IF_ERROR(equality->evaluate_guarded_matches(
+                    conjunct.get(), file_block, keep_filter, precision_errors, deleted));
+        } else {
+            const size_t original_columns = file_block->columns();
+            int result_column_id = -1;
+            RETURN_IF_ERROR(
+                    conjunct->root()->execute(conjunct.get(), file_block, &result_column_id));
+            RETURN_IF_ERROR(detail::validate_ephemeral_expr_result_column(
+                    original_columns, result_column_id, file_block->columns()));
+            deleted = file_block->get_by_position(result_column_id).column;
+            file_block->erase(result_column_id);
+        }
+        const auto& delete_filter = assert_cast<const ColumnUInt8&>(*deleted).get_data();
+        DORIS_CHECK(delete_filter.size() == keep_filter.size());
+        bool has_survivor = false;
+        for (size_t row = 0; row < keep_filter.size(); ++row) {
+            keep_filter[row] &= !delete_filter[row];
+            has_survivor |= keep_filter[row] != 0;
+        }
+        // Rows removed by any exact delete need no further key comparison.
+        if (!has_survivor) {
+            return Status::OK();
+        }
+    }
+
+    for (size_t row = 0; row < precision_errors.size(); ++row) {
+        if (keep_filter[row] && precision_errors[row] != nullptr) {
+            return *precision_errors[row];
+        }
+    }
+    return Status::OK();
+}
+
 Status apply_materialized_reader_filters(const FileScanRequest* request, io::IOContext* io_ctx,
                                          Block* file_block, size_t* rows,
                                          const MaterializedReaderFilterProfile* profile) {
@@ -108,23 +165,8 @@ Status apply_materialized_reader_filters(const FileScanRequest* request, io::IOC
             // row for deletion. Multiple delete files are combined as a union, so a row remains
             // visible only when every delete conjunct returns FALSE.
             IColumn::Filter keep_filter(rows_before_filter, 1);
-            for (const auto& delete_conjunct : request->delete_conjuncts) {
-                DORIS_CHECK(delete_conjunct != nullptr);
-                int result_column_id = -1;
-                RETURN_IF_ERROR(delete_conjunct->root()->execute(delete_conjunct.get(), file_block,
-                                                                 &result_column_id));
-                DORIS_CHECK(result_column_id >= 0 &&
-                            result_column_id < static_cast<int>(file_block->columns()));
-                const auto& delete_filter =
-                        assert_cast<const ColumnUInt8&>(
-                                *file_block->get_by_position(result_column_id).column)
-                                .get_data();
-                DORIS_CHECK(delete_filter.size() == rows_before_filter);
-                for (size_t row = 0; row < rows_before_filter; ++row) {
-                    keep_filter[row] &= !delete_filter[row];
-                }
-                file_block->erase(result_column_id);
-            }
+            RETURN_IF_ERROR(
+                    apply_delete_conjuncts(request->delete_conjuncts, file_block, keep_filter));
             RETURN_IF_CATCH_EXCEPTION(Block::filter_block_internal(file_block, keep_filter));
         }
         rows_after_delete_filter =

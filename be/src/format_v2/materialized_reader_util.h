@@ -23,6 +23,7 @@
 #include "common/status.h"
 #include "core/column/column.h"
 #include "core/data_type/data_type.h"
+#include "exprs/vexpr_fwd.h"
 #include "runtime/runtime_profile.h"
 
 namespace doris {
@@ -35,6 +36,16 @@ struct IOContext;
 namespace format {
 struct FileScanRequest;
 struct ColumnDefinition;
+
+namespace detail {
+Status validate_ephemeral_expr_result_column(size_t original_columns, int result_column_id,
+                                             size_t current_columns);
+} // namespace detail
+
+// Combine file-local deletes with the active row mask. Confirmed deletes clear the row's bit.
+// An imprecise match is an error only if the row survives every delete predicate.
+Status apply_delete_conjuncts(const VExprContextSPtrs& delete_conjuncts, Block* file_block,
+                              IColumn::Filter& keep_filter);
 
 // Describe children of already materialized ARRAY/MAP/STRUCT values in their local schema.
 std::vector<ColumnDefinition> materialized_schema_children(const DataTypePtr& type);

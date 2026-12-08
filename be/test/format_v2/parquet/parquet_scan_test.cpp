@@ -74,6 +74,7 @@
 #include "format_v2/expr/cast.h"
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/parquet/reader/native/block_split_bloom_filter.h"
@@ -2657,10 +2658,10 @@ TEST(ParquetScanAdaptivePredicateTest, SamplesWarmupThenAtLowFrequency) {
 }
 
 TEST(ParquetScanDeleteConjunctTest, RejectsInputColumnAsEphemeralResult) {
-    EXPECT_TRUE(format::parquet::detail::validate_ephemeral_expr_result_column(2, 0, 2)
+    EXPECT_TRUE(format::detail::validate_ephemeral_expr_result_column(2, 0, 2)
                         .is<ErrorCode::INTERNAL_ERROR>());
-    EXPECT_TRUE(format::parquet::detail::validate_ephemeral_expr_result_column(2, 2, 3).ok());
-    EXPECT_TRUE(format::parquet::detail::validate_ephemeral_expr_result_column(2, 3, 3)
+    EXPECT_TRUE(format::detail::validate_ephemeral_expr_result_column(2, 2, 3).ok());
+    EXPECT_TRUE(format::detail::validate_ephemeral_expr_result_column(2, 3, 3)
                         .is<ErrorCode::INTERNAL_ERROR>());
 }
 

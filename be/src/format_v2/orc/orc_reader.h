@@ -215,8 +215,6 @@ private:
     void _mark_condition_cache_selected_rows(size_t rows,
                                              const std::vector<size_t>* selected_rows) const;
     Status _execute_conjuncts(Block* file_block, size_t rows, IColumn::Filter* keep_filter) const;
-    Status _execute_delete_conjuncts(Block* file_block, size_t rows,
-                                     IColumn::Filter* keep_filter) const;
     void _filter_block_with_keep_filter(Block* file_block, const IColumn::Filter& keep_filter,
                                         size_t selected_rows, size_t* rows) const;
     void _filter_decoded_columns(Block* file_block, const IColumn::Filter& keep_filter,

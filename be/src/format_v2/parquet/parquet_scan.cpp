@@ -45,6 +45,7 @@
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vtopn_pred.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_file_context.h"
 #include "format_v2/parquet/parquet_statistics.h"
@@ -1039,39 +1040,6 @@ Status execute_compact_owned_conjuncts(std::span<const OwnedExpressionConjunct> 
     return Status::OK();
 }
 
-Status execute_compact_delete_conjuncts(const VExprContextSPtrs& delete_conjuncts, size_t rows,
-                                        Block* file_block, IColumn::Filter* compact_filter,
-                                        bool* can_filter_all) {
-    DORIS_CHECK(compact_filter != nullptr);
-    DORIS_CHECK(can_filter_all != nullptr);
-    compact_filter->resize_fill(rows, 1);
-    *can_filter_all = false;
-    for (const auto& delete_conjunct : delete_conjuncts) {
-        DORIS_CHECK(delete_conjunct != nullptr);
-        const size_t original_columns = file_block->columns();
-        int result_column_id = -1;
-        RETURN_IF_ERROR(delete_conjunct->root()->execute(delete_conjunct.get(), file_block,
-                                                         &result_column_id));
-        RETURN_IF_ERROR(detail::validate_ephemeral_expr_result_column(
-                original_columns, result_column_id, file_block->columns()));
-        const auto& delete_filter = assert_cast<const ColumnUInt8&>(
-                                            *file_block->get_by_position(result_column_id).column)
-                                            .get_data();
-        DORIS_CHECK(delete_filter.size() == rows);
-        bool has_kept_row = false;
-        for (size_t row = 0; row < rows; ++row) {
-            (*compact_filter)[row] &= !delete_filter[row];
-            has_kept_row |= (*compact_filter)[row] != 0;
-        }
-        file_block->erase(result_column_id);
-        if (!has_kept_row) {
-            *can_filter_all = true;
-            break;
-        }
-    }
-    return Status::OK();
-}
-
 Status execute_filter_conjuncts(const format::FileScanRequest& request, int64_t batch_rows,
                                 Block* file_block, SelectionVector* selection,
                                 uint16_t* selected_rows) {
@@ -1091,52 +1059,7 @@ Status execute_filter_conjuncts(const format::FileScanRequest& request, int64_t 
     return Status::OK();
 }
 
-Status execute_delete_conjuncts(const format::FileScanRequest& request, int64_t batch_rows,
-                                Block* file_block, SelectionVector* selection,
-                                uint16_t* selected_rows) {
-    for (const auto& delete_conjunct : request.delete_conjuncts) {
-        if (*selected_rows == 0) {
-            break;
-        }
-        DORIS_CHECK(delete_conjunct != nullptr);
-        const size_t original_columns = file_block->columns();
-        int result_column_id = -1;
-        RETURN_IF_ERROR(delete_conjunct->root()->execute(delete_conjunct.get(), file_block,
-                                                         &result_column_id));
-        RETURN_IF_ERROR(detail::validate_ephemeral_expr_result_column(
-                original_columns, result_column_id, file_block->columns()));
-        const auto& delete_filter = assert_cast<const ColumnUInt8&>(
-                                            *file_block->get_by_position(result_column_id).column)
-                                            .get_data();
-        DORIS_CHECK(delete_filter.size() == static_cast<size_t>(batch_rows));
-        IColumn::Filter keep_filter(static_cast<size_t>(batch_rows), 1);
-        bool has_kept_row = false;
-        for (size_t row = 0; row < static_cast<size_t>(batch_rows); ++row) {
-            keep_filter[row] = !delete_filter[row];
-            has_kept_row |= keep_filter[row] != 0;
-        }
-        file_block->erase(result_column_id);
-        *selected_rows =
-                !has_kept_row ? 0
-                              : apply_filter_to_selection(keep_filter, selection, *selected_rows);
-    }
-    return Status::OK();
-}
-
 } // namespace
-
-Status detail::validate_ephemeral_expr_result_column(size_t original_columns, int result_column_id,
-                                                     size_t current_columns) {
-    // Delete predicates may erase only a temporary expression result. A bare SlotRef returns an
-    // input column id, which must remain in the block for later predicates and materialization.
-    if (UNLIKELY(result_column_id < 0 || static_cast<size_t>(result_column_id) < original_columns ||
-                 static_cast<size_t>(result_column_id) >= current_columns)) {
-        return Status::InternalError(
-                "Delete conjunct result column {} is not ephemeral (original={}, current={})",
-                result_column_id, original_columns, current_columns);
-    }
-    return Status::OK();
-}
 
 uint16_t apply_compact_filter_to_selection(const IColumn::Filter& filter,
                                            SelectionVector* selection, uint16_t selected_rows) {
@@ -1168,10 +1091,14 @@ Status execute_batch_filters(const format::FileScanRequest& request, int64_t bat
         *conjunct_filtered_rows += static_cast<int64_t>(selected_rows_before_conjunct) -
                                    static_cast<int64_t>(*selected_rows);
     }
-    if (*selected_rows == 0) {
+    if (*selected_rows == 0 || request.delete_conjuncts.empty()) {
         return Status::OK();
     }
-    return execute_delete_conjuncts(request, batch_rows, file_block, selection, selected_rows);
+    auto keep_filter = selection_to_filter(*selection, *selected_rows, batch_rows);
+    RETURN_IF_ERROR(
+            format::apply_delete_conjuncts(request.delete_conjuncts, file_block, keep_filter));
+    *selected_rows = apply_filter_to_selection(keep_filter, selection, *selected_rows);
+    return Status::OK();
 }
 
 namespace {
@@ -2837,20 +2764,13 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
             return Status::OK();
         }
         const uint16_t selected_rows_before = *selected_rows;
-        IColumn::Filter compact_filter;
-        bool can_filter_all = false;
-        RETURN_IF_ERROR(execute_compact_delete_conjuncts(request.delete_conjuncts,
-                                                         selected_rows_before, file_block,
-                                                         &compact_filter, &can_filter_all));
-        if (can_filter_all) {
-            compact_filter.resize_fill(selected_rows_before, 0);
-        }
-        if (can_filter_all || count_selected_rows(compact_filter) != selected_rows_before) {
+        IColumn::Filter compact_filter(selected_rows_before, 1);
+        RETURN_IF_ERROR(format::apply_delete_conjuncts(request.delete_conjuncts, file_block,
+                                                       compact_filter));
+        if (count_selected_rows(compact_filter) != selected_rows_before) {
             predicate_columns_need_alignment = true;
-            *selected_rows = can_filter_all
-                                     ? 0
-                                     : apply_compact_filter_to_selection(compact_filter, selection,
-                                                                         selected_rows_before);
+            *selected_rows = apply_compact_filter_to_selection(compact_filter, selection,
+                                                               selected_rows_before);
         }
         return Status::OK();
     };

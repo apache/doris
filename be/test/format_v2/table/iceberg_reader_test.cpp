@@ -5621,14 +5621,16 @@ Status read_ids_after_key_equality_delete(
         if (cache_hits != nullptr) {
             *cache_hits = profile.get_counter("EqualityDeleteIndexCacheHitCount")->value();
         }
-        if (hash_index_memory != nullptr) {
-            *hash_index_memory = profile.get_counter("EqualityDeleteHashIndexMemory")->value();
-        }
         std::vector<int32_t> ids;
         bool eos = false;
         while (!eos) {
             Block block = build_table_block(projected_columns);
-            RETURN_IF_ERROR(reader.get_block(&block, &eos));
+            const auto status = reader.get_block(&block, &eos);
+            // Reader open may build the current split's index on the first pull.
+            if (hash_index_memory != nullptr) {
+                *hash_index_memory = profile.get_counter("EqualityDeleteHashIndexMemory")->value();
+            }
+            RETURN_IF_ERROR(status);
             if (block.rows() == 0) {
                 continue;
             }
@@ -5756,6 +5758,81 @@ TEST(IcebergV2ReaderTest, EqualityDeleteRejectsPresentZonedNanosecondKeys) {
                 EXPECT_TRUE(ids.empty()) << ::testing::PrintToString(ids);
             }
         }
+    }
+}
+
+TEST(IcebergV2ReaderTest, EqualityDeleteIgnoresAmbiguityOnDeletedRows) {
+    const doris::test::ScopedTempDirectory test_dir("iceberg_nanos_deleted_rows");
+    const auto nanos_path = (test_dir.path() / "nanos-delete.parquet").string();
+    const auto exact_path = (test_dir.path() / "id-delete.parquet").string();
+    const auto dv_path = (test_dir.path() / "delete-vector.bin").string();
+    const auto nanos_keys = build_zoned_timestamp_keys(arrow::TimeUnit::NANO, {200});
+    write_parquet_table(
+            nanos_path,
+            arrow::Table::Make(arrow::schema({arrow::field("k", nanos_keys->type())
+                                                      ->WithMetadata(arrow::key_value_metadata(
+                                                              {"PARQUET:field_id"}, {"1"}))}),
+                               {nanos_keys}));
+    write_single_int_parquet_file(exact_path, "id", {1}, 0);
+    const auto dv_size = write_iceberg_deletion_vector_file(dv_path, {0});
+    const auto lossy = make_iceberg_equality_delete_file(nanos_path, {1});
+    const auto exact = make_iceberg_equality_delete_file(exact_path, {0});
+    const auto position = make_iceberg_deletion_vector(dv_path, 0, dv_size);
+    const std::vector<std::vector<TIcebergDeleteFileDesc>> delete_files {
+            {position, lossy}, {exact, lossy}, {lossy, exact}, {lossy}};
+
+    for (const auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
+        SCOPED_TRACE(static_cast<int>(format));
+        const std::vector<std::optional<int64_t>> keys {200, std::nullopt};
+        const auto data_path =
+                (test_dir.path() / (format == FileFormat::PARQUET ? "data.parquet" : "data.orc"))
+                        .string();
+        if (format == FileFormat::PARQUET) {
+            write_id_and_key_parquet_file(data_path, {1, 2},
+                                          build_zoned_timestamp_keys(arrow::TimeUnit::NANO, keys));
+        } else {
+            zoned_nanos_orc_writer({1, 2}, keys)(data_path);
+        }
+
+        std::vector<ColumnDefinition> projected_columns {
+                make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+        auto scan_params = make_local_scan_params(format);
+        scan_params.__set_iceberg_scan_semantics_version(ICEBERG_SCAN_SEMANTICS_VERSION_2);
+        scan_params.__set_current_schema_id(100);
+        scan_params.__set_history_schema_info({external_schema(
+                100, {external_schema_field("id", 0),
+                      external_schema_field("k", 1, {}, std::nullopt,
+                                            external_primitive_type(TPrimitiveType::STRING))})});
+        RuntimeProfile profile("test_profile");
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        io::FileReaderStats file_reader_stats;
+        io::FileCacheStatistics file_cache_stats;
+        auto io_ctx = make_io_context(&file_reader_stats, &file_cache_stats);
+        ShardedKVCache cache(1);
+        doris::format::iceberg::IcebergTableReader reader;
+        init_iceberg_reader(&reader, projected_columns, &scan_params, io_ctx, &state, &profile);
+        auto split = build_split_options(data_path);
+        split.cache = &cache;
+        split.current_range.__set_format_type(scan_params.format_type);
+        split.current_split_format = format;
+        for (size_t index = 0; index < delete_files.size(); ++index) {
+            SCOPED_TRACE(index);
+            split.current_range.__set_table_format_params(
+                    make_iceberg_table_format_desc(data_path, delete_files[index], 3));
+            ASSERT_TRUE(reader.prepare_split(split).ok());
+            if (index + 1 == delete_files.size()) {
+                // Without an exact delete, id 1 reaches the precision guard.
+                Block block = build_table_block(projected_columns);
+                bool eos = false;
+                const auto status = reader.get_block(&block, &eos);
+                EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+                EXPECT_NE(status.to_string().find("without losing precision"), std::string::npos);
+            } else {
+                // Both orders of the equality files and the deletion vector leave only id 2.
+                EXPECT_EQ(read_iceberg_ids(&reader, projected_columns), std::vector<int32_t>({2}));
+            }
+        }
+        ASSERT_TRUE(reader.close().ok());
     }
 }
 

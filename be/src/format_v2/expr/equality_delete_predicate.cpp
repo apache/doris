@@ -172,6 +172,29 @@ Status EqualityDeletePredicate::execute(VExprContext* context, Block* block,
 Status EqualityDeletePredicate::execute_column_impl(VExprContext* context, const Block* block,
                                                     const Selector* selector, size_t count,
                                                     ColumnPtr& result_column) const {
+    Block data_key_block;
+    RETURN_IF_ERROR(_build_data_key_block(context, block, selector, count, &data_key_block));
+    if (_key_guards.empty()) {
+        return _evaluate_key_block<false>(data_key_block, result_column);
+    }
+    return _evaluate_key_block<true>(data_key_block, result_column);
+}
+
+Status EqualityDeletePredicate::evaluate_guarded_matches(VExprContext* context, const Block* block,
+                                                         const IColumn::Filter& keep_filter,
+                                                         std::span<const Status*> precision_errors,
+                                                         ColumnPtr& deleted) const {
+    DCHECK(has_precision_guards());
+    DCHECK_EQ(keep_filter.size(), precision_errors.size());
+    Block data_key_block;
+    RETURN_IF_ERROR(
+            _build_data_key_block(context, block, nullptr, keep_filter.size(), &data_key_block));
+    return _evaluate_key_block<true>(data_key_block, deleted, &keep_filter, precision_errors);
+}
+
+Status EqualityDeletePredicate::_build_data_key_block(VExprContext* context, const Block* block,
+                                                      const Selector* selector, size_t count,
+                                                      Block* data_key_block) const {
     if (_children.size() != _field_ids.size()) {
         return Status::InternalError(
                 "EqualityDeletePredicate should have {} child exprs, but got {}", _field_ids.size(),
@@ -181,30 +204,33 @@ Status EqualityDeletePredicate::execute_column_impl(VExprContext* context, const
     // This path is required when every equality key is a literal, notably when all key columns are
     // absent from an older Iceberg data file and are represented by typed NULL literals. Preserve
     // `count` so the constant result can be expanded to the caller's batch size when necessary.
-    Block data_key_block;
     for (const auto& child : _children) {
         ColumnPtr key_column;
         RETURN_IF_ERROR(child->execute_column(context, block, selector, count, key_column));
         // Equality comparison operates on row-addressable columns. Materialize literal constants
         // so nullable NULL keys and regular slot columns share the same compare_at contract.
-        data_key_block.insert({key_column->convert_to_full_column_if_const(),
-                               child->execute_type(block), child->expr_name()});
+        data_key_block->insert({key_column->convert_to_full_column_if_const(),
+                                child->execute_type(block), child->expr_name()});
     }
-    if (_key_guards.empty()) {
-        return _evaluate_key_block<false>(data_key_block, result_column);
-    }
-    return _evaluate_key_block<true>(data_key_block, result_column);
+    return Status::OK();
 }
 
 template <bool GuardPrecision>
-Status EqualityDeletePredicate::_evaluate_key_block(const Block& data_key_block,
-                                                    ColumnPtr& result_column) const {
+Status EqualityDeletePredicate::_evaluate_key_block(
+        const Block& data_key_block, ColumnPtr& result_column, const IColumn::Filter* keep_filter,
+        std::span<const Status*> precision_errors) const {
     const auto rows = data_key_block.rows();
     auto res_col = ColumnBool::create(rows, 0);
     if (!_delete_hash_index->empty() && rows != 0) {
         const auto data_hashes = _build_hashes(data_key_block, _key_guards);
         auto& result_data = res_col->get_data();
         for (size_t row = 0; row < rows; ++row) {
+            if constexpr (GuardPrecision) {
+                // A deletion vector or an earlier exact match can already settle this row.
+                if (keep_filter != nullptr && !(*keep_filter)[row]) {
+                    continue;
+                }
+            }
             const auto range = _delete_hash_index->equal_range(data_hashes[row]);
             for (auto it = range.first; it != range.second; ++it) {
                 const Status* precision_error = nullptr;
@@ -215,7 +241,14 @@ Status EqualityDeletePredicate::_evaluate_key_block(const Block& data_key_block,
                     // Exact keys, NULL states and any comparable carriers match. A matching
                     // non-NULL carrier can still contain distinct original nanoseconds.
                     if (precision_error != nullptr) {
-                        return *precision_error;
+                        if (precision_errors.empty()) {
+                            return *precision_error;
+                        }
+                        // Another delete predicate can still prove the row should be deleted.
+                        if (precision_errors[row] == nullptr) {
+                            precision_errors[row] = precision_error;
+                        }
+                        break;
                     }
                 }
                 result_data[row] = true;
