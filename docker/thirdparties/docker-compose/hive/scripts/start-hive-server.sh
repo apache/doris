@@ -26,5 +26,5 @@ fi
 prepare_hive_aux_lib
 # The NameNode HTTP health check can pass before HDFS accepts writes.
 timeout 90s hdfs dfsadmin -safemode wait
-configure_hive_gcs_hmac
+configure_hive_gcs
 exec /opt/hive/bin/hive --service hiveserver2
