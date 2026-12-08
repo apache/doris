@@ -1765,6 +1765,46 @@ TEST(VariantColumnReaderTest, ShreddedObjectFieldMayOmitResidualValueColumn) {
     EXPECT_EQ(field.primitive_id(), VariantPrimitiveId::INT64);
 }
 
+TEST(VariantColumnReaderTest, NestedShreddedDateRetainsRawGregorianDays) {
+    const std::vector<int32_t> days {-719528, -719470, -719469, -719468,
+                                     0,       2932896, -719529, 2932897};
+    auto schema = shredded_named_object_schema("d");
+    auto& leaf = *schema.children[2]->children[0]->children[0];
+    leaf.type = make_nullable(std::make_shared<DataTypeInt32>());
+    leaf.type_descriptor.is_variant_date = true;
+    schema.local_id = 0;
+    schema.children[2]->local_id = 2;
+    schema.children[2]->children[0]->local_id = 0;
+    leaf.local_id = 0;
+    auto projection = format::LocalColumnIndex::partial_local(0);
+    projection.children.push_back(format::LocalColumnIndex::partial_local(2));
+    projection.children.back().children.push_back(format::LocalColumnIndex::partial_local(0));
+    projection.children.back().children.back().children.push_back(
+            format::LocalColumnIndex::local(0));
+    VariantMaterializationNode plan;
+    plan.schema = &schema;
+    plan.contains_variant = true;
+    plan.variant_projection = std::move(projection);
+    plan.variant_state_schema = create_variant_state_schema(schema, &*plan.variant_projection);
+    auto output = make_nullable(std::make_shared<DataTypeVariantV2>())->create_column();
+    ASSERT_TRUE(materialize_variant_columns(plan, projected_shredded_int32_object_physical(days),
+                                            output)
+                        .ok());
+    const auto& nullable = assert_cast<const ColumnNullable&>(*output);
+    const auto& variants = assert_cast<const ColumnVariantV2&>(nullable.get_nested_column());
+    // A partial projection only permits access to its selected leaf, not the entire root object.
+    ColumnPtr extracted;
+    ASSERT_TRUE(extract_object_key(variants, nullable, StringRef("d"), &extracted).ok());
+    const auto& dates = assert_cast<const ColumnVariantV2&>(*remove_nullable(extracted));
+    ASSERT_EQ(dates.size(), days.size());
+    for (size_t index = 0; index < days.size(); ++index) {
+        SCOPED_TRACE(index);
+        const auto date = dates.get_value_ref(index);
+        ASSERT_EQ(date.primitive_id(), VariantPrimitiveId::DATE);
+        EXPECT_EQ(date.get_date(), days[index]);
+    }
+}
+
 TEST(VariantColumnReaderTest, ShreddedTypedPathReusesDecodedLeafColumn) {
     const std::array<char, 1> ignored {0};
     const StringRef metadata(VARIANT_EMPTY_METADATA.data(), VARIANT_EMPTY_METADATA.size());
