@@ -443,6 +443,7 @@ private:
     io::FileReaderSPtr _segment_file_reader;
     uint64_t _num_rows {0};
     uint32_t _root_unique_id {0};
+    bool _has_sparse_values = false;
 
     // NestedGroup readers for array<object> paths
     NestedGroupReaders _nested_group_readers;

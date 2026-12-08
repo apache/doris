@@ -45,6 +45,7 @@ namespace doris {
 class TabletSchema;
 enum class FieldType;
 namespace segment_v2 {
+class Segment;
 struct VariantStatisticsPB;
 } // namespace segment_v2
 class Block;
@@ -221,6 +222,10 @@ public:
                                                  VariantCompactionPathsMap& paths,
                                                  const std::set<int32_t>& skip_roots = {});
 
+    static Status get_segment_compaction_schema(
+            const std::vector<std::shared_ptr<segment_v2::Segment>>& segments,
+            TabletSchemaSPtr& target, VariantCompactionPathsMap& paths, int64_t tablet_id);
+
     // Used to collect all the subcolumns types of variant column from rowsets
     static TabletSchemaSPtr calculate_variant_extended_schema(
             const std::vector<RowsetSharedPtr>& rowsets, const TabletSchemaSPtr& base_schema);
@@ -257,6 +262,12 @@ public:
             const std::unordered_set<PathInData, PathInData::Hash>& nested_paths,
             const PathToDataTypes& path_to_data_types, const TabletColumnPtr parent_column,
             TabletSchemaSPtr& output_schema, VariantCompactionPaths& paths_set_info);
+
+private:
+    static Status build_extended_compaction_schema(
+            std::unordered_map<int32_t, VariantExtendedInfo>& uid_to_variant_extended_info,
+            int64_t input_rows, int64_t tablet_id, TabletSchemaSPtr& target,
+            VariantCompactionPathsMap& paths, const std::set<int32_t>& skip_roots);
 };
 
 } // namespace  doris::variant_util
