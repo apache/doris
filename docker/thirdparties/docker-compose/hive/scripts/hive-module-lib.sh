@@ -333,7 +333,7 @@ refresh_paimon_hms_fixtures() (
     fi
     for provider in ${providers}; do
         case "${provider}" in
-            hdfs|kerberos) ;; # Kerberos is registered by its own metastore.
+            hdfs|kerberos|gcs) ;; # Kerberos has a separate metastore. Doris creates the GCS fixture.
             *)
                 location="$(paimon_hms_cloud_location "${provider}")" || return
                 database="${location%%$'\n'*}"
