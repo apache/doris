@@ -23,9 +23,11 @@ import org.apache.doris.mtmv.ivm.IvmException;
 import org.apache.doris.mtmv.ivm.IvmFailureReason;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.utframe.TestWithFeService;
@@ -108,9 +110,8 @@ public class IvmNormalizeSubAnalysisTest extends TestWithFeService {
         statementContext.setIvmRewriteContext(Optional.of(IvmRewriteContext.create("mv_test")));
         connectContext.setStatementContext(statementContext);
         LogicalPlan parsed = new NereidsParser().parseSingle(sql);
-        CascadesContext cascadesContext = CascadesContext.initContext(
-                statementContext, parsed, PhysicalProperties.ANY);
-        cascadesContext.newAnalyzer().analyze();
-        return cascadesContext;
+        NereidsPlanner planner = new NereidsPlanner(statementContext);
+        planner.planWithLock(parsed, PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN);
+        return planner.getCascadesContext();
     }
 }

@@ -309,10 +309,6 @@ public class CascadesContext implements ScheduleContext {
         return new Analyzer(this);
     }
 
-    public Analyzer newSubAnalyzer() {
-        return Analyzer.newSubAnalyzer(this);
-    }
-
     @Override
     public void pushJob(Job job) {
         jobPool.push(job);
