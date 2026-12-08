@@ -3229,7 +3229,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         Map<Integer, SlotDescriptor> slotByUid = scanSlots.stream()
                 .filter(slot -> slot.getColumn() != null)
                 .collect(Collectors.toMap(slot -> slot.getColumn().getUniqueId(), slot -> slot));
-        boolean preserveCompleteRow = scanType == TChangelogScanType.MIN_DELTA;
+        boolean preserveCompleteRow = scanType == TChangelogScanType.MIN_DELTA
+                && !OlapScanNode.isProjectedMinDelta(scanNode.getScanParams(), wrapper.getOriginTable());
         for (Pair<Column, Column> pair : wrapper.getChangelogReadColumnPairs()) {
             SlotDescriptor current = slotByUid.get(pair.first.getUniqueId());
             SlotDescriptor before = slotByUid.get(pair.second.getUniqueId());

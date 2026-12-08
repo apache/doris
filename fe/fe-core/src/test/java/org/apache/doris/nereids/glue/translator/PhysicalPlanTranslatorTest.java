@@ -274,6 +274,7 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
 
         TPlanNode thriftScanNode = scanNode.treeToThrift().getNodes().get(0);
         Assertions.assertTrue(thriftScanNode.olap_scan_node.isSetChangelogColumnMappings());
+        Assertions.assertFalse(thriftScanNode.olap_scan_node.isChangelogProjectedMinDelta());
         Assertions.assertEquals(2, thriftScanNode.olap_scan_node.getChangelogColumnMappings().getPairsSize());
         Map<Integer, String> slotNames = scanNode.getTupleDesc().getSlots().stream()
                 .collect(Collectors.toMap(slot -> slot.getId().asInt(), slot -> slot.getColumn().getName()));
@@ -369,6 +370,86 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         Assertions.assertTrue(thrift.olap_scan_node.isSetChangelogColumnMappings());
         Assertions.assertTrue(thrift.olap_scan_node.getChangelogColumnMappings().isSetPairs());
         Assertions.assertTrue(thrift.olap_scan_node.getChangelogColumnMappings().getPairs().isEmpty());
+    }
+
+    @Test
+    public void testProjectedMinDeltaPrunesUnreferencedValuesAndKeepsFilterColumns() throws Exception {
+        // Project only v1 -> v2 and __before_v2 are pruned while k1, k2, v1, __before_v1, TSO, OP remain.
+        OlapScanNode projectedOnlyV1 = translateProjectedMinDeltaScan(
+                "select v1 from test_db.changelog_scan_schema_t@incr(\"incrementType\" = \"MIN_DELTA\")");
+        Set<String> colsOnlyV1 = projectedOnlyV1.getTupleDesc().getSlots().stream()
+                .map(slot -> slot.getColumn().getName())
+                .collect(Collectors.toSet());
+        Assertions.assertEquals(ImmutableSet.of(
+                "k1", "k2", "v1", Column.generateBeforeColName("v1"),
+                Column.CHANGELOG_OP_COL, Column.CHANGELOG_TSO_COL), colsOnlyV1);
+        TPlanNode thriftOnlyV1 = projectedOnlyV1.treeToThrift().getNodes().get(0);
+        Assertions.assertTrue(thriftOnlyV1.olap_scan_node.isChangelogProjectedMinDelta());
+        Assertions.assertEquals(1, thriftOnlyV1.olap_scan_node.getChangelogColumnMappings().getPairsSize());
+
+        // Filter on v2 while projecting v1 -> v2 and __before_v2 must be preserved.
+        OlapScanNode withFilterOnV2 = translateProjectedMinDeltaScan(
+                "select v1 from test_db.changelog_scan_schema_t"
+                        + "@incr(\"incrementType\" = \"MIN_DELTA\") where v2 > 0");
+        Set<String> colsWithFilter = withFilterOnV2.getTupleDesc().getSlots().stream()
+                .map(slot -> slot.getColumn().getName())
+                .collect(Collectors.toSet());
+        Assertions.assertTrue(colsWithFilter.containsAll(ImmutableSet.of(
+                "k1", "k2", "v1", "v2", Column.generateBeforeColName("v1"),
+                Column.generateBeforeColName("v2"),
+                Column.CHANGELOG_OP_COL, Column.CHANGELOG_TSO_COL)));
+        TPlanNode thriftWithFilter = withFilterOnV2.treeToThrift().getNodes().get(0);
+        Assertions.assertTrue(thriftWithFilter.olap_scan_node.isChangelogProjectedMinDelta());
+        Assertions.assertEquals(2, thriftWithFilter.olap_scan_node.getChangelogColumnMappings().getPairsSize());
+
+        // Key-only projection -> no value pairs, only keys + TSO + OP.
+        OlapScanNode keyOnly = translateProjectedMinDeltaScan(
+                "select k1 from test_db.changelog_scan_schema_t@incr(\"incrementType\" = \"MIN_DELTA\")");
+        Set<String> colsKeyOnly = keyOnly.getTupleDesc().getSlots().stream()
+                .map(slot -> slot.getColumn().getName())
+                .collect(Collectors.toSet());
+        Assertions.assertEquals(ImmutableSet.of(
+                "k1", "k2", Column.CHANGELOG_OP_COL, Column.CHANGELOG_TSO_COL), colsKeyOnly);
+        TPlanNode thriftKeyOnly = keyOnly.treeToThrift().getNodes().get(0);
+        Assertions.assertTrue(thriftKeyOnly.olap_scan_node.isChangelogProjectedMinDelta());
+        Assertions.assertEquals(0, thriftKeyOnly.olap_scan_node.getChangelogColumnMappings().getPairsSize());
+    }
+
+    private OlapScanNode translateProjectedMinDeltaScan(String sql) {
+        org.apache.doris.nereids.StatementContext statementContext
+                = org.apache.doris.nereids.util.MemoTestUtils.createStatementContext(connectContext, sql);
+        statementContext.getOrRegisterChangelogReferenceTso(() -> 200L);
+        org.apache.doris.nereids.CascadesContext cascadesContext
+                = org.apache.doris.nereids.util.MemoTestUtils.createCascadesContext(statementContext,
+                        new org.apache.doris.nereids.parser.NereidsParser().parseSingle(sql));
+        PlanChecker analyzed = PlanChecker.from(cascadesContext).analyze();
+        org.apache.doris.nereids.trees.plans.Plan rewritten = analyzed.getPlan().rewriteUp(node -> {
+            if (node instanceof LogicalOlapScan) {
+                LogicalOlapScan scan = (LogicalOlapScan) node;
+                if (scan.getScanParams().isPresent()) {
+                    TableScanParams origin = scan.getScanParams().get();
+                    Map<String, String> params = new java.util.HashMap<>(origin.getMapParams());
+                    params.put(OlapScanNode.OLAP_PROJECTED_MIN_DELTA, "true");
+                    TableScanParams updated = new TableScanParams(
+                            origin.getParamType(), params, origin.getListParams());
+                    return scan.withTableScanParams(updated);
+                }
+            }
+            return node;
+        });
+        org.apache.doris.nereids.CascadesContext rewriteCtx
+                = org.apache.doris.nereids.util.MemoTestUtils.createCascadesContext(statementContext, rewritten);
+        PlanChecker checker = PlanChecker.from(rewriteCtx)
+                .rewrite()
+                .implement();
+        PhysicalPlan plan = new PlanPostProcessors(checker.getCascadesContext()).process(checker.getPhysicalPlan());
+        PlanTranslatorContext translatorContext = new PlanTranslatorContext(checker.getCascadesContext());
+        new PhysicalPlanTranslator(translatorContext).translatePlan(plan);
+        return translatorContext.getScanNodes().stream()
+                .filter(OlapScanNode.class::isInstance)
+                .map(OlapScanNode.class::cast)
+                .findFirst()
+                .orElseThrow(AssertionError::new);
     }
 
     @Test

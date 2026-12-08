@@ -1502,6 +1502,10 @@ struct TOlapScanNode {
   // BE may prune only final inclusive point ranges; absent means disabled.
   29: optional bool enable_scan_key_bucket_prune
   30: optional Descriptors.TChangelogReadColumnMappings changelog_column_mappings
+  // When true on a MIN_DELTA changelog scan, BE compares only the projected value column pairs
+  // (instead of requiring every non-system column of the table) and skips UPDATE_BEFORE_AFTER
+  // when all projected values are unchanged (including key-only UPDATE projections).
+  31: optional bool changelog_projected_min_delta
 }
 
 struct TEqJoinCondition {

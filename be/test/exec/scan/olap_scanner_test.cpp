@@ -294,4 +294,46 @@ TEST(OlapScannerTest, KeyOnlyMinDeltaAcceptsExplicitEmptyMappings) {
     EXPECT_TRUE(fixture.init(TChangelogScanType::MIN_DELTA).ok());
 }
 
+TEST(OlapScannerTest, ProjectedMinDeltaAllowsUnprojectedValuesAndChecksKeys) {
+    OlapScannerChangelogReadFixture fixture;
+    TabletColumn missing_val;
+    missing_val.set_unique_id(15);
+    missing_val.set_name("unprojected_value");
+    missing_val.set_type(FieldType::OLAP_FIELD_TYPE_BIGINT);
+    fixture.tablet.append_column(missing_val);
+
+    EXPECT_FALSE(fixture.init(TChangelogScanType::MIN_DELTA).ok());
+    fixture.scan_node.__set_changelog_projected_min_delta(true);
+    EXPECT_TRUE(fixture.init(TChangelogScanType::MIN_DELTA).ok());
+
+    // Projected MIN_DELTA must still require every key column for grouping.
+    TabletColumn missing_key;
+    missing_key.set_unique_id(16);
+    missing_key.set_name("missing_key");
+    missing_key.set_is_key(true);
+    missing_key.set_type(FieldType::OLAP_FIELD_TYPE_BIGINT);
+    fixture.tablet.append_column(missing_key);
+    EXPECT_FALSE(fixture.init(TChangelogScanType::MIN_DELTA).ok());
+}
+
+TEST(OlapScannerTest, ProjectedMinDeltaKeyOnlyAcceptsEmptyMappingsWithUnprojectedValues) {
+    OlapScannerChangelogReadFixture fixture;
+    std::vector<TabletColumnPtr> columns;
+    std::vector<SlotDescriptor*> slots;
+    for (size_t ordinal = 0; ordinal < fixture.slots.size(); ++ordinal) {
+        auto column = fixture.read_schema->columns()[ordinal];
+        if (column->unique_id() == 11 || column->unique_id() == 12) {
+            continue;
+        }
+        columns.push_back(column);
+        slots.push_back(fixture.slots[ordinal]);
+    }
+    fixture.read_schema = std::make_unique<ReadSchema>(std::move(columns));
+    fixture.slots = std::move(slots);
+    fixture.scan_node.changelog_column_mappings.pairs.clear();
+    EXPECT_FALSE(fixture.init(TChangelogScanType::MIN_DELTA).ok());
+    fixture.scan_node.__set_changelog_projected_min_delta(true);
+    EXPECT_TRUE(fixture.init(TChangelogScanType::MIN_DELTA).ok());
+}
+
 } // namespace doris
