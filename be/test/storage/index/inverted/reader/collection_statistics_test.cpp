@@ -1388,7 +1388,7 @@ TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitiv
     const std::vector<uint32_t> hidden {1, 2};
     EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {16}));
     EXPECT_EQ(null_reads, 1);
-    // The whole segment's norms, then those of the hidden non-NULL row 1.
+    // The whole segment's norms, that of the NULL row, then that of the hidden non-NULL row 1.
     EXPECT_EQ(source.norm_reads, (std::vector<size_t> {6, 1, 1}));
 
     EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {16}));
@@ -1404,6 +1404,55 @@ TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitiv
     EXPECT_EQ(collect({}), std::make_pair(uint64_t {6}, uint64_t {21}));
     EXPECT_EQ(null_reads, 2);
     EXPECT_EQ(source.norm_reads.size(), 4);
+}
+
+// Sets of hidden rows that differ only in NULL rows, as at versions between which loads overwrote
+// only NULL rows, count the same norms: a set not seen yet reads the NULL rows but no norms.
+TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitive-complexity) --
+     ExcludeHiddenDocsReusesSumAcrossNullOnlyChanges) { // GoogleTest assertions inflate the metric.
+    index_query::testing::FakeIndexSource source;
+    source.set_doc_count(6);
+    source.norms = {{0, 3}, {1, 5}, {2, 1}, {3, 7}, {4, 2}, {5, 4}};
+    roaring::Roaring nulls;
+    nulls.add(2);
+    nulls.add(4);
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    auto collect = [&](std::span<const uint32_t> hidden) {
+        index_query::IndexScoringStats stats {
+                .doc_count = 6, .token_count = 1000, .has_positions = true, .has_norms = true};
+        EXPECT_TRUE(exclude_hidden_docs(source, L"f", hidden, read_nulls(nulls, &null_reads), &sums,
+                                        &stats)
+                            .ok());
+        return std::make_pair(stats.doc_count, stats.token_count);
+    };
+
+    // Rows 1 and 2 hidden, 2 and 4 NULL: 3 + 7 + 4 tokens remain.
+    const std::vector<uint32_t> hidden {1, 2};
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 1);
+    // The whole segment's norms, those of the NULL rows, then that of the hidden non-NULL row 1.
+    EXPECT_EQ(source.norm_reads, (std::vector<size_t> {6, 2, 1}));
+
+    // NULL row 4 hidden instead of 2, then both: the hidden non-NULL row is still 1.
+    const std::vector<uint32_t> other_null_hidden {1, 4};
+    EXPECT_EQ(collect(other_null_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 2);
+    const std::vector<uint32_t> both_nulls_hidden {1, 2, 4};
+    EXPECT_EQ(collect(both_nulls_hidden), std::make_pair(uint64_t {3}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 3);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+
+    // A set seen before reads neither NULL rows nor norms.
+    EXPECT_EQ(collect(other_null_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 3);
+    EXPECT_EQ(source.norm_reads.size(), 3);
+
+    // Only NULL rows hidden: no hidden row counts, and no norms are read.
+    const std::vector<uint32_t> only_nulls_hidden {2, 4};
+    EXPECT_EQ(collect(only_nulls_hidden), std::make_pair(uint64_t {4}, uint64_t {19}));
+    EXPECT_EQ(null_reads, 4);
+    EXPECT_EQ(source.norm_reads.size(), 3);
 }
 
 // Norms of selected rows are decoded a bounded batch at a time, however many rows are selected.

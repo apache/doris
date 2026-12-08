@@ -19,8 +19,9 @@
 // later load overwrote or deleted, and rows written with the delete sign. Each case compares the
 // scores with those of a duplicate-key table loaded with the rows a query returns, on every index
 // storage format: after the loads; after a cumulative compaction, which keeps the rows with the
-// delete sign; after a full compaction, which drops them; and after BUILD INDEX on rows loaded
-// before the index existed. After the loads they are also compared without the searcher cache.
+// delete sign; after a load that rewrites rows; after a full compaction, which drops the hidden
+// rows; and after BUILD INDEX on rows loaded before the index existed. After the loads they are
+// also compared without the searcher cache.
 suite("test_bm25_score_delete_sign_statistics", "p0") {
     def scores = { String table ->
         def rows = sql """
@@ -99,24 +100,41 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
         sql "SET show_hidden_columns = false"
         sql "DELETE FROM ${table} WHERE id % 11 = 2"
     }
-    // A cumulative compaction without enough loads to merge leaves the tablet as it was, and the
-    // comparison after it would score the loads again: some rowset of each tablet must span loads.
-    def assertCumulativeCompacted = { String table ->
+    // The rowsets of each tablet of `table`, with the versions [start, end] each holds.
+    def tabletRowsets = { String table ->
         def backendIdToIp = [:]
         def backendIdToHttpPort = [:]
         getBackendIpHttpPort(backendIdToIp, backendIdToHttpPort)
-        for (tablet in sql_return_maparray("SHOW TABLETS FROM ${table}")) {
+        return sql_return_maparray("SHOW TABLETS FROM ${table}").collect { tablet ->
             def (code, out, err) = be_show_tablet_status(backendIdToIp["${tablet.BackendId}"],
                     backendIdToHttpPort["${tablet.BackendId}"], tablet.TabletId)
             assertEquals(0, code)
             def rowsets = parseJson(out.trim()).rowsets
-            def merged = rowsets.any { rowset ->
-                def versions = rowset =~ /^\[(\d+)-(\d+)\]/
-                versions.find() && versions.group(1).toLong() >= 2
-                        && versions.group(2).toLong() > versions.group(1).toLong()
+            def versions = rowsets.collect { rowset ->
+                def matched = rowset =~ /^\[(\d+)-(\d+)\]/
+                assertTrue(matched.find(), "no versions in rowset ${rowset}")
+                [matched.group(1).toLong(), matched.group(2).toLong()]
             }
-            assertTrue(merged, "the cumulative compaction of ${table} merged no loads of tablet "
-                    + "${tablet.TabletId}: ${rowsets}")
+            [tablet: tablet.TabletId, rowsets: rowsets, versions: versions]
+        }
+    }
+    // A compaction with nothing to merge leaves a tablet as it was, and the comparison after it
+    // would score the same rowsets again. A cumulative compaction leaves a rowset that spans loads.
+    def assertCumulativeCompacted = { String table ->
+        tabletRowsets(table).each { tablet ->
+            assertTrue(tablet.versions.any { it[0] >= 2 && it[1] > it[0] },
+                    "the cumulative compaction of ${table} merged no loads of tablet "
+                            + "${tablet.tablet}: ${tablet.rowsets}")
+        }
+    }
+    // A full compaction leaves a rowset that holds both the cumulative compaction's output, from
+    // version 2, and the last load.
+    def assertFullCompacted = { String table ->
+        tabletRowsets(table).each { tablet ->
+            def last = tablet.versions.collect { it[1] }.max()
+            assertTrue(tablet.versions.any { it[0] <= 2 && it[1] == last && it[1] > 2 },
+                    "the full compaction of ${table} rewrote no rowset of tablet "
+                            + "${tablet.tablet}: ${tablet.rowsets}")
         }
     }
     def waitBuildIndex = { String table ->
@@ -156,7 +174,13 @@ suite("test_bm25_score_delete_sign_statistics", "p0") {
         trigger_and_wait_compaction(mow, "cumulative")
         assertCumulativeCompacted(mow)
         assertSameScores(visible, mow, "${format}, after a cumulative compaction")
+        // A load that rewrites rows with what they hold hides the copies earlier loads wrote, and
+        // gives the full compaction a second rowset to merge with the cumulative compaction's
+        // output; the rows a query returns stay those of `visible`.
+        sql "INSERT INTO ${mow} SELECT id, content FROM ${mow} WHERE id % 5 = 1"
+        assertSameScores(visible, mow, "${format}, after rows are rewritten")
         trigger_and_wait_compaction(mow, "full")
+        assertFullCompacted(mow)
         assertSameScores(visible, mow, "${format}, after a full compaction")
 
         if (!isCloudMode()) {

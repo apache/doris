@@ -356,18 +356,31 @@ Status sum_non_null_norm_lengths(index_query::IndexSource& source,
     return Status::OK();
 }
 
-Status sum_hidden_non_null_norm_lengths(index_query::IndexSource& source,
-                                        std::span<const uint32_t> hidden_docs,
-                                        const roaring::Roaring& null_docs, uint64_t* out) {
-    // Most segments have no NULL rows, and then the hidden rows are summed as they are.
+namespace {
+
+// The sum of the lengths the norms of the non-NULL rows among the ascending `hidden_docs` stand
+// for. Most segments have no NULL rows, and then every hidden row counts. Otherwise only the
+// non-NULL hidden rows count, so a set of hidden rows that differs from a kept one only in NULL
+// rows takes the sum `sums` keeps of its non-NULL rows.
+Status sum_hidden_norm_lengths(index_query::IndexSource& source, const std::wstring& field,
+                               std::span<const uint32_t> hidden_docs,
+                               const roaring::Roaring& null_docs, segment_v2::NormLengthSums* sums,
+                               uint64_t* out) {
     if (null_docs.isEmpty()) {
         return source.sum_norm_lengths_of(hidden_docs, out);
     }
     DorisVector<uint32_t> hidden_non_null_docs;
     std::ranges::copy_if(hidden_docs, std::back_inserter(hidden_non_null_docs),
                          [&null_docs](uint32_t doc) { return !null_docs.contains(doc); });
-    return source.sum_norm_lengths_of(hidden_non_null_docs, out);
+    return sums->hidden_non_null_norm_length_sum(
+            field, hidden_non_null_docs,
+            [&](uint64_t* lengths) {
+                return source.sum_norm_lengths_of(hidden_non_null_docs, lengths);
+            },
+            out);
 }
+
+} // namespace
 
 Status exclude_hidden_docs(index_query::IndexSource& source, const std::wstring& field,
                            std::span<const uint32_t> hidden_docs,
@@ -417,7 +430,8 @@ Status exclude_hidden_docs(index_query::IndexSource& source, const std::wstring&
                 field, hidden_docs,
                 [&](uint64_t* out) {
                     RETURN_IF_ERROR(ensure_null_docs());
-                    return sum_hidden_non_null_norm_lengths(source, hidden_docs, *null_docs, out);
+                    return sum_hidden_norm_lengths(source, field, hidden_docs, *null_docs, sums,
+                                                   out);
                 },
                 &hidden_length_sum));
     }

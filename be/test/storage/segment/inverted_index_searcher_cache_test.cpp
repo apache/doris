@@ -397,6 +397,44 @@ TEST(NormLengthSumsTest, // NOLINT(readability-function-cognitive-complexity) --
     EXPECT_EQ(computed, 7);
 }
 
+// The sum of a set of hidden rows and that of a set of hidden non-NULL rows are kept apart, also of
+// the same rows, and a few sets of each are kept per field, each kind giving up its own oldest.
+TEST(NormLengthSumsTest, // NOLINT(readability-function-cognitive-complexity) --
+     HiddenAndHiddenNonNullSumsAreKeptApart) { // GoogleTest assertions inflate the metric.
+    NormLengthSums value;
+    int computed = 0;
+    auto compute = [&computed](uint64_t sum) {
+        return [&computed, sum](uint64_t* out) {
+            ++computed;
+            *out = sum;
+            return Status::OK();
+        };
+    };
+    uint64_t sum = 0;
+    const std::vector<uint32_t> rows {1, 5};
+    ASSERT_TRUE(value.hidden_norm_length_sum(L"a", rows, compute(4), &sum).ok());
+    EXPECT_EQ(sum, 4);
+    ASSERT_TRUE(value.hidden_non_null_norm_length_sum(L"a", rows, compute(3), &sum).ok());
+    EXPECT_EQ(sum, 3);
+    ASSERT_TRUE(value.hidden_norm_length_sum(L"a", rows, compute(9), &sum).ok());
+    EXPECT_EQ(sum, 4);
+    ASSERT_TRUE(value.hidden_non_null_norm_length_sum(L"a", rows, compute(9), &sum).ok());
+    EXPECT_EQ(sum, 3);
+    EXPECT_EQ(computed, 2);
+
+    // Four more sets of hidden rows give up the first one, not the set of hidden non-NULL rows.
+    for (const uint32_t row : {2U, 3U, 4U, 6U}) {
+        const std::vector<uint32_t> other_rows {row};
+        ASSERT_TRUE(value.hidden_norm_length_sum(L"a", other_rows, compute(1), &sum).ok());
+    }
+    EXPECT_EQ(computed, 6);
+    ASSERT_TRUE(value.hidden_norm_length_sum(L"a", rows, compute(4), &sum).ok());
+    EXPECT_EQ(computed, 7);
+    ASSERT_TRUE(value.hidden_non_null_norm_length_sum(L"a", rows, compute(9), &sum).ok());
+    EXPECT_EQ(sum, 3);
+    EXPECT_EQ(computed, 7);
+}
+
 // A query whose computation of a sum throws gives the sum up, as one whose computation fails does:
 // the next query computes it.
 TEST(NormLengthSumsTest, ThrowingComputationGivesUpTheSum) {
