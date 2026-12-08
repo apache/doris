@@ -100,7 +100,7 @@ class TokenManagerTest {
     @Test
     void waitsForPropagationAfterPersistenceRatherThanPublication() {
         Snapshot pending = prepare();
-        String active = pending.getActiveSigningTokenId();
+        String active = pending.getActiveToken().getTokenId();
         // An overdue generation cycle cannot activate a candidate without a successful log write.
         manager.advance(env);
         assertSame(pending, manager.getSnapshot());
@@ -110,8 +110,8 @@ class TokenManagerTest {
         elapsePropagationDelay();
         manager.advance(env);
         assertFalse(manager.getSnapshot().hasPendingToken());
-        assertNotEquals(active, manager.getSnapshot().getActiveSigningTokenId());
-        assertTrue(manager.getSnapshot().contains(pending.getActiveToken()));
+        assertNotEquals(active, manager.getSnapshot().getActiveToken().getTokenId());
+        assertTrue(manager.getSnapshot().contains(pending.getActiveToken().getToken()));
     }
 
     @Test
@@ -149,7 +149,7 @@ class TokenManagerTest {
         persisted();
         elapsePropagationDelay();
         MasterInfo image = new MasterInfo("host", 8030, 9020);
-        image.setTokens(pending.getTokens(), pending.getActiveSigningTokenId());
+        image.setTokens(pending.getTokens(), pending.getActiveToken().getTokenId());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         image.write(new DataOutputStream(bytes));
         MasterInfo loaded = MasterInfo.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
@@ -157,7 +157,7 @@ class TokenManagerTest {
         manager.replay(loaded.getTokens(), loaded.getActiveSigningTokenId());
         Mockito.when(env.getEpoch()).thenReturn(8L);
         manager.initializeMaster(env);
-        assertEquals(pending.getActiveSigningTokenId(), manager.getSnapshot().getActiveSigningTokenId());
+        assertEquals(pending.getActiveToken().getTokenId(), manager.getSnapshot().getActiveToken().getTokenId());
         assertTrue(manager.getSnapshot().hasPendingToken());
         manager.advance(env);
         assertTrue(manager.getSnapshot().hasPendingToken());
@@ -173,19 +173,19 @@ class TokenManagerTest {
     void recoveryWithOldActiveStillAcceptsTheActivatedToken() throws Exception {
         Snapshot pending = prepare();
         HbPackage record = new HbPackage();
-        record.setTokens(pending.getTokens(), pending.getActiveSigningTokenId());
+        record.setTokens(pending.getTokens(), pending.getActiveToken().getTokenId());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         record.write(new DataOutputStream(bytes));
         persisted();
         elapsePropagationDelay();
         manager.advance(env);
-        String activatedToken = manager.getSnapshot().getActiveToken();
-        assertNotEquals(pending.getActiveToken(), activatedToken);
+        String activatedToken = manager.getSnapshot().getActiveToken().getToken();
+        assertNotEquals(pending.getActiveToken().getToken(), activatedToken);
 
         HbPackage restored = HbPackage.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
         TokenManager follower = new TokenManager();
         follower.replay(restored.getTokens(), restored.getActiveSigningTokenId());
-        assertEquals(pending.getActiveToken(), follower.getSnapshot().getActiveToken());
+        assertEquals(pending.getActiveToken().getToken(), follower.getSnapshot().getActiveToken().getToken());
         assertTrue(follower.getSnapshot().contains(activatedToken));
         Snapshot recovered = follower.getSnapshot();
         HbPackage ordinary = GsonUtils.GSON.fromJson("{\"hbr\":[]}", HbPackage.class);
@@ -195,7 +195,7 @@ class TokenManagerTest {
 
     @Test
     void evictsOnlyAfterActivationAndKeepsOnePendingToken() {
-        String original = manager.getSnapshot().getActiveToken();
+        String original = manager.getSnapshot().getActiveToken().getToken();
         Snapshot pending = prepare();
         Deencapsulation.setField(manager, "lastRotationTimeMs",
                 System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1));

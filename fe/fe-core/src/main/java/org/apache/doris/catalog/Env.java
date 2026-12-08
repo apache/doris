@@ -2872,7 +2872,7 @@ public class Env {
                 masterInfo.getRpcPort());
         TokenManager.Snapshot tokens = tokenManager.getSnapshot();
         if (tokens != null) {
-            imageMasterInfo.setTokens(tokens.getTokens(), tokens.getActiveSigningTokenId());
+            imageMasterInfo.setTokens(tokens.getTokens(), tokens.getActiveToken().getTokenId());
         }
         imageMasterInfo.write(dos);
         checksum ^= masterInfo.getRpcPort();

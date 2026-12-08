@@ -256,7 +256,7 @@ public class HeartbeatMgr extends MasterDaemon {
 
     public void persistHeartbeat(Env env, HbPackage hbPackage) {
         TokenManager.Snapshot snapshot = env.getTokenManager().getSnapshot();
-        hbPackage.setTokens(snapshot.getTokens(), snapshot.getActiveSigningTokenId());
+        hbPackage.setTokens(snapshot.getTokens(), snapshot.getActiveToken().getTokenId());
         env.getEditLog().logHeartbeat(hbPackage);
         // Repeated heartbeat logs must not restart the same snapshot's propagation delay.
         if (persistedTokens == null || persistedTokens.snapshot() != snapshot) {
@@ -411,8 +411,9 @@ public class HeartbeatMgr extends MasterDaemon {
                     thriftTokens.add(new TInternalToken().setTokenId(entry.getTokenId()).setToken(entry.getToken()));
                 }
                 copiedMasterInfo.setTokens(thriftTokens);
-                copiedMasterInfo.setActiveSigningTokenId(tokens.getActiveSigningTokenId());
-                copiedMasterInfo.setAuthToken(tokens.getActiveToken());
+                TokenManager.TokenEntry activeToken = tokens.getActiveToken();
+                copiedMasterInfo.setActiveSigningTokenId(activeToken.getTokenId());
+                copiedMasterInfo.setAuthToken(activeToken.getToken());
                 if (Config.isCloudMode()) {
                     String cloudUniqueId = backend.getTagMap().get(Tag.CLOUD_UNIQUE_ID);
                     copiedMasterInfo.setCloudUniqueId(cloudUniqueId);

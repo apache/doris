@@ -111,12 +111,9 @@ public class TokenManager {
             return tokens;
         }
 
-        public String getActiveSigningTokenId() {
-            return activeSigningTokenId;
-        }
-
-        public String getActiveToken() {
-            return tokens.get(hasPendingToken() ? tokens.size() - 2 : tokens.size() - 1).token;
+        public TokenEntry getActiveToken() {
+            return tokens.stream().filter(entry -> entry.tokenId.equals(activeSigningTokenId))
+                    .findFirst().orElseThrow();
         }
 
         public boolean hasPendingToken() {
@@ -209,7 +206,7 @@ public class TokenManager {
             if (current == null) {
                 throw new UserException("Internal tokens have not been initialized");
             }
-            return current.getActiveToken();
+            return current.getActiveToken().getToken();
         } else {
             try {
                 return acquireTokenFromMaster();
