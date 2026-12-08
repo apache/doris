@@ -74,6 +74,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.locks.Lock;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -176,16 +177,31 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                 }
             }
             boolean managerLocked = false;
+            boolean lifecycleContended = false;
+            Lock lifecycleLock = snapshot instanceof ExternalCatalog
+                    ? Env.getCurrentEnv().getExtMetaCacheMgr().getCatalogLifecycleLock(snapshot.getId()) : null;
             try {
                 try {
                     // Remote initialization holds this monitor; never wait for it under the manager lock.
                     synchronized (snapshot) {
-                        managerLocked = lock.writeLock().tryLock();
-                        if (managerLocked) {
-                            if (lookup.get() != snapshot) {
-                                continue;
+                        // HMS takes stripe -> monitor, while other catalogs still take monitor -> stripe.
+                        // Only nonblocking attempts are safe here; join a contended queue after releasing both.
+                        if (lifecycleLock != null && !lifecycleLock.tryLock()) {
+                            lifecycleContended = true;
+                        } else {
+                            try {
+                                managerLocked = lock.writeLock().tryLock();
+                                if (managerLocked) {
+                                    if (lookup.get() != snapshot) {
+                                        continue;
+                                    }
+                                    action.run(snapshot);
+                                }
+                            } finally {
+                                if (lifecycleLock != null) {
+                                    lifecycleLock.unlock();
+                                }
                             }
-                            action.run(snapshot);
                         }
                     }
                 } finally {
@@ -202,9 +218,13 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                     writeUnlock();
                 }
             }
-            // Other legacy mutations still acquire manager -> catalog; join their queue outside the monitor.
-            writeLock();
-            writeUnlock();
+            if (lifecycleContended) {
+                lifecycleLock.lock();
+                lifecycleLock.unlock();
+            } else {
+                writeLock();
+                writeUnlock();
+            }
         }
     }
 

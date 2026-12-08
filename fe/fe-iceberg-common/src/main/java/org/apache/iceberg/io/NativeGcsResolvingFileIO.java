@@ -56,6 +56,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     // Clients are bounded by credential prefixes, not file locations, and are rebuilt after serialization.
     private transient Map<String, DelegateFileIO> scopedIos;
     private volatile Boolean hadoopGcsConfigured;
+    private transient Boolean operatorAdcConfigured;
     private boolean closed;
 
     @Override
@@ -78,8 +79,13 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         }
         // Project selection is not authentication. SDK-only options must never silently replace HMAC with ADC.
         if (properties().containsKey("gs.access_key") || hasHadoopGcsConfiguration()) {
+            boolean operatorAdc = !properties().containsKey("gs.access_key") && usesOperatorAdc();
             for (String key : effective.keySet()) {
-                if (key.startsWith("gcs.") && !"gcs.project-id".equals(key)) {
+                if (requiresSdkStorage(key)) {
+                    // The SDK preserves these data options with the same unimpersonated operator ADC.
+                    if (operatorAdc) {
+                        return GCS_FILE_IO_IMPL;
+                    }
                     throw new IllegalArgumentException("GCS option requires an explicit SDK storage identity: " + key);
                 }
             }
@@ -87,6 +93,51 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         }
         // With no configured Hadoop identity, retain the upstream SDK/ADC default.
         return GCS_FILE_IO_IMPL;
+    }
+
+    private static boolean requiresSdkStorage(String key) {
+        // Refresh controls belong to the OAuth delegate, not to Hadoop paths outside its credential prefix.
+        return key.startsWith("gcs.") && !"gcs.project-id".equals(key)
+                && !GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT.equals(key)
+                && !GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENABLED.equals(key);
+    }
+
+    private boolean usesOperatorAdc() {
+        if (operatorAdcConfigured == null) {
+            Configuration conf = getConf();
+            if (conf == null) {
+                operatorAdcConfigured = false;
+            } else {
+                String authType = hadoopGcsProperty(conf, "auth.type");
+                operatorAdcConfigured = "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem".equals(
+                        conf.getTrimmed("fs.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem"))
+                        && authType != null && "APPLICATION_DEFAULT".equals(authType.trim())
+                        && isEmpty(hadoopGcsProperty(conf, "auth.impersonation.service.account"))
+                        && !hasImpersonationMapping(conf, "auth.impersonation.service.account.for.user.")
+                        && !hasImpersonationMapping(conf, "auth.impersonation.service.account.for.group.")
+                        && hadoopGcsProperty(conf, "token.server.url") == null
+                        && isEmpty(conf.get("fs.gs.delegation.token.binding"));
+            }
+        }
+        return operatorAdcConfigured;
+    }
+
+    private static String hadoopGcsProperty(Configuration conf, String suffix) {
+        // Match the connector's scalar precedence: an explicit empty fs.gs value masks the global value.
+        String value = conf.get("fs.gs." + suffix);
+        return value != null ? value : conf.get("google.cloud." + suffix);
+    }
+
+    private static boolean hasImpersonationMapping(Configuration conf, String suffix) {
+        Map<String, String> mappings = conf.getPropsWithPrefix("fs.gs." + suffix);
+        if (mappings.isEmpty()) {
+            mappings = conf.getPropsWithPrefix("google.cloud." + suffix);
+        }
+        return mappings.values().stream().anyMatch(value -> !value.isEmpty());
+    }
+
+    private static boolean isEmpty(String value) {
+        return value == null || value.isEmpty();
     }
 
     private boolean hasHadoopGcsConfiguration() {
@@ -111,6 +162,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         super.setConf(conf);
         // Hadoop configurations can contain thousands of defaults; inspect them once per configuration.
         hadoopGcsConfigured = null;
+        operatorAdcConfigured = null;
     }
 
     @Override

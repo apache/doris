@@ -30,7 +30,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-// SHOW PARTITIONS reads both manifests on FE. The fixture has one category=alpha partition,
+// The partitions metadata table reads manifests on this branch's REST catalog. It has one category=alpha partition,
 // one 123-byte data file and seven records; no data-file read or external cloud service is needed.
 suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
     def fixture = new File(context.config.dataPath, "external_table_p0/iceberg/mixed_gcs_credentials")
@@ -66,7 +66,9 @@ suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
         exchange.responseBody.write(body)
     }
     def sdkConfig = { String token ->
-        ["gcs.project-id": "fixture-project", "gcs.service.host": endpoint, "gcs.oauth2.token": token]
+        // Refresh-capable SDK credentials require an expiry even when the fixture never refreshes them.
+        ["gcs.project-id": "fixture-project", "gcs.service.host": endpoint, "gcs.oauth2.token": token,
+                "gcs.oauth2.token-expires-at": "4102444800000"]
     }
     server.createContext("/", { HttpExchange exchange ->
         try {
@@ -111,7 +113,9 @@ suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
                 }
                 jsonResponse(exchange, 200, ["metadata-location": "gs://fixture-bucket/v1.metadata.json",
                         metadata: metadata, "storage-credentials": invalid ? [] : credentials,
-                        config: invalidConfig])
+                        // Refresh controls apply to OAuth scopes without replacing the catalog HMAC identity.
+                        config: ["gcs.oauth2.refresh-credentials-endpoint": endpoint + "/v1/credentials",
+                                "gcs.oauth2.refresh-credentials-enabled": "true"] + invalidConfig])
             } else {
                 boolean nativeApi = path.startsWith("/storage/v1/b/fixture-bucket/o/")
                         || path.startsWith("/download/storage/v1/b/fixture-bucket/o/")
@@ -192,17 +196,17 @@ suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
             )"""
         }
         createCatalog("test_iceberg_mixed_gcs_credentials", "")
-        order_qt_forward "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.forward"
+        order_qt_forward "SELECT record_count FROM test_iceberg_mixed_gcs_credentials.fixture_db.`forward\$partitions`"
         mode.set("reverse")
-        order_qt_reverse "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.reverse"
+        order_qt_reverse "SELECT record_count FROM test_iceberg_mixed_gcs_credentials.fixture_db.`reverse\$partitions`"
         mode.set("same_prefix")
-        order_qt_duplicate "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.same_prefix"
+        order_qt_duplicate "SELECT record_count FROM test_iceberg_mixed_gcs_credentials.fixture_db.`same_prefix\$partitions`"
         mode.set("legacy")
-        order_qt_legacy "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.legacy"
+        order_qt_legacy "SELECT record_count FROM test_iceberg_mixed_gcs_credentials.fixture_db.`legacy\$partitions`"
         mode.set("unrelated_expiry")
-        order_qt_unrelated_expiry "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.unrelated_expiry"
+        order_qt_unrelated_expiry "SELECT record_count FROM test_iceberg_mixed_gcs_credentials.fixture_db.`unrelated_expiry\$partitions`"
         mode.set("overridden_expiry")
-        order_qt_overridden_expiry "SHOW PARTITIONS FROM test_iceberg_mixed_gcs_credentials.fixture_db.overridden_expiry"
+        order_qt_overridden_expiry "SELECT record_count FROM test_iceberg_mixed_gcs_credentials.fixture_db.`overridden_expiry\$partitions`"
         validTables.each { String table ->
             objects.keySet().each { String object ->
                 assertTrue((accepted.get(table + ":" + object)?.get() ?: 0) > 0,
@@ -217,7 +221,7 @@ suite("test_iceberg_mixed_gcs_credentials", "p0,external") {
             invalidConfigs.each { String table, Map<String, String> invalid ->
                 mode.set(table)
                 test {
-                    sql "SHOW PARTITIONS FROM ${catalog}.fixture_db.${table}"
+                    sql "SELECT record_count FROM ${catalog}.fixture_db.`${table}\$partitions`"
                     exception "Invalid vended GCS credential: ${invalid.keySet().first()}"
                 }
             }
