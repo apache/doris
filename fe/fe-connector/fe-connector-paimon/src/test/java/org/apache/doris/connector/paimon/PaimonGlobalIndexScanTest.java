@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
@@ -39,9 +40,11 @@ import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
 import org.apache.paimon.globalindex.IndexQuerySplit;
 import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -75,7 +78,8 @@ public class PaimonGlobalIndexScanTest {
     public void indexedAndUncoveredRowsKeepTheirSnapshotAndReader(String indexType, boolean deferred,
             @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
-                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+                new org.apache.paimon.fs.Path(warehouse.toUri()));
+                CatalogMetaCache cache = CatalogMetaCache.unmanaged()) {
             catalog.createDatabase("db", false);
             Identifier id = Identifier.create("db", "indexed_values");
             catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
@@ -85,10 +89,11 @@ public class PaimonGlobalIndexScanTest {
                     .option("global-index.query-in-reader.enabled", Boolean.toString(deferred)).build(), false);
             FileStoreTable table = (FileStoreTable) catalog.getTable(id);
             commitRows(table, GenericRow.of(10, 1), GenericRow.of(20, 2), GenericRow.of(30, 3));
-            RecordingPaimonCatalogOps operations = new RecordingPaimonCatalogOps();
-            operations.table = table;
+            PaimonMetaCacheCatalog cached = new PaimonMetaCacheCatalog(catalog, cache,
+                    100, 3600, new Options(), true, System::nanoTime);
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
-                    PaimonCatalogProperties.of(Collections.emptyMap()), operations);
+                    PaimonCatalogProperties.of(Collections.emptyMap()),
+                    new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(cached));
             PaimonTableHandle handle = new PaimonTableHandle("db", "indexed_values",
                     Collections.emptyList(), Collections.emptyList());
             List<ConnectorColumnHandle> columns = Arrays.asList(new PaimonColumnHandle("id", 0),
@@ -122,6 +127,21 @@ public class PaimonGlobalIndexScanTest {
                     CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(indexedSnapshot)));
             assertIndexedRows(provider, session, table, pinned, columns, filter, deferred,
                     Collections.singletonList(1));
+            for (boolean nextDeferred : Arrays.asList(!deferred, deferred)) {
+                FileStoreTable beforeRefresh = (FileStoreTable) cached.getTable(id);
+                catalog.alterTable(id, Collections.singletonList(SchemaChange.setOption(
+                        "global-index.query-in-reader.enabled", Boolean.toString(nextDeferred))), false);
+                // External ALTER leaves Doris's cached table intact. REFRESH must change the
+                // serialized split class, even though both modes use JNI and return the same rows.
+                Assertions.assertSame(beforeRefresh, cached.getTable(id));
+                assertIndexedRows(provider, session, beforeRefresh, handle, columns, filter,
+                        !nextDeferred, Arrays.asList(1, 4));
+                cached.invalidateTable(id);
+                FileStoreTable afterRefresh = (FileStoreTable) cached.getTable(id);
+                Assertions.assertNotSame(beforeRefresh, afterRefresh);
+                assertIndexedRows(provider, session, afterRefresh, handle, columns, filter,
+                        nextDeferred, Arrays.asList(1, 4));
+            }
         }
     }
 

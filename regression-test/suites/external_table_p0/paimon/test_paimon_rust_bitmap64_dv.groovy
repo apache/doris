@@ -60,6 +60,9 @@ suite("test_paimon_rust_bitmap64_dv", "p0,external") {
             def required = ["FileScannerV2", "Profile Completion State: COMPLETE"]
             if (rust == 1) {
                 required.add("PaimonRustReader")
+            } else {
+                // Native Parquet also lacks the Rust marker; prove this control actually uses JNI.
+                required.add("PaimonJniReadBatchCalls")
             }
             String profile = profiles.getProfile(queryId, required)
             assertEquals(rust == 1, profile.contains("PaimonRustReader"))

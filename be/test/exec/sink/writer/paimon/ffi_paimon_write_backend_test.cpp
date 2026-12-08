@@ -156,6 +156,12 @@ protected:
     int64_t _original_warning_watermark = 0;
 };
 
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest,
+                  ProcessPressureRejectsAdmissionWithoutConsumingCreditAndCanRetry) {
+    // The retry must fail if rejected admission leaks even one writer slot.
+    config::paimon_rust_writer_max_concurrency = 1;
+}
+
 TEST_F(FfiPaimonWriteBackendTest,
        ProcessPressureRejectsAdmissionWithoutConsumingCreditAndCanRetry) {
     MemInfo::set_sys_mem_available_for_test(0);
