@@ -38,7 +38,7 @@ public class TokenManagerTest {
     @Test
     public void testTokenCheck() throws UserException {
         TokenManager tokenManager = new TokenManager();
-        tokenManager.replay(List.of(new TokenEntry("T1", "token1")), "T1", 1);
+        tokenManager.replay(List.of(new TokenEntry("T1", "token1")), "T1");
         String token = tokenManager.acquireToken();
         Assertions.assertTrue(tokenManager.checkAuthToken(token));
     }
@@ -46,7 +46,7 @@ public class TokenManagerTest {
     @Test
     public void testSameToken() throws UserException {
         TokenManager tokenManager = new TokenManager();
-        tokenManager.replay(List.of(new TokenEntry("T1", "token1")), "T1", 1);
+        tokenManager.replay(List.of(new TokenEntry("T1", "token1")), "T1");
         String token1 = tokenManager.acquireToken();
         String token2 = tokenManager.acquireToken();
         Assertions.assertNotNull(token1);

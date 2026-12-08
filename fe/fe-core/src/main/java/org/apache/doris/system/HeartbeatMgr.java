@@ -636,9 +636,9 @@ public class HeartbeatMgr extends MasterDaemon {
         }
     }
 
-    public void replayHearbeat(HbPackage hbPackage, Env env, long logId) {
+    public void replayHearbeat(HbPackage hbPackage, Env env) {
         if (hbPackage.getTokens() != null || hbPackage.getActiveSigningTokenId() != null) {
-            env.getTokenManager().replay(hbPackage.getTokens(), hbPackage.getActiveSigningTokenId(), logId);
+            env.getTokenManager().replay(hbPackage.getTokens(), hbPackage.getActiveSigningTokenId());
         }
         for (HeartbeatResponse hbResult : hbPackage.getHbResults()) {
             handleHbResponse(hbResult, true);

@@ -50,7 +50,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TokenManagerTest {
     private final AtomicLong now = new AtomicLong(100);
-    private final AtomicLong journal = new AtomicLong(100);
     private final List<HbPackage> committed = new ArrayList<>();
     private final Env env = Mockito.mock(Env.class);
     private final EditLog editLog = Mockito.mock(EditLog.class);
@@ -76,10 +75,12 @@ class TokenManagerTest {
             // A pending journal record must not be the publicly readable state yet.
             Snapshot previous = manager.getSnapshot();
             if (previous != null) {
-                assertTrue(previous.getJournalId() <= journal.get());
+                HbPackage lastCommitted = committed.get(committed.size() - 1);
+                assertEquals(lastCommitted.getActiveSigningTokenId(), previous.getActiveSigningTokenId());
+                assertEquals(lastCommitted.getTokens().size(), previous.getTokens().size());
             }
             committed.add(record);
-            return journal.incrementAndGet();
+            return null;
         }).when(editLog).logHeartbeat(Mockito.any());
         manager.initializeMaster(env);
     }
@@ -194,18 +195,15 @@ class TokenManagerTest {
         image.write(new DataOutputStream(bytes));
         MasterInfo loaded = MasterInfo.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
         manager = new TokenManager(now::get);
-        manager.replay(loaded.getTokens(), loaded.getActiveSigningTokenId(), 150);
-        Mockito.when(env.getReplayedJournalId()).thenReturn(220L);
+        manager.replay(loaded.getTokens(), loaded.getActiveSigningTokenId());
         Mockito.when(env.getEpoch()).thenReturn(8L);
         manager.initializeMaster(env);
-        assertEquals(220, manager.getSnapshot().getJournalId());
         assertEquals(pending.getActiveSigningTokenId(), manager.getSnapshot().getActiveSigningTokenId());
         assertTrue(manager.getSnapshot().hasPendingToken());
         manager.advance(env, Set.of("BE:1"));
         assertTrue(manager.getSnapshot().hasPendingToken());
         now.incrementAndGet();
         manager.recordHeartbeat("BE:1", 8, now.get(), 1, true, true);
-        journal.set(220);
         manager.advance(env, Set.of("BE:1"));
 
         HbPackage activation = committed.get(committed.size() - 1);
@@ -213,11 +211,11 @@ class TokenManagerTest {
         activation.write(new DataOutputStream(bytes));
         HbPackage restored = HbPackage.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
         TokenManager follower = new TokenManager(now::get);
-        follower.replay(restored.getTokens(), restored.getActiveSigningTokenId(), journal.get());
+        follower.replay(restored.getTokens(), restored.getActiveSigningTokenId());
         assertEquals(manager.getSnapshot().getActiveToken(), follower.getSnapshot().getActiveToken());
         Snapshot recovered = follower.getSnapshot();
         HbPackage ordinary = GsonUtils.GSON.fromJson("{\"hbr\":[]}", HbPackage.class);
-        follower.replay(ordinary.getTokens(), ordinary.getActiveSigningTokenId(), journal.incrementAndGet());
+        follower.replay(ordinary.getTokens(), ordinary.getActiveSigningTokenId());
         assertSame(recovered, follower.getSnapshot());
     }
 
@@ -238,11 +236,11 @@ class TokenManagerTest {
     @Test
     void rejectsMalformedSnapshotsWithoutChangingState() {
         Snapshot previous = manager.getSnapshot();
-        assertThrows(IllegalArgumentException.class, () -> manager.replay(null, "T1", 500));
+        assertThrows(IllegalArgumentException.class, () -> manager.replay(null, "T1"));
         assertThrows(IllegalArgumentException.class,
-                () -> manager.replay(List.of(new TokenEntry("T1", "A")), "missing", 500));
+                () -> manager.replay(List.of(new TokenEntry("T1", "A")), "missing"));
         assertThrows(IllegalArgumentException.class,
-                () -> manager.replay(List.of(new TokenEntry("T1", "A"), new TokenEntry("T1", "B")), "T1", 500));
+                () -> manager.replay(List.of(new TokenEntry("T1", "A"), new TokenEntry("T1", "B")), "T1"));
         assertSame(previous, manager.getSnapshot());
     }
 }

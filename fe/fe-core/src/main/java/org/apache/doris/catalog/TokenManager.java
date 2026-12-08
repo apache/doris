@@ -90,10 +90,9 @@ public class TokenManager {
     public static final class Snapshot {
         private final List<TokenEntry> tokens;
         private final String activeSigningTokenId;
-        private final long journalId;
 
-        public Snapshot(List<TokenEntry> tokens, String activeSigningTokenId, long journalId) {
-            if (tokens == null || tokens.isEmpty() || activeSigningTokenId == null || journalId < 0) {
+        public Snapshot(List<TokenEntry> tokens, String activeSigningTokenId) {
+            if (tokens == null || tokens.isEmpty() || activeSigningTokenId == null) {
                 throw new IllegalArgumentException("Incomplete internal token snapshot");
             }
             Set<String> ids = new HashSet<>();
@@ -115,7 +114,6 @@ public class TokenManager {
             }
             this.tokens = ImmutableList.copyOf(tokens);
             this.activeSigningTokenId = activeSigningTokenId;
-            this.journalId = journalId;
         }
 
         public List<TokenEntry> getTokens() {
@@ -124,10 +122,6 @@ public class TokenManager {
 
         public String getActiveSigningTokenId() {
             return activeSigningTokenId;
-        }
-
-        public long getJournalId() {
-            return journalId;
         }
 
         public String getActiveToken() {
@@ -183,24 +177,18 @@ public class TokenManager {
         if (snapshot == null) {
             TokenEntry token = generateToken();
             commit(env, ImmutableList.of(token), token.tokenId);
-        } else {
-            snapshot = new Snapshot(snapshot.tokens, snapshot.activeSigningTokenId,
-                    Math.max(snapshot.journalId, env.getReplayedJournalId()));
         }
         tokenChangeTime = clock.getAsLong();
         lastRotationTime = tokenChangeTime;
         masterInitialized = true;
     }
 
-    public synchronized void replay(List<TokenEntry> tokens, String activeSigningTokenId, long journalId) {
+    public synchronized void replay(List<TokenEntry> tokens, String activeSigningTokenId) {
         if (tokens == null && activeSigningTokenId == null) {
             return; // An old heartbeat/Image has no token update.
         }
-        Snapshot next = new Snapshot(tokens, activeSigningTokenId, journalId);
+        Snapshot next = new Snapshot(tokens, activeSigningTokenId);
         if (snapshot != null) {
-            if (journalId < snapshot.journalId) {
-                throw new IllegalArgumentException("Internal token journal position regressed");
-            }
             validateTokenIds(next.tokens);
         }
         snapshot = next;
@@ -219,12 +207,12 @@ public class TokenManager {
     }
 
     private void commit(Env env, List<TokenEntry> tokens, String activeSigningTokenId) {
-        Snapshot next = new Snapshot(tokens, activeSigningTokenId, 0);
+        Snapshot next = new Snapshot(tokens, activeSigningTokenId);
         HbPackage hbPackage = new HbPackage();
         hbPackage.setTokens(next.tokens, next.activeSigningTokenId);
-        long journalId = env.getEditLog().logHeartbeat(hbPackage);
+        env.getEditLog().logHeartbeat(hbPackage);
         // Neither the token nor the new active ID is visible until the write has committed.
-        snapshot = new Snapshot(next.tokens, next.activeSigningTokenId, journalId);
+        snapshot = next;
     }
 
     public synchronized long prepareHeartbeat(TMasterInfo request) throws UserException {

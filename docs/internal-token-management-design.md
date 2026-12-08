@@ -136,14 +136,13 @@ Master 还需要保存少量运行时信息，但不新增轮转实体：
 
 | 信息 | 用途 | 是否单独持久化 |
 |---|---|---|
-| FE 当前快照对应的 journalId | FE 本地持久化恢复和回放顺序校验；不发送给 BE | 随日志位置、Image checkpoint 位置恢复 |
 | `tokenChangeTime` | 记录待启用 token 发布时间，判断等待超时 | 否 |
 | 各 FE、BE 的 `lastSuccessfulHeartbeatRequestTime` | 统一判断该节点是否在 token 变更后成功完成过一次心跳 | 否 |
 | 节点进程标识、当前 Master epoch | 防止跨进程、跨任期复用确认记录 | 使用现有信息，确认记录不持久化 |
 
 Master 本地时间使用单调时钟。不同节点之间不比较物理时钟；切主后重新建立等待时间和确认记录。
 
-`journalId` 是已有元数据日志的位置，不是另行分配的 `rotationId`。本方案只在 FE 内部用它处理持久化恢复和回放顺序校验，不用于 BE 快照排序；FE、BE 的轮转推进条件也都不比较 journalId。
+日志位置和回放顺序由 FE 现有日志框架统一管理。TokenManager 的快照只保存 token 列表和 active ID，不保存 journalId，恢复和回放接口也不接收日志位置；FE、BE 的轮转推进条件都不比较 journalId。
 
 ## 4. 持久化与 FE 状态复制
 
@@ -180,14 +179,13 @@ Master 本地时间使用单调时钟。不同节点之间不比较物理时钟�
 ```text
 构造不可变快照
     → 写 OP_HEARTBEAT 并等待提交结果
-    → 获得该记录的 journalId
     → 发布 Master 内存快照
     → 允许业务请求、心跳读取它
 ```
 
 当前普通节点心跳处理有先更新内存、再记录日志的路径，token 不能照搬这个顺序。
 
-`EditLog.logHeartbeat()` 可以调整为返回底层已有的日志 ID；普通调用者可以忽略返回值。具体实现必须覆盖直接写日志和批量写日志两条路径，不能把入队成功当成提交成功。
+`EditLog.logHeartbeat()` 保持 `void` 返回值。TokenManager 等待该调用正常返回后才发布已构造的快照，不需要取得或保存日志 ID。直接写日志和批量写日志两条路径都必须等待写入完成，不能把入队成功当成提交成功。
 
 所有 token 变更串行执行。提交失败或结果不确定时，不发布新状态；后续依据日志恢复判断是否实际提交，不自行推断。
 
@@ -216,9 +214,9 @@ FE ping 成功后，与 BE 一样记录 Master 本地的请求时间，按第 6.
 - 只有 Image 保存、加载路径使用这两个字段；普通 Master 地址更新不能把 token 清空或覆盖。
 - 不将 token 状态的运行时所有权转交给 `MasterInfo`。
 - 延续现有序列化边界及校验规则，不能因追加 token 字段而单方面改变旧 reader 计算的 checksum。
-- 从 Image 恢复时，可用 Image 的 checkpoint journalId 作为该快照的顺序下界；之后的 token 日志使用自身 journalId。不同快照内容的日志顺序仍必须递增。
+- Image 的 checkpoint 日志位置和后续日志回放范围由 FE 现有框架管理，TokenManager 不额外保存或比较日志位置。
 
-新 Master 完成恢复后，使用本次恢复完成的 journalId 更新 FE 内部快照的日志位置下界，即使最近一次 token 变更发生得更早。该位置只用于 FE 内部恢复校验，不发送给 BE；不能直接拿尚未回放的最大日志 ID。
+新 Master 完成恢复后，沿用恢复出的 token 列表和 active ID，只重新建立本任期的心跳确认和等待时间；不再更新 token 快照的日志位置下界。
 
 这是为兼容现有格式选择的实现方式，需要对目标升级版本验证 Gson 字段忽略、Image 读写和 checksum 行为。当前未知 Image 模块默认不一定允许跳过，不能直接新增模块并假定回滚无影响。
 
@@ -736,7 +734,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 |---|---|
 | `TokenManager` | 列表、active ID、Master 串行轮转、获取和验证、恢复入口；不让每个新 FE 独立轮转权威状态 |
 | `HbPackage` | 增加可选完整 token 快照字段 |
-| `EditLog.logHeartbeat()` | 保留 opcode，提供提交日志位置，保证提交后发布 |
+| `EditLog.logHeartbeat()` | 保留 opcode 和 `void` 返回值，等待写入完成后再发布 token 快照 |
 | `HeartbeatMgr` | FE、BE 共用成功请求时间判断，进程变化失效，BE 心跳携带新旧字段；不通过 FE 回放位置推进轮转 |
 | `Env` 的切主和 Image 路径 | 先恢复再服务，checkpoint 状态一致性 |
 | `MasterInfo` Image JSON | 作为可选 token 状态载体，不改变运行时 token 所有权 |
@@ -770,7 +768,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 - 多线程下读取到的 active 和列表始终来自同一快照。
 - 日志、错误信息、调试输出不泄露 token 值。
 
-可观测信息限于 active ID、FE 内部快照 journalId、Master epoch、token 数量、等待节点、超时启用次数和认证失败类别，不记录 token 值；BE 不保存 token journalId。
+可观测信息限于 active ID、Master epoch、token 数量、等待节点、超时启用次数和认证失败类别，不记录 token 值；FE、BE 的 token 管理都不额外保存 journalId。
 
 ## 15. 本地代码参考
 

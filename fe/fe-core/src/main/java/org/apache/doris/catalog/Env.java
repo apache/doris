@@ -2474,7 +2474,7 @@ public class Env {
 
     public long loadMasterInfo(DataInputStream dis, long checksum) throws IOException {
         masterInfo = MasterInfo.read(dis);
-        tokenManager.replay(masterInfo.getTokens(), masterInfo.getActiveSigningTokenId(), getReplayedJournalId());
+        tokenManager.replay(masterInfo.getTokens(), masterInfo.getActiveSigningTokenId());
         // Do not retain a second, stale copy of the Image's tokens in ordinary Master address metadata.
         masterInfo = new MasterInfo(masterInfo.getHost(), masterInfo.getHttpPort(), masterInfo.getRpcPort());
         long newChecksum = checksum ^ masterInfo.getRpcPort();
