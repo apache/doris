@@ -20,13 +20,11 @@ package org.apache.doris.mtmv;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
-import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.event.DataChangeEvent;
 import org.apache.doris.event.DropPartitionEvent;
 import org.apache.doris.event.ReplacePartitionEvent;
-import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
 
@@ -80,8 +78,7 @@ public class MTMVServiceTest {
         BaseTableInfo downstreamInfo = new BaseTableInfo(downstream);
 
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
-                MockedStatic<MTMVUtil> mockedMtmvUtil = Mockito.mockStatic(MTMVUtil.class);
-                MockedStatic<TableNameInfoUtils> mockedTableNameUtils = Mockito.mockStatic(TableNameInfoUtils.class)) {
+                MockedStatic<MTMVUtil> mockedMtmvUtil = Mockito.mockStatic(MTMVUtil.class)) {
             Env env = Mockito.mock(Env.class);
             CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
             InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
@@ -103,8 +100,6 @@ public class MTMVServiceTest {
             Mockito.when(relationManager.getMtmvsByBaseTableOneLevelAndFromView(Mockito.any()))
                     .thenReturn(Sets.newHashSet(downstreamInfo));
             mockedMtmvUtil.when(() -> MTMVUtil.getTable(downstreamInfo)).thenReturn(downstream);
-            mockedTableNameUtils.when(() -> TableNameInfoUtils.fromTableOrNull(upstream))
-                    .thenReturn(new TableNameInfo(InternalCatalog.INTERNAL_CATALOG_NAME, "db1", "mv_up"));
 
             // Outside refresh: triggers immediately
             service.processEvent(new DataChangeEvent(ctlId, dbId, upstreamId));
@@ -208,8 +203,7 @@ public class MTMVServiceTest {
         downstreamSet.add(info2);
 
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class);
-                MockedStatic<MTMVUtil> mockedMtmvUtil = Mockito.mockStatic(MTMVUtil.class);
-                MockedStatic<TableNameInfoUtils> mockedTableNameUtils = Mockito.mockStatic(TableNameInfoUtils.class)) {
+                MockedStatic<MTMVUtil> mockedMtmvUtil = Mockito.mockStatic(MTMVUtil.class)) {
             InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
             Database db = Mockito.mock(Database.class);
 
@@ -221,8 +215,6 @@ public class MTMVServiceTest {
                     .thenReturn(downstreamSet);
             mockedMtmvUtil.when(() -> MTMVUtil.getTable(info1)).thenReturn(downstream1);
             mockedMtmvUtil.when(() -> MTMVUtil.getTable(info2)).thenReturn(downstream2);
-            mockedTableNameUtils.when(() -> TableNameInfoUtils.fromTableOrNull(upstream))
-                    .thenReturn(new TableNameInfo(InternalCatalog.INTERNAL_CATALOG_NAME, "db1", "mv_up"));
 
             Mockito.doThrow(new JobException("boom")).when(jobManager).onCommit(downstream1);
 
