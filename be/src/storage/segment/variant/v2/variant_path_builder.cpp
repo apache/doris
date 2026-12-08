@@ -1059,6 +1059,11 @@ bool cast_introduced_null(const IColumn& source, const IColumn& target) {
 
 namespace variant_cast = CastWrapper::variant_v2_internal;
 
+bool is_variant_string(const ScalarPhysical& physical) {
+    return physical.kind == ScalarPhysicalKind::SHORT_STRING ||
+           physical.primitive_id == VariantPrimitiveId::STRING;
+}
+
 bool missing_cast_kernel(const Status& status, const DataTypePtr& target) {
     // The generic CAST fallback in cast_base.h uses RUNTIME_ERROR, as do real execution
     // failures. Recognize the fallback's diagnostic for this target on the write path.
@@ -1069,6 +1074,28 @@ bool missing_cast_kernel(const Status& status, const DataTypePtr& target) {
 
 Status cast_declared_scalar(FunctionContext* context, std::span<const VariantRef> values,
                             const DataTypePtr& target, ColumnPtr* output) {
+    const auto target_primitive = target->get_primitive_type();
+    if (target_primitive == TYPE_IPV4 || target_primitive == TYPE_IPV6) {
+        // Variant encodes native IP values as strings too. Give the IP kernel only the rows
+        // it can parse, so expected NULLs never invoke the missing-kernel error path.
+        DorisVector<NullMap::value_type> forced_nulls;
+        for (size_t row = 0; row < values.size(); ++row) {
+            const auto physical = scalar_physical(values[row]);
+            if (is_variant_string(physical)) {
+                continue;
+            }
+            if (physical.kind == ScalarPhysicalKind::PRIMITIVE) {
+                static_cast<void>(values[row].value_size());
+            }
+            if (forced_nulls.empty()) {
+                forced_nulls.resize(values.size(), 0);
+            }
+            forced_nulls[row] = 1;
+        }
+        return variant_cast::cast_variant_refs_to_scalar(context, values, target, forced_nulls,
+                                                         output);
+    }
+
     auto status = variant_cast::cast_variant_refs_to_scalar(context, values, target, {}, output);
     if (!missing_cast_kernel(status, target)) {
         return status;
@@ -1156,9 +1183,7 @@ Status cast_declared_array(FunctionContext* context, std::span<const VariantRef>
             }
         } else {
             nulls->get_data()[row] = 1;
-            const auto physical = scalar_physical(value);
-            if (root && (physical.kind == ScalarPhysicalKind::SHORT_STRING ||
-                         physical.primitive_id == VariantPrimitiveId::STRING)) {
+            if (root && is_variant_string(scalar_physical(value))) {
                 strings.push_back(value);
                 string_rows.push_back(row);
             }

@@ -31,6 +31,7 @@
 #include <thread>
 
 #include "common/config.h"
+#include "common/logging.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
@@ -107,6 +108,7 @@
 #include "storage/tablet/tablet_manager.h"
 #include "testutil/creators.h"
 #include "testutil/variant_util.h"
+#include "util/defer_op.h"
 #include "util/jsonb_writer.h"
 
 using namespace doris;
@@ -355,6 +357,11 @@ TEST(VariantPathBuilderTest, DeclaredIntegerArrayKeepsDirectPathAndChecksRange) 
 }
 
 TEST(VariantPathBuilderTest, DeclaredNestedIpArrayKeepsOtherElements) {
+    const bool old_enable_stacktrace = config::enable_stacktrace;
+    Defer restore_stacktrace {
+            [old_enable_stacktrace] { config::enable_stacktrace = old_enable_stacktrace; }};
+    config::enable_stacktrace = true;
+
     DataTypeVariantV2SerDe serde;
     DataTypeSerDe::FormatOptions options;
     auto source = ColumnVariantV2::create();
@@ -373,8 +380,32 @@ TEST(VariantPathBuilderTest, DeclaredNestedIpArrayKeepsOtherElements) {
     for (size_t row = 0; row < source->size(); ++row) {
         ASSERT_TRUE(builder.append(input.value_at(row), row).ok());
     }
+    class MissingIpCastLogSink final : public google::LogSink {
+    public:
+        MissingIpCastLogSink() { google::AddLogSink(this); }
+        ~MissingIpCastLogSink() override { google::RemoveLogSink(this); }
+
+        void send(google::LogSeverity /*severity*/, const char* /*full_filename*/,
+                  const char* /*base_filename*/, int /*line*/,
+                  const google::LogMessageTime& /*time*/, const char* message,
+                  size_t size) override {
+            if (std::this_thread::get_id() == _thread &&
+                std::string_view(message, size)
+                        .starts_with("meet error status: [RUNTIME_ERROR]not support  "
+                                     "NonStrictMode: from BIGINT "
+                                     "cast to IPv4 ")) {
+                ++warnings;
+            }
+        }
+
+        size_t warnings = 0;
+
+    private:
+        const std::thread::id _thread = std::this_thread::get_id();
+    } log_sink;
     const auto status = builder.flush_declared();
     ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(log_sink.warnings, 0);
     EXPECT_THAT(builder.rowids(), testing::ElementsAre(0, 1, 3));
 
     const auto& rows = assert_cast<const ColumnNullable&>(*builder.column());
