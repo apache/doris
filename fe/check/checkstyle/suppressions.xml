@@ -85,4 +85,6 @@ under the License.
     <suppress files="DorisMetadataTaskFileIO\.java" checks="ImportControl"/>
     <!-- Retiring a Paimon HMS pool requires access to the SDK cache key and entry. -->
     <suppress files="org[\\/]apache[\\/]paimon[\\/]hive[\\/]pool[\\/]DorisPaimonHivePool\.java" checks="ImportControl"/>
+    <!-- SDK package access preserves scoped OAuth refresh and Analytics Core construction. -->
+    <suppress files="PrefixAwareGcsFileIO\.java" checks="ImportControl"/>
 </suppressions>
