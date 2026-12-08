@@ -21,6 +21,7 @@ set -eo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/paimon-hms-fixtures.sh"
+. "${ROOT}/docker-compose/hive/scripts/hive-common-lib.sh"
 
 fail() {
     echo "FAIL: $*" >&2
@@ -65,6 +66,33 @@ assert_selected "common,hive3_only" run_sh "data/multi_catalog/test_wide_table/r
 PAIMON_HMS_PROVIDERS="gcs, hdfs" assert_eq $'gcs\nhdfs' paimon_hms_providers
 if PAIMON_HMS_PROVIDERS="gcs,gcs" paimon_hms_providers >/dev/null 2>&1; then
     fail "expected duplicate providers to fail"
+fi
+
+conf_dir="$(mktemp -d)"
+trap 'rm -r "${conf_dir}"' EXIT
+hive_site="${conf_dir}/hive-site.xml"
+cat >"${hive_site}" <<'EOF'
+<configuration>
+  <property><name>fs.s3a.endpoint</name><value>aws.example.test</value></property>
+</configuration>
+EOF
+original="$(cat "${hive_site}")"
+HIVE_CONF_DIR="${conf_dir}" enableGCS=false configure_hive_gcs_hmac
+assert_eq "${original}" cat "${hive_site}"
+
+export HIVE_CONF_DIR="${conf_dir}"
+export enableGCS=true GCSS3Bucket=fixture.gcs-bucket GCSEndpoint=gcs.example.test
+export GCSAk=fixture-key GCSSk=fixture-secret
+configure_hive_gcs_hmac
+configure_hive_gcs_hmac
+assert_eq "1" grep -c 'Doris Hive GCS HMAC begin' "${hive_site}"
+grep -Fq 'fs.s3a.bucket.fixture.gcs-bucket.secret.key</name><value>${env.GCSSk}' "${hive_site}"
+grep -Fq 'fs.s3a.endpoint</name><value>aws.example.test' "${hive_site}"
+if grep -Eq 'fixture-key|fixture-secret' "${hive_site}"; then
+    fail "Hive GCS credentials must stay out of hive-site.xml"
+fi
+if (unset GCSSk; configure_hive_gcs_hmac) 2>/dev/null; then
+    fail "enabling Hive GCS without its HMAC secret must fail"
 fi
 
 echo "PASS"

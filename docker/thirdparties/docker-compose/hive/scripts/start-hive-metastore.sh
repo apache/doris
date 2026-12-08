@@ -24,6 +24,7 @@ fi
 . /mnt/scripts/hive-common-lib.sh
 
 prepare_hive_aux_lib
+configure_hive_gcs_hmac
 start_hive_metastore_service
 metastore_pid=$!
 trap 'kill -TERM "$metastore_pid"; wait "$metastore_pid"' TERM

@@ -63,6 +63,8 @@ Modules are refreshed incrementally: only modules whose content SHA changed are 
 
 Set `PAIMON_HMS_PROVIDERS` to select the providers in `test_paimon_hms_catalog`. The default is `hdfs,kerberos,s3,oss,obs,cos,gcs`. Doris prepares each ordinary HDFS or object-storage fixture in the regression, using run-scoped locations under `ci/paimon-hms/`. Hive3 supplies the metastore. The Kerberos stack still stages and registers its authenticated fixture when `enablePaimonHms=true` and `kerberos` is selected. `test_paimon_hms_catalog_semantics` checks snapshots, refresh, and reader selection using HMS and the local Iceberg MinIO service.
 
+For the opt-in Hive and Iceberg HMS GCS cases, set `enableGCS=true` and pass `GCSS3Bucket`, `GCSEndpoint`, `GCSAk`, and `GCSSk` to Hive3 as well as the regression job. Hive3 uses Hadoop S3A against the GCS XML API for that fixture bucket. The table locations stay on `gs://`. No GCS service-account private key or project setting is needed.
+
 For private fixture storage, CI can populate `HIVE_FIXTURE_ARTIFACT_DIR` with files at their object keys, including `regression/datalake/pipeline_data/` for data and baselines, and `regression/docker/hive3/` for auxiliary JARs. Hive uses prefetched files when present and otherwise downloads from the configured endpoint.
 
 ### Layer 3 — Version-Specific File Selection
