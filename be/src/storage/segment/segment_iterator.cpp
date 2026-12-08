@@ -1237,6 +1237,20 @@ bool SegmentIterator::_check_apply_by_inverted_index(std::shared_ptr<ColumnPredi
 // TODO: optimization when all expr can not evaluate by inverted/ann index,
 Status SegmentIterator::_apply_index_expr() {
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
+        // A conjunct that is a SEARCH by itself only decides the rows the scan still holds:
+        // its result is intersected into _row_bitmap, which only shrinks from here. It starts
+        // from those rows instead of the whole segment.
+        const bool search_root = _index_query_context != nullptr && expr_ctx->root() != nullptr &&
+                                 expr_ctx->root()->node_type() == TExprNodeType::SEARCH_EXPR &&
+                                 _row_bitmap.cardinality() < num_rows();
+        if (search_root) {
+            _index_query_context->search_root_candidates = &_row_bitmap;
+        }
+        DEFER({
+            if (search_root) {
+                _index_query_context->search_root_candidates = nullptr;
+            }
+        });
         if (Status st = expr_ctx->evaluate_inverted_index(num_rows()); !st.ok()) {
             if (_downgrade_without_index(st) || st.code() == ErrorCode::NOT_IMPLEMENTED_ERROR) {
                 continue;
