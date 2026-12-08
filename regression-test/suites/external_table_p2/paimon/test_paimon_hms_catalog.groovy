@@ -89,7 +89,7 @@ suite("test_paimon_hms_catalog", "p2,external") {
     String cos_sk = context.config.otherConfigs.get("txYunSk")
     String cos_endpoint = "cos.ap-beijing.myqcloud.com"
     String cos_region = "ap-beijing"
-    String cos_warehouse = "cosn://${getConfigOrDefault("COSS3Bucket", "sdb-qa-datalake-test-1308700295")}/paimon_warehouse"
+    String cos_warehouse = "cosn://${requireStorageConfig("COSS3Bucket")}/paimon_warehouse"
     String cos_warehouse_properties = """
         'warehouse' = '${cos_warehouse}',
     """
@@ -159,7 +159,7 @@ suite("test_paimon_hms_catalog", "p2,external") {
 
 
     /**************** AWS S3*******************/
-    String s3_warehouse = "s3://${getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")}/paimon_warehouse"
+    String s3_warehouse = "s3://${requireStorageConfig("AWSS3Bucket")}/paimon_warehouse"
     String aws_ak = context.config.otherConfigs.get("AWSAK")
     String aws_sk = context.config.otherConfigs.get("AWSSK")
     String aws_endpoint = "s3.ap-east-1.amazonaws.com"
@@ -173,10 +173,10 @@ suite("test_paimon_hms_catalog", "p2,external") {
     """
 
     /**************** GCS *******************/
-    String gcs_warehouse = "gs://${getConfigOrDefault("GCSS3Bucket", "selectdb-qa-datalake-test")}/paimon_warehouse"
-    String gcs_ak = context.config.otherConfigs.get("GCSAk")
-    String gcs_sk = context.config.otherConfigs.get("GCSSk")
-    String gcs_endpoint = context.config.otherConfigs.get("GCSEndpoint")
+    String gcs_warehouse = "gs://${requireStorageConfig("GCSS3Bucket")}/paimon_warehouse"
+    String gcs_ak = requireStorageConfig("GCSAk")
+    String gcs_sk = requireStorageConfig("GCSSk")
+    String gcs_endpoint = requireStorageConfig("GCSEndpoint")
     String gcs_warehouse_properties = """
         'warehouse' = '${gcs_warehouse}',
     """

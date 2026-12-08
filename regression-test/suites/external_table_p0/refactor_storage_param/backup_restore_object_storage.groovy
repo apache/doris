@@ -154,14 +154,6 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
                 })
     }
 
-    def getConfigOrDefault = { String key, String defaultValue ->
-        def value = context.config.otherConfigs.get(key)
-        if (value == null || value.isEmpty()) {
-            return defaultValue
-        }
-        return value
-    }
-
     def test_backup_restore= {String ak,String sk,String s3_endpoint,String region,String bucket,String objPrefix ->
         def s3repoName1 = "${objPrefix}_repo_1"
         createRepository("${s3repoName1}", "s3.endpoint", s3_endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "true", "s3://${bucket}/test_" + System.currentTimeMillis())
@@ -215,9 +207,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*-------------AWS S3--------------------------------*/
     String ak = context.config.otherConfigs.get("AWSAK")
     String sk = context.config.otherConfigs.get("AWSSK")
-    String s3_endpoint = getConfigOrDefault("AWSEndpoint","s3.ap-northeast-1.amazonaws.com")
-    String region = getConfigOrDefault ("AWSRegion","ap-northeast-1")
-    String bucket = getConfigOrDefault ("AWSS3Bucket","selectdb-qa-datalake-test")
+    String s3_endpoint = requireStorageConfig("AWSEndpoint")
+    String region = requireStorageConfig("AWSRegion")
+    String bucket = requireStorageConfig("AWSS3Bucket")
     String objPrefix="s3"
     test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)
     //todo When the new fs is fully enabled, we need to open this startup
@@ -228,9 +220,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*-----------------Tencent COS----------------*/
     ak = context.config.otherConfigs.get("txYunAk")
     sk = context.config.otherConfigs.get("txYunSk")
-    s3_endpoint = getConfigOrDefault("txYunEndpoint","cos.ap-beijing.myqcloud.com")
-    region = getConfigOrDefault ("txYunRegion","ap-beijing");
-    bucket = getConfigOrDefault ("txYunBucket","doris-build-1308700295")
+    s3_endpoint = requireStorageConfig("txYunEndpoint")
+    region = requireStorageConfig("txYunRegion");
+    bucket = requireStorageConfig("txYunBucket")
 
     objPrefix="cos"
     test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)
@@ -255,9 +247,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*-----------------Huawei OBS----------------*/
     ak = context.config.otherConfigs.get("hwYunAk")
     sk = context.config.otherConfigs.get("hwYunSk")
-    s3_endpoint = getConfigOrDefault("hwYunEndpoint","obs.cn-north-4.myhuaweicloud.com")
-    region = getConfigOrDefault("hwYunRegion","cn-north-4")
-    bucket = getConfigOrDefault("hwYunBucket","doris-build");
+    s3_endpoint = requireStorageConfig("hwYunEndpoint")
+    region = requireStorageConfig("hwYunRegion")
+    bucket = requireStorageConfig("hwYunBucket");
     objPrefix="obs"
     test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)
     def obs_repoName1 = "${objPrefix}_repo_obs_prefix_1"
@@ -279,9 +271,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*-----------------Aliyun OSS----------------*/
     ak = context.config.otherConfigs.get("aliYunAk")
     sk = context.config.otherConfigs.get("aliYunSk")
-    s3_endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
-    region = getConfigOrDefault("aliYunRegion", getS3Region())
-    bucket = getConfigOrDefault("aliYunBucket", getS3BucketName());
+    s3_endpoint = requireStorageConfig("aliYunEndpoint")
+    region = requireStorageConfig("aliYunRegion")
+    bucket = requireStorageConfig("aliYunBucket");
     objPrefix="oss"
     // oss has some problem, so we comment it.
     //test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)

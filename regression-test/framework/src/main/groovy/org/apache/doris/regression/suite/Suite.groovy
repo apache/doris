@@ -1396,6 +1396,14 @@ class Suite implements GroovyInterceptable {
         return (enableBrokerLoad != null && enableBrokerLoad.equals("true"));
     }
 
+    String requireStorageConfig(String key) {
+        String value = getConf(key)
+        if (value == null || value.trim().isEmpty()) {
+            throw new IllegalArgumentException("Missing regression storage config: ${key}")
+        }
+        return value
+    }
+
     String getS3Provider() {
         String s3Provider = context.config.otherConfigs.get("s3Provider");
         return s3Provider

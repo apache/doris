@@ -57,8 +57,8 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             // ignore
         }
 
-        String qaBuildBucket = getConfigOrDefault("qaBuildBucket", "qa-build")
-        String qaBuildEndpoint = getConfigOrDefault("qaBuildEndpoint", getS3Endpoint())
+        String qaBuildBucket = requireStorageConfig("qaBuildBucket")
+        String qaBuildEndpoint = requireStorageConfig("qaBuildEndpoint")
         sql """CREATE FILE "mysql_ca.pem"
             IN ${currentDb}
             PROPERTIES

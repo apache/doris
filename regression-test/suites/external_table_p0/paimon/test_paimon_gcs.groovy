@@ -18,11 +18,11 @@
 suite("test_paimon_gcs", "p0,external") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String gcs_warehouse = "s3://${getConfigOrDefault("GCSS3Bucket", "selectdb-qa-datalake-test")}/paimon_warehouse"
-        String gcs_ak = context.config.otherConfigs.get("GCSAk")
-        String gcs_sk = context.config.otherConfigs.get("GCSSk")
-        String gcs_endpoint = context.config.otherConfigs.get("GCSEndpoint")
-        String gcs_region = context.config.otherConfigs.get("GCSRegion")
+        String gcs_warehouse = "s3://${requireStorageConfig("GCSS3Bucket")}/paimon_warehouse"
+        String gcs_ak = requireStorageConfig("GCSAk")
+        String gcs_sk = requireStorageConfig("GCSSk")
+        String gcs_endpoint = requireStorageConfig("GCSEndpoint")
+        String gcs_region = requireStorageConfig("GCSRegion")
 
         String table_name = "hive_test_table"
         for (String propertyPrefix : ["gs", "s3"]) {

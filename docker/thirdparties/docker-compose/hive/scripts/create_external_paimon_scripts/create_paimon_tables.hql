@@ -44,10 +44,10 @@ STORED BY 'org.apache.paimon.hive.PaimonStorageHandler'
 LOCATION 'cosn://sdb-qa-datalake-test-1308700295/paimon_warehouse/tx_db.db/hive_test_table';
 
 
-SET hive.metastore.warehouse.dir=gs://selectdb-qa-datalake-test/paimon_warehouse;
+SET hive.metastore.warehouse.dir=gs://${hivevar:gcs_bucket}/paimon_warehouse;
 CREATE DATABASE if not exists gcs_db;
 USE gcs_db;
 drop table if exists external_test_table;
 create external table external_test_table
 STORED BY 'org.apache.paimon.hive.PaimonStorageHandler'
-LOCATION 'gs://selectdb-qa-datalake-test/paimon_warehouse/gcs_db.db/hive_test_table';
+LOCATION 'gs://${hivevar:gcs_bucket}/paimon_warehouse/gcs_db.db/hive_test_table';

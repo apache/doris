@@ -128,6 +128,7 @@ services:
 
   # GCS Catalog
   iceberg-rest-gcs:
+    profiles: [gcs]
     image: apache/iceberg-rest-fixture:1.9.2
     container_name: ${CONTAINER_UID}iceberg-rest-gcs
     ports:
@@ -140,7 +141,7 @@ services:
       - CATALOG_URI=jdbc:sqlite:/tmp/gcs_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://selectdb-qa-datalake-test/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${GCSS3Bucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
       - CATALOG_S3_ENDPOINT=https://${GCSEndpoint}
       - CATALOG_S3_REGION=auto

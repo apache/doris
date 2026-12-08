@@ -68,12 +68,13 @@ wait_hive_metastore_ready() {
 run_hive_hql() {
     local hql_path="$1"
     local description="$2"
+    shift 2
     local start_time
     local end_time
     local execution_time
 
     start_time=$(date +%s)
-    hive -f "${hql_path}"
+    hive "$@" -f "${hql_path}" || return
     end_time=$(date +%s)
     execution_time=$((end_time - start_time))
     echo "${description} executed in ${execution_time} seconds"

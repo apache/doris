@@ -51,4 +51,5 @@ HIVE_SITE_CONF_fs_gs_auth_service_account_email=${GCSAccountEmail}
 HIVE_SITE_CONF_fs_gs_auth_service_account_private_key_id=${GCSAccountPrivateKeyId}
 HIVE_SITE_CONF_fs_gs_auth_service_account_private_key=${GCSAccountPrivateKey}
 HIVE_SITE_CONF_fs_gs_proxy_address=${GCSProxyAddress}
+GCSS3Bucket=${GCSS3Bucket}
 enablePaimonHms=${enablePaimonHms}

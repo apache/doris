@@ -1412,6 +1412,9 @@ start_hive_stack() {
         hive_compose_cmd "${hive_version}" down
         return 0
     fi
+    if [[ "${hive_version}" == "hive3" && "${enablePaimonHms:-false}" == "true" ]]; then
+        : "${GCSS3Bucket:?Set GCSS3Bucket when enablePaimonHms is true}"
+    fi
 
     # Keep a stable hostname in metastore/HDFS metadata while allowing the
     # backing host IP to change across restarts. Stopping needs no DNS setup.
@@ -1851,6 +1854,7 @@ start_ranger() {
 }
 
 start_iceberg_rest() {
+    local compose_profiles=()
     echo "RUN_ICEBERG_REST"
     # iceberg-rest with multiple cloud storage backends
     ICEBERG_REST_DIR=${ROOT}/docker-compose/iceberg-rest
@@ -1858,6 +1862,13 @@ start_iceberg_rest() {
     # generate iceberg-rest.yaml
     export CONTAINER_UID=${CONTAINER_UID}
     . "${ROOT}"/docker-compose/iceberg-rest/iceberg-rest_settings.env
+    if [[ "${STOP}" -ne 1 && "${enableGCS:-false}" == "true" ]]; then
+        : "${GCSS3Bucket:?Set GCSS3Bucket when enableGCS is true}"
+        : "${GCSEndpoint:?Set GCSEndpoint when enableGCS is true}"
+        : "${GCSAk:?Set GCSAk when enableGCS is true}"
+        : "${GCSSk:?Set GCSSk when enableGCS is true}"
+        compose_profiles=(--profile gcs)
+    fi
     envsubst <"${ICEBERG_REST_DIR}/docker-compose.yaml.tpl" >"${ICEBERG_REST_DIR}/docker-compose.yaml"
     if [[ "${HOST_OS}" != "Darwin" ]]; then
         if [[ "${STOP}" -ne 1 ]]; then
@@ -1866,16 +1877,17 @@ start_iceberg_rest() {
         # A host HDFS client must reach the DataNode address returned by the
         # NameNode. A rootless bridge address is not routable from the host.
         envsubst <"${ICEBERG_REST_DIR}/hdfs-rootless.yaml.tpl" >"${ICEBERG_REST_DIR}/hdfs-rootless.yaml"
-        docker_cli compose -f "${ICEBERG_REST_DIR}/docker-compose.yaml" \
+        docker_cli compose --profile gcs -f "${ICEBERG_REST_DIR}/docker-compose.yaml" \
             -f "${ICEBERG_REST_DIR}/hdfs-rootless.yaml" config \
             >"${ICEBERG_REST_DIR}/docker-compose.rootless.yaml"
         mv "${ICEBERG_REST_DIR}/docker-compose.rootless.yaml" "${ICEBERG_REST_DIR}/docker-compose.yaml"
     fi
     register_stack_metadata "iceberg-rest" "${ICEBERG_REST_DIR}/docker-compose.yaml" ""
-    compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" down --remove-orphans
+    compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" --profile gcs down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         # Start the REST catalogs and their built-in HDFS.
-        compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" up -d --remove-orphans --wait
+        compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" \
+            "${compose_profiles[@]}" up -d --remove-orphans --wait
     fi
 }
 

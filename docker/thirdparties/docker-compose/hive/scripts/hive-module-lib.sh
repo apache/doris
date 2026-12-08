@@ -139,7 +139,11 @@ calc_module_sha() {
         files+=("/mnt/scripts/create_view_scripts/create_view.hql")
         ;;
     paimon_hms)
-        files+=("/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql")
+        {
+            hash_files "/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql"
+            printf '%s\n' "${GCSS3Bucket:-}"
+        } | sha256sum | awk '{print $1}'
+        return
         ;;
     *)
         echo "Unknown module for sha: ${module}" >&2
@@ -330,9 +334,10 @@ refresh_module() {
         run_hive_hql /mnt/scripts/create_view_scripts/create_view.hql "create_view.hql"
         ;;
     paimon_hms)
+        : "${GCSS3Bucket:?Set GCSS3Bucket to refresh the Paimon HMS fixtures}"
         LAST_REFRESH_DETAIL="create_paimon_tables.hql"
         run_hive_hql /mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql \
-            "create_paimon_tables.hql"
+            "create_paimon_tables.hql" --hivevar "gcs_bucket=${GCSS3Bucket}" || return
         ;;
     *)
         echo "Unknown module for refresh: ${module}" >&2
