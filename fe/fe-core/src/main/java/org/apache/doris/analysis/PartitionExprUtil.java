@@ -167,6 +167,10 @@ public class PartitionExprUtil {
             return expectedListKeys.getOrDefault(name, Set.of()).contains(key);
         }
 
+        public boolean hasExpectedRange(String name, Range<PartitionKey> range) {
+            return range.equals(expectedRanges.get(name));
+        }
+
         // Materialize only after the service checks the current partition count.
         public Map<String, AddPartitionOp> buildAddPartitionOps(OlapTable table) throws AnalysisException {
             Map<String, AddPartitionOp> operations = Maps.newHashMap();

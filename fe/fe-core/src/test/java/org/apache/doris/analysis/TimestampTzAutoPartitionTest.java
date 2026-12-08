@@ -956,15 +956,15 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void rangeReplansAfterConcurrentAdd(boolean covered) throws Exception {
-        OlapTable table = create("range_add_replan_" + covered, "RANGE (date_trunc(ts, 'day')) ()");
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    void rangeReplansAfterConcurrentAdd(boolean covered, boolean sameName) throws Exception {
+        OlapTable table = create("range_add_replan_" + covered + "_" + sameName, "RANGE (date_trunc(ts, 'day')) ()");
         AtomicLong addCalls = new AtomicLong();
         Env env = Mockito.spy(Env.getCurrentEnv());
         Mockito.doAnswer(invocation -> {
             AddPartitionOp operation = invocation.getArgument(2);
             if (addCalls.incrementAndGet() == 1) {
-                String name = operation.getSingeRangePartitionDesc().getPartitionName();
+                String name = sameName ? operation.getSingeRangePartitionDesc().getPartitionName() : "morning";
                 alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD PARTITION " + name
                         + " VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-04 08:00:00+00:00'))");
             }
@@ -974,7 +974,8 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         String original = covered ? "2024-01-04 02:00:00+00:00" : "2024-01-04 20:00:00+00:00";
         try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
             mocked.when(Env::getCurrentEnv).thenReturn(env);
-            TCreatePartitionResult result = request(rangeRequest(table, "2024-01-04 00:00:00+00:00", original));
+            String floor = covered ? "2024-01-04 00:00:00+08:00" : "2024-01-05 00:00:00+08:00";
+            TCreatePartitionResult result = request(rangeRequest(table, floor, original));
             Assertions.assertEquals(1, result.getPartitionsSize());
             Range<PartitionKey> selected = ((RangePartitionItem) table.getPartitionInfo()
                     .getItem(result.getPartitions().get(0).getId())).getItems();
@@ -983,6 +984,53 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
             Assertions.assertTrue(selected.contains(key));
             Assertions.assertEquals(covered ? 1 : 2, table.getPartitionNum());
             Assertions.assertEquals(covered ? 1 : 2, addCalls.get());
+        }
+    }
+
+    @Test
+    void rangeOverlapRetryStopsAtLimit() throws Exception {
+        OlapTable table = create("range_overlap_retry_limit", "RANGE (date_trunc(ts, 'day')) ()");
+        AtomicLong addCalls = new AtomicLong();
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            long hour = addCalls.incrementAndGet();
+            alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD PARTITION raced_" + hour
+                    + " VALUES [('2024-01-04 0" + (hour - 1) + ":00:00+00:00'), ('2024-01-04 0"
+                    + hour + ":00:00+00:00'))");
+            return invocation.callRealMethod();
+        }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                    rangeRequest(table, "2024-01-05 00:00:00+08:00", "2024-01-04 20:00:00+00:00"));
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
+            Assertions.assertEquals(3, addCalls.get());
+            Assertions.assertEquals(3, table.getPartitionNum());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("is intersected"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"No available backend", "Range x is intersected with range: y"})
+    void rangeDoesNotRetryUnrelatedAddFailures(String message) throws Exception {
+        OlapTable table = create("range_unrelated_add_failure_" + message.charAt(0),
+                "RANGE (date_trunc(ts, 'day')) ()");
+        AtomicLong addCalls = new AtomicLong();
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            addCalls.incrementAndGet();
+            throw new DdlException(message);
+        }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                    rangeRequest(table, "2024-01-05 00:00:00+08:00", "2024-01-04 20:00:00+00:00"));
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains(message));
+            Assertions.assertEquals(1, addCalls.get());
+            Assertions.assertEquals(0, table.getPartitionNum());
         }
     }
 

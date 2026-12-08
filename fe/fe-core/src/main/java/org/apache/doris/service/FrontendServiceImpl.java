@@ -89,6 +89,7 @@ import org.apache.doris.common.io.Text;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugPointUtil.DebugPoint;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.RangeUtils;
 import org.apache.doris.common.util.ThriftLogHelper;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.cooldown.CooldownDelete;
@@ -5390,6 +5391,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             // Another request published this planned key under a different name.
                             throw new PartitionExprUtil.AutoPartitionConflictException(
                                     "LIST key was published under another name for table " + table.getId(), ex);
+                        }
+                        if (ex instanceof RangeUtils.RangeOverlapException conflict
+                                && plan.hasExpectedRange(operation.getSingeRangePartitionDesc().getPartitionName(),
+                                        conflict.getRange())) {
+                            // Concurrent DDL occupied part of this planned range before ADD completed.
+                            throw new PartitionExprUtil.AutoPartitionConflictException(ex.getMessage(), ex);
                         }
                         LOG.warn(ex);
                         throw new DdlException("create partition failed. error:" + ex.getMessage(), ex);

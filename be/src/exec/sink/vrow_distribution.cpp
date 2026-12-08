@@ -234,7 +234,12 @@ Status VRowDistribution::_replace_overwriting_partition() {
 
     // only request for partitions not recorded for replacement
     std::set<int64_t> id_deduper;
-    for (const auto* part : _partitions) {
+    for (size_t row = 0; row < _partitions.size(); ++row) {
+        // A rejected row must not cause an existing partition to be replaced.
+        if (_block_convertor->filter_map()[row]) {
+            continue;
+        }
+        const auto* part = _partitions[row];
         if (part != nullptr) {
             if (_new_partition_ids.contains(part->id)) {
                 // this is a new partition. dont replace again.
@@ -437,11 +442,9 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
                                            int64_t& rows_stat_val) {
     // Conversion can reject rows that find_tablets also classified as missing. They must
     // neither request a partition nor enter the buffer that will be converted again.
-    // Keep the lookup result for automatic overwrite's missing-partition check.
-    auto missing_rows = _missing_map;
-    std::erase_if(missing_rows,
+    std::erase_if(_missing_map,
                   [this](uint32_t row) { return _block_convertor->filter_map()[row] != 0; });
-    if (missing_rows.empty()) {
+    if (_missing_map.empty()) {
         return Status::OK();
     }
     // for missing partition keys, calc the missing partition and save in _partitions_need_create
@@ -465,7 +468,7 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
         // Routing uses original instants. Evaluate legacy floors only for rows that need an
         // RPC, e.g. two missing rows in an otherwise covered 8192-row block, never on replay.
         DORIS_CHECK(part_exprs.size() == 1);
-        Selector selector(missing_rows.data(), missing_rows.data() + missing_rows.size());
+        Selector selector(_missing_map.data(), _missing_map.data() + _missing_map.size());
         RETURN_IF_ERROR(part_exprs[0]->execute_column(part_ctxs[0].get(), block, &selector,
                                                       selector.size(), selected_projection));
         selected_projection = selected_projection->convert_to_full_column_if_const();
@@ -482,8 +485,8 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
         } else {
             col_null_maps.push_back(nullptr);
         }
-        for (size_t j = 0; j < missing_rows.size(); ++j) {
-            auto row = _is_timestamptz_auto_range ? j : missing_rows[j];
+        for (size_t j = 0; j < _missing_map.size(); ++j) {
+            auto row = _is_timestamptz_auto_range ? j : _missing_map[j];
             col_strs[i].push_back(return_type->to_string(
                     *range_left_col, index_check_const(row, col_const), format_options));
         }
@@ -495,7 +498,7 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     size_t old_bt_rows = _batching_rows;
     size_t old_bt_bytes = _batching_bytes;
 
-    RETURN_IF_ERROR(_save_missing_values(input_block, col_strs, part_col_num, block, missing_rows,
+    RETURN_IF_ERROR(_save_missing_values(input_block, col_strs, part_col_num, block, _missing_map,
                                          col_null_maps));
 
     size_t new_bt_rows = _batching_block->rows();
