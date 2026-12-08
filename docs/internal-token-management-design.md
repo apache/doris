@@ -269,7 +269,7 @@ auth_token = B
 
 接收端在同一个受保护的更新流程中完成：
 
-1. 检查现有集群认证、请求参数和 Master 信息。
+1. 沿用心跳现有的集群 token、请求参数和 Master 信息检查；不因携带 token 快照而额外要求集群 token 字段必须存在且非空。
 2. 校验 epoch：低于已接受 epoch 的请求不能修改 token，包括 Master 地址相同的情况。
 3. 检查快照完整性、active 与 auth_token 一致性，以及仍保留的同一 token ID 对应值是否一致。
 4. 安装快照后，才返回成功。

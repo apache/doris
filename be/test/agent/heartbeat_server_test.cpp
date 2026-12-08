@@ -138,4 +138,48 @@ TEST(HeartbeatServerTest, RejectsStaleEpochAfterMasterSelection) {
     EXPECT_EQ("master-b", cluster.master_fe_addr.hostname);
 }
 
+TEST(HeartbeatServerTest, TokenSnapshotUsesExistingClusterTokenChecks) {
+    ExecEnv::GetInstance()->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    Defer reset_engine([] { ExecEnv::GetInstance()->set_storage_engine(nullptr); });
+    ClusterInfo cluster;
+    cluster.cluster_id = 7;
+    HeartbeatServer server(&cluster);
+    TMasterInfo master;
+    master.__set_cluster_id(7);
+    master.__set_epoch(10);
+    TNetworkAddress address;
+    address.__set_hostname("master-a");
+    address.__set_port(9020);
+    master.__set_network_address(address);
+    TInternalToken token;
+    token.__set_token_id("T1");
+    token.__set_token("token-a");
+    master.__set_tokens({token});
+    master.__set_active_signing_token_id("T1");
+    master.__set_auth_token("token-a");
+
+    // Snapshot fields do not add a mandatory cluster token to the heartbeat protocol.
+    THeartbeatResult result;
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_EQ("token-a", cluster.get_auth_token());
+    master.__set_token("");
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+
+    // Once configured, a supplied mismatched token is still rejected.
+    cluster.token = "cluster-secret";
+    server.heartbeat(result, master);
+    EXPECT_EQ(TStatusCode::INTERNAL_ERROR, result.status.status_code);
+    master.__set_token("wrong-secret");
+    server.heartbeat(result, master);
+    EXPECT_EQ(TStatusCode::INTERNAL_ERROR, result.status.status_code);
+    master.__isset.token = false;
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    master.__set_token("cluster-secret");
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+}
+
 } // namespace doris

@@ -124,11 +124,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
 Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     std::lock_guard<std::mutex> lk(_hb_mtx);
 
-    if ((master_info.__isset.tokens || master_info.__isset.active_signing_token_id) &&
-        (!master_info.__isset.token || master_info.token.empty())) {
-        return Status::InvalidArgument("Internal token snapshot requires cluster authentication");
-    }
-    // Authenticate before allowing the request to advance the accepted Master epoch.
+    // Check a supplied cluster token before advancing the accepted Master epoch.
     if (master_info.__isset.token && !_cluster_info->token.empty() &&
         _cluster_info->token != master_info.token) {
         return Status::InternalError("invalid token");
