@@ -190,6 +190,8 @@ public:
     // MUST hold EXCLUSIVE `_meta_lock`.
     Status modify_rowsets(std::vector<RowsetSharedPtr>& to_add,
                           std::vector<RowsetSharedPtr>& to_delete, bool check_delete = false);
+    // Caller holds the header lock while validating the active rowsets.
+    Status check_rowsets_to_delete(const std::vector<RowsetSharedPtr>& to_delete) const;
     bool rowset_exists_unlocked(const RowsetSharedPtr& rowset);
 
     // Add a committed rowset.
