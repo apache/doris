@@ -25,6 +25,7 @@ import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
 import org.apache.doris.filesystem.spi.StsCredentials;
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 
 import com.aliyun.oss.ClientBuilderConfiguration;
 import com.aliyun.oss.ClientException;
@@ -192,7 +193,7 @@ public class OssObjStorage implements ObjStorage<OSS> {
     }
 
     protected OSS buildOssClient(boolean pathStyle) throws IOException {
-        String endpoint = properties.getEndpoint();
+        String endpoint = ObjectStorageEndpoint.resolveForPlugin(properties.getEndpoint(), null);
         String accessKey = properties.getAccessKey();
         String secretKey = properties.getSecretKey();
         if (!hasText(accessKey)) {
