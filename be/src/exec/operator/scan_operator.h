@@ -191,6 +191,13 @@ protected:
         return Status::OK();
     }
 
+    // A necessary range must not change PushDownType: the original predicate still filters rows.
+    virtual Status _normalize_string_prefix_range(VExprContext* context, const VExprSPtr& root,
+                                                  const SlotDescriptor* slot,
+                                                  ColumnValueRangeType& range) {
+        return Status::OK();
+    }
+
     static void _init_slot_value_range(
             phmap::flat_hash_map<int, ColumnValueRangeType>& slot_id_to_value_range,
             SlotDescriptor* slot, const DataTypePtr& type_desc);

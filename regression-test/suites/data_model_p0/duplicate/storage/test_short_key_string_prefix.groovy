@@ -1,0 +1,130 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_short_key_string_prefix", "p0") {
+    // Small single-bucket tables deliberately isolate ShortKey from other indexes.
+    sql "DROP TABLE IF EXISTS short_key_prefix_values"
+    sql """CREATE TABLE short_key_prefix_values (
+        k VARCHAR(8) NULL, id INT, pattern VARCHAR(16), v VARCHAR(32))
+        DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES('replication_num'='1','short_key'='1')"""
+    sql """INSERT INTO short_key_prefix_values VALUES
+        (NULL,0,NULL,'abc'),('',1,'abc%','abc'),('abb',2,'abc%','abc'),
+        ('abc',3,'abc%','abc'),('abc1',4,'abc%','abc'),('abcXtail',5,'abc%tail','abc'),
+        ('abcYrest',6,'abc%tail','abc'),('abd',7,'abc%','abc'),('ab%c1',8,'abc%','abc'),
+        ('ab_c1',9,'abc%','abc'),(unhex('61625c6331'),10,'abc%','abc'),
+        ('中文',11,'中文%','abc'),('éclair',12,'é%','abc'),('ÿone',13,'ÿ%','abc'),
+        ('abc12345',14,'abc%','abc'),('abc ',15,'abc%','abc'),
+        ('abc1',16,'abc%','abc'),('abc1',16,'abc%','abc')"""
+    for (boolean pushdown : [false, true]) {
+        sql "SET enable_function_pushdown = ${pushdown}"
+        "order_qt_like_${pushdown}"("SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE 'abc%'")
+        "order_qt_suffix_${pushdown}"("SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE 'abc%tail'")
+        "order_qt_under_${pushdown}"("SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE 'abc_tail'")
+        "order_qt_escaped_percent_${pushdown}"("""SELECT id,hex(k) FROM short_key_prefix_values
+            WHERE k LIKE concat('ab',char(92),'%c%')""")
+        "order_qt_escaped_under_${pushdown}"("""SELECT id,hex(k) FROM short_key_prefix_values
+            WHERE k LIKE concat('ab',char(92),'_c%')""")
+        "order_qt_escaped_slash_${pushdown}"("""SELECT id,hex(k) FROM short_key_prefix_values
+            WHERE k LIKE concat('ab',char(92),char(92),'c%')""")
+        "order_qt_custom_${pushdown}"("SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE 'ab^_c%' ESCAPE '^'")
+        "order_qt_starts_${pushdown}"("SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(k,'abc')")
+    }
+    order_qt_reference "SELECT id,hex(k) FROM short_key_prefix_values WHERE id IN (3,4,5,6,14,15,16)"
+    order_qt_suffix_reference "SELECT id,hex(k) FROM short_key_prefix_values WHERE id=5"
+    order_qt_unicode "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(k,'ÿ') OR k LIKE '中文%' OR k LIKE 'é%'"
+    order_qt_null "SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE NULL OR starts_with(k,NULL)"
+    order_qt_empty "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(k,'')"
+    order_qt_wildcard "SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE '%'"
+    order_qt_no_prefix "SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE '%tail' OR k LIKE '_bc%'"
+    order_qt_not "SELECT id,hex(k) FROM short_key_prefix_values WHERE NOT(k LIKE 'abc%tail')"
+    order_qt_or "SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE 'abc%tail' OR id=7"
+    order_qt_dynamic "SELECT id,hex(k) FROM short_key_prefix_values WHERE k LIKE pattern"
+    order_qt_reverse "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with('abc1',k)"
+    order_qt_nonkey "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(v,'abc')"
+    order_qt_expr "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(concat(k,'x'),'abc')"
+    order_qt_intersection "SELECT id,hex(k) FROM short_key_prefix_values WHERE k>='abc1' AND k<'abcY' AND k LIKE 'abc%tail'"
+    order_qt_fixed "SELECT id,hex(k) FROM short_key_prefix_values WHERE k IN ('abb','abc1','abcXtail','abd') AND starts_with(k,'abc')"
+    order_qt_multiple "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(k,'abc') AND starts_with(k,'abc1')"
+    order_qt_contradiction "SELECT id,hex(k) FROM short_key_prefix_values WHERE k>='abd' AND starts_with(k,'abc')"
+    order_qt_null_intersection "SELECT id,hex(k) FROM short_key_prefix_values WHERE k IS NULL AND starts_with(k,'abc')"
+    order_qt_exact_length "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(k,'abc12345')"
+    order_qt_over_length "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(k,'abc123456')"
+    sql "SET enable_expr_zonemap_filter = true"
+    order_qt_zonemap "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(k,'abc')"
+
+    sql "DROP TABLE IF EXISTS short_key_prefix_pages"
+    sql """CREATE TABLE short_key_prefix_pages(k VARCHAR(32),id BIGINT,payload VARCHAR(128))
+        DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES('replication_num'='1','short_key'='1','storage_page_size'='4096',
+                   'disable_auto_compaction'='true')"""
+    sql """INSERT INTO short_key_prefix_pages SELECT
+        concat(element_at(['aaa','aba','abb','abc','abd','bba','yaa','zzz'],cast(number DIV 4096+1 AS INT)),
+               lpad(cast(number AS STRING),8,'0'),if(number%2=0,'tail','other')),
+        number,md5(cast(number AS STRING)) FROM numbers('number'='32768')"""
+    sql "sync"
+    sql "SET enable_profile = true"
+    sql "SET profile_level = 2"
+    sql "SET enable_function_pushdown = false"
+    sql "SET enable_expr_zonemap_filter = false"
+    sql "SET enable_sql_cache = false"
+    sql "SET enable_query_cache = false"
+    sql "SET enable_condition_cache = false"
+    sql "SET enable_count_on_index_pushdown = false"
+    for (def item : [like: "k LIKE 'abc%'", suffix: "k LIKE 'abc%tail'",
+                     starts: "starts_with(k,'abc')", explicit: "k>='abc' AND k<'abd'"]) {
+        String token = "prefix_${UUID.randomUUID()}"
+        "qt_pages_${item.key}"("""/* ${token} */ SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+            FROM short_key_prefix_pages WHERE ${item.value}""")
+        checkProfileCounters(token,['RowsKeyRangeFiltered'],['RowsInvertedIndexFiltered','RowsBloomFilterFiltered'])
+    }
+    qt_pages_reference """SELECT COUNT(*),SUM(id),MIN(k),MAX(k) FROM short_key_prefix_pages
+        WHERE id>=12288 AND id<16384"""
+    qt_pages_suffix_reference """SELECT COUNT(*),SUM(id),MIN(k),MAX(k) FROM short_key_prefix_pages
+        WHERE id>=12288 AND id<16384 AND id%2=0"""
+    String noPrefixToken = "prefix_negative_${UUID.randomUUID()}"
+    qt_pages_no_prefix """/* ${noPrefixToken} */ SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+        FROM short_key_prefix_pages WHERE k LIKE '%tail'"""
+    checkProfileCounters(noPrefixToken,[],['RowsKeyRangeFiltered'])
+    qt_pages_no_prefix_reference """SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+        FROM short_key_prefix_pages WHERE id%2=0"""
+
+    sql "DROP TABLE IF EXISTS short_key_prefix_compound"
+    sql """CREATE TABLE short_key_prefix_compound(tenant INT,k VARCHAR(32),id BIGINT)
+        DUPLICATE KEY(tenant,k) DISTRIBUTED BY HASH(tenant) BUCKETS 1
+        PROPERTIES('replication_num'='1','short_key'='2','disable_auto_compaction'='true')"""
+    sql """INSERT INTO short_key_prefix_compound SELECT number DIV 8192+1,
+        concat(element_at(['aaa','aba','abb','abc','abd','bba','yaa','zzz'],cast((number%8192) DIV 1024+1 AS INT)),
+               lpad(cast(number AS STRING),8,'0'),if(number%2=0,'tail','other')),
+        number FROM numbers('number'='32768')"""
+    sql "sync"
+    String compoundToken = "prefix_compound_${UUID.randomUUID()}"
+    qt_compound """/* ${compoundToken} */ SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+        FROM short_key_prefix_compound WHERE tenant=2 AND k LIKE 'abc%tail'"""
+    checkProfileCounters(compoundToken,['RowsKeyRangeFiltered'],[])
+    qt_compound_reference """SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+        FROM short_key_prefix_compound WHERE id>=11264 AND id<12288 AND id%2=0"""
+    qt_compound_starts """SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+        FROM short_key_prefix_compound WHERE tenant=2 AND starts_with(k,'abc')"""
+    qt_compound_explicit """SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+        FROM short_key_prefix_compound WHERE tenant=2 AND k>='abc' AND k<'abd'"""
+    order_qt_compound_in """SELECT tenant,COUNT(*),SUM(id) FROM short_key_prefix_compound
+        WHERE tenant IN (1,3) AND k LIKE 'abc%' GROUP BY tenant"""
+    qt_compound_missing_left """SELECT COUNT(*),SUM(id) FROM short_key_prefix_compound WHERE k LIKE 'abc%'"""
+    qt_compound_left_range """SELECT COUNT(*),SUM(id) FROM short_key_prefix_compound
+        WHERE tenant>=2 AND tenant<4 AND starts_with(k,'abc')"""
+}

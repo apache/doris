@@ -109,6 +109,10 @@ private:
             VectorizedFnCall* fn_call, VExprContext* expr_ctx, Field& constant_val,
             const std::set<std::string> fn_name) const override;
 
+    Status _normalize_string_prefix_range(VExprContext* context, const VExprSPtr& root,
+                                          const SlotDescriptor* slot,
+                                          ColumnValueRangeType& range) override;
+
     bool _should_push_down_common_expr(const VExprSPtr& expr) override;
 
     enum class ExprStorageFilterCheckMode { HAS_SEGMENT_EVALUABLE_EXPR, HAS_NON_KEY_SLOT };

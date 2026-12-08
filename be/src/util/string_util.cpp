@@ -23,6 +23,19 @@
 
 namespace doris {
 
+std::optional<std::string> next_lexicographic_prefix(std::string_view prefix) {
+    std::string upper(prefix);
+    for (size_t i = upper.size(); i > 0; --i) {
+        auto byte = static_cast<unsigned char>(upper[i - 1]);
+        if (byte != 0xff) {
+            upper[i - 1] = static_cast<char>(byte + 1);
+            upper.resize(i);
+            return upper;
+        }
+    }
+    return std::nullopt;
+}
+
 size_t hash_of_path(const std::string& identifier, const std::string& path) {
     size_t hash = std::hash<std::string>()(identifier);
     std::vector<std::string> path_parts = absl::StrSplit(path, "/", absl::SkipWhitespace());

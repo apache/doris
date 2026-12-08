@@ -22,7 +22,10 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include "common/object_pool.h"
 #include "core/column/column_const.h"
@@ -30,11 +33,15 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "exec/pipeline/dependency.h"
 #include "exec/pipeline/thrift_builder.h"
+#include "exprs/runtime_filter_expr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vtopn_pred.h"
+#include "gen_cpp/Exprs_types.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "gen_cpp/QueryCache_types.h"
+#include "runtime/descriptors.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_predicate.h"
 #include "storage/predicate/predicate_creator.h"
@@ -489,5 +496,414 @@ TEST_P(OlapScanRuntimePredicateTest, FixedRangeRemovesOnlyStaticPredicate) {
 
 INSTANTIATE_TEST_SUITE_P(Bounds, OlapScanRuntimePredicateTest,
                          testing::Combine(testing::Bool(), testing::Bool()));
+
+class OlapScanPrefixRangeTest : public testing::Test {
+protected:
+    void SetUp() override {
+        _state = std::make_shared<MockRuntimeState>();
+        TQueryOptions options;
+        options.__set_enable_function_pushdown(false);
+        _state->set_query_options(options);
+        DescriptorTblBuilder builder(&_pool);
+        builder.declare_tuple()
+                << TupleDescBuilder::SlotType {std::make_shared<DataTypeInt32>(), "k0"}
+                << TupleDescBuilder::SlotType {make_nullable(std::make_shared<DataTypeString>(
+                                                       32, TYPE_VARCHAR)),
+                                               "k"}
+                << TupleDescBuilder::SlotType {std::make_shared<DataTypeString>(32, TYPE_VARCHAR),
+                                               "v"};
+        _descs = builder.build();
+        auto* tuple = _descs->get_tuple_descriptor(0);
+        _slot = tuple->slots()[1];
+        TOlapScanNode scan_node;
+        scan_node.__set_tuple_id(0);
+        scan_node.__set_keyType(TKeysType::DUP_KEYS);
+        scan_node.__set_key_column_name({"k"});
+        scan_node.__set_key_column_type({TPrimitiveType::VARCHAR});
+        TColumn column;
+        column.__set_col_unique_id(0);
+        scan_node.__set_columns_desc({column});
+        TPlanNode plan;
+        plan.__set_node_id(0);
+        plan.__set_node_type(TPlanNodeType::OLAP_SCAN_NODE);
+        plan.__set_num_children(0);
+        plan.__set_row_tuples({0});
+        plan.__set_limit(-1);
+        plan.__set_olap_scan_node(scan_node);
+        _parent = std::make_shared<OlapScanOperatorX>(&_pool, plan, 0, *_descs, 1,
+                                                      TQueryCacheParam {});
+        _parent->_push_down_agg_type = TPushAggOp::NONE;
+        _parent->_max_scan_key_num = 1024;
+        _parent->_max_pushdown_conditions_per_column = 1024;
+        _parent->_output_tuple_desc = tuple;
+        for (auto* slot : tuple->slots()) {
+            _parent->_colname_to_slot_id[slot->col_name()] = slot->id();
+            _parent->_slot_id_to_slot_desc[slot->id()] = slot;
+        }
+        reset();
+    }
+
+    void reset() {
+        _local = OlapScanLocalState::create_shared(_state.get(), _parent.get());
+        _local->_custom_profile = std::make_unique<RuntimeProfile>("PrefixRangeTest");
+        _local->_scan_dependency = Dependency::create_shared(0, 0, "Scan", false);
+        _contexts.clear();
+        for (auto* slot : _parent->_output_tuple_desc->slots()) {
+            _local->_init_slot_value_range(_local->_slot_id_to_value_range, slot, slot->type());
+            _local->_slot_id_to_predicates[slot->id()] = {};
+        }
+    }
+
+    std::shared_ptr<MockFnCall> constant(const std::string& value, bool is_null = false,
+                                         bool wrap_const = true) {
+        auto expr = MockFnCall::create("constant");
+        expr->_mock_is_constant = true;
+        expr->_data_type = make_nullable(std::make_shared<DataTypeString>(32, TYPE_VARCHAR));
+        ColumnPtr column =
+                ColumnHelper::create_nullable_column<DataTypeString>({value}, {uint8_t(is_null)});
+        if (wrap_const) {
+            column = ColumnConst::create(column, 1);
+        }
+        expr->set_const_expr_col(std::move(column));
+        return expr;
+    }
+
+    std::shared_ptr<MockFnCall> function(const std::string& name, const std::string& pattern,
+                                         SlotDescriptor* slot = nullptr) {
+        slot = slot ? slot : _slot;
+        auto expr = MockFnCall::create(name);
+        expr->_node_type = TExprNodeType::FUNCTION_CALL;
+        expr->_data_type = make_nullable(std::make_shared<DataTypeUInt8>());
+        auto ref = std::make_shared<MockSlotRef>(slot->id(), slot->type());
+        ref->set_slot_id(slot->id());
+        ref->set_expr_name(slot->col_name());
+        expr->add_child(ref);
+        expr->add_child(constant(pattern));
+        return expr;
+    }
+
+    Status normalize(const VExprSPtr& expr) {
+        auto ctx = VExprContext::create_shared(expr);
+        _contexts.push_back(ctx);
+        VExprSPtr retained;
+        RETURN_IF_ERROR(_local->_normalize_predicate(ctx.get(), expr, retained));
+        EXPECT_EQ(retained, expr);
+        return Status::OK();
+    }
+
+    ColumnValueRange<TYPE_VARCHAR>& range() {
+        return std::get<ColumnValueRange<TYPE_VARCHAR>>(
+                _local->_slot_id_to_value_range.at(_slot->id()));
+    }
+
+    void expect_bounds(const std::string& low, const std::string& high) {
+        EXPECT_EQ(range().get_range_min_value(), low);
+        EXPECT_EQ(range().get_range_max_value(), high);
+        EXPECT_EQ(range().get_range_low_op(), SQLFilterOp::FILTER_LARGER_OR_EQUAL);
+        EXPECT_EQ(range().get_range_high_op(), SQLFilterOp::FILTER_LESS);
+        EXPECT_FALSE(range().contain_null());
+    }
+
+    ObjectPool _pool;
+    DescriptorTbl* _descs = nullptr;
+    SlotDescriptor* _slot = nullptr;
+    std::shared_ptr<MockRuntimeState> _state;
+    std::shared_ptr<OlapScanOperatorX> _parent;
+    std::shared_ptr<OlapScanLocalState> _local;
+    VExprContextSPtrs _contexts;
+};
+
+TEST_F(OlapScanPrefixRangeTest, NormalizeAndBuildTypedScanKeys) {
+    for (const auto& [name, pattern] :
+         std::vector<std::pair<std::string, std::string>> {{"starts_with", "abc"},
+                                                           {"like", "abc%"},
+                                                           {"like", "abc%tail"},
+                                                           {"like", "abc_tail"}}) {
+        reset();
+        ASSERT_TRUE(normalize(function(name, pattern)).ok());
+        expect_bounds("abc", "abd");
+        ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+        std::vector<std::unique_ptr<OlapScanRange>> keys;
+        ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+        ASSERT_EQ(keys.size(), 1);
+        EXPECT_TRUE(keys[0]->has_lower_bound);
+        EXPECT_TRUE(keys[0]->has_upper_bound);
+        EXPECT_TRUE(keys[0]->begin_include);
+        EXPECT_FALSE(keys[0]->end_include);
+        ASSERT_EQ(keys[0]->begin_scan_range.size(), 1);
+        EXPECT_EQ(keys[0]->begin_scan_range.get_field(0).as_string_view(), "abc");
+        EXPECT_EQ(keys[0]->end_scan_range.get_field(0).as_string_view(), "abd");
+    }
+}
+
+TEST_F(OlapScanPrefixRangeTest, EscapesAndByteBounds) {
+    for (auto [pattern, low, high] :
+         std::vector<std::tuple<std::string, std::string, std::string>> {
+                 {R"(ab\%c%)", "ab%c", "ab%d"},
+                 {R"(ab\_c%)", "ab_c", "ab_d"},
+                 {R"(ab\\c%)", R"(ab\c)", R"(ab\d)"}}) {
+        reset();
+        ASSERT_TRUE(normalize(function("like", pattern)).ok());
+        expect_bounds(low, high);
+    }
+    reset();
+    auto custom = function("like", "ab^_c%");
+    custom->add_child(constant("^"));
+    ASSERT_TRUE(normalize(custom).ok());
+    expect_bounds("ab_c", "ab_d");
+    for (const auto& [prefix, upper] : std::vector<std::pair<std::string, std::string>> {
+                 {std::string("a\xff", 2), "b"},
+                 {std::string("\xfe", 1), std::string("\xff", 1)},
+                 {std::string("\xc3\xbf", 2), std::string("\xc3\xc0", 2)},
+                 {std::string("a\0", 2), std::string("a\1", 2)},
+                 {std::string(33, 'a'), std::string(32, 'a') + "b"}}) {
+        reset();
+        ASSERT_TRUE(normalize(function("starts_with", prefix)).ok());
+        expect_bounds(prefix, upper);
+    }
+}
+
+TEST_F(OlapScanPrefixRangeTest, IntersectionsPreserveNecessaryNotSufficientSemantics) {
+    for (bool prefix_first : {false, true}) {
+        reset();
+        if (prefix_first) {
+            ASSERT_TRUE(normalize(function("like", "abc%tail")).ok());
+        }
+        ASSERT_TRUE(range().add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, "abb").ok());
+        ASSERT_TRUE(range().add_range(SQLFilterOp::FILTER_LESS, "abc9").ok());
+        if (!prefix_first) {
+            ASSERT_TRUE(normalize(function("like", "abc%tail")).ok());
+        }
+        expect_bounds("abc", "abc9");
+    }
+    reset();
+    for (const auto& value : {"aba", "abc1", "abc2", "abd"}) {
+        ASSERT_TRUE(range().add_fixed_value(value).ok());
+    }
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    EXPECT_EQ(range().get_fixed_value_set(),
+              (ColumnValueRange<TYPE_VARCHAR>::SetType {"abc1", "abc2"}));
+    reset();
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    ASSERT_TRUE(normalize(function("starts_with", "abc1")).ok());
+    expect_bounds("abc1", "abc2");
+    reset();
+    ASSERT_TRUE(range().add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, "abd").ok());
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    EXPECT_TRUE(range().is_empty_value_range());
+    reset();
+    _local->_conjuncts = {VExprContext::create_shared(function("starts_with", "abc")),
+                          VExprContext::create_shared(function("starts_with", "abd"))};
+    EXPECT_FALSE(_local->_scan_dependency->ready());
+    ASSERT_TRUE(_local->_normalize_conjuncts(_state.get()).ok());
+    EXPECT_TRUE(range().is_empty_value_range());
+    EXPECT_TRUE(_local->_eos);
+    EXPECT_TRUE(_local->_scan_dependency->ready());
+    reset();
+    range().set_contain_null(true);
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    EXPECT_TRUE(range().is_empty_value_range());
+}
+
+TEST_F(OlapScanPrefixRangeTest, UnsupportedInputsLeaveRangeUntouched) {
+    for (const auto& [name, pattern] :
+         std::vector<std::pair<std::string, std::string>> {{"like", "%abc"},
+                                                           {"like", "_abc"},
+                                                           {"like", "%"},
+                                                           {"like", "abc"},
+                                                           {"like", R"(ab\q%)"},
+                                                           {"like", std::string("abc%\0tail", 9)},
+                                                           {"starts_with", ""},
+                                                           {"starts_with", std::string("\xff", 1)},
+                                                           {"starts_with", std::string("\xff"
+                                                                                       "a",
+                                                                                       2)},
+                                                           {"ends_with", "abc"}}) {
+        reset();
+        ASSERT_TRUE(normalize(function(name, pattern)).ok());
+        EXPECT_TRUE(range().is_whole_value_range());
+    }
+    for (bool wrap : {false, true}) {
+        reset();
+        auto root = function("like", "abc%");
+        root->_children[1] = constant("ignored%", true, wrap);
+        ASSERT_TRUE(normalize(root).ok());
+        EXPECT_TRUE(range().is_whole_value_range());
+    }
+    reset();
+    auto dynamic = function("starts_with", "abc");
+    std::static_pointer_cast<MockFnCall>(dynamic->children()[1])->_mock_is_constant = false;
+    ASSERT_TRUE(normalize(dynamic).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    auto* value_slot = _parent->_output_tuple_desc->slots()[2];
+    ASSERT_TRUE(normalize(function("starts_with", "abc", value_slot)).ok());
+    EXPECT_TRUE(std::get<ColumnValueRange<TYPE_VARCHAR>>(
+                        _local->_slot_id_to_value_range.at(value_slot->id()))
+                        .is_whole_value_range());
+    auto reversed = function("starts_with", "abc");
+    std::swap(reversed->_children[0], reversed->_children[1]);
+    ASSERT_TRUE(normalize(reversed).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    for (const auto& op : {"not", "or"}) {
+        auto root = MockFnCall::create(op);
+        root->_node_type = TExprNodeType::COMPOUND_PRED;
+        root->add_child(function("like", "abc%"));
+        if (std::string(op) == "or") {
+            root->add_child(function("like", "abd%"));
+        }
+        ASSERT_TRUE(normalize(root).ok());
+        EXPECT_TRUE(range().is_whole_value_range());
+    }
+}
+
+TEST_F(OlapScanPrefixRangeTest, CastVirtualRuntimeAndEscapeShapesAreNotDerived) {
+    auto casted = function("starts_with", "abc");
+    auto cast = MockFnCall::create("cast");
+    cast->_node_type = TExprNodeType::CAST_EXPR;
+    cast->_data_type = _slot->type();
+    cast->add_child(casted->children()[0]);
+    casted->_children[0] = cast;
+    ASSERT_TRUE(normalize(casted).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    auto virtual_expr = function("starts_with", "abc");
+    _slot->virtual_column_expr = std::make_shared<TExpr>();
+    ASSERT_TRUE(normalize(virtual_expr).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    _slot->virtual_column_expr.reset();
+    auto wrong_type = function("starts_with", "abc");
+    wrong_type->children()[0]->_data_type = std::make_shared<DataTypeString>(32, TYPE_CHAR);
+    ASSERT_TRUE(normalize(wrong_type).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    auto impl = function("starts_with", "abc");
+    auto wrapped = RuntimeFilterExpr::create_shared(impl->clone_texpr_node(), impl, 1.0, false, 1);
+    ASSERT_TRUE(normalize(wrapped).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    for (const auto& escape : {constant("ignored", true), constant(""), constant("xx"),
+                               constant(std::string("\xff", 1))}) {
+        auto root = function("like", "abc%tail");
+        root->add_child(escape);
+        ASSERT_TRUE(normalize(root).ok());
+        EXPECT_TRUE(range().is_whole_value_range());
+    }
+    auto nul_escape = function("like", std::string("ab\0%c%", 6));
+    nul_escape->add_child(constant(std::string("\0", 1)));
+    ASSERT_TRUE(normalize(nul_escape).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    auto dynamic_escape = function("like", "abc%tail");
+    auto escape = constant("^");
+    escape->_mock_is_constant = false;
+    dynamic_escape->add_child(escape);
+    ASSERT_TRUE(normalize(dynamic_escape).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+}
+
+TEST_F(OlapScanPrefixRangeTest, TableModesAndAggregateFastpaths) {
+    for (auto mode : {TKeysType::DUP_KEYS, TKeysType::AGG_KEYS, TKeysType::UNIQUE_KEYS}) {
+        reset();
+        _parent->_olap_scan_node.__set_keyType(mode);
+        _parent->_olap_scan_node.__set_enable_unique_key_merge_on_write(false);
+        ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+        expect_bounds("abc", "abd");
+    }
+    reset();
+    _parent->_olap_scan_node.__set_enable_unique_key_merge_on_write(true);
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    _parent->_olap_scan_node.__set_keyType(TKeysType::DUP_KEYS);
+    for (auto agg : {TPushAggOp::COUNT_ON_INDEX, TPushAggOp::MINMAX}) {
+        _parent->_push_down_agg_type = agg;
+        ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+        EXPECT_TRUE(range().is_whole_value_range());
+    }
+}
+
+TEST_F(OlapScanPrefixRangeTest, CompoundKeysRequireFixedLeftPrefix) {
+    _parent->_olap_scan_node.__set_key_column_name({"k0", "k"});
+    _parent->_olap_scan_node.__set_key_column_type({TPrimitiveType::INT, TPrimitiveType::VARCHAR});
+    auto* left_slot = _parent->_output_tuple_desc->slots()[0];
+    auto& left = std::get<ColumnValueRange<TYPE_INT>>(
+            _local->_slot_id_to_value_range.at(left_slot->id()));
+    ASSERT_TRUE(left.add_fixed_value(7).ok());
+    ASSERT_TRUE(left.add_fixed_value(9).ok());
+    ASSERT_TRUE(normalize(function("like", "abc%tail")).ok());
+    ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+    std::vector<std::unique_ptr<OlapScanRange>> keys;
+    ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+    ASSERT_EQ(keys.size(), 2);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(keys[i]->begin_scan_range.size(), 2);
+        EXPECT_EQ(keys[i]->begin_scan_range.get_field(0), Field::create_field<TYPE_INT>(i ? 9 : 7));
+        EXPECT_EQ(keys[i]->begin_scan_range.get_field(1).as_string_view(), "abc");
+        EXPECT_EQ(keys[i]->end_scan_range.get_field(1).as_string_view(), "abd");
+        EXPECT_FALSE(keys[i]->end_include);
+    }
+    reset();
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+    keys.clear();
+    ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+    ASSERT_EQ(keys.size(), 1);
+    EXPECT_EQ(keys[0]->begin_scan_range.size(), 1);
+    EXPECT_EQ(keys[0]->end_scan_range.size(), 1);
+}
+
+TEST_F(OlapScanPrefixRangeTest, CompoundLeftRangeAndKeyBudgetDoNotConsumeLaterRange) {
+    _parent->_olap_scan_node.__set_key_column_name({"k0", "k"});
+    _parent->_olap_scan_node.__set_key_column_type({TPrimitiveType::INT, TPrimitiveType::VARCHAR});
+    auto* left_slot = _parent->_output_tuple_desc->slots()[0];
+    _parent->_max_scan_key_num = 1;
+    for (bool budget_fallback : {false, true}) {
+        reset();
+        auto& left = std::get<ColumnValueRange<TYPE_INT>>(
+                _local->_slot_id_to_value_range.at(left_slot->id()));
+        if (budget_fallback) {
+            _parent->_max_scan_key_num = 1;
+            ASSERT_TRUE(left.add_fixed_value(7).ok());
+            ASSERT_TRUE(left.add_fixed_value(9).ok());
+        } else {
+            ASSERT_TRUE(left.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, 7).ok());
+            ASSERT_TRUE(left.add_range(SQLFilterOp::FILTER_LESS, 10).ok());
+        }
+        ASSERT_TRUE(normalize(function("like", "abc%tail")).ok());
+        ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+        std::vector<std::unique_ptr<OlapScanRange>> keys;
+        ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+        ASSERT_EQ(keys.size(), 1);
+        EXPECT_EQ(keys[0]->begin_scan_range.size(), 1);
+        EXPECT_EQ(keys[0]->end_scan_range.size(), 1);
+        EXPECT_EQ(_local->_slot_id_to_value_range.count(_slot->id()), 1);
+        expect_bounds("abc", "abd");
+    }
+    reset();
+    _parent->_colname_to_slot_id.erase("k0");
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+    EXPECT_EQ(_local->_scan_keys.size(), 0);
+}
+
+TEST_F(OlapScanPrefixRangeTest, NarrowIntegerLeftRangeCanBecomeExactPointPrefixes) {
+    _parent->_olap_scan_node.__set_key_column_name({"k0", "k"});
+    _parent->_olap_scan_node.__set_key_column_type({TPrimitiveType::INT, TPrimitiveType::VARCHAR});
+    auto* left_slot = _parent->_output_tuple_desc->slots()[0];
+    auto& left = std::get<ColumnValueRange<TYPE_INT>>(
+            _local->_slot_id_to_value_range.at(left_slot->id()));
+    ASSERT_TRUE(left.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, 7).ok());
+    ASSERT_TRUE(left.add_range(SQLFilterOp::FILTER_LESS, 10).ok());
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+    std::vector<std::unique_ptr<OlapScanRange>> keys;
+    ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+    ASSERT_EQ(keys.size(), 3);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        ASSERT_EQ(keys[i]->begin_scan_range.size(), 2);
+        EXPECT_EQ(keys[i]->begin_scan_range.get_field(0),
+                  Field::create_field<TYPE_INT>(static_cast<int32_t>(7 + i)));
+        EXPECT_EQ(keys[i]->end_scan_range.get_field(0),
+                  Field::create_field<TYPE_INT>(static_cast<int32_t>(7 + i)));
+        EXPECT_EQ(keys[i]->begin_scan_range.get_field(1).as_string_view(), "abc");
+        EXPECT_EQ(keys[i]->end_scan_range.get_field(1).as_string_view(), "abd");
+        EXPECT_FALSE(keys[i]->end_include);
+    }
+}
 
 } // namespace doris

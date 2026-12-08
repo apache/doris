@@ -168,6 +168,49 @@ void check_constant_pattern_batch(const std::vector<std::string>& values,
     }
 }
 
+TEST(FunctionLikeTest, LiteralPrefixForScanRange) {
+    const std::vector<std::pair<std::string, std::optional<std::string>>> cases {
+            {"abc%", "abc"},
+            {"abc%tail", "abc"},
+            {"abc_tail", "abc"},
+            {"abc%%tail", "abc"},
+            {R"(ab\%c%)", "ab%c"},
+            {R"(ab\_c%)", "ab_c"},
+            {R"(ab\\c%)", R"(ab\c)"},
+            {R"(\%%)", "%"},
+            {R"(\_%)", "_"},
+            {R"(\\%)", R"(\)"},
+            {"中文%尾", "中文"},
+            {"%abc", std::nullopt},
+            {"_abc", std::nullopt},
+            {"%", std::nullopt},
+            {"", std::nullopt},
+            {"abc", std::nullopt},
+            {R"(ab\q%)", std::nullopt},
+            {R"(abc\)", std::nullopt},
+            {std::string("ab\0%", 4), std::nullopt},
+            {std::string("abc%\0tail", 9), std::nullopt}};
+    for (const auto& [pattern, expected] : cases) {
+        EXPECT_EQ(extract_like_literal_prefix(pattern), expected) << pattern;
+    }
+    std::string custom = "ab^_c%";
+    EXPECT_EQ(extract_like_literal_prefix(replace_pattern_by_escape(StringRef(custom), '^')),
+              std::make_optional<std::string>("ab_c"));
+    // The necessary prefix is not sufficient: the suffix still decides the final match.
+    for (auto mode :
+         {PatternMode::NON_CONST, PatternMode::CONST_AT_EXECUTE, PatternMode::CONST_AT_OPEN}) {
+        uint8_t matched = 0;
+        ASSERT_TRUE(execute_single_pattern<FunctionLike>(TQueryOptions {}, "abc-other", "abc%tail",
+                                                         mode, &matched)
+                            .ok());
+        EXPECT_EQ(matched, 0);
+        ASSERT_TRUE(execute_single_pattern<FunctionLike>(TQueryOptions {}, "abcXtail", "abc_tail",
+                                                         mode, &matched)
+                            .ok());
+        EXPECT_EQ(matched, 1);
+    }
+}
+
 TEST(FunctionLikeTest, like) {
     std::string func_name = "like";
 

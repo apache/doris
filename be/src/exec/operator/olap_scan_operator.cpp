@@ -25,18 +25,22 @@
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <variant>
 
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
 #include "cloud/cloud_tablet_hotspot.h"
 #include "cloud/config.h"
+#include "core/data_type/primitive_type.h"
+#include "core/type_limit.h"
 #include "exec/operator/scan_operator.h"
 #include "exec/runtime_filter/runtime_filter_consumer_helper.h"
 #include "exec/scan/olap_scanner.h"
 #include "exec/scan/parallel_scanner_builder.h"
 #include "exec/scan/scan_key_bucket_pruner.h"
 #include "exprs/function/in.h"
+#include "exprs/function/like.h"
 #include "exprs/hybrid_set.h"
 #include "exprs/score_runtime.h"
 #include "exprs/vectorized_fn_call.h"
@@ -54,6 +58,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/utils.h"
+#include "util/string_util.h"
 #include "util/to_string.h"
 
 namespace doris {
@@ -566,6 +571,97 @@ bool OlapScanLocalState::can_push_down_column_predicate(const SlotDescriptor* sl
     // condition additionally handles the current scan range's changelog merge mode.
     return Base::can_push_down_column_predicate(slot) &&
            (!_is_changelog_merge_scan() || _is_key_column(slot->col_name()));
+}
+
+Status OlapScanLocalState::_normalize_string_prefix_range(VExprContext* context,
+                                                          const VExprSPtr& root,
+                                                          const SlotDescriptor* slot,
+                                                          ColumnValueRangeType& range) {
+    const auto& name = root->fn().name.function_name;
+    const auto& children = root->children();
+    const bool is_like = name == "like";
+    if ((!is_like && name != "starts_with") ||
+        (is_like ? children.size() != 2 && children.size() != 3 : children.size() != 2)) {
+        return Status::OK();
+    }
+    auto& p = _parent->cast<OlapScanOperatorX>();
+    const auto& scan_node = p._olap_scan_node;
+    // MOW uses primary-key seeks (and may have cluster keys); aggregate fastpaths can skip
+    // residual expression evaluation. Leave both on their existing normalization paths.
+    if (p._push_down_agg_type != TPushAggOp::NONE ||
+        (scan_node.keyType == TKeysType::UNIQUE_KEYS &&
+         scan_node.__isset.enable_unique_key_merge_on_write &&
+         scan_node.enable_unique_key_merge_on_write)) {
+        return Status::OK();
+    }
+    if (children[0]->node_type() != TExprNodeType::SLOT_REF ||
+        slot->get_virtual_column_expr() != nullptr ||
+        slot->type()->get_primitive_type() != TYPE_VARCHAR ||
+        children[0]->data_type()->get_primitive_type() != TYPE_VARCHAR) {
+        return Status::OK();
+    }
+    // _is_key_column also accepts DUP value columns for predicate removal. Only actual physical
+    // VARCHAR sort keys have the byte ordering required here; CHAR seeks pad with zeroes.
+    // The OLAP planner pairs key names and types, as required by scan-key construction.
+    DORIS_CHECK(scan_node.key_column_type.size() == scan_node.key_column_name.size());
+    const auto key = std::find(scan_node.key_column_name.begin(), scan_node.key_column_name.end(),
+                               slot->col_name());
+    if (key == scan_node.key_column_name.end() ||
+        scan_node.key_column_type[key - scan_node.key_column_name.begin()] !=
+                TPrimitiveType::VARCHAR) {
+        return Status::OK();
+    }
+    if (!children[1]->is_constant() ||
+        !is_string_type(children[1]->data_type()->get_primitive_type())) {
+        return Status::OK();
+    }
+    std::shared_ptr<ConstantExprResult> constant;
+    RETURN_IF_ERROR(children[1]->get_const_col(context, &constant));
+    if (constant->column().is_null_at(0)) {
+        return Status::OK();
+    }
+    const auto value = constant->column().get_data_at(0);
+    if (value.empty()) {
+        return Status::OK();
+    }
+    std::string prefix = value.to_string();
+    if (is_like) {
+        // Keep NUL-containing patterns on the existing LIKE execution path even with ESCAPE.
+        if (prefix.find('\0') != std::string::npos) {
+            return Status::OK();
+        }
+        if (children.size() == 3) {
+            if (!children[2]->is_constant() ||
+                !is_string_type(children[2]->data_type()->get_primitive_type())) {
+                return Status::OK();
+            }
+            std::shared_ptr<ConstantExprResult> escape;
+            RETURN_IF_ERROR(children[2]->get_const_col(context, &escape));
+            if (escape->column().is_null_at(0)) {
+                return Status::OK();
+            }
+            const auto escape_value = escape->column().get_data_at(0);
+            if (escape_value.size != 1 || static_cast<unsigned char>(escape_value.data[0]) > 0x7f) {
+                return Status::OK();
+            }
+            prefix = replace_pattern_by_escape(value, escape_value.data[0]);
+        }
+        auto literal_prefix = extract_like_literal_prefix(prefix);
+        if (!literal_prefix) {
+            return Status::OK();
+        }
+        prefix = std::move(*literal_prefix);
+    }
+    auto upper = next_lexicographic_prefix(prefix);
+    // ColumnValueRange's string maximum is the single byte 0xff, not mathematical infinity.
+    // For example, 0xff 0x61 -> 0xff 0x62 cannot be represented; do not even add its lower bound.
+    // An upper bound equal to 0xff is safe because it is exclusive (e.g. prefix 0xfe).
+    if (!upper || *upper > type_limit<std::string>::max()) {
+        return Status::OK();
+    }
+    auto& string_range = std::get<ColumnValueRange<TYPE_VARCHAR>>(range);
+    RETURN_IF_ERROR(string_range.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, std::move(prefix)));
+    return string_range.add_range(SQLFilterOp::FILTER_LESS, std::move(*upper));
 }
 
 Status OlapScanLocalState::_should_push_down_function_filter(VectorizedFnCall* fn_call,

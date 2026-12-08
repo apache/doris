@@ -429,6 +429,9 @@ Status ScanLocalState<Derived>::_normalize_predicate(VExprContext* context, cons
         slotref = std::dynamic_pointer_cast<VSlotRef>(VExpr::expr_without_cast(child));
     }
     if (_is_predicate_acting_on_slot(expr_root->children(), &slot, &range)) {
+        if (!root->is_rf_wrapper() && root->node_type() == TExprNodeType::FUNCTION_CALL) {
+            RETURN_IF_ERROR(_normalize_string_prefix_range(context, root, slot, *range));
+        }
         Status status = Status::OK();
         std::visit(
                 [&](auto& value_range) {

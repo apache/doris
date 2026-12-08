@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -45,6 +46,11 @@
 
 namespace doris {
 class Block;
+
+// Extract a necessary nonempty literal prefix before the first unescaped wildcard.
+// The pattern uses LIKE's normalized backslash escaping. This does not replace matching:
+// e.g. "abc%tail" yields "abc", but still needs the original LIKE predicate.
+std::optional<std::string> extract_like_literal_prefix(std::string_view normalized_pattern);
 
 // FastPath types for LIKE pattern matching optimization
 // This allows per-row pattern analysis to avoid regex when possible

@@ -44,6 +44,33 @@
 
 namespace doris {
 
+std::optional<std::string> extract_like_literal_prefix(std::string_view normalized_pattern) {
+    // Embedded NUL has different handling in the regex backends; do not infer a range for it.
+    if (normalized_pattern.find('\0') != std::string_view::npos) {
+        return std::nullopt;
+    }
+    std::string prefix;
+    for (size_t i = 0; i < normalized_pattern.size(); ++i) {
+        char c = normalized_pattern[i];
+        if (c == '%' || c == '_') {
+            return prefix.empty() ? std::nullopt : std::make_optional(std::move(prefix));
+        }
+        if (c == '\\') {
+            if (++i == normalized_pattern.size()) {
+                return std::nullopt;
+            }
+            c = normalized_pattern[i];
+            // Only these escape sequences have unambiguous literal bytes across LIKE paths.
+            if (c != '%' && c != '_' && c != '\\') {
+                return std::nullopt;
+            }
+        }
+        prefix.push_back(c);
+    }
+    // Exact patterns already have the LIKE-to-equality rewrite; no wildcard, no prefix range.
+    return std::nullopt;
+}
+
 // A regex to match any regex pattern is equivalent to a substring search.
 static const RE2 SUBSTRING_RE(R"((?:\.\*)*([^\.\^\{\[\(\|\)\]\}\+\*\?\$\\]*)(?:\.\*)*)");
 
