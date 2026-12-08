@@ -321,8 +321,7 @@ bool ResourceManager::is_node_cloud_unique_id_expired_previous(const NodeInfoPB&
         return false;
     }
     return node.has_previous_cloud_unique_id() &&
-           node.previous_cloud_unique_id() == cloud_unique_id &&
-           node.has_cloud_unique_id_mtime() &&
+           node.previous_cloud_unique_id() == cloud_unique_id && node.has_cloud_unique_id_mtime() &&
            now_ms >= node.cloud_unique_id_mtime() + kCloudUniqueIdGracePeriodMs;
 }
 
@@ -2008,9 +2007,9 @@ std::pair<MetaServiceCode, std::string> ResourceManager::rotate_cloud_unique_id(
 
         int64_t effective_mtime_ms = 0;
         bool changed = false;
-        if (auto [code, msg] = apply_node_cloud_unique_id_rotation(
-                    *target.cluster, *target.node, req.new_cloud_unique_id, cur_ms,
-                    &effective_mtime_ms, &changed);
+        if (auto [code, msg] = apply_node_cloud_unique_id_rotation(*target.cluster, *target.node,
+                                                                   req.new_cloud_unique_id, cur_ms,
+                                                                   &effective_mtime_ms, &changed);
             code != MetaServiceCode::OK) {
             return {code, std::move(msg)};
         }

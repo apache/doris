@@ -410,7 +410,8 @@ TEST(RotateCredentialActionTest, HeartbeatPersistRetryAndRotateSerialization) {
     EXPECT_EQ(config::get_cloud_unique_id(), "1:inst1:be-HB");
     std::string persisted_id;
     bool found = false;
-    ASSERT_TRUE(config::read_effective_string_config("cloud_unique_id", &persisted_id, &found).ok());
+    ASSERT_TRUE(
+            config::read_effective_string_config("cloud_unique_id", &persisted_id, &found).ok());
     EXPECT_TRUE(found);
     EXPECT_EQ(persisted_id, "1:inst1:be-HB");
 
@@ -443,7 +444,8 @@ TEST(RotateCredentialActionTest, HeartbeatPersistRetryAndRotateSerialization) {
             config::update_cloud_unique_id_from_heartbeat("1:inst1:be-stale", &stale_updated).ok());
     EXPECT_FALSE(stale_updated);
     EXPECT_EQ(config::get_cloud_unique_id(), "1:inst1:be-B");
-    ASSERT_TRUE(config::read_effective_string_config("cloud_unique_id", &persisted_id, &found).ok());
+    ASSERT_TRUE(
+            config::read_effective_string_config("cloud_unique_id", &persisted_id, &found).ok());
     EXPECT_TRUE(found);
     EXPECT_EQ(persisted_id, "1:inst1:be-B");
 }
@@ -491,8 +493,8 @@ TEST(RotateCredentialActionTest, NonCloudModeRejectsCloudUniqueIdRotationEvenWhe
     Defer stop_server {[&]() { server.stop(); }};
     int port = server.get_real_port();
 
-    auto reply = send_http_request(port, HttpMethod::POST,
-                                   "/api/rotate_cloud_unique_id?token=token-A");
+    auto reply =
+            send_http_request(port, HttpMethod::POST, "/api/rotate_cloud_unique_id?token=token-A");
     ASSERT_EQ(reply.status_code, 400) << reply.body;
     rapidjson::Document d;
     ASSERT_FALSE(d.Parse(reply.body.c_str()).HasParseError());

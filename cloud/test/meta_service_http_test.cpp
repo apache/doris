@@ -4398,8 +4398,8 @@ TEST(MetaServiceHttpTest, RotateCloudUniqueIdReviewRegressionFixes) {
         t2.join();
         sp->clear_call_back("ResourceManager::rotate_cloud_unique_id:before_commit");
 
-        int ok_count = (code1 == MetaServiceCode::OK ? 1 : 0) +
-                       (code2 == MetaServiceCode::OK ? 1 : 0);
+        int ok_count =
+                (code1 == MetaServiceCode::OK ? 1 : 0) + (code2 == MetaServiceCode::OK ? 1 : 0);
         EXPECT_EQ(ok_count, 1) << "code1=" << code1 << " code2=" << code2;
         std::vector<NodeInfo> owners;
         EXPECT_EQ(meta_service->resource_mgr()->get_node("opaque-contested", &owners), "");
