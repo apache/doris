@@ -179,6 +179,8 @@ public:
         return _inner->init_prefetcher(params);
     }
 
+    bool uses_legacy_prefetch() const override { return _inner->uses_legacy_prefetch(); }
+
     void collect_prefetchers(
             std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
             PrefetcherInitMethod init_method) override {

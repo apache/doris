@@ -222,7 +222,8 @@ TEST_F(SegmentIteratorReadAheadTest, LeavesPrefetchMechanismSelectionToColumns) 
     set_column(iterator.get(), 2);
     _tablet_schema->columns()[1]->set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
     iterator->_opts.io_ctx.reader_type = ReaderType::READER_QUERY;
-    iterator->_init_segment_prefetchers();
+    ASSERT_TRUE(iterator->_init_segment_prefetchers());
+    iterator->_build_segment_prefetch_blocks();
     EXPECT_EQ(scalar->prefetcher_init_calls, 1);
     EXPECT_EQ(complex->prefetcher_init_calls, 1);
     EXPECT_EQ(scalar->prefetcher_collect_calls, 1);

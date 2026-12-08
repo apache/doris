@@ -430,6 +430,8 @@ public:
 
     virtual Status init_prefetcher(const SegmentPrefetchParams& params) { return Status::OK(); }
 
+    virtual bool uses_legacy_prefetch() const { return false; }
+
     virtual Status prepare_read_ahead(const ColumnReadAheadHint& hint) { return Status::OK(); }
 
     virtual void collect_prefetchers(
@@ -581,7 +583,7 @@ public:
     Status seek_to_ordinal(ordinal_t ord) override;
 
     // Legacy prefetch advances at the per-page seeks in read_by_rowids.
-    bool supports_sequential_read_for_rowids() const override { return !_enable_prefetch; }
+    bool supports_sequential_read_for_rowids() const override { return !uses_legacy_prefetch(); }
 
     Status seek_to_page_start();
 
@@ -618,6 +620,7 @@ public:
     bool is_all_dict_encoding() const override { return _is_all_dict_encoding; }
 
     Status init_prefetcher(const SegmentPrefetchParams& params) override;
+    bool uses_legacy_prefetch() const override { return _enable_prefetch; }
     void collect_prefetchers(
             std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>>& prefetchers,
             PrefetcherInitMethod init_method) override;

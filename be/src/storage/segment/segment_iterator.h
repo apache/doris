@@ -208,6 +208,7 @@ private:
     void _rebuild_scan_predicate_states();
     void _mark_common_expr_states(const VExprSPtr& expr, bool runtime_generated);
     void _mark_common_expr_column(ColumnId ordinal, bool runtime_generated);
+    void _split_short_circuit_predicates(const std::vector<bool>& vec_pred_columns);
     Status _vec_init_lazy_materialization();
 
     uint32_t segment_id() const { return _segment->id(); }
@@ -340,7 +341,8 @@ private:
 
     void _init_row_bitmap_by_condition_cache();
 
-    void _init_segment_prefetchers();
+    bool _init_segment_prefetchers();
+    void _build_segment_prefetch_blocks();
 
     class BitmapRangeIterator;
     class BackwardBitmapRangeIterator;

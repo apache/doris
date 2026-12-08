@@ -598,6 +598,7 @@ Status SegmentIterator::_lazy_init(Block* block) {
         RETURN_IF_ERROR(_get_row_ranges_by_keys());
     }
     RETURN_IF_ERROR(_get_row_ranges_by_column_conditions());
+    const bool legacy_prefetch_initialized = _init_segment_prefetchers();
     RETURN_IF_ERROR(_vec_init_lazy_materialization());
 
     _prepare_score_column_materialization();
@@ -626,7 +627,9 @@ Status SegmentIterator::_lazy_init(Block* block) {
 
     _lazy_inited = true;
 
-    _init_segment_prefetchers();
+    if (legacy_prefetch_initialized && !_row_bitmap.isEmpty()) {
+        _build_segment_prefetch_blocks();
+    }
 
     // G03: engage the count-emission shortcut. All inputs are final here (the
     // index apply ran, _row_bitmap saw every subtraction/intersection above,
@@ -643,17 +646,17 @@ Status SegmentIterator::_lazy_init(Block* block) {
     return Status::OK();
 }
 
-void SegmentIterator::_init_segment_prefetchers() {
+bool SegmentIterator::_init_segment_prefetchers() {
     SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_segment_prefetchers_timer_ns);
     if (!config::is_cloud_mode()) {
-        return;
+        return false;
     }
     static std::vector<ReaderType> supported_reader_types {
             ReaderType::READER_QUERY, ReaderType::READER_BASE_COMPACTION,
             ReaderType::READER_CUMULATIVE_COMPACTION, ReaderType::READER_FULL_COMPACTION};
     if (std::ranges::none_of(supported_reader_types,
                              [&](ReaderType t) { return _opts.io_ctx.reader_type == t; })) {
-        return;
+        return false;
     }
     // Initialize segment prefetcher for predicate and non-predicate columns
     bool is_query = (_opts.io_ctx.reader_type == ReaderType::READER_QUERY);
@@ -663,11 +666,9 @@ void SegmentIterator::_init_segment_prefetchers() {
             "[verbose] SegmentIterator _init_segment_prefetchers, is_query={}, "
             "enable_prefetch={}, "
             "_row_bitmap.isEmpty()={}, row_bitmap.cardinality()={}, tablet={}, rowset={}, "
-            "segment={}, predicate_ordinals={}, common_expr_ordinals={}, output_ordinals={}",
+            "segment={}",
             is_query, enable_prefetch, _row_bitmap.isEmpty(), _row_bitmap.cardinality(),
-            _opts.tablet_id, _opts.rowset_id.to_string(), segment_id(),
-            fmt::join(_predicate_ordinals, ","), fmt::join(_common_expr_ordinals, ","),
-            fmt::join(_output_ordinals, ","));
+            _opts.tablet_id, _opts.rowset_id.to_string(), segment_id());
     if (enable_prefetch && !_row_bitmap.isEmpty()) {
         int window_size =
                 1 + (is_query ? config::query_segment_file_cache_prefetch_block_size
@@ -703,31 +704,37 @@ void SegmentIterator::_init_segment_prefetchers() {
                 }
             }
 
-            // for compaction, it's guaranteed that all rows are read, so we can prefetch all data blocks
-            PrefetcherInitMethod init_method = (is_query && _row_bitmap.cardinality() < num_rows())
-                                                       ? PrefetcherInitMethod::FROM_ROWIDS
-                                                       : PrefetcherInitMethod::ALL_DATA_BLOCKS;
-            std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>> prefetchers;
-            for (size_t idx = 0; idx < _column_iterators.size(); ++idx) {
-                auto cid = cast_set<ColumnId>(idx);
-                auto* column_iter = _column_iterators[cid].get();
-                if (column_iter != nullptr) {
-                    ScopedColumnIteratorReadPhase scoped_read_phase {
-                            column_iter, _has_lazy_pruned_children(cid)
-                                                 ? ColumnIterator::ReadPhase::PREDICATE
-                                                 : ColumnIterator::ReadPhase::NORMAL};
-                    column_iter->collect_prefetchers(prefetchers, init_method);
-                }
+            return true;
+        }
+    }
+    return false;
+}
+
+void SegmentIterator::_build_segment_prefetch_blocks() {
+    SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_segment_prefetchers_timer_ns);
+    // Compaction reads all data blocks. Queries can plan from the final candidate bitmap.
+    const bool use_rowids = _opts.io_ctx.reader_type == ReaderType::READER_QUERY &&
+                            _row_bitmap_cardinality < num_rows();
+    const auto init_method =
+            use_rowids ? PrefetcherInitMethod::FROM_ROWIDS : PrefetcherInitMethod::ALL_DATA_BLOCKS;
+    std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>> prefetchers;
+    for (size_t idx = 0; idx < _column_iterators.size(); ++idx) {
+        auto* column_iter = _column_iterators[idx].get();
+        if (column_iter != nullptr) {
+            ScopedColumnIteratorReadPhase scoped_read_phase {
+                    column_iter, _has_lazy_pruned_children(cast_set<ColumnId>(idx))
+                                         ? ColumnIterator::ReadPhase::PREDICATE
+                                         : ColumnIterator::ReadPhase::NORMAL};
+            column_iter->collect_prefetchers(prefetchers, init_method);
+        }
+    }
+    for (auto& [method, prefetcher_vec] : prefetchers) {
+        if (method == PrefetcherInitMethod::ALL_DATA_BLOCKS) {
+            for (auto* prefetcher : prefetcher_vec) {
+                prefetcher->build_all_data_blocks();
             }
-            for (auto& [method, prefetcher_vec] : prefetchers) {
-                if (method == PrefetcherInitMethod::ALL_DATA_BLOCKS) {
-                    for (auto* prefetcher : prefetcher_vec) {
-                        prefetcher->build_all_data_blocks();
-                    }
-                } else if (method == PrefetcherInitMethod::FROM_ROWIDS && !prefetcher_vec.empty()) {
-                    SegmentPrefetcher::build_blocks_by_rowids(_row_bitmap, prefetcher_vec);
-                }
-            }
+        } else if (!prefetcher_vec.empty()) {
+            SegmentPrefetcher::build_blocks_by_rowids(_row_bitmap, prefetcher_vec);
         }
     }
 }
@@ -2460,7 +2467,41 @@ Status SegmentIterator::_seek_and_peek(rowid_t rowid) {
  *
  */
 
-// todo(wb) need a UT here
+void SegmentIterator::_split_short_circuit_predicates(const std::vector<bool>& vec_pred_columns) {
+    // Preserve the short-circuit order by deferring only a suffix. For example, an IS NOT
+    // NULL preceding a LIKE on a DELETE column must reduce the selector before LIKE runs.
+    size_t first_read_count = 0;
+    std::vector<size_t> last_predicate_end(_schema->num_read_columns());
+    for (size_t i = 0; i < _short_cir_eval_predicate.size(); ++i) {
+        const auto& predicate = _short_cir_eval_predicate[i];
+        auto cid = predicate->column_id();
+        last_predicate_end[cid] = i + 1;
+        // Keep the first-read seek cadence for legacy-prefetched scalar predicates.
+        // An empty segment has no column iterators.
+        const auto& column_iter = _column_iterators[cid];
+        if (vec_pred_columns[cid] || _column_states[cid].has_delete_pred ||
+            predicate->is_runtime_filter() ||
+            (column_iter && column_iter->uses_legacy_prefetch())) {
+            first_read_count = i + 1;
+        }
+    }
+
+    // A column must use the same row coordinates for all its predicates. Extending through
+    // a column's last predicate can bring more columns into the prefix, so scan its full
+    // growing length. In [a, DELETE b, c, a, c, d], only d can be deferred.
+    for (size_t i = 0; i < first_read_count; ++i) {
+        auto cid = _short_cir_eval_predicate[i]->column_id();
+        first_read_count = std::max(first_read_count, last_predicate_end[cid]);
+    }
+
+    auto deferred = _short_cir_eval_predicate.begin() + first_read_count;
+    _dense_short_circuit_predicates.reserve(_short_cir_eval_predicate.size() - first_read_count);
+    for (auto it = deferred; it != _short_cir_eval_predicate.end(); ++it) {
+        _dense_short_circuit_predicates.push_back(std::move(*it));
+    }
+    _short_cir_eval_predicate.erase(deferred, _short_cir_eval_predicate.end());
+}
+
 Status SegmentIterator::_vec_init_lazy_materialization() {
     // Inverted-index evaluation may have removed fully evaluated predicates
     // from _col_predicates. Rebuild only the scan-predicate state; delete
@@ -2484,35 +2525,7 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
     }
 
     if (has_vec_pred && !_short_cir_eval_predicate.empty()) {
-        // Preserve the short-circuit order by deferring only a suffix. For example, an IS NOT
-        // NULL preceding a LIKE on a DELETE column must reduce the selector before LIKE runs.
-        size_t first_read_count = 0;
-        std::vector<size_t> last_predicate_end(_schema->num_read_columns());
-        for (size_t i = 0; i < _short_cir_eval_predicate.size(); ++i) {
-            const auto& predicate = _short_cir_eval_predicate[i];
-            auto cid = predicate->column_id();
-            last_predicate_end[cid] = i + 1;
-            if (vec_pred_columns[cid] || _column_states[cid].has_delete_pred ||
-                predicate->is_runtime_filter()) {
-                first_read_count = i + 1;
-            }
-        }
-
-        // A column must use the same row coordinates for all its predicates. Extending through
-        // a column's last predicate can bring more columns into the prefix, so scan its full
-        // growing length. In [a, DELETE b, c, a, c, d], only d can be deferred.
-        for (size_t i = 0; i < first_read_count; ++i) {
-            auto cid = _short_cir_eval_predicate[i]->column_id();
-            first_read_count = std::max(first_read_count, last_predicate_end[cid]);
-        }
-
-        auto deferred = _short_cir_eval_predicate.begin() + first_read_count;
-        _dense_short_circuit_predicates.reserve(_short_cir_eval_predicate.size() -
-                                                first_read_count);
-        for (auto it = deferred; it != _short_cir_eval_predicate.end(); ++it) {
-            _dense_short_circuit_predicates.push_back(std::move(*it));
-        }
-        _short_cir_eval_predicate.erase(deferred, _short_cir_eval_predicate.end());
+        _split_short_circuit_predicates(vec_pred_columns);
     }
 
     std::vector<bool> short_pred_columns(_schema->num_read_columns(), false);

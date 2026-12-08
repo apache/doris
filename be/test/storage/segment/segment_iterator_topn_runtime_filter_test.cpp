@@ -85,18 +85,25 @@ struct ScanResult {
 
 class SegmentIteratorTopNRuntimeFilterTest : public testing::Test {
 protected:
-    void SetUp() override {
+    void SetUp() override { set_up_segment(false); }
+
+    void set_up_segment(bool with_nullable_value) {
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->delete_directory(kTestDir).ok());
         ASSERT_TRUE(fs->create_directory(kTestDir).ok());
         _tablet_schema = std::make_shared<TabletSchema>();
         _tablet_schema->append_column(*create_int_key(0, false));
+        if (with_nullable_value) {
+            _tablet_schema->append_column(*create_int_value(
+                    1, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, true));
+        }
         _tablet_schema->set_storage_page_size(4096);
-        _schema = std::make_shared<ReadSchema>(_tablet_schema->columns());
+        _schema = std::make_shared<ReadSchema>(
+                std::vector<TabletColumnPtr> {_tablet_schema->columns()[0]});
         _slot._id = 0;
         _slot._col_name = _tablet_schema->column(0).name();
         _slot._type = std::make_shared<DataTypeInt32>();
-        ASSERT_NO_FATAL_FAILURE(write_segment());
+        ASSERT_NO_FATAL_FAILURE(write_segment(with_nullable_value));
     }
 
     void TearDown() override {
@@ -105,7 +112,7 @@ protected:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
-    void write_segment() {
+    void write_segment(bool with_nullable_value) {
         const auto path = std::string(kTestDir) + "/segment_7.dat";
         auto fs = io::global_local_filesystem();
         io::FileWriterPtr file;
@@ -116,9 +123,14 @@ protected:
                                          nullptr);
         ASSERT_TRUE(writer.init().ok());
         RowCursor row;
-        ASSERT_TRUE(row.init_scan_key(_tablet_schema, {Field::create_field<TYPE_INT>(0)}).ok());
+        std::vector<Field> fields(_tablet_schema->num_columns());
+        fields[0] = Field::create_field<TYPE_INT>(0);
+        ASSERT_TRUE(row.init_scan_key(_tablet_schema, std::move(fields)).ok());
         for (int rid = 0; rid < kRows; ++rid) {
             row.mutable_field(0) = Field::create_field<TYPE_INT>(rid);
+            if (with_nullable_value && rid > 0) {
+                row.mutable_field(1) = Field::create_field<TYPE_INT>(rid);
+            }
             ASSERT_TRUE(writer.append_row(row).ok());
         }
         uint64_t index_size = 0;
@@ -362,7 +374,10 @@ protected:
     static constexpr size_t kCacheBlockSize = 4096;
     static constexpr int kPrefetchWindow = 3;
 
-    void check_limit_scan(io::BlockFileCache& cache, const io::UInt128Wrapper& cache_key) {
+    void SetUp() override { set_up_segment(true); }
+
+    void check_limit_scan(io::BlockFileCache& cache, const io::UInt128Wrapper& cache_key,
+                          bool filtered) {
         StorageReadOptions options(_stats);
         options.runtime_state = &_state;
         options.io_ctx.reader_type = ReaderType::READER_QUERY;
@@ -370,9 +385,9 @@ protected:
         options.use_page_cache = false;
         ASSERT_TRUE(_segment->_create_column_meta_once(&_stats, &options.io_ctx).ok());
         std::shared_ptr<ColumnReader> column;
-        ASSERT_TRUE(
-                _segment->get_column_reader_for_pruning(_tablet_schema->column(0), options, &column)
-                        .ok());
+        ASSERT_TRUE(_segment->get_column_reader_for_pruning(
+                                    _tablet_schema->column(filtered ? 1 : 0), options, &column)
+                            .ok());
 
         // End the first batch one row into the second cache block. The three-block initial
         // window is allowed, but there is no later batch that could use the fourth block.
@@ -383,12 +398,22 @@ protected:
         ASSERT_GT(data_blocks.size(), kPrefetchWindow);
         const size_t extra_offset = data_blocks[kPrefetchWindow].block_id * kCacheBlockSize;
         ASSERT_FALSE(cache.get_blocks_by_key(cache_key).contains(extra_offset));
-        options.read_limit = data_blocks[1].first_rowid + 1;
-        options.block_row_max = cast_set<uint32_t>(options.read_limit + 1);
+        const size_t rows_through_second_block = data_blocks[1].first_rowid + 1;
+        options.read_limit = rows_through_second_block;
+        options.block_row_max = cast_set<uint32_t>(rows_through_second_block + 1);
         options.preferred_block_size_bytes = 0;
+        if (filtered) {
+            _schema = std::make_shared<ReadSchema>(_tablet_schema->columns());
+            options.column_predicates = {
+                    ComparisonPredicateBase<TYPE_INT, PredicateType::GT>::create_shared(
+                            0, "c0", Field::create_field<TYPE_INT>(0)),
+                    NullPredicate::create_shared(1, "c1", false, TYPE_INT)};
+            --options.read_limit;
+            --options.block_row_max;
+        }
 
         ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
-        ASSERT_NO_FATAL_FAILURE(check_limited_rows(options.read_limit));
+        ASSERT_NO_FATAL_FAILURE(check_limited_rows(options.read_limit, filtered));
 
         ExecEnv::GetInstance()->segment_prefetch_thread_pool()->wait();
         const auto cached = cache.get_blocks_by_key(cache_key);
@@ -398,21 +423,31 @@ protected:
         EXPECT_FALSE(cached.contains(extra_offset)) << "unused block offset " << extra_offset;
     }
 
-    void check_limited_rows(size_t read_limit) {
+    void check_limited_rows(size_t read_limit, bool filtered) {
         _block = _schema->create_read_block();
         std::vector<int32_t> ids;
         ASSERT_TRUE(read(&ids).ok());
         std::vector<int32_t> expected(read_limit);
-        std::iota(expected.begin(), expected.end(), 0);
+        std::iota(expected.begin(), expected.end(), filtered ? 1 : 0);
         EXPECT_EQ(ids, expected);
+        if (filtered) {
+            const auto& column =
+                    assert_cast<const ColumnNullable&>(*_block.get_by_position(1).column);
+            const auto& values = assert_cast<const ColumnInt32&>(column.get_nested_column());
+            EXPECT_FALSE(column.has_null());
+            EXPECT_TRUE(std::ranges::equal(values.get_data(), expected));
+            EXPECT_EQ(_stats.rows_vec_cond_filtered, 1);
+        }
         const auto& scan = assert_cast<const SegmentIterator&>(*_reader);
         EXPECT_FALSE(scan._column_iterators[0]->supports_sequential_read_for_rowids());
         EXPECT_TRUE(read(&ids).is<ErrorCode::END_OF_FILE>());
-        EXPECT_EQ(_stats.raw_rows_read, read_limit);
+        EXPECT_EQ(_stats.raw_rows_read, read_limit + filtered);
     }
+
+    void run_limit_scan(bool filtered);
 };
 
-TEST_F(SegmentIteratorLegacyPrefetchTest, LimitKeepsInitialPrefetchWindow) {
+void SegmentIteratorLegacyPrefetchTest::run_limit_scan(bool filtered) {
     auto* env = ExecEnv::GetInstance();
     io::FileCacheFactory factory;
     std::unique_ptr<ThreadPool> pool;
@@ -457,7 +492,15 @@ TEST_F(SegmentIteratorLegacyPrefetchTest, LimitKeepsInitialPrefetchWindow) {
             std::make_shared<io::CachedRemoteFileReader>(_segment->file_reader(), reader_options);
     const auto cache_key =
             io::BlockFileCache::hash(_segment->file_reader()->path().filename().native());
-    ASSERT_NO_FATAL_FAILURE(check_limit_scan(*factory.get_by_path(cache_key), cache_key));
+    ASSERT_NO_FATAL_FAILURE(check_limit_scan(*factory.get_by_path(cache_key), cache_key, filtered));
+}
+
+TEST_F(SegmentIteratorLegacyPrefetchTest, LimitKeepsInitialPrefetchWindow) {
+    ASSERT_NO_FATAL_FAILURE(run_limit_scan(false));
+}
+
+TEST_F(SegmentIteratorLegacyPrefetchTest, FilteredLimitKeepsInitialPrefetchWindow) {
+    ASSERT_NO_FATAL_FAILURE(run_limit_scan(true));
 }
 
 class SegmentIteratorDenseSelectorIntegrationTest : public testing::Test {
