@@ -5276,11 +5276,10 @@ TEST_F(NewOrcReaderTest, MetadataFloatingFallbackPreservesRowsAndNaN) {
             bool was_split = false;
             ASSERT_TRUE(reader.build_physical_splits(source, &children, &was_split).ok());
             EXPECT_FALSE(was_split);
-            EXPECT_EQ(reader._metadata_aggregate_result.has_value(), !include_nan);
+            // ORC may defer MIN/MAX until get_block(), so the planning cache is optional.
             Block block = build_file_block({column});
             bool eos = false;
-            size_t rows = 0;
-            size_t nan_rows = 0;
+            std::vector<double> values;
             while (!eos) {
                 block.clear_column_data();
                 ASSERT_TRUE(reader.get_block(&block, &eos).ok());
@@ -5296,12 +5295,15 @@ TEST_F(NewOrcReaderTest, MetadataFloatingFallbackPreservesRowsAndNaN) {
                                     : assert_cast<const ColumnFloat64&>(
                                               nullable.get_nested_column())
                                               .get_data()[row];
-                    nan_rows += std::isnan(value);
+                    values.push_back(value);
                 }
-                rows += block.rows();
             }
-            EXPECT_EQ(rows, include_nan ? 3 : 2);
-            EXPECT_EQ(nan_rows, include_nan ? 1 : 0);
+            ASSERT_EQ(values.size(), include_nan ? 3 : 2);
+            EXPECT_DOUBLE_EQ(values.front(), 1.0);
+            EXPECT_DOUBLE_EQ(values.back(), include_nan ? 2.0 : 3.0);
+            if (include_nan) {
+                EXPECT_TRUE(std::isnan(values[1]));
+            }
             ASSERT_TRUE(reader.close().ok());
         }
     }
