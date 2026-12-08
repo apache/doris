@@ -28,7 +28,7 @@ from urllib.parse import urlencode, urlsplit
 
 from review_github_api import decode_json, run_gh
 
-FC = "https://doris-c-trigger-mtjzjrppvu.cn-hongkong.fcapp.run/reviews"
+FC = "https://doris-cigger-hk-rcyzovlhbu.cn-hongkong.fcapp.run/reviews"
 AUDIENCE = "urn:apache:doris:ci:review"
 
 
