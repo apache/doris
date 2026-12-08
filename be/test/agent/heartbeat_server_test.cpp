@@ -71,8 +71,8 @@ TEST(HeartbeatServerTest, DoesNotExposeTokens) {
     server.heartbeat(result, master);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
     EXPECT_EQ("heartbeat_auth_secret_c", cluster.get_auth_token());
-    EXPECT_TRUE(cluster.auth_token_manager.check_auth_token("heartbeat_auth_secret_b"));
-    EXPECT_FALSE(cluster.auth_token_manager.check_auth_token("heartbeat_auth_secret_a"));
+    EXPECT_TRUE(cluster.check_auth_token("heartbeat_auth_secret_b"));
+    EXPECT_FALSE(cluster.check_auth_token("heartbeat_auth_secret_a"));
 
     master.__set_token("heartbeat_mismatched_secret");
     server.heartbeat(result, master);
@@ -134,8 +134,8 @@ TEST(HeartbeatServerTest, RejectsStaleEpochAfterMasterSelection) {
     EXPECT_EQ(TStatusCode::INVALID_ARGUMENT, result.status.status_code);
     EXPECT_EQ(8030, cluster.master_fe_http_port);
     EXPECT_EQ("token-a", cluster.get_auth_token());
-    EXPECT_TRUE(cluster.auth_token_manager.check_auth_token("token-b")); // Retained as last.
-    EXPECT_FALSE(cluster.auth_token_manager.get_token("T2").has_value());
+    EXPECT_TRUE(cluster.check_auth_token("token-b")); // Retained as last.
+    EXPECT_FALSE(cluster.get_token("T2").has_value());
 
     // A different address still requires a strictly higher epoch.
     address.__set_hostname("master-b");
@@ -159,8 +159,8 @@ TEST(HeartbeatServerTest, RejectsStaleEpochAfterMasterSelection) {
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
     EXPECT_EQ("master-c", cluster.master_fe_addr.hostname);
     EXPECT_EQ("token-c", cluster.get_auth_token());
-    EXPECT_TRUE(cluster.auth_token_manager.check_auth_token("token-a"));
-    EXPECT_EQ("token-a", cluster.auth_token_manager.get_token("T1").value());
+    EXPECT_TRUE(cluster.check_auth_token("token-a"));
+    EXPECT_EQ("token-a", cluster.get_token("T1").value());
 }
 
 TEST(HeartbeatServerTest, TokenSnapshotUsesExistingClusterTokenChecks) {

@@ -276,7 +276,7 @@ BE 不保存“是否已进入快照模式”的标志，也不重复检查 FE �
 
 心跳中的旧 epoch 检查位于 Master 地址切换、同地址重启的判断之后，且在 HTTP 端口、心跳标志和 token 等后续状态更新之前。保留此前集群信息、backend IP 的处理顺序，不承诺被拒绝的心跳对这些前置步骤没有副作用。
 
-Master epoch 仅由外层 `HeartbeatServer` 保存和检查。`InternalTokenManager` 不保存、不读取 epoch，只按收到的 token 字段更新本地状态。
+Master epoch 仅由外层 `HeartbeatServer` 保存和检查。`ClusterInfo` 的 token 操作不保存、不读取 epoch，只按收到的 token 字段更新本地状态。
 
 同 epoch 下，BE 不比较快照版本，按取得更新锁后的处理顺序安装有效快照。正常成功路径中，FE 等本轮心跳任务结束后才启动下一轮；超时重连后，旧请求可能仍在 BE 端等待处理。若旧请求晚于新请求执行，active 可以回退，已淘汰的 token 也可以暂时重新出现。后续携带 Master 当前字段的心跳修正 current 和列表；不合并新旧列表，但 last 按 current 的变化独立保留。
 
@@ -743,17 +743,17 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 | `Env` 的切主和 Image 路径 | 先恢复再服务，checkpoint 状态一致性 |
 | `MasterInfo` Image JSON | 作为可选 token 状态载体，不改变运行时 token 所有权 |
 | `HeartbeatService.thrift` | 保留旧字段编号；新增可选列表、active ID；不发送 token 日志位置 |
-| BE `heartbeat_server.cpp` | 集群信息和 epoch 检查，随后交给 token manager 更新收到的字段 |
+| BE `heartbeat_server.cpp` | 集群信息和 epoch 检查，随后更新 `ClusterInfo` 中收到的 token 字段 |
 | BE `ClusterInfo` / `ExecEnv` | 线程安全存储、active getter、完整列表本地验证 |
 | BE 原始 token 读取点 | 必要时改用 getter，不改导入或事务协议 |
 
 新签名接口的业务接入单独实施，不把它混入现有调用的机械替换。
 
-实际 Thrift 字段使用 `tokens`（16）、`active_signing_token_id`（17），兼容字段仍为 `auth_token`（13）。原方案的 `token_journal_id`（18）已移除，编号保留、不复用。BE heartbeat 和 FE ping 响应不再携带 token 列表能力字段。`TBackendInfo` 的 13 号字段按 master 的分配保留给 `supports_lance_approx_mode`，不用于 token；原 `TFrontendPingFrontendResult.supportsInternalTokenList`（12）的编号保留、不复用。BE 的线程安全状态封装在 `runtime/internal_token_manager.h/.cpp` 中。
+实际 Thrift 字段使用 `tokens`（16）、`active_signing_token_id`（17），兼容字段仍为 `auth_token`（13）。原方案的 `token_journal_id`（18）已移除，编号保留、不复用。BE heartbeat 和 FE ping 响应不再携带 token 列表能力字段。`TBackendInfo` 的 13 号字段按 master 的分配保留给 `supports_lance_approx_mode`，不用于 token；原 `TFrontendPingFrontendResult.supportsInternalTokenList`（12）的编号保留、不复用。BE 的线程安全状态封装在 `runtime/cluster_info.h/.cpp` 中。
 
 ## 14. 实现后的验证清单
 
-以下为验证清单，不代表本次已经执行。已增加 FE `catalog/TokenManagerTest` 和 BE `runtime/internal_token_manager_test.cpp`，并适配既有 token、心跳和 Routine Load 测试；当前未执行任何构建或测试。
+以下为验证清单，不代表本次已经执行。已增加 FE `catalog/TokenManagerTest` 和 BE `runtime/cluster_info_test.cpp`，并适配既有 token、心跳和 Routine Load 测试；当前未执行任何构建或测试。
 
 - JSON 新字段缺失、完整、部分缺失、无效 active 的读写行为。
 - 目标旧版本读取新增 `HbPackage`、Image 可选字段的行为。

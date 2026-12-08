@@ -337,7 +337,7 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                 master_info.tablet_report_inactive_duration_ms;
     }
 
-    RETURN_IF_ERROR(_cluster_info->auth_token_manager.update(master_info));
+    _cluster_info->update_auth_tokens(master_info);
 
     // A delayed epoch from the same master address must not authorize cleanup.
     if (master_info.epoch == _fe_epoch && master_info.__isset.changelog_ttl_reference_tso) {

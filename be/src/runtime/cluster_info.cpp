@@ -15,14 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "runtime/internal_token_manager.h"
+#include "runtime/cluster_info.h"
 
 #include <gen_cpp/HeartbeatService_types.h>
 
 namespace doris {
 
-Status InternalTokenManager::update(const TMasterInfo& master_info) {
-    std::lock_guard lock(_mutex);
+void ClusterInfo::update_auth_tokens(const TMasterInfo& master_info) {
+    std::lock_guard lock(_auth_token_mutex);
     if (master_info.__isset.auth_token && _curr_auth_token != master_info.auth_token) {
         _last_auth_token = _curr_auth_token;
         _curr_auth_token = master_info.auth_token;
@@ -33,19 +33,18 @@ Status InternalTokenManager::update(const TMasterInfo& master_info) {
             _tokens[entry.token_id] = entry.token;
         }
     }
-    return Status::OK();
 }
 
-std::string InternalTokenManager::get_auth_token() const {
-    std::lock_guard lock(_mutex);
+std::string ClusterInfo::get_auth_token() const {
+    std::lock_guard lock(_auth_token_mutex);
     return _curr_auth_token;
 }
 
-bool InternalTokenManager::check_auth_token(const std::string& token) const {
+bool ClusterInfo::check_auth_token(const std::string& token) const {
     if (token.empty()) {
         return false;
     }
-    std::lock_guard lock(_mutex);
+    std::lock_guard lock(_auth_token_mutex);
     if (token == _curr_auth_token || token == _last_auth_token) {
         return true;
     }
@@ -57,8 +56,8 @@ bool InternalTokenManager::check_auth_token(const std::string& token) const {
     return false;
 }
 
-std::optional<std::string> InternalTokenManager::get_token(const std::string& token_id) const {
-    std::lock_guard lock(_mutex);
+std::optional<std::string> ClusterInfo::get_token(const std::string& token_id) const {
+    std::lock_guard lock(_auth_token_mutex);
     auto it = _tokens.find(token_id);
     return it == _tokens.end() ? std::nullopt : std::optional<std::string>(it->second);
 }
