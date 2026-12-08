@@ -852,10 +852,7 @@ public class EditLog {
                 }
                 case OperationType.OP_HEARTBEAT: {
                     final HbPackage hbPackage = (HbPackage) journal.getData();
-                    if (hbPackage.getTokens() != null || hbPackage.getActiveSigningTokenId() != null) {
-                        env.getTokenManager().replay(hbPackage.getTokens(), hbPackage.getActiveSigningTokenId(), logId);
-                    }
-                    Env.getCurrentHeartbeatMgr().replayHearbeat(hbPackage);
+                    Env.getCurrentHeartbeatMgr().replayHearbeat(hbPackage, env, logId);
                     break;
                 }
                 case OperationType.OP_ADD_FUNCTION: {
