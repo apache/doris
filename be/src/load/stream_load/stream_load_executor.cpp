@@ -41,6 +41,7 @@
 #include "common/metrics/doris_metrics.h"
 #include "common/status.h"
 #include "common/utils.h"
+#include "cpp/sync_point.h"
 #include "load/message_body_sink.h"
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "load/stream_load/stream_load_context.h"
@@ -380,6 +381,7 @@ Status StreamLoadExecutor::commit_txn(StreamLoadContext* ctx) {
     // Return if this transaction is committed successful; otherwise, we need try
     // to
     // rollback this transaction
+    TEST_SYNC_POINT_CALLBACK("StreamLoadExecutor::commit_txn::result", &result);
     Status status(Status::create(result.status));
     if (!status.ok()) {
         LOG(WARNING) << "commit transaction failed, errmsg=" << status << ", " << ctx->brief();
