@@ -306,7 +306,7 @@ TEST(VariantPathBuilderTest, DeclaredIntegerArrayKeepsDirectPathAndChecksRange) 
     DataTypeVariantV2SerDe serde;
     DataTypeSerDe::FormatOptions options;
     auto source = ColumnVariantV2::create();
-    for (std::string_view text : {"[1,2]", R"([127,128,"3"])"}) {
+    for (std::string_view text : {"[1,2]", R"([127,128,[2],"3"])"}) {
         Slice slice(text.data(), text.size());
         ASSERT_TRUE(serde.deserialize_one_cell_from_json(*source, slice, options).ok());
     }
@@ -325,14 +325,47 @@ TEST(VariantPathBuilderTest, DeclaredIntegerArrayKeepsDirectPathAndChecksRange) 
     const auto& rows = assert_cast<const ColumnNullable&>(*builder.column());
     const auto& array = assert_cast<const ColumnArray&>(rows.get_nested_column());
     EXPECT_EQ(array.get_offsets()[0], 2);
-    EXPECT_EQ(array.get_offsets()[1], 5);
+    EXPECT_EQ(array.get_offsets()[1], 6);
     const auto& elements = assert_cast<const ColumnNullable&>(array.get_data());
     const auto& integers = assert_cast<const ColumnInt8&>(elements.get_nested_column());
     EXPECT_EQ(integers.get_element(0), 1);
     EXPECT_EQ(integers.get_element(1), 2);
     EXPECT_EQ(integers.get_element(2), 127);
     EXPECT_TRUE(elements.is_null_at(3));
-    EXPECT_EQ(integers.get_element(4), 3);
+    EXPECT_TRUE(elements.is_null_at(4));
+    EXPECT_EQ(integers.get_element(5), 3);
+}
+
+TEST(VariantPathBuilderTest, DeclaredStringArrayKeepsNullElementsDuringCast) {
+    DataTypeVariantV2SerDe serde;
+    DataTypeSerDe::FormatOptions options;
+    auto source = ColumnVariantV2::create();
+    for (std::string_view text : {R"(["1",null,"null"])", R"([1,null,"null"])"}) {
+        Slice slice(text.data(), text.size());
+        ASSERT_TRUE(serde.deserialize_one_cell_from_json(*source, slice, options).ok());
+    }
+
+    segment_v2::VariantPathBuilder builder(PathInData("a"));
+    ASSERT_TRUE(builder.bind_declared_type(
+                               std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()))
+                        .ok());
+    const auto input = source->read_view();
+    ASSERT_TRUE(builder.append(input.value_at(0), 0).ok());
+    EXPECT_EQ(builder.non_null_rows(), 1);
+    ASSERT_TRUE(builder.append(input.value_at(1), 1).ok());
+    ASSERT_TRUE(builder.flush_declared().ok());
+
+    const auto& rows = assert_cast<const ColumnNullable&>(*builder.column());
+    const auto& array = assert_cast<const ColumnArray&>(rows.get_nested_column());
+    EXPECT_THAT(array.get_offsets(), testing::ElementsAre(3, 6));
+    const auto& elements = assert_cast<const ColumnNullable&>(array.get_data());
+    const auto& strings = assert_cast<const ColumnString&>(elements.get_nested_column());
+    for (size_t start : {0, 3}) {
+        EXPECT_EQ(strings.get_data_at(start).to_string(), "1");
+        EXPECT_TRUE(elements.is_null_at(start + 1));
+        EXPECT_FALSE(elements.is_null_at(start + 2));
+        EXPECT_EQ(strings.get_data_at(start + 2).to_string(), "null");
+    }
 }
 
 DORIS_TEST_CONFIG(VariantPathBuilderTest, DeclaredNestedIpArrayKeepsOtherElements) {
@@ -384,21 +417,23 @@ TEST(VariantPathBuilderTest, DeclaredNestedIpArrayKeepsOtherElements) {
     const auto status = builder.flush_declared();
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(log_sink.warnings, 0);
-    EXPECT_THAT(builder.rowids(), testing::ElementsAre(0, 1, 3));
+    EXPECT_THAT(builder.rowids(), testing::ElementsAre(0, 1, 2, 3));
 
     const auto& rows = assert_cast<const ColumnNullable&>(*builder.column());
     const auto& outer = assert_cast<const ColumnArray&>(rows.get_nested_column());
-    EXPECT_THAT(outer.get_offsets(), testing::ElementsAre(3, 4, 4));
+    EXPECT_THAT(outer.get_offsets(), testing::ElementsAre(3, 4, 6, 6));
     const auto& arrays = assert_cast<const ColumnNullable&>(outer.get_data());
     EXPECT_TRUE(arrays.is_null_at(1));
+    EXPECT_TRUE(arrays.is_null_at(5));
     const auto& inner = assert_cast<const ColumnArray&>(arrays.get_nested_column());
-    EXPECT_THAT(inner.get_offsets(), testing::ElementsAre(2, 2, 4, 5));
+    EXPECT_THAT(inner.get_offsets(), testing::ElementsAre(2, 2, 4, 5, 6, 6));
     const auto& elements = assert_cast<const ColumnNullable&>(inner.get_data());
     EXPECT_TRUE(elements.is_null_at(1));
     EXPECT_TRUE(elements.is_null_at(2));
     const auto& addresses = assert_cast<const ColumnIPv4&>(elements.get_nested_column());
     for (const auto& [index, text] :
-         {std::pair {0, "127.0.0.1"}, std::pair {3, "192.0.2.1"}, std::pair {4, "198.51.100.1"}}) {
+         {std::pair {0, "127.0.0.1"}, std::pair {3, "192.0.2.1"}, std::pair {4, "198.51.100.1"},
+          std::pair {5, "203.0.113.1"}}) {
         IPv4 address {};
         ASSERT_TRUE(IPv4Value::from_string(address, text));
         EXPECT_FALSE(elements.is_null_at(index));

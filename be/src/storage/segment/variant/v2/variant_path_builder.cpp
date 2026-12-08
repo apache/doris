@@ -1134,28 +1134,6 @@ Status cast_declared_scalar(RuntimeState* state, std::span<const VariantRef> val
     return Status::OK();
 }
 
-bool declared_array_dimensions_match(VariantRef value, const DataTypePtr& target) {
-    if (value.is_null()) {
-        return true;
-    }
-    const auto* array = typeid_cast<const DataTypeArray*>(target.get());
-    if (array == nullptr) {
-        return target->get_primitive_type() == TYPE_VARIANT ||
-               value.basic_type() != VariantBasicType::ARRAY;
-    }
-    if (value.basic_type() != VariantBasicType::ARRAY) {
-        return false;
-    }
-    const auto& element_type = array_element_type(*array);
-    const auto elements = value.num_elements();
-    for (uint32_t index = 0; index < elements; ++index) {
-        if (!declared_array_dimensions_match(value.array_at(index), element_type)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 Status cast_declared_values(RuntimeState* state, std::span<const VariantRef> values,
                             const DataTypePtr& type, bool array_element, ColumnPtr* output);
 
@@ -1170,8 +1148,9 @@ Status cast_declared_array(RuntimeState* state, std::span<const VariantRef> valu
     DorisVector<size_t> string_rows;
     for (size_t row = 0; row < values.size(); ++row) {
         const auto value = values[row];
-        if (value.basic_type() == VariantBasicType::ARRAY &&
-            (!root || declared_array_dimensions_match(value, type))) {
+        if (value.basic_type() == VariantBasicType::ARRAY) {
+            // Convert each child independently so an incompatible child keeps its position
+            // and does not discard the other elements.
             const auto count = value.num_elements();
             for (uint32_t index = 0; index < count; ++index) {
                 elements.push_back(value.array_at(index));
@@ -1218,13 +1197,26 @@ Status cast_declared_values(RuntimeState* state, std::span<const VariantRef> val
         return cast_declared_array(state, values, type, !array_element, output);
     }
     if (primitive == TYPE_STRING ||
-        (array_element && (primitive == TYPE_CHAR || primitive == TYPE_VARCHAR))) {
-        return variant_cast::cast_variant_refs_to_string(state, values, {}, output);
+        (array_element &&
+         (primitive == TYPE_CHAR || primitive == TYPE_VARCHAR || primitive == TYPE_JSONB))) {
+        // Preserve SQL NULL at array element positions during string or JSONB conversion.
+        DorisVector<NullMap::value_type> element_nulls;
+        if (array_element) {
+            for (size_t row = 0; row < values.size(); ++row) {
+                if (values[row].is_null()) {
+                    if (element_nulls.empty()) {
+                        element_nulls.resize(values.size(), 0);
+                    }
+                    element_nulls[row] = 1;
+                }
+            }
+        }
+        if (primitive == TYPE_JSONB) {
+            return variant_cast::cast_variant_refs_to_jsonb(state, values, element_nulls, output);
+        }
+        return variant_cast::cast_variant_refs_to_string(state, values, element_nulls, output);
     }
     if (array_element && !variant_cast::is_supported_scalar_target(type)) {
-        if (primitive == TYPE_JSONB) {
-            return variant_cast::cast_variant_refs_to_jsonb(state, values, {}, output);
-        }
         if (primitive == TYPE_VARIANT) {
             VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
             for (const auto value : values) {
