@@ -2290,6 +2290,21 @@ protected:
         return Status::OK();
     }
 
+    void init_historical_dotted_tablet(int64_t tablet_id) {
+        TabletSchemaPB schema;
+        schema.set_keys_type(DUP_KEYS);
+        schema.set_num_short_key_columns(1);
+        auto* key = schema.add_column();
+        construct_column(key, 0, "INT", "k", 0, true);
+        key->set_length(4);
+        key->set_index_length(4);
+        construct_column(schema.add_column(), 1, "VARIANT", "v", 0, false, true);
+        _tablet_schema = std::make_shared<TabletSchema>();
+        _tablet_schema->init_from_pb(schema);
+        ASSERT_NO_FATAL_FAILURE(
+                init_tablet_from_current_schema(tablet_id, TABLET_STORAGE_FORMAT_V2));
+    }
+
     Status read_variant_root_rows(const SegmentFooterPB& footer, const std::string& file_path,
                                   std::vector<std::optional<std::string>>* out_rows) {
         DCHECK(out_rows != nullptr);
@@ -4514,6 +4529,118 @@ static std::vector<std::string> make_variant_write_footprint_jsons(size_t num_ro
 // legacy 1-part form, then calls `VariantColumnReader::init()` and verifies
 // that the normalization inside init() rebuilds a multi-level tree that can
 // be queried via both `get_subcolumn_meta_by_path` and prefix-path lookup.
+TEST_F(VariantColumnWriterReaderTest, HistoricalDottedCollisionRetainsBothPhysicalValues) {
+    ASSERT_NO_FATAL_FAILURE(init_historical_dotted_tablet(13121));
+    RowsetSharedPtr input;
+    auto status = load_variant_segment_fixture(
+            "./be/test/storage/test_data/variant/historical_segments/colliding_host_name.dat", 0, 1,
+            &input);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(input)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(segments[0]->_get_segment_footer(footer, nullptr).ok());
+    std::map<std::vector<std::string>, std::string> actual;
+    for (const auto& meta : footer->columns()) {
+        if (meta.column_path_info().path() != "v.host.name") {
+            continue;
+        }
+        std::vector<std::string> parts;
+        for (const auto& part : meta.column_path_info().path_part_infos()) {
+            parts.emplace_back(part.key());
+        }
+        MutableColumnPtr column;
+        ASSERT_NO_FATAL_FAILURE(read_physical_variant_column(meta, segments[0], 1, column));
+        ASSERT_TRUE(
+                actual.emplace(parts, DataTypeFactory::instance().create_data_type(meta)->to_string(
+                                              *column, 0))
+                        .second);
+    }
+    const std::map<std::vector<std::string>, std::string> expected {{{"v", "host.name"}, "101"},
+                                                                    {{"v", "host", "name"}, "201"}};
+    EXPECT_EQ(actual, expected);
+}
+
+TEST_F(VariantColumnWriterReaderTest, HistoricalDottedCollisionReadsLegacyPath) {
+    ASSERT_NO_FATAL_FAILURE(init_historical_dotted_tablet(13122));
+    RowsetSharedPtr input;
+    auto status = load_variant_segment_fixture(
+            "./be/test/storage/test_data/variant/historical_segments/colliding_host_name.dat", 0, 1,
+            &input);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(input)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    // The legacy metadata tree normalizes both footer entries to host.name.
+    // The literal entry follows the nested entry in this specific historical file.
+    std::vector<std::string> rows;
+    status = read_reopened_variant_path(segments[0], "host.name", &rows, 1);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(rows, (std::vector<std::string> {"101"}));
+}
+
+TEST_F(VariantColumnWriterReaderTest, HistoricalV1DottedSegmentsSurviveV3Compaction) {
+    constexpr std::string_view FIXTURE_DIR =
+            "./be/test/storage/test_data/variant/historical_segments";
+    ASSERT_NO_FATAL_FAILURE(init_historical_dotted_tablet(13120));
+    std::vector<RowsetSharedPtr> inputs;
+    const std::array fixture_names {"literal_host_name.dat", "nested_host_name.dat",
+                                    "single_part_host_name.dat"};
+    const std::array expected_names {"101", "201", "101"};
+    for (size_t i = 0; i < fixture_names.size(); ++i) {
+        SCOPED_TRACE(fixture_names[i]);
+        RowsetSharedPtr input;
+        auto status = load_variant_segment_fixture(
+                fmt::format("{}/{}", FIXTURE_DIR, fixture_names[i]), i, 1, &input);
+        ASSERT_TRUE(status.ok()) << status;
+        std::vector<segment_v2::SegmentSharedPtr> segments;
+        ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(input)->load_segments(&segments).ok());
+        ASSERT_EQ(segments.size(), 1);
+        SegmentFooterPB metas;
+        ASSERT_TRUE(read_rowset_metas(input, &metas).ok());
+        const auto* host_name = find_footer_column_meta_by_relative_path(metas, "host.name");
+        ASSERT_NE(host_name, nullptr);
+        const auto& parts = host_name->column_path_info().path_part_infos();
+        const bool single_part = i == 2;
+        ASSERT_EQ(parts.size(), single_part ? 2 : 3);
+        EXPECT_EQ(parts.Get(0).key(), "v");
+        EXPECT_EQ(parts.Get(1).key(), single_part ? "host.name" : "host");
+        if (!single_part) {
+            EXPECT_EQ(parts.Get(2).key(), "name");
+        }
+        std::vector<std::string> leaf;
+        ASSERT_TRUE(read_reopened_variant_path(segments[0], "host.name", &leaf, 1).ok());
+        EXPECT_EQ(leaf, (std::vector<std::string> {expected_names[i]}));
+        inputs.push_back(std::move(input));
+    }
+    auto target_schema = std::make_shared<TabletSchema>(*_tablet_schema);
+    target_schema->set_storage_format(TABLET_STORAGE_FORMAT_V3);
+    _tablet_schema = std::move(target_schema);
+    RowsetSharedPtr output;
+    auto status = compact_escaped_rowsets(inputs, 1, &output);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<segment_v2::SegmentSharedPtr> segments;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(output)->load_segments(&segments).ok());
+    ASSERT_EQ(segments.size(), 1);
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(segments[0]->_get_segment_footer(footer, nullptr).ok());
+    EXPECT_TRUE(footer->has_col_meta_region_start());
+    std::vector<std::string> whole, parents, leaves;
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "", &whole, 1).ok());
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "host", &parents, 1).ok());
+    ASSERT_TRUE(read_reopened_variant_path(segments[0], "host.name", &leaves, 1).ok());
+    std::sort(whole.begin(), whole.end());
+    std::sort(parents.begin(), parents.end());
+    std::sort(leaves.begin(), leaves.end());
+    EXPECT_EQ(whole, (std::vector<std::string> {R"({"host":{"name":101},"near":5})",
+                                                R"({"host":{"name":101},"near":5})",
+                                                R"({"host":{"name":201},"near":6})"}));
+    EXPECT_EQ(parents,
+              (std::vector<std::string> {R"({"name":101})", R"({"name":101})", R"({"name":201})"}));
+    EXPECT_EQ(leaves, (std::vector<std::string> {"101", "101", "201"}));
+}
+
 TEST_F(VariantColumnWriterReaderTest, test_legacy_flat_dot_key_reader_init) {
     // 1. create tablet_schema with a variant column that has nested subcolumns
     TabletSchemaPB schema_pb;
