@@ -200,18 +200,4 @@ suite("test_outfile_s3_storage", "p2,external") {
     } finally {
 
     }
-
-
-    /*******************************************************************************************************
-     *****************************      TEST OBS    ********************************************************
-     *******************************************************************************************************/
-    try {
-        ak = context.config.otherConfigs.get("hwYunAk")
-        sk = context.config.otherConfigs.get("hwYunSk")
-        s3_endpoint = requireStorageConfig("hwYunEndpoint")
-        region = requireStorageConfig("hwYunRegion")
-        bucket = requireStorageConfig("hwYunBucket");
-    } finally {
-    }
-
 }
