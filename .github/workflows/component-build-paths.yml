@@ -77,4 +77,5 @@ jobs:
           changed focused_test_changes regression-test/pipeline/external/conf/fe.conf \
             thirdparty/test/adbc-jni-config-test.sh .github/workflows/build-thirdparty.yml \
             build.sh run-be-ut.sh build-support/python3.sh build-support/tests/ \
+            build-support/isolate-zstd.py be/cmake/isolate_rust_zstd.cmake be/cmake/thirdparty.cmake \
             tools/check-zstd-jni.py docker/thirdparties/

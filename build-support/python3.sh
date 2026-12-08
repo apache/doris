@@ -33,3 +33,8 @@ doris_python3() {
     echo "No Python >= 3.6 found. Install Python 3 or set DORIS_BUILD_PYTHON3 to its executable." >&2
     return 1
 }
+
+# CMake commands use the same interpreter selection as sourced shell helpers.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    doris_python3 "$@"
+fi

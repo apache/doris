@@ -43,7 +43,16 @@ real_python=$(command -v python3)
 . "${ROOT}/thirdparty/zstd-provenance.sh"
 mkdir -p "${fixture}/installed/lib64"
 echo "new zstd" >"${fixture}/installed/lib64/libzstd.a"
-record_zstd_provenance "${fixture}/installed" libzstd.a
+(
+    umask 077
+    record_zstd_provenance "${fixture}/installed" libzstd.a
+)
+doris_python3 - "${fixture}/installed/lib64/libzstd.a.zstd-1.6.0.sha256" <<'PYTEST'
+import os
+import stat
+import sys
+assert stat.S_IMODE(os.stat(sys.argv[1]).st_mode) == 0o644, "SDK consumers must be able to read the checksum"
+PYTEST
 check_zstd_provenance "${fixture}/installed"
 # Rust libraries retain their own build inputs and need no zstd provenance.
 echo old >"${fixture}/installed/lib64/liblance_c.a"

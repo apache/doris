@@ -59,8 +59,30 @@ INSTALLER
     test "${CXX}" = "${expected}/bin/clang++"
     test "$(cat "${expected}/install-prefix")" = "${expected}"
     test -f "${expected}/.complete"
+    test "$(cat "${expected}/.complete")" = "${expected}"
+    cp "${mock_installer}" "${mock_installer}.good"
     echo 'exit 1' >"${mock_installer}"
     rocksdb_jni_prepare_linux_toolchain "${fixture}/tools" x86_64
+    ln -s "${fixture}/tools" "${fixture}/tools-link"
+    rocksdb_jni_prepare_linux_toolchain "${fixture}/tools-link" x86_64
+    test "${CXX}" = "${expected}/bin/clang++"
+    cp "${mock_installer}.good" "${mock_installer}"
+    cp -R "${fixture}/tools" "${fixture}/moved-tools"
+    rm -rf "${fixture}/tools"
+    rocksdb_jni_prepare_linux_toolchain "${fixture}/moved-tools" x86_64
+    expected="${fixture}/moved-tools/ldb-0.25-x86_64"
+    test "$(cat "${expected}/install-prefix")" = "${expected}"
+    test "$(cat "${expected}/.complete")" = "${expected}"
+    : >"${expected}/.complete"
+    rocksdb_jni_prepare_linux_toolchain "${fixture}/moved-tools" x86_64
+    test "$(cat "${expected}/.complete")" = "${expected}"
+    : >"${expected}/.complete"
+    echo 'exit 1' >"${mock_installer}"
+    if rocksdb_jni_prepare_linux_toolchain "${fixture}/moved-tools" x86_64; then
+        echo 'An installer failure must not pass' >&2
+        exit 1
+    fi
+    test ! -e "${expected}/.complete"
 )
 # Exercise the real cache state machine. Substitute downloads, compilation and
 # native loading; keep the archive fingerprint and completion checks real.

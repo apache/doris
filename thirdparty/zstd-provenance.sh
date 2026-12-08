@@ -25,6 +25,8 @@ record_zstd_provenance() (
     stamp="$(mktemp ".${archive}.zstd-1.6.0.XXXXXX")"
     trap 'rm -f "${stamp}"' EXIT
     sha256sum "${archive}" >"${stamp}"
+    # Installed SDKs can be shared by accounts other than their builder.
+    chmod 0644 "${stamp}"
     mv -f "${stamp}" "${archive}.zstd-1.6.0.sha256"
 )
 

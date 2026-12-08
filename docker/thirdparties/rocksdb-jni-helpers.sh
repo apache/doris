@@ -79,12 +79,15 @@ rocksdb_jni_toolchain_hash() {
 rocksdb_jni_prepare_linux_toolchain() {
     local cache_dir="$1" arch="$2" installer hash toolchain archive
     hash=$(rocksdb_jni_toolchain_hash "${arch}") || return 1
+    mkdir -p "${cache_dir}"
+    cache_dir=$(cd "${cache_dir}" && pwd -P)
     toolchain="${cache_dir}/ldb-0.25-${arch}"
     installer=ldb_toolchain_gen.sh
     if [[ "${arch}" == aarch64 ]]; then
         installer=ldb_toolchain_gen_aarch64.sh
     fi
-    if [[ ! -f "${toolchain}/.complete" ]]; then
+    # Copying an installed SDK also copies this cache, but LDB embeds its prefix.
+    if [[ ! -f "${toolchain}/.complete" ]] || [[ "$(cat "${toolchain}/.complete")" != "${toolchain}" ]]; then
         archive=$(lance_native_download "${cache_dir}" "${installer}" \
             "https://github.com/amosbird/ldb_toolchain_gen/releases/download/v0.25/${installer}" "${hash}") || return 1
         # LDB records absolute paths. Install at its final location while the
@@ -94,7 +97,7 @@ rocksdb_jni_prepare_linux_toolchain() {
             rm -rf "${toolchain}"
             return 1
         fi
-        touch "${toolchain}/.complete"
+        printf '%s\n' "${toolchain}" >"${toolchain}/.complete"
     fi
     export CC="${toolchain}/bin/clang" CXX="${toolchain}/bin/clang++"
 }
