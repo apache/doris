@@ -500,7 +500,15 @@ TEST_F(SegmentIteratorLegacyPrefetchTest, LimitKeepsInitialPrefetchWindow) {
 }
 
 TEST_F(SegmentIteratorLegacyPrefetchTest, FilteredLimitKeepsInitialPrefetchWindow) {
+    auto query_options = _state.query_options();
+    query_options.__set_enable_profile(true);
+    _state.set_query_options(query_options);
     ASSERT_NO_FATAL_FAILURE(run_limit_scan(true));
+
+    // Each predicate column seeks once before reading the continuous first batch.
+    EXPECT_EQ(_stats.predicate_column_read_seek_num, 2);
+    EXPECT_GT(_stats.predicate_column_read_seek_ns, 0);
+    EXPECT_EQ(_stats.block_lazy_read_seek_num, 0);
 }
 
 class SegmentIteratorDenseSelectorIntegrationTest : public testing::Test {
