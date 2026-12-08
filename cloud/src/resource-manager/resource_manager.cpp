@@ -114,6 +114,7 @@ int ResourceManager::init() {
         if (inst.has_multi_version_status()) {
             instance_multi_version_status_[inst_id] = inst.multi_version_status();
         }
+        instance_refresh_seq_[inst_id] = ++next_refresh_seq_;
     }
 
     return 0;
@@ -977,6 +978,12 @@ void ResourceManager::add_cluster_to_index_no_lock(const std::string& instance_i
 std::pair<TxnErrorCode, std::string> ResourceManager::get_instance(std::shared_ptr<Transaction> txn,
                                                                    const std::string& instance_id,
                                                                    InstanceInfoPB* inst_pb) {
+    return get_instance_impl(std::move(txn), instance_id, inst_pb, nullptr);
+}
+
+std::pair<TxnErrorCode, std::string> ResourceManager::get_instance_impl(
+        std::shared_ptr<Transaction> txn, const std::string& instance_id, InstanceInfoPB* inst_pb,
+        std::string* raw_val) {
     std::pair<TxnErrorCode, std::string> ec {TxnErrorCode::TXN_OK, ""};
     [[maybe_unused]] auto& [code, msg] = ec;
     std::stringstream ss;
@@ -1012,6 +1019,10 @@ std::pair<TxnErrorCode, std::string> ResourceManager::get_instance(std::shared_p
         code = TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
         msg = "failed to parse InstanceInfoPB, instance_id=" + instance_id;
         return ec;
+    }
+
+    if (raw_val != nullptr) {
+        *raw_val = std::move(val);
     }
 
     return ec;
@@ -1429,6 +1440,11 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
 
 std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
         const std::string& instance_id) {
+    return refresh_instance_with_state(instance_id, nullptr, nullptr);
+}
+
+std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance_with_state(
+        const std::string& instance_id, std::string* raw_val, uint64_t* refresh_seq) {
     LOG(INFO) << "begin to refresh instance, instance_id=" << instance_id << " seq=" << ++seq;
     std::pair<MetaServiceCode, std::string> ret0 {MetaServiceCode::OK, "OK"};
     auto& [code, msg] = ret0;
@@ -1452,7 +1468,9 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
     }
     std::shared_ptr<Transaction> txn(txn0.release());
     InstanceInfoPB instance;
-    auto [c0, m0] = get_instance(txn, instance_id, &instance);
+    std::string val;
+    auto [c0, m0] =
+            get_instance_impl(txn, instance_id, &instance, raw_val != nullptr ? &val : nullptr);
     if (c0 != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::READ>(c0);
         msg = m0;
@@ -1460,28 +1478,67 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
     }
 
     TEST_SYNC_POINT("ResourceManager::refresh_instance:after_read_before_publish");
-    refresh_instance(instance_id, instance);
+    if (refresh_seq != nullptr) {
+        *refresh_seq = apply_refresh_instance(instance_id, instance);
+    } else {
+        refresh_instance(instance_id, instance);
+    }
+    if (raw_val != nullptr) {
+        *raw_val = std::move(val);
+    }
     LOG(INFO) << "finish refreshing instance, instance_id=" << instance_id << " seq=" << seq;
 
     return ret0;
 }
 
+uint64_t ResourceManager::get_instance_refresh_seq(const std::string& instance_id) const {
+    TEST_SYNC_POINT("ResourceManager::get_instance_refresh_seq:before_lock");
+    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
+    std::shared_lock l(mtx_);
+    auto it = instance_refresh_seq_.find(instance_id);
+    return it == instance_refresh_seq_.end() ? 0 : it->second;
+}
+
+void ResourceManager::retire_instance_refresh_seq(const std::string& instance_id,
+                                                  uint64_t expected_seq) {
+    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
+    std::lock_guard l(mtx_);
+    auto it = instance_refresh_seq_.find(instance_id);
+    if (it != instance_refresh_seq_.end() && it->second == expected_seq) {
+        instance_refresh_seq_.erase(it);
+    }
+}
+
 void ResourceManager::refresh_instance(const std::string& instance_id,
                                        const InstanceInfoPB& instance) {
+    apply_refresh_instance(instance_id, instance);
+}
+
+uint64_t ResourceManager::apply_refresh_instance(const std::string& instance_id,
+                                                 const InstanceInfoPB& instance) {
     bool is_successor_instance = instance.has_original_instance_id();
     std::string predecessor_instance_id =
             is_successor_instance ? instance.predecessor_instance_id() : "";
 
     std::lock_guard l(mtx_);
+    uint64_t new_seq = ++next_refresh_seq_;
+    instance_refresh_seq_[instance_id] = new_seq;
+
+    bool erased_predecessor = false;
     for (auto i = node_info_.begin(); i != node_info_.end();) {
         // erase all nodes belong to this instance_id
-        if (i->second.instance_id == instance_id ||
-            // ... or, if is_successor_instance, erase nodes belong to predecessor_instance_id
-            (is_successor_instance && i->second.instance_id == predecessor_instance_id)) {
+        if (i->second.instance_id == instance_id) {
             i = node_info_.erase(i);
+        } else if (is_successor_instance && i->second.instance_id == predecessor_instance_id) {
+            // ... or, if is_successor_instance, erase nodes belong to predecessor_instance_id
+            i = node_info_.erase(i);
+            erased_predecessor = true;
         } else {
             ++i;
         }
+    }
+    if (erased_predecessor && !predecessor_instance_id.empty()) {
+        instance_refresh_seq_[predecessor_instance_id] = ++next_refresh_seq_;
     }
 
     // If successor_instance_id is set, it means this instance has a successor instance,
@@ -1502,7 +1559,7 @@ void ResourceManager::refresh_instance(const std::string& instance_id,
         // Instances that have completed snapshot compact should not be in the map
         if (instance.snapshot_compact_status() == SnapshotCompactStatus::SNAPSHOT_COMPACT_DONE) {
             instance_source_snapshot_info_.erase(instance_id);
-            return;
+            return new_seq;
         }
         Versionstamp versionstamp;
         if (!SnapshotManager::parse_snapshot_versionstamp(instance.source_snapshot_id(),
@@ -1510,13 +1567,14 @@ void ResourceManager::refresh_instance(const std::string& instance_id,
             LOG(WARNING) << "invalid source_snapshot_id, instance_id=" << instance_id
                          << " source_snapshot_id=" << instance.source_snapshot_id()
                          << " source_instance_id=" << instance.source_instance_id();
-            return;
+            return new_seq;
         }
         instance_source_snapshot_info_.insert_or_assign(
                 instance_id, std::make_pair(instance.source_instance_id(), versionstamp));
     } else {
         instance_source_snapshot_info_.erase(instance_id);
     }
+    return new_seq;
 }
 
 bool ResourceManager::is_version_read_enabled(std::string_view instance_id) const {

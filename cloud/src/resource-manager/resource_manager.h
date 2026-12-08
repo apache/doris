@@ -20,10 +20,12 @@
 #include <bthread/mutex.h>
 #include <gen_cpp/cloud.pb.h>
 
+#include <cstdint>
 #include <map>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "meta-store/txn_kv.h"
 #include "meta-store/txn_kv_error.h"
@@ -213,6 +215,30 @@ public:
             const std::string& instance_id);
 
     /**
+     * Refreshes the cache of given instance from underlying KV storage and optionally
+     * outputs the exact serialized KV value read and the cache refresh sequence applied.
+     *
+     * @param instance_id instance to manipulate
+     * @param raw_val if non-null, populated with the raw serialized KV bytes read on success
+     * @param refresh_seq if non-null, populated with the updated cache refresh sequence on success
+     * @return a pair of code and msg
+     */
+    virtual std::pair<MetaServiceCode, std::string> refresh_instance_with_state(
+            const std::string& instance_id, std::string* raw_val, uint64_t* refresh_seq);
+
+    /**
+     * Returns the monotonic cache refresh sequence for instance_id (0 if never refreshed).
+     * Serializes with refresh_mtx_ so callers observe any in-flight refresh_instance(id) update.
+     */
+    virtual uint64_t get_instance_refresh_seq(const std::string& instance_id) const;
+
+    /**
+     * Reclaims the refresh sequence entry for a physically removed instance if its current
+     * sequence still matches expected_seq.
+     */
+    virtual void retire_instance_refresh_seq(const std::string& instance_id, uint64_t expected_seq);
+
+    /**
      * Refreshes the cache of given instance from provided InstanceInfoPB. This process
      * removes the instance in cache and then replaces it with provided instance state.
      *
@@ -234,13 +260,21 @@ public:
             const std::vector<ClusterPB>& clusters_in_instance);
 
 private:
+    std::pair<TxnErrorCode, std::string> get_instance_impl(std::shared_ptr<Transaction> txn,
+                                                           const std::string& instance_id,
+                                                           InstanceInfoPB* inst_pb,
+                                                           std::string* raw_val);
+
+    uint64_t apply_refresh_instance(const std::string& instance_id,
+                                    const InstanceInfoPB& instance);
+
     void add_cluster_to_index_no_lock(const std::string& instance_id, const ClusterPB& cluster);
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 
     // Serializes refresh_instance(instance_id) KV reads and cache publication;
     // never acquired by hot-path readers on mtx_. Lock order: refresh_mtx_ -> mtx_.
-    bthread::Mutex refresh_mtx_;
+    mutable bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo
     std::multimap<std::string, NodeInfo> node_info_;
@@ -251,6 +285,10 @@ private:
     // instance_id -> (source_instance_id, source_snapshot_version)
     std::unordered_map<std::string, std::pair<std::string, Versionstamp>>
             instance_source_snapshot_info_;
+
+    // Monotonic generator and per-instance cache refresh sequence (protected by mtx_)
+    uint64_t next_refresh_seq_ = 0;
+    std::unordered_map<std::string, uint64_t> instance_refresh_seq_;
 
     std::shared_ptr<TxnKv> txn_kv_;
 };
