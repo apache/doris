@@ -62,7 +62,7 @@ public class WriteNanosecondEqualityDelete {
                 catalog.createNamespace(namespace);
             }
             TableIdentifier identifier = TableIdentifier.of(namespace, "zoned_nanos");
-            catalog.dropTable(identifier, false);
+            catalog.dropTable(identifier, true);
             Schema schema = new Schema(
                     Types.NestedField.required(1, "id", Types.IntegerType.get()),
                     Types.NestedField.required(2, "delete_key", Types.TimestampNanoType.withZone()));
@@ -110,20 +110,43 @@ public class WriteNanosecondEqualityDelete {
 }
 '''
 
-    String dockerCommand = context.config.otherConfigs.get("externalDockerCommand") ?: "docker"
-    String sparkContainer = context.config.otherConfigs.get("icebergSparkContainer") ?: "doris--spark-iceberg"
-    def command = dockerCommand.tokenize() + ["exec", "-i", sparkContainer, "bash", "-ec", '''
+    def dockerCommand = (context.config.otherConfigs.get("externalDockerCommand") ?: "docker").tokenize()
+    def runDocker = { List<String> args, String input = null ->
+        def process = new ProcessBuilder(dockerCommand + args).redirectErrorStream(true).start()
+        def output = new StringBuilder()
+        def drain = process.consumeProcessOutputStream(output)
+        process.outputStream.withWriter("UTF-8") { writer ->
+            if (input != null) {
+                writer << input
+            }
+        }
+        process.waitForOrKill(120_000)
+        drain.join()
+        assertEquals(0, process.exitValue(), output.toString())
+        return output.toString().trim()
+    }
+
+    String sparkContainer = context.config.otherConfigs.get("icebergSparkContainer")
+    if (!sparkContainer) {
+        // CI prefixes container names. Identify the Compose project exposing this suite's REST port.
+        def restServices = runDocker(["ps", "--filter", "label=com.docker.compose.service=rest-scan-planning",
+                "--format", '{{.Label "com.docker.compose.project"}}\t{{.Ports}}']).readLines()
+        def projects = restServices.findAll { it.contains(":${restPort}->8181/tcp") }
+                .collect { it.split(/\t/, 2)[0] }
+        assertEquals(1, projects.size(), "Expected one Iceberg Compose project on REST port ${restPort}")
+        def sparkServices = runDocker(["ps", "--filter", "label=com.docker.compose.service=spark-iceberg",
+                "--filter", "label=com.docker.compose.project=${projects[0]}".toString(),
+                "--format", "{{.ID}}"]).readLines()
+        assertEquals(1, sparkServices.size(), "Expected one Spark service in Iceberg Compose project ${projects[0]}")
+        sparkContainer = sparkServices[0]
+    }
+    runDocker(["exec", "-i", sparkContainer, "bash", "-ec", '''
         work_dir=$(mktemp -d)
         trap 'rm -rf "$work_dir"' EXIT
         cat > "$work_dir/WriteNanosecondEqualityDelete.java"
-        java -cp '/opt/spark/jars/*' "$work_dir/WriteNanosecondEqualityDelete.java" "$@"
-    ''', "bash", dbName]
-    def process = new ProcessBuilder(command).redirectErrorStream(true).start()
-    def output = new StringBuilder()
-    process.consumeProcessOutput(output, new StringBuilder())
-    process.outputStream.withWriter("UTF-8") { it << fixtureSource }
-    process.waitForOrKill(120_000)
-    assertEquals(0, process.exitValue(), output.toString())
+        javac -cp '/opt/spark/jars/*' "$work_dir/WriteNanosecondEqualityDelete.java"
+        java -cp "$work_dir:/opt/spark/jars/*" WriteNanosecondEqualityDelete "$@"
+    ''', "bash", dbName], fixtureSource)
 
     def scanner = sql("SELECT @@enable_file_scanner_v2")[0][0]
     try {
