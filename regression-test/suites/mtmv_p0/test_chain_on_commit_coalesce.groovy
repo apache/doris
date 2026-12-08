@@ -105,7 +105,10 @@ suite("test_chain_on_commit_coalesce") {
         CREATE MATERIALIZED VIEW ${mvDown}
         BUILD DEFERRED REFRESH COMPLETE ON COMMIT
         DISTRIBUTED BY RANDOM BUCKETS 2
-        PROPERTIES ('replication_num' = '1')
+        PROPERTIES (
+            'replication_num' = '1',
+            'use_for_rewrite' = 'false'
+        )
         AS SELECT dt, SUM(v1) AS total_v1 FROM ${mvUp} GROUP BY dt;
     """
 
@@ -113,7 +116,10 @@ suite("test_chain_on_commit_coalesce") {
         CREATE MATERIALIZED VIEW ${mvDown2}
         BUILD DEFERRED REFRESH AUTO ON COMMIT
         DISTRIBUTED BY RANDOM BUCKETS 2
-        PROPERTIES ('replication_num' = '1')
+        PROPERTIES (
+            'replication_num' = '1',
+            'use_for_rewrite' = 'false'
+        )
         AS SELECT COUNT(*) AS day_cnt, SUM(total_v1) AS grand_total FROM ${mvDown};
     """
 
