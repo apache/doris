@@ -75,6 +75,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -1108,8 +1109,9 @@ public class Auth implements Writable {
             if (role == null) {
                 role = roleManager.getUserDefaultRoleName(userIdent);
             }
-            // revoke privs from role
-            roleManager.revokePrivs(role, tblPattern, privs, colPrivileges, errOnNonExist);
+            // Historical mixed revokes could be logged without a matching table grant.
+            boolean allowMissingTableGrant = isReplay && MapUtils.isNotEmpty(colPrivileges) && !privs.isEmpty();
+            roleManager.revokePrivs(role, tblPattern, privs, colPrivileges, errOnNonExist, allowMissingTableGrant);
 
             if (!isReplay) {
                 PrivInfo info = new PrivInfo(userIdent, tblPattern, privs, null, role, colPrivileges);
