@@ -23,9 +23,13 @@
 #include <parquet/arrow/reader.h>
 #include <rapidjson/document.h>
 
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 
+#include "common/config.h"
 #include "common/consts.h"
 #include "common/object_pool.h"
 #include "core/block/block.h"
@@ -35,14 +39,20 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "cpp/obj-storage/client/obj_storage_client_factory.h"
+#include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "exec/common/endian.h"
 #include "format/table/deletion_vector.h"
+#include "format/table/iceberg_delete_file_reader_helper.h"
 #include "gen_cpp/DataSinks_types.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
+#include "util/s3_client_registry.h"
+#include "util/threadpool.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -747,6 +757,138 @@ TEST_F(VIcebergDeleteSinkTest, TestWriteDeletionVectorsToSingleSharedPuffin) {
     }
 
     std::filesystem::remove_all(temp_dir);
+}
+
+namespace {
+
+class RewriteScopeS3Client final : public S3ObjStorageClient {
+public:
+    explicit RewriteScopeS3Client(std::shared_ptr<std::map<std::string, std::string>> objects)
+            : S3ObjStorageClient(std::shared_ptr<Aws::S3::S3Client> {}),
+              _objects(std::move(objects)) {}
+
+    ObjStorageHeadResult head_object(const ObjStoragePath& path) override {
+        return {.resp = ObjStorageResponse::OK(),
+                .file_size = static_cast<int64_t>(_objects->at(path.key).size())};
+    }
+
+    ObjStorageResponse get_object(const ObjStoragePath& path, void* buffer, size_t offset,
+                                  size_t length, size_t* bytes_read) override {
+        const auto& contents = _objects->at(path.key);
+        DORIS_CHECK(offset <= contents.size());
+        *bytes_read = std::min(length, contents.size() - offset);
+        std::memcpy(buffer, contents.data() + offset, *bytes_read);
+        return ObjStorageResponse::OK();
+    }
+
+    ObjStorageResponse put_object(const ObjStoragePath& path, std::string_view contents) override {
+        _objects->insert_or_assign(path.key, std::string(contents));
+        return ObjStorageResponse::OK();
+    }
+
+private:
+    std::shared_ptr<std::map<std::string, std::string>> _objects;
+};
+
+} // namespace
+
+DORIS_TEST_CONFIG(VIcebergDeleteSinkTest, RewriteSharesClientAcrossDataFileGroups) {
+    config::enable_file_cache = false;
+}
+
+TEST_F(VIcebergDeleteSinkTest, RewriteSharesClientAcrossDataFileGroups) {
+    const doris::test::ScopedTempDirectory directory("iceberg_rewrite_scope");
+    const std::string bucket_uri = "s3://scope-bucket/";
+    std::map<std::string, IcebergFileDeletion> previous_deletions;
+    std::map<std::string, IcebergFileDeletion> new_deletions;
+    for (int file_index = 0; file_index < 3; ++file_index) {
+        const auto data_file = bucket_uri + "data" + std::to_string(file_index) + ".parquet";
+        previous_deletions[data_file].rows_to_delete.add(uint64_t {1});
+        new_deletions[data_file].rows_to_delete.add(uint64_t {3});
+    }
+
+    // Produce real Puffin bytes and descriptors without creating an S3 owner.
+    VExprContextSPtrs output_exprs;
+    auto source_sink = std::make_shared<VIcebergDeleteSink>(
+            build_local_delete_sink(directory.path().string(), 3), output_exprs, nullptr, nullptr);
+    ObjectPool pool;
+    ASSERT_TRUE(source_sink->init_properties(&pool).ok());
+    ASSERT_TRUE(source_sink->_write_deletion_vector_files(previous_deletions).ok());
+    ASSERT_EQ(source_sink->_created_files.size(), 1);
+    std::ifstream input(source_sink->_created_files[0].second, std::ios::binary);
+    ASSERT_TRUE(input.good());
+    auto objects = std::make_shared<std::map<std::string, std::string>>();
+    objects->emplace("old.puffin", std::string(std::istreambuf_iterator<char>(input), {}));
+
+    auto* env = ExecEnv::GetInstance();
+    auto saved_upload_pool = std::move(env->_obj_storage_upload_thread_pool);
+    Defer restore_upload_pool(
+            [&] { env->_obj_storage_upload_thread_pool = std::move(saved_upload_pool); });
+    ASSERT_TRUE(ThreadPoolBuilder("rewrite_scope_upload")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&env->_obj_storage_upload_thread_pool)
+                        .ok());
+
+    auto& factory = ObjStorageClientFactory::instance();
+    auto saved_cache = std::move(factory._client_cache);
+    auto registry = std::make_shared<S3ClientRegistry>();
+    registry->init_cache(0, 300);
+    factory.set_client_cache([&](const ObjStorageClientConfig& config, const std::string& bucket) {
+        auto result = registry->get_or_create(
+                {.config = config, .bucket = bucket},
+                [&](const S3ClientKey&) -> Result<S3ClientRegistry::Client> {
+                    return std::make_shared<RewriteScopeS3Client>(objects);
+                });
+        DORIS_CHECK(result.has_value());
+        return ObjStorageClientBuildResult {.client = std::move(result).value()};
+    });
+    Defer restore_factory([&] { factory._client_cache.swap(saved_cache); });
+
+    auto data_sink = build_local_delete_sink(bucket_uri + "out", 3);
+    data_sink.iceberg_delete_sink.__set_file_type(TFileType::FILE_S3);
+    data_sink.iceberg_delete_sink.__set_hadoop_config({{"AWS_ENDPOINT", "http://scope.invalid"},
+                                                       {"AWS_REGION", "us-east-1"},
+                                                       {"AWS_ACCESS_KEY", "scope-ak"},
+                                                       {"AWS_SECRET_KEY", "scope-sk"}});
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto sink = std::make_shared<VIcebergDeleteSink>(data_sink, output_exprs, nullptr, nullptr);
+    ASSERT_TRUE(sink->init_properties(&pool).ok());
+    sink->_state = &state;
+    for (const auto& commit : source_sink->_commit_data_list) {
+        TIcebergDeleteFileDesc descriptor;
+        descriptor.__set_content(3);
+        descriptor.__set_path(bucket_uri + "old.puffin");
+        descriptor.__set_file_size(commit.file_size);
+        descriptor.__set_content_offset(commit.content_offset);
+        descriptor.__set_content_size_in_bytes(commit.content_size_in_bytes);
+        sink->_rewritable_delete_files[commit.referenced_data_file_path] = {descriptor};
+    }
+    ASSERT_EQ(sink->_rewritable_delete_files.size(), 3);
+    // Model a source scanner that has closed before async finalize starts.
+    ASSERT_EQ(registry->stats().live, 0);
+    ASSERT_TRUE(sink->_write_deletion_vector_files(new_deletions).ok());
+    env->_obj_storage_upload_thread_pool->wait();
+    ASSERT_EQ(sink->_commit_data_list.size(), 3);
+    EXPECT_EQ(registry->stats().created, 1);
+    EXPECT_EQ(registry->stats().live, 1); // Output filesystem now owns the client.
+    EXPECT_EQ(registry->stats().cached, 0);
+    for (const auto& commit : sink->_commit_data_list) {
+        EXPECT_EQ(commit.row_count, 2);
+        EXPECT_EQ(commit.affected_rows, 1);
+        const auto& contents = objects->at(commit.file_path.substr(bucket_uri.size()));
+        DeletionVector positions;
+        ASSERT_TRUE(decode_iceberg_deletion_vector_buffer(
+                            contents.data() + commit.content_offset,
+                            static_cast<size_t>(commit.content_size_in_bytes), &positions)
+                            .ok());
+        EXPECT_EQ(positions.cardinality(), 2);
+        EXPECT_TRUE(positions.contains(uint64_t {1}));
+        EXPECT_TRUE(positions.contains(uint64_t {3}));
+    }
+    sink.reset();
+    EXPECT_EQ(registry->stats().live, 0);
+    EXPECT_EQ(registry->stats().indexed, 0);
 }
 
 } // namespace doris

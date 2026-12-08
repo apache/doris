@@ -79,6 +79,7 @@ Status load_rewritable_delete_rows(RuntimeState* state, RuntimeProfile* profile,
                                    const std::map<std::string, std::string>& hadoop_conf,
                                    TFileType::type file_type,
                                    const std::vector<TNetworkAddress>& broker_addresses,
+                                   const std::shared_ptr<S3ClientScope>& s3_client_scope,
                                    roaring::Roaring64Map* rows_to_delete) {
     if (rows_to_delete == nullptr) {
         return Status::InvalidArgument("rows_to_delete is null");
@@ -96,11 +97,7 @@ Status load_rewritable_delete_rows(RuntimeState* state, RuntimeProfile* profile,
     options.scan_params = &params;
     options.io_ctx = &delete_file_io_ctx.io_ctx;
     options.batch_size = 102400;
-    // One rewrite reads several old delete files before creating its output
-    // filesystem. Keep their client alive across these short-lived readers.
-    if (file_type == TFileType::FILE_S3) {
-        options.s3_client_scope = std::make_shared<S3ClientScope>();
-    }
+    options.s3_client_scope = s3_client_scope;
 
     for (const auto& delete_file : delete_files) {
         if (is_iceberg_deletion_vector(delete_file)) {
@@ -650,6 +647,12 @@ std::string VIcebergDeleteSink::_get_file_extension() const {
 Status VIcebergDeleteSink::_write_deletion_vector_files(
         const std::map<std::string, IcebergFileDeletion>& file_deletions) {
     DORIS_CHECK(_output_location.has_value());
+    std::shared_ptr<S3ClientScope> s3_client_scope;
+    // Source scanners can close before this async finalize. Keep one client
+    // across all data-file groups until the output filesystem takes ownership.
+    if (_file_type == TFileType::FILE_S3) {
+        s3_client_scope = std::make_shared<S3ClientScope>();
+    }
     std::vector<DeletionVectorBlob> blobs;
     for (const auto& [data_file_path, deletion] : file_deletions) {
         if (deletion.rows_to_delete.isEmpty()) {
@@ -663,7 +666,7 @@ Status VIcebergDeleteSink::_write_deletion_vector_files(
             roaring::Roaring64Map previous_rows;
             RETURN_IF_ERROR(load_rewritable_delete_rows(
                     _state, _state->runtime_profile(), data_file_path, previous_delete_it->second,
-                    _hadoop_conf, _file_type, _broker_addresses, &previous_rows));
+                    _hadoop_conf, _file_type, _broker_addresses, s3_client_scope, &previous_rows));
             merged_rows |= previous_rows;
         }
 
