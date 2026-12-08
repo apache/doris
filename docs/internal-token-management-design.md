@@ -50,7 +50,7 @@ flowchart LR
 - 现有 BE 导入、事务调用继续直接发送 token，不改成发送前签名。
 - 采用 auth token 的 FE 间 RPC 继续发送 token 值；不要求统一迁移成签名。
 - 不新增 Edit Log operation，复用 `OP_HEARTBEAT`。
-- 支持先滚动升级 BE、再滚动升级 FE。
+- 升级前提：先完成全部 BE 的升级，再滚动升级 FE。
 - 新版本 Master 接管后可以启用新机制，不以所有 FE 都升级完成作为前提。
 
 **保证范围：新机制已经提交的 token 状态，在满足 Doris 正常元数据复制和选主保证的新版本 Master 之间连续恢复。**
@@ -335,7 +335,7 @@ lastSuccessfulHeartbeatRequestTime[node] > tokenChangeTime
 - 对新 BE，心跳安装完整快照后才返回成功，因此满足条件可以确认这次请求携带的准备状态已安装。
 - 对新 FE，ping 和日志回放是独立路径，因此满足条件不能严格确认 token 已安装。允许它在启用时仍然落后，不为此给 ping 增加额外的成功条件。
 
-等待集合包含参与新机制的新 FE、新 BE；支持情况需从明确版本范围或能力信息判断。旧 FE 的原始 token 调用继续经 Master 获取和校验，不被误判为支持完整列表。
+等待集合包含当前目标 FE、BE，不区分版本或能力字段。全部 BE 必须先于 FE 完成升级；新旧 FE 都按变更后的成功 ping 判断通信条件，不把 ping 当作完整列表已安装的证明。旧 FE 的原始 token 调用继续经 Master 获取和校验。
 
 等待期间加入的新节点若参与相关服务，应加入等待集合，保留本次原始超时截止点，避免节点变化无限延长轮转。移除的节点不再等待。
 
@@ -474,10 +474,10 @@ Master 角色变化后，原任期的定时任务、心跳回调不得继续触�
 
 ## 10. 滚动升级和回滚边界
 
-### 10.1 推荐顺序
+### 10.1 必须遵守的升级顺序
 
 ```text
-逐台升级 BE
+逐台升级全部 BE，完成后
     → 逐台升级 FE
     → 新版本 Master 接管并使用新机制
     → 后续继续升级剩余 FE
@@ -493,10 +493,10 @@ Master 角色变化后，原任期的定时任务、心跳回调不得继续触�
 | 旧 Master、新非 Master FE | 现有 token 获取、校验继续请求旧 Master，不让本地新结构成为权威 |
 | 新 Master、新 BE | 完整快照和 `auth_token` 同时广播，BE 原子安装 |
 | 新 Master、旧 FE | 旧 FE 忽略新 JSON 字段；其已有获取、校验 RPC 继续请求新 Master |
-| 新 Master、旧 BE | 旧 BE 读取 `auth_token`，忽略新字段；只能保证旧协议兼容，不能提前安装候选 token |
+| 新 Master、旧 BE | 不属于支持的升级组合；必须先完成全部 BE 升级 |
 | 新机制启用后旧 FE 再当选 Master | 排除在保证范围之外，按升级失败处理 |
 
-推荐先升级全部 BE，是因为旧 BE 无法接收准备阶段的新 token。例如准备 T2 时 `auth_token` 仍是 T1，旧 BE 即使心跳成功也只有 T1。不能把它计入 T2 的提前安装确认；兼容旧字段不等于支持新轮转保证。
+必须先升级全部 BE，因为旧 BE 无法接收准备阶段的新 token。例如准备 T2 时 `auth_token` 仍是 T1，旧 BE 即使心跳成功也只有 T1。实现依赖这一升级前提，不增加能力协商或版本判断。
 
 旧 FE 同样不能因心跳时间达标，就被记为安装了完整列表。它仍能通过既有 Master RPC 使用原始 token；新旧 FE 都不通过 `replayedJournalId` 判断轮转是否可以推进。
 
@@ -660,11 +660,11 @@ Master 已删除 T0，离线于心跳链路的 BE 仍保存 T0，并且可能仍
 
 **结果：** 它可能继续接受 T0，直到安装新列表。没有 token 过期时间，就没有独立于同步的自动撤销上界。若要求强制即时撤销，需要额外隔离或认证策略，本方案不承诺。
 
-### Case 21：新 Master 与旧 BE 的字段兼容
+### Case 21：违反升级顺序时的新 Master 与旧 BE
 
 准备阶段心跳为 `tokens=[T0,T1,T2]`、active=T1、`auth_token=B`。旧 BE 忽略列表，只看到 B。
 
-**结果：** 心跳兼容，但旧 BE 没有 T2。启用后第一次收到 `auth_token=C` 才能安装 C，因此不能把准备阶段的成功心跳当作新 token 安装确认。推荐的 BE 优先升级顺序避免了这个正常路径缺口。
+**结果：** 旧 BE 没有 T2，但实现不会区分它的能力，变更后的成功心跳仍会满足等待条件。启用后它首次收到 `auth_token=C` 才能安装 C，期间可能认证失败。因此该组合不在支持范围内，必须先完成全部 BE 升级。
 
 ### Case 22：混合 FE 版本，新 Master 工作正常
 
@@ -745,7 +745,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 
 新签名接口的业务接入单独实施，不把它混入现有调用的机械替换。
 
-实际 Thrift 字段使用 `tokens`（16）、`active_signing_token_id`（17），兼容字段仍为 `auth_token`（13）。原方案的 `token_journal_id`（18）已移除，编号保留、不复用。BE heartbeat 和 FE ping 响应增加可选能力字段 `supports_internal_token_list`、`supportsInternalTokenList`；它们只表示协议能力，不是某轮 token 的安装 ACK。BE 的线程安全状态封装在 `runtime/internal_token_manager.h/.cpp` 中。
+实际 Thrift 字段使用 `tokens`（16）、`active_signing_token_id`（17），兼容字段仍为 `auth_token`（13）。原方案的 `token_journal_id`（18）已移除，编号保留、不复用。BE heartbeat 和 FE ping 响应不再携带 token 列表能力字段。`TBackendInfo` 的 13 号字段按 master 的分配保留给 `supports_lance_approx_mode`，不用于 token；原 `TFrontendPingFrontendResult.supportsInternalTokenList`（12）的编号保留、不复用。BE 的线程安全状态封装在 `runtime/internal_token_manager.h/.cpp` 中。
 
 ## 14. 实现后的验证清单
 

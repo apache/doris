@@ -3392,7 +3392,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         result.setQueryPort(0);
         result.setRpcPort(0);
         result.setReplayedJournalId(0);
-        result.setSupportsInternalTokenList(true);
         result.setVersion(Version.DORIS_BUILD_VERSION + "-" + Version.DORIS_BUILD_SHORT_HASH);
         if (isReady) {
             if (request.getClusterId() != Env.getCurrentEnv().getClusterId()) {

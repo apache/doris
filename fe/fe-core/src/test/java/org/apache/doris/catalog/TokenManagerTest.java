@@ -113,16 +113,16 @@ class TokenManagerTest {
         assertEquals(active, heartbeat.getActiveSigningTokenId());
 
         // The response arrives after publication, but its request preceded publication.
-        manager.recordHeartbeat("FE:follower", 7, oldRequest, 1, true, true);
-        manager.recordHeartbeat("BE:1", 7, now.get(), 1, true, true);
+        manager.recordHeartbeat("FE:follower", 7, oldRequest, 1, true);
+        manager.recordHeartbeat("BE:1", 7, now.get(), 1, true);
         manager.advance(env, nodes);
         assertSame(pending, manager.getSnapshot()); // Equality is not after the change either.
 
         now.incrementAndGet();
-        manager.recordHeartbeat("FE:follower", 7, now.get(), 1, true, true);
+        manager.recordHeartbeat("FE:follower", 7, now.get(), 1, true);
         manager.advance(env, nodes);
         assertSame(pending, manager.getSnapshot());
-        manager.recordHeartbeat("BE:1", 7, now.get(), 1, true, true);
+        manager.recordHeartbeat("BE:1", 7, now.get(), 1, true);
         manager.advance(env, nodes);
         assertFalse(manager.getSnapshot().hasPendingToken());
         assertNotEquals(active, manager.getSnapshot().getActiveSigningTokenId());
@@ -134,27 +134,27 @@ class TokenManagerTest {
         Set<String> nodes = Set.of("BE:1");
         Snapshot pending = prepare(nodes);
         now.incrementAndGet();
-        manager.recordHeartbeat("BE:1", 6, now.get(), 1, true, true);
+        manager.recordHeartbeat("BE:1", 6, now.get(), 1, true);
         manager.advance(env, nodes);
         assertSame(pending, manager.getSnapshot());
         long first = now.incrementAndGet();
-        manager.recordHeartbeat("BE:1", 7, first + 1, 0, false, false);
-        manager.recordHeartbeat("BE:1", 7, first, 1, true, true);
+        manager.recordHeartbeat("BE:1", 7, first + 1, 0, false);
+        manager.recordHeartbeat("BE:1", 7, first, 1, true);
         manager.advance(env, nodes);
         assertSame(pending, manager.getSnapshot());
         now.addAndGet(2);
-        manager.recordHeartbeat("BE:1", 7, now.get(), 2, true, true);
+        manager.recordHeartbeat("BE:1", 7, now.get(), 2, true);
         manager.advance(env, nodes);
         assertFalse(manager.getSnapshot().hasPendingToken());
     }
 
     @Test
-    void legacyBackendDoesNotConfirmCandidateButTimeoutCanActivate() {
-        Set<String> nodes = Set.of("BE:old", "FE:old");
+    void failedBackendHeartbeatWaitsUntilTimeout() {
+        Set<String> nodes = Set.of("BE:1", "FE:follower");
         Snapshot pending = prepare(nodes);
         now.incrementAndGet();
-        manager.recordHeartbeat("BE:old", 7, now.get(), 1, false, true);
-        manager.recordHeartbeat("FE:old", 7, now.get(), 1, false, true);
+        manager.recordHeartbeat("BE:1", 7, now.get(), 1, false);
+        manager.recordHeartbeat("FE:follower", 7, now.get(), 1, true);
         manager.advance(env, nodes);
         assertSame(pending, manager.getSnapshot());
         now.addAndGet(TimeUnit.SECONDS.toNanos(10));
@@ -203,7 +203,7 @@ class TokenManagerTest {
         manager.advance(env, Set.of("BE:1"));
         assertTrue(manager.getSnapshot().hasPendingToken());
         now.incrementAndGet();
-        manager.recordHeartbeat("BE:1", 8, now.get(), 1, true, true);
+        manager.recordHeartbeat("BE:1", 8, now.get(), 1, true);
         manager.advance(env, Set.of("BE:1"));
 
         HbPackage activation = committed.get(committed.size() - 1);

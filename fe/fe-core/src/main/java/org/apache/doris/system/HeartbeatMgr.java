@@ -246,10 +246,10 @@ public class HeartbeatMgr extends MasterDaemon {
     }
 
     private static void recordTokenHeartbeat(String node, long epoch, long requestTime,
-            long processId, boolean supportsTokenList, boolean success) {
+            long processId, boolean success) {
         Env env = Env.getCurrentEnv();
         if (env.isMaster() && env.getEpoch() == epoch) {
-            env.getTokenManager().recordHeartbeat(node, epoch, requestTime, processId, supportsTokenList, success);
+            env.getTokenManager().recordHeartbeat(node, epoch, requestTime, processId, success);
         }
     }
 
@@ -387,7 +387,6 @@ public class HeartbeatMgr extends MasterDaemon {
             long requestTime = tokenManager.heartbeatRequestTime();
             long epoch = masterInfo.get().getEpoch();
             long processId = 0;
-            boolean supportsTokenList = false;
             try {
                 TMasterInfo copiedMasterInfo = new TMasterInfo(masterInfo.get());
                 epoch = copiedMasterInfo.getEpoch();
@@ -470,8 +469,6 @@ public class HeartbeatMgr extends MasterDaemon {
                     }
                     long beStartTime = tBackendInfo.getBeStartTime();
                     processId = beStartTime;
-                    supportsTokenList = tBackendInfo.isSetSupportsInternalTokenList()
-                            && tBackendInfo.isSupportsInternalTokenList();
                     String nodeRole = Tag.VALUE_MIX;
                     if (tBackendInfo.isSetBeNodeRole()) {
                         nodeRole = tBackendInfo.getBeNodeRole().toLowerCase(Locale.ROOT);
@@ -504,7 +501,7 @@ public class HeartbeatMgr extends MasterDaemon {
                 return new BackendHbResponse(backendId, backend.getHost(), backend.getLastUpdateMs(),
                         Strings.isNullOrEmpty(e.getMessage()) ? "got exception" : e.getMessage());
             } finally {
-                recordTokenHeartbeat("BE:" + backendId, epoch, requestTime, processId, supportsTokenList, ok);
+                recordTokenHeartbeat("BE:" + backendId, epoch, requestTime, processId, ok);
                 if (client != null) {
                     if (ok) {
                         ClientPool.backendHeartbeatPool.returnObject(beAddr, client, peerHost);
@@ -557,7 +554,6 @@ public class HeartbeatMgr extends MasterDaemon {
             long requestTime = Env.getCurrentEnv().getTokenManager().heartbeatRequestTime();
             long epoch = Env.getCurrentEnv().getEpoch();
             long processId = 0;
-            boolean supportsTokenList = false;
             boolean heartbeatSuccess = false;
             try {
                 client = ClientPool.frontendHeartbeatPool.borrowObject(addr);
@@ -568,8 +564,6 @@ public class HeartbeatMgr extends MasterDaemon {
                 if (result.getStatus() == TFrontendPingFrontendStatusCode.OK) {
                     heartbeatSuccess = true;
                     processId = result.getProcessUUID();
-                    supportsTokenList = result.isSetSupportsInternalTokenList()
-                            && result.isSupportsInternalTokenList();
                     return new FrontendHbResponse(fe.getNodeName(), result.getQueryPort(),
                             result.getRpcPort(), result.getArrowFlightSqlPort(), result.getReplayedJournalId(),
                             System.currentTimeMillis(), result.getVersion(), result.getLastStartupTime(),
@@ -583,7 +577,7 @@ public class HeartbeatMgr extends MasterDaemon {
                         Strings.isNullOrEmpty(e.getMessage()) ? "got exception" : e.getMessage());
             } finally {
                 recordTokenHeartbeat("FE:" + fe.getNodeName(), epoch, requestTime,
-                        processId, supportsTokenList, heartbeatSuccess);
+                        processId, heartbeatSuccess);
                 if (ok) {
                     ClientPool.frontendHeartbeatPool.returnObject(addr, client);
                 } else {

@@ -140,13 +140,11 @@ public class TokenManager {
     private static final class HeartbeatState {
         private final long requestTime;
         private final long processId;
-        private final boolean supportsTokenList;
         private final boolean success;
 
-        private HeartbeatState(long requestTime, long processId, boolean supportsTokenList, boolean success) {
+        private HeartbeatState(long requestTime, long processId, boolean success) {
             this.requestTime = requestTime;
             this.processId = processId;
-            this.supportsTokenList = supportsTokenList;
             this.success = success;
         }
     }
@@ -235,7 +233,7 @@ public class TokenManager {
     }
 
     public synchronized void recordHeartbeat(String node, long epoch, long requestTime,
-            long processId, boolean supportsTokenList, boolean success) {
+            long processId, boolean success) {
         if (!masterInitialized || epoch != masterEpoch) {
             return;
         }
@@ -247,7 +245,7 @@ public class TokenManager {
             LOG.debug("Replacing internal token heartbeat state for restarted node {}", node);
         }
         // Replace rather than carry forward a confirmation when the process changes or a request fails.
-        heartbeats.put(node, new HeartbeatState(requestTime, processId, supportsTokenList, success));
+        heartbeats.put(node, new HeartbeatState(requestTime, processId, success));
     }
 
     public synchronized void advance(Env env, Set<String> nodes) {
@@ -290,10 +288,7 @@ public class TokenManager {
         if (heartbeat == null || !heartbeat.success) {
             return false;
         }
-        // Old FEs keep delegating raw-token authentication to the Master. Old BEs cannot preinstall.
-        if (!heartbeat.supportsTokenList) {
-            return node.startsWith("FE:");
-        }
+        // All BEs must be upgraded before FEs, so successful BE heartbeats install the token list.
         // For FE this proves successful communication, not that journal replay has caught up.
         return heartbeat.requestTime > tokenChangeTime;
     }
