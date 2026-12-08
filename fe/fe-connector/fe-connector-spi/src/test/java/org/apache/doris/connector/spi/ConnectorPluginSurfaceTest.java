@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 46 adds retained metadata estimates after API 45 search filters and vector requests.
-        Assertions.assertEquals("46.0", version.getProperty("api.version"));
+        // Major 47 adds rewrite-group session overrides after API 46 introduced retained metadata estimates.
+        Assertions.assertEquals("47.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -127,6 +127,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorColumn.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
+            org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,
