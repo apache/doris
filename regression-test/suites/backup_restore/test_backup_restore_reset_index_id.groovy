@@ -116,8 +116,10 @@ suite("test_backup_restore_reset_index_id", "backup_restore,nonConcurrent") {
 
         def oldIndexNgramBfId = query_table_index_id("idx_ngrambf")
         def oldIndexExtraNgram = query_table_index_id("idx_extra_ngram")
+        def oldIndexExtraInverted = query_table_index_id("idx_extra_inverted")
         logger.info("the exists index id of idx_ngrambf is ${oldIndexNgramBfId}")
-        logger.info("the exists index id of idx_ngrambf is ${oldIndexExtraNgram}")
+        logger.info("the exists index id of idx_extra_ngram is ${oldIndexExtraNgram}")
+        logger.info("the exists index id of idx_extra_inverted is ${oldIndexExtraInverted}")
 
         sql "DROP TABLE ${dbName}.${tableName}"
 
@@ -137,21 +139,36 @@ suite("test_backup_restore_reset_index_id", "backup_restore,nonConcurrent") {
         indexes = sql_return_maparray "SHOW INDEX FROM ${dbName}.${tableName}"
         logger.info("current indexes: ${indexes}")
 
+        // Secondary index IDs are table-scoped and embedded in .idx files, so RESTORE must keep them
+        // unchanged even if deprecated restore_reset_index_id = true is set.
         def newIndexNgramBfId = query_table_index_id("idx_ngrambf")
         def newIndexExtraNgram = query_table_index_id("idx_extra_ngram")
-        assertTrue(oldIndexNgramBfId != newIndexNgramBfId, "old index id ${oldIndexNgramBfId}, new index id ${newIndexNgramBfId}")
-        assertTrue(oldIndexExtraNgram != newIndexExtraNgram, "old index id ${oldIndexExtraNgram}, new index id ${newIndexExtraNgram}")
+        def newIndexExtraInverted = query_table_index_id("idx_extra_inverted")
+        assertEquals(oldIndexNgramBfId, newIndexNgramBfId, "old index id ${oldIndexNgramBfId}, new index id ${newIndexNgramBfId}")
+        assertEquals(oldIndexExtraNgram, newIndexExtraNgram, "old index id ${oldIndexExtraNgram}, new index id ${newIndexExtraNgram}")
+        assertEquals(oldIndexExtraInverted, newIndexExtraInverted, "old index id ${oldIndexExtraInverted}, new index id ${newIndexExtraInverted}")
 
         def indexNgramBfId = query_tablet_schema_index_id("idx_ngrambf")
         def indexExtraNgram = query_tablet_schema_index_id("idx_extra_ngram")
+        def indexExtraInverted = query_tablet_schema_index_id("idx_extra_inverted")
         assertEquals(indexNgramBfId, newIndexNgramBfId.toLong(), "tablet index id ${indexNgramBfId}, new index id ${newIndexNgramBfId}")
         assertEquals(indexExtraNgram, newIndexExtraNgram.toLong(), "tablet index id ${indexExtraNgram}, new index id ${newIndexExtraNgram}")
+        assertEquals(indexExtraInverted, newIndexExtraInverted.toLong(), "tablet index id ${indexExtraInverted}, new index id ${newIndexExtraInverted}")
 
         indexNgramBfId = query_rowset_schema_index_id("idx_ngrambf")
         indexExtraNgram = query_rowset_schema_index_id("idx_extra_ngram")
+        indexExtraInverted = query_rowset_schema_index_id("idx_extra_inverted")
         assertEquals(indexNgramBfId, newIndexNgramBfId.toLong(), "tablet index id ${indexNgramBfId}, new index id ${newIndexNgramBfId}")
         assertEquals(indexExtraNgram, newIndexExtraNgram.toLong(), "tablet index id ${indexExtraNgram}, new index id ${newIndexExtraNgram}")
+        assertEquals(indexExtraInverted, newIndexExtraInverted.toLong(), "tablet index id ${indexExtraInverted}, new index id ${newIndexExtraInverted}")
+
+        sql """ set enable_match_without_inverted_index = false """
+        sql """ set enable_fallback_on_missing_inverted_index = false """
+        def matchRes = sql """ SELECT * FROM ${dbName}.${tableName} WHERE extra MATCH_ANY "index_test" """
+        assertEquals(numRows + 1, matchRes.size())
     } finally {
+        sql """ set enable_match_without_inverted_index = true """
+        sql """ set enable_fallback_on_missing_inverted_index = true """
         sql """ ADMIN SET FRONTEND CONFIG ("restore_reset_index_id" = "false") """
     }
 
