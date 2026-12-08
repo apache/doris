@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// See docs/timestamptz-auto-partition-name.md for the UTC input contract and its limits.
+// UTC input contract and name lookup limits:
+// https://doris.apache.org/docs/dev/sql-manual/sql-functions/scalar-functions/string-functions/auto-partition-name/#timestamptz-list-names
 suite("test_timestamptz_auto_partition_rejected_rows") {
     sql "SET time_zone = '+00:00'"
     sql "SET enable_insert_strict = false"

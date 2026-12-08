@@ -15,7 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// See docs/timestamptz-auto-partition-name.md for the UTC input contract and its limits.
+// UTC input contract and name lookup limits:
+// https://doris.apache.org/docs/dev/sql-manual/sql-functions/scalar-functions/string-functions/auto-partition-name/#timestamptz-list-names
 suite("test_timestamptz_auto_partition_name") {
     sql "SET time_zone = '+08:00'"
     sql "DROP TABLE IF EXISTS tz_auto_name_scale6"
