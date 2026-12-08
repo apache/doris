@@ -1295,7 +1295,7 @@ DECLARE_String(python_venv_root_path);
 // python interpreter paths used by venv, e.g. /usr/bin/python3.7:/usr/bin/python3.6
 DECLARE_String(python_venv_interpreter_paths);
 // Maximum total number of Python UDF processes across all function pools on this BE.
-// 0 means use CPU core count as default; negative values mean unlimited.
+// Values <= 0 use the CPU core count as the default.
 DECLARE_mInt32(max_python_process_num);
 // Memory limit in bytes for all Python UDF processes; warning is logged when exceeded
 DECLARE_mInt64(python_udf_processes_memory_limit_bytes);

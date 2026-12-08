@@ -83,16 +83,18 @@ Status PythonClient::close() {
             LOG(WARNING) << "Error closing Python client writer: " << writer_res.message();
         }
     }
-    // Release the client count even when error handling has already reset the writer.
+    // Release the process slot even when error handling has already reset the writer.
     _inited = false;
     _begin = false;
     _arrow_client.reset();
     _writer.reset();
     _reader.reset();
-    _process.reset();
+    ProcessPtr process = std::move(_process);
     if (_runtime) {
-        _runtime->release_client();
+        _runtime->release_process(std::move(process));
         _runtime.reset();
+    } else {
+        process.reset();
     }
 
     return Status::OK();

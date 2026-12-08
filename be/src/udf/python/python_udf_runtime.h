@@ -19,10 +19,14 @@
 
 #include <unistd.h>
 
+#include <atomic>
 #include <boost/process.hpp>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <optional>
 
 #include "common/status.h"
 #include "udf/python/python_env.h"
@@ -30,6 +34,7 @@
 namespace doris {
 
 struct UserFunctionCacheEntry;
+class ProcessQuota;
 
 static const char* UNIX_SOCKET_PREFIX = "grpc+unix://";
 // Use /tmp directory for Unix socket to avoid path length limit (max 107 chars)
@@ -66,19 +71,93 @@ inline std::string get_fight_server_path() {
                        FLIGHT_SERVER_FILENAME);
 }
 
+// Move-only RAII token representing a single physical Python process slot in ProcessQuota.
+class ProcessPermit {
+public:
+    ProcessPermit() = default;
+    ProcessPermit(ProcessPermit&& other) noexcept
+            : _quota(std::move(other._quota)), _stopping(other._stopping) {
+        other._stopping = false;
+    }
+    ProcessPermit& operator=(ProcessPermit&& other) noexcept {
+        if (this != &other) {
+            reset();
+            _quota = std::move(other._quota);
+            _stopping = other._stopping;
+            other._stopping = false;
+        }
+        return *this;
+    }
+    ProcessPermit(const ProcessPermit&) = delete;
+    ProcessPermit& operator=(const ProcessPermit&) = delete;
+    ~ProcessPermit() { reset(); }
+
+    void mark_stopping();
+    void reset();
+    explicit operator bool() const { return _quota != nullptr; }
+
+private:
+    friend class ProcessQuota;
+    explicit ProcessPermit(std::shared_ptr<ProcessQuota> quota) : _quota(std::move(quota)) {}
+
+    std::shared_ptr<ProcessQuota> _quota;
+    bool _stopping = false;
+};
+
+// BE-wide Python process slot ledger synchronized with config::max_python_process_num.
+class ProcessQuota : public std::enable_shared_from_this<ProcessQuota> {
+public:
+    enum class WaitResult { ACQUIRED, CLOSED, FULL_NO_STOPPING, RETRY };
+
+    static std::shared_ptr<ProcessQuota> create();
+
+    std::optional<ProcessPermit> try_acquire();
+    WaitResult try_acquire_or_wait(std::chrono::steady_clock::time_point wait_until,
+                                   std::optional<ProcessPermit>* out_permit);
+
+    bool needs_more_eviction() const;
+    bool is_over_limit_excluding_stopping() const;
+    bool is_closed() const;
+    void close();
+
+    size_t used() const;
+    size_t stopping() const;
+    size_t limit() const;
+
+private:
+    friend class ProcessPermit;
+    friend void update_all_process_quotas(int32_t raw_limit);
+
+    ProcessQuota() = default;
+
+    static size_t _parse_limit(int32_t raw_limit);
+    void _update_limit(int32_t raw_limit);
+    void _inc_stopping();
+    void _release(bool was_stopping);
+
+    mutable std::mutex _mutex;
+    std::condition_variable _cv;
+    size_t _limit = 1;
+    size_t _used = 0;
+    size_t _stopping = 0;
+    bool _closed = false;
+};
+
 class PythonUDFProcess;
 
 using ProcessPtr = std::shared_ptr<PythonUDFProcess>;
 
 class PythonUDFProcess {
 public:
-    static Status create(const PythonVersion& version, ProcessPtr* process);
+    static Status create(const PythonVersion& version, ProcessPermit permit, ProcessPtr* process);
 
-    PythonUDFProcess(boost::process::child child, boost::process::ipstream output_stream)
+    PythonUDFProcess(boost::process::child child, boost::process::ipstream output_stream,
+                     ProcessPermit permit = {})
             : _is_shutdown(false),
               _child_pid(child.id()),
               _uri(get_unix_socket_path(_child_pid)),
               _unix_socket_file_path(get_unix_socket_file_path(_child_pid)),
+              _quota_permit(std::move(permit)),
               _child(std::move(child)),
               _output_stream(std::move(output_stream)) {}
 
@@ -88,11 +167,13 @@ public:
 
     const std::string& get_socket_file_path() const { return _unix_socket_file_path; }
 
-    bool is_shutdown() const { return _is_shutdown; }
+    bool is_shutdown() const { return _is_shutdown.load(std::memory_order_acquire); }
 
-    bool is_alive() const { return !_is_shutdown && _child.running(); }
+    bool is_alive() const;
 
-    void remove_unix_socket();
+    void mark_stopping();
+
+    void remove_unix_socket() const;
 
     void shutdown();
 
@@ -102,8 +183,8 @@ public:
                                                int* exit_status);
 
     // Hand off a killed child that could not be reaped synchronously. The background reaper keeps
-    // waitpid ownership so a later child exit will not become a zombie under BE.
-    static void enqueue_child_for_reap(pid_t pid);
+    // waitpid ownership (and any attached ProcessPermit) until the child exits.
+    static void enqueue_child_for_reap(pid_t pid, ProcessPermit permit = {});
 
     std::string to_string() const;
 
@@ -120,6 +201,11 @@ public:
 #ifdef BE_TEST
     void set_uri_for_test(std::string uri) { _uri = std::move(uri); }
 
+    void set_quota_permit_for_test(ProcessPermit permit) {
+        std::scoped_lock lock(_process_mutex);
+        _quota_permit = std::move(permit);
+    }
+
     static bool wait_background_reaped_for_test(pid_t pid, std::chrono::milliseconds timeout);
 
     // The calling thread's next `count` waits for a child report a timeout without waiting.
@@ -131,12 +217,18 @@ private:
 
     // Keep package files available for lazy imports until this process is destroyed.
     std::shared_ptr<UserFunctionCacheEntry> _package_cache_entry;
-    bool _is_shutdown {false};
+
+    mutable std::mutex _process_mutex;
+    std::condition_variable _shutdown_cv;
+    bool _shutdown_in_progress {false};
+    mutable std::atomic<bool> _is_shutdown {false};
     pid_t _child_pid;
     std::string _uri;
     std::string _unix_socket_file_path;
+    // Declared before _child so reverse destruction closes _child before freeing _quota_permit.
+    mutable ProcessPermit _quota_permit;
     mutable boost::process::child _child;
-    boost::process::ipstream _output_stream;
+    mutable boost::process::ipstream _output_stream;
     std::string _accumulated_log;
 };
 

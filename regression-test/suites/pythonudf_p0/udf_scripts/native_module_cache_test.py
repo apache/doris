@@ -17,6 +17,7 @@
 
 
 import builtins
+import os
 
 
 # Keep the counter outside this module so an unintended reimport is observable.
@@ -28,4 +29,4 @@ def evaluate(value):
         return None
     # This dependency must remain importable after the loader returns.
     from native_module_cache_helper import add_offset
-    return builtins._doris_native_module_loads * 1000 + add_offset(value)
+    return f"{os.getpid()}:{builtins._doris_native_module_loads * 1000 + add_offset(value)}"

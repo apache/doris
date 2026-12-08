@@ -32,10 +32,13 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <vector>
 
+#include "common/config.h"
 #include "common/logging.h"
 #include "cpp/sync_point.h"
 #include "runtime/thread_context.h"
+#include "util/cpu_info.h"
 
 namespace doris {
 
@@ -48,7 +51,183 @@ static constexpr std::chrono::milliseconds PROCESS_TERMINATE_TIMEOUT {1000};
 #endif
 static constexpr std::chrono::milliseconds BACKGROUND_REAP_INTERVAL {1000};
 
-Status PythonUDFProcess::create(const PythonVersion& version, ProcessPtr* process) {
+namespace {
+
+struct QuotaRegistry {
+    std::mutex mutex;
+    std::vector<std::weak_ptr<ProcessQuota>> quotas;
+};
+
+QuotaRegistry& quota_registry() {
+    static auto* registry = new QuotaRegistry();
+    return *registry;
+}
+
+} // namespace
+
+void update_all_process_quotas(int32_t raw_limit) {
+    auto& registry = quota_registry();
+    std::vector<std::shared_ptr<ProcessQuota>> live_quotas;
+    {
+        std::scoped_lock lock(registry.mutex);
+        std::erase_if(registry.quotas, [&live_quotas](const auto& wp) {
+            if (auto sp = wp.lock()) {
+                live_quotas.emplace_back(std::move(sp));
+                return false;
+            }
+            return true;
+        });
+    }
+    for (const auto& quota : live_quotas) {
+        quota->_update_limit(raw_limit);
+    }
+}
+
+namespace config {
+DEFINE_ON_UPDATE(max_python_process_num,
+                 [](int32_t /*old_val*/, int32_t new_val) { update_all_process_quotas(new_val); });
+} // namespace config
+
+void ProcessPermit::mark_stopping() {
+    if (_quota && !_stopping) {
+        _stopping = true;
+        _quota->_inc_stopping();
+    }
+}
+
+void ProcessPermit::reset() {
+    if (_quota) {
+        _quota->_release(_stopping);
+        _quota.reset();
+        _stopping = false;
+    }
+}
+
+size_t ProcessQuota::_parse_limit(int32_t raw_limit) {
+    if (raw_limit <= 0) {
+        return static_cast<size_t>(std::max(1, CpuInfo::num_cores()));
+    }
+    return static_cast<size_t>(raw_limit);
+}
+
+std::shared_ptr<ProcessQuota> ProcessQuota::create() {
+    auto quota = std::shared_ptr<ProcessQuota>(new ProcessQuota());
+    // Acquire config lock first, initialize the unpublished quota, then register it.
+    std::scoped_lock config_lock(*config::get_mutable_string_config_lock());
+    quota->_limit = _parse_limit(config::max_python_process_num);
+    std::scoped_lock registry_lock(quota_registry().mutex);
+    auto& quotas = quota_registry().quotas;
+    std::erase_if(quotas, [](const auto& wp) { return wp.expired(); });
+    quotas.emplace_back(quota);
+    return quota;
+}
+
+void ProcessQuota::_update_limit(int32_t raw_limit) {
+    const size_t new_limit = _parse_limit(raw_limit);
+    bool relaxed = false;
+    {
+        std::scoped_lock lock(_mutex);
+        relaxed = new_limit > _limit;
+        _limit = new_limit;
+    }
+    if (relaxed) {
+        _cv.notify_all();
+    }
+}
+
+void ProcessQuota::_inc_stopping() {
+    std::scoped_lock lock(_mutex);
+    ++_stopping;
+}
+
+void ProcessQuota::_release(bool was_stopping) {
+    {
+        std::scoped_lock lock(_mutex);
+        DCHECK_GT(_used, 0);
+        --_used;
+        if (was_stopping) {
+            DCHECK_GT(_stopping, 0);
+            --_stopping;
+        }
+    }
+    _cv.notify_all();
+}
+
+std::optional<ProcessPermit> ProcessQuota::try_acquire() {
+    std::scoped_lock lock(_mutex);
+    if (_closed || _used >= _limit) {
+        return std::nullopt;
+    }
+    ++_used;
+    return ProcessPermit(shared_from_this());
+}
+
+ProcessQuota::WaitResult ProcessQuota::try_acquire_or_wait(
+        std::chrono::steady_clock::time_point wait_until,
+        std::optional<ProcessPermit>* out_permit) {
+    std::unique_lock<std::mutex> lock(_mutex);
+    if (_closed) {
+        return WaitResult::CLOSED;
+    }
+    if (_used < _limit) {
+        ++_used;
+        ProcessPermit acquired(shared_from_this());
+        lock.unlock();
+        *out_permit = std::move(acquired);
+        return WaitResult::ACQUIRED;
+    }
+    if (_stopping == 0) {
+        return WaitResult::FULL_NO_STOPPING;
+    }
+    if (wait_until > std::chrono::steady_clock::now()) {
+        const size_t prev_used = _used;
+        _cv.wait_until(lock, wait_until, [this, prev_used]() {
+            return _closed || _used < _limit || _used < prev_used || _stopping == 0;
+        });
+    }
+    return _closed ? WaitResult::CLOSED : WaitResult::RETRY;
+}
+
+bool ProcessQuota::needs_more_eviction() const {
+    std::scoped_lock lock(_mutex);
+    return _used > _stopping && (_used - _stopping >= _limit);
+}
+
+bool ProcessQuota::is_over_limit_excluding_stopping() const {
+    std::scoped_lock lock(_mutex);
+    return _used > _stopping && (_used - _stopping > _limit);
+}
+
+bool ProcessQuota::is_closed() const {
+    std::scoped_lock lock(_mutex);
+    return _closed;
+}
+
+void ProcessQuota::close() {
+    {
+        std::scoped_lock lock(_mutex);
+        _closed = true;
+    }
+    _cv.notify_all();
+}
+
+size_t ProcessQuota::used() const {
+    std::scoped_lock lock(_mutex);
+    return _used;
+}
+
+size_t ProcessQuota::stopping() const {
+    std::scoped_lock lock(_mutex);
+    return _stopping;
+}
+
+size_t ProcessQuota::limit() const {
+    std::scoped_lock lock(_mutex);
+    return _limit;
+}
+
+Status PythonUDFProcess::create(const PythonVersion& version, ProcessPermit permit,
+                                ProcessPtr* process) {
     std::vector<std::string> args = {"-u", get_fight_server_path(), get_base_unix_socket_path()};
     boost::process::environment env = boost::this_process::environment();
     boost::process::ipstream child_output;
@@ -86,7 +265,12 @@ Status PythonUDFProcess::create(const PythonVersion& version, ProcessPtr* proces
 
         if (!started_successfully) {
             int exit_status = 0;
-            if (c.running()) {
+            pid_t probe_ret = ::waitpid(child_pid, &exit_status, WNOHANG);
+            while (probe_ret < 0 && errno == EINTR) {
+                probe_ret = ::waitpid(child_pid, &exit_status, WNOHANG);
+            }
+            if (probe_ret == 0) {
+                permit.mark_stopping();
                 // Bound termination as well: boost::process::wait() can block indefinitely.
                 ::kill(child_pid, SIGTERM);
                 auto wait_result =
@@ -100,8 +284,8 @@ Status PythonUDFProcess::create(const PythonVersion& version, ProcessPtr* proces
                             wait_child_exit(child_pid, PROCESS_TERMINATE_TIMEOUT, &exit_status);
                     if (wait_result == ChildExitWaitResult::TIMEOUT ||
                         wait_result == ChildExitWaitResult::ERROR) [[unlikely]] {
-                        // Retain waitpid ownership until the child exits after SIGKILL.
-                        enqueue_child_for_reap(child_pid);
+                        // Retain waitpid ownership and quota permit until the child exits.
+                        enqueue_child_for_reap(child_pid, std::move(permit));
                         c.detach();
                         return Status::InternalError(
                                 "Python server start failed: process did not exit after SIGKILL, "
@@ -109,15 +293,14 @@ Status PythonUDFProcess::create(const PythonVersion& version, ProcessPtr* proces
                                 child_pid);
                     }
                 }
-            } else {
-                wait_child_exit(child_pid, std::chrono::milliseconds(0), &exit_status);
             }
             c.detach();
             return Status::InternalError("Python server start failed: socket file not found at {}",
                                          expected_socket_path);
         }
 
-        *process = std::make_shared<PythonUDFProcess>(std::move(c), std::move(child_output));
+        *process = std::make_shared<PythonUDFProcess>(std::move(c), std::move(child_output),
+                                                      std::move(permit));
     } catch (const std::exception& e) {
         return Status::InternalError("Failed to start Python UDF server: {}", e.what());
     }
@@ -141,9 +324,14 @@ static bool consume_forced_child_exit_timeout() {
 #endif
 
 struct BackgroundChildReaper {
+    struct ReapEntry {
+        pid_t pid = -1;
+        ProcessPermit permit;
+    };
+
     std::mutex mutex;
     std::condition_variable cv;
-    std::deque<pid_t> pids;
+    std::deque<ReapEntry> entries;
 #ifdef BE_TEST
     std::deque<pid_t> reaped_pids;
 #endif
@@ -155,7 +343,7 @@ static BackgroundChildReaper& background_child_reaper() {
     return *reaper;
 }
 
-void PythonUDFProcess::enqueue_child_for_reap(pid_t pid) {
+void PythonUDFProcess::enqueue_child_for_reap(pid_t pid, ProcessPermit permit) {
     if (pid <= 0) [[unlikely]] {
         return;
     }
@@ -163,10 +351,15 @@ void PythonUDFProcess::enqueue_child_for_reap(pid_t pid) {
     auto& reaper = background_child_reaper();
     {
         std::lock_guard<std::mutex> lock(reaper.mutex);
-        if (std::find(reaper.pids.begin(), reaper.pids.end(), pid) != reaper.pids.end()) {
+        auto it = std::find_if(reaper.entries.begin(), reaper.entries.end(),
+                               [pid](const auto& entry) { return entry.pid == pid; });
+        if (it != reaper.entries.end()) {
+            if (!it->permit && permit) {
+                it->permit = std::move(permit);
+            }
             return;
         }
-        reaper.pids.push_back(pid);
+        reaper.entries.push_back(BackgroundChildReaper::ReapEntry {pid, std::move(permit)});
         if (!reaper.thread.joinable()) {
             // This thread only owns pids that were already SIGKILLed but could not be reaped within
             // the bounded shutdown wait. Such processes may be stuck in uninterruptible I/O; if they
@@ -174,42 +367,50 @@ void PythonUDFProcess::enqueue_child_for_reap(pid_t pid) {
             // asynchronously so foreground shutdown remains bounded without dropping wait ownership.
             reaper.thread = std::thread([]() {
                 SCOPED_INIT_THREAD_CONTEXT();
-                std::deque<pid_t> pending_pids;
+                std::deque<BackgroundChildReaper::ReapEntry> pending_entries;
                 while (true) {
                     auto& reaper_ref = background_child_reaper();
                     std::unique_lock<std::mutex> lock(reaper_ref.mutex);
-                    if (pending_pids.empty()) {
+                    if (pending_entries.empty()) {
                         reaper_ref.cv.wait(lock,
-                                           [&reaper_ref]() { return !reaper_ref.pids.empty(); });
+                                           [&reaper_ref]() { return !reaper_ref.entries.empty(); });
                     } else {
                         reaper_ref.cv.wait_for(lock, BACKGROUND_REAP_INTERVAL);
                     }
-                    pending_pids.insert(pending_pids.end(), reaper_ref.pids.begin(),
-                                        reaper_ref.pids.end());
-                    reaper_ref.pids.clear();
-                    std::deque<pid_t> pids;
-                    pids.swap(pending_pids);
+                    for (auto& entry : reaper_ref.entries) {
+                        pending_entries.push_back(std::move(entry));
+                    }
+                    reaper_ref.entries.clear();
+                    std::deque<BackgroundChildReaper::ReapEntry> batch;
+                    batch.swap(pending_entries);
                     lock.unlock();
 
-                    for (pid_t pending_pid : pids) {
+                    for (auto& entry : batch) {
                         int exit_status = 0;
                         auto wait_result = PythonUDFProcess::wait_child_exit(
-                                pending_pid, std::chrono::milliseconds(0), &exit_status);
+                                entry.pid, std::chrono::milliseconds(0), &exit_status);
                         if (wait_result == ChildExitWaitResult::EXITED ||
                             wait_result == ChildExitWaitResult::ALREADY_REAPED) {
-                            LOG(INFO) << "Background reaped Python process pid=" << pending_pid;
+                            pid_t reaped_pid = entry.pid;
+#ifdef BE_TEST
+                            TEST_SYNC_POINT_CALLBACK(
+                                    "PythonUDFProcess::background_reap:before_release",
+                                    &reaped_pid);
+#endif
+                            LOG(INFO) << "Background reaped Python process pid=" << reaped_pid;
+                            entry.permit.reset();
 #ifdef BE_TEST
                             {
                                 std::lock_guard<std::mutex> reaped_lock(reaper_ref.mutex);
-                                reaper_ref.reaped_pids.push_back(pending_pid);
+                                reaper_ref.reaped_pids.push_back(reaped_pid);
                             }
                             reaper_ref.cv.notify_all();
 #endif
                         } else if (wait_result == ChildExitWaitResult::TIMEOUT) {
-                            pending_pids.push_back(pending_pid);
+                            pending_entries.push_back(std::move(entry));
                         } else {
-                            LOG(WARNING) << "Background failed to reap Python process pid="
-                                         << pending_pid;
+                            LOG(WARNING)
+                                    << "Background failed to reap Python process pid=" << entry.pid;
                         }
                     }
                 }
@@ -267,7 +468,43 @@ PythonUDFProcess::ChildExitWaitResult PythonUDFProcess::wait_child_exit(
     }
 }
 
-void PythonUDFProcess::remove_unix_socket() {
+void PythonUDFProcess::mark_stopping() {
+    std::scoped_lock lock(_process_mutex);
+    if (!_is_shutdown.load(std::memory_order_acquire)) {
+        _quota_permit.mark_stopping();
+    }
+}
+
+bool PythonUDFProcess::is_alive() const {
+    std::scoped_lock lock(_process_mutex);
+    if (_is_shutdown.load(std::memory_order_acquire) || _shutdown_in_progress || !_child.valid()) {
+        return false;
+    }
+
+    int exit_status = 0;
+    while (true) {
+        pid_t ret = ::waitpid(_child_pid, &exit_status, WNOHANG);
+        if (ret == 0) {
+            return true;
+        }
+        if (ret == _child_pid || (ret < 0 && errno == ECHILD)) {
+            _child.detach();
+            _output_stream.close();
+            remove_unix_socket();
+            _is_shutdown.store(true, std::memory_order_release);
+            _quota_permit.reset();
+            return false;
+        }
+        if (ret < 0 && errno == EINTR) {
+            continue;
+        }
+        LOG(WARNING) << "Failed to probe Python process pid=" << _child_pid << ": "
+                     << std::strerror(errno);
+        return false;
+    }
+}
+
+void PythonUDFProcess::remove_unix_socket() const {
     if (_uri.empty() || _unix_socket_file_path.empty()) return;
 
     if (unlink(_unix_socket_file_path.c_str()) == 0) {
@@ -285,65 +522,84 @@ void PythonUDFProcess::remove_unix_socket() {
 }
 
 void PythonUDFProcess::shutdown() {
-    if (!_child.valid() || _is_shutdown) return;
+    std::unique_lock<std::mutex> lock(_process_mutex);
+    if (!_child.valid() || _is_shutdown.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (_shutdown_in_progress) {
+        _shutdown_cv.wait(lock, [this]() { return !_shutdown_in_progress; });
+        return;
+    }
+    _shutdown_in_progress = true;
+    _quota_permit.mark_stopping();
+    const pid_t pid = _child_pid;
 
     int exit_status = 0;
-    bool exited = !_child.running();
-    bool status_available = false;
-    bool already_reaped = false;
-    if (!exited) {
-        ::kill(_child_pid, SIGTERM);
-        auto wait_result = wait_child_exit(_child_pid, PROCESS_TERMINATE_TIMEOUT, &exit_status);
-        exited = wait_result == ChildExitWaitResult::EXITED ||
-                 wait_result == ChildExitWaitResult::ALREADY_REAPED;
-        status_available = wait_result == ChildExitWaitResult::EXITED;
-        already_reaped = wait_result == ChildExitWaitResult::ALREADY_REAPED;
-    } else {
-        auto wait_result = wait_child_exit(_child_pid, std::chrono::milliseconds(0), &exit_status);
-        status_available = wait_result == ChildExitWaitResult::EXITED;
-        already_reaped = wait_result == ChildExitWaitResult::ALREADY_REAPED;
+    pid_t probe_ret = ::waitpid(pid, &exit_status, WNOHANG);
+    while (probe_ret < 0 && errno == EINTR) {
+        probe_ret = ::waitpid(pid, &exit_status, WNOHANG);
     }
 
+    bool exited = (probe_ret == pid || (probe_ret < 0 && errno == ECHILD));
+    bool status_available = (probe_ret == pid);
+    bool already_reaped = (probe_ret < 0 && errno == ECHILD);
+
     if (!exited) {
-        LOG(WARNING) << "Python process did not terminate gracefully, sending SIGKILL, pid="
-                     << _child_pid;
-        ::kill(_child_pid, SIGKILL);
-        auto wait_result = wait_child_exit(_child_pid, PROCESS_TERMINATE_TIMEOUT, &exit_status);
+        ::kill(pid, SIGTERM);
+        lock.unlock();
+        auto wait_result = wait_child_exit(pid, PROCESS_TERMINATE_TIMEOUT, &exit_status);
         exited = wait_result == ChildExitWaitResult::EXITED ||
                  wait_result == ChildExitWaitResult::ALREADY_REAPED;
         status_available = wait_result == ChildExitWaitResult::EXITED;
         already_reaped = wait_result == ChildExitWaitResult::ALREADY_REAPED;
+        if (!exited) {
+            LOG(WARNING) << "Python process did not terminate gracefully, sending SIGKILL, pid="
+                         << pid;
+            ::kill(pid, SIGKILL);
+            wait_result = wait_child_exit(pid, PROCESS_TERMINATE_TIMEOUT, &exit_status);
+            exited = wait_result == ChildExitWaitResult::EXITED ||
+                     wait_result == ChildExitWaitResult::ALREADY_REAPED;
+            status_available = wait_result == ChildExitWaitResult::EXITED;
+            already_reaped = wait_result == ChildExitWaitResult::ALREADY_REAPED;
+        }
+        lock.lock();
     }
+
     _child.detach();
+    _output_stream.close();
+    remove_unix_socket();
+    _is_shutdown.store(true, std::memory_order_release);
+    _shutdown_in_progress = false;
 
     if (!exited) [[unlikely]] {
         LOG(WARNING) << "Python process did not exit after SIGKILL, enqueue background reap, pid="
-                     << _child_pid;
-        enqueue_child_for_reap(_child_pid);
-    } else if (already_reaped) {
-        LOG(INFO) << "Python process already reaped by another owner, pid=" << _child_pid;
-    } else if (!status_available) {
-        LOG(INFO) << "Python process exited but exit status is unavailable, pid=" << _child_pid;
+                     << pid;
+        enqueue_child_for_reap(pid, std::move(_quota_permit));
     } else {
-        if (WIFSIGNALED(exit_status)) {
-            LOG(INFO) << "Python process was killed by signal " << WTERMSIG(exit_status);
-        } else if (WIFEXITED(exit_status)) {
-            LOG(INFO) << "Python process exited normally with code: " << WEXITSTATUS(exit_status);
+        _quota_permit.reset();
+        if (already_reaped) {
+            LOG(INFO) << "Python process already reaped by another owner, pid=" << pid;
+        } else if (!status_available) {
+            LOG(INFO) << "Python process exited but exit status is unavailable, pid=" << pid;
         } else {
-            LOG(INFO) << "Python process exited";
+            if (WIFSIGNALED(exit_status)) {
+                LOG(INFO) << "Python process was killed by signal " << WTERMSIG(exit_status);
+            } else if (WIFEXITED(exit_status)) {
+                LOG(INFO) << "Python process exited normally with code: "
+                          << WEXITSTATUS(exit_status);
+            } else {
+                LOG(INFO) << "Python process exited";
+            }
         }
     }
-
-    _output_stream.close();
-    remove_unix_socket();
-    _is_shutdown = true;
+    _shutdown_cv.notify_all();
 }
 
 std::string PythonUDFProcess::to_string() const {
     return fmt::format(
             "PythonUDFProcess(child_pid={}, uri={}, "
             "unix_socket_file_path={}, is_shutdown={})",
-            _child_pid, _uri, _unix_socket_file_path, _is_shutdown);
+            _child_pid, _uri, _unix_socket_file_path, is_shutdown());
 }
 
 } // namespace doris

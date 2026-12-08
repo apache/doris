@@ -25,25 +25,40 @@ suite("test_pythonudf_native_module_cache") {
 
     sql """DROP FUNCTION IF EXISTS py_native_module_cache(INT)"""
     sql """
-        CREATE FUNCTION py_native_module_cache(INT) RETURNS INT PROPERTIES (
+        CREATE FUNCTION py_native_module_cache(INT) RETURNS STRING PROPERTIES (
             "type" = "PYTHON_UDF",
-            "auto_suspend" = "0",
+            "auto_suspend" = "-1",
             "file" = "file://${pyPath}",
             "symbol" = "native_module_cache_test.evaluate",
             "runtime_version" = "${runtime_version}",
             "pool_size" = "1"
         )
     """
+    sql """DROP TABLE IF EXISTS test_pythonudf_native_module_cache_input"""
+    sql """
+        CREATE TABLE test_pythonudf_native_module_cache_input (v INT)
+        DISTRIBUTED BY HASH(v) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql """INSERT INTO test_pythonudf_native_module_cache_input VALUES (7)"""
+
     sql """DROP TABLE IF EXISTS test_pythonudf_native_module_cache_results"""
     sql """
-        CREATE TABLE test_pythonudf_native_module_cache_results (value INT)
+        CREATE TABLE test_pythonudf_native_module_cache_results (pid VARCHAR(64), value INT)
+        DUPLICATE KEY(pid, value)
         DISTRIBUTED BY HASH(value) BUCKETS 1
         PROPERTIES ("replication_num" = "1")
     """
 
     try {
-        // The first call fails if the module directory is removed before evaluate.
-        qt_lazy_import """SELECT py_native_module_cache(7)"""
+        def firstRes = sql("""SELECT py_native_module_cache(v)
+                              FROM test_pythonudf_native_module_cache_input""")[0][0]
+        def (firstPid, firstValue) = firstRes.split(":")
+        assertEquals("1107", firstValue)
+        // Re-evaluating against the single resident worker retains module state and helper imports.
+        qt_lazy_import """SELECT CAST(split_part(py_native_module_cache(v), ':', 2) AS INT)
+                           FROM test_pythonudf_native_module_cache_input"""
+
         def ready = new CountDownLatch(4)
         def start = new CountDownLatch(1)
         def workers = (0..<4).collect { worker ->
@@ -52,18 +67,33 @@ suite("test_pythonudf_native_module_cache") {
                 start.await()
                 3.times {
                     sql """INSERT INTO test_pythonudf_native_module_cache_results
-                           SELECT py_native_module_cache(7)"""
+                           SELECT split_part(res, ':', 1), CAST(split_part(res, ':', 2) AS INT)
+                           FROM (
+                               SELECT py_native_module_cache(v) AS res
+                               FROM test_pythonudf_native_module_cache_input
+                           ) t"""
                 }
             }
         }
         ready.await()
         start.countDown()
         workers.each { it.get() }
-        // Every client must observe exactly one execution of module-level code.
-        qt_concurrent_import """SELECT COUNT(*), MIN(value), MAX(value)
+        // All concurrent calls must reuse the same BE worker PID and import modules only once.
+        qt_concurrent_import """SELECT COUNT(*), COUNT(DISTINCT pid), MIN(value), MAX(value)
                                 FROM test_pythonudf_native_module_cache_results"""
-        qt_repeated_import """SELECT py_native_module_cache(7), py_native_module_cache(NULL)"""
+        def concurrentPids = sql """SELECT DISTINCT pid FROM test_pythonudf_native_module_cache_results"""
+        assertEquals(1, concurrentPids.size())
+        assertEquals(firstPid, concurrentPids[0][0])
+
+        def repeatedRes = sql("""SELECT py_native_module_cache(v)
+                                 FROM test_pythonudf_native_module_cache_input""")[0][0]
+        assertEquals(firstPid, repeatedRes.split(":")[0])
+        qt_repeated_import """SELECT CAST(split_part(py_native_module_cache(v), ':', 2) AS INT),
+                                      py_native_module_cache(CAST(NULL AS INT))
+                               FROM test_pythonudf_native_module_cache_input"""
     } finally {
         try_sql("DROP FUNCTION IF EXISTS py_native_module_cache(INT)")
+        try_sql("DROP TABLE IF EXISTS test_pythonudf_native_module_cache_input")
+        try_sql("DROP TABLE IF EXISTS test_pythonudf_native_module_cache_results")
     }
 }

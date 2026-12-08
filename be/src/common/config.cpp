@@ -1209,7 +1209,7 @@ DEFINE_String(python_venv_root_path, "${DORIS_HOME}/lib/udf/python");
 // python interpreter paths used by venv, e.g. /usr/bin/python3.7:/usr/bin/python3.6
 DEFINE_String(python_venv_interpreter_paths, "");
 // Maximum total number of Python UDF processes across all function pools on this BE.
-// 0 means use CPU core count as default; negative values mean unlimited.
+// Values <= 0 use the CPU core count as the default.
 DEFINE_mInt32(max_python_process_num, "0");
 // Memory limit in bytes for all Python UDF processes; warning is logged when exceeded
 // default is 10GB
