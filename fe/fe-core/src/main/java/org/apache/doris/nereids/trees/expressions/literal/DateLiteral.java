@@ -468,9 +468,10 @@ public class DateLiteral extends Literal implements ComparableLiteral {
                 return cmp;
             }
 
-            long thisMicrosecond = this instanceof DateTimeV2Literal ? ((DateTimeV2Literal) this).getMicroSecond() : 0L;
-            long otherMicrosecond = other instanceof DateTimeV2Literal
-                    ? ((DateTimeV2Literal) other).getMicroSecond() : 0L;
+            long thisMicrosecond = this instanceof DateTimeV2Literal || this instanceof TimestampTzLiteral
+                    ? ((DateTimeLiteral) this).getMicroSecond() : 0L;
+            long otherMicrosecond = other instanceof DateTimeV2Literal || other instanceof TimestampTzLiteral
+                    ? ((DateTimeLiteral) other).getMicroSecond() : 0L;
             return Long.compare(thisMicrosecond, otherMicrosecond);
         }
         if (other instanceof NullLiteral) {
