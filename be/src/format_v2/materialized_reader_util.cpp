@@ -99,8 +99,8 @@ Status detail::validate_ephemeral_expr_result_column(size_t original_columns, in
                                                      size_t current_columns) {
     // Delete predicates may erase only a temporary expression result. A bare SlotRef returns an
     // input column id, which must remain in the block for later predicates and materialization.
-    if (UNLIKELY(result_column_id < 0 || static_cast<size_t>(result_column_id) < original_columns ||
-                 static_cast<size_t>(result_column_id) >= current_columns)) {
+    if (UNLIKELY(std::cmp_less(result_column_id, original_columns) ||
+                 std::cmp_greater_equal(result_column_id, current_columns))) {
         return Status::InternalError(
                 "Delete conjunct result column {} is not ephemeral (original={}, current={})",
                 result_column_id, original_columns, current_columns);
