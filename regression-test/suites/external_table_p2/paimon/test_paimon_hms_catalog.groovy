@@ -33,6 +33,21 @@ suite("test_paimon_hms_catalog", "p2,external") {
             )
         """
     }
+    def createFixture = { String provider, String properties, String dbName, int count, String label ->
+        String writer = "ph_${provider}_writer_${runId}"
+        createCatalog(writer, properties)
+        try {
+            sql """CREATE DATABASE ${writer}.${dbName}"""
+            sql """
+                CREATE TABLE ${writer}.${dbName}.external_test_table (a INT, b STRING) ENGINE=paimon
+                PROPERTIES ("bucket" = "-1")
+            """
+            String rows = Collections.nCopies(count, "(11111111, '${label}')".toString()).join(", ")
+            sql """INSERT INTO ${writer}.${dbName}.external_test_table VALUES ${rows}"""
+        } finally {
+            sql """DROP CATALOG ${writer}"""
+        }
+    }
     def testQuery = { String properties, String tag, String dbName ->
         String catalogName = "ph_${tag}_${runId}"
         createCatalog(catalogName, properties)
@@ -106,19 +121,20 @@ suite("test_paimon_hms_catalog", "p2,external") {
         'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
     """
 
-    String gcsDatabase = "paimon_hms_gcs_${runId}"
-    String gcsPrefix = "ci/paimon-hms/${runId}"
+    String fixturePrefix = "ci/paimon-hms/${runId}"
+    String hdfsDb = "paimon_hms_hdfs_${runId}"
+    String hdfsFixtureWarehouse = "'warehouse' = '${hdfs_warehouse}/${fixturePrefix}',"
     def cloudFixtures = [
-        oss: [database: "ali_db", bucket: "aliYunBucket", scheme: "oss", directory: "regression/paimon_warehouse",
-              ak: "aliYunAk", sk: "aliYunSk", endpoint: "aliYunEndpoint", properties: ["oss"]],
-        obs: [database: "hw_db", bucket: "hwYunBucket", scheme: "obs", directory: "regression/paimon_warehouse",
-              ak: "hwYunAk", sk: "hwYunSk", endpoint: "hwYunEndpoint", properties: ["obs"]],
-        cos: [database: "tx_db", bucket: "COSS3Bucket", scheme: "cosn", directory: "paimon_warehouse",
-              ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint", properties: ["cos"]],
-        s3:  [database: "aws_db", bucket: "AWSS3Bucket", scheme: "s3", directory: "paimon_warehouse",
-              ak: "AWSAK", sk: "AWSSK", endpoint: "AWSEndpoint", properties: ["s3"]],
-        gcs: [database: gcsDatabase, bucket: "GCSS3Bucket", scheme: "gs", directory: gcsPrefix,
-              ak: "GCSAk", sk: "GCSSk", endpoint: "GCSEndpoint", properties: ["gs", "s3"]],
+        oss: [bucket: "aliYunBucket", scheme: "oss", ak: "aliYunAk", sk: "aliYunSk", endpoint: "aliYunEndpoint",
+              region: "aliYunRegion", properties: ["oss"], count: 5, label: "ali_db_test"],
+        obs: [bucket: "hwYunBucket", scheme: "obs", ak: "hwYunAk", sk: "hwYunSk", endpoint: "hwYunEndpoint",
+              region: "hwYunRegion", properties: ["obs"], count: 5, label: "hw_db_test"],
+        cos: [bucket: "COSS3Bucket", scheme: "cosn", ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint",
+              region: "txYunRegion", properties: ["cos"], count: 5, label: "tx_db_test"],
+        s3:  [bucket: "AWSS3Bucket", scheme: "s3", ak: "AWSAK", sk: "AWSSK", endpoint: "AWSEndpoint",
+              region: "AWSRegion", properties: ["s3"], count: 5, label: "aws_db_test"],
+        gcs: [bucket: "GCSS3Bucket", scheme: "gs", ak: "GCSAk", sk: "GCSSk", endpoint: "GCSEndpoint",
+              region: "GCSRegion", properties: ["gs", "s3"], count: 6, label: "gcs_db_test"],
     ]
     def defaultProviders = ["hdfs", "kerberos", "oss", "obs", "cos", "s3", "gcs"]
     String configuredProviders = context.config.otherConfigs.get("paimonHmsProviders")
@@ -130,14 +146,29 @@ suite("test_paimon_hms_catalog", "p2,external") {
 
     // The golden output reader visits blocks in file order, regardless of the selector order.
     def providers = defaultProviders.findAll { requestedProviders.contains(it) }
+    if (providers.contains("hdfs")) {
+        createFixture("hdfs", hiveCatalog + hdfsFixtureWarehouse + hdfs_storage_properties,
+                hdfsDb, 1, "hdfs_db_test")
+    }
+
+    // Each catalog points to the same run's fixture. HMS need only store cloud locations.
+    def cloudProperties = { Map fixture, String propertyPrefix ->
+        """
+            'location-in-properties' = 'true',
+            'warehouse' = '${fixture.scheme}://${requireStorageConfig(fixture.bucket as String)}/${fixturePrefix}',
+            '${propertyPrefix}.access_key' = '${requireStorageConfig(fixture.ak as String)}',
+            '${propertyPrefix}.secret_key' = '${requireStorageConfig(fixture.sk as String)}',
+            '${propertyPrefix}.endpoint' = '${requireStorageConfig(fixture.endpoint as String)}'
+        """
+    }
     if (providers.contains("gcs")) {
         String bucket = requireStorageConfig("GCSS3Bucket")
         String endpoint = requireStorageConfig("GCSEndpoint")
         String region = requireStorageConfig("GCSRegion")
         String ak = requireStorageConfig("GCSAk")
         String sk = requireStorageConfig("GCSSk")
-        String probeKey = "${gcsPrefix}/probe"
-        logger.info("GCS HMS fixture run=${runId}, endpoint=${endpoint}, prefix=${gcsPrefix}")
+        String probeKey = "${fixturePrefix}/probe"
+        logger.info("GCS HMS fixture run=${runId}, endpoint=${endpoint}, prefix=${fixturePrefix}")
 
         // Verify the same credentials and prefix independently of Doris before running SQL.
         URI endpointUri = URI.create(endpoint.contains("://") ? endpoint : "https://${endpoint}")
@@ -154,43 +185,31 @@ suite("test_paimon_hms_catalog", "p2,external") {
             assertEquals(runId, probe.asUtf8String())
         } catch (S3Exception e) {
             throw new IllegalStateException(
-                    "GCS fixture preflight failed for ${gcsPrefix}: HTTP ${e.statusCode()}, ${e.awsErrorDetails().errorCode()}")
+                    "GCS fixture preflight failed for ${fixturePrefix}: HTTP ${e.statusCode()}, ${e.awsErrorDetails().errorCode()}")
         } catch (SdkClientException e) {
-            throw new IllegalStateException("GCS fixture preflight failed for ${gcsPrefix}", e)
+            throw new IllegalStateException("GCS fixture preflight failed for ${fixturePrefix}", e)
         } finally {
             gcsClient.close()
         }
-
-        // Doris writes the fixture. Each reader below resolves the table independently through HMS.
-        String writer = "ph_gcs_writer_${runId}"
-        createCatalog(writer, hiveCatalog + """
-            'location-in-properties' = 'true',
-            'warehouse' = 'gs://${bucket}/${gcsPrefix}',
-            'gs.access_key' = '${ak}',
-            'gs.secret_key' = '${sk}',
-            'gs.endpoint' = '${endpoint}'
-        """)
-        try {
-            sql """CREATE DATABASE ${writer}.${gcsDatabase}"""
-            sql """
-                CREATE TABLE ${writer}.${gcsDatabase}.external_test_table (a INT, b STRING) ENGINE=paimon
-                PROPERTIES ("bucket" = "-1")
-            """
-            sql """
-                INSERT INTO ${writer}.${gcsDatabase}.external_test_table VALUES
-                    (11111111, 'gcs_db_test'), (11111111, 'gcs_db_test'), (11111111, 'gcs_db_test'),
-                    (11111111, 'gcs_db_test'), (11111111, 'gcs_db_test'), (11111111, 'gcs_db_test')
-            """
-        } finally {
-            sql """DROP CATALOG ${writer}"""
+    }
+    providers.findAll { cloudFixtures.containsKey(it) }.each { provider ->
+        def fixture = cloudFixtures[provider]
+        String writerPrefix = fixture.properties.first()
+        String region = requireStorageConfig(fixture.region as String)
+        // OSS signing uses cn-beijing even when the job's S3-compatible setting uses oss-cn-beijing.
+        if (provider == "oss") {
+            region = region.replaceFirst(/^oss-/, "")
         }
+        String properties = cloudProperties(fixture, writerPrefix) + ", '${writerPrefix}.region' = '${region}'"
+        createFixture(provider, hiveCatalog + properties, "paimon_hms_${provider}_${runId}",
+                fixture.count as int, fixture.label as String)
     }
     // Check provider connectivity and results here. The local HMS suite checks snapshot semantics.
     ["", "support_"].each { support ->
         if (providers.contains("hdfs")) {
             String fsSupport = support ? "'fs.hdfs.support' = 'true'," : ""
-            testQuery(hiveCatalog + fsSupport + hdfs_warehouse_properties + hdfs_storage_properties,
-                    "${support}hdfs", "hdfs_db")
+            testQuery(hiveCatalog + fsSupport + hdfsFixtureWarehouse + hdfs_storage_properties,
+                    "${support}hdfs", hdfsDb)
         }
         if (providers.contains("kerberos")) {
             String fsSupport = support ? "'fs.hdfs.support' = 'true'," : ""
@@ -200,26 +219,12 @@ suite("test_paimon_hms_catalog", "p2,external") {
         }
         providers.findAll { cloudFixtures.containsKey(it) }.each { provider ->
             def fixture = cloudFixtures[provider]
-            String bucket = requireStorageConfig(fixture.bucket as String)
-            String ak = requireStorageConfig(fixture.ak as String)
-            String sk = requireStorageConfig(fixture.sk as String)
-            String endpoint = requireStorageConfig(fixture.endpoint as String)
-            boolean isGcs = provider == "gcs"
-            // Store the GCS paths in HMS properties so only Doris opens them.
-            String locationProperty = isGcs ? "'location-in-properties' = 'true'," : ""
             // An explicit filesystem flag uses the provider name, even with a different property prefix.
             String fsSupport = support ? "'fs.${provider}.support' = 'true'," : ""
             fixture.properties.each { propertyPrefix ->
-                String tag = isGcs && propertyPrefix == "s3" ? "gcs_s3" : provider
-                String properties = """
-                    ${fsSupport}
-                    ${locationProperty}
-                    'warehouse' = '${fixture.scheme}://${bucket}/${fixture.directory}',
-                    '${propertyPrefix}.access_key' = '${ak}',
-                    '${propertyPrefix}.secret_key' = '${sk}',
-                    '${propertyPrefix}.endpoint' = '${endpoint}'
-                """
-                testQuery(hiveCatalog + properties, "${support}${tag}", fixture.database as String)
+                String tag = provider == "gcs" && propertyPrefix == "s3" ? "gcs_s3" : provider
+                testQuery(hiveCatalog + fsSupport + cloudProperties(fixture, propertyPrefix),
+                        "${support}${tag}", "paimon_hms_${provider}_${runId}")
             }
         }
     }

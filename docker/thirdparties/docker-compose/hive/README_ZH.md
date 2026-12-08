@@ -60,9 +60,8 @@ Hive 启动被拆分为三层互相独立的抽象：
 | `test` | `scripts/data/test/` | 轻量级冒烟测试数据 |
 | `preinstalled_hql` | `scripts/create_preinstalled_scripts/*.hql` | 约 77 个 HQL 文件，通过 `xargs -P` 并行执行 |
 | `view` | `scripts/create_view_scripts/create_view.hql` | View 定义 |
-| `paimon_hms` | `scripts/create_external_paimon_scripts/*.hql` | 注册到 HMS 的 Paimon 表（`hdfs_db`、`ali_db` 等），仅在 `enablePaimonHms=true` 时纳入 |
 
-定点执行 Paimon HMS 用例时，可通过 `PAIMON_HMS_PROVIDERS` 指定存储服务。开启 `enablePaimonHms=true` 后，未设置列表时会选择 `hdfs,kerberos,s3,oss,obs,cos,gcs`。例如，`PAIMON_HMS_PROVIDERS=oss` 仅注册 OSS 表，这个模块只需要 OSS bucket。将相同列表传给回归进程，让 `test_paimon_hms_catalog` 使用相同的存储服务。Kerberos 表由 Kerberos 组件注册。选择 `PAIMON_HMS_PROVIDERS=gcs` 时，回归用例通过 Doris 使用 `GCSAk` 和 `GCSSk` 创建 GCS 测试表，Hive3 提供 Metastore 服务。执行 SQL 前，用独立的 S3 客户端探测读写权限。回归写入 `ci/paimon-hms/<run-id>/`，生命周期清理可以只覆盖该前缀，共享的 GCS 只读样本沿用原目录。`test_paimon_hms_catalog_semantics` 使用 HMS 和本地 Iceberg MinIO 验证快照、刷新和读取路径。
+用 `PAIMON_HMS_PROVIDERS` 选择 `test_paimon_hms_catalog` 的存储服务，默认覆盖 `hdfs,kerberos,s3,oss,obs,cos,gcs`。普通 HDFS 和对象存储的测试表由 Doris 在回归时创建，写入 `ci/paimon-hms/` 下本轮独立目录。Hive3 提供 Metastore 服务。选择 Kerberos 且设置 `enablePaimonHms=true` 时，独立 Kerberos 组件仍负责该认证用例的样本注册。`test_paimon_hms_catalog_semantics` 使用 HMS 和本地 Iceberg MinIO 验证快照、刷新和读取路径。
 
 使用私有 fixture 存储时，CI 可先带鉴权下载到 `HIVE_FIXTURE_ARTIFACT_DIR`，文件保留对象键的目录结构。数据和 baseline 在 `regression/datalake/pipeline_data/` 下，辅助 JAR 在 `regression/docker/hive3/` 下。Hive 优先使用预取文件，缺失时从已配置的 endpoint 下载。
 

@@ -41,26 +41,3 @@ paimon_hms_providers() {
     done
     printf '%s\n' "${providers[@]}"
 }
-
-paimon_hms_cloud_location() {
-    case "$1" in
-        s3)  printf '%s\n' aws_db "s3a://${AWSS3Bucket:?Set AWSS3Bucket for Paimon HMS}/paimon_warehouse" ;;
-        oss) printf '%s\n' ali_db "oss://${aliYunBucket:?Set aliYunBucket for Paimon HMS}/regression/paimon_warehouse" ;;
-        obs) printf '%s\n' hw_db "obs://${hwYunBucket:?Set hwYunBucket for Paimon HMS}/regression/paimon_warehouse" ;;
-        cos) printf '%s\n' tx_db "cosn://${COSS3Bucket:?Set COSS3Bucket for Paimon HMS}/paimon_warehouse" ;;
-        *) echo "Unknown Paimon HMS cloud provider: $1" >&2; return 1 ;;
-    esac
-}
-
-paimon_hms_locations() {
-    local provider
-    local providers
-
-    providers="$(paimon_hms_providers)" || return
-    for provider in ${providers}; do
-        case "${provider}" in
-            hdfs|kerberos|gcs) ;;
-            *) paimon_hms_cloud_location "${provider}" || return ;;
-        esac
-    done
-}
