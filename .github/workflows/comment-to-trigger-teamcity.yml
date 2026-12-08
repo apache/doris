@@ -80,9 +80,8 @@ jobs:
           fi
           jq -e '
             (.head | strings | test("^[0-9a-f]{40}$")) and
-            (.repeat | type == "number" and floor == . and . >= 1 and . <= 20) and
-            (.repeat as $n | .build_ids | type == "object" and all(.[];
-              type == "array" and length == $n and all(.[]; type == "number" and floor == . and . > 0))) and
+            (.build_ids | type == "object" and all(.[]; type == "array" and length == 1 and
+              (.[0] | type == "number" and floor == . and . > 0))) and
             (.skip | type == "array" and all(.[]; type == "string")) and
             ((.build_ids | length) + (.skip | length) > 0)
           ' "$response" >/dev/null

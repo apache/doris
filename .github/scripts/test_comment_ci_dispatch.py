@@ -66,26 +66,34 @@ else:
             return process.returncode, remaining, summary
 
     def test_success_reports_build_ids(self):
-        receipt = {"head": "a"*40, "repeat": 2, "build_ids": {"p0": [401, 402]}, "skip": []}
+        receipt = {"head": "a"*40, "build_ids": {"p0": [401], "compile": [402]}, "skip": []}
         code, remaining, summary = self.run_step([[200, receipt]])
         self.assertEqual((code, remaining), (0, []))
         self.assertEqual(json.loads(summary)["build_ids"], receipt["build_ids"])
 
     def test_skip_receipt_and_incomplete_build_receipt(self):
-        receipt = {"head": "a"*40, "repeat": 2, "build_ids": {}, "skip": ["p0"]}
+        receipt = {"head": "a"*40, "build_ids": {}, "skip": ["p0"]}
         self.assertEqual(self.run_step([[200, receipt]])[0], 0)
-        code, _, summary = self.run_step([[200, dict(receipt, build_ids={"p0": [401]})]])
-        self.assertNotEqual(code, 0)
-        self.assertFalse(summary)
+        for ids in ([], [401, 402], [0], [True], ["401"]):
+            with self.subTest(ids=ids):
+                code, _, summary = self.run_step([[200, dict(receipt, build_ids={"beut": ids})]])
+                self.assertNotEqual(code, 0)
+                self.assertFalse(summary)
+
 
     def test_failure_stops_without_resubmitting(self):
         skip_error = {"error": "skip_status_failed", "head": "a"*40, "lane": "beut", "upstream_status": 429}
-        for status, body in ((502, skip_error), (503, {}), (409, {"error": "reconciliation_required"}), (0, {})):
+        build_error = {"error": "teamcity_submit_failed", "completed": {"beut": [401], "p0": []},
+                       "failures": {"p0": {"error": "teamcity_auth_failed", "upstream_status": 403}}}
+        for status, body in ((502, build_error), (502, skip_error), (503, {}), (409, {"error": "reconciliation_required"}), (0, {})):
             with self.subTest(status=status):
                 code, remaining, summary = self.run_step([[status, body], [200, {}]])
                 self.assertNotEqual(code, 0)
                 self.assertEqual(remaining, [[200, {}]])
                 self.assertFalse(summary)
+                if body == build_error:
+                    self.assertIn('"p0":{"error":"teamcity_auth_failed","upstream_status":403}', self.stderr)
+                    self.assertIn('"beut":[401]', self.stderr)
                 if body == skip_error:
                     self.assertIn('"upstream_status":429', self.stderr)
                     self.assertIn('"lane":"beut"', self.stderr)
