@@ -17,6 +17,7 @@
 
 #include "exec/sink/delta_writer_v2_pool.h"
 
+#include "common/status.h"
 #include "exec/sink/vtablet_finder.h"
 #include "load/delta_writer/delta_writer_v2.h"
 #include "runtime/runtime_profile.h"
@@ -25,7 +26,10 @@ namespace doris {
 class TExpr;
 
 DeltaWriterV2Map::DeltaWriterV2Map(UniqueId load_id, int num_use, DeltaWriterV2Pool* pool)
-        : _load_id(load_id), _use_cnt(num_use), _pool(pool) {}
+        : _load_id(load_id),
+          _cancel_status(std::make_shared<AtomicStatus>()),
+          _use_cnt(num_use),
+          _pool(pool) {}
 
 DeltaWriterV2Map::~DeltaWriterV2Map() = default;
 
@@ -66,7 +70,12 @@ Status DeltaWriterV2Map::close(std::unordered_map<int64_t, int32_t>& segments_fo
     return Status::OK();
 }
 
-void DeltaWriterV2Map::cancel(Status status) {
+void DeltaWriterV2Map::cancel(const Status& status) {
+    // A sink may be waiting for flush capacity while holding a writer lock.
+    // Publish to all sinks before cleanup tries to acquire any of those locks.
+    DCHECK(!status.ok());
+    _cancel_status->update(status);
+    const auto reason = _cancel_status->status();
     int num_use = --_use_cnt;
     LOG(INFO) << "cancelling DeltaWriterV2Map " << _load_id << ", use_cnt=" << num_use;
     if (num_use == 0 && _pool != nullptr) {
@@ -74,7 +83,7 @@ void DeltaWriterV2Map::cancel(Status status) {
     }
     std::lock_guard lock(_mutex);
     for (auto& [_, writer] : _map) {
-        static_cast<void>(writer->cancel_with_status(status));
+        static_cast<void>(writer->cancel_with_status(reason));
     }
 }
 

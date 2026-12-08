@@ -21,6 +21,7 @@
 #include "cloud/cloud_rowset_builder.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
+#include "cpp/sync_point.h"
 #include "load/delta_writer/delta_writer.h"
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/exec_env.h"
@@ -110,12 +111,10 @@ Status CloudDeltaWriter::write(const Block* block, const TabletAddRowsPayload& r
                 return obj_storage_upload_pool->get_queue_size() >
                        AdaptiveThreadPoolController::kUploadQueueBusyThreshold;
             }
-            const auto effective_flush_running_count_limit =
-                    config::memtable_flush_running_count_limit *
-                    (_req.write_req_type == WriteRequestType::GROUP ? 2 : 1);
-            return _memtable_writer->flush_running_count() >= effective_flush_running_count_limit;
+            return _memtable_writer->flush_limit_reached();
         };
-        while (need_backpressure()) {
+        while (!_is_cancelled && need_backpressure()) {
+            TEST_SYNC_POINT("CloudDeltaWriter::write:wait_for_flush");
             RETURN_IF_ERROR(_get_load_cancel_status());
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }

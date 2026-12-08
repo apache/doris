@@ -29,7 +29,6 @@
 #include <utility>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
-#include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
@@ -170,10 +169,9 @@ Status DeltaWriterV2::write(const Block* block, const TabletAddRowsPayload& rows
     }
     {
         SCOPED_RAW_TIMER(&_wait_flush_limit_time);
-        auto memtable_flush_running_count_limit = config::memtable_flush_running_count_limit;
         DBUG_EXECUTE_IF("DeltaWriterV2.write.back_pressure",
                         { std::this_thread::sleep_for(std::chrono::milliseconds(10 * 1000)); });
-        while (_memtable_writer->flush_running_count() >= memtable_flush_running_count_limit) {
+        while (!_is_cancelled && _memtable_writer->flush_limit_reached()) {
             DBUG_EXECUTE_IF("DeltaWriterV2.write.flush_limit_wait", DBUG_RUN_CALLBACK());
             RETURN_IF_ERROR(cancel_check());
             std::this_thread::sleep_for(std::chrono::milliseconds(10));

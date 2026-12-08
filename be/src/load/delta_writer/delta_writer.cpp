@@ -228,10 +228,8 @@ Status DeltaWriter::write(const Block* block, const TabletAddRowsPayload& rows,
     }
     {
         SCOPED_TIMER(_wait_flush_limit_timer);
-        const auto effective_flush_running_count_limit =
-                config::memtable_flush_running_count_limit *
-                (_req.write_req_type == WriteRequestType::GROUP ? 2 : 1);
-        while (_memtable_writer->flush_running_count() >= effective_flush_running_count_limit) {
+        while (!_is_cancelled && _memtable_writer->flush_limit_reached()) {
+            TEST_SYNC_POINT("DeltaWriter::write:wait_for_flush");
             RETURN_IF_ERROR(_get_load_cancel_status());
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
