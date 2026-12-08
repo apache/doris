@@ -843,8 +843,9 @@ Status CachedRemoteFileReader::_execute_winner_race(
 }
 
 bool CachedRemoteFileReader::_try_read_from_cached_files_directly(
-        size_t offset, Slice result, size_t bytes_req, bool is_dryrun, ReadStatistics& stats,
-        SourceReadBreakdown& source_read_breakdown, size_t& already_read, size_t* bytes_read) {
+        size_t offset, Slice result, size_t bytes_req, const IOContext& io_ctx,
+        ReadStatistics& stats, SourceReadBreakdown& source_read_breakdown, size_t& already_read,
+        size_t* bytes_read) {
     if (!_can_read_cache_file_directly()) {
         return false;
     }
@@ -856,6 +857,7 @@ bool CachedRemoteFileReader::_try_read_from_cached_files_directly(
         return false;
     }
 
+    const bool touch_lru = cache_type_for_read(io_ctx) != FileCacheType::DISPOSABLE;
     auto iter = _cache_file_readers.upper_bound(offset);
     if (iter != _cache_file_readers.begin()) {
         --iter;
@@ -877,7 +879,7 @@ bool CachedRemoteFileReader::_try_read_from_cached_files_directly(
 
         size_t file_offset = current_offset - block->offset();
         size_t reserve_bytes = std::min(need_read_size, block->range().size() - file_offset);
-        if (is_dryrun) [[unlikely]] {
+        if (io_ctx.is_dryrun) [[unlikely]] {
             g_skip_local_cache_io_sum_bytes << reserve_bytes;
         } else {
             SCOPED_RAW_TIMER(&stats.local_read_timer);
@@ -889,7 +891,9 @@ bool CachedRemoteFileReader::_try_read_from_cached_files_directly(
             source_read_breakdown.local_bytes += reserve_bytes;
         }
 
-        _cache->add_need_update_lru_block(std::move(block));
+        if (touch_lru) {
+            _cache->add_need_update_lru_block(std::move(block));
+        }
         need_read_size -= reserve_bytes;
         current_offset += reserve_bytes;
         already_read += reserve_bytes;
@@ -1580,7 +1584,7 @@ Status CachedRemoteFileReader::_read_with_cache_policy(size_t offset, Slice resu
     }
 
     size_t already_read = 0;
-    if (_try_read_from_cached_files_directly(offset, result, bytes_req, is_dryrun, stats,
+    if (_try_read_from_cached_files_directly(offset, result, bytes_req, *io_ctx, stats,
                                              source_read_breakdown, already_read, bytes_read)) {
         return Status::OK();
     }

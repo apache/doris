@@ -199,6 +199,13 @@ FileCacheSettings get_file_cache_settings(size_t capacity, size_t max_query_cach
                                           size_t ttl_percent = DEFAULT_TTL_PERCENT,
                                           const std::string& storage = "disk");
 
+inline FileCacheType cache_type_for_read(const IOContext& io_context) {
+    if (io_context.is_index_data) {
+        return FileCacheType::INDEX;
+    }
+    return io_context.is_disposable ? FileCacheType::DISPOSABLE : FileCacheType::NORMAL;
+}
+
 template <class Lock>
 concept IsXLock = std::same_as<Lock, std::lock_guard<std::mutex>> ||
                   std::same_as<Lock, std::unique_lock<std::mutex>>;

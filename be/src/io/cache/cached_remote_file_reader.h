@@ -318,13 +318,13 @@ private:
     /// @param[in] offset Requested file offset.
     /// @param[out] result Destination buffer for the request.
     /// @param[in] bytes_req Requested byte count.
-    /// @param[in] is_dryrun True if local cache IO should be skipped.
+    /// @param[in] io_ctx Supplies the request class and whether to skip local IO.
     /// @param[in,out] stats Read statistics updated during the attempt.
     /// @param[in,out] already_read Bytes already filled into result by direct cache reads.
     /// @param[out] bytes_read Total bytes read when the whole request is satisfied directly.
     /// @return true if the whole request is completed by direct cache-file reads; otherwise false.
     bool _try_read_from_cached_files_directly(size_t offset, Slice result, size_t bytes_req,
-                                              bool is_dryrun, ReadStatistics& stats,
+                                              const IOContext& io_ctx, ReadStatistics& stats,
                                               SourceReadBreakdown& source_read_breakdown,
                                               size_t& already_read, size_t* bytes_read);
 
