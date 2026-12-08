@@ -17,8 +17,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 #include "storage/index/inverted/snii/bkd/bkd_reader.h"
 
@@ -37,6 +39,11 @@ struct BkdSearcher {
     // has one, even when the column has no NULL row.
     uint64_t null_bitmap_offset = 0;
     uint64_t null_bitmap_length = 0;
+    // The container directory's crc32c of bkd_data, absent when the index has no bkd_data.
+    std::optional<uint32_t> data_crc32c;
+    // Set once bkd_data passed that check. A searcher cached while the check was skipped checks
+    // bkd_data at its first use after snii_bkd_data_crc_check_max_bytes covers it.
+    std::atomic<bool> data_checked {false};
 
     // Real resident cost, for the searcher cache's accounting. The null extent
     // is not counted because its bytes are not held here.

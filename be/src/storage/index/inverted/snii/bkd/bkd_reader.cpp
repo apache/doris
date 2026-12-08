@@ -384,11 +384,13 @@ Status BkdReader::open(io::FileReader* file, const BkdSections& sections, uint32
 }
 
 // Streams bkd_data through crc32c in bounded chunks of tracked memory.
-Status BkdReader::check_data_crc32c(uint32_t expected) const {
+Status BkdReader::check_data_crc32c(uint32_t expected,
+                                    const std::function<Status()>& before_read) const {
     constexpr uint64_t kChunkBytes = 1U << 20;
     DorisVector<uint8_t> chunk(static_cast<size_t>(std::min(sections_.data_length, kChunkBytes)));
     uint32_t crc = 0;
     for (uint64_t done = 0; done < sections_.data_length;) {
+        RETURN_IF_ERROR(before_read());
         const auto length =
                 static_cast<size_t>(std::min(sections_.data_length - done, kChunkBytes));
         RETURN_IF_ERROR(file_->read_into(sections_.data_offset + done, chunk.data(), length));

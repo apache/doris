@@ -97,6 +97,7 @@ public:
     }
 
     Status read_into(uint64_t offset, uint8_t* out, size_t out_len) override {
+        ++reads_;
         if (out_len == 0) {
             return Status::OK();
         }
@@ -112,9 +113,18 @@ public:
 
     uint64_t size() const override { return bytes_.size(); }
 
+    // The number of reads so far.
+    size_t reads() const { return reads_; }
+
 private:
     std::vector<uint8_t> bytes_;
+    size_t reads_ = 0;
 };
+
+// The before_read hook of a check that reads all of bkd_data.
+Status keep_reading() {
+    return Status::OK();
+}
 
 // ---------------------------------------------------------------------------
 // A container image, and where each sub-file sits inside it
@@ -230,7 +240,7 @@ Outcome probe(const Image& image) {
     }
     EXPECT_NE(reader, nullptr);
     if (image.data_crc32c.has_value()) {
-        outcome.open_status = reader->check_data_crc32c(*image.data_crc32c);
+        outcome.open_status = reader->check_data_crc32c(*image.data_crc32c, keep_reading);
         if (!outcome.open_status.ok()) {
             return outcome;
         }
@@ -481,29 +491,35 @@ TEST(BkdCorruptionTest, BkdDataChecksumIsComparedExactly) {
     EXPECT_TRUE(outcome.query_status.ok()) << outcome.query_status;
 }
 
-// check_data_crc32c reads bkd_data in pieces of 1 MiB. With more than that, the checksum must
-// cover every piece, so flips at the end of the first piece, at the start of the second and in the
-// last byte are all caught.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
-TEST(BkdCorruptionTest, BkdDataLongerThanOneCheckReadIsCheckedToItsLastByte) {
-    constexpr uint64_t kCheckReadBytes = 1U << 20;
-    constexpr uint32_t kRows = 160000;
+// check_data_crc32c reads bkd_data in pieces of this size.
+constexpr uint64_t kCheckReadBytes = 1U << 20;
+constexpr uint32_t kLongDataRows = 160000;
+
+// An image of kLongDataRows rows whose bkd_data is longer than one check read.
+Status build_long_data_image(Image* out) {
     std::vector<Point> points;
-    points.reserve(kRows);
-    for (uint32_t i = 0; i < kRows; ++i) {
+    points.reserve(kLongDataRows);
+    for (uint32_t i = 0; i < kLongDataRows; ++i) {
         // Values spread over the whole int64 range keep leaves from packing into a few bytes.
         points.push_back(
                 Point {.value = static_cast<int64_t>(i * 0x9E3779B97F4A7C15ULL), .doc_id = i});
     }
+    return build_image(points, 512, out);
+}
+
+// With more than one check read of bkd_data, the checksum must cover every piece, so flips at the
+// end of the first piece, at the start of the second and in the last byte are all caught.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST(BkdCorruptionTest, BkdDataLongerThanOneCheckReadIsCheckedToItsLastByte) {
     Image original;
-    ASSERT_TRUE(build_image(points, 512, &original).ok());
+    ASSERT_TRUE(build_long_data_image(&original).ok());
     ASSERT_GT(original.data_size, kCheckReadBytes);
     const uint32_t expected = data_crc32c_of(original);
     {
         MemoryFileReader file(original.bytes);
         std::unique_ptr<BkdReader> reader;
-        ASSERT_TRUE(BkdReader::open(&file, original.sections, kRows, &reader).ok());
-        const Status status = reader->check_data_crc32c(expected);
+        ASSERT_TRUE(BkdReader::open(&file, original.sections, kLongDataRows, &reader).ok());
+        const Status status = reader->check_data_crc32c(expected, keep_reading);
         ASSERT_TRUE(status.ok()) << status;
     }
 
@@ -514,10 +530,31 @@ TEST(BkdCorruptionTest, BkdDataLongerThanOneCheckReadIsCheckedToItsLastByte) {
         MemoryFileReader file(std::move(damaged));
         std::unique_ptr<BkdReader> reader;
         // open() reads only bkd_index, so the flip is left to the checksum.
-        ASSERT_TRUE(BkdReader::open(&file, original.sections, kRows, &reader).ok());
-        EXPECT_TRUE(is_rejected(reader->check_data_crc32c(expected),
+        ASSERT_TRUE(BkdReader::open(&file, original.sections, kLongDataRows, &reader).ok());
+        EXPECT_TRUE(is_rejected(reader->check_data_crc32c(expected, keep_reading),
                                 "flip at data byte " + std::to_string(offset)));
     }
+}
+
+// The check asks before_read before each read of bkd_data and stops at the first status other than
+// OK, returning it without another read. The checksum matches, so only the stop can fail it.
+TEST(BkdCorruptionTest, CheckStopsBeforeTheNextReadWhenAskedTo) {
+    Image original;
+    ASSERT_TRUE(build_long_data_image(&original).ok());
+    ASSERT_GT(original.data_size, kCheckReadBytes);
+    MemoryFileReader file(original.bytes);
+    std::unique_ptr<BkdReader> reader;
+    ASSERT_TRUE(BkdReader::open(&file, original.sections, kLongDataRows, &reader).ok());
+    const size_t reads_at_open = file.reads();
+
+    int asked = 0;
+    const Status status = reader->check_data_crc32c(data_crc32c_of(original), [&asked] {
+        return ++asked == 1 ? Status::OK() : Status::Cancelled("stopped by the test");
+    });
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    EXPECT_NE(status.to_string().find("stopped by the test"), std::string::npos) << status;
+    EXPECT_EQ(asked, 2);
+    EXPECT_EQ(file.reads() - reads_at_open, 1U);
 }
 
 TEST(BkdCorruptionTest, EveryReframedPayloadFlipIsAStatusNeverACrash) {

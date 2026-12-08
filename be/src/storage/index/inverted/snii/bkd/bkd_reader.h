@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -72,10 +73,11 @@ public:
     static Status open(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end,
                        std::unique_ptr<BkdReader>* out);
 
-    // Reads all of bkd_data and compares it with `expected`, the container directory's crc32c,
-    // because a flipped leaf byte can still decode to wrong rows. A mismatch returns
-    // INVERTED_INDEX_FILE_CORRUPTED, and a failed read returns its own status.
-    Status check_data_crc32c(uint32_t expected) const;
+    // Reads all of bkd_data, at most 1 MiB at a time, and compares it with `expected`, the container
+    // directory's crc32c, because a flipped leaf byte can still decode to wrong rows. A mismatch
+    // returns INVERTED_INDEX_FILE_CORRUPTED, and a failed read or a status other than OK from
+    // `before_read`, called before each read, is returned as it is.
+    Status check_data_crc32c(uint32_t expected, const std::function<Status()>& before_read) const;
 
     ~BkdReader() = default;
 
@@ -107,6 +109,8 @@ public:
     io::FileReader* reader() const { return file_; }
 
     const BkdIndexHeader& header() const { return block_.header(); }
+
+    uint64_t data_length() const { return sections_.data_length; }
 
     uint64_t point_count() const { return block_.header().point_count; }
     uint32_t doc_count() const { return block_.header().doc_count; }

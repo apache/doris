@@ -47,6 +47,7 @@ class IndexInput;
 } // namespace lucene::store
 
 namespace doris {
+class RuntimeState;
 class TabletIndex;
 namespace segment_v2 {
 class AnnIndexSource;
@@ -91,10 +92,16 @@ public:
     // The caller must keep this IndexFileReader alive for the reader's lifetime,
     // exactly as open_snii_index requires. `rows_of_segment` bounds the leaf doc ids.
     // bkd_data is checked against its crc32c unless *bkd_data_checked is set, and a
-    // check that passes sets it.
+    // check that passes sets it. A cancelled `runtime_state` stops the check before its next
+    // read; a null one never does.
     Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> open_snii_bkd_index(
             const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t rows_of_segment,
-            std::atomic<bool>* bkd_data_checked) const;
+            std::atomic<bool>* bkd_data_checked, RuntimeState* runtime_state) const;
+    // Checks the bkd_data of a searcher taken from the searcher cache as open_snii_bkd_index
+    // does, unless the searcher passed already. It reads only through the searcher's own file.
+    static Status check_cached_snii_bkd_data(doris::snii::bkd::BkdSearcher* searcher,
+                                             const io::IOContext* io_ctx,
+                                             RuntimeState* runtime_state);
     Result<std::unique_ptr<doris::snii::reader::LogicalIndexReader>> open_snii_index(
             const TabletIndex* index_meta, const io::IOContext* io_ctx = nullptr,
             doris::snii::reader::LogicalIndexOpenMode open_mode =

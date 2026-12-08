@@ -68,10 +68,20 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
         SCOPED_RAW_TIMER(&context->stats->inverted_index_lookup_timer);
         if (InvertedIndexSearcherCache::instance()->lookup(searcher_cache_key, cache_handle)) {
             context->stats->inverted_index_searcher_cache_hit++;
-            *searcher = cache_handle->get<SniiBkdSearcherCacheValue>()->searcher.get();
-            if (*searcher == nullptr) {
+            auto* cached = cache_handle->get<SniiBkdSearcherCacheValue>()->searcher.get();
+            if (cached == nullptr) {
                 return Status::InternalError("SNII searcher cache entry has no BKD searcher");
             }
+            // A searcher cached while its bkd_data was above snii_bkd_data_crc_check_max_bytes is
+            // checked before its first use after the limit was raised to cover it.
+            if (Status status = IndexFileReader::check_cached_snii_bkd_data(cached, context->io_ctx,
+                                                                            context->runtime_state);
+                !status.ok()) {
+                return status.prepend(
+                        fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
+                                    _index_file_reader->get_index_file_path(&_index_meta)));
+            }
+            *searcher = cached;
             return Status::OK();
         }
     }
@@ -81,8 +91,8 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
     RETURN_IF_ERROR(
             _index_file_reader->init(config::inverted_index_read_buffer_size, context->io_ctx));
     auto opened = DORIS_TRY(_index_file_reader->open_snii_bkd_index(
-            &_index_meta, context->io_ctx, cast_set<uint32_t>(_rows_of_segment),
-            &_bkd_data_checked));
+            &_index_meta, context->io_ctx, cast_set<uint32_t>(_rows_of_segment), &_bkd_data_checked,
+            context->runtime_state));
 
     if (!enable_searcher_cache) {
         *searcher = opened.get();

@@ -503,6 +503,9 @@ public:
         _context->runtime_state = &_runtime_state;
     }
     const IndexQueryContextPtr& context() { return _context; }
+    const OlapReaderStatistics& stats() const { return _stats; }
+    // Cancels the query with `reason`, as the fragment does.
+    void cancel(const Status& reason) { _runtime_state.cancel(reason); }
 
 private:
     OlapReaderStatistics _stats;
@@ -683,12 +686,14 @@ QueryOutcome query_snii_bkd(const std::string& path, const TabletIndex& meta,
             fixture, type, value);
 }
 
-std::vector<uint8_t> read_index_bytes(const std::string& prefix) {
+// Reads the whole index file. Callers wrap it in ASSERT_NO_FATAL_FAILURE, so a failed read stops
+// the test before it changes any byte.
+void read_index_bytes(const std::string& prefix, std::vector<uint8_t>* bytes) {
     ::doris::snii::io::LocalFileReader file;
-    EXPECT_TRUE(file.open(InvertedIndexDescriptor::get_index_file_path_v2(prefix)).ok());
-    std::vector<uint8_t> bytes;
-    EXPECT_TRUE(file.read_at(0, file.size(), &bytes).ok());
-    return bytes;
+    const Status opened = file.open(InvertedIndexDescriptor::get_index_file_path_v2(prefix));
+    ASSERT_TRUE(opened.ok()) << opened.to_string();
+    const Status read = file.read_at(0, file.size(), bytes);
+    ASSERT_TRUE(read.ok()) << read.to_string();
 }
 
 void write_index_bytes(const std::string& prefix, const std::vector<uint8_t>& bytes) {
@@ -799,7 +804,8 @@ TEST_F(SniiBkdAdapterTest, DamagedBkdDataFailsTheQuery) {
     NamedBlobFileRef data;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(pristine, "bkd_data", &data));
     ASSERT_GT(data.length, 0U);
-    const std::vector<uint8_t> image = read_index_bytes(pristine);
+    std::vector<uint8_t> image;
+    ASSERT_NO_FATAL_FAILURE(read_index_bytes(pristine, &image));
 
     QueryContextFixture fixture;
     const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
@@ -853,7 +859,8 @@ TEST_F(SniiBkdAdapterTest, BkdDataChecksumIsCheckedUpToTheSizeLimit) {
     NamedBlobFileRef data;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(pristine, "bkd_data", &data));
     ASSERT_GT(data.length, 0U);
-    const std::vector<uint8_t> image = read_index_bytes(pristine);
+    std::vector<uint8_t> image;
+    ASSERT_NO_FATAL_FAILURE(read_index_bytes(pristine, &image));
     const auto damaged_at = [&](uint64_t byte) {
         std::vector<uint8_t> damaged = image;
         damaged[data.offset + byte] ^= 0x01;
@@ -1021,7 +1028,8 @@ TEST_F(SniiBkdAdapterTest, DamagedBkdDataIsCheckedAgainAtTheNextOpen) {
     NamedBlobFileRef data;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(pristine, "bkd_data", &data));
     ASSERT_GT(data.length, 0U);
-    std::vector<uint8_t> damaged = read_index_bytes(pristine);
+    std::vector<uint8_t> damaged;
+    ASSERT_NO_FATAL_FAILURE(read_index_bytes(pristine, &damaged));
     damaged[data.offset + data.length / 2] ^= 0x01;
     const std::string path = test_path("crc_damaged_twice");
     ASSERT_NO_FATAL_FAILURE(write_index_bytes(path, damaged));
@@ -1043,19 +1051,169 @@ TEST_F(SniiBkdAdapterTest, DamagedBkdDataIsCheckedAgainAtTheNextOpen) {
     }
 }
 
+// Gives the test its own searcher cache and puts the previous one back when it goes out of scope.
+class ScopedSearcherCache {
+public:
+    ScopedSearcherCache() { _env->set_inverted_index_searcher_cache(_cache.get()); }
+    ~ScopedSearcherCache() { _env->set_inverted_index_searcher_cache(_previous); }
+
+    ScopedSearcherCache(const ScopedSearcherCache&) = delete;
+    ScopedSearcherCache& operator=(const ScopedSearcherCache&) = delete;
+
+private:
+    ExecEnv* const _env = ExecEnv::GetInstance();
+    InvertedIndexSearcherCache* const _previous = _env->get_inverted_index_searcher_cache();
+    std::unique_ptr<InvertedIndexSearcherCache> _cache {
+            InvertedIndexSearcherCache::create_global_instance(1024 * 1024, 1)};
+};
+
+// Whether the searcher cache holds a searcher of `reader`'s index.
+bool searcher_cached(const std::shared_ptr<SniiBkdIndexReader>& reader) {
+    const InvertedIndexSearcherCache::CacheKey key(
+            reader->get_index_file_reader()->get_index_file_cache_key(&reader->get_index_meta()));
+    InvertedIndexCacheHandle handle;
+    return InvertedIndexSearcherCache::instance()->lookup(key, &handle);
+}
+
+// Runs try_query, which reads no leaf, and returns its reads of bkd_data, which are the checksum
+// check.
+std::vector<SniiRead> bkd_data_check_reads(const std::shared_ptr<SniiBkdIndexReader>& reader,
+                                           QueryContextFixture* fixture,
+                                           const NamedBlobFileRef& data) {
+    SniiReadRecorder recorder;
+    size_t count = 0;
+    assert_ok(reader->try_query(fixture->context(), "c1", int64_field(0),
+                                InvertedIndexQueryType::GREATER_EQUAL_QUERY, &count));
+    return recorder.reads_inside(data);
+}
+
+// A searcher cached while bkd_data was above snii_bkd_data_crc_check_max_bytes is checked before
+// its first use after the limit is raised to cover it, under the payload IO context the open uses,
+// and not again once the check passed. Until then, as with the limit at 0, a use reads nothing for
+// the check.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, RaisedLimitChecksACachedSearcherAtItsNextUse) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cached_limit_raised");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/true);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+    ASSERT_TRUE(searcher_cached(reader));
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, 0);
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    uint64_t checked = 0;
+    for (const SniiRead& read : bkd_data_check_reads(reader, &fixture, data)) {
+        EXPECT_FALSE(read.is_index_data) << "bkd_data read at " << read.offset;
+        checked += read.length;
+    }
+    EXPECT_EQ(checked, data.length);
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+    // Only the first use opened the index, so the check ran at a cache hit.
+    EXPECT_EQ(fixture.stats().inverted_index_searcher_cache_miss, 1);
+    EXPECT_EQ(fixture.stats().inverted_index_searcher_cache_hit, 4);
+}
+
+// A damaged bkd_data cached unchecked above the limit fails every query once the limit covers it,
+// with the checksum message, and no query is answered or cached from the damaged leaves.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, RaisedLimitFindsDamageInACachedSearcher) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string pristine = test_path("crc_cached_damaged_pristine");
+    write_segment(pristine, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(pristine, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+    std::vector<uint8_t> damaged;
+    ASSERT_NO_FATAL_FAILURE(read_index_bytes(pristine, &damaged));
+    damaged[data.offset + data.length / 2] ^= 0x01;
+    const std::string path = test_path("crc_cached_damaged");
+    ASSERT_NO_FATAL_FAILURE(write_index_bytes(path, damaged));
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/true);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    // try_query reads no leaf, so it caches the searcher without seeing the damage.
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+    ASSERT_TRUE(searcher_cached(reader));
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    for (int query = 0; query < 2; ++query) {
+        SCOPED_TRACE(query);
+        const QueryOutcome outcome =
+                query_snii_bkd(reader, &fixture, InvertedIndexQueryType::GREATER_EQUAL_QUERY, 0);
+        EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << outcome.status.to_string();
+        const std::string message = outcome.status.to_string();
+        EXPECT_NE(message.find("bkd_data does not match its crc32c"), std::string::npos) << message;
+        EXPECT_NE(message.find(InvertedIndexDescriptor::get_index_file_path_v2(path)),
+                  std::string::npos)
+                << message;
+        EXPECT_FALSE(outcome.cached);
+    }
+    EXPECT_EQ(fixture.stats().inverted_index_searcher_cache_miss, 1);
+}
+
+// A failed read in the check of a cached searcher falls back as at open: the query gets
+// INVERTED_INDEX_FILE_CORRUPTED with the read error, and the check does not count as passed, so
+// the next use checks bkd_data again and answers.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, ReadFailureWhileCheckingACachedSearcherLetsTheScanFallBack) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cached_read_failure");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/true);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+    ASSERT_TRUE(searcher_cached(reader));
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
+    const Status failure = Status::IOError("disk error");
+    {
+        SniiReadRecorder recorder;
+        recorder.fail_reads_of(data, failure);
+        const QueryOutcome outcome = query_snii_bkd(reader, &fixture, type, 0);
+        EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << outcome.status.to_string();
+        const std::string message = outcome.status.to_string();
+        EXPECT_NE(message.find(failure.to_string_no_stack()), std::string::npos) << message;
+        EXPECT_NE(message.find("which is a read failure"), std::string::npos) << message;
+        EXPECT_FALSE(outcome.cached);
+    }
+    EXPECT_FALSE(bkd_data_check_reads(reader, &fixture, data).empty());
+    const QueryOutcome answered = query_snii_bkd(reader, &fixture, type, 0);
+    assert_ok(answered.status);
+    EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
+    EXPECT_EQ(fixture.stats().inverted_index_searcher_cache_miss, 1);
+}
+
 // Fails the reads of bkd_data with `failure` and expects INVERTED_INDEX_FILE_CORRUPTED with
 // `failure`'s code and message, so the scan can evaluate the predicate on the column. Nothing may be
 // cached, so the next query opens the index, checks bkd_data again and answers.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string& path,
                                       const Status& failure) {
-    auto* env = ExecEnv::GetInstance();
-    auto* previous_searcher_cache = env->get_inverted_index_searcher_cache();
-    std::unique_ptr<InvertedIndexSearcherCache> searcher_cache(
-            InvertedIndexSearcherCache::create_global_instance(1024 * 1024, 1));
-    env->set_inverted_index_searcher_cache(searcher_cache.get());
-    DEFER(env->set_inverted_index_searcher_cache(previous_searcher_cache));
-
+    ScopedSearcherCache searcher_cache;
     const std::vector<Row> rows = sample_rows(3000, 500);
     write_segment(path, meta, rows);
     NamedBlobFileRef data;
@@ -1064,12 +1222,6 @@ void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string
 
     QueryContextFixture fixture(/*enable_searcher_cache=*/true);
     auto reader = SniiBkdIndexReader::create_shared(&meta, open_file_reader(path), rows.size());
-    const InvertedIndexSearcherCache::CacheKey searcher_key(
-            reader->get_index_file_reader()->get_index_file_cache_key(&meta));
-    const auto searcher_cached = [&] {
-        InvertedIndexCacheHandle handle;
-        return InvertedIndexSearcherCache::instance()->lookup(searcher_key, &handle);
-    };
     const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
     {
         SniiReadRecorder recorder;
@@ -1082,7 +1234,7 @@ void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string
         EXPECT_NE(message.find(failure.to_string_no_stack()), std::string::npos) << message;
         EXPECT_NE(message.find("which is a read failure"), std::string::npos) << message;
         EXPECT_FALSE(outcome.cached);
-        EXPECT_FALSE(searcher_cached());
+        EXPECT_FALSE(searcher_cached(reader));
     }
 
     // try_query reads no leaf, so a bkd_data read means the open checked bkd_data again.
@@ -1090,7 +1242,7 @@ void expect_read_failure_to_fall_back(const TabletIndex& meta, const std::string
     size_t count = 0;
     assert_ok(reader->try_query(fixture.context(), "c1", int64_field(0), type, &count));
     EXPECT_FALSE(recorder.reads_inside(data).empty());
-    EXPECT_TRUE(searcher_cached());
+    EXPECT_TRUE(searcher_cached(reader));
     const QueryOutcome answered = query_snii_bkd(reader, &fixture, type, 0);
     assert_ok(answered.status);
     EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
@@ -1150,6 +1302,84 @@ TEST_F(SniiBkdAdapterTest, CancelledReadAtOpenIsReturnedUnchanged) {
     const std::string message = outcome.status.to_string();
     EXPECT_NE(message.find("query cancelled while reading bkd_data"), std::string::npos) << message;
     EXPECT_FALSE(outcome.cached);
+}
+
+// A cancelled query stops the check at open before its next read and gets the cancel reason back
+// with its own code, here INTERNAL_ERROR, which a failed read would turn into
+// INVERTED_INDEX_FILE_CORRUPTED. Nothing is cached and the check does not count as passed, so the
+// next query checks bkd_data and answers.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, CancelledQueryStopsTheCheckAtOpen) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cancelled_at_open");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
+    {
+        QueryContextFixture cancelled(/*enable_searcher_cache=*/true);
+        cancelled.cancel(Status::InternalError("query cancelled by the test"));
+        SniiReadRecorder recorder;
+        const QueryOutcome outcome = query_snii_bkd(reader, &cancelled, type, 0);
+        EXPECT_TRUE(outcome.status.is<ErrorCode::INTERNAL_ERROR>()) << outcome.status.to_string();
+        const std::string message = outcome.status.to_string();
+        EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+        EXPECT_TRUE(recorder.reads_inside(data).empty());
+        EXPECT_FALSE(outcome.cached);
+        EXPECT_FALSE(searcher_cached(reader));
+    }
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/true);
+    EXPECT_FALSE(bkd_data_check_reads(reader, &fixture, data).empty());
+    // The searcher was cached after its check passed, so a cache hit does not check it again.
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+    const QueryOutcome answered = query_snii_bkd(reader, &fixture, type, 0);
+    assert_ok(answered.status);
+    EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
+}
+
+// The check of a cached searcher stops for a cancelled query in the same way and does not count as
+// passed, so the next use checks bkd_data.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, CancelledQueryStopsTheCheckOfACachedSearcher) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cancelled_cached");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/true);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+    ASSERT_TRUE(searcher_cached(reader));
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
+    {
+        QueryContextFixture cancelled(/*enable_searcher_cache=*/true);
+        cancelled.cancel(Status::InternalError("query cancelled by the test"));
+        SniiReadRecorder recorder;
+        const QueryOutcome outcome = query_snii_bkd(reader, &cancelled, type, 0);
+        EXPECT_TRUE(outcome.status.is<ErrorCode::INTERNAL_ERROR>()) << outcome.status.to_string();
+        const std::string message = outcome.status.to_string();
+        EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+        EXPECT_TRUE(recorder.reads_inside(data).empty());
+        EXPECT_FALSE(outcome.cached);
+        EXPECT_EQ(cancelled.stats().inverted_index_searcher_cache_hit, 1);
+    }
+
+    EXPECT_FALSE(bkd_data_check_reads(reader, &fixture, data).empty());
+    const QueryOutcome answered = query_snii_bkd(reader, &fixture, type, 0);
+    assert_ok(answered.status);
+    EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
 }
 
 // A hand-made BKD of kCraftedRows rows, kCraftedPointsPerLeaf points per leaf:
