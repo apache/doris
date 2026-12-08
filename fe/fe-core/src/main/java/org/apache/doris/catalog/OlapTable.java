@@ -4422,6 +4422,21 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         versionLock.writeLock().unlock();
     }
 
+    /**
+     * Whether a changelog scan can produce the before images required by the scan type.
+     *
+     * <p>DETAIL and MIN_DELTA on a MoW key table read value-column before images. The check is
+     * intentionally limited to the key models for which this contract applies; DUP_KEYS scans
+     * are append-only and other key models retain their existing validation paths.
+     */
+    public boolean supportsHistoricalValueChangelogScan(BaseTableStream.StreamScanType streamScanType) {
+        boolean requiresHistoricalValue = (streamScanType == BaseTableStream.StreamScanType.MIN_DELTA
+                || streamScanType == BaseTableStream.StreamScanType.DETAIL)
+                && (getKeysType() == KeysType.PRIMARY_KEYS || getKeysType() == KeysType.UNIQUE_KEYS);
+        return !requiresHistoricalValue
+                || (getChangelogConfig().getNeedHistoricalValue() && isUniqKeyMergeOnWrite());
+    }
+
     public void checkAsTableStreamBaseTable(BaseTableStream.StreamScanType streamScanType) throws DdlException {
         if (hasRowTtl()) {
             throw new DdlException("CREATE STREAM is not supported on tables with row TTL. Table "
@@ -4434,11 +4449,8 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             throw new DdlException("Base Olap table " + getQualifiedName()
                     + " need to enable changelog for table stream");
         }
-        if (streamScanType.equals(BaseTableStream.StreamScanType.MIN_DELTA)
-                && (getKeysType().equals(KeysType.PRIMARY_KEYS)
-                || (getKeysType().equals(KeysType.UNIQUE_KEYS)))
-                && (!getChangelogConfig().getNeedHistoricalValue() || !isUniqKeyMergeOnWrite())) {
-            throw new DdlException("MIN_DELTA table stream requires base mow table to enable "
+        if (!supportsHistoricalValueChangelogScan(streamScanType)) {
+            throw new DdlException(streamScanType + " table stream requires base mow table to enable "
                     + "changelog.need_historical_value=true. Table " + getQualifiedName()
                     + " doesn't enable historical value in changelog.");
         }

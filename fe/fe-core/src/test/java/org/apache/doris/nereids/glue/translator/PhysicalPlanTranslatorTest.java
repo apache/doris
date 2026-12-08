@@ -362,9 +362,9 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
     }
 
     @Test
-    public void testDetailWithoutHistoryHasExplicitEmptyMappings() throws Exception {
+    public void testAppendOnlyWithoutHistoryHasExplicitEmptyMappings() throws Exception {
         OlapScanNode scan = getFirstOlapScanNode("select v from test_db.changelog_without_history_t"
-                + "@incr(\"incrementType\" = \"DETAIL\")");
+                + "@incr(\"incrementType\" = \"APPEND_ONLY\")");
         TPlanNode thrift = scan.treeToThrift().getNodes().get(0);
         Assertions.assertTrue(thrift.olap_scan_node.isSetChangelogColumnMappings());
         Assertions.assertTrue(thrift.olap_scan_node.getChangelogColumnMappings().isSetPairs());

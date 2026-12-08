@@ -91,17 +91,18 @@ public class CreateTableStreamTest extends TestWithFeService {
                 createTable("create stream test_stream_type_validation.append_only_stream "
                         + "on table test_stream_type_validation.base_table\n"
                         + "properties('type' = 'append_only', 'show_initial_rows' = 'false'); "));
-        ExceptionChecker.expectThrowsNoException(() ->
-                createTable("create stream test_stream_type_validation.detail_stream "
-                        + "on table test_stream_type_validation.base_table\n"
-                        + "properties('type' = 'detail', 'show_initial_rows' = 'false'); "));
 
         Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("test_stream_type_validation");
         BaseTableStream appendOnlyStream = (BaseTableStream) db.getTableOrDdlException("append_only_stream");
-        BaseTableStream detailStream = (BaseTableStream) db.getTableOrDdlException("detail_stream");
         Assertions.assertEquals(BaseTableStream.StreamScanType.APPEND_ONLY,
                 appendOnlyStream.getStreamScanType());
-        Assertions.assertEquals(BaseTableStream.StreamScanType.DETAIL, detailStream.getStreamScanType());
+
+        ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                "DETAIL table stream requires base mow table to enable changelog.need_historical_value=true",
+                () -> createTable("create stream test_stream_type_validation.detail_stream "
+                        + "on table test_stream_type_validation.base_table\n"
+                        + "properties('type' = 'detail', 'show_initial_rows' = 'false'); "));
+        Assertions.assertFalse(db.getTable("detail_stream").isPresent());
 
         String minDeltaError = "MIN_DELTA table stream requires base mow table to enable "
                 + "changelog.need_historical_value=true";

@@ -843,7 +843,7 @@ suite("test_min_delta_stream", "nonConcurrent") {
         """
         assertEquals(minDeltaDefaultRows, emptyIncrRows)
 
-        // 13) DETAIL incr should support duplicate table and MOW table without historical value.
+        // 13) DETAIL incr should support duplicate table; on MoW it requires historical values.
         sql """
             CREATE TABLE ${incrDupBase} (
                 id BIGINT,
@@ -909,16 +909,14 @@ suite("test_min_delta_stream", "nonConcurrent") {
         sql "sync"
         sleep(1200)
 
-        def mowNoHistoryDetailRows = sql """
-            SELECT id, v1, __DORIS_CHANGELOG_OP__
-            FROM ${incrMowNoHistoryBase}@incr('startTimestamp' = '${mowNoHistoryStartTimestamp}',
-                "incrementType" = "DETAIL")
-            ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
-        """
-        assertEquals(1, mowNoHistoryDetailRows.size())
-        assertEquals("1", mowNoHistoryDetailRows[0][0].toString())
-        assertEquals("11", mowNoHistoryDetailRows[0][1].toString())
-        assertEquals("0", mowNoHistoryDetailRows[0][2].toString())
+        test {
+            sql """
+                SELECT id, v1, __DORIS_CHANGELOG_OP__
+                FROM ${incrMowNoHistoryBase}@incr('startTimestamp' = '${mowNoHistoryStartTimestamp}',
+                    "incrementType" = "DETAIL")
+            """
+            exception "DETAIL INCR query requires base table to enable changelog.need_historical_value=true"
+        }
 
         test {
             sql """
