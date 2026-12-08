@@ -186,6 +186,30 @@ public class VariantType extends ScalarType {
                 variantDocMaterializationMinRows, variantDocShardCount, enableNestedGroup, variantSerializeType);
     }
 
+    /**
+     * The layout a changelog stores this column with, as a new instance; this one is untouched. Both images of a
+     * changelog row are only read whole, so every path goes to the sparse column (V2 with no dynamic subcolumn and
+     * typed paths sent to the sparse column) whatever this column's layout is. The predefined fields stay, so typed
+     * paths keep their types.
+     */
+    public VariantType forChangelog() {
+        Preconditions.checkState(getClass() == VariantType.class,
+                "forChangelog copies a plain VariantType, not %s", getClass().getName());
+        // the sparse column needs a statistics size, which a column can state as 0
+        int sparseColumnStatisticsSize = variantMaxSparseColumnStatisticsSize > 0
+                ? variantMaxSparseColumnStatisticsSize : 10000;
+        return new VariantType(predefinedFields,
+                /*variantMaxSubcolumnsCount*/ 0,
+                /*enableTypedPathsToSparse*/ true,
+                /*variantMaxSparseColumnStatisticsSize*/ sparseColumnStatisticsSize,
+                /*variantSparseHashShardCount*/ variantSparseHashShardCount,
+                /*variantEnableDocMode*/ false,
+                /*variantDocMaterializationMinRows*/ 0L,
+                /*variantDocShardCount*/ 0,
+                /*enableNestedGroup*/ false,
+                /*variantSerializeType*/ TVariantSerializeType.V2);
+    }
+
     @Override
     public String toSql(int depth) {
         StringBuilder sb = new StringBuilder();
