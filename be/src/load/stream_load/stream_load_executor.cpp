@@ -141,9 +141,6 @@ Status StreamLoadExecutor::execute_plan_fragment(
             LOG(WARNING) << "fragment execute failed"
                          << ", err_msg=" << status->to_string() << ", " << ctx->brief();
             ctx->number_loaded_rows = 0;
-            // Publish the execution error before waking the HTTP producer via cancellation.
-            // Otherwise append() can report a secondary pipe-cancelled error first.
-            ctx->status.update(*status);
             // cancel body_sink, make sender known it
             if (ctx->body_sink != nullptr) {
                 ctx->body_sink->cancel(status->to_string());
