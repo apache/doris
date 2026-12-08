@@ -40,33 +40,34 @@ suite("test_time_series_compaction_polciy", "p0") {
         return rowsetCount
     }
 
-    // Manually POST cumulative compaction to every tablet. Fire-and-forget;
-    // per-tablet errors (e.g. CUMULATIVE_NO_SUITABLE_VERSION on a tablet with
-    // nothing to merge) are expected and surface via the polling assertion.
+    // Manually POST cumulative compaction to every tablet. Per-tablet errors (e.g.
+    // CUMULATIVE_NO_SUITABLE_VERSION on a tablet with nothing to merge) are expected and surface
+    // via the polling assertion. Returns, for each tablet, whether the request did not start a
+    // compaction (E-2000 or a failed request), i.e. whether it is safe to trigger it again.
     def trigger_cumulative_all = { tabletsList ->
-        for (def tablet in tabletsList) {
+        return tabletsList.collect { tablet ->
             def be_host = backendId_to_backendIP["${tablet.BackendId}"]
             def be_port = backendId_to_backendHttpPort["${tablet.BackendId}"]
-            curl("POST", "http://${be_host}:${be_port}/api/compaction/run?tablet_id=${tablet.TabletId}&compact_type=cumulative")
+            def (code, out, err) = curl("POST", "http://${be_host}:${be_port}/api/compaction/run?tablet_id=${tablet.TabletId}&compact_type=cumulative")
+            return code != 0 || out == null || out.trim().isEmpty() || out.toLowerCase().contains("e-2000")
         }
     }
 
     // Trigger a cumulative compaction on every replica and wait until the total rowset count
     // drops to target. A replica only compacts versions it already knows to be visible, and FE
-    // pushes the visible version to BEs asynchronously, so a trigger right after the loads can be
-    // a no-op. Keep re-triggering the replicas whose rowset count has not changed yet. A replica
-    // that already compacted in this step is not triggered again, so it cannot run a second
-    // compaction and go below the step's expected layout.
+    // pushes the visible version to BEs asynchronously, so a trigger right after the loads can
+    // return CUMULATIVE_NO_SUITABLE_VERSION (E-2000) without compacting. Only such replicas are
+    // triggered again. A replica that accepted the request may still be compacting when it is
+    // polled, and triggering it again could start a second compaction in the same step.
     def compact_and_wait = { tabletsList, target, timeoutSec ->
-        def before = tabletsList.collect { get_tablet_rowset_count.call(it) }
-        def counts = before
+        def retry = tabletsList.collect { true }
         long deadline = System.currentTimeMillis() + timeoutSec * 1000
         while (true) {
-            trigger_cumulative_all.call((0..<tabletsList.size())
-                    .findAll { counts[it] == before[it] }.collect { tabletsList[it] })
+            def toTrigger = (0..<tabletsList.size()).findAll { retry[it] }
+            def results = trigger_cumulative_all.call(toTrigger.collect { tabletsList[it] })
+            toTrigger.eachWithIndex { idx, i -> retry[idx] = results[i] }
             Thread.sleep(1000)
-            counts = tabletsList.collect { get_tablet_rowset_count.call(it) }
-            int total = counts.sum()
+            int total = get_rowset_count.call(tabletsList)
             if (total <= target || System.currentTimeMillis() > deadline) {
                 return total
             }
@@ -192,14 +193,15 @@ suite("test_time_series_compaction_polciy", "p0") {
     // Check each replica on its own instead of the exact total (11 rowsets per replica set).
     // A replica only picks rowsets whose version it already knows to be visible, and FE pushes
     // the visible version to BEs asynchronously. If the last versions are not visible on that
-    // BE yet, only the first fileCountThreshold rowsets are merged and the leftover can never
-    // reach the threshold again, so the final layout legitimately differs between replicas.
-    // What must hold: a replica with at least fileCountThreshold rowsets after [0-1] runs one
-    // compaction merging at least fileCountThreshold of them; the other replicas do not grow.
+    // BE yet, the compaction merges only the rowsets visible so far (e.g. [2-15]), and the
+    // leftover can never reach the threshold again, so the final layout legitimately differs
+    // between replicas. What must hold: a replica with at least fileCountThreshold rowsets
+    // after [0-1] runs one compaction merging at least fileCountThreshold of them; a replica
+    // below the threshold does not compact.
     def beforeCounts = tablets.collect { get_tablet_rowset_count.call(it) }
     def reached_target = { idx, count ->
         int before = beforeCounts[idx]
-        return before - 1 >= fileCountThreshold ? count <= before - (fileCountThreshold - 1) : count <= before
+        return before - 1 >= fileCountThreshold ? count <= before - (fileCountThreshold - 1) : count == before
     }
     def pending = (0..<tablets.size()).toList()
     long deadline = System.currentTimeMillis() + 180 * 1000
