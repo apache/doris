@@ -317,11 +317,11 @@ TEST_F(BlockFileCacheTest, evict_scan_by_time_stops_at_bound) {
     EXPECT_FALSE(cached_offsets(cache, disposable_key).contains(3 * kBlockSize));
 }
 
-DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_untouched_donor_allows_self_eviction) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_untouched_or_hot_donor_allows_self_eviction) {
     config::file_cache_evict_max_scan_entries = 3;
 }
 
-TEST_F(BlockFileCacheTest, evict_scan_untouched_donor_allows_self_eviction) {
+TEST_F(BlockFileCacheTest, evict_scan_untouched_or_hot_donor_allows_self_eviction) {
     auto settings = disposable_and_normal_settings();
     settings.storage = "memory";
     BlockFileCache cache((caches_dir / "untouched_donor").string(), settings);
@@ -339,13 +339,26 @@ TEST_F(BlockFileCacheTest, evict_scan_untouched_donor_allows_self_eviction) {
         }
     }
 
-    const auto before = counters(cache);
-    auto holder = insert_block(cache, BlockFileCache::hash("new_normal"), 0);
-    ASSERT_EQ(holder.file_blocks.size(), 1);
-    EXPECT_EQ(holder.file_blocks.front()->state(), FileBlock::State::DOWNLOADED);
-    EXPECT_EQ(cached_offsets(cache, disposable).size(), 5);
+    auto check_reservation = [&](size_t offset) {
+        const auto before = counters(cache);
+        auto holder = insert_block(cache, BlockFileCache::hash("new_normal"), offset);
+        ASSERT_EQ(holder.file_blocks.size(), 1);
+        EXPECT_EQ(holder.file_blocks.front()->state(), FileBlock::State::DOWNLOADED);
+        EXPECT_EQ(cached_offsets(cache, disposable).size(), 5);
+        EXPECT_EQ(counters(cache).scanned - before.scanned, 2);
+    };
+    check_reservation(0);
     EXPECT_EQ(cached_offsets(cache, normal).size(), 4);
-    EXPECT_EQ(counters(cache).scanned - before.scanned, 2);
+
+    // A full donor queue of recently touched blocks must also leave room for self-LRU.
+    {
+        std::lock_guard cache_lock(cache._mutex);
+        for (auto& [offset, cell] : cache._files.at(disposable)) {
+            cell.update_atime();
+        }
+    }
+    check_reservation(kBlockSize);
+    EXPECT_EQ(cached_offsets(cache, normal).size(), 3);
 }
 
 DORIS_TEST_CONFIG(BlockFileCacheTest, evict_scan_succeeds_at_exact_budget) {

@@ -1947,14 +1947,12 @@ bool BlockFileCache::try_reserve_from_other_queue_by_time_interval(
             size_t cell_size = cell->size();
             DCHECK(entry_size == cell_size);
 
-            // A restored queue can start with thousands of untouched blocks. Stop this donor
-            // scan at the first one so self-LRU can still use the shared reservation budget.
-            if (cell->atime == 0) {
+            // Stop at the first untouched or hot block so this queue cannot spend the
+            // reservation's remaining scan budget walking a run of hot blocks.
+            if (cell->atime == 0 || cell->atime + queue.get_hot_data_interval() > cur_time) {
                 break;
             }
-            // A hot block moved from TTL can precede older blocks with known access times.
-            const bool cold = cell->atime + queue.get_hot_data_interval() <= cur_time;
-            if (cold && try_collect_evict_candidate(*cell, now, to_evict, to_relocate, &in_use)) {
+            if (try_collect_evict_candidate(*cell, now, to_evict, to_relocate, &in_use)) {
                 removed_size += cell_size;
                 remove_size_per_type += cell_size;
             } else if (skip_evict_candidate(skipped)) {
@@ -2446,15 +2444,21 @@ void BlockFileCache::move_cell_to_queue(FileBlockCell& cell, FileCacheType new_t
         file_block._key.meta.lru_queue_type = new_type;
         return;
     }
+    const auto& hash = file_block.get_hash_value();
+    const auto offset = file_block.offset();
+    const auto size = cell.size();
     get_queue(old_type).remove(*cell.queue_iterator, cache_lock);
-    _lru_recorder->record_queue_event(old_type, CacheLRULogType::REMOVE,
-                                      file_block.get_hash_value(), file_block.offset(),
-                                      cell.size());
-    cell.queue_iterator = get_queue(new_type).add_front(
-            file_block.get_hash_value(), file_block.offset(), cell.size(), cache_lock);
-    _lru_recorder->record_queue_event(new_type, CacheLRULogType::ADDTOFRONT,
-                                      file_block.get_hash_value(), file_block.offset(),
-                                      cell.size());
+    _lru_recorder->record_queue_event(old_type, CacheLRULogType::REMOVE, hash, offset, size);
+    auto& queue = get_queue(new_type);
+    if (new_type == FileCacheType::TTL) {
+        cell.queue_iterator = queue.add_front(hash, offset, size, cache_lock);
+        _lru_recorder->record_queue_event(new_type, CacheLRULogType::ADDTOFRONT, hash, offset,
+                                          size);
+    } else {
+        // Append demoted blocks so a recently touched one cannot hide older eviction candidates.
+        cell.queue_iterator = queue.add(hash, offset, size, cache_lock);
+        _lru_recorder->record_queue_event(new_type, CacheLRULogType::ADD, hash, offset, size);
+    }
     file_block._key.meta.lru_queue_type = new_type;
     *_ttl_relocated_blocks << 1;
 }

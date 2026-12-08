@@ -332,7 +332,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_eviction_skips_and_relocates_protected_blo
     EXPECT_EQ(queue_size(cache, FileCacheType::TTL), 3 * kBlockSize);
 }
 
-TEST_F(BlockFileCacheTest, ttl_policy_time_eviction_skips_hot_demoted_blocks) {
+TEST_F(BlockFileCacheTest, ttl_policy_demoted_blocks_follow_existing_class_entries) {
     TtlPolicyTestGuard guard;
     auto settings = ttl_policy_test_settings();
     settings.storage = "memory";
@@ -372,11 +372,11 @@ TEST_F(BlockFileCacheTest, ttl_policy_time_eviction_skips_hot_demoted_blocks) {
         cold->atime = -cache._normal_queue.get_hot_data_interval();
     }
 
-    // The scan skips both hot entries to reclaim the cold block ahead of INDEX.
+    // Demotion appends both blocks behind cold_normal, so the scan can evict it immediately.
     const auto skipped = cache._evict_skipped_blocks->get_value();
     fill_block("new_index", 0, index_context);
     EXPECT_FALSE(is_cached(cache, "cold_normal", 0));
-    EXPECT_EQ(cache._evict_skipped_blocks->get_value() - skipped, 2);
+    EXPECT_EQ(cache._evict_skipped_blocks->get_value() - skipped, 0);
     EXPECT_TRUE(is_cached(cache, "old_index", 0));
     EXPECT_TRUE(is_cached(cache, "new_index", 0));
     EXPECT_TRUE(is_cached(cache, "hot_ttl", 0));

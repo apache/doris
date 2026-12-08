@@ -552,7 +552,7 @@ private:
     // The queue a block of this class and tablet belongs in at `now`.
     FileCacheType queue_type_for(int64_t tablet_id, int64_t legacy_deadline,
                                  FileCacheType cache_class, int64_t now);
-    // Moves a cell to the cold end of another queue. Queue membership is not persisted.
+    // Moves a cell to the front of TTL or the back of its class queue.
     void move_cell_to_queue(FileBlockCell& cell, FileCacheType new_type,
                             std::lock_guard<std::mutex>& cache_lock);
     void add_cached_tablet(int64_t tablet_id);
