@@ -37,7 +37,13 @@ struct CacheContext {
         // The class only; whether the blocks go to the TTL queue is the cache's decision, see
         // TabletCachePolicyRegistry.
         expiration_time = io_context->expiration_time;
-        cache_type = cache_type_for_read(*io_context);
+        if (io_context->is_index_data) {
+            cache_type = FileCacheType::INDEX;
+        } else if (io_context->is_disposable) {
+            cache_type = FileCacheType::DISPOSABLE;
+        } else {
+            cache_type = FileCacheType::NORMAL;
+        }
         query_id = io_context->query_id ? *io_context->query_id : TUniqueId();
         is_warmup = io_context->is_warmup;
         remote_scan_cache_write_limiter = io_context->remote_scan_cache_write_limiter;

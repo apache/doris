@@ -10272,7 +10272,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_try_read_from_cached_files_
     ReadStatistics read_stats;
     SourceReadBreakdown source_read_breakdown;
     EXPECT_TRUE(reader._try_read_from_cached_files_directly(
-            1, Slice(buffer.data(), buffer.size()), buffer.size(), IOContext {}, read_stats,
+            1, Slice(buffer.data(), buffer.size()), buffer.size(), false, read_stats,
             source_read_breakdown, already_read, &bytes_read));
     EXPECT_EQ(buffer, "bcdefg");
     EXPECT_EQ(already_read, buffer.size());
@@ -10340,8 +10340,8 @@ TEST_F(BlockFileCacheTest,
     ReadStatistics partial_stats;
     SourceReadBreakdown partial_source_read_breakdown;
     EXPECT_FALSE(reader._try_read_from_cached_files_directly(
-            2, Slice(partial_buffer.data(), partial_buffer.size()), partial_buffer.size(),
-            IOContext {}, partial_stats, partial_source_read_breakdown, partial_already_read,
+            2, Slice(partial_buffer.data(), partial_buffer.size()), partial_buffer.size(), false,
+            partial_stats, partial_source_read_breakdown, partial_already_read,
             &partial_bytes_read));
     EXPECT_EQ(partial_buffer, "cd#####");
     EXPECT_EQ(partial_already_read, 2);
@@ -10353,9 +10353,8 @@ TEST_F(BlockFileCacheTest,
     ReadStatistics dryrun_stats;
     SourceReadBreakdown dryrun_source_read_breakdown;
     EXPECT_TRUE(reader._try_read_from_cached_files_directly(
-            8, Slice(dryrun_buffer.data(), dryrun_buffer.size()), dryrun_buffer.size(),
-            IOContext {.is_dryrun = true}, dryrun_stats, dryrun_source_read_breakdown,
-            dryrun_already_read, &dryrun_bytes_read));
+            8, Slice(dryrun_buffer.data(), dryrun_buffer.size()), dryrun_buffer.size(), true,
+            dryrun_stats, dryrun_source_read_breakdown, dryrun_already_read, &dryrun_bytes_read));
     EXPECT_EQ(dryrun_buffer, "####");
     EXPECT_EQ(dryrun_already_read, dryrun_buffer.size());
     EXPECT_EQ(dryrun_bytes_read, dryrun_buffer.size());
@@ -10463,7 +10462,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_readers_of_same_file_do_not_keep_b
     ReadStatistics read_stats;
     SourceReadBreakdown source_read_breakdown;
     EXPECT_FALSE(long_lived_reader->_try_read_from_cached_files_directly(
-            1, Slice(buffer.data(), buffer.size()), buffer.size(), IOContext {}, read_stats,
+            1, Slice(buffer.data(), buffer.size()), buffer.size(), false, read_stats,
             source_read_breakdown, already_read, &bytes_read));
     EXPECT_EQ(already_read, 0);
     EXPECT_EQ(buffer, "######");
@@ -10472,7 +10471,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_readers_of_same_file_do_not_keep_b
     cache_first_two_blocks(cache, key, content, long_lived_reader.get());
     expect_first_two_blocks_releasable(cache, key);
     EXPECT_TRUE(long_lived_reader->_try_read_from_cached_files_directly(
-            1, Slice(buffer.data(), buffer.size()), buffer.size(), IOContext {}, read_stats,
+            1, Slice(buffer.data(), buffer.size()), buffer.size(), false, read_stats,
             source_read_breakdown, already_read, &bytes_read));
     EXPECT_EQ(buffer, "bcdefg");
 }

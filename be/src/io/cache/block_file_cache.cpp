@@ -665,12 +665,12 @@ void BlockFileCache::update_block_lru(FileBlockSPtr block,
         return;
     }
 
-    const auto queue_type = block->lru_queue_type();
-    if (cell->queue_iterator && queue_type != FileCacheType::DISPOSABLE) {
-        auto& queue = get_queue(queue_type);
+    if (cell->queue_iterator) {
+        auto& queue = get_queue(block->lru_queue_type());
         queue.move_to_end(*cell->queue_iterator, cache_lock);
-        _lru_recorder->record_queue_event(queue_type, CacheLRULogType::MOVETOBACK, block->_key.hash,
-                                          block->_key.offset, block->_block_range.size());
+        _lru_recorder->record_queue_event(block->lru_queue_type(), CacheLRULogType::MOVETOBACK,
+                                          block->_key.hash, block->_key.offset,
+                                          block->_block_range.size());
     }
     cell->update_atime();
 }

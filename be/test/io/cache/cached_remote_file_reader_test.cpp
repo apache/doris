@@ -30,7 +30,6 @@
 #include "io/cache/partial_block_writeback_manager.h"
 #include "io/cache/range_cache_writeback.h"
 #include "io/cache/remote_scan_cache_write_limiter.h"
-#include "io/cache/tablet_cache_policy_registry.h"
 #include "io/file_factory.h"
 #include "io/fs/hdfs_file_reader.h"
 #include "io/fs/read_ahead_io_resources.h"
@@ -40,7 +39,6 @@
 #include "storage/iterators.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/test_config.h"
-#include "util/defer_op.h"
 #include "util/time.h"
 
 namespace doris::io {
@@ -211,72 +209,6 @@ DORIS_TEST_SUITE_CONFIG(AsyncCachedRemoteFileReaderTest) {
 }
 
 } // namespace
-
-TEST_F(AsyncCachedRemoteFileReaderTest, direct_and_indirect_hits_choose_same_lru_victim) {
-    test::set_config(config::enable_file_cache_async_touch_on_get_or_set, false);
-    test::set_config(config::file_cache_background_block_lru_update_interval_ms, 3600000);
-    test::set_config(config::enable_file_cache_query_limit, false);
-    auto settings = async_reader_cache_settings();
-    settings.capacity = settings.ttl_queue_size = settings.disposable_queue_size = 2_mb;
-    settings.ttl_queue_elements = 2;
-    settings.query_queue_size = settings.index_queue_size = 0;
-    create_cache("reader_hit_lru_order", settings);
-    auto* registry = TabletCachePolicyRegistry::instance();
-    const int64_t tablet_id = 10086; // create_reader() uses this tablet.
-    Defer cleanup([&] { registry->erase(tablet_id); });
-
-    auto check = [&](bool direct, FileCacheType queue, FileCacheType request, bool expect_move) {
-        SCOPED_TRACE(testing::Message()
-                     << "direct=" << direct << " queue=" << queue << " request=" << request);
-        test::set_config(config::enable_read_cache_file_directly, direct);
-        registry->upsert(tablet_id, {.ttl_seconds = queue == FileCacheType::TTL ? 3600 : 0,
-                                     .ctime = UnixSeconds()});
-        auto remote = std::make_shared<CountingFileReader>(open_remote_file());
-        auto reader = create_reader(remote);
-        Defer clear_blocks([&] { cache()->remove_if_cached(reader->_cache_hash); });
-        IOContext seed;
-        seed.cache_write_mode_override = CacheWriteMode::SYNC_WRITE;
-        seed.is_disposable = queue == FileCacheType::DISPOSABLE;
-        char byte;
-        size_t count = 0;
-        auto read = [&](size_t offset, const IOContext& ctx) {
-            return reader->read_at(offset, Slice(&byte, 1), &count, &ctx);
-        };
-        ASSERT_TRUE(read(0, seed).ok());    // A
-        ASSERT_TRUE(read(1_mb, seed).ok()); // B
-        ASSERT_EQ(cache()->get_blocks_by_key(reader->_cache_hash).at(0)->lru_queue_type(), queue);
-        ASSERT_EQ(reader->_cache_file_readers.contains(0), direct);
-
-        auto hit = seed;
-        hit.is_index_data = request == FileCacheType::INDEX;
-        // Index reads retain their INDEX class even when the caller marks them disposable.
-        hit.is_disposable = request != FileCacheType::NORMAL;
-        ASSERT_TRUE(read(0, hit).ok());
-        ASSERT_EQ(remote->read_count(), 2);
-
-        // Apply the direct reader's pending moves before admitting C, then release the pins.
-        {
-            std::vector<FileBlockSPtr> pending;
-            cache()->_need_update_lru_blocks.drain(10, &pending);
-            std::lock_guard lock(cache()->_mutex);
-            for (auto& block : pending) {
-                cache()->update_block_lru(block, lock);
-            }
-        }
-        ASSERT_TRUE(read(2_mb, seed).ok()); // C
-        auto blocks = cache()->get_blocks_by_key(reader->_cache_hash);
-        ASSERT_EQ(blocks.size(), 2);
-        EXPECT_EQ(blocks.contains(0), expect_move);
-        EXPECT_EQ(blocks.contains(1_mb), !expect_move);
-        EXPECT_TRUE(blocks.contains(2_mb));
-    };
-    for (bool direct : {false, true}) {
-        check(direct, FileCacheType::TTL, FileCacheType::DISPOSABLE, false);
-        check(direct, FileCacheType::TTL, FileCacheType::NORMAL, true);
-        check(direct, FileCacheType::TTL, FileCacheType::INDEX, true);
-        check(direct, FileCacheType::DISPOSABLE, FileCacheType::NORMAL, false);
-    }
-}
 
 TEST_F(AsyncCachedRemoteFileReaderTest, sync_write_path_preserves_tablet_id) {
     create_cache("cached_remote_reader_sync_write_tablet_id");
