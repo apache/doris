@@ -29,8 +29,11 @@
 #include "core/block/block.h"
 #include "core/column/column.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
+#include "core/string_ref.h"
+#include "exprs/hybrid_set.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/runtime_state.h"
@@ -38,6 +41,8 @@
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
 #include "storage/olap_scan_common.h"
+#include "storage/predicate/column_predicate.h"
+#include "storage/predicate/predicate_creator.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
@@ -53,9 +58,10 @@ namespace doris::segment_v2 {
 
 class SegmentIteratorShortKeyPrefixTest : public testing::Test {
 protected:
-    Status build_segment() {
+    Status build_segment(SortType sort_type = SortType::LEXICAL) {
         TabletSchemaPB pb;
         pb.set_keys_type(DUP_KEYS);
+        pb.set_sort_type(sort_type);
         pb.set_num_short_key_columns(1);
         pb.set_num_rows_per_row_block(128);
         pb.set_next_column_unique_id(2);
@@ -139,6 +145,55 @@ protected:
     std::shared_ptr<Segment> _segment;
     RuntimeState _state;
 };
+
+TEST_F(SegmentIteratorShortKeyPrefixTest, LegacyZOrderRequiresInPredicateWhenSeeksAreSkipped) {
+    ASSERT_TRUE(build_segment(SortType::ZORDER).ok());
+    ASSERT_EQ(_schema->sort_type(), SortType::ZORDER);
+    // A single key's Z-order equals its lexical order. Persist and restore the schema marker
+    // rather than relying on the FE ReadSchema, which does not carry the legacy sort type.
+    TabletSchemaPB persisted;
+    _schema->to_schema_pb(&persisted);
+    auto restored = std::make_shared<TabletSchema>();
+    restored->init_from_pb(persisted);
+    ASSERT_EQ(restored->sort_type(), SortType::ZORDER);
+    _schema = std::move(restored);
+    UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
+    ASSERT_TRUE(Segment::open(io::global_local_filesystem(), (_dir.path() / "prefix.dat").string(),
+                              100, 0, ids.next_id(), _schema, io::FileReaderOptions {}, &_segment)
+                        .ok());
+
+    RowCursor key;
+    ASSERT_TRUE(key.init_scan_key(_schema, {Field::create_field<TYPE_VARCHAR>("abc10001024tail")})
+                        .ok());
+    OlapReaderStatistics without_in_stats;
+    StorageReadOptions without_in(without_in_stats);
+    without_in.key_ranges.emplace_back(&key, true, &key, true);
+    std::vector<int32_t> all;
+    ASSERT_TRUE(scan(without_in, all).ok());
+    ASSERT_EQ(all.size(), 4096);
+    EXPECT_EQ(without_in_stats.rows_key_range_filtered, 0);
+
+    // IN('abc10001024tail','zzz10003072tail') exceeds budget 1 before the prefix
+    // intersection. abc10001026tail also has the prefix but must not pass the IN predicate.
+    auto set = build_set<TYPE_VARCHAR>();
+    for (const std::string value : {"abc10001024tail", "zzz10003072tail"}) {
+        const StringRef ref(value);
+        set->insert(&ref);
+    }
+    auto in = create_in_list_predicate<PredicateType::IN_LIST>(
+            0, "k", std::make_shared<DataTypeString>(64, TYPE_VARCHAR), set, false);
+    OlapReaderStatistics with_in_stats;
+    StorageReadOptions with_in(with_in_stats);
+    with_in.key_ranges.emplace_back(&key, true, &key, true);
+    with_in.column_predicates.push_back(in);
+    auto predicates = AndBlockColumnPredicate::create_shared();
+    predicates->add_column_predicate(SingleColumnBlockPredicate::create_unique(in));
+    with_in.col_id_to_predicates.emplace(0, std::move(predicates));
+    std::vector<int32_t> selected;
+    ASSERT_TRUE(scan(with_in, selected).ok());
+    EXPECT_EQ(selected, (std::vector<int32_t> {1024, 3072}));
+    EXPECT_EQ(with_in_stats.rows_key_range_filtered, 0);
+}
 
 TEST_F(SegmentIteratorShortKeyPrefixTest, TypedPrefixRangeFiltersRowsAndRetainsFewerDataPages) {
     ASSERT_TRUE(build_segment().ok());

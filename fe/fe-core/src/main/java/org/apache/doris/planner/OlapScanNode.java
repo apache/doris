@@ -1443,7 +1443,11 @@ public class OlapScanNode extends ScanNode {
             schema.indexDesc.add(tIndex);
         }
 
-        if (olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey)) {
+        // ZORDER readers skip lexical key seeks. Publishing keys could discard an IN filter
+        // after prefix intersection, e.g. IN ('abc1', 'zzz') AND starts_with(k, 'abc').
+        // Keep row predicates on these tables, as on cluster-key tables.
+        if (olapTable.isZOrderSort()
+                || olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey)) {
             schema.keyColumnNames.clear();
             schema.keyColumnTypes.clear();
         }

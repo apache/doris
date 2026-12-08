@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,8 +34,10 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/string_ref.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/thrift_builder.h"
+#include "exprs/hybrid_set.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vtopn_pred.h"
@@ -744,6 +747,61 @@ TEST_F(OlapScanPrefixRangeTest, IntersectionsPreserveNecessaryNotSufficientSeman
     range().set_contain_null(true);
     ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
     EXPECT_TRUE(range().is_empty_value_range());
+}
+
+TEST_F(OlapScanPrefixRangeTest, NonSeekableScanKeepsInPredicateAcrossPrefixBudgetBoundary) {
+    _parent->_max_scan_key_num = 1;
+    for (auto keys_type : {TKeysType::DUP_KEYS, TKeysType::AGG_KEYS, TKeysType::UNIQUE_KEYS}) {
+        _parent->_olap_scan_node.__set_keyType(keys_type);
+        _parent->_olap_scan_node.__set_enable_unique_key_merge_on_write(false);
+        for (bool seekable : {false, true}) {
+            for (const auto& [name, pattern] : std::vector<std::pair<std::string, std::string>> {
+                         {"starts_with", "abc"}, {"like", "abc%"}}) {
+                SCOPED_TRACE(testing::Message() << keys_type << ":" << seekable << ":" << name);
+                // FE omits both key lists for legacy ZORDER and cluster-key scans, whose
+                // readers skip lexical seeks. The ordinary lexical path is the positive control.
+                _parent->_olap_scan_node.__set_key_column_name(
+                        seekable ? std::vector<std::string> {"k"} : std::vector<std::string> {});
+                _parent->_olap_scan_node.__set_key_column_type(
+                        seekable ? std::vector<TPrimitiveType::type> {TPrimitiveType::VARCHAR}
+                                 : std::vector<TPrimitiveType::type> {});
+                reset();
+                auto set = build_set<TYPE_VARCHAR>();
+                for (const std::string value : {"abc1", "zzz"}) {
+                    ASSERT_TRUE(range().add_fixed_value(value).ok());
+                    const StringRef ref(value);
+                    set->insert(&ref);
+                }
+                auto in = create_in_list_predicate<PredicateType::IN_LIST>(
+                        _slot->id(), "k", _slot->type(), set, false);
+                _local->_slot_id_to_predicates[_slot->id()].push_back(in);
+                // Two IN values exceed budget 1; a lexical prefix intersection leaves one.
+                ASSERT_EQ(range().get_fixed_value_size(), 2);
+                // Start from the normalized IN range/predicate above. normalize() also
+                // asserts that the complete prefix expression remains for final matching.
+                ASSERT_TRUE(normalize(function(name, pattern)).ok());
+                ASSERT_EQ(range().get_fixed_value_size(), seekable ? 1 : 2);
+                ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+                if (seekable) {
+                    EXPECT_EQ(_local->_slot_id_to_predicates.count(_slot->id()), 0);
+                } else {
+                    const auto& predicates = _local->_slot_id_to_predicates.at(_slot->id());
+                    ASSERT_EQ(predicates.size(), 1);
+                    EXPECT_EQ(predicates.front(), in);
+                    auto column = ColumnHelper::create_nullable_column<DataTypeString>(
+                            {"abc1", "abc2", "zzz"}, {0, 0, 0});
+                    std::array<uint16_t, 3> selected {0, 1, 2};
+                    ASSERT_EQ(
+                            predicates.front()->evaluate(*column, selected.data(), selected.size()),
+                            2);
+                    EXPECT_EQ(selected[0], 0);
+                    EXPECT_EQ(selected[1], 2);
+                    // The retained prefix expression rejects zzz; the retained IN rejects abc2.
+                    EXPECT_EQ(_local->_scan_keys.size(), 0);
+                }
+            }
+        }
+    }
 }
 
 TEST_F(OlapScanPrefixRangeTest, UnsupportedInputsLeaveRangeUntouched) {

@@ -18,6 +18,7 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.analysis.BinaryPredicate;
+import org.apache.doris.analysis.DataSortInfo;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.IntLiteral;
@@ -31,6 +32,7 @@ import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.HashDistributionInfo;
+import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MaterializedIndex;
@@ -42,6 +44,7 @@ import org.apache.doris.catalog.RangePartitionInfo;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.SinglePartitionInfo;
+import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
@@ -52,14 +55,19 @@ import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.exceptions.ParseException;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TOlapScanNode;
 import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TPartitionBoundary;
+import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
+import org.apache.doris.thrift.TSortType;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
@@ -82,6 +90,45 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public class OlapScanNodeTest {
+    @Test
+    public void testRestoredZOrderDoesNotPublishLexicalScanKeys() {
+        for (KeysType keysType : List.of(KeysType.DUP_KEYS, KeysType.AGG_KEYS, KeysType.UNIQUE_KEYS)) {
+            for (TSortType sortType : List.of(TSortType.LEXICAL, TSortType.ZORDER)) {
+                Column key = new Column("k", Type.VARCHAR, true, null, false, null, "");
+                List<Column> columns = Lists.newArrayList(key);
+                OlapTable table = new OlapTable(1L, "prefix_keys", columns, keysType,
+                        new SinglePartitionInfo(), new HashDistributionInfo(1, columns));
+                table.setBaseIndexId(10L);
+                table.setIndexMeta(10L, "prefix_keys", columns, 0, 0, (short) 1,
+                        TStorageType.COLUMN, keysType);
+                // Old images can restore ZORDER even though CREATE TABLE no longer accepts it.
+                TableProperty properties = new TableProperty(Maps.newHashMap(ImmutableMap.of(
+                        DataSortInfo.DATA_SORT_TYPE, sortType.name(), DataSortInfo.DATA_SORT_COL_NUM, "1")));
+                table.setTableProperty(GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(properties),
+                        TableProperty.class));
+                Assertions.assertEquals(sortType, table.getDataSortInfo().getSortType());
+
+                TupleDescriptor tuple = new TupleDescriptor(new TupleId(1));
+                tuple.setTable(table);
+                OlapScanNode scan = new OlapScanNode(new PlanNodeId(1), tuple, "prefixScan", ScanContext.EMPTY);
+                scan.setSelectedIndexInfo(10L, true, "");
+                TPlanNode plan = new TPlanNode();
+                scan.toThrift(plan);
+                TOlapScanNode node = plan.getOlapScanNode();
+                Assertions.assertEquals(1, node.getColumnsDescSize());
+                Assertions.assertEquals("k", node.getColumnsDesc().get(0).getColumnName());
+                if (sortType == TSortType.ZORDER) {
+                    Assertions.assertTrue(node.getKeyColumnName().isEmpty(), keysType.name());
+                    Assertions.assertTrue(node.getKeyColumnType().isEmpty(), keysType.name());
+                } else {
+                    Assertions.assertEquals(List.of("k"), node.getKeyColumnName(), keysType.name());
+                    Assertions.assertEquals(List.of(TPrimitiveType.VARCHAR),
+                            node.getKeyColumnType(), keysType.name());
+                }
+            }
+        }
+    }
+
     @Test
     public void testParseChangeTimestampRange() {
         DateTimeFormatter format = TimeUtils.getDatetimeFormatWithTimeZone();
