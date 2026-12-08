@@ -39,6 +39,8 @@ docker_cli() {
 
 . "${ROOT}/custom_settings.env"
 . "${ROOT}/juicefs-helpers.sh"
+. "${ROOT}/docker-compose/hive/scripts/bootstrap/paimon-hms-fixtures.sh"
+. "${ROOT}/docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh"
 . "${ROOT}/docker-health.sh"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh"
 
@@ -1175,15 +1177,15 @@ maybe_restore_baseline_to_volumes() {
     local cache_file="${baseline_cache}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
     local extracted_dir="${baseline_cache}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}"
     local extracted_ready_file="${extracted_dir}/.extract.ready"
-    local remote_path="hive_baseline/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
-    local download_url=""
+    local remote_path="regression/datalake/pipeline_data/hive_baseline/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
+    local fixture_url=""
     local tmp_cache_file=""
     local tmp_extract_dir=""
 
     HIVE_BASELINE_RESTORE_RESULT="missing"
 
     if [[ -n "${s3BucketName:-}" && -n "${s3Endpoint:-}" ]]; then
-        download_url="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/${remote_path}"
+        fixture_url="https://${s3BucketName}.${s3Endpoint}"
     fi
 
     # Nothing to do if the named volumes already hold a populated baseline.
@@ -1206,19 +1208,19 @@ maybe_restore_baseline_to_volumes() {
     fi
 
     if [[ ! -f "${cache_file}" ]]; then
-        if [[ -z "${download_url}" ]]; then
+        if [[ -z "${fixture_url}" && ! -f "${HIVE_FIXTURE_ARTIFACT_DIR:-}/${remote_path}" ]]; then
             echo "[baseline] no baseline tarball available, will do full init"
             return 0
         fi
         mkdir -p "${baseline_cache}"
         tmp_cache_file="$(mktemp "${cache_file}.tmp.XXXXXX")"
-        echo "[baseline] downloading baseline from ${download_url}"
-        if ! curl -fSL -o "${tmp_cache_file}" "${download_url}"; then
+        echo "[baseline] staging ${remote_path}"
+        if ! fetch_hive_fixture "${fixture_url}" "${remote_path}" "${tmp_cache_file}"; then
             rm -f "${tmp_cache_file}"
             return 1
         fi
         if ! tar -tzf "${tmp_cache_file}" >/dev/null 2>&1; then
-            echo "[baseline] downloaded tarball is corrupt: ${download_url}" >&2
+            echo "[baseline] tarball is corrupt: ${remote_path}" >&2
             rm -f "${tmp_cache_file}"
             return 1
         fi
@@ -1420,8 +1422,7 @@ start_hive_stack() {
         return 0
     fi
     if [[ "${hive_version}" == "hive3" && "${enablePaimonHms:-false}" == "true" ]]; then
-        require_fixture_buckets
-        : "${GCSS3Bucket:?Set GCSS3Bucket when enablePaimonHms is true}"
+        paimon_hms_locations >/dev/null || return
     fi
 
     # Keep a stable hostname in metastore/HDFS metadata while allowing the
@@ -1663,19 +1664,19 @@ validate_kerberos_container() {
 # master has no such case in this metastore.)
 download_kerberos_paimon_jars() {
     local auxlib_dir="$1"
-    local url_prefix="https://${s3BucketName}.${s3Endpoint}/regression/docker/hive3"
+    local fixture_url="https://${s3BucketName}.${s3Endpoint}"
     local jars=(
         paimon-hive-connector-3.1-1.3-SNAPSHOT.jar
     )
     local jar
 
     for jar in "${jars[@]}"; do
-        if [[ -f "${auxlib_dir}/${jar}" ]]; then
+        if [[ -s "${auxlib_dir}/${jar}" ]]; then
             echo "Reuse cached kerberos aux jar ${jar}"
             continue
         fi
         echo "Download kerberos aux jar ${jar}"
-        curl -sSfL -o "${auxlib_dir}/${jar}" "${url_prefix}/${jar}"
+        install_hive_aux_jar "${fixture_url}" "${jar}" "${auxlib_dir}/${jar}" || return
     done
 }
 
@@ -1688,13 +1689,20 @@ download_kerberos_paimon_jars() {
 resolve_kerberos_paimon_env() {
     local hive3_settings="${ROOT}/docker-compose/hive/hive-3x_settings.env"
 
-    enablePaimonHms="false"
-    if [[ -f "${hive3_settings}" ]]; then
-        read -r enablePaimonHms < <(
+    enablePaimonHms="$(
+        if [[ -f "${hive3_settings}" ]]; then
             . "${hive3_settings}" >/dev/null 2>&1
-            printf '%s\n' "${enablePaimonHms:-false}"
-        )
-    fi
+        fi
+        local providers
+        if [[ "${enablePaimonHms:-false}" == "true" ]]; then
+            providers="$(paimon_hms_providers)" || exit 1
+            if [[ $'\n'"${providers}"$'\n' == *$'\nkerberos\n'* ]]; then
+                printf '%s\n' true
+                exit 0
+            fi
+        fi
+        printf '%s\n' false
+    )" || return
     export enablePaimonHms
 }
 
@@ -1715,9 +1723,9 @@ start_kerberos() {
     # auxlib must exist even when the fixture is off: kerberos1 mounts it read-only.
     mkdir -p "${KERBEROS_DIR}/conf/kerberos1" "${KERBEROS_DIR}/conf/kerberos2" \
         "${KERBEROS_DIR}/two-kerberos-hives" "${KERBEROS_DIR}/auxlib"
-    resolve_kerberos_paimon_env
+    resolve_kerberos_paimon_env || return
     if [[ "${enablePaimonHms}" == "true" && "${STOP}" -ne 1 ]]; then
-        download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib"
+        download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib" || return
     fi
     for i in {1..2}; do
         . "${KERBEROS_DIR}/kerberos${i}_settings.env"

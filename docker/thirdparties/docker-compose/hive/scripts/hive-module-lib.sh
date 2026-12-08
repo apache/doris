@@ -20,6 +20,7 @@ set -eo pipefail
 
 . /mnt/scripts/bootstrap/bootstrap-groups.sh
 . /mnt/scripts/hive-common-lib.sh
+. /mnt/scripts/bootstrap/paimon-hms-fixtures.sh
 
 BOOTSTRAP_GROUPS="$(bootstrap_normalize_groups "${HIVE_BOOTSTRAP_GROUPS:-}")"
 DEFAULT_MODULES=(default multi_catalog partition_type statistics tvf regression test preinstalled_hql view paimon_hms)
@@ -139,10 +140,12 @@ calc_module_sha() {
         files+=("/mnt/scripts/create_view_scripts/create_view.hql")
         ;;
     paimon_hms)
+        local paimon_locations
+        paimon_locations="$(paimon_hms_locations)" || return
         {
-            hash_files "/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql"
-            printf '%s\n' "${AWSS3Bucket:-}" "${aliYunBucket:-}" "${hwYunBucket:-}" \
-                "${COSS3Bucket:-}" "${GCSS3Bucket:-}"
+            hash_files "/mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql" \
+                "/mnt/scripts/create_external_paimon_scripts/register_cloud_paimon_table.hql"
+            printf '%s\n' "${PAIMON_HMS_PROVIDERS:-}" "${paimon_locations}"
         } | sha256sum | awk '{print $1}'
         return
         ;;
@@ -311,6 +314,41 @@ refresh_preinstalled_hql_module() {
     '
 }
 
+refresh_paimon_hms_fixtures() (
+    local providers
+    local provider
+    local location
+    local database
+    local warehouse
+    local hql_file
+    local -a hive_vars=()
+    local hql_dir=/mnt/scripts/create_external_paimon_scripts
+
+    providers="$(paimon_hms_providers)" || return
+    hql_file="$(mktemp)" || return
+    trap 'rm -f "${hql_file}"' EXIT
+    # The HDFS table must use the original Hive warehouse before the cloud HQL sets it.
+    if [[ $'\n'"${providers}"$'\n' == *$'\nhdfs\n'* ]]; then
+        cat "${hql_dir}/create_paimon_tables.hql" >>"${hql_file}" || return
+    fi
+    for provider in ${providers}; do
+        case "${provider}" in
+            hdfs|kerberos) ;; # Kerberos is registered by its own metastore.
+            *)
+                location="$(paimon_hms_cloud_location "${provider}")" || return
+                database="${location%%$'\n'*}"
+                warehouse="${location#*$'\n'}"
+                hive_vars+=(--hivevar "paimon_database_${provider}=${database}"
+                    --hivevar "paimon_warehouse_${provider}=${warehouse}")
+                sed "s/_PROVIDER}/_${provider}}/g" "${hql_dir}/register_cloud_paimon_table.hql" >>"${hql_file}" || return
+                ;;
+        esac
+    done
+    if [[ -s "${hql_file}" ]]; then
+        run_hive_hql "${hql_file}" "Paimon HMS fixtures" "${hive_vars[@]}"
+    fi
+)
+
 refresh_module() {
     local module="$1"
     local _t0
@@ -335,14 +373,8 @@ refresh_module() {
         run_hive_hql /mnt/scripts/create_view_scripts/create_view.hql "create_view.hql"
         ;;
     paimon_hms)
-        LAST_REFRESH_DETAIL="create_paimon_tables.hql"
-        run_hive_hql /mnt/scripts/create_external_paimon_scripts/create_paimon_tables.hql \
-            "create_paimon_tables.hql" \
-            --hivevar "aws_bucket=${AWSS3Bucket:?Set AWSS3Bucket to refresh the Paimon HMS fixtures}" \
-            --hivevar "oss_bucket=${aliYunBucket:?Set aliYunBucket to refresh the Paimon HMS fixtures}" \
-            --hivevar "obs_bucket=${hwYunBucket:?Set hwYunBucket to refresh the Paimon HMS fixtures}" \
-            --hivevar "cos_bucket=${COSS3Bucket:?Set COSS3Bucket to refresh the Paimon HMS fixtures}" \
-            --hivevar "gcs_bucket=${GCSS3Bucket:?Set GCSS3Bucket to refresh the Paimon HMS fixtures}" || return
+        LAST_REFRESH_DETAIL="Paimon HMS fixture registration"
+        refresh_paimon_hms_fixtures || return
         ;;
     *)
         echo "Unknown module for refresh: ${module}" >&2

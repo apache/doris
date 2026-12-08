@@ -20,6 +20,7 @@ set -eo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh"
+. "${ROOT}/docker-compose/hive/scripts/bootstrap/paimon-hms-fixtures.sh"
 
 fail() {
     echo "FAIL: $*" >&2
@@ -60,5 +61,14 @@ assert_selected "common,hive3_only" run_sh "data/multi_catalog/test_complex_type
 assert_eq "hive3_only" bootstrap_item_group run_sh "data/multi_catalog/test_wide_table/run.sh"
 assert_not_selected "common,hive2_only" run_sh "data/multi_catalog/test_wide_table/run.sh"
 assert_selected "common,hive3_only" run_sh "data/multi_catalog/test_wide_table/run.sh"
+
+PAIMON_HMS_PROVIDERS="gcs, hdfs" GCSS3Bucket="test-gcs" assert_eq \
+    $'gcs_db\ngs://test-gcs/paimon_warehouse' paimon_hms_locations
+if (export PAIMON_HMS_PROVIDERS=gcs; unset GCSS3Bucket; paimon_hms_locations) 2>/dev/null; then
+    fail "expected a missing selected bucket to fail"
+fi
+if PAIMON_HMS_PROVIDERS="gcs,gcs" paimon_hms_providers >/dev/null 2>&1; then
+    fail "expected duplicate providers to fail"
+fi
 
 echo "PASS"

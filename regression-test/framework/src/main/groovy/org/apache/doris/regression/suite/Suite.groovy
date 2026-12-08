@@ -1396,6 +1396,14 @@ class Suite implements GroovyInterceptable {
         return (enableBrokerLoad != null && enableBrokerLoad.equals("true"));
     }
 
+    boolean isStorageSuiteEnabled(String key) {
+        boolean enabled = "true".equalsIgnoreCase(context.config.otherConfigs.get(key)?.toString())
+        if (!enabled && context.config.requiredSuites.contains(name)) {
+            throw new IllegalStateException("Required suite ${name} needs ${key}=true")
+        }
+        return enabled
+    }
+
     String requireStorageConfig(String key) {
         String value = getConf(key)
         if (value == null || value.trim().isEmpty()) {

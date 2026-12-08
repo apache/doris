@@ -56,4 +56,5 @@ aliYunBucket=${aliYunBucket}
 hwYunBucket=${hwYunBucket}
 COSS3Bucket=${COSS3Bucket}
 GCSS3Bucket=${GCSS3Bucket}
+PAIMON_HMS_PROVIDERS=${PAIMON_HMS_PROVIDERS}
 enablePaimonHms=${enablePaimonHms}
