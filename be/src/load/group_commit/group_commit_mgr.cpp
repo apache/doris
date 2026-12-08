@@ -602,6 +602,19 @@ Status GroupCommitTable::_create_group_commit_load(
                     pipeline_params.fragment.output_sink.olap_table_sink.schema.slot_descs,
                     be_exe_version));
             created_load_block_queue = load_block_queue;
+            DBUG_EXECUTE_IF("GroupCommitTable.wait_for_second_request", {
+                bvar::Status<int64_t> waiting("group_commit_test_waiting_txn", txn_id);
+                auto deadline = MonotonicMillis() + 30000;
+                while (MonotonicMillis() < deadline) {
+                    {
+                        std::lock_guard lock(_lock);
+                        if (_create_plan_deps.size() >= 2) {
+                            break;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            });
 
             std::unique_lock l(_lock);
             _load_block_queues.emplace(instance_id, load_block_queue);
