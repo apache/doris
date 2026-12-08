@@ -91,7 +91,8 @@ suite("test_build_index_on_cooled_data", "inverted_index") {
             SHOW BUILD INDEX WHERE TableName = "build_index_on_cooled_data"
             ORDER BY CreateTime DESC LIMIT 1
         """)[0]
-        if (job.State == "FINISHED" || job.State == "CANCELLED") {
+        // The FE sets a cancelled job's state before its message, so wait for the message too.
+        if (job.State == "FINISHED" || (job.State == "CANCELLED" && job.Msg)) {
             break
         }
         sleep(1000)

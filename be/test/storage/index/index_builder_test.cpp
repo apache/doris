@@ -226,7 +226,27 @@ protected:
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
 
-        auto writer_context = single_index_writer_context(tablet_path, Version(10, 10));
+        RowsetSharedPtr rowset;
+        ASSERT_NO_FATAL_FAILURE(add_rowset_with_rows(Version(10, 10), with_commit_tso, &rowset));
+
+        TOlapTableIndex index;
+        index.index_id = 101;
+        index.index_name = "k1_index";
+        index.columns.emplace_back("k1");
+        index.column_unique_ids.push_back(1);
+        index.index_type = TIndexType::INVERTED;
+        _alter_indexes.push_back(std::move(index));
+    }
+
+    Status build_single_index() {
+        IndexBuilder builder(*_engine_ref, _tablet, _columns, _alter_indexes, false);
+        RETURN_IF_ERROR(builder.init());
+        return builder.do_build_inverted_index();
+    }
+
+    // Adds a rowset with eight rows.
+    void add_rowset_with_rows(Version version, bool with_commit_tso, RowsetSharedPtr* rowset) {
+        auto writer_context = single_index_writer_context(_tablet->tablet_path(), version);
         auto result = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
         ASSERT_TRUE(result.has_value()) << result.error();
         auto rowset_writer = std::move(result).value();
@@ -245,24 +265,8 @@ protected:
         block.set_columns(std::move(columns));
         ASSERT_TRUE(rowset_writer->add_block(&block).ok());
         ASSERT_TRUE(rowset_writer->flush().ok());
-
-        RowsetSharedPtr rowset;
-        ASSERT_TRUE(rowset_writer->build(rowset).ok());
-        ASSERT_TRUE(_tablet->add_rowset(rowset).ok());
-
-        TOlapTableIndex index;
-        index.index_id = 101;
-        index.index_name = "k1_index";
-        index.columns.emplace_back("k1");
-        index.column_unique_ids.push_back(1);
-        index.index_type = TIndexType::INVERTED;
-        _alter_indexes.push_back(std::move(index));
-    }
-
-    Status build_single_index() {
-        IndexBuilder builder(*_engine_ref, _tablet, _columns, _alter_indexes, false);
-        RETURN_IF_ERROR(builder.init());
-        return builder.do_build_inverted_index();
+        ASSERT_TRUE(rowset_writer->build(*rowset).ok());
+        ASSERT_TRUE(_tablet->add_rowset(*rowset).ok());
     }
 
     // Adds a rowset without rows, such as the [0-1] rowset a tablet starts with.
@@ -964,6 +968,26 @@ TEST_F(IndexBuilderTest, BuildFailsOnCooledRowsetWithData) {
     auto current = _tablet->get_rowset_by_version(Version(10, 10));
     ASSERT_NE(current, nullptr);
     EXPECT_EQ(current->rowset_id(), source->rowset_id());
+    EXPECT_FALSE(current->tablet_schema()->has_inverted_index_with_index_id(101));
+}
+
+// A tablet that keeps receiving loads has its older rowsets cooled and its newer ones local.
+// The failed build must not index the local rowsets either, so it changes nothing on the tablet.
+TEST_F(IndexBuilderTest, BuildFailsOnCooledRowsetWithoutIndexingLocalRowsets) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16611));
+    auto cooled = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(cooled, nullptr);
+    cooled->rowset_meta()->set_resource_id("remote_resource");
+    RowsetSharedPtr local;
+    ASSERT_NO_FATAL_FAILURE(add_rowset_with_rows(Version(11, 11), false, &local));
+    ASSERT_TRUE(local->is_local());
+
+    auto status = build_single_index();
+
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>()) << status;
+    auto current = _tablet->get_rowset_by_version(Version(11, 11));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), local->rowset_id());
     EXPECT_FALSE(current->tablet_schema()->has_inverted_index_with_index_id(101));
 }
 
