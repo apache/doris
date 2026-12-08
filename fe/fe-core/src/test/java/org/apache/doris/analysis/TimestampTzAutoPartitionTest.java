@@ -30,6 +30,7 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.AutoBucketCalculator;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
@@ -59,6 +60,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -623,6 +625,124 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
             Assertions.assertEquals(3, addCalls.get());
         } finally {
             workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentMultiKeyListRequestsReplanDuringAdd() throws Exception {
+        createTable("CREATE TABLE tz_auto.multi_key_list_name_collision "
+                + "(a VARCHAR(64) NOT NULL, ts TIMESTAMPTZ(0) NOT NULL, b VARCHAR(64) NOT NULL) "
+                + "DUPLICATE KEY(a, ts, b) AUTO PARTITION BY LIST(a, ts, b) () "
+                + "DISTRIBUTED BY HASH(a) BUCKETS 1 PROPERTIES(\"replication_num\"=\"1\")");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("multi_key_list_name_collision");
+        List<List<String>> keys = List.of(
+                List.of("a", "2024-06-17 08:00:00+08:00", "xx312024-06-17 00:00:00+00:0025"),
+                List.of("a12024-06-17 00:00:00+00:0025xx", "2024-06-17 08:00:00+08:00", "3"));
+        CyclicBarrier beforePublication = new CyclicBarrier(2);
+        CountDownLatch firstPublished = new CountDownLatch(1);
+        CountDownLatch finishFirstRequest = new CountDownLatch(1);
+        AtomicLong addFailures = new AtomicLong();
+        ExecutorService workers = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<TCreatePartitionResult>> results = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                boolean firstRequest = i == 0;
+                AtomicLong addCalls = new AtomicLong();
+                Env env = Mockito.spy(Env.getCurrentEnv());
+                Mockito.doAnswer(invocation -> {
+                    boolean firstAdd = addCalls.incrementAndGet() == 1;
+                    if (firstAdd) {
+                        beforePublication.await(30, TimeUnit.SECONDS);
+                        if (!firstRequest) {
+                            Assertions.assertTrue(firstPublished.await(30, TimeUnit.SECONDS));
+                        }
+                    }
+                    Object result;
+                    try {
+                        result = invocation.callRealMethod();
+                    } catch (DdlException ex) {
+                        addFailures.incrementAndGet();
+                        throw ex;
+                    }
+                    if (firstRequest && firstAdd) {
+                        // Pause outside catalog locks with only one of this request's keys published.
+                        firstPublished.countDown();
+                        Assertions.assertTrue(finishFirstRequest.await(30, TimeUnit.SECONDS));
+                    }
+                    return result;
+                }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                        Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(),
+                        Mockito.eq(true));
+                TCreatePartitionRequest request = new TCreatePartitionRequest();
+                request.setDbId(db.getId());
+                request.setTableId(table.getId());
+                for (List<String> key : firstRequest ? keys : List.of(keys.get(1), keys.get(0))) {
+                    request.addToPartitionValues(key.stream()
+                            .map(value -> new TNullableStringLiteral().setValue(value)).collect(Collectors.toList()));
+                }
+                results.add(workers.submit(() -> {
+                    try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+                        mocked.when(Env::getCurrentEnv).thenReturn(env);
+                        return new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(request);
+                    } finally {
+                        if (!firstRequest) {
+                            finishFirstRequest.countDown();
+                        }
+                    }
+                }));
+            }
+            List<TCreatePartitionResult> completed = new ArrayList<>();
+            for (Future<TCreatePartitionResult> pending : results) {
+                completed.add(pending.get(60, TimeUnit.SECONDS));
+            }
+            Set<Long> expectedIds = table.getPartitions().stream().map(Partition::getId).collect(Collectors.toSet());
+            Assertions.assertEquals(2, expectedIds.size());
+            for (TCreatePartitionResult result : completed) {
+                Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+                Assertions.assertEquals(2, result.getPartitionsSize());
+                Assertions.assertEquals(expectedIds,
+                        result.getPartitions().stream().map(p -> p.getId()).collect(Collectors.toSet()));
+            }
+            Set<PartitionKey> expectedKeys = new HashSet<>();
+            for (List<String> key : keys) {
+                expectedKeys.add(PartitionKey.createListPartitionKey(
+                        key.stream().map(PartitionValue::new).collect(Collectors.toList()),
+                        table.getPartitionInfo().getPartitionColumns()));
+            }
+            Set<PartitionKey> actualKeys = table.getPartitionInfo().getIdToItem(false).values().stream()
+                    .flatMap(item -> ((ListPartitionItem) item).getItems().stream()).collect(Collectors.toSet());
+            Assertions.assertEquals(expectedKeys, actualKeys);
+            Assertions.assertEquals(1, addFailures.get());
+        } finally {
+            finishFirstRequest.countDown();
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void listDoesNotRetryUnrelatedAddFailures() throws Exception {
+        OlapTable table = create("list_unrelated_add_failure", "LIST (ts) ()");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
+        AtomicLong addCalls = new AtomicLong();
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            addCalls.incrementAndGet();
+            throw new DdlException("No available backend");
+        }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        TCreatePartitionRequest request = new TCreatePartitionRequest();
+        request.setDbId(db.getId());
+        request.setTableId(table.getId());
+        request.setPartitionValues(List.of(List.of(
+                new TNullableStringLiteral().setValue("2024-06-17 00:00:00+00:00"))));
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(request);
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("No available backend"));
+            Assertions.assertEquals(1, addCalls.get());
+            Assertions.assertEquals(0, table.getPartitionNum());
         }
     }
 

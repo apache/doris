@@ -32,6 +32,8 @@ import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.LinkedList;
@@ -185,9 +187,10 @@ public class ListPartitionInfoTest {
         Assertions.assertEquals(true, ((ListPartitionItem) partitionItem).getItems().get(0).getKeys().get(0).getRealValue());
     }
 
-    @Test
-    public void testDuplicateKey() throws AnalysisException, DdlException {
-        Assertions.assertThrows(DdlException.class, () -> {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDuplicateKey(boolean isTemp) throws AnalysisException, DdlException {
+        DdlException conflict = Assertions.assertThrows(DdlException.class, () -> {
             Column k1 = new Column("k1", new ScalarType(PrimitiveType.VARCHAR), true, null, "", "");
             partitionColumns.add(k1);
 
@@ -202,9 +205,30 @@ public class ListPartitionInfoTest {
             partitionInfo = new ListPartitionInfo(partitionColumns);
             for (SinglePartitionDesc singlePartitionDesc : singlePartitionDescs) {
                 singlePartitionDesc.analyze(1, null);
-                partitionInfo.handleNewSinglePartitionDesc(singlePartitionDesc, 20000L, false);
+                partitionInfo.handleNewSinglePartitionDesc(singlePartitionDesc, 20000L, isTemp);
             }
         });
+        ListPartitionInfo.PartitionKeyConflictException cause = Assertions.assertInstanceOf(
+                ListPartitionInfo.PartitionKeyConflictException.class, conflict.getCause());
+        PartitionKey expected = PartitionKey.createListPartitionKey(
+                Lists.newArrayList(new PartitionValue("beijing")), partitionColumns);
+        Assertions.assertEquals(expected, cause.getPartitionKey());
+        Assertions.assertTrue(conflict.getMessage().contains("is conflict with current partitionKeys"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"not_an_integer", "1"})
+    public void testInvalidValuesAreNotExistingKeyConflicts(String value) {
+        partitionColumns.add(new Column("k1", new ScalarType(PrimitiveType.INT), true, null, "", ""));
+        partitionInfo = new ListPartitionInfo(partitionColumns);
+        // The first case cannot be parsed. The second repeats a key within the new partition.
+        List<List<PartitionValue>> values = List.of(List.of(new PartitionValue(value)),
+                List.of(new PartitionValue(value)));
+        SinglePartitionDesc desc = new SinglePartitionDesc(false, "p1", PartitionKeyDesc.createIn(values), null);
+        DdlException failure = Assertions.assertThrows(DdlException.class,
+                () -> partitionInfo.createAndCheckPartitionItem(desc, false));
+        Assertions.assertEquals(AnalysisException.class, failure.getCause().getClass());
+        Assertions.assertTrue(partitionInfo.getIdToItem(false).isEmpty());
     }
 
     @Test

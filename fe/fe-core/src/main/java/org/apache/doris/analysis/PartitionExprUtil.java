@@ -141,10 +141,14 @@ public class PartitionExprUtil {
         return null;
     }
 
-    /** A concurrent ADD claimed a newly planned LIST name for another typed key. */
+    /** A concurrent ADD changed the name-to-key mapping of a newly planned LIST partition. */
     public static class ListPartitionNameConflictException extends AnalysisException {
         public ListPartitionNameConflictException(String message) {
             super(message);
+        }
+
+        public ListPartitionNameConflictException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 
@@ -156,6 +160,10 @@ public class PartitionExprUtil {
 
         public Set<String> getNewPartitionNames() {
             return descriptions.keySet();
+        }
+
+        public boolean hasExpectedListKey(String name, PartitionKey key) {
+            return expectedListKeys.getOrDefault(name, Set.of()).contains(key);
         }
 
         // Materialize only after the service checks the current partition count.

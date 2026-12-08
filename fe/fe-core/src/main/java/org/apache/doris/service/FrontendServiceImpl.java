@@ -39,6 +39,7 @@ import org.apache.doris.catalog.DistributionInfo;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.InfoSchemaDb;
+import org.apache.doris.catalog.ListPartitionInfo;
 import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
@@ -5378,41 +5379,50 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 table.readUnlock();
             }
 
-            for (AddPartitionOp operation : plan.buildAddPartitionOps(table).values()) {
-                try {
-                    Env.getCurrentEnv().addPartition(db, table.getName(), operation, false, 0, true, null, true);
-                } catch (DdlException ex) {
-                    LOG.warn(ex);
-                    throw new DdlException("create partition failed. error:" + ex.getMessage(), ex);
-                }
-            }
-
-            table.readLock();
             try {
-                // Recheck after publication: a concurrent request or config change can alter the limit.
-                int partitionNum = table.getPartitionNum();
-                int autoPartitionLimit = Config.max_auto_partition_num;
-                if (partitionNum > autoPartitionLimit) {
-                    throw new AnalysisException(String.format(
-                            "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
-                            partitionNum, autoPartitionLimit));
-                } else if (partitionNum > autoPartitionLimit * 8 / 10) {
-                    LOG.warn("Table {}.{} auto partition count {} is approaching limit {} (>80%)."
-                                    + " Consider increasing max_auto_partition_num.",
-                            db.getFullName(), table.getName(), partitionNum, autoPartitionLimit);
+                for (AddPartitionOp operation : plan.buildAddPartitionOps(table).values()) {
+                    try {
+                        Env.getCurrentEnv().addPartition(db, table.getName(), operation, false, 0, true, null, true);
+                    } catch (DdlException ex) {
+                        if (ex.getCause() instanceof ListPartitionInfo.PartitionKeyConflictException conflict
+                                && plan.hasExpectedListKey(operation.getSingeRangePartitionDesc().getPartitionName(),
+                                        conflict.getPartitionKey())) {
+                            // Another request published this planned key under a different name.
+                            throw new PartitionExprUtil.ListPartitionNameConflictException(
+                                    "LIST key was published under another name for table " + table.getId(), ex);
+                        }
+                        LOG.warn(ex);
+                        throw new DdlException("create partition failed. error:" + ex.getMessage(), ex);
+                    }
                 }
-                return snapshotPartitionResultsById(table, plan.getPartitionIds(table), loadToSingleTablet,
-                        enableAdaptiveRandomBucket, "auto partition");
+
+                table.readLock();
+                try {
+                    // Recheck after publication: a concurrent request or config change can alter the limit.
+                    int partitionNum = table.getPartitionNum();
+                    int autoPartitionLimit = Config.max_auto_partition_num;
+                    if (partitionNum > autoPartitionLimit) {
+                        throw new AnalysisException(String.format(
+                                "partition numbers %d exceeded limit of variable max_auto_partition_num %d",
+                                partitionNum, autoPartitionLimit));
+                    } else if (partitionNum > autoPartitionLimit * 8 / 10) {
+                        LOG.warn("Table {}.{} auto partition count {} is approaching limit {} (>80%)."
+                                        + " Consider increasing max_auto_partition_num.",
+                                db.getFullName(), table.getName(), partitionNum, autoPartitionLimit);
+                    }
+                    return snapshotPartitionResultsById(table, plan.getPartitionIds(table), loadToSingleTablet,
+                            enableAdaptiveRandomBucket, "auto partition");
+                } finally {
+                    table.readUnlock();
+                }
             } catch (PartitionExprUtil.ListPartitionNameConflictException ex) {
                 if (attempt >= MAX_AUTO_PARTITION_ATTEMPTS) {
                     throw ex;
                 }
-                // ADD IF NOT EXISTS may have accepted another key's name. Replan from fresh metadata
-                // after releasing the lock; do not retry unrelated DDL or result-validation failures.
+                // Replan after either ADD or result validation confirms a changed LIST name-to-key mapping.
+                // Catalog and result-snapshot locks have been released before retrying.
                 LOG.debug("Retry automatic LIST partition creation for table {} after name conflict, attempt {}",
                         table.getId(), attempt, ex);
-            } finally {
-                table.readUnlock();
             }
         }
     }
