@@ -1815,8 +1815,8 @@ public class IcebergConnectorTransactionTest {
                     }), table.name());
         }
         IcebergConnectorTransaction txn = txnFor(opsReturning(writeTable), new RecordingConnectorContext());
-        // Distributed rewrite intentionally has no schema context; format fencing must be independent of it.
-        txn.beginWrite(SESSION, "db1", id.name(), rewriteCtx());
+        // Pin the source snapshot while keeping format fencing independent of a write schema context.
+        txn.beginWrite(SESSION, "db1", id.name(), rewriteCtx(table));
         txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 100L)));
         txn.registerRewriteSourceFiles(Collections.singleton(original));
         if ("before_commit".equals(phase)) {
