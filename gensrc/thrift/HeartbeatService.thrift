@@ -61,7 +61,6 @@ struct TMasterInfo {
     // Both fields are present together. auth_token remains the active token value.
     16: optional list<TInternalToken> tokens;
     17: optional string active_signing_token_id;
-    // 18: reserved for the removed optional i64 token_journal_id. Do not reuse.
 }
 
 struct TBackendInfo {

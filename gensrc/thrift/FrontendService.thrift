@@ -900,7 +900,6 @@ struct TFrontendPingFrontendResult {
     9: optional i64 processUUID
     10: optional i32 arrowFlightSqlPort
     11: optional string localResourceGroup
-    // 12: reserved for the removed optional bool supportsInternalTokenList. Do not reuse.
 }
 
 struct TPropertyVal {

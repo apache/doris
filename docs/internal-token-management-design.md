@@ -749,7 +749,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 
 新签名接口的业务接入单独实施，不把它混入现有调用的机械替换。
 
-实际 Thrift 字段使用 `tokens`（16）、`active_signing_token_id`（17），兼容字段仍为 `auth_token`（13）。原方案的 `token_journal_id`（18）已移除，编号保留、不复用。BE heartbeat 和 FE ping 响应不再携带 token 列表能力字段。`TBackendInfo` 的 13 号字段按 master 的分配保留给 `supports_lance_approx_mode`，不用于 token；原 `TFrontendPingFrontendResult.supportsInternalTokenList`（12）的编号保留、不复用。BE 的线程安全状态封装在 `runtime/cluster_info.h/.cpp` 中。
+实际 Thrift 字段使用 `tokens`（16）、`active_signing_token_id`（17），兼容字段仍为 `auth_token`（13）。BE heartbeat 和 FE ping 响应不再携带 token 列表能力字段。`TBackendInfo` 的 13 号字段按 master 的分配保留给 `supports_lance_approx_mode`，不用于 token。BE 的线程安全状态封装在 `runtime/cluster_info.h/.cpp` 中。
 
 ## 14. 实现后的验证清单
 
