@@ -16,6 +16,7 @@
 // under the License.
 
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -39,6 +40,8 @@ import java.util.concurrent.atomic.AtomicLong
             def nextBatch = new AtomicLong(1)
             def committed = new AtomicLong(0)
             def stop = new AtomicBoolean(false)
+            def firstWrite = new CountDownLatch(1)
+            def firstRead = new CountDownLatch(1)
             def writersDone = new CountDownLatch(2)
             def workers = (0..<2).collect { writer ->
                 extraThread("variant-soak-writer-${writer}") {
@@ -50,10 +53,15 @@ import java.util.concurrent.atomic.AtomicLong
                             insertBatch(batch)
                             committed.set(batch)
                             ++completed
+                            if (completed == 1) {
+                                firstWrite.countDown()
+                                assertTrue(firstRead.await(60, TimeUnit.SECONDS))
+                            }
                             Thread.sleep(1000)
                         }
                     } catch (Throwable t) {
                         stop.set(true)
+                        firstWrite.countDown()
                         throw t
                     } finally {
                         writersDone.countDown()
@@ -67,6 +75,7 @@ import java.util.concurrent.atomic.AtomicLong
                 sql "set enable_query_cache=false"
                 long checks = 0
                 try {
+                    assertTrue(firstWrite.await(60, TimeUnit.SECONDS))
                     while (!stop.get()) {
                         long id = committed.get() * batchSize + checks % batchSize
                         String path = "p${id % pathCount}"
@@ -78,10 +87,12 @@ import java.util.concurrent.atomic.AtomicLong
                         assertEquals(expected, parser.parseText(result[0][0]))
                         assertEquals([id, id], result[0][1..2])
                         ++checks
+                        firstRead.countDown()
                         if (writersDone.count == 0) { break }
                         Thread.sleep(1000)
                     }
                 } finally {
+                    firstRead.countDown()
                     stop.set(true)
                 }
                 assertTrue(checks > 0)

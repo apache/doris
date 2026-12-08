@@ -338,24 +338,30 @@ public class VariantEscapeTableTest extends TestWithFeService {
                     + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1',"
                     + "'variant_escape_dots_in_keys'='" + escaped + "')");
             int rootUid = table(name).getColumn("v").getUniqueId();
+            assertScanSlotPaths(name, "v", rootUid, escaped);
             alterTableSync("ALTER TABLE " + name + " RENAME COLUMN v TO payload");
             Assertions.assertEquals(rootUid, table(name).getColumn("payload").getUniqueId());
             Assertions.assertEquals(escaped, table(name).getVariantEscapeDotsInKeys());
-            Planner planner = getSqlStmtExecutor(
-                    "SELECT payload['a.b'], payload['a']['b'], payload['50%'] FROM " + name).planner();
-            Set<String> paths = new TreeSet<>();
-            for (TSlotDescriptor thrift : planner.getDescTable().toThrift().getSlotDescriptors()) {
-                if (thrift.isSetColumnPaths() && !thrift.getColumnPaths().isEmpty()) {
-                    Assertions.assertEquals(rootUid, thrift.getColUniqueId());
-                    paths.add(thrift.getColumnPaths() + "=" + thrift.getColName());
-                }
-            }
-            // Escaped tables send storage components, so a literal dotted key and a nested path stay distinct.
-            Set<String> expected = escaped
-                    ? ImmutableSet.of("[a%2Eb]=payload.a%2Eb", "[a, b]=payload.a.b", "[50%25]=payload.50%25")
-                    : ImmutableSet.of("[a.b]=payload.a.b", "[a, b]=payload.a.b", "[50%]=payload.50%");
-            Assertions.assertEquals(new TreeSet<>(expected), paths, name);
+            assertScanSlotPaths(name, "payload", rootUid, escaped);
         }
+    }
+
+    private void assertScanSlotPaths(String name, String root, int rootUid, boolean escaped) throws Exception {
+        Planner planner = getSqlStmtExecutor("SELECT " + root + "['a.b'], " + root
+                + "['a']['b'], " + root + "['50%'] FROM " + name).planner();
+        Set<String> paths = new TreeSet<>();
+        for (TSlotDescriptor thrift : planner.getDescTable().toThrift().getSlotDescriptors()) {
+            if (thrift.isSetColumnPaths() && !thrift.getColumnPaths().isEmpty()) {
+                Assertions.assertEquals(rootUid, thrift.getColUniqueId());
+                paths.add(thrift.getColumnPaths() + "=" + thrift.getColName());
+            }
+        }
+        Set<String> expected = escaped
+                ? ImmutableSet.of("[a%2Eb]=" + root + ".a%2Eb", "[a, b]=" + root + ".a.b",
+                        "[50%25]=" + root + ".50%25")
+                : ImmutableSet.of("[a.b]=" + root + ".a.b", "[a, b]=" + root + ".a.b",
+                        "[50%]=" + root + ".50%");
+        Assertions.assertEquals(expected, paths, name);
     }
 
     @Test

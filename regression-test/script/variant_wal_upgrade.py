@@ -22,6 +22,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 from urllib import request
@@ -93,8 +94,10 @@ def copy_tree(source, dest, skip=()):
 
 def copy_package(source, dest, kind):
     # Each case gets private configuration, logs, PID files and storage.
-    copy_tree(source, dest, ("doris-meta", "storage", "wal", "log", "minidump"))
-    (dest / "bin" / f"{kind}.pid").unlink(missing_ok=True)
+    copy_tree(source, dest, ("conf", "bin", "doris-meta", "storage", "wal", "log", "minidump"))
+    # Config and PID files must remain private even when the input package uses symlinks.
+    shutil.copytree(source / "conf", dest / "conf")
+    shutil.copytree(source / "bin", dest / "bin", ignore=shutil.ignore_patterns("*.pid"))
     (dest / "log").mkdir()
 
 
@@ -103,6 +106,14 @@ def set_config(path, settings):
     lines = [line for line in path.read_text().splitlines() if not managed.match(line)]
     lines.extend(f"{key} = {value}" for key, value in settings.items())
     path.write_text("\n".join(lines) + "\n")
+
+
+def set_process_paths(root, kind):
+    # Package start/stop scripts evaluate uppercase settings in the shell.
+    if not re.fullmatch(r"[A-Za-z0-9_./+-]+", str(root.resolve())):
+        raise ValueError(f"Runtime path contains characters unsupported by the startup scripts: {root}")
+    set_config(root / kind / "conf" / f"{kind}.conf", {
+        "PID_DIR": root / kind / "bin", "LOG_DIR": root / kind / "log"})
 
 
 def get_config(path, key):
@@ -133,6 +144,8 @@ class Cluster:
             *args, timeout=timeout)
 
     def configure_paths(self):
+        for kind in ("fe", "be"):
+            set_process_paths(self.root, kind)
         set_config(self.fe_conf, {"meta_dir": self.root / "fe/doris-meta"})
         set_config(self.be_conf, {
             "storage_root_path": self.root / "be/storage",
@@ -336,15 +349,26 @@ def check(args):
     expected = json.loads((args.state / "seed.json").read_text())
     cluster = prepare_upgrade(args, expected)
     retained_wals = expected["wals"]
-    if args.action == "bad-checksum":
-        # Only alter the private replay copy, after verifying its seed fingerprint.
+    if args.action in ("bad-checksum", "short-checksum", "short-payload"):
+        # Only change the private copy of the verified seed.
         pending = cluster.pending_wals()
-        assert len(pending) == 1, pending
+        assert len(pending) == 1 and pending[0].resolve().is_relative_to(cluster.root.resolve()), pending
         with pending[0].open("r+b") as wal:
-            wal.seek(-1, 2)
-            checksum_byte = wal.read(1)[0]
-            wal.seek(-1, 2)
-            wal.write(bytes([checksum_byte ^ 1]))
+            if args.action == "bad-checksum":
+                wal.seek(-1, 2)
+                checksum_byte = wal.read(1)[0]
+                wal.seek(-1, 2)
+                wal.write(bytes([checksum_byte ^ 1]))
+            else:
+                # With one record we know exactly which rows can become visible at either boundary.
+                assert wal.read(4) == b"WAL1"
+                wal.seek(4, 1)  # version
+                column_ids_length = int.from_bytes(wal.read(8), "little")
+                wal.seek(column_ids_length, 1)
+                payload_length = int.from_bytes(wal.read(8), "little")
+                end = wal.tell() + payload_length + 4
+                assert end == pending[0].stat().st_size and payload_length > 0
+                wal.truncate(end - (1 if args.action == "short-checksum" else 5))
         retained_wals = snapshot_files(cluster.root, pending)
         assert retained_wals != expected["wals"]
     try:
@@ -368,18 +392,27 @@ def check(args):
         expected_replayed = expected["committed"] + PENDING_V2_ROWS
         if expected.get("empty_string_root"):
             expected_replayed.append(EMPTY_STRING_V2_ROW)
+        if args.action == "short-payload":
+            expected_replayed = expected["committed"]
         wait_for("pending WAL rows to become visible",
                  lambda: len(cluster.rows()) >= len(expected_replayed))
-        replayed = expect_rows(cluster, expected_replayed)
         wal_names = {Path(path).name for path in expected["wals"]}
         wait_for("successfully replayed WAL to be removed",
                  lambda: not any(path.name in wal_names
                                  for path in (cluster.root / "be/wal").rglob("*")))
+        replayed = expect_rows(cluster, expected_replayed)
         old_segments = (cluster.root / path for path in expected["segments"])
         assert snapshot_files(cluster.root, old_segments) == expected["segments"]
         replayed_keys = [row[0] for row in replayed[len(expected["committed"]):]]
         print(f"REPLAY_OK case={args.case} rows={len(replayed)} "
               f"replayed_keys={replayed_keys} pending_wal_removed=true", flush=True)
+        if args.action in ("short-checksum", "short-payload"):
+            prefix = ("replay wal block without complete checksum" if args.action == "short-checksum"
+                      else "ignore incomplete wal tail")
+            wait_for("tail handling for the seeded WAL",
+                     lambda: cluster.matching_log_lines(f"{prefix}, path={pending[0]}"))
+            print(f"TAIL_OK boundary={args.action} visible_rows={len(replayed)}", flush=True)
+            return
         cluster.sql(f"SET group_commit=off_mode; INSERT INTO {DB}.{TABLE} VALUES {NEW_ROWS}")
         before = expect_rows(cluster, expected_replayed + NEW_V2_ROWS)
         compact(cluster, expected["tablet"])
@@ -400,6 +433,8 @@ def check(args):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("Run without Python optimization to enable the acceptance checks")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--old-repo", type=Path, required=True, help="Checkout with source FE/BE output")
     parser.add_argument("--source-release", choices=("4.0", "4.1"), default="4.0",
@@ -410,7 +445,7 @@ def main():
     parser.add_argument("--helper", type=Path, required=True)
     parser.add_argument("--start-timeout", type=int, default=100, help="Seconds per cluster readiness check")
     parser.add_argument("--host", required=True, help="Local address used for BE registration")
-    parser.add_argument("action", choices=("seed", "red", "bad-checksum", "green"))
+    parser.add_argument("action", choices=("seed", "red", "bad-checksum", "short-checksum", "short-payload", "green"))
     parser.add_argument("--case", help="Unique name for the isolated upgrade run")
     parser.add_argument("--be-package", type=Path, help="BE package replacing the source BE")
     parser.add_argument("--fe-package", type=Path, help="FE package for a full upgrade")
@@ -433,7 +468,7 @@ def main():
         if args.empty_string_root:
             parser.error("--empty-string-root applies to seed")
         if not args.case or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.case) or not args.be_package:
-            parser.error("red and green require a simple --case name and --be-package")
+            parser.error("replay cases require a simple --case name and --be-package")
         args.be_package = args.be_package.resolve()
         if args.fe_package:
             args.fe_package = args.fe_package.resolve()

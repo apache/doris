@@ -1862,16 +1862,10 @@ Status CompactionMixin::modify_rowsets() {
             location_map->clear();
         }
 
-        TEST_SYNC_POINT_CALLBACK("CompactionMixin::modify_rowsets:before_mow_update", this);
-
         {
             std::lock_guard<std::mutex> wrlock_(tablet()->get_rowset_update_lock());
             std::lock_guard wrlock(_tablet->get_header_lock());
             SCOPED_SIMPLE_TRACE_IF_TIMEOUT(TRACE_TABLET_LOCK_THRESHOLD);
-
-            // Schema change may have replaced the inputs. Reject them before updating
-            // pending transactions or the tablet delete bitmap.
-            RETURN_IF_ERROR(tablet()->check_rowsets_to_delete(_input_rowsets));
 
             // Here we will calculate all the rowsets delete bitmaps which are committed but not published to reduce the calculation pressure
             // of publish phase.
@@ -1923,7 +1917,7 @@ Status CompactionMixin::modify_rowsets() {
             }
 
             tablet()->merge_delete_bitmap(output_rowset_delete_bitmap);
-            RETURN_IF_ERROR(tablet()->modify_rowsets(output_rowsets, _input_rowsets));
+            RETURN_IF_ERROR(tablet()->modify_rowsets(output_rowsets, _input_rowsets, true));
         }
     } else {
         std::lock_guard wrlock(_tablet->get_header_lock());

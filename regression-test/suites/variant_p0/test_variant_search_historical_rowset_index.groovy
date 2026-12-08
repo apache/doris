@@ -25,6 +25,7 @@ suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
     // Cloud requires this flag and a non-tokenized index for metadata-only creation.
     // A tokenized index uses full schema change and rebuilds the historical rowsets.
     sql "SET enable_add_index_for_new_data = true"
+    sql "SET debug_variant_enable_doc_mode = false"
     sql "SET group_commit = 'off_mode'"
     sql "SET enable_sql_cache = false"
     sql "SET enable_query_cache = false"
@@ -34,7 +35,8 @@ suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
             id INT,
             title TEXT,
             v VARIANT<PROPERTIES(
-                "variant_enable_doc_mode"="false"
+                "variant_max_subcolumns_count"="1",
+                "variant_sparse_hash_shard_count"="3", "variant_enable_nested_group"="false"
             )>,
             INDEX idx_title(title) USING INVERTED
                 PROPERTIES("parser"="unicode", "support_phrase"="true")
@@ -47,7 +49,7 @@ suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
         )
     """
     sql """INSERT INTO test_variant_search_historical_rowset_index VALUES
-        (1, 'miss', ${variantV2Function}('{"missing":"hit"}')),
+        (1, 'miss', ${variantV2Function}('{"missing":"hit","rare":"needle"}')),
         (2, 'hit', ${variantV2Function}('{}')),
         (3, 'miss', ${variantV2Function}('{"missing":"miss"}')),
         (4, 'hit', ${variantV2Function}('{"missing":"hit"}'))"""
@@ -102,7 +104,7 @@ suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
     checkUnavailable()
 
     sql """INSERT INTO test_variant_search_historical_rowset_index VALUES
-        (5, 'miss', ${variantV2Function}('{"missing":"hit"}')),
+        (5, 'miss', ${variantV2Function}('{"missing":"hit","rare":"needle"}')),
         (6, 'miss', ${variantV2Function}('{"missing":"miss"}'))"""
     sql "SYNC"
     qt_mixed_values """
@@ -147,6 +149,32 @@ suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
         }
     }
 
+    def checkSparse = { phase ->
+        sql "SET describe_extend_variant_column=true"
+        def fields = sql("DESC test_variant_search_historical_rowset_index").collect { it[0] }
+        assertTrue(fields.contains("v.missing"), fields.toString())
+        assertFalse(fields.contains("v.rare"), fields.toString())
+        quickTest("${phase}_sparse_reference", """
+            SELECT id FROM test_variant_search_historical_rowset_index
+            WHERE CAST(v['rare'] AS STRING) = 'needle' ORDER BY id
+        """)
+        test {
+            sql """SELECT id FROM test_variant_search_historical_rowset_index
+                   WHERE SEARCH('v.rare:needle') ORDER BY id"""
+            exception "SEARCH index unavailable for Variant field 'v.rare'"
+        }
+        sql "SET enable_match_without_inverted_index=true"
+        for (def useIndex : [true, false]) {
+            sql "SET enable_inverted_index_query=${useIndex}"
+            quickTest("${phase}_sparse_match_${useIndex}", """
+                SELECT id FROM test_variant_search_historical_rowset_index
+                WHERE CAST(v['rare'] AS STRING) MATCH_ANY 'needle' ORDER BY id
+            """)
+        }
+        sql "SET enable_inverted_index_query=true"
+    }
+    checkSparse("mixed")
+
     // Rewrite the unindexed historical rows and the indexed newer rows together.
     setBeConfigTemporary([enable_ordered_data_compaction: false,
                           enable_vertical_compaction: true,
@@ -166,4 +194,5 @@ suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
         SELECT id FROM test_variant_search_historical_rowset_index
         WHERE NOT SEARCH('v.missing:hit') ORDER BY id
     """
+    checkSparse("compacted")
 }
