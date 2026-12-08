@@ -387,6 +387,22 @@ int64_t RowsetMeta::segment_file_size_by_pos(size_t pos) const {
                    : -1;
 }
 
+void RowsetMeta::copy_segments_key_bounds_from(const RowsetMeta& source) {
+    const auto& pb = source._rowset_meta_pb;
+    _rowset_meta_pb.mutable_segments_key_bounds()->CopyFrom(pb.segments_key_bounds());
+    // Older metadata may omit these flags; retain presence as well as their values.
+    if (pb.has_segments_key_bounds_aggregated()) {
+        _rowset_meta_pb.set_segments_key_bounds_aggregated(pb.segments_key_bounds_aggregated());
+    } else {
+        _rowset_meta_pb.clear_segments_key_bounds_aggregated();
+    }
+    if (pb.has_segments_key_bounds_truncated()) {
+        _rowset_meta_pb.set_segments_key_bounds_truncated(pb.segments_key_bounds_truncated());
+    } else {
+        _rowset_meta_pb.clear_segments_key_bounds_truncated();
+    }
+}
+
 void RowsetMeta::set_segments_key_bounds(const std::vector<KeyBoundsPB>& segments_key_bounds,
                                          bool aggregate_into_single) {
     _rowset_meta_pb.clear_segments_key_bounds();

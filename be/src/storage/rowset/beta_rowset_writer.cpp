@@ -864,6 +864,11 @@ Status BetaRowsetWriter::_segcompaction_rename_last_segments() {
 }
 
 Status BaseBetaRowsetWriter::add_rowset(RowsetSharedPtr rowset) {
+    return _add_rowset(std::move(rowset), nullptr);
+}
+
+Status BaseBetaRowsetWriter::_add_rowset(RowsetSharedPtr rowset,
+                                         const std::vector<KeyBoundsPB>* recomputed_key_bounds) {
     assert(rowset->rowset_meta()->rowset_type() == BETA_ROWSET);
     RETURN_IF_ERROR(rowset->link_files_to(_context.tablet_path, _context.rowset_id));
     _num_rows_written += rowset->num_rows();
@@ -890,9 +895,17 @@ Status BaseBetaRowsetWriter::add_rowset(RowsetSharedPtr rowset) {
     _total_index_size += index_size;
     _num_segment += cast_set<int32_t>(rowset->num_segments());
     // append key_bounds to current rowset
-    RETURN_IF_ERROR(rowset->get_segments_key_bounds(&_segments_encoded_key_bounds));
+    if (recomputed_key_bounds != nullptr) {
+        _segments_encoded_key_bounds.insert(_segments_encoded_key_bounds.end(),
+                                            recomputed_key_bounds->begin(),
+                                            recomputed_key_bounds->end());
+        // Full bounds recovered from physical rows do not inherit the old truncation flag.
+        _segments_key_bounds_truncated = false;
+    } else {
+        RETURN_IF_ERROR(rowset->get_segments_key_bounds(&_segments_encoded_key_bounds));
+        _segments_key_bounds_truncated = rowset->rowset_meta()->is_segments_key_bounds_truncated();
+    }
     rowset->get_num_segment_rows(&_segment_num_rows);
-    _segments_key_bounds_truncated = rowset->rowset_meta()->is_segments_key_bounds_truncated();
 
     // TODO update zonemap
     if (rowset->rowset_meta()->has_delete_predicate()) {
@@ -908,9 +921,20 @@ Status BaseBetaRowsetWriter::add_rowset(RowsetSharedPtr rowset) {
     return Status::OK();
 }
 
-Status BaseBetaRowsetWriter::add_rowset_for_linked_schema_change(RowsetSharedPtr rowset) {
+Status BaseBetaRowsetWriter::add_rowset_for_linked_schema_change(
+        RowsetSharedPtr rowset, const std::vector<KeyBoundsPB>* recomputed_key_bounds) {
     // TODO use schema_mapping to transfer zonemap
-    return add_rowset(rowset);
+    DORIS_CHECK(_linked_source_meta == nullptr);
+    DORIS_CHECK_EQ(_num_segment.load(), 0);
+    DORIS_CHECK(_segid_statistics_map.empty());
+    // The vector is raw per-segment metadata, never the source's aggregated representation.
+    if (recomputed_key_bounds != nullptr) {
+        DORIS_CHECK_EQ(recomputed_key_bounds->size(), rowset->num_segments());
+    }
+    RETURN_IF_ERROR(_add_rowset(rowset, recomputed_key_bounds));
+    _linked_source_meta = rowset->rowset_meta();
+    _linked_key_bounds_recomputed = recomputed_key_bounds != nullptr;
+    return Status::OK();
 }
 
 Status BaseBetaRowsetWriter::flush() {
@@ -1121,9 +1145,18 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     // the overlap property when key bounds are empty.
     // for mow table with cluster keys, the overlap is used for cluster keys,
     // the key_bounds is primary keys
-    if (!segments_encoded_key_bounds.empty() &&
-        !is_segment_overlapping(segments_encoded_key_bounds) &&
-        _context.tablet_schema->cluster_key_uids().empty()) {
+    if (_linked_source_meta != nullptr) {
+        rowset_meta->set_segments_overlap(_linked_source_meta->segments_overlap());
+        // Dropping a trailing DUP key can make previously disjoint segments share a key.
+        // Do not upgrade UNKNOWN/OVERLAPPING based on the new key bounds.
+        if (_linked_key_bounds_recomputed &&
+            _linked_source_meta->segments_overlap() == NONOVERLAPPING &&
+            is_segment_overlapping(segments_encoded_key_bounds)) {
+            rowset_meta->set_segments_overlap(OVERLAPPING);
+        }
+    } else if (!segments_encoded_key_bounds.empty() &&
+               !is_segment_overlapping(segments_encoded_key_bounds) &&
+               _context.tablet_schema->cluster_key_uids().empty()) {
         rowset_meta->set_segments_overlap(NONOVERLAPPING);
     } else if (!segments_encoded_key_bounds.empty() &&
                is_segment_overlapping(segments_encoded_key_bounds) &&
@@ -1141,12 +1174,16 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     auto segment_num = _num_seg();
     if (check_segment_num && config::check_segment_when_build_rowset_meta) {
         auto segments_encoded_key_bounds_size = segments_encoded_key_bounds.size();
-        if (segments_encoded_key_bounds_size != segment_num) {
+        // An unchanged linked source may store one rowset-wide bound for many segments.
+        const auto expected_bounds =
+                _linked_source_meta != nullptr && !_linked_key_bounds_recomputed &&
+                                _linked_source_meta->is_segments_key_bounds_aggregated()
+                        ? (segment_num == 0 ? 0 : 1)
+                        : segment_num;
+        if (segments_encoded_key_bounds_size != expected_bounds) {
             return Status::InternalError(
-                    "segments_encoded_key_bounds_size should  equal to _num_seg, "
-                    "segments_encoded_key_bounds_size "
-                    "is: {}, _num_seg is: {}",
-                    segments_encoded_key_bounds_size, segment_num);
+                    "unexpected key bounds count: {}, expected: {}, segment count: {}",
+                    segments_encoded_key_bounds_size, expected_bounds, segment_num);
         }
         if (segment_rows.size() != segment_num) {
             return Status::InternalError(
@@ -1170,7 +1207,13 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     bool aggregate_key_bounds = config::enable_aggregate_non_mow_key_bounds &&
                                 !_context.enable_unique_key_merge_on_write &&
                                 !_rowset_meta->is_changelog();
-    rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
+    if (_linked_source_meta != nullptr && !_linked_key_bounds_recomputed) {
+        // A value-only ALTER must not reinterpret an aggregated bound or truncate it again
+        // when the operator has changed the current writer settings.
+        rowset_meta->copy_segments_key_bounds_from(*_linked_source_meta);
+    } else {
+        rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
+    }
     // TODO write zonemap to meta
     rowset_meta->set_empty((num_rows_written + _num_rows_written) == 0);
     rowset_meta->set_creation_time(time(nullptr));

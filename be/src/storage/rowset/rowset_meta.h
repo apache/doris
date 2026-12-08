@@ -429,6 +429,9 @@ public:
 
     auto& get_segments_key_bounds() const { return _rowset_meta_pb.segments_key_bounds(); }
 
+    // Preserve an existing representation without reapplying today's aggregation/truncation.
+    void copy_segments_key_bounds_from(const RowsetMeta& source);
+
     bool is_segments_key_bounds_truncated() const {
         return _rowset_meta_pb.has_segments_key_bounds_truncated() &&
                _rowset_meta_pb.segments_key_bounds_truncated();
