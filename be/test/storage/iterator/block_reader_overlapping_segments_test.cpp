@@ -242,11 +242,8 @@ protected:
     // flushed after segment i. Rows of a segment must be in key order.
     RowsetSharedPtr write_rowset(const TabletSchemaSPtr& schema,
                                  const std::vector<std::vector<Row>>& segments, int64_t version) {
-        static int64_t next_rowset_id = 10000;
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(next_rowset_id++);
-        context.rowset_id = rowset_id;
+        context.rowset_id = _engine->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.rowset_state = VISIBLE;
         context.tablet_schema = schema;

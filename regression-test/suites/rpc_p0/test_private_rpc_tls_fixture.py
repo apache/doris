@@ -54,6 +54,27 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "requires local FE and BE packages"):
             package_root(self.root)
 
+    def test_backend_registration_retries_a_mysql_timeout_until_ready(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=[
+                subprocess.TimeoutExpired("mysql", 10), subprocess.CompletedProcess("mysql", 0)]) as run:
+            with patch("private_rpc_tls_fixture.time.sleep"):
+                fixture.register_backends()
+        self.assertEqual(2, run.call_count)
+
+    def test_backend_registration_timeout_still_obeys_the_startup_deadline(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=subprocess.TimeoutExpired("mysql", 10)):
+            with patch("private_rpc_tls_fixture.time.monotonic", side_effect=[0, 121]):
+                with self.assertRaisesRegex(RuntimeError, "could not register its backend"):
+                    fixture.register_backends()
+
     def test_disposable_backends_keep_packaged_sanitizer_suppressions(self):
         package = self.package(self.root / "package")
         configuration = package / "be/conf"
@@ -74,6 +95,42 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
         finally:
             fixture.close()
 
+    def test_pme_profile_owns_plugin_config_and_preserves_default_off_package(self):
+        package = self.package(self.root / "package")
+        configuration = package / "be/conf"
+        configuration.mkdir()
+        for name in ("asan_suppr.conf", "ubsan_suppr.conf", "lsan_suppr.conf"):
+            (configuration / name).write_text("# Fixture suppression\n")
+        plugin = package / "fe/plugins/connector/iceberg"
+        (plugin / "lib").mkdir(parents=True)
+        original = b"enable_encryption_read=false\n"
+        (plugin / "iceberg.conf").write_bytes(original)
+        (plugin / "lib/fixture.jar").write_bytes(b"immutable-jar")
+        fixture = Fixture(package, self.root / "logs", profile="pme")
+        try:
+            with patch("private_rpc_tls_fixture.install_pme_column_key_provider") as install:
+                fixture.prepare()
+                install.assert_called_once()
+            self.assertEqual({"local"}, set(fixture.clusters))
+            self.assertEqual(2, len(fixture.clusters["local"]["backends"]))
+            for _, role, node in fixture.nodes:
+                conf = (node / "conf" / (role + ".conf")).read_text()
+                self.assertIn("enable_tls = true", conf)
+                if role == "fe":
+                    child = node / "plugins/connector/iceberg"
+                    self.assertFalse((child / "iceberg.conf").is_symlink())
+                    self.assertIn("enable_encryption_read=true", (child / "iceberg.conf").read_text())
+                    self.assertIn("parquet_column_key_provider_class=", (child / "iceberg.conf").read_text())
+                    self.assertTrue((child / "lib/fixture.jar").is_symlink())
+                    (child / "iceberg.conf").write_text("fixture-owned\n")
+                    self.assertEqual(original, (plugin / "iceberg.conf").read_bytes())
+                else:
+                    self.assertIn("enable_java_support = true", conf)
+                    self.assertIn("mem_limit = 32G", conf)
+        finally:
+            fixture.close()
+        self.assertEqual(original, (plugin / "iceberg.conf").read_bytes())
+
     def test_port_ranges_are_distinct_and_bindable(self):
         used = set()
         first, second = reserve_ports(used), reserve_ports(used)
@@ -85,6 +142,35 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
                     self.assertEqual(offset, port - PORTS[role][key])
                     with socket.socket() as listener:
                         listener.bind(("127.0.0.1", port))
+
+    def test_pme_profile_accepts_an_immutable_package(self):
+        package = self.package(self.root / "immutable-package")
+        configuration = package / "be/conf"
+        configuration.mkdir()
+        for name in ("asan_suppr.conf", "ubsan_suppr.conf", "lsan_suppr.conf"):
+            (configuration / name).write_text("# Fixture suppression\n")
+        plugin = package / "fe/plugins/connector/iceberg"
+        (plugin / "lib").mkdir(parents=True)
+        (plugin / "iceberg.conf").write_text("enable_encryption_read=false\n")
+        (plugin / "lib/fixture.jar").write_bytes(b"immutable-jar")
+        for path in sorted(package.rglob("*"), reverse=True):
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        fixture = Fixture(package, self.root / "logs", profile="pme")
+        try:
+            with patch("private_rpc_tls_fixture.install_pme_column_key_provider"):
+                fixture.prepare()
+            for _, role, node in fixture.nodes:
+                (node / "bin/owned-pid-probe").write_text("owned\n")
+                if role == "fe":
+                    (node / "plugins/connector/iceberg/lib/owned-provider-probe").write_text("owned\n")
+            self.assertEqual("enable_encryption_read=false\n", (plugin / "iceberg.conf").read_text())
+        finally:
+            # Restore only these owned test trees so a failed permission assertion cannot hide cleanup.
+            for root in (package, fixture.root):
+                for path in [root, *root.rglob("*")]:
+                    if path.exists() and not path.is_symlink():
+                        path.chmod(0o755 if path.is_dir() else 0o644)
+            fixture.close()
 
     def test_engines_do_not_inherit_runner_credentials(self):
         with patch.dict(os.environ, {"GH_TOKEN": "test-only", "AWS_SECRET_ACCESS_KEY": "test-only",

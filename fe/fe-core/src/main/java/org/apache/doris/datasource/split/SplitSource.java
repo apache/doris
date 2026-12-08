@@ -105,6 +105,7 @@ public class SplitSource {
         }
         List<TScanRangeLocations> scanRanges = new ArrayList<>(
                 Math.min(maxBatchSize, splitAssignment.getSplitBatchSize()));
+        long wireBytes = 0;
         long startTime = System.nanoTime();
         long waitNanos = TimeUnit.MILLISECONDS.toNanos(maxWaitTime);
         while (scanRanges.size() < maxBatchSize) {
@@ -120,7 +121,11 @@ public class SplitSource {
                 break;
             }
             // Drain only the requested amount; the queue stores individual splits, but takes the lock once.
-            int drained = splits.drainTo(scanRanges, Math.min(64, maxBatchSize - scanRanges.size()));
+            int previousSize = scanRanges.size();
+            // Byte limits include serialized metadata and key maps; leave the first non-fitting split queued.
+            wireBytes += splits.drainTo(scanRanges, Math.min(64, maxBatchSize - scanRanges.size()),
+                    FileScanRangeSize.MAX_BATCH_BYTES - wireBytes);
+            int drained = scanRanges.size() - previousSize;
             if (drained > 0) {
                 splitAssignment.notifyQueueSpace(backend);
                 // Resuming a producer may publish an error or cancellation before we return.
@@ -151,7 +156,7 @@ public class SplitSource {
                 throw new SplitPendingException(maxWaitTime);
             }
             try {
-                TScanRangeLocations split = splitAssignment.awaitSplit(backend, remainingNanos);
+                SplitAssignment.QueuedSplit split = splitAssignment.awaitSplit(backend, remainingNanos);
                 if (split != null) {
                     splitAssignment.notifyQueueSpace(backend);
                     // The awakened producer may fail or stop before this one-split fetch returns.
@@ -161,7 +166,8 @@ public class SplitSource {
                         isLastBatch.set(true);
                         break;
                     }
-                    scanRanges.add(split);
+                    scanRanges.add(split.range);
+                    wireBytes += split.bytes;
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();

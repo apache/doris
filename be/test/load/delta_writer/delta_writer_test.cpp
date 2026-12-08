@@ -742,7 +742,6 @@ TEST_F(TestDeltaWriter, vec_sequence_col) {
     std::unique_ptr<RuntimeProfile> profile;
     profile = std::make_unique<RuntimeProfile>("CreateTablet");
     TCreateTabletReq request;
-    sleep(20);
     create_tablet_request_with_sequence_col(10005, 270068377, &request);
     Status res = engine_ref->create_tablet(request, profile.get());
     ASSERT_TRUE(res.ok());
@@ -856,7 +855,6 @@ TEST_F(TestDeltaWriter, vec_sequence_col) {
 TEST_F(TestDeltaWriter, vec_sequence_col_concurrent_write) {
     RuntimeProfile profile("CreateTablet");
     TCreateTabletReq request;
-    sleep(20);
     create_tablet_request_with_sequence_col(10006, 270068377, &request, true);
     Status res = engine_ref->create_tablet(request, &profile);
     ASSERT_TRUE(res.ok());

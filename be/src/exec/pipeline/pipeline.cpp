@@ -132,8 +132,7 @@ void Pipeline::make_all_runnable(PipelineId wake_by) {
     if (_sink->count_down_destination()) {
         for (auto* task : _tasks) {
             if (task) {
-                task->set_wake_up_early(wake_by);
-                task->unblock_all_dependencies();
+                task->unblock_all_dependencies(wake_by);
             }
         }
     }

@@ -29,6 +29,12 @@ under the License.
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]rest[\\/]DorisRESTSessionCatalog\.java" checks="ImportControl"/>
     <!-- The SDK constructor preserves lazy snapshots; the public builder eagerly loads them. -->
     <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisReadTableMetadata\.java" checks="ImportControl"/>
+    <!-- SDK delegates and manifest-list descriptors require package-private access. -->
+    <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisRelocatedFiles\.java" checks="ImportControl"/>
+    <!-- StaticDataTask construction requires package-private SDK access. -->
+    <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisMetadataRows\.java" checks="ImportControl"/>
+    <!-- Bounded partition scans require the package-private StaticTableScan and live manifest entries. -->
+    <suppress files="org[\\/]apache[\\/]iceberg[\\/]DorisPartitionsTable\.java" checks="ImportControl"/>
     <!-- Excludes test files from having Javadocs for classes and methods -->
     <suppress files="[\\/]jmockit[\\/]" checks=".*" />
     <suppress files="[\\/]test[\\/]" checks="MissingJavadocMethod" />

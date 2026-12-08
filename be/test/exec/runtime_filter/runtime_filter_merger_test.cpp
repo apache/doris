@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include "core/data_type/data_type_number.h"
+#include "exec/runtime_filter/runtime_filter_mgr.h"
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "exprs/hybrid_set.h"
@@ -99,6 +100,176 @@ public:
         ASSERT_EQ(deserialized_producer->_wrapper->_state, state);
     }
 };
+
+// Broadcast inputs are complete copies, not local partitions. Pointer identity also
+// protects the optimization: an equal cloned payload would still be correct but wasteful.
+TEST_F(RuntimeFilterMergerTest, broadcast_keeps_first_payload_and_waits_for_all_arrivals) {
+    for (auto type :
+         {TRuntimeFilterType::IN, TRuntimeFilterType::BLOOM, TRuntimeFilterType::MIN_MAX}) {
+        auto desc = TRuntimeFilterDescBuilder()
+                            .set_type(type)
+                            .set_is_broadcast_join(true)
+                            .set_build_bf_by_runtime_size(false)
+                            .set_bloom_filter_size_bytes(4096)
+                            .build();
+        std::shared_ptr<RuntimeFilterMerger> merger;
+        ASSERT_TRUE(RuntimeFilterMerger::create(_query_ctx.get(), &desc, &merger).ok());
+        merger->increase_expected_producer_num(2);
+        std::shared_ptr<RuntimeFilterProducer> inputs[2];
+        for (auto& input : inputs) {
+            ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &desc, &input).ok());
+            ASSERT_TRUE(input->init(2).ok());
+            ASSERT_TRUE(input->insert(ColumnHelper::create_column<DataTypeInt32>({5, 6}), 0).ok());
+            input->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+        }
+        auto first = inputs[0]->wrapper();
+        ASSERT_NE(first, inputs[1]->wrapper());
+        bool ready = true;
+        ASSERT_TRUE(merger->merge_from(inputs[0].get(), &ready).ok());
+        EXPECT_FALSE(ready);
+        EXPECT_FALSE(merger->ready());
+        EXPECT_EQ(merger->_wrapper, first);
+        EXPECT_EQ(inputs[0]->wrapper(), first);
+        ASSERT_TRUE(merger->merge_from(inputs[1].get(), &ready).ok());
+        EXPECT_TRUE(ready);
+        EXPECT_TRUE(merger->ready());
+        EXPECT_EQ(merger->_wrapper, first);
+        EXPECT_EQ(merger->_received_producer_num, 2);
+        EXPECT_FALSE(merger->merge_from(inputs[1].get(), &ready).ok());
+        EXPECT_FALSE(ready);
+        // The merger owns a shared reference even after both producers are gone.
+        inputs[0].reset();
+        inputs[1].reset();
+        EXPECT_EQ(merger->_wrapper, first);
+        EXPECT_EQ(first->get_state(), RuntimeFilterWrapper::State::READY);
+    }
+}
+
+TEST_F(RuntimeFilterMergerTest, broadcast_disabled_replaces_only_the_merger_reference) {
+    for (bool disabled_first : {false, true}) {
+        auto desc = TRuntimeFilterDescBuilder()
+                            .set_type(TRuntimeFilterType::IN)
+                            .set_is_broadcast_join(true)
+                            .build();
+        std::shared_ptr<RuntimeFilterMerger> merger;
+        ASSERT_TRUE(RuntimeFilterMerger::create(_query_ctx.get(), &desc, &merger).ok());
+        merger->increase_expected_producer_num(3);
+        std::shared_ptr<RuntimeFilterProducer> complete, disabled;
+        ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &desc, &complete).ok());
+        ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &desc, &disabled).ok());
+        ASSERT_TRUE(complete->init(2).ok());
+        ASSERT_TRUE(complete->insert(ColumnHelper::create_column<DataTypeInt32>({5, 6}), 0).ok());
+        complete->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+        disabled->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::DISABLED,
+                                                         "build skipped");
+        auto borrowed = complete->wrapper();
+        auto hashes =
+                borrowed->get_or_compute_bucket_prune_hashes(std::make_shared<DataTypeInt32>());
+        bool ready = true;
+        ASSERT_TRUE(
+                merger->merge_from(disabled_first ? disabled.get() : complete.get(), &ready).ok());
+        EXPECT_FALSE(ready);
+        ASSERT_TRUE(
+                merger->merge_from(disabled_first ? complete.get() : disabled.get(), &ready).ok());
+        EXPECT_FALSE(ready);
+        EXPECT_FALSE(merger->ready());
+        EXPECT_EQ(merger->_wrapper, disabled->wrapper());
+        ASSERT_TRUE(merger->merge_from(complete.get(), &ready).ok());
+        EXPECT_TRUE(ready);
+        EXPECT_EQ(merger->_wrapper, disabled->wrapper());
+        EXPECT_EQ(merger->_wrapper->get_state(), RuntimeFilterWrapper::State::DISABLED);
+        EXPECT_EQ(borrowed->get_state(), RuntimeFilterWrapper::State::READY);
+        EXPECT_EQ(borrowed->hybrid_set()->size(), 2);
+        int32_t five = 5, six = 6;
+        EXPECT_TRUE(borrowed->hybrid_set()->find(&five));
+        EXPECT_TRUE(borrowed->hybrid_set()->find(&six));
+        EXPECT_EQ(borrowed->get_or_compute_bucket_prune_hashes(std::make_shared<DataTypeInt32>()),
+                  hashes);
+    }
+}
+
+TEST_F(RuntimeFilterMergerTest, broadcast_invalid_input_does_not_count_as_arrival) {
+    auto desc = TRuntimeFilterDescBuilder().set_is_broadcast_join(true).build();
+    std::shared_ptr<RuntimeFilterMerger> merger;
+    ASSERT_TRUE(RuntimeFilterMerger::create(_query_ctx.get(), &desc, &merger).ok());
+    merger->increase_expected_producer_num(1);
+    std::shared_ptr<RuntimeFilterProducer> input;
+    ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &desc, &input).ok());
+    bool ready = true;
+    EXPECT_FALSE(merger->merge_from(input.get(), &ready).ok());
+    EXPECT_FALSE(ready);
+    EXPECT_FALSE(merger->ready());
+    EXPECT_EQ(merger->_received_producer_num, 0);
+    auto wrong_desc = TRuntimeFilterDescBuilder().set_type(TRuntimeFilterType::MIN_MAX).build();
+    std::shared_ptr<RuntimeFilterProducer> wrong;
+    ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &wrong_desc, &wrong).ok());
+    wrong->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    EXPECT_FALSE(merger->merge_from(wrong.get(), &ready).ok());
+    EXPECT_EQ(merger->_received_producer_num, 0);
+    input->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::DISABLED);
+    ASSERT_TRUE(merger->merge_from(input.get(), &ready).ok());
+    EXPECT_TRUE(ready);
+    EXPECT_EQ(merger->_wrapper, input->wrapper());
+}
+
+TEST_F(RuntimeFilterMergerTest, global_broadcast_keeps_first_input_and_resets_between_stages) {
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_is_broadcast_join(true)
+                        .set_mode(false)
+                        .set_type(TRuntimeFilterType::IN)
+                        .build();
+    RuntimeFilterMergeControllerEntity entity;
+    auto params = TRuntimeFilterParamsBuilder()
+                          .add_rid_to_runtime_filter(0, desc)
+                          .add_runtime_filter_builder_num(0, 1)
+                          .add_rid_to_target_paramv2(0, {TRuntimeFilterTargetParamsV2()})
+                          .build();
+    ASSERT_TRUE(entity.init(_query_ctx, params).ok());
+    GlobalMergeContext* context_ptr;
+    {
+        SharedLockGuard guard(entity._filter_map_mutex);
+        context_ptr = &entity._filter_map.at(0);
+    }
+    auto& context = *context_ptr;
+    // FE RuntimeFiltersThriftBuilder sends builder_num=1 for Broadcast, not one per BE.
+    EXPECT_EQ(context.merger->get_expected_producer_num(), 1);
+    std::shared_ptr<RuntimeFilterProducer> input;
+    ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &desc, &input).ok());
+    ASSERT_TRUE(input->init(1).ok());
+    ASSERT_TRUE(input->insert(ColumnHelper::create_column<DataTypeInt32>({5}), 0).ok());
+    input->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    bool ready = false;
+    ASSERT_TRUE(context.merger->merge_from(input.get(), &ready).ok());
+    EXPECT_TRUE(ready);
+    auto first = input->wrapper();
+    EXPECT_EQ(context.merger->_wrapper, first);
+    input.reset();
+    context.arrive_id.insert(UniqueId(1, 1));
+
+    // Later broadcast RPCs must be ignored before deserialization, just as before.
+    PMergeFilterRequest request;
+    request.set_filter_id(0);
+    request.set_stage(0);
+    request.set_disabled(true);
+    butil::IOBuf empty;
+    butil::IOBufAsZeroCopyInputStream stream(empty);
+    ASSERT_TRUE(entity.merge(_query_ctx, &request, &stream).ok());
+    EXPECT_EQ(context.merger->_wrapper, first);
+    EXPECT_EQ(context.merger->_received_producer_num, 1);
+
+    ASSERT_TRUE(context.reset(_query_ctx.get()).ok());
+    EXPECT_EQ(context.stage, 1);
+    EXPECT_EQ(context.merger->stage(), 1);
+    EXPECT_FALSE(context.merger->ready());
+    EXPECT_NE(context.merger->_wrapper, first);
+    EXPECT_EQ(context.merger->_received_producer_num, 0);
+    // Old-round DISABLED must not poison the fresh round, even before its first arrival.
+    ASSERT_TRUE(entity.merge(_query_ctx, &request, &stream).ok());
+    EXPECT_EQ(context.merger->_received_producer_num, 0);
+    EXPECT_EQ(context.merger->_wrapper->get_state(), RuntimeFilterWrapper::State::UNINITED);
+    EXPECT_EQ(first->get_state(), RuntimeFilterWrapper::State::READY);
+    EXPECT_EQ(first->hybrid_set()->size(), 1);
+}
 
 // The merger merges into a private copy of the first wrapper and never writes a producer's
 // wrapper, which may be shared with consumers in local RF mgr or with other producers.

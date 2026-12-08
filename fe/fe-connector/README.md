@@ -140,8 +140,8 @@ producer count. A positive value caps producers per scan; a whole-scan streaming
 source uses one producer.
 
 **Iceberg encryption.** The [encrypted-read admission contract](docs/iceberg-encryption-read.md)
-defines the default-off configuration, initial scope and backend negotiation
-requirements. Encrypted scan execution remains unavailable at this stage.
+defines the default-off configuration, supported native read formats, independent
+column-key provider contract, metadata-table handling and backend negotiation requirements.
 
 **Classloading.** Plugins load child-first, each carrying its own runtime
 closure. Wherever engine code crosses into a plugin — or a bundled library

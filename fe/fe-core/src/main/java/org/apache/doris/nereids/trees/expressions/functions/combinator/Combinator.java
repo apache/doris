@@ -17,8 +17,14 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.combinator;
 
+import org.apache.doris.catalog.FunctionSignature;
+import org.apache.doris.nereids.trees.expressions.functions.CustomSignature;
 import org.apache.doris.nereids.trees.expressions.functions.ExpressionTrait;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
+import org.apache.doris.nereids.types.AggStateType;
+import org.apache.doris.nereids.types.DataType;
+
+import java.util.List;
 
 /**
  * Combinator interface which identify the expression is Combinator
@@ -26,4 +32,24 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctio
 public interface Combinator extends ExpressionTrait {
 
     AggregateFunction getNestedFunction();
+
+    /** Both _state and _combine take the inputs of the resolved nested aggregate. */
+    interface StateProducer extends Combinator, CustomSignature {
+        @Override
+        default List<DataType> expectedInputTypes() {
+            return getNestedFunction().expectedInputTypes();
+        }
+
+        @Override
+        default FunctionSignature customSignature() {
+            AggregateFunction nested = getNestedFunction();
+            return nested.getSignature().withReturnType(AggStateType.fromAggregateFunction(nested));
+        }
+
+        @Override
+        default FunctionSignature computeSignature(FunctionSignature signature) {
+            // The nested aggregate has already applied its own precision rules.
+            return signature;
+        }
+    }
 }
