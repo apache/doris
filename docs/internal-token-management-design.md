@@ -41,7 +41,7 @@ flowchart LR
 
 本方案采用以下约定：
 
-- Master 主动从列表中淘汰旧 token，接收端通过完整快照同步删除。同 epoch 的迟到心跳可能暂时带回旧状态，由后续当前快照修正。
+- Master 主动从列表中淘汰旧 token，接收端通过完整快照同步删除列表项；BE 的 current/last 仍按 `auth_token` 独立维护。同 epoch 的迟到心跳可能暂时带回旧状态，由后续当前快照修正。
 - 先持久化新 token，再分发；所有目标节点满足统一的心跳请求时间条件，或者等待超时后，再持久化启用状态。FE 不通过 journalId 判断轮转是否可以推进。
 - 不增加专门的 token ACK；BE 成功返回心跳意味着已安装该心跳携带的有效快照，但不保证之后不会被同 epoch 的迟到快照覆盖。
 - FE 不向 BE 发送 journalId。BE 拒绝更小 epoch，同 epoch 内按取得更新锁后的处理顺序安装快照，接受暂时回退。
@@ -118,7 +118,7 @@ acquireToken() 返回 B
 心跳 auth_token = B
 ```
 
-约束如下：
+FE 生成和持久化 token 状态时遵守以下约束：
 
 1. `tokenId` 唯一且不复用；不能在进程重启后从固定小整数重新开始。
 2. token 使用适合认证用途的随机值；ID 与 token 值分开生成。
@@ -128,7 +128,7 @@ acquireToken() 返回 B
 6. 同时最多存在一个位于 active 后面的待启用 token。
 7. 列表和 active ID 一次性原子发布，不能分别更新。
 
-FE、BE 都使用不可变快照加原子引用，或锁保护的等价实现。一次请求读取同一个快照，不能分别读取 active ID 和 token 列表。
+FE 使用不可变快照发布列表和 active ID。BE 在同一把锁内更新心跳携带的字段：`auth_token` 决定 current/last，`tokens` 决定 ID 列表；不读取或校验 `active_signing_token_id`。
 
 ### 3.2 运行时信息
 
@@ -253,17 +253,17 @@ auth_token = B
 
 | 收到的字段 | 新 BE 行为 |
 |---|---|
-| 只有原有 `auth_token` | 按现有 current/last 逻辑更新，并清除此前的 token ID 列表，不因曾收到完整列表而拒绝 |
-| 完整的新字段和兼容 `auth_token` | 校验一致性，原子安装完整快照；不再执行一次独立的 current/last 轮转 |
-| 新字段只出现一部分 | 返回错误，不做部分安装 |
-| active 不存在、token 为空、同一 ID 对应不同值 | 返回错误，保留上一个有效快照 |
+| 只有 `auth_token` | 值变化时 current 移到 last，再更新 current；已有 ID 列表保持不变 |
+| 同时携带 `auth_token` 和 `tokens` | 在同一把锁内更新 current/last 并替换列表，两者独立维护 |
+| 只有 `tokens` | 替换 ID 列表，不修改 current/last；显式空列表清空 ID 列表 |
+| 未携带 `auth_token`、`tokens` | 保持原状；BE 不解释 `active_signing_token_id` |
 | 同 epoch、同内容 | 重复安装，幂等成功 |
 | 同 epoch、不同的有效快照 | 按处理顺序完整替换，允许暂时回退 |
 | 更小 epoch，包括同一 Master 地址 | 拒绝，保留已有 token 状态 |
 
-新 BE 安装完整快照后，既有取 token 的代码通过线程安全 getter 获得 active 值。现有请求内容不变；本地原始 token 校验改为在完整列表中查找。
+BE 的发送路径通过线程安全 getter 获取 current，即最后收到的 `auth_token`。原始 token 校验接受 current、last 或 ID 列表中的任意值；ID 查询只读取列表。
 
-BE 不保存“是否已进入快照模式”的标志。通过外层 Master 检查后，每次按请求实际携带的 token 字段处理：完整列表原子替换，只有 `auth_token` 时沿用 current/last 轮转并清除之前的 ID 列表；重复的 `auth_token` 不推进 last。完全没有 token 字段的心跳不修改 token 状态。完整列表仍会清除旧 last，避免已经淘汰的 token 通过兼容校验继续生效。
+BE 不保存“是否已进入快照模式”的标志，也不重复检查 FE 的 active 选择、列表顺序或 ID 复用。重复的 `auth_token` 不推进 last；未携带的字段保持原状。列表淘汰不清除 current/last，因此被移出列表的值若仍是 current 或 last，仍可用于原始 token 校验。只有 `auth_token` 的旧 Master 心跳不会刷新此前的 ID 列表，列表保留到后续显式列表更新。
 
 ### 5.3 快照顺序与 Master 检查
 
@@ -271,14 +271,14 @@ BE 不保存“是否已进入快照模式”的标志。通过外层 Master 检
 
 1. 沿用心跳现有的集群 token、请求参数和 Master 信息检查；不因携带 token 快照而额外要求集群 token 字段必须存在且非空。
 2. 校验 epoch：低于已接受 epoch 的请求不能修改 token，包括 Master 地址相同的情况。
-3. 检查快照完整性、active 与 auth_token 一致性，以及仍保留的同一 token ID 对应值是否一致。
+3. 按字段是否存在，分别更新 current/last 和 token ID 列表；FE 负责下发内容的有效性。
 4. 安装快照后，才返回成功。
 
 心跳中的旧 epoch 检查位于 Master 地址切换、同地址重启的判断之后，且在 HTTP 端口、心跳标志和 token 等后续状态更新之前。保留此前集群信息、backend IP 的处理顺序，不承诺被拒绝的心跳对这些前置步骤没有副作用。
 
-Master epoch 仅由外层 `HeartbeatServer` 保存和检查。`InternalTokenManager` 不保存、不读取 epoch，只校验 token 快照内容并原子更新 token 状态。
+Master epoch 仅由外层 `HeartbeatServer` 保存和检查。`InternalTokenManager` 不保存、不读取 epoch，只按收到的 token 字段更新本地状态。
 
-同 epoch 下，BE 不比较快照版本，按取得更新锁后的处理顺序安装有效快照。正常成功路径中，FE 等本轮心跳任务结束后才启动下一轮；超时重连后，旧请求可能仍在 BE 端等待处理。若旧请求晚于新请求执行，active 可以回退，已淘汰的 token 也可以暂时重新出现。后续携带 Master 当前快照的有效心跳完整覆盖状态，修正 active 和列表；不合并新旧列表。
+同 epoch 下，BE 不比较快照版本，按取得更新锁后的处理顺序安装有效快照。正常成功路径中，FE 等本轮心跳任务结束后才启动下一轮；超时重连后，旧请求可能仍在 BE 端等待处理。若旧请求晚于新请求执行，active 可以回退，已淘汰的 token 也可以暂时重新出现。后续携带 Master 当前字段的心跳修正 current 和列表；不合并新旧列表，但 last 按 current 的变化独立保留。
 
 更高 epoch 表示新 Master，BE 接受其有效快照并记录新 epoch。之后更小 epoch 的请求一律拒绝，包括地址相同的旧任期请求。新 Master 的状态恢复完整性由 FE 的元数据复制、回放和服务开放顺序保证，BE 不再通过 FE 日志位置检查它。
 
@@ -393,7 +393,7 @@ J101 提交成功后才发布：
 | Master 验证原始 token | 检查 token 是否属于当前保留列表 |
 | 新非 Master FE 验证原始 token | 可本地命中即通过；未命中保留向 Master 校验的路径 |
 | 旧 FE 验证原始 token | 保持原有向 Master 校验的行为 |
-| 新 BE 验证原始 token | 检查 current/last 和当前下发的完整列表；完整列表更新清除旧 last，只有 `auth_token` 的更新清除旧列表 |
+| 新 BE 验证原始 token | 接受 current、last 或列表中的值；列表与 current/last 分别更新，未携带的字段保持原状 |
 | BE 既有发送路径 | 从 getter 获取 active token 值，继续写原来的请求字段 |
 
 向 Master 校验的结果只用于当前认证决策，不把请求携带的 token 自动写入 FE 列表。列表仍由日志决定。
@@ -506,7 +506,7 @@ Master 角色变化后，原任期的定时任务、心跳回调不得继续触�
 
 ### 10.3 不需要第二套 auth token
 
-不创建独立的“旧 auth token 队列”和“新签名 token 队列”。新模式中二者始终来自同一列表，active 只有一个。
+FE 只维护一份 token 列表和 active。BE 保留兼容的 current/last，同时维护收到的 ID 列表；发送值由 `auth_token` 决定，不从列表或 active ID 重新选择。
 
 旧协议兼容不要求 FE 间 RPC 迁移为签名，也不要求现有导入、事务调用改造。
 
@@ -662,7 +662,7 @@ Master 不可达时不能因此放行。签名请求也不能自动套用这个�
 
 Master 已删除 T0，离线于心跳链路的 BE 仍保存 T0，并且可能仍能收到其他业务连接。
 
-**结果：** 它可能继续接受 T0，直到安装新列表。没有 token 过期时间，就没有独立于同步的自动撤销上界。若要求强制即时撤销，需要额外隔离或认证策略，本方案不承诺。
+**结果：** 它可能继续接受 T0，直到列表更新且 T0 不再是 current 或 last。没有 token 过期时间，就没有独立于同步的自动撤销上界。若要求强制即时撤销，需要额外隔离或认证策略，本方案不承诺。
 
 ### Case 21：违反升级顺序时的新 Master 与旧 BE
 
@@ -676,7 +676,7 @@ FE-A 已升级并成为 Master，FE-B 仍是旧版 Follower。FE-A 提交新 tok
 
 **结果：** FE-B 既有 `acquireToken()`、`checkAuthToken()` 仍请求 FE-A，可继续使用原始 token。FE-B 不承担签名验证，也不被当作新列表同步成功的节点。
 
-若 FE-B 再次当选 Master，按约定属于升级失败，不保证 token 连续性。
+若 FE-B 再次当选 Master，BE 继续接收其 `auth_token`；旧 FE 不保证恢复新机制持久化的完整历史队列。
 
 ### Case 23：首次由旧 Master 切换到新 Master
 
@@ -690,13 +690,13 @@ FE-A 已升级并成为 Master，FE-B 仍是旧版 Follower。FE-A 提交新 tok
 
 心跳列表中 T2 对应 C、active=T2，但 `auth_token=B`。
 
-**结果：** 新 BE 拒绝快照并保留旧状态，不自行选择一个字段。Master 必须从同一个快照构造所有字段，避免这种实现错误。
+**结果：** BE 使用 B 更新 current/last，使用收到的列表更新 ID 映射，不读取 active ID 或检查两者的一致性。Master 负责从同一快照构造字段。
 
 ### Case 25：没有新字段与空列表不是一回事
 
 旧 Master 心跳只携带 B；另一条新协议心跳携带空 `tokens` 并指定 active=T2。
 
-**结果：** 前者是合法 legacy 输入，按旧逻辑处理；后者是无效快照，不能清空现有状态后返回成功。
+**结果：** 前者只更新 current/last，保留 ID 列表；后者显式清空 ID 列表，未携带 `auth_token` 时 current/last 保持不变。active ID 不参与 BE 更新。
 
 ### Case 26：新节点在等待期间加入
 
@@ -743,7 +743,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 | `Env` 的切主和 Image 路径 | 先恢复再服务，checkpoint 状态一致性 |
 | `MasterInfo` Image JSON | 作为可选 token 状态载体，不改变运行时 token 所有权 |
 | `HeartbeatService.thrift` | 保留旧字段编号；新增可选列表、active ID；不发送 token 日志位置 |
-| BE `heartbeat_server.cpp` | 新旧协议分支、epoch 检查、有效快照原子安装后返回 |
+| BE `heartbeat_server.cpp` | 集群信息和 epoch 检查，随后交给 token manager 更新收到的字段 |
 | BE `ClusterInfo` / `ExecEnv` | 线程安全存储、active getter、完整列表本地验证 |
 | BE 原始 token 读取点 | 必要时改用 getter，不改导入或事务协议 |
 
@@ -769,7 +769,7 @@ HDFS Delegation Token 的 master key 更新走 Edit Log，并执行 `logSync()`�
 - 先升级 BE、再升级 FE 的实际版本组合。
 - Group Commit、WAL、Routine Load、事务提交等旧格式请求保持可用。
 - BE HTTP 本地认证仍遵守现有配置，完整列表验证生效。
-- 多线程下读取到的 active 和列表始终来自同一快照。
+- current/last 与列表更新、读取均受同一把锁保护；未携带的字段保持原状。
 - 日志、错误信息、调试输出不泄露 token 值。
 
 可观测信息限于 active ID、Master epoch、token 数量、等待节点、超时启用次数和认证失败类别，不记录 token 值；FE、BE 的 token 管理都不额外保存 journalId。

@@ -19,64 +19,20 @@
 
 #include <gen_cpp/HeartbeatService_types.h>
 
-#include <unordered_set>
-#include <utility>
-
 namespace doris {
 
 Status InternalTokenManager::update(const TMasterInfo& master_info) {
     std::lock_guard lock(_mutex);
-    const bool has_tokens = master_info.__isset.tokens;
-    const bool has_active = master_info.__isset.active_signing_token_id;
-    if (!has_tokens && !has_active) {
-        if (master_info.__isset.auth_token) {
-            if (master_info.auth_token.empty()) {
-                return Status::InvalidArgument("Empty internal auth token");
-            }
-            if (_curr_auth_token != master_info.auth_token) {
-                _last_auth_token = _curr_auth_token;
-                _curr_auth_token = master_info.auth_token;
-            }
-            // A Master sending only auth_token replaces the previous list with current/last.
-            // Do not retain token IDs from an earlier Master's snapshot indefinitely.
-            _tokens.clear();
-        }
-        return Status::OK();
+    if (master_info.__isset.auth_token && _curr_auth_token != master_info.auth_token) {
+        _last_auth_token = _curr_auth_token;
+        _curr_auth_token = master_info.auth_token;
     }
-    if (!has_tokens || !has_active || !master_info.__isset.auth_token ||
-        master_info.tokens.empty()) {
-        return Status::InvalidArgument("Incomplete internal token snapshot");
-    }
-
-    std::unordered_map<std::string, std::string> tokens;
-    std::unordered_set<std::string> values;
-    int active_index = -1;
-    for (size_t i = 0; i < master_info.tokens.size(); ++i) {
-        const auto& entry = master_info.tokens[i];
-        if (!entry.__isset.token_id || !entry.__isset.token || entry.token_id.empty() ||
-            entry.token.empty() || !tokens.emplace(entry.token_id, entry.token).second ||
-            !values.insert(entry.token).second) {
-            return Status::InvalidArgument("Invalid internal token entry");
-        }
-        auto previous = _tokens.find(entry.token_id);
-        if (previous != _tokens.end() && previous->second != entry.token) {
-            return Status::InvalidArgument("Internal token ID was reused");
-        }
-        if (entry.token_id == master_info.active_signing_token_id) {
-            active_index = static_cast<int>(i);
+    if (master_info.__isset.tokens) {
+        _tokens.clear();
+        for (const auto& entry : master_info.tokens) {
+            _tokens[entry.token_id] = entry.token;
         }
     }
-    auto active = tokens.find(master_info.active_signing_token_id);
-    if (active_index < 0 || active_index < static_cast<int>(master_info.tokens.size()) - 2 ||
-        active == tokens.end() || active->second != master_info.auth_token) {
-        return Status::InvalidArgument("Invalid active internal token");
-    }
-    // Install snapshots in processing order. A delayed preparation
-    // heartbeat may restore the previous active token or an evicted token; a later
-    // heartbeat carrying the Master's current snapshot repairs that state.
-    _tokens = std::move(tokens);
-    _curr_auth_token = master_info.auth_token;
-    _last_auth_token.clear();
     return Status::OK();
 }
 

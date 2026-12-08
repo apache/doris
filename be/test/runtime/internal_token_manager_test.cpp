@@ -47,54 +47,47 @@ TMasterInfo snapshot(std::initializer_list<std::pair<std::string, std::string>> 
     return request;
 }
 
-TEST(InternalTokenManagerTest, LegacyHeartbeatAndSnapshotTransitions) {
+TEST(InternalTokenManagerTest, AuthTokenAndListUpdateIndependently) {
     InternalTokenManager manager;
     EXPECT_FALSE(manager.check_auth_token(""));
-    TMasterInfo legacy;
-    legacy.__set_auth_token("A");
-    ASSERT_TRUE(manager.update(legacy).ok());
-    legacy.__set_auth_token("B");
-    ASSERT_TRUE(manager.update(legacy).ok());
-    EXPECT_TRUE(manager.check_auth_token("A"));
+    TMasterInfo request;
+    request.__set_auth_token("A");
+    ASSERT_TRUE(manager.update(request).ok());
+    request.__set_auth_token("B");
+    ASSERT_TRUE(manager.update(request).ok());
+    ASSERT_TRUE(manager.update(request).ok());
     EXPECT_EQ("B", manager.get_auth_token());
-    legacy.__set_auth_token("C");
-    ASSERT_TRUE(manager.update(legacy).ok());
-    EXPECT_FALSE(manager.check_auth_token("A"));
-    EXPECT_TRUE(manager.check_auth_token("B"));
-    EXPECT_EQ("C", manager.get_auth_token());
+    EXPECT_TRUE(manager.check_auth_token("A"));
 
-    ASSERT_TRUE(manager.update(snapshot({{"T1", "B"}, {"T2", "C"}}, "T2")).ok());
-    EXPECT_EQ("C", manager.get_auth_token());
-    EXPECT_TRUE(manager.check_auth_token("B"));
-    // A Master sending only auth_token remains supported after a full snapshot.
-    ASSERT_TRUE(manager.update(legacy).ok());
-    EXPECT_EQ("C", manager.get_auth_token());
-    EXPECT_FALSE(manager.check_auth_token("B"));
-    EXPECT_FALSE(manager.get_token("T1").has_value());
-    EXPECT_FALSE(manager.get_token("T2").has_value());
-    legacy.__set_auth_token("D");
-    ASSERT_TRUE(manager.update(legacy).ok());
-    ASSERT_TRUE(manager.update(legacy).ok());
+    ASSERT_TRUE(manager.update(snapshot({{"T1", "C"}, {"T2", "D"}}, "T2")).ok());
     EXPECT_EQ("D", manager.get_auth_token());
-    EXPECT_TRUE(manager.check_auth_token("C"));
-    legacy.__set_auth_token("E");
-    ASSERT_TRUE(manager.update(legacy).ok());
-    EXPECT_FALSE(manager.check_auth_token("C"));
+    EXPECT_TRUE(manager.check_auth_token("B")); // Full lists do not clear last.
+    EXPECT_FALSE(manager.check_auth_token("A"));
+    request.__set_auth_token("E");
+    ASSERT_TRUE(manager.update(request).ok());
+    ASSERT_TRUE(manager.update(request).ok());
+    EXPECT_EQ("E", manager.get_auth_token());
     EXPECT_TRUE(manager.check_auth_token("D"));
+    EXPECT_EQ("C", manager.get_token("T1").value()); // No list field preserves the list.
 
-    // A later full snapshot replaces current/last without retaining the legacy tokens.
-    ASSERT_TRUE(manager.update(snapshot({{"T3", "F"}, {"T4", "G"}}, "T4")).ok());
-    EXPECT_EQ("G", manager.get_auth_token());
+    auto list_only = snapshot({{"T3", "F"}}, "T3");
+    list_only.__isset.auth_token = false;
+    list_only.__isset.active_signing_token_id = false;
+    ASSERT_TRUE(manager.update(list_only).ok());
+    EXPECT_EQ("E", manager.get_auth_token());
+    EXPECT_TRUE(manager.check_auth_token("D"));
     EXPECT_TRUE(manager.check_auth_token("F"));
-    EXPECT_FALSE(manager.check_auth_token("D"));
-    EXPECT_FALSE(manager.check_auth_token("E"));
+    EXPECT_FALSE(manager.get_token("T1").has_value());
+    EXPECT_FALSE(manager.check_auth_token("C"));
 
-    // Missing token metadata is a no-op; an explicitly empty auth_token is invalid.
     ASSERT_TRUE(manager.update(TMasterInfo {}).ok());
-    legacy.__set_auth_token("");
-    EXPECT_FALSE(manager.update(legacy).ok());
-    EXPECT_EQ("G", manager.get_auth_token());
     EXPECT_EQ("F", manager.get_token("T3").value());
+    list_only.__set_tokens({});
+    ASSERT_TRUE(manager.update(list_only).ok());
+    EXPECT_FALSE(manager.get_token("T3").has_value());
+    EXPECT_FALSE(manager.check_auth_token("F"));
+    EXPECT_EQ("E", manager.get_auth_token());
+    EXPECT_TRUE(manager.check_auth_token("D"));
 }
 
 TEST(InternalTokenManagerTest, DelayedSnapshotCanRegressAndNextHeartbeatRepairsState) {
@@ -123,23 +116,30 @@ TEST(InternalTokenManagerTest, DelayedSnapshotCanRegressAndNextHeartbeatRepairsS
     EXPECT_FALSE(manager.get_token("T0").has_value());
 }
 
-TEST(InternalTokenManagerTest, RejectsConflictsWithoutReplacingValidState) {
+TEST(InternalTokenManagerTest, UsesAuthTokenWithoutInterpretingActiveId) {
     InternalTokenManager manager;
-    auto good = snapshot({{"T1", "B"}, {"T2", "C"}}, "T2");
-    ASSERT_TRUE(manager.update(good).ok());
-    auto bad = good;
-    bad.__set_auth_token("B");
-    EXPECT_FALSE(manager.update(bad).ok());
-    bad = good;
-    bad.__isset.active_signing_token_id = false;
-    EXPECT_FALSE(manager.update(bad).ok());
-    bad = snapshot({{"T1", "changed"}, {"T2", "C"}}, "T2");
-    EXPECT_FALSE(manager.update(bad).ok());
-    bad = snapshot({{"T1", "B"}, {"T1", "C"}}, "T1");
-    EXPECT_FALSE(manager.update(bad).ok());
+    auto request = snapshot({{"T1", "A"}}, "T1");
+    request.__set_active_signing_token_id("unused");
+    request.__set_auth_token("B");
+    ASSERT_TRUE(manager.update(request).ok());
+    EXPECT_EQ("B", manager.get_auth_token());
+    EXPECT_EQ("A", manager.get_token("T1").value());
+
+    request = snapshot({{"T1", "C"}}, "T1");
+    request.__isset.active_signing_token_id = false;
+    ASSERT_TRUE(manager.update(request).ok());
     EXPECT_EQ("C", manager.get_auth_token());
+    EXPECT_EQ("C", manager.get_token("T1").value());
     EXPECT_TRUE(manager.check_auth_token("B"));
-    EXPECT_FALSE(manager.check_auth_token("changed"));
+    EXPECT_FALSE(manager.check_auth_token("A"));
+
+    TMasterInfo empty_auth;
+    empty_auth.__set_auth_token("");
+    ASSERT_TRUE(manager.update(empty_auth).ok());
+    EXPECT_TRUE(manager.get_auth_token().empty());
+    EXPECT_FALSE(manager.check_auth_token(""));
+    EXPECT_TRUE(manager.check_auth_token("C"));
+    EXPECT_EQ("C", manager.get_token("T1").value());
 }
 
 TEST(InternalTokenManagerTest, ConcurrentReadersAndHeartbeatUpdates) {

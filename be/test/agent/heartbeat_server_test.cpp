@@ -128,13 +128,13 @@ TEST(HeartbeatServerTest, RejectsStaleEpochAfterMasterSelection) {
     server.heartbeat(result, master);
     ASSERT_EQ(TStatusCode::OK, result.status.status_code);
 
-    // The outer heartbeat check must prevent an old snapshot from restoring the evicted T2.
+    // The outer heartbeat check must prevent an old snapshot from restoring the T2 ID and active token.
     stale.__set_http_port(8031);
     server.heartbeat(result, stale);
     EXPECT_EQ(TStatusCode::INVALID_ARGUMENT, result.status.status_code);
     EXPECT_EQ(8030, cluster.master_fe_http_port);
     EXPECT_EQ("token-a", cluster.get_auth_token());
-    EXPECT_FALSE(cluster.auth_token_manager.check_auth_token("token-b"));
+    EXPECT_TRUE(cluster.auth_token_manager.check_auth_token("token-b")); // Retained as last.
     EXPECT_FALSE(cluster.auth_token_manager.get_token("T2").has_value());
 
     // A different address still requires a strictly higher epoch.
@@ -160,7 +160,7 @@ TEST(HeartbeatServerTest, RejectsStaleEpochAfterMasterSelection) {
     EXPECT_EQ("master-c", cluster.master_fe_addr.hostname);
     EXPECT_EQ("token-c", cluster.get_auth_token());
     EXPECT_TRUE(cluster.auth_token_manager.check_auth_token("token-a"));
-    EXPECT_FALSE(cluster.auth_token_manager.get_token("T1").has_value());
+    EXPECT_EQ("token-a", cluster.auth_token_manager.get_token("T1").value());
 }
 
 TEST(HeartbeatServerTest, TokenSnapshotUsesExistingClusterTokenChecks) {
