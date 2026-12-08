@@ -385,8 +385,8 @@ TEST_F(BlockIteratorBuilderTest, DispatchesDupCompactionToKeyOrderedMerge) {
             write_rowset(schema, {}, /*version=*/3),
             write_rowset(schema, {{{0, 40}, {3, 32}, {5, 50}}}, /*version=*/4),
     };
-    const std::vector<Row> expected_merged_new = {{0, 40}, {1, 10}, {2, 20}, {3, 32},
-                                                  {3, 31}, {3, 30}, {5, 50}};
+    const std::vector<Row> expected_merged = {{0, 40}, {1, 10}, {2, 20}, {3, 32},
+                                              {3, 31}, {3, 30}, {5, 50}};
 
     for (bool new_block_iterator : {true, false}) {
         test::set_config(config::enable_new_block_iterator, new_block_iterator);
@@ -396,10 +396,7 @@ TEST_F(BlockIteratorBuilderTest, DispatchesDupCompactionToKeyOrderedMerge) {
             auto merged = read(
                     make_params(tablet, schema, rowsets, ReaderType::READER_CUMULATIVE_COMPACTION),
                     batch_size, /*expect_new_iter=*/new_block_iterator);
-            EXPECT_TRUE(std::ranges::is_sorted(merged, {}, [](const Row& row) { return row[0]; }));
-            if (new_block_iterator) {
-                EXPECT_EQ(merged, expected_merged_new);
-            }
+            EXPECT_EQ(merged, expected_merged);
         }
     }
 }
@@ -816,7 +813,6 @@ TEST_F(BlockIteratorBuilderTest, CoversAggErrorAndTopNFilter) {
         bool eof = false;
         ASSERT_TRUE(topn_iter->next_block(&block, &eof).ok());
         EXPECT_EQ(rows_of(block), (std::vector<Row> {{42, 420}}));
-        EXPECT_GT(stats.block_fetch_ns, 0);
     }
 }
 

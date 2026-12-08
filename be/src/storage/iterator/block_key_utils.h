@@ -19,9 +19,7 @@
 
 #include <glog/logging.h>
 
-#include <algorithm>
 #include <cstddef>
-#include <ranges>
 
 #include "core/block/block.h"
 #include "core/column/column.h"
@@ -42,7 +40,8 @@ inline void mark_same_keys_in_block(const Block& block, size_t num_key_columns,
     }
     // Compare from the last key column, which changes most often: once no row matches the row
     // before, earlier key columns need no comparison.
-    for (size_t col_idx : std::views::iota(size_t {0}, num_key_columns) | std::views::reverse) {
+    // Plain loops: <ranges> in a src header breaks the -fno-access-control UT build on libc++.
+    for (size_t col_idx = num_key_columns; col_idx-- > 0;) {
         block.get_by_position(col_idx).column->update_equal_flags(*same_key);
         if (!simd::contain_one(same_key->data() + 1, rows - 1)) {
             break;
@@ -54,12 +53,13 @@ inline void mark_same_keys_in_block(const Block& block, size_t num_key_columns,
 // `num_key_columns` key columns.
 inline bool row_matches_first_key(const MutableColumns& prev_columns, size_t prev_row,
                                   const Block& block, size_t num_key_columns) {
-    return std::ranges::all_of(std::views::iota(size_t {0}, num_key_columns) | std::views::reverse,
-                               [&](size_t col_idx) {
-                                   return prev_columns[col_idx]->compare_at(
-                                                  prev_row, 0,
-                                                  *block.get_by_position(col_idx).column, -1) == 0;
-                               });
+    for (size_t col_idx = num_key_columns; col_idx-- > 0;) {
+        if (prev_columns[col_idx]->compare_at(prev_row, 0, *block.get_by_position(col_idx).column,
+                                              -1) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace doris

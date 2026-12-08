@@ -363,7 +363,10 @@ protected:
         while (!eof) {
             Block block = params.read_schema->create_read_block();
             st = reader.next_block_with_aggregation(&block, &eof);
-            EXPECT_TRUE(st.ok()) << st;
+            if (!st.ok()) {
+                ADD_FAILURE() << st;
+                break;
+            }
             auto r = rows_of(block);
             out.insert(out.end(), r.begin(), r.end());
         }
@@ -398,26 +401,31 @@ TEST_F(BlockReaderUniqueKeyIterTest, KeepsWinningRowBySequenceAndSegmentOrderAnd
             write_rowset(schema, {{{3, 31, 1, 20}, {4, 41, 0, 1}}}, /*version=*/3),
     };
 
-    for (int batch_size : {1, 2, 3, 100}) {
-        SCOPED_TRACE("batch_size=" + std::to_string(batch_size));
-        auto [cumu_rows, cumu_merged] = read_all(
-                tablet, schema, rowsets, ReaderType::READER_CUMULATIVE_COMPACTION, batch_size);
-        EXPECT_EQ(cumu_merged, 4U);
-        EXPECT_EQ(cumu_rows, (std::vector<Row> {
-                                     {1, 10, 0, 5},
-                                     {2, 21, 0, kNull},
-                                     {3, 31, 1, 20},
-                                     {4, 41, 0, 1},
-                             }));
+    // The legacy path is still shipped and fuzzed: both paths must return the same rows.
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (int batch_size : {1, 2, 3, 100}) {
+            SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) +
+                         " batch_size=" + std::to_string(batch_size));
+            auto [cumu_rows, cumu_merged] = read_all(
+                    tablet, schema, rowsets, ReaderType::READER_CUMULATIVE_COMPACTION, batch_size);
+            EXPECT_EQ(cumu_merged, 4U);
+            EXPECT_EQ(cumu_rows, (std::vector<Row> {
+                                         {1, 10, 0, 5},
+                                         {2, 21, 0, kNull},
+                                         {3, 31, 1, 20},
+                                         {4, 41, 0, 1},
+                                 }));
 
-        auto [base_rows, base_merged] =
-                read_all(tablet, schema, rowsets, ReaderType::READER_BASE_COMPACTION, batch_size);
-        EXPECT_EQ(base_merged, 4U);
-        EXPECT_EQ(base_rows, (std::vector<Row> {
-                                     {1, 10, 0, 5},
-                                     {2, 21, 0, kNull},
-                                     {4, 41, 0, 1},
-                             }));
+            auto [base_rows, base_merged] = read_all(
+                    tablet, schema, rowsets, ReaderType::READER_BASE_COMPACTION, batch_size);
+            EXPECT_EQ(base_merged, 4U);
+            EXPECT_EQ(base_rows, (std::vector<Row> {
+                                         {1, 10, 0, 5},
+                                         {2, 21, 0, kNull},
+                                         {4, 41, 0, 1},
+                                 }));
+        }
     }
 }
 

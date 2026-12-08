@@ -41,7 +41,6 @@ namespace doris {
 class BlockIterator;
 class ColumnPredicate;
 class RuntimeProfile;
-class RuntimeState;
 
 class BlockReader final : public TabletReader {
 public:

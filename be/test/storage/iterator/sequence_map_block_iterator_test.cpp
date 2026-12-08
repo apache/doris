@@ -490,7 +490,11 @@ protected:
         bool eof = false;
         while (!eof) {
             Block block = params.read_schema->create_read_block();
-            EXPECT_TRUE(reader.next_block_with_aggregation(&block, &eof).ok());
+            st = reader.next_block_with_aggregation(&block, &eof);
+            if (!st.ok()) {
+                ADD_FAILURE() << st;
+                break;
+            }
             auto r = rows_of(block);
             out.insert(out.end(), r.begin(), r.end());
         }
@@ -507,8 +511,7 @@ DORIS_TEST_SUITE_CONFIG(BlockReaderSequenceMapIterTest) {
 }
 
 // Overlapping segments within a single rowset hold winning sequence values in different segments
-// (seg0 wins group 1, seg1 wins group 2); SequenceMapBlockIterator keeps both winning groups
-// instead of dropping seg0 whole-row inside the rowset reader.
+// (seg0 wins group 1, seg1 wins group 2). Both read paths must keep each group's winning value.
 TEST_F(BlockReaderSequenceMapIterTest, MergesSequenceGroupsAcrossOverlappingSegmentsAndRowsets) {
     auto schema = make_seq_map_schema();
     auto tablet = create_tablet(*schema);
@@ -522,17 +525,21 @@ TEST_F(BlockReaderSequenceMapIterTest, MergesSequenceGroupsAcrossOverlappingSegm
             write_rowset(schema, {{{2, 22, 212, 4, 222, 9}}}, /*version=*/3),
     };
 
-    for (ReaderType reader_type :
-         {ReaderType::READER_QUERY, ReaderType::READER_CUMULATIVE_COMPACTION}) {
-        for (int batch_size : {1, 2, 3, 100}) {
-            SCOPED_TRACE("reader_type=" + std::to_string(static_cast<int>(reader_type)) +
-                         " batch_size=" + std::to_string(batch_size));
-            auto [out, merged] = read_all(tablet, schema, rowsets, reader_type, batch_size);
-            EXPECT_EQ(merged, 3U);
-            EXPECT_EQ(out, (std::vector<Row> {
-                                   {1, 11, 100, 10, 201, 20},
-                                   {2, 22, 211, 5, 222, 9},
-                           }));
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (ReaderType reader_type :
+             {ReaderType::READER_QUERY, ReaderType::READER_CUMULATIVE_COMPACTION}) {
+            for (int batch_size : {1, 2, 3, 100}) {
+                SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) +
+                             " reader_type=" + std::to_string(static_cast<int>(reader_type)) +
+                             " batch_size=" + std::to_string(batch_size));
+                auto [out, merged] = read_all(tablet, schema, rowsets, reader_type, batch_size);
+                EXPECT_EQ(merged, 3U);
+                EXPECT_EQ(out, (std::vector<Row> {
+                                       {1, 11, 100, 10, 201, 20},
+                                       {2, 22, 211, 5, 222, 9},
+                               }));
+            }
         }
     }
 }

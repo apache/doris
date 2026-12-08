@@ -30,7 +30,6 @@
 
 // IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
 #include "cloud/config.h"
-#include "common/cast_set.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "common/config.h"
 #include "common/exception.h"
@@ -589,7 +588,6 @@ Status BlockReader::_init_legacy_next_block(const ReaderParams& read_params,
     // MIN_DELTA: collapse consecutive same-key changes to the minimum equivalent change set
     // (e.g. INSERT+DELETE -> SKIP, INSERT+UPDATE -> INSERT). Reduces downstream traffic.
     if (read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA) {
-        _min_delta_value_compare_unsupported = false;
         _next_block_func = &BlockReader::_min_delta_next_block;
         return Status::OK();
     }

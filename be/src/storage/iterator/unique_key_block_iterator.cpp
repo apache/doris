@@ -73,7 +73,7 @@ Status UniqueKeyBlockIterator::next_block(Block* block, bool* eof) {
         const size_t rows = block->rows();
         DCHECK_GT(rows, 0);
 
-        _mark_same_keys(*block);
+        RETURN_IF_CATCH_EXCEPTION(_mark_same_keys(*block));
         const size_t kept =
                 simd::count_zero_num(reinterpret_cast<const int8_t*>(_same_key.data()), rows);
         const size_t dropped = rows - kept;
@@ -89,7 +89,7 @@ Status UniqueKeyBlockIterator::next_block(Block* block, bool* eof) {
         }
 
         *_merged_rows += dropped;
-        _filter.resize(rows);
+        RETURN_IF_CATCH_EXCEPTION(_filter.resize(rows));
         uint8_t* __restrict dst = _filter.data();
         const uint8_t* __restrict src = _same_key.data();
         for (size_t i = 0; i < rows; ++i) {

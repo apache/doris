@@ -376,7 +376,7 @@ bool BlockIteratorBuilder::rowsets_not_mono_asc_disjoint(
         }
         const bool has_last_key = rs_split.rs_reader->rowset()->last_key(&pre_rs_last_key);
         pre_rs_key_bounds_truncated = cur_rs_key_bounds_truncated;
-        CHECK(has_last_key);
+        DORIS_CHECK(has_last_key);
     }
     return false;
 }

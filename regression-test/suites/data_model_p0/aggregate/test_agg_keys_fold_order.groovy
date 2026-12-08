@@ -21,14 +21,26 @@
 // group_concat lists the values in order, and a DOUBLE SUM of 1e16, -1e16 and 1 depends on the
 // order of the additions. Key 1 gets three rowsets, and a query must return the same row before
 // and after either compaction.
+//
+// The scan and the horizontal compaction read through BlockReader, which has two paths that
+// enable_new_block_iterator picks between: each case pins one, so both are covered whatever the
+// fuzzed default is.
 suite("test_agg_keys_fold_order", "nonConcurrent") {
-    if (isCloudMode()) {
-        return
-    }
     sql "SET enable_agg_state = true"
-    for (boolean vertical : [true, false]) {
-        def table = "test_agg_keys_fold_order_" + (vertical ? "vertical" : "horizontal")
-        setBeConfigTemporary([enable_vertical_compaction: vertical]) {
+    def cases = [
+            [tag: "vertical_new", table: "test_agg_keys_fold_order_vertical_new",
+             vertical: true, newBlockIterator: true],
+            [tag: "vertical_legacy", table: "test_agg_keys_fold_order_vertical_legacy",
+             vertical: true, newBlockIterator: false],
+            [tag: "horizontal_new", table: "test_agg_keys_fold_order_horizontal_new",
+             vertical: false, newBlockIterator: true],
+            [tag: "horizontal_legacy", table: "test_agg_keys_fold_order_horizontal_legacy",
+             vertical: false, newBlockIterator: false],
+    ]
+    for (def c : cases) {
+        def table = c.table
+        setBeConfigTemporary([enable_vertical_compaction: c.vertical,
+                              enable_new_block_iterator: c.newBlockIterator]) {
             sql "DROP TABLE IF EXISTS ${table}"
             sql """
                 CREATE TABLE ${table} (
@@ -55,16 +67,18 @@ suite("test_agg_keys_fold_order", "nonConcurrent") {
                 sql query
                 contains "PREAGGREGATION: OFF"
             }
-            def before = sql query
-            "qt_${vertical ? 'vertical' : 'horizontal'}"(query)
+            "qt_${c.tag}_before_compaction"(query)
 
             trigger_and_wait_compaction(table, "full")
-            def tablets = sql_return_maparray("SHOW TABLETS FROM ${table}")
-            def (code, out, err) = curl("GET", tablets[0].MetaUrl)
-            assertEquals(0, code)
-            assertEquals(1, parseJson(out.trim()).rs_metas.size(),
-                    "expected the full compaction to leave one rowset")
-            assertEquals(before, sql(query))
+            if (!isCloudMode()) {
+                // Check that the compaction ran, so the query below reads the folded rowset.
+                def tablets = sql_return_maparray("SHOW TABLETS FROM ${table}")
+                def (code, out, err) = curl("GET", tablets[0].MetaUrl)
+                assertEquals(0, code)
+                assertEquals(1, parseJson(out.trim()).rs_metas.size(),
+                        "expected the full compaction to leave one rowset")
+            }
+            "qt_${c.tag}_after_compaction"(query)
         }
     }
 }
