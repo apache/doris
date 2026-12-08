@@ -24,5 +24,5 @@ fi
 . /mnt/scripts/hive-common-lib.sh
 
 prepare_hive_aux_lib
-configure_hive_gcs_hmac
+configure_hive_gcs
 exec /opt/hive/bin/hive --service hiveserver2

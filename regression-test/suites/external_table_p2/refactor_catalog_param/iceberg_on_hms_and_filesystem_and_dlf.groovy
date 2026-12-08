@@ -571,9 +571,10 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
 
     /*--------HMS on GCS-----------*/
     if (enableGcs) {
-        // HMS DDL can perform several GCS requests before returning.
+        // Use a separate HMS client pool when earlier cases use a shorter timeout on the same URI.
         String gcs_hms_prop = hms_prop + """
                    'hive.metastore.client.socket.timeout' = '60s',
+                   'client-pool-cache-keys' = 'conf:hive.metastore.client.socket.timeout',
         """
         warehouse = """
                    'warehouse' = 'gs://${gcs_parent_path}/gcs/iceberg-hms-gcs-warehouse',
