@@ -626,8 +626,8 @@ class IcebergGcsFileIORoutingTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void retainsCatalogHmacWhenTheSelectedScopeHasNoSdkOptions(boolean reverse) throws Exception {
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void retainsCatalogHmacWhenTheSelectedScopeHasNoSdkOptions(boolean reverse, boolean refresh) throws Exception {
         byte[] content = "catalog-hmac-content".getBytes(StandardCharsets.UTF_8);
         AtomicInteger accepted = new AtomicInteger();
         AtomicInteger rejected = new AtomicInteger();
@@ -657,6 +657,10 @@ class IcebergGcsFileIORoutingTest {
         try {
             Map<String, String> raw = hmacProperties();
             raw.put("gs.endpoint", "http://127.0.0.1:" + server.getAddress().getPort());
+            if (refresh) {
+                raw.put("gcs.oauth2.refresh-credentials-endpoint", raw.get("gs.endpoint") + "/refresh");
+                raw.put("gcs.oauth2.refresh-credentials-enabled", "true");
+            }
             GCSProperties storage = (GCSProperties) StorageProperties.createPrimary(raw);
             Configuration conf = storage.getHadoopStorageConfig();
             conf.set("fs.s3a.endpoint.region", "us-east-1");
@@ -666,9 +670,9 @@ class IcebergGcsFileIORoutingTest {
             conf.set("fs.s3a.bucket.probe", "0");
             // HadoopFileIO does not consume scoped configs; the selected scope preserves the catalog identity.
             List<StorageCredential> credentials = new ArrayList<>(ImmutableList.of(
-                    StorageCredential.create("gs://routing-mixed-" + reverse + "/",
+                    StorageCredential.create("gs://routing-mixed-" + reverse + "-" + refresh + "/",
                             ImmutableMap.of("gcs.oauth2.token", "broad-token")),
-                    StorageCredential.create("gs://routing-mixed-" + reverse + "/private/",
+                    StorageCredential.create("gs://routing-mixed-" + reverse + "-" + refresh + "/private/",
                             ImmutableMap.of("fs.gs.auth.type", "UNAUTHENTICATED"))));
             if (reverse) {
                 Collections.reverse(credentials);
@@ -679,7 +683,7 @@ class IcebergGcsFileIORoutingTest {
                 original.setCredentials(credentials);
                 try (ResolvingFileIO restored = SerializationUtil.deserializeFromBytes(
                         SerializationUtil.serializeToBytes(original))) {
-                    String location = "gs://routing-mixed-" + reverse + "/private/object";
+                    String location = "gs://routing-mixed-" + reverse + "-" + refresh + "/private/object";
                     Assertions.assertEquals(HADOOP, restored.ioClass(location).getName());
                     try (SeekableInputStream input = restored.newInputFile(location, content.length).newStream()) {
                         Assertions.assertArrayEquals(content, ByteStreams.toByteArray(input));
@@ -691,6 +695,131 @@ class IcebergGcsFileIORoutingTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"gcs.decryption-key", "gcs.user-project", "gcs.service.host"})
+    void equivalentHadoopAdcPreservesSdkStorageOptionsAfterSerialization(String key) throws Exception {
+        Map<String, String> raw = hmacProperties();
+        raw.remove("gs.access_key");
+        raw.remove("gs.secret_key");
+        raw.put("gs.credential_provider_type", "DEFAULT");
+        String value = key.equals("gcs.decryption-key") ? KEY
+                : key.equals("gcs.service.host") ? "https://storage.googleapis.com" : "fixture-billing";
+        raw.put(key, value);
+        GCSProperties storage = (GCSProperties) StorageProperties.createPrimary(raw);
+        Configuration conf = storage.getHadoopStorageConfig();
+        Assertions.assertEquals("APPLICATION_DEFAULT", conf.get("fs.gs.auth.type"));
+        try (NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO()) {
+            original.setConf(conf);
+            original.initialize(options(raw, storage));
+            Assertions.assertEquals(GCS, original.ioClass(LOCATION).getName());
+            try (ResolvingFileIO restored = SerializationUtil.deserializeFromBytes(
+                    SerializationUtil.serializeToBytes(original))) {
+                Assertions.assertEquals(GCS, restored.ioClass(LOCATION).getName());
+                Assertions.assertEquals(value, restored.properties().get(key));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.gs.auth.impersonation.service.account",
+            "fs.gs.auth.impersonation.service.account.for.user.fixture",
+            "fs.gs.auth.impersonation.service.account.for.group.fixture",
+            "google.cloud.auth.impersonation.service.account",
+            "google.cloud.auth.impersonation.service.account.for.user.fixture",
+            "google.cloud.auth.impersonation.service.account.for.group.fixture"})
+    void hadoopAdcImpersonationCannotBeReplacedByOperatorAdc(String property) {
+        Configuration conf = operatorAdcConfiguration();
+        conf.set(property, "target@fixture.iam.gserviceaccount.com");
+        try (NativeGcsResolvingFileIO io = new NativeGcsResolvingFileIO()) {
+            io.setConf(conf);
+            io.initialize(ImmutableMap.of("gcs.decryption-key", KEY));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> io.ioClass(LOCATION));
+        }
+    }
+
+    @Test
+    void replacingTheHadoopConfigurationRechecksAdcEquivalence() {
+        try (NativeGcsResolvingFileIO io = new NativeGcsResolvingFileIO()) {
+            io.setConf(operatorAdcConfiguration());
+            io.initialize(ImmutableMap.of("gcs.decryption-key", KEY));
+            Assertions.assertEquals(GCS, io.ioClass(LOCATION).getName());
+            Configuration custom = operatorAdcConfiguration();
+            custom.set("fs.gs.impl", "example.CustomFileSystem");
+            io.setConf(custom);
+            Assertions.assertThrows(IllegalArgumentException.class, () -> io.ioClass(LOCATION));
+            Configuration impersonated = operatorAdcConfiguration();
+            impersonated.set("google.cloud.auth.impersonation.service.account.for.user.fixture", "target");
+            io.setConf(impersonated);
+            Assertions.assertThrows(IllegalArgumentException.class, () -> io.ioClass(LOCATION));
+            io.setConf(operatorAdcConfiguration());
+            Assertions.assertEquals(GCS, io.ioClass(LOCATION).getName());
+        }
+    }
+
+    @Test
+    void explicitlyClearedImpersonationKeepsOperatorAdc() {
+        Configuration conf = operatorAdcConfiguration();
+        conf.set("google.cloud.auth.impersonation.service.account", "target");
+        conf.set("fs.gs.auth.impersonation.service.account", "");
+        try (NativeGcsResolvingFileIO io = new NativeGcsResolvingFileIO()) {
+            io.setConf(conf);
+            io.initialize(ImmutableMap.of("gcs.decryption-key", KEY));
+            Assertions.assertEquals(GCS, io.ioClass(LOCATION).getName());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.gs.token.server.url", "google.cloud.token.server.url"})
+    void hadoopTokenServerOverridesCannotBeReplacedBySdkAdc(String property) {
+        for (String value : ImmutableList.of("", "https://auth.example.com/token")) {
+            Configuration conf = operatorAdcConfiguration();
+            conf.set(property, value);
+            try (NativeGcsResolvingFileIO io = new NativeGcsResolvingFileIO()) {
+                io.setConf(conf);
+                io.initialize(ImmutableMap.of("gcs.decryption-key", KEY));
+                Assertions.assertThrows(IllegalArgumentException.class, () -> io.ioClass(LOCATION));
+            }
+        }
+    }
+
+    @Test
+    void hadoopDelegationTokensCannotBeReplacedBySdkAdc() {
+        Configuration conf = operatorAdcConfiguration();
+        conf.set("fs.gs.delegation.token.binding", "example.TokenBinding");
+        try (NativeGcsResolvingFileIO io = new NativeGcsResolvingFileIO()) {
+            io.setConf(conf);
+            io.initialize(ImmutableMap.of("gcs.decryption-key", KEY));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> io.ioClass(LOCATION));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void refreshControlsDoNotReplaceHmacOutsideTheOAuthScope(boolean refreshEnabled) throws Exception {
+        try (NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO()) {
+            Configuration conf = new Configuration(false);
+            conf.set("fs.gs.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
+            original.setConf(conf);
+            original.initialize(ImmutableMap.of("gs.access_key", "fixture-key",
+                    "gcs.oauth2.refresh-credentials-endpoint", "https://catalog.example.com/refresh",
+                    "gcs.oauth2.refresh-credentials-enabled", Boolean.toString(refreshEnabled)));
+            original.setCredentials(ImmutableList.of(StorageCredential.create("gs://fixture-bucket/private/",
+                    ImmutableMap.of("gcs.oauth2.token", "fixture-token"))));
+            try (ResolvingFileIO io = SerializationUtil.deserializeFromBytes(
+                    SerializationUtil.serializeToBytes(original))) {
+                Assertions.assertEquals(GCS, io.ioClass("gs://fixture-bucket/private/object").getName());
+                Assertions.assertEquals(HADOOP, io.ioClass("gs://fixture-bucket/public/object").getName());
+            }
+        }
+    }
+
+    private static Configuration operatorAdcConfiguration() {
+        Configuration conf = new Configuration(false);
+        conf.set("fs.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem");
+        conf.set("fs.gs.auth.type", "APPLICATION_DEFAULT");
+        return conf;
     }
 
     @Test

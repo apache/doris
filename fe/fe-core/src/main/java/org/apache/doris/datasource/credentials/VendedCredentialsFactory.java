@@ -37,13 +37,10 @@ public class VendedCredentialsFactory {
 
         AbstractVendedCredentialsProvider provider = getProviderType(metastoreProperties);
         if (provider != null) {
-            try {
-                Map<Type, StorageProperties> result = provider.getStoragePropertiesMapWithVendedCredentials(
-                        metastoreProperties, tableObject);
-                return result != null ? result : baseStoragePropertiesMap;
-            } catch (Exception e) {
-                return baseStoragePropertiesMap;
-            }
+            // Providers handle optional extraction failures; explicit invalid credentials must reach the caller.
+            Map<Type, StorageProperties> result = provider.getStoragePropertiesMapWithVendedCredentials(
+                    metastoreProperties, tableObject);
+            return result != null ? result : baseStoragePropertiesMap;
         }
 
         // Fallback to basic properties

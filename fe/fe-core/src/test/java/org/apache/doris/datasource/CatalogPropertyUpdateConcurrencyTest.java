@@ -21,10 +21,13 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.OperationType;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.util.concurrent.Striped;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -45,12 +48,85 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
-import java.util.function.Supplier;
 
 class CatalogPropertyUpdateConcurrencyTest {
+    @ParameterizedTest(name = "replay={0}")
+    @CsvSource({"false", "true"})
+    void hudiLifecycleWaitDoesNotPinTheCatalogManager(boolean replay) throws Exception {
+        CatalogMgr mgr = new CatalogMgr();
+        Env env = mockEnv(mgr);
+        HmsRuntimeCatalog catalog = new HmsRuntimeCatalog(73014L, "hudi_updating");
+        LatchingCatalog unrelated = new LatchingCatalog(73015L, "hudi_unrelated");
+        register(mgr, catalog);
+        register(mgr, unrelated);
+        CountDownLatch stripeHeld = new CountDownLatch(1);
+        CountDownLatch allowHudiCapture = new CountDownLatch(1);
+        AtomicBoolean capture = new AtomicBoolean();
+        AtomicReference<Thread> hudiThread = new AtomicReference<>();
+        AtomicReference<Thread> updateThread = new AtomicReference<>();
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        try {
+            Future<HMSExternalCatalog.HudiScanRuntimeContext> hudi = executor.submit(() -> inEnv(env, () -> {
+                hudiThread.set(Thread.currentThread());
+                return env.getExtMetaCacheMgr().withCatalogLifecycleLock(catalog.getId(), () -> {
+                    stripeHeld.countDown();
+                    await(allowHudiCapture);
+                    return capture.get() ? catalog.getHudiScanRuntimeContext() : null;
+                });
+            }));
+            Assertions.assertTrue(stripeHeld.await(10L, TimeUnit.SECONDS));
+            Future<?> update = executor.submit(() -> inEnv(env, () -> {
+                updateThread.set(Thread.currentThread());
+                Map<String, String> props = Collections.singletonMap("comment", "updated");
+                if (replay) {
+                    CatalogLog log = new CatalogLog();
+                    log.setCatalogId(catalog.getId());
+                    log.setNewProps(props);
+                    mgr.replayAlterCatalogProps(log, catalog.getProperties(), true);
+                } else {
+                    mgr.alterCatalogProps(catalog.getName(), props);
+                }
+                return null;
+            }));
+            Awaitility.await().atMost(10L, TimeUnit.SECONDS).until(() -> {
+                Thread thread = updateThread.get();
+                ThreadInfo info = thread == null ? null
+                        : ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId());
+                return info != null && info.getLockOwnerId() == hudiThread.get().getId();
+            });
+            Future<?> otherMutation = executor.submit(() -> inEnv(env, () -> {
+                CatalogLog comment = new CatalogLog();
+                comment.setCatalogId(unrelated.getId());
+                comment.setComment("available during lifecycle contention");
+                mgr.replayAlterCatalogComment(comment);
+                return null;
+            }));
+            Assertions.assertDoesNotThrow(() -> otherMutation.get(3L, TimeUnit.SECONDS));
+            capture.set(true);
+            allowHudiCapture.countDown();
+            HMSExternalCatalog.HudiScanRuntimeContext runtime = hudi.get(5L, TimeUnit.SECONDS);
+            Assertions.assertNotNull(runtime);
+            Assertions.assertSame(catalog.authenticator, runtime.getAuthenticator());
+            update.get(5L, TimeUnit.SECONDS);
+            Assertions.assertEquals("updated", catalog.getProperties().get("comment"));
+            Assertions.assertTrue(catalog.getRuntimeGeneration() > runtime.getGeneration());
+        } finally {
+            // A failing baseline releases the stripe without entering the permanent monitor/stripe cycle.
+            if (allowHudiCapture.getCount() != 0) {
+                capture.set(false);
+                allowHudiCapture.countDown();
+            }
+            executor.shutdownNow();
+            Assertions.assertTrue(executor.awaitTermination(10L, TimeUnit.SECONDS));
+        }
+    }
+
     @ParameterizedTest(name = "replay={0}")
     @CsvSource({"false", "true"})
     void slowInitializationDoesNotHoldManagerLockDuringPropertyUpdate(boolean replay) throws Exception {
@@ -130,6 +206,10 @@ class CatalogPropertyUpdateConcurrencyTest {
             Mockito.doAnswer(invocation -> {
                 Assertions.assertTrue(lock.isWriteLockedByCurrentThread(), "Catalog journal order must be serialized");
                 Assertions.assertFalse(Thread.holdsLock(catalog), "Journal IO must not pin catalog initialization");
+                Striped<Lock> lifecycleLocks = Deencapsulation.getField(
+                        env.getExtMetaCacheMgr(), "catalogLifecycleLocks");
+                Assertions.assertFalse(((ReentrantLock) lifecycleLocks.get(catalog.getId())).isHeldByCurrentThread(),
+                        "Journal IO must not retain the Hudi lifecycle fence");
                 CatalogLog log = invocation.getArgument(1);
                 Assertions.assertEquals("updated", log.getNewProps().get("comment"));
                 Assertions.assertEquals("updated", catalog.getProperties().get("comment"));
@@ -281,8 +361,16 @@ class CatalogPropertyUpdateConcurrencyTest {
     private static Env mockEnv(CatalogMgr mgr) {
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(env.getCatalogMgr()).thenReturn(mgr);
-        Mockito.when(env.getExtMetaCacheMgr().withCatalogLifecycleLock(Mockito.anyLong(), Mockito.any()))
-                .thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(1)).get());
+        ExternalMetaCacheMgr cacheMgr = Mockito.mock(ExternalMetaCacheMgr.class, invocation -> {
+            String name = invocation.getMethod().getName();
+            if (name.equals("withCatalogLifecycleLock") || name.equals("getCatalogLifecycleLock")) {
+                return invocation.callRealMethod();
+            }
+            return Mockito.RETURNS_DEEP_STUBS.answer(invocation);
+        });
+        Striped<Lock> lifecycleLocks = Striped.lock(64);
+        Deencapsulation.setField(cacheMgr, "catalogLifecycleLocks", lifecycleLocks);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(cacheMgr);
         return env;
     }
 
@@ -306,6 +394,30 @@ class CatalogPropertyUpdateConcurrencyTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);
+        }
+    }
+
+    private static final class HmsRuntimeCatalog extends HMSExternalCatalog {
+        private final ExecutionAuthenticator authenticator = new ExecutionAuthenticator() { };
+
+        private HmsRuntimeCatalog(long id, String name) {
+            super(id, name, null, new HashMap<>(ImmutableMap.of("type", "hms", "test_connection", "false",
+                    "hive.metastore.uris", "thrift://metastore.example.com:9083")), "");
+            initialized = true;
+            executionAuthenticator = authenticator;
+        }
+
+        @Override
+        protected void initLocalObjectsImpl() {
+        }
+
+        @Override
+        public void validatePropertiesBeforeUpdateUnlocked(Map<String, String> current, Map<String, String> updated) {
+        }
+
+        @Override
+        public boolean validatePropertiesBeforeUpdate(Map<String, String> current, Map<String, String> updated) {
+            return true;
         }
     }
 

@@ -136,7 +136,8 @@ public class IcebergGlueMetaStorePropertiesTest {
                     resolve.setAccessible(true);
                     FileIO delegate = (FileIO) resolve.invoke(resolver, "gs://fixture-bucket/metadata.json");
                     if ("sdk-token".equals(mode)) {
-                        Assertions.assertEquals(ResolvingFileIO.class, resolver.getClass());
+                        Assertions.assertEquals("org.apache.iceberg.io.NativeGcsResolvingFileIO",
+                                resolver.getClass().getName());
                         Assertions.assertEquals("org.apache.iceberg.gcp.gcs.GCSFileIO", delegate.getClass().getName());
                         Assertions.assertEquals("fixture-sdk-token", delegate.properties().get("gcs.oauth2.token"));
                     } else {

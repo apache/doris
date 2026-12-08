@@ -21,13 +21,14 @@ import java.util.concurrent.TimeUnit
 suite("test_catalog_property_update_concurrency", "p0,external") {
     sql "DROP CATALOG IF EXISTS test_property_update_concurrency"
     sql "DROP CATALOG IF EXISTS test_property_update_unrelated"
+    // This branch measures partition-values entries by weight; file-listing entries have no weight estimator.
     sql """
         CREATE CATALOG test_property_update_concurrency PROPERTIES (
             "type" = "hms",
             "hive.metastore.uris" = "thrift://127.0.0.1:9083",
             "test_connection" = "false",
             "meta.cache.max-weight" = "128MB",
-            "meta.cache.hive.file.max-weight" = "64MB"
+            "meta.cache.hive.partition_values.max-weight" = "64MB"
         )
     """
     sql """
@@ -51,7 +52,7 @@ suite("test_catalog_property_update_concurrency", "p0,external") {
         ready.countDown()
         start.await()
         sql """ALTER CATALOG test_property_update_concurrency
-            SET PROPERTIES ("meta.cache.hive.file.max-weight" = "48MB")"""
+            SET PROPERTIES ("meta.cache.hive.partition_values.max-weight" = "48MB")"""
     }
     try {
         assertTrue(ready.await(30, TimeUnit.SECONDS), "Both ALTER statements must reach the dispatch barrier")
@@ -68,14 +69,14 @@ suite("test_catalog_property_update_concurrency", "p0,external") {
 
     test {
         sql """ALTER CATALOG test_property_update_concurrency
-            SET PROPERTIES ("meta.cache.hive.file.max-weight" = "256MB")"""
-        exception "meta.cache.hive.file.max-weight can not exceed meta.cache.max-weight"
+            SET PROPERTIES ("meta.cache.hive.partition_values.max-weight" = "256MB")"""
+        exception "entry max weight can not exceed its parent max weight"
     }
     qt_after_rejected_update "SHOW CREATE CATALOG test_property_update_concurrency"
 
     sql """ALTER CATALOG test_property_update_unrelated MODIFY COMMENT 'still available'"""
     qt_unrelated_catalog "SHOW CREATE CATALOG test_property_update_unrelated"
     sql """ALTER CATALOG test_property_update_concurrency
-        SET PROPERTIES ("meta.cache.hive.file.max-weight" = "32MB")"""
+        SET PROPERTIES ("meta.cache.hive.partition_values.max-weight" = "32MB")"""
     qt_after_valid_retry "SHOW CREATE CATALOG test_property_update_concurrency"
 }
