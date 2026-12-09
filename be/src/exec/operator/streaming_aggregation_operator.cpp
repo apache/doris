@@ -147,7 +147,7 @@ bool PackedGroupKeyCache::find_all(const KeyColumns& columns, size_t rows,
         const auto* left = columns.left->get_chars().data();
         const auto* right = columns.right->get_chars().data();
         for (size_t i = 0; i < rows; ++i) {
-            const auto& page = _pages[left[i]];
+            const auto* page = _pages[left[i]].get();
             auto* place = page ? (*page)[right[i]] : nullptr;
             if (!place) {
                 return false;
@@ -178,11 +178,12 @@ void PackedGroupKeyCache::remember(const KeyColumns& columns, size_t rows,
         const auto* right = columns.right->get_chars().data();
         for (size_t i = 0; i < rows; ++i) {
             auto& page = _pages[left[i]];
-            if (!page) {
-                page = std::make_unique<Page>();
+            if (page == nullptr) {
+                page = make_unique_buffer<Page>(1);
+                page->fill(nullptr);
                 ++_page_count;
             }
-            (*page)[right[i]] = places[i];
+            page[0][right[i]] = places[i];
         }
         return;
     }
@@ -298,9 +299,8 @@ Status StreamingAggLocalState::open(RuntimeState* state) {
     limit = p._sort_limit;
     do_sort_limit = p._do_sort_limit;
     // The inline COUNT path stores counts rather than addressable aggregate states.
-    if (!_use_simple_count && p._is_first_phase && !p._needs_finalize && p.limit() < 0 &&
-        limit < 0 && !do_sort_limit && _probe_expr_ctxs.size() == 2 &&
-        std::ranges::all_of(_probe_expr_ctxs, [](const auto& expr) {
+    if (!_use_simple_count && p._is_first_phase && p.limit() < 0 && !do_sort_limit &&
+        _probe_expr_ctxs.size() == 2 && std::ranges::all_of(_probe_expr_ctxs, [](const auto& expr) {
             return is_string_type(remove_nullable(expr->root()->data_type())->get_primitive_type());
         })) {
         _packed_group_keys = std::make_unique<PackedGroupKeyCache>();

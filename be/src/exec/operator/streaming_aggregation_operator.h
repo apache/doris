@@ -26,6 +26,7 @@
 
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/primitive_type.h"
 #include "exec/common/agg_utils.h"
 #include "exec/operator/operator.h"
@@ -49,7 +50,7 @@ public:
 
 private:
     using Page = std::array<AggregateDataPtr, 256>;
-    std::array<std::unique_ptr<Page>, 256> _pages {};
+    std::array<DorisUniqueBufferPtr<Page>, 256> _pages {};
     size_t _page_count = 0;
     std::optional<uint8_t> _nullability;
     using ShortKeyMap = AggData<unsigned __int128>;
