@@ -284,7 +284,7 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(sink.getStatsMinMaxPaths().contains(field));
         var writer = txn(base, QUERY);
         String relative = ("name".equals(mapping) ? "01/" : "p=__HIVE_DEFAULT_PARTITION__/") + name(QUERY, 1);
-        var data = data(relative, List.of(""));
+        var data = data(relative, List.of("")).setPartitionNullMask(List.of(true));
         data.setColumnStats(new TDeltaLakeColumnStats().setNullCounts(Map.of(field, 1L)));
         writer.addCommitData(serialize(data));
         writer.commit();
