@@ -16,6 +16,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+sql_client="${DORIS_ROOT:-/opt/apache-doris}/doris-sql"
+[[ -x "$sql_client" ]] || sql_client=mysql
+
 DORIS_ROOT=${DORIS_ROOT:-"/opt/apache-doris"}
 # if config secret for basic auth about operate node of doris, the path must be `/etc/doris/basic_auth`. This is set by operator and the key of password must be `password`.
 AUTH_PATH="/etc/basic_auth"
@@ -178,11 +181,11 @@ function show_frontends_with_no_tls()
 {
     local addr=$1
     # fist start use root and no password check. avoid use pre setted username and password.
-    frontends=`timeout 15 mysql --connect-timeout 2 -h $addr -P $QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
+    frontends=`timeout 15 "$sql_client" --connect-timeout 2 -h $addr -P $QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
     log_stderr "[info] use root no password show frontends result '$frontends'"
     if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configured show frontends."
-        frontends=`timeout 15 mysql --connect-timeout 2 -h $addr -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --batch -e 'show frontends;' 2>&1`
+        frontends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 "$sql_client" --connect-timeout 2 -h $addr -P $QUERY_PORT -u"$DB_ADMIN_USER" --batch -e 'show frontends;' 2>&1`
     fi
    echo "$frontends"
 
@@ -193,32 +196,32 @@ show_frontends_with_tls()
 {
     local addr=$1
     #first start use root and not password check. avoid use pre setted username and password.
-    frontends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
+    frontends=`timeout 15 "$sql_client" --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH" --connect-timeout 2 -h $addr -P $QUERY_PORT -uroot --batch -e 'show frontends;' 2>&1`
     log_stderr "[info] use root no password show frontends result '$frontends'"
     if echo $frontends | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configured show frontends."
-        frontends=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $addr -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --batch -e 'show frontends;' 2>&1`
+        frontends=`MYSQL_PWD="$DB_ADMIN_PASSWD" timeout 15 "$sql_client" --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH" --connect-timeout 2 -h $addr -P $QUERY_PORT -u"$DB_ADMIN_USER" --batch -e 'show frontends;' 2>&1`
     fi
    echo "$frontends"
 }
 
 add_self_follower_with_tls()
 {
-  add_result=`mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -uroot --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";" 2>&1`
+  add_result=`"$sql_client" --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH" --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -uroot --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";" 2>&1`
     log_stderr "[info] use root no password to add follower result '$add_result'"
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configured to add self as follower."
-        mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";"
+        MYSQL_PWD="$DB_ADMIN_PASSWD" "$sql_client" --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH" --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";"
     fi
 }
 
 add_self_follower_with_no_tls()
 {
-    add_result=`mysql --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -uroot --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";" 2>&1`
+    add_result=`"$sql_client" --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -uroot --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";" 2>&1`
     log_stderr "[info] use root no password to add follower result '$add_result'"
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configured to add self as follower."
-        mysql --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";"
+        MYSQL_PWD="$DB_ADMIN_PASSWD" "$sql_client" --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e "ALTER SYSTEM ADD FOLLOWER \"$MYSELF:$EDIT_LOG_PORT\";"
     fi
 }
 
@@ -234,21 +237,21 @@ add_self_follower()
 
 add_self_observer_with_tls()
 {
-    add_result=`mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -uroot --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";" 2>&1`
+    add_result=`"$sql_client" --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH" --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -uroot --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";" 2>&1`
     log_stderr "[info] use root no password to add self as observer result '$add_result'."
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configed to add self as observer."
-        mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";"
+        MYSQL_PWD="$DB_ADMIN_PASSWD" "$sql_client" --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH" --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";"
     fi
 }
 
 add_self_observer_with_no_tls()
 {
-    add_result=`mysql --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -uroot --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";" 2>&1`
+    add_result=`"$sql_client" --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -uroot --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";" 2>&1`
     log_stderr "[info] use root no password to add self as observer result '$add_result'."
     if echo $add_result | grep -w "1045" | grep -q -w "28000" &>/dev/null ; then
         log_stderr "[info] use username and password that configed to add self as observer."
-        mysql --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u$DB_ADMIN_USER -p$DB_ADMIN_PASSWD --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";"
+        MYSQL_PWD="$DB_ADMIN_PASSWD" "$sql_client" --connect-timeout 2 -h $FE_MASTER -P $QUERY_PORT -u"$DB_ADMIN_USER" --skip-column-names --batch -e "ALTER SYSTEM ADD OBSERVER \"$MYSELF:$EDIT_LOG_PORT\";"
     fi
 }
 
@@ -480,7 +483,7 @@ create_account_with_tls()
         return 0
     fi
 
-    users=`timeout 15 mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
+    users=`timeout 15 "$sql_client" --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH" --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
     if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "tls the 'root' account have set paasword! not need auto create management account."
         return 0
@@ -491,11 +494,39 @@ create_account_with_tls()
        return 0
     fi
 
-    `mysql --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca=$TLS_CA_CERTIFICATE_PATH --ssl-cert=$TLS_CERTIFICATE_PATH --ssl-key=$TLS_PRIVATE_KEY_PATH --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e "CREATE USER '$DB_ADMIN_USER' IDENTIFIED BY '$DB_ADMIN_PASSWD';GRANT NODE_PRIV ON *.*.* TO $DB_ADMIN_USER;" 2>&1`
+    create_and_grant_admin --ssl-mode=VERIFY_CA --tls-version="TLSv1.2" --ssl-ca="$TLS_CA_CERTIFICATE_PATH" --ssl-cert="$TLS_CERTIFICATE_PATH" --ssl-key="$TLS_PRIVATE_KEY_PATH" --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch || return 1
     log_stderr "tls created new account and grant NODE_PRIV!"
 }
 
 #fist start create account and grant 'NODE_PRIV'
+# Doris strips the outer quotes of IDENTIFIED BY without unescaping its contents.
+# Pick a delimiter that preserves the bytes used on the subsequent login.
+account_literal()
+{
+    local value=$1 tail
+    tail=${value##*[^\\]}
+    if (( ${#tail} % 2 == 0 )); then
+        if [[ $value != *"'"* ]]; then
+            printf "'%s'" "$value"
+            return
+        elif [[ $value != *'"'* ]]; then
+            printf '"%s"' "$value"
+            return
+        fi
+    fi
+    log_stderr "Cannot quote the configured account credentials for CREATE USER"
+    return 1
+}
+
+create_and_grant_admin()
+{
+    local account password
+    account=$(account_literal "$DB_ADMIN_USER") || return 1
+    password=$(account_literal "$DB_ADMIN_PASSWD") || return 1
+    "$sql_client" "$@" <<< "CREATE USER $account IDENTIFIED BY $password;" || return 1
+    "$sql_client" "$@" -e "GRANT NODE_PRIV ON *.*.* TO $account;"
+}
+
 create_account_with_no_tls()
 {
     if [[ "x$FE_MASTER" == "x" ]]; then
@@ -507,7 +538,7 @@ create_account_with_no_tls()
         return 0
     fi
 
-    users=`timeout 15 mysql --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
+    users=`timeout 15 "$sql_client" --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e 'SHOW ALL GRANTS;' 2>&1`
     if echo $users | grep -w "1045" | grep -q -w "28000" &>/dev/null; then
         log_stderr "the 'root' account have set paasword! not need auto create management account."
         return 0
@@ -518,7 +549,7 @@ create_account_with_no_tls()
        return 0
     fi
 
-    `mysql --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch -e "CREATE USER '$DB_ADMIN_USER' IDENTIFIED BY '$DB_ADMIN_PASSWD';GRANT NODE_PRIV ON *.*.* TO $DB_ADMIN_USER;" 2>&1`
+    create_and_grant_admin --connect-timeout 2 -h $FE_MASTER -P$QUERY_PORT -uroot --skip-column-names --batch || return 1
     log_stderr "created new account and grant NODE_PRIV!"
 }
 

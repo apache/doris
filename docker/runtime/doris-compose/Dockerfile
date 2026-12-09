@@ -22,6 +22,16 @@ ARG OUTPUT_PATH=./output
 ARG ARTIFACT_SOURCE=context
 ARG JACOCO_VERSION=0.8.16
 
+ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
+
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS sql-builder
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src/doris-sql
+COPY docker/runtime/base-image/doris-sql/ ./
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -mod=readonly -trimpath -o /out/doris-sql .
+
 FROM ${JDK_IMAGE} AS coverage-tools
 ARG JACOCO_VERSION
 ARG JACOCO_SHA512=0f5f900302fb97c097e38cc1845af3c073776f0dd32dc8ead93608cc371124c6fb4e5de4d93a83537094362b7f82bc5563dd0d22e49451f62f979166054b5ff3
@@ -71,5 +81,6 @@ RUN bash /tmp/install-runtime.sh mysql-client-core python-is-python3 lsof \
 COPY --from=coverage-tools /jacoco/lib /jacoco/lib
 
 FROM runtime-base AS runtime
+COPY --from=sql-builder /out/doris-sql /opt/apache-doris/doris-sql
 COPY --from=artifacts /payload/ /opt/apache-doris/
 COPY --from=coverage-tools /jacoco/doc/license.html /jacoco/LICENSE.html

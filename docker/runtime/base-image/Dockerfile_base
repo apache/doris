@@ -55,6 +55,11 @@ RUN curl --fail --show-error --silent --location --proto '=https' --tlsv1.2 \
         go build -trimpath -o /out/dorisctl ./cmd/dorisctl && \
     go version -m /out/doris-debug /out/dorisctl > /out/debug-tools.buildinfo
 
+WORKDIR /src/doris-sql
+COPY doris-sql/ ./
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -mod=readonly -trimpath -o /out/doris-sql .
+
 FROM ${UBUNTU_IMAGE} AS os-ubuntu
 # Bootstrap HTTPS from the pinned JDK image before using APT. The installed
 # ca-certificates package subsequently maintains this bundle.
@@ -72,7 +77,7 @@ ENV JAVA_HOME=/usr/lib/jvm/java
 ENV PATH=${JAVA_HOME}/bin:${PATH}
 
 COPY --from=jdk /opt/java/openjdk /usr/lib/jvm/java
-COPY --from=debug-builder /out/doris-debug /out/dorisctl /opt/apache-doris/
+COPY --from=debug-builder /out/doris-debug /out/dorisctl /out/doris-sql /opt/apache-doris/
 COPY --from=debug-builder /out/debug-tools.buildinfo /usr/share/doris/
 RUN ln -s java "/usr/lib/jvm/jdk-${JAVA_VERSION}" && \
     java -version && mysql --version && test -f /usr/share/zoneinfo/UTC

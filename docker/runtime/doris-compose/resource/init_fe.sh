@@ -29,7 +29,7 @@ add_local_fe() {
     wait_master_fe_ready
 
     while true; do
-        output=$(mysql -P $MASTER_FE_PORT -h $MASTER_FE_IP -u root --execute "ALTER SYSTEM ADD FOLLOWER '$MY_IP:$MY_EDITLOG_PORT';" 2>&1)
+        output=$("$sql_client" -P $MASTER_FE_PORT -h $MASTER_FE_IP -u root --execute "ALTER SYSTEM ADD FOLLOWER '$MY_IP:$MY_EDITLOG_PORT';" 2>&1)
         res=$?
         health_log "${output}\n"
         [ $res -eq 0 ] && break
@@ -44,7 +44,7 @@ fe_daemon() {
     set +e
     while true; do
         sleep 1
-        output=$(mysql -P $MY_QUERY_PORT -h $MY_IP -u root --execute "SHOW FRONTENDS;")
+        output=$("$sql_client" -P $MY_QUERY_PORT -h $MY_IP -u root --execute "SHOW FRONTENDS;")
         code=$?
         if [ $code -ne 0 ]; then
             health_log "daemon get frontends exec show frontends bad: $output"
@@ -272,7 +272,7 @@ wait_process() {
 fetch_master_fe_editlog_port() {
     set +e
     while true; do
-        output=$(mysql -P $MY_QUERY_PORT -h $MASTER_FE_IP -u root -N -s --execute "select EditLogPort from frontends() where IsMaster = 'true';")
+        output=$("$sql_client" -P $MY_QUERY_PORT -h $MASTER_FE_IP -u root -N -s --execute "select EditLogPort from frontends() where IsMaster = 'true';")
         code=$?
         if [ $code -ne 0 ]; then
             health_log "get editlog port exec show frontends bad: $output"

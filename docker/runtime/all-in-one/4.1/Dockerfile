@@ -45,6 +45,16 @@ ARG BE_IMAGE=apache/doris:be-${DORIS_VERSION}
 ARG MS_IMAGE=apache/doris:ms-${DORIS_VERSION}
 ARG BASE_IMAGE=eclipse-temurin:17.0.21.1_2-jre-resolute@sha256:56f93f071f9d14ff2994654fffae14db6d0d875f6cf13f50ec4ebf4e73ba6738
 
+ARG GO_IMAGE=golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea
+
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS sql-builder
+ARG TARGETOS
+ARG TARGETARCH
+WORKDIR /src/doris-sql
+COPY docker/runtime/base-image/doris-sql/ ./
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
+    go build -mod=readonly -trimpath -o /out/doris-sql .
+
 # ============================ artifact sources ==============================
 # Two interchangeable ways to get fe/, be/ and ms/ into /artifacts. Everything
 # downstream only knows about /artifacts, never about where it came from.
@@ -133,6 +143,7 @@ ENV JAVA_HOME=/usr/lib/jvm/java \
     SKIP_CHECK_ULIMIT=true
 
 FROM runtime-base AS runtime
+COPY --from=sql-builder /out/doris-sql /opt/apache-doris/doris-sql
 ARG DORIS_VERSION
 ARG FLAVOR=base
 ARG CTX_PREFIX=docker/runtime/all-in-one/4.1

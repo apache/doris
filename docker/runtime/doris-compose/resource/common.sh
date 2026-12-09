@@ -15,6 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+sql_client="${DORIS_ROOT:-/opt/apache-doris}/doris-sql"
+[[ -x "$sql_client" ]] || sql_client=mysql
+
 export MASTER_FE_IP=""
 export MASTER_FE_PORT=""
 export MASTER_FE_QUERY_ADDR_FILE=$DORIS_HOME/status/master_fe_query_addr

@@ -16,13 +16,16 @@
 # specific language governing permissions and limitations
 # under the License.
 
+sql_client="${DORIS_ROOT:-/opt/apache-doris}/doris-sql"
+[[ -x "$sql_client" ]] || sql_client=mysql
+
 check_first_fe_status()
 {
     local start_time=`date +%s`
     local expire_timeout=120
     local helper=$1
     while true; do
-        output=`timeout 15 mysql --connect-timeout 2 -h $helper -P $FE_QUERY_PORT -u root --skip-column-names --batch -e "SHOW FRONTENDS;"`
+        output=`timeout 15 "$sql_client" --connect-timeout 2 -h $helper -P $FE_QUERY_PORT -u root --skip-column-names --batch -e "SHOW FRONTENDS;"`
     if [[ "x$output" != "x" ]]; then
         return 0
     fi

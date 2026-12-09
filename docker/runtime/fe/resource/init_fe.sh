@@ -16,6 +16,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+sql_client="${DORIS_ROOT:-/opt/apache-doris}/doris-sql"
+[[ -x "$sql_client" ]] || sql_client=mysql
+
 set -eo pipefail
 shopt -s nullglob
 
@@ -320,7 +323,7 @@ check_fe_registered() {
     while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
         # Query the existing FE node list
         local query_result
-        query_result=$(mysql -uroot -P"${MYSQL_PORT}" -h"${master_fe_ip}" \
+        query_result=$("$sql_client" -uroot -P"${MYSQL_PORT}" -h"${master_fe_ip}" \
             -N -e "SHOW FRONTENDS" 2>/dev/null | grep -w "${current_fe_ip}" | grep -w "${current_fe_port}" || true)
         
         if [ -n "$query_result" ]; then
@@ -362,7 +365,7 @@ register_fe() {
 
     local retry_count=0
     while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
-        if mysql -uroot -P"${MYSQL_PORT}" -h"${master_fe_ip}" \
+        if "$sql_client" -uroot -P"${MYSQL_PORT}" -h"${master_fe_ip}" \
             -e "ALTER SYSTEM ADD FOLLOWER '${current_fe_ip}:${current_fe_port}'" 2>/dev/null; then
             log_info "Successfully registered FE node"
             return

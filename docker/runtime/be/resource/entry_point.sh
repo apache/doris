@@ -16,6 +16,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+sql_client="${DORIS_ROOT:-/opt/apache-doris}/doris-sql"
+[[ -x "$sql_client" ]] || sql_client=mysql
+
 set -eo pipefail
 shopt -s nullglob
 
@@ -166,14 +169,14 @@ check_be_status() {
     while [ $retry_count -lt $MAX_RETRY_TIMES ]; do
         if [ "$1" = "true" ]; then
             # Check FE status
-            if mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
+            if "$sql_client" -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
                 -N -e "SHOW FRONTENDS" 2>/dev/null | grep -w "${MASTER_FE_IP}" &>/dev/null; then
                 log_info "Master FE is ready"
                 return 0
             fi
         else
             # Check BE status
-            if mysql -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
+            if "$sql_client" -uroot -P"${MYSQL_PORT}" -h"${MASTER_FE_IP}" \
                 -N -e "SHOW BACKENDS" 2>/dev/null | grep -w "${CURRENT_BE_IP}" | grep -w "${CURRENT_BE_PORT}" | grep -w "true" &>/dev/null; then
                 log_info "BE node is ready"
                 return 0
