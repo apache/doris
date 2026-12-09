@@ -18,6 +18,7 @@
 package org.apache.doris.analysis;
 
 import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
@@ -38,6 +39,7 @@ import org.apache.logging.log4j.Logger;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
+import java.net.URI;
 import java.util.Map;
 
 // Broker descriptor
@@ -54,6 +56,8 @@ public class BrokerDesc extends StorageDesc implements Writable {
     // just for multi load
     public static final String MULTI_LOAD_BROKER = "__DORIS_MULTI_LOAD_BROKER__";
     public static final String MULTI_LOAD_BROKER_BACKEND_KEY = "__DORIS_MULTI_LOAD_BROKER_BACKEND__";
+    private static final String LOCAL_EXPORT_ERROR = "Exporting results to local disk is not supported";
+
     @Deprecated
     @SerializedName("cts3")
     private boolean convertedToS3 = false;
@@ -124,6 +128,31 @@ public class BrokerDesc extends StorageDesc implements Writable {
 
     public String getFileLocation(String location) throws UserException {
         return (null != storageProperties) ? storageProperties.validateAndNormalizeUri(location) : location;
+    }
+
+    /**
+     * Normalize EXPORT and OUTFILE destinations for the BE writer.
+     */
+    public String getFileLocationForExport(String location) throws UserException {
+        StorageType type = getStorageType();
+        if (type == StorageType.LOCAL) {
+            throw new AnalysisException(LOCAL_EXPORT_ERROR);
+        }
+        checkExportDestinationPath(location);
+        // Direct Hadoop writes derive the filesystem from the URI. Hadoop resolves the scheme.
+        if (type == StorageType.HDFS || type == StorageType.JFS) {
+            URI uri = URI.create(location);
+            if (uri.getScheme() == null || uri.isOpaque()) {
+                throw new AnalysisException("HDFS export destinations require a remote Hadoop filesystem URI");
+            }
+        }
+        return location;
+    }
+
+    static void checkExportDestinationPath(String location) throws AnalysisException {
+        if (StringUtils.startsWithIgnoreCase(location, "file:")) {
+            throw new AnalysisException(LOCAL_EXPORT_ERROR);
+        }
     }
 
     public static BrokerDesc createForStreamLoad() {
