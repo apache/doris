@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -37,6 +38,7 @@
 #include <utility>
 #include <vector>
 
+#include "cloud/config.h"
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/status.h"
@@ -930,9 +932,83 @@ TEST_F(SniiBkdAdapterTest, RejectedChecksumLimitIsNeverUsed) {
     DEFER(validator->second = validate);
 
     test::expect_config_change(config::snii_bkd_data_crc_check_max_bytes);
-    EXPECT_FALSE(config::set_config("snii_bkd_data_crc_check_max_bytes", "-1").ok());
+    EXPECT_FALSE(config::set_config("snii_bkd_data_crc_check_max_bytes", "-2").ok());
     ASSERT_TRUE(checked_during_update.has_value());
     EXPECT_TRUE(*checked_during_update);
+}
+
+// Runs the rest of the test in cloud mode or in shared-nothing mode.
+void snii_bkd_adapter_use_cloud_mode(bool cloud) {
+    test::set_config(config::deploy_mode, cloud ? "cloud" : "");
+    test::set_config(config::cloud_unique_id, "");
+}
+
+// By default the bkd_data check covers one file cache block (1 MiB) in cloud mode and 64 MiB
+// otherwise.
+TEST_F(SniiBkdAdapterTest, DefaultChecksumLimitDependsOnTheDeploymentMode) {
+    snii_bkd_adapter_use_cloud_mode(false);
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 64 * 1024 * 1024);
+    snii_bkd_adapter_use_cloud_mode(true);
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 1024 * 1024);
+    test::set_config(config::file_cache_each_block_size, 512 * 1024);
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 512 * 1024);
+}
+
+// An explicit limit wins in both modes: 0 turns the check off and a positive value is the limit.
+TEST_F(SniiBkdAdapterTest, ExplicitChecksumLimitWinsInBothModes) {
+    for (const bool cloud : {false, true}) {
+        snii_bkd_adapter_use_cloud_mode(cloud);
+        for (const int64_t limit : {int64_t {0}, int64_t {4096}, int64_t {128} * 1024 * 1024}) {
+            test::set_config(config::snii_bkd_data_crc_check_max_bytes, limit);
+            EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), limit)
+                    << "cloud mode: " << cloud;
+        }
+    }
+}
+
+// A limit set at runtime is used from the next read on, and -1 goes back to the default.
+TEST_F(SniiBkdAdapterTest, ChecksumLimitSetAtRuntimeTakesEffect) {
+    snii_bkd_adapter_use_cloud_mode(true);
+    test::expect_config_change(config::snii_bkd_data_crc_check_max_bytes);
+    ASSERT_TRUE(config::set_config("snii_bkd_data_crc_check_max_bytes", "0").ok());
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 0);
+    ASSERT_TRUE(config::set_config("snii_bkd_data_crc_check_max_bytes", "8388608").ok());
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 8 * 1024 * 1024);
+    ASSERT_TRUE(config::set_config("snii_bkd_data_crc_check_max_bytes", "-1").ok());
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 1024 * 1024);
+}
+
+// With the default limit, a first open in cloud mode checks bkd_data only when it fits in one file
+// cache block, and a first open in shared-nothing mode checks it whatever the block size.
+TEST_F(SniiBkdAdapterTest, FirstOpenUsesTheDefaultChecksumLimitOfTheDeploymentMode) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_limit_by_mode");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 1U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    // A new reader has not checked bkd_data yet. try_query reads no leaf, so a bkd_data read is the
+    // check.
+    const auto first_open_checks_bkd_data = [&] {
+        auto reader =
+                SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+        SniiReadRecorder recorder;
+        size_t count = 0;
+        assert_ok(reader->try_query(fixture.context(), "c1", int64_field(0),
+                                    InvertedIndexQueryType::GREATER_EQUAL_QUERY, &count));
+        return !recorder.reads_inside(data).empty();
+    };
+    // Powers of two, as cache block sizes are: one below the bkd_data length, one at or above it.
+    const auto smaller_block = static_cast<int64_t>(std::bit_floor(data.length - 1));
+    test::set_config(config::file_cache_each_block_size, smaller_block);
+    snii_bkd_adapter_use_cloud_mode(false);
+    EXPECT_TRUE(first_open_checks_bkd_data());
+    snii_bkd_adapter_use_cloud_mode(true);
+    EXPECT_FALSE(first_open_checks_bkd_data());
+    test::set_config(config::file_cache_each_block_size, 2 * smaller_block);
+    EXPECT_TRUE(first_open_checks_bkd_data());
 }
 
 // The checksum check reads leaf payload, so it runs under a payload IO context and a cold bkd_data

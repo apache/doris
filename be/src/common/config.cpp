@@ -1525,16 +1525,25 @@ DEFINE_Validator(snii_postings_workspace_bytes,
                  [](const int64_t value) -> bool { return value > 0; });
 // A longer bkd_data is opened without the crc32c check, which reads all of it before the first
 // answer, and its leaf doc ids are still checked against the row count. 0 turns the check off.
-DEFINE_mInt64(snii_bkd_data_crc_check_max_bytes, "67108864");
+// The default -1 means one file cache block (file_cache_each_block_size, 1 MiB) in cloud mode,
+// because a cold first open there downloads the whole bkd_data from object storage, and 64 MiB
+// otherwise.
+DEFINE_mInt64(snii_bkd_data_crc_check_max_bytes, "-1");
 DEFINE_Validator(snii_bkd_data_crc_check_max_bytes,
-                 [](const int64_t value) -> bool { return value >= 0; });
+                 [](const int64_t value) -> bool { return value >= -1; });
 static std::atomic<int64_t> published_snii_bkd_data_crc_check_max_bytes {0};
 DEFINE_ON_UPDATE(snii_bkd_data_crc_check_max_bytes, [](int64_t, int64_t value) {
     published_snii_bkd_data_crc_check_max_bytes.store(value);
 });
 
 int64_t get_snii_bkd_data_crc_check_max_bytes() {
-    return published_snii_bkd_data_crc_check_max_bytes.load();
+    const int64_t value = published_snii_bkd_data_crc_check_max_bytes.load();
+    if (value != -1) {
+        return value;
+    }
+    // The file cache downloads whole blocks, so an index file no larger than one block is fetched
+    // whole by its first read anyway, and a bkd_data up to one block spans at most two blocks.
+    return is_cloud_mode() ? file_cache_each_block_size : 64 * 1024 * 1024;
 }
 // dict path for chinese analyzer
 DEFINE_String(inverted_index_dict_path, "${DORIS_HOME}/dict");
