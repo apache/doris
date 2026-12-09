@@ -344,12 +344,9 @@ Status BlockSerializer::serialize_block(const Block* src, PBlock* dest, size_t n
     RETURN_IF_ERROR(src->serialize(_parent->_state->be_exec_version(), dest, &uncompressed_bytes,
                                    &compressed_bytes, &compress_time, _parent->compression_type(),
                                    _parent->transfer_large_data_by_brpc()));
-    const auto& filters = src->applied_runtime_filters();
-    if (filters.low != 0) {
-        dest->set_applied_runtime_filters_low(filters.low);
-    }
-    if (filters.high != 0) {
-        dest->set_applied_runtime_filters_high(filters.high);
+    const auto filters = src->applied_runtime_filters().bits;
+    if (filters != 0) {
+        dest->set_applied_runtime_filters(filters);
     }
     COUNTER_UPDATE(_parent->_bytes_sent_counter, compressed_bytes * num_receivers);
     COUNTER_UPDATE(_parent->_uncompressed_bytes_counter, uncompressed_bytes * num_receivers);

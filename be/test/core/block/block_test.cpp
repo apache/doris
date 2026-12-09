@@ -806,12 +806,11 @@ TEST(BlockTest, AppliedRuntimeFilterBitmapBoundaries) {
     for (int id : {0, 63, 64, 127, -1, 128}) {
         bitmap.set(id);
     }
-    EXPECT_EQ(bitmap.low, (uint64_t {1} << 63) | 1);
-    EXPECT_EQ(bitmap.high, (uint64_t {1} << 63) | 1);
-    for (int id : {0, 63, 64, 127}) {
+    EXPECT_EQ(bitmap.bits, (uint64_t {1} << 63) | 1);
+    for (int id : {0, 63}) {
         EXPECT_TRUE(bitmap.test(id));
     }
-    for (int id : {-1, 1, 65, 128, 192}) {
+    for (int id : {-1, 1, 64, 65, 127, 128}) {
         EXPECT_FALSE(bitmap.test(id));
     }
 }
@@ -821,10 +820,10 @@ TEST(BlockTest, AppliedRuntimeFiltersFollowAllRowsInMergeAndClearOnReuse) {
     auto right = ColumnHelper::create_block<DataTypeInt32>({3, 4});
     RuntimeFilterBitmap left_filters;
     left_filters.set(0);
-    left_filters.set(64);
+    left_filters.set(63);
     RuntimeFilterBitmap right_filters;
-    right_filters.set(64);
-    right_filters.set(127);
+    right_filters.set(63);
+    right_filters.set(62);
     left.set_applied_runtime_filters(left_filters);
     right.set_applied_runtime_filters(right_filters);
 
@@ -838,25 +837,25 @@ TEST(BlockTest, AppliedRuntimeFiltersFollowAllRowsInMergeAndClearOnReuse) {
     auto output = shuffled.to_block();
     ASSERT_EQ(output.rows(), 3);
     EXPECT_FALSE(output.applied_runtime_filters().test(0));
-    EXPECT_TRUE(output.applied_runtime_filters().test(64));
-    EXPECT_FALSE(output.applied_runtime_filters().test(127));
+    EXPECT_TRUE(output.applied_runtime_filters().test(63));
+    EXPECT_FALSE(output.applied_runtime_filters().test(62));
 
     Block swapped;
     swapped.swap(output);
-    EXPECT_TRUE(swapped.applied_runtime_filters().test(64));
-    EXPECT_FALSE(output.applied_runtime_filters().test(64));
+    EXPECT_TRUE(swapped.applied_runtime_filters().test(63));
+    EXPECT_FALSE(output.applied_runtime_filters().test(63));
     {
         ScopedMutableBlock merge(&swapped);
         auto unfiltered = ColumnHelper::create_block<DataTypeInt32>({5});
         ASSERT_TRUE(merge.mutable_block().merge(unfiltered).ok());
     }
-    EXPECT_FALSE(swapped.applied_runtime_filters().test(64));
+    EXPECT_FALSE(swapped.applied_runtime_filters().test(63));
 
     swapped.set_applied_runtime_filters(left_filters);
     swapped.clear_column_data();
     EXPECT_TRUE(swapped.empty());
     EXPECT_FALSE(swapped.applied_runtime_filters().test(0));
-    EXPECT_FALSE(swapped.applied_runtime_filters().test(64));
+    EXPECT_FALSE(swapped.applied_runtime_filters().test(63));
 }
 
 TEST(BlockTest, SerializeAndDeserializeBlock) {
