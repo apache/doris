@@ -436,6 +436,8 @@ private:
     // variant_sparse_column_statistics_size
     size_t _variant_sparse_column_statistics_size =
             BeConsts::DEFAULT_VARIANT_MAX_SPARSE_COLUMN_STATS_SIZE;
+    // True when one or more shards reach the cap and the footer proves they are all fully counted.
+    bool _capped_sparse_shards_are_complete = false;
 
     // Externalized meta reader (optional)
     std::unique_ptr<VariantExternalMetaReader> _ext_meta_reader;
