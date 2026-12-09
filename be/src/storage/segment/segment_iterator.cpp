@@ -1952,9 +1952,16 @@ bool SegmentIterator::_need_read_data(ColumnId cid) {
     // If any of the above conditions are met, log a debug message indicating that there's no need to read data for the indexed column.
     // Then, return false.
     const auto& column = _opts.tablet_schema->column(cid);
-    // Different subcolumns may share the same parent_unique_id, so we choose to abandon this optimization.
+    // The subcolumns of a variant share its unique id, so the output set cannot tell an output
+    // subcolumn from a filter-only one. Read every subcolumn of a variant that has any output
+    // column; one whose variant has none (e.g. read only by SEARCH) is decided below like any
+    // other column. A reader that passes no output set cannot say which variants are output, and
+    // virtual columns read their inputs outside the output set, so both keep reading every
+    // subcolumn.
     if (column.is_extracted_column() &&
-        _opts.push_down_agg_type_opt != TPushAggOp::COUNT_ON_INDEX) {
+        _opts.push_down_agg_type_opt != TPushAggOp::COUNT_ON_INDEX &&
+        (_opts.output_columns == nullptr || !_virtual_column_exprs.empty() ||
+         _output_columns.contains(column.parent_unique_id()))) {
         return true;
     }
     int32_t unique_id = column.unique_id();
