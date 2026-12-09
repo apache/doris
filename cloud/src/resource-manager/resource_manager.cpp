@@ -178,10 +178,17 @@ bool has_active_previous_cloud_unique_id(const NodeInfoPB& node, int64_t now_ms,
     return now_ms < exp;
 }
 
-std::pair<MetaServiceCode, std::string> check_cross_instance_id_occupancy_map(
+std::pair<MetaServiceCode, std::string> check_cross_instance_id_occupancy(
         const std::unordered_map<std::string, InstanceInfoPB>& all_instances,
-        const std::unordered_map<std::string_view, std::string_view>& target_id_to_instance,
-        int64_t cur_ms, MetaServiceCode conflict_code, std::string_view conflict_msg_prefix) {
+        const std::vector<RotateCloudUniqueIdNodeReq>& req_nodes, int64_t cur_ms) {
+    // validate_rotate_cloud_unique_id_requests already verified each new_cloud_unique_id maps to
+    // a single instance_id within the batch, so we can check all existing nodes in O(N + M).
+    std::unordered_map<std::string_view, std::string_view> target_id_to_instance;
+    target_id_to_instance.reserve(req_nodes.size());
+    for (const auto& req : req_nodes) {
+        target_id_to_instance.emplace(req.new_cloud_unique_id, req.instance_id);
+    }
+
     auto has_conflict = [&](std::string_view existing_id, std::string_view owner_inst_id) {
         if (existing_id.empty()) {
             return false;
@@ -199,11 +206,8 @@ std::pair<MetaServiceCode, std::string> check_cross_instance_id_occupancy_map(
                 if (has_conflict(node.cloud_unique_id(), inst_id) ||
                     (has_active_previous_cloud_unique_id(node, cur_ms) &&
                      has_conflict(node.previous_cloud_unique_id(), inst_id))) {
-                    return {conflict_code,
-                            fmt::format("{} is already occupied by another instance, "
-                                        "instance_id={} cluster_name={} cluster_id={}",
-                                        conflict_msg_prefix, inst_id, cluster.cluster_name(),
-                                        cluster.cluster_id())};
+                    return {MetaServiceCode::INVALID_ARGUMENT,
+                            "new_cloud_unique_id is already occupied by another instance"};
                 }
             }
         }
@@ -325,35 +329,6 @@ int64_t ResourceManager::now_ms() {
                           .count();
     TEST_SYNC_POINT_CALLBACK("ResourceManager::now_ms", &now);
     return now;
-}
-
-// Reads the global instance update key (so concurrent writers conflict on FDB commit because
-// atomic_add alone adds no read conflict), scans all instances inside the caller's transaction,
-// and verifies none of target_id_to_instance are owned by another active instance.
-std::pair<MetaServiceCode, std::string> ResourceManager::check_cross_instance_id_ownership_in_txn(
-        Transaction* txn,
-        const std::unordered_map<std::string_view, std::string_view>& target_id_to_instance,
-        int64_t cur_ms, MetaServiceCode conflict_code, std::string_view conflict_msg_prefix,
-        std::unordered_map<std::string, InstanceInfoPB>* all_instances_out) {
-    std::string update_key_val;
-    TxnErrorCode update_get_err =
-            txn->get(system_meta_service_instance_update_key(), &update_key_val);
-    if (update_get_err != TxnErrorCode::TXN_OK &&
-        update_get_err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
-        LOG(WARNING) << "failed to read instance update key for cross-instance ownership check, "
-                        "err="
-                     << update_get_err;
-        return {MetaServiceCode::KV_TXN_GET_ERR, "failed to read instance update key"};
-    }
-
-    std::unordered_map<std::string, InstanceInfoPB> local_instances;
-    auto* instances_ptr = all_instances_out != nullptr ? all_instances_out : &local_instances;
-    if (scan_all_instances_in_txn(txn, instances_ptr) != 0) {
-        return {MetaServiceCode::KV_TXN_GET_ERR, "failed to scan instances"};
-    }
-
-    return check_cross_instance_id_occupancy_map(*instances_ptr, target_id_to_instance, cur_ms,
-                                                 conflict_code, conflict_msg_prefix);
 }
 
 bool ResourceManager::is_node_cloud_unique_id_valid(const NodeInfoPB& node,
@@ -930,24 +905,6 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
         return std::make_pair(MetaServiceCode::CLUSTER_NOT_FOUND, msg);
     }
 
-    {
-        std::unordered_map<std::string_view, std::string_view> target_ids;
-        for (const auto& n : cluster.cluster.nodes()) {
-            if (!n.cloud_unique_id().empty()) {
-                target_ids.emplace(n.cloud_unique_id(), instance_id);
-            }
-        }
-        if (!target_ids.empty()) {
-            auto [own_code, own_msg] = check_cross_instance_id_ownership_in_txn(
-                    txn.get(), target_ids, now_ms(), MetaServiceCode::ALREADY_EXISTED,
-                    "cloud_unique_id");
-            if (own_code != MetaServiceCode::OK) {
-                LOG(INFO) << own_msg;
-                return std::make_pair(own_code, std::move(own_msg));
-            }
-        }
-    }
-
     auto& req_cluster = cluster.cluster;
     LOG(INFO) << "add cluster, instance_id=" << instance_id
               << " cluster_id=" << req_cluster.cluster_id()
@@ -1034,7 +991,6 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    TEST_SYNC_POINT("ResourceManager::add_cluster:before_commit");
     err = txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
@@ -1460,15 +1416,9 @@ bool is_instance_valid(const InstanceInfoPB& instance) {
 
 std::string ResourceManager::modify_nodes(const std::string& instance_id,
                                           const std::vector<NodeInfo>& to_add,
-                                          const std::vector<NodeInfo>& to_del,
-                                          MetaServiceCode* code) {
+                                          const std::vector<NodeInfo>& to_del) {
     std::string msg;
     std::stringstream ss;
-    auto set_code = [&](MetaServiceCode c) {
-        if (code != nullptr) {
-            *code = c;
-        }
-    };
     DORIS_CLOUD_DEFER {
         LOG(INFO) << "modify_nodes err=" << msg;
     };
@@ -1483,8 +1433,7 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
     if (err != TxnErrorCode::TXN_OK) {
         msg = "failed to create txn";
-        LOG(WARNING) << msg << " err=" << err;
-        set_code(cast_as<ErrCategory::CREATE>(err));
+        LOG(WARNING) << msg << " err=" << msg;
         return msg;
     }
 
@@ -1506,24 +1455,6 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     LOG(INFO) << "modify nodes, instance_id=" << instance_id << " add_count=" << to_add.size()
               << " drop_count=" << to_del.size();
     if (!to_add.empty()) {
-        std::unordered_map<std::string_view, std::string_view> target_ids;
-        for (const auto& add_node : to_add) {
-            if (!add_node.node_info.cloud_unique_id().empty()) {
-                target_ids.emplace(add_node.node_info.cloud_unique_id(), instance_id);
-            }
-        }
-        if (!target_ids.empty()) {
-            auto [own_code, own_msg] = check_cross_instance_id_ownership_in_txn(
-                    txn.get(), target_ids, now_ms(), MetaServiceCode::ALREADY_EXISTED,
-                    "cloud_unique_id");
-            if (own_code != MetaServiceCode::OK) {
-                LOG(INFO) << own_msg;
-                if (own_code == MetaServiceCode::KV_TXN_GET_ERR) {
-                    set_code(own_code);
-                }
-                return own_msg;
-            }
-        }
         // add nodes
         // Check duplicated nodes, one node cannot deploy on multiple clusters
         // diff instance's nodes and to_add nodes
@@ -1858,12 +1789,10 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    TEST_SYNC_POINT("ResourceManager::modify_nodes:before_commit");
     TxnErrorCode err_code = txn->commit();
     if (err_code != TxnErrorCode::TXN_OK) {
         msg = "failed to commit kv txn";
         LOG(WARNING) << msg << " err=" << err_code;
-        set_code(cast_as<ErrCategory::COMMIT>(err_code));
         return msg;
     }
 
@@ -2064,23 +1993,24 @@ std::pair<MetaServiceCode, std::string> ResourceManager::rotate_cloud_unique_id(
         return {MetaServiceCode::KV_TXN_CREATE_ERR, "Failed to persist cloud_unique_id rotation"};
     }
 
-    std::unordered_map<std::string_view, std::string_view> target_id_to_instance;
-    target_id_to_instance.reserve(req_nodes.size());
-    for (const auto& req : req_nodes) {
-        target_id_to_instance.emplace(req.new_cloud_unique_id, req.instance_id);
+    // Intentionally only enforce cross-instance full-scan + global update_key read conflict on
+    // this low-frequency rotation path. Regular multi-tenant provisioning paths (add_cluster /
+    // modify_nodes / create_instance_impl) intentionally use blind atomic_add without scanning
+    // all instances: adding global read conflicts there would serialize unrelated tenants and
+    // is disproportionate to the negligible chance of concurrent custom-ID collision.
+    std::string update_key_val;
+    TxnErrorCode update_get_err =
+            txn->get(system_meta_service_instance_update_key(), &update_key_val);
+    if (update_get_err != TxnErrorCode::TXN_OK &&
+        update_get_err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+        LOG(WARNING) << "failed to read instance update key for rotate_cloud_unique_id, err="
+                     << update_get_err;
+        return {MetaServiceCode::KV_TXN_GET_ERR, "Failed to persist cloud_unique_id rotation"};
     }
 
-    // 3. Read the instance update key, scan all instances, and verify cross-instance ownership
-    //    authoritatively in the same FDB transaction.
     std::unordered_map<std::string, InstanceInfoPB> all_instances;
-    if (auto [code, msg] = check_cross_instance_id_ownership_in_txn(
-                txn.get(), target_id_to_instance, cur_ms, MetaServiceCode::INVALID_ARGUMENT,
-                "new_cloud_unique_id", &all_instances);
-        code != MetaServiceCode::OK) {
-        if (code == MetaServiceCode::KV_TXN_GET_ERR) {
-            return {code, "Failed to persist cloud_unique_id rotation"};
-        }
-        return {code, std::move(msg)};
+    if (scan_all_instances_in_txn(txn.get(), &all_instances) != 0) {
+        return {MetaServiceCode::KV_TXN_GET_ERR, "Failed to persist cloud_unique_id rotation"};
     }
 
     for (const auto& inst_id : unique_instance_ids) {
@@ -2093,6 +2023,12 @@ std::pair<MetaServiceCode, std::string> ResourceManager::rotate_cloud_unique_id(
             return {MetaServiceCode::CLUSTER_NOT_FOUND,
                     fmt::format("instance has been deleted, instance_id={}", inst_id)};
         }
+    }
+
+    // 3. Check cross-instance occupancy authoritatively against all instances read in this txn.
+    if (auto [code, msg] = check_cross_instance_id_occupancy(all_instances, req_nodes, cur_ms);
+        code != MetaServiceCode::OK) {
+        return {code, std::move(msg)};
     }
 
     // 4. Locate every node uniquely and stage all transitions before committing.

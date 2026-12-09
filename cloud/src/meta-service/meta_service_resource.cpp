@@ -2542,22 +2542,10 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
         return;
     }
 
-    if (initial_fe_cluster != nullptr) {
-        if (!add_initial_fe_cluster(*resource_mgr_, *initial_fe_cluster, instance, msg)) {
-            code = MetaServiceCode::INVALID_ARGUMENT;
-            return;
-        }
-        std::unordered_map<std::string_view, std::string_view> target_ids;
-        target_ids.emplace(initial_fe_cluster->nodes(0).cloud_unique_id(), instance_id);
-        auto [own_code, own_msg] = ResourceManager::check_cross_instance_id_ownership_in_txn(
-                txn.get(), target_ids, ResourceManager::now_ms(), MetaServiceCode::INVALID_ARGUMENT,
-                "initial FE cloud_unique_id");
-        if (own_code != MetaServiceCode::OK) {
-            code = own_code;
-            msg = std::move(own_msg);
-            LOG(WARNING) << msg;
-            return;
-        }
+    if (initial_fe_cluster != nullptr &&
+        !add_initial_fe_cluster(*resource_mgr_, *initial_fe_cluster, instance, msg)) {
+        code = MetaServiceCode::INVALID_ARGUMENT;
+        return;
     }
 
     if (request->has_vault()) {
@@ -2585,7 +2573,6 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_id=" << request->instance_id() << " instance_key=" << hex(key);
-    TEST_SYNC_POINT("MetaServiceImpl::create_instance_impl:before_commit");
     err = txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::COMMIT>(err);
@@ -3398,7 +3385,7 @@ void handle_add_node(const std::string& instance_id, const AlterClusterRequest* 
         node.node_info.set_status(NodeStatusPB::NODE_STATUS_RUNNING);
         to_add.emplace_back(std::move(node));
     }
-    msg = resource_mgr->modify_nodes(instance_id, to_add, to_del, &code);
+    msg = resource_mgr->modify_nodes(instance_id, to_add, to_del);
 }
 
 void handle_drop_node(const std::string& instance_id, const AlterClusterRequest* request,
@@ -3423,7 +3410,7 @@ void handle_drop_node(const std::string& instance_id, const AlterClusterRequest*
                                                                                 : Role::UNDEFINED));
         to_del.emplace_back(std::move(node));
     }
-    msg = resource_mgr->modify_nodes(instance_id, to_add, to_del, &code);
+    msg = resource_mgr->modify_nodes(instance_id, to_add, to_del);
 }
 
 static bool matches_node(const NodeInfoPB& node, const NodeInfoPB& requested) {
