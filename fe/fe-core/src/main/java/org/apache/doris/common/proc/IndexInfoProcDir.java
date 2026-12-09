@@ -124,15 +124,14 @@ public class IndexInfoProcDir implements ProcDirInterface {
             Set<String> bfColumns = null;
             if (table.isManagedTable()) {
                 OlapTable olapTable = (OlapTable) table;
-                schema = olapTable.getSchemaByIndexId(idxId);
-                if (schema == null) {
+                if (olapTable.getIndexMetaByIndexId(idxId) == null) {
                     throw new AnalysisException("Index " + idxId + " does not exist");
                 }
-                bfColumns = olapTable.getCopiedBfColumns();
-                if (olapTable.hasVariantColumns()
-                                    && SessionVariable.enableDescribeExtendVariantColumn()) {
-                    return new RemoteIndexSchemaProcDir(table, schema, bfColumns);
+                if (olapTable.hasVariantColumns() && SessionVariable.enableDescribeExtendVariantColumn()) {
+                    return new RemoteIndexSchemaProcDir(olapTable, idxId);
                 }
+                schema = olapTable.getSchemaByIndexId(idxId);
+                bfColumns = olapTable.getCopiedBfColumns();
             } else if (table instanceof IcebergExternalTable) {
                 schema = ((IcebergExternalTable) table).getBaseSchemaForDisplay();
             } else {
