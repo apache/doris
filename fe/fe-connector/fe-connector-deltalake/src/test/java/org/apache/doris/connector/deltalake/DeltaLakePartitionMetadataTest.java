@@ -38,7 +38,7 @@ import java.util.List;
 import java.util.Map;
 
 class DeltaLakePartitionMetadataTest extends DeltaLakeWriteTestBase {
-    private Snapshot snapshot(String name, TDeltaLakeColumnMappingMode mode) throws Exception {
+    private Snapshot snapshot(List<String> declared, TDeltaLakeColumnMappingMode mode) throws Exception {
         table = warehouse.resolve("db/t");
         StructField partition = new StructField("DT", StringType.STRING, true,
                 FieldMetadata.builder().putLong("delta.columnMapping.id", 2)
@@ -53,22 +53,20 @@ class DeltaLakePartitionMetadataTest extends DeltaLakeWriteTestBase {
         Map<String, String> properties = mode == TDeltaLakeColumnMappingMode.NONE ? Map.of()
                 : Map.of("delta.columnMapping.mode", mode.name().toLowerCase(java.util.Locale.ROOT));
         DeltaLakeTestTables.commit(table, 0, "partition-metadata", new StructType().add(id).add(partition),
-                List.of(name), protocol, properties, null, null);
+                declared, protocol, properties, null, null);
         return TableManager.loadSnapshot(table.toString()).build(runtime.engine);
     }
 
-    @ParameterizedTest
-    @CsvSource({"dt,NONE,in case", "missing,NONE,is missing", "dt,NAME,in case",
-            "missing,NAME,is missing", "dt,ID,in case", "missing,ID,is missing"})
-    void rejectsMalformedDeclarationsAtEveryPartitionBoundary(String declared,
-            TDeltaLakeColumnMappingMode mode, String diagnostic) throws Exception {
-        Snapshot snapshot = snapshot(declared, mode);
+    private void assertRejectedAtEveryBoundary(Snapshot snapshot, String queryColumn, String diagnostic,
+            String expectedName) throws Exception {
         List<org.junit.jupiter.api.function.Executable> operations = List.of(
                 () -> DeltaLakePartitionValues.normalize(snapshot, Map.of("DT", "x"), ZoneOffset.UTC),
                 () -> DeltaLakeWriteSchema.from(snapshot),
                 () -> new DeltaLakeOverwrite(DeltaLakeOverwrite.Mode.WHOLE_TABLE, Map.of(), ZoneOffset.UTC)
                         .targets(snapshot, List.of()),
-                () -> DeltaLakeWritePlanProvider.partitionColumn(snapshot, declared.toUpperCase(java.util.Locale.ROOT)),
+                () -> new DeltaLakeOverwrite(DeltaLakeOverwrite.Mode.STATIC_PARTITION, Map.of("DT", "x"),
+                        ZoneOffset.UTC).targets(snapshot, List.of()),
+                () -> DeltaLakeWritePlanProvider.partitionColumn(snapshot, queryColumn),
                 () -> DeltaLakeGlueTableMetadata.create("t", table.toString(), null, Map.of(), snapshot),
                 () -> DeltaLakeCdfRange.Layout.of(snapshot, snapshot),
                 () -> DeltaLakeCdfRange.Layout.fromRemoveKeys(snapshot, java.util.Set.of("DT")),
@@ -76,7 +74,7 @@ class DeltaLakePartitionMetadataTest extends DeltaLakeWriteTestBase {
         for (var operation : operations) {
             var failure = Assertions.assertThrows(DorisConnectorException.class, operation);
             Assertions.assertTrue(failure.getMessage().contains(diagnostic), failure::getMessage);
-            Assertions.assertTrue(failure.getMessage().contains(declared), failure::getMessage);
+            Assertions.assertTrue(failure.getMessage().contains(expectedName), failure::getMessage);
         }
         try (var connector = new DeltaLakeConnectorProvider().create(Map.of("warehouse", warehouse.toString()),
                 new RecordingConnectorContext()); var metadata = connector.getMetadata(null)) {
@@ -87,10 +85,26 @@ class DeltaLakePartitionMetadataTest extends DeltaLakeWriteTestBase {
     }
 
     @ParameterizedTest
+    @CsvSource({"dt,NONE,in case", "missing,NONE,is missing", "dt,NAME,in case",
+            "missing,NAME,is missing", "dt,ID,in case", "missing,ID,is missing"})
+    void rejectsMalformedDeclarationsAtEveryPartitionBoundary(String declared,
+            TDeltaLakeColumnMappingMode mode, String diagnostic) throws Exception {
+        Snapshot snapshot = snapshot(List.of(declared), mode);
+        assertRejectedAtEveryBoundary(snapshot, declared.toUpperCase(java.util.Locale.ROOT), diagnostic, declared);
+    }
+
+    @ParameterizedTest
+    @EnumSource(TDeltaLakeColumnMappingMode.class)
+    void rejectsDuplicateDeclarationsAtEveryPartitionBoundary(TDeltaLakeColumnMappingMode mode) throws Exception {
+        Snapshot snapshot = snapshot(List.of("DT", "DT"), mode);
+        assertRejectedAtEveryBoundary(snapshot, "dt", "Duplicate Delta partition column", "DT");
+    }
+
+    @ParameterizedTest
     @EnumSource(TDeltaLakeColumnMappingMode.class)
     void validDeclarationsRetainSqlCaseInsensitiveMatchingAndExcludePartitionStats(TDeltaLakeColumnMappingMode mode)
             throws Exception {
-        Snapshot snapshot = snapshot("DT", mode);
+        Snapshot snapshot = snapshot(List.of("DT"), mode);
         Assertions.assertEquals("DT", DeltaLakeWritePlanProvider.partitionColumn(snapshot, "dt").getName());
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink();
         DeltaLakeWriteSchema.from(snapshot).configure(sink);

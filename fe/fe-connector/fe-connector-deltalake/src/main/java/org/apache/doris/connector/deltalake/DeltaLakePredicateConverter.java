@@ -110,8 +110,8 @@ final class DeltaLakePredicateConverter {
         }
         Set<String> names = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         collectColumnNames(expression, names);
-        List<StructField> fields = partitionColumns.stream().filter(names::contains)
-                .map(name -> DeltaLakePartitionValues.field(schema, name)).toList();
+        List<StructField> fields = DeltaLakePartitionValues.fields(schema, partitionColumns).stream()
+                .filter(field -> names.contains(field.getName())).toList();
         if (fields.stream().noneMatch(this::requiresNormalizedPartitionValue)) {
             return Optional.empty();
         }

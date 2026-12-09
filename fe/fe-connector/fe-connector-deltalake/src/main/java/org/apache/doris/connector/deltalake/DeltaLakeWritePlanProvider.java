@@ -271,8 +271,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     static StructField partitionColumn(Snapshot snapshot, String name) {
-        return snapshot.getPartitionColumnNames().stream().filter(name::equalsIgnoreCase)
-                .findFirst().map(declared -> DeltaLakePartitionValues.field(snapshot.getSchema(), declared))
+        return DeltaLakePartitionValues.fields(snapshot).stream()
+                .filter(field -> name.equalsIgnoreCase(field.getName())).findFirst()
                 .orElseThrow(() -> new DorisConnectorException("Not a Delta Lake partition column: " + name));
     }
 
