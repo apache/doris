@@ -19,7 +19,7 @@
 
 #include <gen_cpp/internal_service.pb.h>
 
-#include <array>
+#include <vector>
 
 #include "common/status.h"
 #include "io/fs/file_reader_writer_fwd.h"
@@ -39,7 +39,7 @@ public:
     Status init(const io::FileSystemSPtr& fs);
     size_t bytes_appended() const;
     Status sync();
-    bool supports_range_sync() const { return _range_fds.back() >= 0; }
+    size_t range_sync_slots() const { return _range_fds.size(); }
     Status sync_range(size_t slot, size_t begin, size_t end);
     Status finalize();
 
@@ -55,7 +55,7 @@ public:
 
 private:
     void _close_range_fds();
-    std::array<int, 2> _range_fds {-1, -1};
+    std::vector<int> _range_fds;
     std::string _file_name;
     io::FileWriterPtr _file_writer;
 };

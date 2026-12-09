@@ -36,7 +36,7 @@ public:
     Status write_wal(Block* block);
     size_t bytes_appended() const { return _wal_writer->bytes_appended(); }
     Status sync();
-    bool supports_range_sync() const { return _wal_writer->supports_range_sync(); }
+    size_t range_sync_slots() const { return _wal_writer->range_sync_slots(); }
     Status sync_range(size_t slot, size_t begin, size_t end) {
         return _wal_writer->sync_range(slot, begin, end);
     }

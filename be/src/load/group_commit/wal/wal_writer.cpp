@@ -54,12 +54,10 @@ WalWriter::~WalWriter() {
 }
 
 void WalWriter::_close_range_fds() {
-    for (int& fd : _range_fds) {
-        if (fd >= 0) {
-            ::close(fd);
-            fd = -1;
-        }
+    for (int fd : _range_fds) {
+        ::close(fd);
     }
+    _range_fds.clear();
 }
 
 Status determine_wal_fs(int64_t db_id, int64_t tb_id, io::FileSystemSPtr& fs) {
@@ -116,12 +114,15 @@ Status WalWriter::init(const io::FileSystemSPtr& fs) {
     // Open independent file descriptions before the first append so each lane
     // observes writeback errors independently. Never bypass an encrypted writer.
     if (config::group_commit_wal_parallel_range_sync && fs == io::global_local_filesystem()) {
-        for (int& fd : _range_fds) {
+        _range_fds.reserve(config::group_commit_wal_sync_max_threads);
+        for (int i = 0; i < config::group_commit_wal_sync_max_threads; ++i) {
+            int fd;
             RETRY_ON_EINTR(fd, ::open(_file_name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
             if (fd < 0) {
                 return io::localfs_error(errno,
                                          fmt::format("open WAL for range sync: {}", _file_name));
             }
+            _range_fds.push_back(fd);
         }
     }
 #endif

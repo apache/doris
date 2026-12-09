@@ -380,25 +380,32 @@ TEST_F(WalReaderWriterTest, WalRangeAcksRequireAContinuousPrefix) {
         auto waiter = std::make_shared<WalSyncWaiter>();
         waiter->finish_dep = std::make_shared<Dependency>(0, 0, label);
         queue._wal_synced_offset = 100;
-        queue._wal_requested_offset = queue._wal_appended_offset = 140;
-        auto first = queue._reserve_wal_range();
-        ASSERT_TRUE(first.has_value());
-        queue._wal_requested_offset = queue._wal_appended_offset = 180;
-        auto second = queue._reserve_wal_range();
-        ASSERT_TRUE(second.has_value());
-        EXPECT_NE(*first, *second);
-        EXPECT_EQ(140, queue._wal_ranges[*second].begin);
-        queue._pending_wal_acks.push_back({180, waiter});
+        constexpr size_t slots = 10;
+        queue._wal_ranges.resize(slots);
+        // Start near the end so the ranges wrap around the ring.
+        queue._wal_range_head = slots - 2;
+        std::array<size_t, slots> reserved;
+        for (size_t i = 0; i < slots; ++i) {
+            queue._wal_requested_offset = queue._wal_appended_offset = 101 + i;
+            auto slot = queue._reserve_wal_range();
+            ASSERT_TRUE(slot.has_value());
+            reserved[i] = *slot;
+            EXPECT_EQ(100 + i, queue._wal_ranges[*slot].begin);
+        }
+        queue._pending_wal_acks.push_back({100 + slots, waiter});
         queue._wal_requested_offset = queue._wal_appended_offset = 240;
-        queue._finish_wal_range(*second, Status::OK());
-        EXPECT_FALSE(waiter->result.has_value());
-        EXPECT_EQ(100, queue._wal_synced_offset);
+        for (size_t i = slots - 1; i > 0; --i) {
+            queue._finish_wal_range(reserved[i], Status::OK());
+            EXPECT_FALSE(waiter->result.has_value());
+            EXPECT_EQ(100, queue._wal_synced_offset);
+        }
         EXPECT_FALSE(queue._reserve_wal_range().has_value());
-        queue._finish_wal_range(*first,
+        queue._finish_wal_range(reserved[0],
                                 fail_first ? Status::IOError("first range failed") : Status::OK());
+        EXPECT_EQ(0, queue._wal_range_count);
         ASSERT_TRUE(waiter->result.has_value());
         EXPECT_EQ(!fail_first, waiter->result->ok());
-        EXPECT_EQ(fail_first ? 100 : 180, queue._wal_synced_offset);
+        EXPECT_EQ(fail_first ? 100 : 100 + slots, queue._wal_synced_offset);
         EXPECT_EQ(!fail_first, queue._reserve_wal_range().has_value());
     }
 }
@@ -410,16 +417,18 @@ TEST_F(WalReaderWriterTest, SyncUnalignedWalRanges) {
     config::group_commit_wal_parallel_range_sync = true;
     WalWriter writer(_s_test_data_path + "/parallel_ranges");
     ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
-    ASSERT_TRUE(writer.supports_range_sync());
+    ASSERT_EQ(config::group_commit_wal_sync_max_threads, writer.range_sync_slots());
     ASSERT_TRUE(writer.append_header("1").ok());
     const size_t header_end = writer.bytes_appended();
     PBlock block;
     generate_block(block, 0);
     ASSERT_TRUE(writer.append_blocks({&block}).ok());
-    ASSERT_TRUE(writer.sync_range(1, header_end, writer.bytes_appended()).ok());
+    ASSERT_TRUE(
+            writer.sync_range(writer.range_sync_slots() - 1, header_end, writer.bytes_appended())
+                    .ok());
     ASSERT_TRUE(writer.sync_range(0, 0, header_end).ok());
     ASSERT_TRUE(writer.finalize().ok());
-    EXPECT_FALSE(writer.supports_range_sync());
+    EXPECT_EQ(0, writer.range_sync_slots());
 }
 #endif
 

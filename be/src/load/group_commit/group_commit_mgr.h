@@ -19,7 +19,6 @@
 
 #include <gen_cpp/PaloInternalService_types.h>
 
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -34,6 +33,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
@@ -161,9 +161,10 @@ private:
         size_t end = 0; // zero denotes a free slot
         bool done = false;
     };
-    std::array<WalSyncRange, 2> _wal_ranges {};
+    std::vector<WalSyncRange> _wal_ranges;
+    size_t _wal_range_head = 0;
+    size_t _wal_range_count = 0;
     size_t _wal_requested_offset = 0;
-    bool _use_range_sync = false;
     bool _wal_range_failed = false;
     bool _wal_sync_in_progress = false;
     bool _wal_closing = false;
