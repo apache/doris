@@ -20,16 +20,22 @@ import org.apache.doris.regression.action.ProfileAction
 suite("test_variant_typed_date_mixed_input", "nonConcurrent") {
     setFeConfigTemporary([enable_variant_v2: true]) {
         sql "set group_commit = 'off_mode'"
-        sql "set debug_variant_enable_doc_mode = false"
+        def debugPointsEnabled = getFeConfig("enable_debug_points").toBoolean()
+        if (debugPointsEnabled) {
+            sql "set debug_variant_enable_doc_mode = false"
+        }
         sql "set time_zone = '+00:00'"
         sql "set enable_sql_cache = false"
         sql "set enable_profile = true"
         sql "set profile_level = 2"
 
-        [false, true].each { typedToSparse ->
+        def layouts = debugPointsEnabled ? [false, true] : [false]
+        layouts.each { typedToSparse ->
             def tableName = "variant_typed_date_mixed_input"
             sql "drop table if exists ${tableName}"
-            sql "set debug_variant_enable_typed_paths_to_sparse = ${typedToSparse}"
+            if (debugPointsEnabled) {
+                sql "set debug_variant_enable_typed_paths_to_sparse = ${typedToSparse}"
+            }
             sql """
                 CREATE TABLE ${tableName} (
                     id INT,
@@ -40,7 +46,9 @@ suite("test_variant_typed_date_mixed_input", "nonConcurrent") {
                 ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
                 PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true")
             """
-            sql "set debug_variant_enable_typed_paths_to_sparse = false"
+            if (debugPointsEnabled) {
+                sql "set debug_variant_enable_typed_paths_to_sparse = false"
+            }
 
             def numbers = /{"hot":1,"d":20240229.0,"dt":20240229123456,"ip4":2130706433,"ip6":1,"a":[20240229123456],"n":9007199254740993,"s":9007199254740993,"sa":[2,null,"null"],"ia":[1,[2],3]}/
             def strings = /{"hot":1,"d":"2024-02-29","dt":"2024-02-29 12:34:56","ip4":"127.0.0.1","ip6":"::1","a":["2024-02-29 12:34:56","bad"],"n":1.5e0,"s":"12","sa":["abc",null,"null"],"ia":[4,null,6]}/
