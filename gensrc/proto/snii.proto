@@ -110,6 +110,8 @@ message SniiSectionRefsPB {
     // Readers that predate this field see an index without norms: filtering still works and
     // scoring is refused.
     optional SniiRegionRefPB sparse_norms = 6;
+    // DICT gram summary (format/dict_gram_summary.h); absent when the writer built none.
+    optional SniiRegionRefPB dict_gram_summary = 7;
 }
 // Stores the gram scheme used to write the index, so readers can split query
 // patterns the same way. Auto mode is resolved before serialization.
