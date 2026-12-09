@@ -49,9 +49,8 @@ suite ("ivf_index_test") {
     qt_sql_l2_topn "select id from ivf_tbl_ann_l2 order by l2_distance_approximate(embedding, [1.0,2.0,3.0]) limit 2;"
 
     sql """drop table if exists ivf_tbl_ann_l2"""
-    test {
-        // missing nlist
-        sql """
+    // nlist omitted: FE persists the default ivf_cluster_rows (see ivf_cluster_rows_test)
+    sql """
         CREATE TABLE ivf_tbl_ann_l2 (
             id INT NOT NULL,
             embedding ARRAY<FLOAT> NOT NULL,
@@ -65,8 +64,8 @@ suite ("ivf_index_test") {
         DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1");
         """
-        exception """nlist of ann index must be specified for ivf/ivf_on_disk type"""
-    }
+    assertTrue((sql "show create table ivf_tbl_ann_l2")[0][1].contains('"ivf_cluster_rows" = "384"'))
+    sql "drop table if exists ivf_tbl_ann_l2"
 
     sql """
     CREATE TABLE ivf_tbl_ann_l2 (

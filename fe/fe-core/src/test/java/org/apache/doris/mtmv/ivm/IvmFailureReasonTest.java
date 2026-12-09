@@ -28,9 +28,16 @@ public class IvmFailureReasonTest {
         // An unusable stream can only be recreated by the COMPLETE path's reconcile step; a
         // PARTITIONS fallback would read the same stream and fail again.
         Assertions.assertTrue(IvmFailureReason.STREAM_UNSUPPORTED.requiresCompleteRefresh());
-        Assertions.assertTrue(IvmFailureReason.MIN_MAX_BOUNDARY_HIT.requiresCompleteRefresh());
-        Assertions.assertTrue(IvmFailureReason.BITMAP_AGG_DELETE.requiresCompleteRefresh());
+        Assertions.assertTrue(IvmFailureReason.NEGATIVE_AGGREGATE_COUNT.requiresCompleteRefresh());
         Assertions.assertTrue(IvmFailureReason.PLAN_SIGNATURE_MISMATCH.requiresCompleteRefresh());
+        // Row-level agg delete fallbacks can be repaired by PARTITIONS refresh on affected PCT
+        // partitions without rebuilding unchanged MV partitions.
+        Assertions.assertFalse(IvmFailureReason.MIN_MAX_BOUNDARY_HIT.requiresCompleteRefresh());
+        Assertions.assertFalse(IvmFailureReason.BITMAP_AGG_DELETE.requiresCompleteRefresh());
+        Assertions.assertTrue(IvmFailureReason.MIN_MAX_BOUNDARY_HIT.allowsPartialPartitionFallback());
+        Assertions.assertTrue(IvmFailureReason.BITMAP_AGG_DELETE.allowsPartialPartitionFallback());
+        Assertions.assertFalse(IvmFailureReason.CHANGELOG_BROKEN.allowsPartialPartitionFallback());
+        Assertions.assertFalse(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED.allowsPartialPartitionFallback());
         Assertions.assertFalse(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED.requiresCompleteRefresh());
     }
 }

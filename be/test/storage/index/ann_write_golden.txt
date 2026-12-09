@@ -27,3 +27,6 @@ snii/hnsw ann.faiss 90042 a0e3af118bfa4a52
 snii/ivf ann.faiss 20779 fa9c11ea5d87cfed
 snii/ivf_on_disk ann.faiss 394 3d9a5d69f332cdad
 snii/ivf_on_disk ann.ivfdata 20480 a55002fc0e1384b5
+# added at a9221b9b641
+v2/hnsw@libc++-arm64 ann.faiss 90042 03812176ba2400e9
+snii/hnsw@libc++-arm64 ann.faiss 90042 03812176ba2400e9

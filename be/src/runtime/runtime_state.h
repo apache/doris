@@ -251,6 +251,7 @@ public:
         DORIS_CHECK(TimezoneUtils::find_cctz_time_zone(_timezone, _timezone_obj));
     }
     const std::string& lc_time_names() const { return _lc_time_names; }
+    void set_lc_time_names(const std::string& lc_time_names) { _lc_time_names = lc_time_names; }
     const TUniqueId& query_id() const { return _query_id; }
     const TUniqueId& fragment_instance_id() const { return _fragment_instance_id; }
     // should only be called in pipeline engine
@@ -671,11 +672,6 @@ public:
         return _query_options.__isset.enable_parallel_scan && _query_options.enable_parallel_scan;
     }
 
-    bool enable_aggregate_function_null_v2() const {
-        return _query_options.__isset.enable_aggregate_function_null_v2 &&
-               _query_options.enable_aggregate_function_null_v2;
-    }
-
     bool enable_prune_nested_column() const {
         return _query_options.__isset.enable_prune_nested_column &&
                _query_options.enable_prune_nested_column;
@@ -920,6 +916,8 @@ public:
         params.hnsw_check_relative_distance = _query_options.hnsw_check_relative_distance;
         params.hnsw_bounded_queue = _query_options.hnsw_bounded_queue;
         params.ivf_nprobe = _query_options.ivf_nprobe;
+        params.ivf_nprobe_ratio =
+                _query_options.__isset.ivf_nprobe_ratio ? _query_options.ivf_nprobe_ratio : 0.0;
         params.ann_index_candidate_rows_threshold =
                 _query_options.__isset.ann_index_candidate_rows_threshold
                         ? _query_options.ann_index_candidate_rows_threshold

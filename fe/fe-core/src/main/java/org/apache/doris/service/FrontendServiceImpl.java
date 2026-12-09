@@ -66,7 +66,6 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.CaseSensibility;
-import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.DuplicatedRequestException;
@@ -96,9 +95,9 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.encryption.EncryptionKey;
-import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.info.TableRefInfo;
 import org.apache.doris.insertoverwrite.InsertOverwriteManager;
 import org.apache.doris.insertoverwrite.InsertOverwriteUtil;
@@ -153,7 +152,6 @@ import org.apache.doris.statistics.repository.ColStatsData;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.Frontend;
 import org.apache.doris.system.SystemInfoService;
-import org.apache.doris.system.SystemInfoService.HostInfo;
 import org.apache.doris.tablefunction.MetadataGenerator;
 import org.apache.doris.thrift.FrontendService;
 import org.apache.doris.thrift.TAbortRemoteTxnRequest;
@@ -348,6 +346,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
+import com.google.common.primitives.Ints;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -391,7 +390,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             CertificateRuntimeAuthFactory.getInstance();
 
     private static final String NOT_MASTER_ERR_MSG = "FE is not master";
-    private static final AtomicInteger GROUP_COMMIT_FOLLOWER_INDEX = new AtomicInteger(0);
 
     private MasterImpl masterImpl;
     private ExecuteEnv exeEnv;
@@ -504,6 +502,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TGetDbsResult getDbNames(TGetDbsParams params) throws TException {
+        return getDbNames(params, true);
+    }
+
+    /** Lists authorized databases with either MySQL display names or raw schema names. */
+    public TGetDbsResult getDbNames(TGetDbsParams params, boolean useMysqlSchemaName) throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get db request: {}", params);
         }
@@ -580,12 +583,13 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     return;
                 }
 
-                if (matcher != null && !matcher.match(getMysqlTableSchema(catalog.getName(), dbName))) {
+                String schemaName = useMysqlSchemaName ? getMysqlTableSchema(catalog.getName(), dbName) : dbName;
+                if (matcher != null && !matcher.match(schemaName)) {
                     return;
                 }
 
                 catalogNames.add(catalog.getName());
-                dbNames.add(getMysqlTableSchema(catalog.getName(), dbName));
+                dbNames.add(schemaName);
                 catalogIds.add(catalog.getId());
                 if (includeDbIds) {
                     dbIds.add(dbId);
@@ -683,6 +687,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TListTableStatusResult listTableStatus(TGetTablesParams params) throws TException {
+        return listTableStatus(params, true);
+    }
+
+    /** Reads table metadata with either MySQL display names or raw schema names. */
+    public TListTableStatusResult listTableStatus(TGetTablesParams params, boolean useMysqlSchemaName)
+            throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get list table request: {}", params);
         }
@@ -720,7 +730,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (params.isSetCatalog()) {
             catalogName = params.catalog;
         }
-        String dbName = getDbNameFromMysqlTableSchema(catalogName, params.db);
+        String dbName = useMysqlSchemaName
+                ? getDbNameFromMysqlTableSchema(catalogName, params.db) : params.db;
         CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
         if (catalog != null) {
             DatabaseIf db = catalog.getDbNullable(dbName);
@@ -987,6 +998,12 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TDescribeTablesResult describeTables(TDescribeTablesParams params) throws TException {
+        return describeTables(params, true);
+    }
+
+    /** Reads table metadata with either MySQL display names or raw schema names. */
+    public TDescribeTablesResult describeTables(TDescribeTablesParams params, boolean useMysqlSchemaName)
+            throws TException {
         if (LOG.isDebugEnabled()) {
             LOG.debug("get desc tables request: {}", params);
         }
@@ -1004,7 +1021,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         } else {
             currentUser = UserIdentity.createAnalyzedUserIdentWithIp(params.user, params.user_ip);
         }
-        String dbName = getDbNameFromMysqlTableSchema(params.catalog, params.db);
+        String dbName = useMysqlSchemaName
+                ? getDbNameFromMysqlTableSchema(params.catalog, params.db) : params.db;
         for (String tableName : tables) {
             if (!Env.getCurrentEnv().getAccessManager()
                     .checkTblPriv(currentUser, params.catalog, dbName, tableName, PrivPredicate.SHOW)) {
@@ -1137,6 +1155,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TFetchSplitBatchResult fetchSplitBatch(TFetchSplitBatchRequest request) throws TException {
         TFetchSplitBatchResult result = new TFetchSplitBatchResult();
+        // Source ids restart from zero with the FE. An old query must not drain a new query's
+        // same-numbered source after reconnecting; absent/zero UUIDs preserve legacy callers.
+        if (request.isSetFeProcessUuid() && request.getFeProcessUuid() != 0
+                && request.getFeProcessUuid() != exeEnv.getProcessUUID()) {
+            result.status = new TStatus(TStatusCode.NOT_FOUND);
+            result.status.addToErrorMsgs("Split source belongs to a different frontend process");
+            return result;
+        }
         SplitSource splitSource =
                 Env.getCurrentEnv().getSplitSourceManager().getSplitSource(request.getSplitSourceId());
         if (splitSource == null) {
@@ -1232,6 +1258,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private TMasterOpResult handleForwardShortcut(TMasterOpRequest params) throws TException {
+        if (params.isSetGroupCommitInfo() && params.getGroupCommitInfo().isCheckTableBlocked()) {
+            return checkGroupCommitTable(params);
+        }
         if (params.isSyncJournalOnly()) {
             return createForwardResultWithJournalSync();
         }
@@ -1247,6 +1276,44 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             return null;
         }
         return handleForwardCancel(params);
+    }
+
+    private TMasterOpResult checkGroupCommitTable(TMasterOpRequest params) throws TException {
+        Env env = Env.getCurrentEnv();
+        if (!env.isMaster()) {
+            throw new TException("Group Commit journal progress check requires the current master");
+        }
+        String tableName = params.getGroupCommitInfo().getTableName();
+        if (Strings.isNullOrEmpty(tableName)) {
+            return createForwardResultWithJournalSync().setStatusCode(TStatusCode.ANALYSIS_ERROR.getValue())
+                    .setErrMessage("Group Commit block check requires a table name");
+        }
+        Database db = env.getInternalCatalog().getDbNullable(params.getDb());
+        if (db == null) {
+            // Match StreamLoadHandler's missing-database status when planning on a follower.
+            return createForwardResultWithJournalSync()
+                    .setStatusCode(TStatusCode.ANALYSIS_ERROR.getValue())
+                    .setErrMessage("unknown database, database=" + params.getDb());
+        }
+        TMasterOpResult result = createForwardResultWithoutJournalSync();
+        try {
+            OlapTable table = (OlapTable) db.getTableOrMetaException(tableName, TableType.OLAP);
+            if (table.isDropped) {
+                throw new MetaNotFoundException("Group Commit table was dropped: " + table.getName());
+            }
+            if (env.getGroupCommitManager().isBlock(table.getId())) {
+                result.setStatusCode(TStatusCode.ANALYSIS_ERROR.getValue());
+                result.setErrMessage("insert table " + table.getId() + GroupCommitPlanner.SCHEMA_CHANGE);
+            } else {
+                result.setStatusCode(TStatusCode.OK.getValue());
+            }
+        } catch (MetaNotFoundException e) {
+            result.setStatusCode(TStatusCode.NOT_FOUND.getValue());
+            result.setErrMessage(e.getDetailMessage());
+        }
+        // Even a blocked or missing table needs a replay position for the follower's LOAD check.
+        result.setMaxJournalId(env.getMaxJournalId());
+        return result;
     }
 
     private TMasterOpResult createForwardResultWithJournalSync() {
@@ -1518,9 +1585,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private TLoadTxnBeginResult loadTxnBeginImpl(TLoadTxnBeginRequest request, String clientIp) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (Strings.isNullOrEmpty(request.getToken())) {
+        if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(), request.getUserIp(), PrivPredicate.LOAD,
                     toForwardedCertificateInfo(request.getCertBasedAuth()));
@@ -1565,10 +1630,20 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (request.isSetToken()) {
             txnCoord.isFromInternal = true;
         }
-        long txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
-                db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
-                txnCoord,
-                TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        long txnId;
+        if (request.isSetTxnInsertSchemaVersions()) {
+            if (!request.isSetTableId() || request.getTableId() != table.getId()) {
+                throw new AnalysisException("Target table changed before transaction begin");
+            }
+            txnId = Env.getCurrentGlobalTransactionMgr().beginTransactionForValues(
+                    db.getId(), table.getId(), request.getLabel(), request.getRequestId(), txnCoord,
+                    TransactionState.LoadJobSourceType.BACKEND_STREAMING, timeoutSecond,
+                    request.getTxnInsertSchemaVersions());
+        } else {
+            txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
+                    db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
+                    txnCoord, TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        }
         TLoadTxnBeginResult result = new TLoadTxnBeginResult();
         result.setTxnId(txnId).setDbId(db.getId());
         return result;
@@ -1789,9 +1864,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private void loadTxnPreCommitImpl(TLoadTxnCommitRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             if (!checkToken(request.getToken())) {
                 throw new AuthenticationException("Invalid token");
             }
@@ -1979,9 +2052,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     // return true if commit success and publish success, return false if publish
     // timeout
     private boolean loadTxnCommitImpl(TLoadTxnCommitRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             if (CollectionUtils.isNotEmpty(request.getTbls())) {
@@ -2118,9 +2189,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Table> tableList = db.getTablesOnIdOrderOrThrowException(tableIdList);
 
         // Step 3: check auth
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             List<String> tables = tableList.stream().map(Table::getName).collect(Collectors.toList());
@@ -2204,9 +2273,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     }
 
     private void loadTxnRollbackImpl(TLoadTxnRollbackRequest request) throws UserException {
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             // multi table load
@@ -2323,9 +2390,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List<Table> tableList = db.getTablesOnIdOrderOrThrowException(tableIdList);
 
         // Step 3: check auth
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (request.isSetToken()) {
+        if (request.isSetToken()) {
             checkTokenOrThrow(request.getToken());
         } else {
             List<String> tables = tableList.stream().map(Table::getName).collect(Collectors.toList());
@@ -2401,20 +2466,26 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return result;
     }
 
+    private OlapTable getRemoteWriteTarget(Database db, String name) throws UserException {
+        if (StringUtils.isEmpty(name)) {
+            throw new AnalysisException("table name is empty");
+        }
+        OlapTable target = (OlapTable) db.getTableOrMetaException(name, TableType.OLAP);
+        if (target.hasChangelog()) {
+            throw new AnalysisException(RemoteOlapTable.CHANGELOG_WRITE_ERROR);
+        }
+        return target;
+    }
+
     private long beginRemoteTxnImpl(TBeginRemoteTxnRequest request)
-            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
-            QuotaExceedException, MetaNotFoundException {
+            throws UserException {
 
         String fullDbName = request.getDb();
         Database db = Env.getCurrentInternalCatalog().getDbNullable(fullDbName);
         if (db == null) {
             throw new MetaNotFoundException("unknown database, database=" + fullDbName);
         }
-        if (StringUtils.isEmpty(request.getTbl())) {
-            throw new AnalysisException("table name is empty");
-        }
-        TableIf tableIf = db.getTableOrMetaException(request.getTbl(), TableType.OLAP);
-        OlapTable table = (OlapTable) tableIf;
+        OlapTable table = getRemoteWriteTarget(db, request.getTbl());
 
         long timeoutMs = request.getTimeoutMs();
         long timeoutSecond = timeoutMs > 0 ? TimeUnit.MILLISECONDS.toSeconds(timeoutMs)
@@ -2471,11 +2542,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (db == null) {
             throw new MetaNotFoundException("unknown database, database=" + dbName);
         }
-        if (StringUtils.isEmpty(request.getTbl())) {
-            throw new AnalysisException("table name is empty");
-        }
-        TableIf tableIf = db.getTableOrMetaException(request.getTbl(), TableType.OLAP);
-        OlapTable table = (OlapTable) tableIf;
+        OlapTable table = getRemoteWriteTarget(db, request.getTbl());
+        // The destination checks every local index. A sender's cached metadata can predate a completed rollup.
         return Env.getCurrentGlobalTransactionMgr().commitAndPublishTransaction(
                 db, Lists.newArrayList(table),
                 request.getTxnId(),
@@ -3021,88 +3089,43 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 EtlJobType.INSERT, createTime, failMsg, trackingUrl, firstErrorMsg, userIdentity, -1);
     }
 
-    private static int nextGroupCommitFollowerIndex(int followerCount) {
-        return Math.floorMod(GROUP_COMMIT_FOLLOWER_INDEX.getAndIncrement(), followerCount);
-    }
-
-    private void checkGroupCommitStreamLoadAuth(TStreamLoadPutRequest request) throws AuthenticationException {
-        // Explicit group commit skips loadTxnBegin, so authenticate and authorize the standard Stream Load
-        // request here before it can be forwarded or planned. Requests with load_sql use the separate HTTP
-        // Stream path, whose planner performs its own authorization and whose internal caller uses a token.
+    private void validateGroupCommitStreamLoad(TStreamLoadPutRequest request) throws UserException {
+        // Explicit Group Commit skips loadTxnBegin. The separate load_sql planner handles its own authorization.
         if (!Strings.isNullOrEmpty(request.getLoadSql()) || !request.isSetGroupCommitMode()
                 || request.getGroupCommitMode().equalsIgnoreCase("off_mode")) {
             return;
         }
 
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (Strings.isNullOrEmpty(request.getToken())) {
+        boolean hasToken = !Strings.isNullOrEmpty(request.getToken());
+        if (hasToken) {
+            checkTokenOrThrow(request.getToken());
+        }
+
+        TMasterOpResult validation = null;
+        Env env = Env.getCurrentEnv();
+        if (!env.isMaster()) {
+            ConnectContext ctx = new ConnectContext();
+            ctx.setEnv(env);
+            ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(request.getUser(), "%"));
+            int timeoutMs = request.isSetThriftRpcTimeoutMs() ? Ints.saturatedCast(request.getThriftRpcTimeoutMs())
+                    : 5000;
+            validation = new MasterOpExecutor(ctx)
+                    .syncJournalAndGetGroupCommitTableStatus(request.getDb(), request.getTbl(), timeoutMs);
+        }
+
+        // On a follower, check LOAD privileges after replaying the master's journal.
+        if (!hasToken) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(), request.getUserIp(), PrivPredicate.LOAD,
                     toForwardedCertificateInfo(request.getCertBasedAuth()));
-        } else {
-            checkTokenOrThrow(request.getToken());
         }
-    }
-
-    private TStreamLoadPutResult forwardGroupCommitStreamLoad(TStreamLoadPutRequest request) {
-        HostInfo selfNode = Env.getCurrentEnv().getSelfNode();
-        List<Frontend> followers = Env.getCurrentEnv().getFrontends(FrontendNodeType.FOLLOWER).stream()
-                .filter(fe -> fe.isAlive() && !(fe.getHost().equals(selfNode.getHost())
-                        && fe.getEditLogPort() == selfNode.getPort())).collect(
-                        Collectors.toList());
-        if (CollectionUtils.isEmpty(followers)) {
-            return null;
-        }
-
-        // check table enable light_schema_change and group commit does not block for schema change
-        TStreamLoadPutResult result = new TStreamLoadPutResult();
-        TStatus status = new TStatus(TStatusCode.OK);
-        result.setStatus(status);
-        try {
-            Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(request.getDb());
-            OlapTable table = (OlapTable) db.getTableOrDdlException(request.getTbl());
-            if (!table.getTableProperty().getUseSchemaLightChange()) {
-                status.setStatusCode(TStatusCode.ANALYSIS_ERROR);
-                status.addToErrorMsgs(
-                        "table light_schema_change is false, can't do stream load with group commit mode");
-                return result;
+        if (validation != null) {
+            // An unauthorized caller must not see the master's table lookup or schema-change error.
+            if (validation.getStatusCode() == TStatusCode.NOT_FOUND.getValue()) {
+                throw new MetaNotFoundException(validation.getErrMessage());
             }
-            if (Env.getCurrentEnv().getGroupCommitManager().isBlock(table.getId())) {
-                String msg = "insert table " + table.getId() + GroupCommitPlanner.SCHEMA_CHANGE;
-                LOG.info(msg);
-                status.setStatusCode(TStatusCode.ANALYSIS_ERROR);
-                status.addToErrorMsgs(msg);
-                return result;
-            }
-        } catch (Exception e) {
-            LOG.warn("failed to pre-check group commit stream load, fallback to local. db={}, tbl={}",
-                    request.getDb(), request.getTbl(), e);
-            return null;
+            MasterOpExecutor.checkGroupCommitResult(validation, "Master failed to validate Group Commit planning");
         }
-
-        int idx = nextGroupCommitFollowerIndex(followers.size());
-        Frontend follower = followers.get(idx);
-        TNetworkAddress address = new TNetworkAddress(follower.getHost(), follower.getRpcPort());
-        LOG.info("forward group commit stream load put to follower {}, db={}, tbl={}, groupCommitMode={}",
-                address, request.getDb(), request.getTbl(), request.getGroupCommitMode());
-        FrontendService.Client client = null;
-        boolean ok = false;
-        try {
-            client = ClientPool.frontendPool.borrowObject(address);
-            TStreamLoadPutResult streamLoadPutResult = client.streamLoadPut(request);
-            ok = true;
-            return streamLoadPutResult;
-        } catch (Exception e) {
-            LOG.warn("failed to forward stream load put to follower: {}, fallback to local", address, e);
-        } finally {
-            if (ok) {
-                ClientPool.frontendPool.returnObject(address, client);
-            } else {
-                ClientPool.frontendPool.invalidateObject(address, client);
-            }
-        }
-        return null;
     }
 
     @Override
@@ -3113,23 +3136,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                     ThriftLogHelper.requestForLog(request), clientAddr);
         }
 
-        String groupCommitMode = request.getGroupCommitMode();
         TStreamLoadPutResult result = new TStreamLoadPutResult();
         TStatus status = new TStatus(TStatusCode.OK);
         result.setStatus(status);
 
-        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result, clientAddr);
+        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, null, result);
 
         try {
-            checkGroupCommitStreamLoadAuth(request);
-            if (groupCommitMode != null && !groupCommitMode.equals("off_mode") && Env.getCurrentEnv().isMaster()
-                    && Config.enable_forward_group_commit_stream_load_to_follower) {
-                TStreamLoadPutResult forwardedResult = forwardGroupCommitStreamLoad(request);
-                if (forwardedResult != null) {
-                    return forwardedResult;
-                }
-            }
-
+            validateGroupCommitStreamLoad(request);
             streamLoadHandler.setCloudCluster();
 
             List<TPipelineWorkloadGroup> tWorkloadGroupList = null;
@@ -3155,7 +3169,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 result.pipeline_params.setWorkloadGroups(tWorkloadGroupList);
             }
         } catch (MetaNotFoundException e) {
-            LOG.warn("failed to rollback txn, id: {}, label: {}", request.getTxnId(), request.getLabel(), e);
             status.setStatusCode(TStatusCode.NOT_FOUND);
             status.addToErrorMsgs(e.getMessage());
         } catch (UserException e) {
@@ -3190,8 +3203,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         List planFragmentParamsList = new ArrayList<>();
         multiTableFragmentInstanceIdIndexMap.putIfAbsent(request.getTxnId(), new AtomicInteger(1));
         AtomicInteger index = multiTableFragmentInstanceIdIndexMap.get(request.getTxnId());
-        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, index, null,
-                                                                    getClientAddrAsString());
+        StreamLoadHandler streamLoadHandler = new StreamLoadHandler(request, index, null);
         try {
             streamLoadHandler.generatePlan();
             planFragmentParamsList.addAll(streamLoadHandler.getFragmentParams());
@@ -3281,19 +3293,19 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
         ConnectContext ctx = ConnectContext.get();
 
-        if (request.isSetAuthCode()) {
-            // TODO: deprecated, removed in 3.1, use token instead.
-        } else if (Strings.isNullOrEmpty(request.getToken())) {
+        if (Strings.isNullOrEmpty(request.getToken())) {
             checkSingleTablePasswordAndPrivs(request.getUser(), request.getPasswd(), request.getDb(),
                     request.getTbl(),
                     request.getUserIp(), PrivPredicate.LOAD);
+        } else {
+            checkTokenOrThrow(request.getToken());
         }
         if (request.isSetMemtableOnSinkNode()) {
             ctx.getSessionVariable().enableMemtableOnSinkNode = request.isMemtableOnSinkNode();
         } else {
             ctx.getSessionVariable().enableMemtableOnSinkNode = Config.stream_load_default_memtable_on_sink_node;
         }
-        ctx.getSessionVariable().groupCommit = request.getGroupCommitMode();
+        ctx.getSessionVariable().setGroupCommit(request.getGroupCommitMode());
         ctx.getSessionVariable().setEnableInsertStrict(false);
         if (request.isSetPartialUpdate() && !request.isPartialUpdate()) {
             ctx.getSessionVariable().setEnableUniqueKeyPartialUpdate(false);
@@ -5476,7 +5488,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             boolean enableAdaptiveRandomBucket, String resultName) throws UserException {
         long partitionId = partition.getId();
         PartitionItem partitionItem = partitionInfo.getItem(partitionId);
-        if (partitionItem == null) {
+        // Unpartitioned temporary partitions have no partition item or boundary keys.
+        if (partitionItem == null && partitionInfo.getType() != PartitionType.UNPARTITIONED) {
             throw new UserException(String.format(
                     "partition item of %s was dropped concurrently while building %s result, please retry",
                     partitionLabel, resultName));

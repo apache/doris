@@ -53,6 +53,8 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -62,13 +64,13 @@ using namespace testing;
 class ScopedIndexBuilderDebugPoints {
 public:
     ScopedIndexBuilderDebugPoints() : _debug_points_enabled(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->clear();
     }
 
     ~ScopedIndexBuilderDebugPoints() {
         DebugPoints::instance()->clear();
-        config::enable_debug_points = _debug_points_enabled;
+        test::set_config(config::enable_debug_points, _debug_points_enabled);
     }
 
     void enable(const std::string& name) { DebugPoints::instance()->add(name); }
@@ -78,6 +80,9 @@ private:
 };
 
 class IndexBuilderTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         char buffer[MAX_PATH_LEN];
@@ -96,7 +101,7 @@ protected:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 0;
@@ -127,9 +132,12 @@ protected:
     }
 
     void TearDown() override {
-        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
-        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        // The tablet refers to the engine, and the searcher cache goes back only after both are
+        // gone. The files go last, so a failed delete cannot skip putting ExecEnv back.
         _tablet.reset();
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(_previous_searcher_cache);
+        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
     }
 
     void create_tablet_schema(TabletSchemaSPtr tablet_schema, KeysType keystype,
@@ -194,38 +202,10 @@ protected:
         return tablet_meta;
     }
 
-    // Helper to create rowset meta
-    void init_rs_meta(RowsetMetaSharedPtr& rs_meta, TabletSchemaSPtr tablet_schema, int64_t start,
-                      int64_t end) {
-        RowsetMetaPB rowset_meta_pb;
-        rowset_meta_pb.set_rowset_id(540081);
-        rowset_meta_pb.set_tablet_id(15673);
-        rowset_meta_pb.set_tablet_schema_hash(567997577);
-        rowset_meta_pb.set_rowset_type(RowsetTypePB::BETA_ROWSET);
-        rowset_meta_pb.set_rowset_state(RowsetStatePB::VISIBLE);
-        rowset_meta_pb.set_start_version(start);
-        rowset_meta_pb.set_end_version(end);
-        rowset_meta_pb.set_num_rows(3929);
-        rowset_meta_pb.set_total_disk_size(84699);
-        rowset_meta_pb.set_data_disk_size(84464);
-        rowset_meta_pb.set_index_disk_size(235);
-        rowset_meta_pb.set_num_segments(2);
-
-        rs_meta->init_from_pb(rowset_meta_pb);
-        rs_meta->set_tablet_schema(tablet_schema);
-    }
-
-    void prepare_single_index_build(int64_t rowset_id, bool with_commit_tso = false) {
-        if (with_commit_tso) {
-            _tablet_schema->append_column(*create_commit_tso_column(3));
-        }
-        auto tablet_path = _absolute_dir + "/" + std::to_string(rowset_id);
-        _tablet->_tablet_path = tablet_path;
-        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
-        ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
-
+    RowsetWriterContext single_index_writer_context(const std::string& tablet_path,
+                                                    Version version) {
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(rowset_id);
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
         writer_context.tablet_id = _tablet->tablet_id();
         writer_context.tablet_schema_hash = _tablet_meta->schema_hash();
         writer_context.partition_id = 10;
@@ -233,8 +213,40 @@ protected:
         writer_context.tablet_path = tablet_path;
         writer_context.rowset_state = VISIBLE;
         writer_context.tablet_schema = _tablet_schema;
-        writer_context.version = Version(10, 10);
+        writer_context.version = version;
+        return writer_context;
+    }
 
+    void prepare_single_index_build(int64_t tablet_dir_id, bool with_commit_tso = false) {
+        if (with_commit_tso) {
+            _tablet_schema->append_column(*create_commit_tso_column(3));
+        }
+        auto tablet_path = _absolute_dir + "/" + std::to_string(tablet_dir_id);
+        _tablet->_tablet_path = tablet_path;
+        ASSERT_TRUE(io::global_local_filesystem()->delete_directory(tablet_path).ok());
+        ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet_path).ok());
+
+        RowsetSharedPtr rowset;
+        ASSERT_NO_FATAL_FAILURE(add_rowset_with_rows(Version(10, 10), with_commit_tso, &rowset));
+
+        TOlapTableIndex index;
+        index.index_id = 101;
+        index.index_name = "k1_index";
+        index.columns.emplace_back("k1");
+        index.column_unique_ids.push_back(1);
+        index.index_type = TIndexType::INVERTED;
+        _alter_indexes.push_back(std::move(index));
+    }
+
+    Status build_single_index() {
+        IndexBuilder builder(*_engine_ref, _tablet, _columns, _alter_indexes, false);
+        RETURN_IF_ERROR(builder.init());
+        return builder.do_build_inverted_index();
+    }
+
+    // Adds a rowset with eight rows.
+    void add_rowset_with_rows(Version version, bool with_commit_tso, RowsetSharedPtr* rowset) {
+        auto writer_context = single_index_writer_context(_tablet->tablet_path(), version);
         auto result = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
         ASSERT_TRUE(result.has_value()) << result.error();
         auto rowset_writer = std::move(result).value();
@@ -253,24 +265,18 @@ protected:
         block.set_columns(std::move(columns));
         ASSERT_TRUE(rowset_writer->add_block(&block).ok());
         ASSERT_TRUE(rowset_writer->flush().ok());
-
-        RowsetSharedPtr rowset;
-        ASSERT_TRUE(rowset_writer->build(rowset).ok());
-        ASSERT_TRUE(_tablet->add_rowset(rowset).ok());
-
-        TOlapTableIndex index;
-        index.index_id = 101;
-        index.index_name = "k1_index";
-        index.columns.emplace_back("k1");
-        index.column_unique_ids.push_back(1);
-        index.index_type = TIndexType::INVERTED;
-        _alter_indexes.push_back(std::move(index));
+        ASSERT_TRUE(rowset_writer->build(*rowset).ok());
+        ASSERT_TRUE(_tablet->add_rowset(*rowset).ok());
     }
 
-    Status build_single_index() {
-        IndexBuilder builder(*_engine_ref, _tablet, _columns, _alter_indexes, false);
-        RETURN_IF_ERROR(builder.init());
-        return builder.do_build_inverted_index();
+    // Adds a rowset without rows, such as the [0-1] rowset a tablet starts with.
+    void add_empty_rowset(Version version, RowsetSharedPtr* rowset) {
+        auto writer_context = single_index_writer_context(_tablet->tablet_path(), version);
+        auto result = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        ASSERT_TRUE(result.value()->build(*rowset).ok());
+        ASSERT_EQ((*rowset)->num_segments(), 0);
+        ASSERT_TRUE(_tablet->add_rowset(*rowset).ok());
     }
 
     // One SNII inverted index for the schema/plan helpers below.
@@ -353,7 +359,7 @@ protected:
                                      const std::string& tablet_path,
                                      RowsetSharedPtr* rowset) const {
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(15691);
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
         writer_context.tablet_id = tablet->tablet_id();
         writer_context.tablet_schema_hash = tablet->schema_hash();
         writer_context.partition_id = 10;
@@ -468,7 +474,7 @@ protected:
         ASSERT_TRUE(create_snii_drop_tablet(tablet_schema, tablet_path, tablet).ok());
 
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(id);
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
         writer_context.tablet_id = (*tablet)->tablet_id();
         writer_context.tablet_schema_hash = (*tablet)->schema_hash();
         writer_context.partition_id = 10;
@@ -665,8 +671,8 @@ protected:
     // Builds a k2 index over a rowset whose schema owns a k1 index that was never
     // written, and returns the index ids present in the output rowset's index
     // file. `leave_empty_index_file` picks between the two shapes a source
-    // segment with no index content can have on disk: a zero-byte file (read as
-    // INVERTED_INDEX_BYPASS) or no file at all (INVERTED_INDEX_FILE_NOT_FOUND).
+    // segment with no index content can have on disk: a zero-byte file or no file
+    // at all. Both are read as INVERTED_INDEX_FILE_NOT_FOUND.
     //
     // The rowset is written BEFORE the schema gains k1, so k1 has no content
     // anywhere and nothing can be lost by either shape. That is not an artifact
@@ -674,7 +680,7 @@ protected:
     // index opened a directory, and every non-VARIANT index opens its directory
     // eagerly in IndexColumnWriter::create(). A zero-byte file therefore cannot
     // be a former home of some other index's data.
-    std::set<int64_t> build_k2_index_over_unwritten_k1(int64_t tablet_id, int64_t rowset_id,
+    std::set<int64_t> build_k2_index_over_unwritten_k1(int64_t tablet_id, int64_t source_tablet_id,
                                                        bool leave_empty_index_file) {
         auto tablet_path = _absolute_dir + "/" + std::to_string(tablet_id);
         _tablet->_tablet_path = tablet_path;
@@ -683,12 +689,12 @@ protected:
 
         RowsetSharedPtr rowset;
         RowsetWriterContext writer_context;
-        writer_context.rowset_id.init(rowset_id);
-        writer_context.tablet_id = rowset_id;
+        writer_context.rowset_id = _engine_ref->next_rowset_id();
+        writer_context.tablet_id = source_tablet_id;
         writer_context.tablet_schema_hash = 567997577;
         writer_context.partition_id = 10;
         writer_context.rowset_type = BETA_ROWSET;
-        writer_context.tablet_path = _absolute_dir + "/" + std::to_string(rowset_id);
+        writer_context.tablet_path = _absolute_dir + "/" + std::to_string(source_tablet_id);
         writer_context.rowset_state = VISIBLE;
         writer_context.tablet_schema = _tablet_schema;
         writer_context.version.first = 10;
@@ -743,9 +749,7 @@ protected:
             auto reader = std::make_unique<segment_v2::IndexFileReader>(
                     io::global_local_filesystem(), source_prefix, InvertedIndexStorageFormatPB::V2);
             auto st = reader->init();
-            EXPECT_TRUE(leave_empty_index_file ? st.is<ErrorCode::INVERTED_INDEX_BYPASS>()
-                                               : st.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>())
-                    << st;
+            EXPECT_TRUE(st.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>()) << st;
         }
 
         TOlapTableIndex k2_index;
@@ -795,6 +799,12 @@ protected:
     std::string _current_dir;
     std::string _absolute_dir;
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
+    // ExecEnv's searcher cache before SetUp installed _inverted_index_searcher_cache, which the
+    // fixture frees. Without putting it back, a later case in the process that reaches
+    // InvertedIndexSearcherCache::instance() without installing its own (BetaRowset::remove()
+    // does when it drops an indexed rowset) uses freed memory instead of failing on null.
+    InvertedIndexSearcherCache* _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
 
     constexpr static uint32_t MAX_PATH_LEN = 1024;
     constexpr static std::string_view dest_dir = "./ut_dir/index_builder_test";
@@ -939,6 +949,109 @@ TEST_F(IndexBuilderTest, HandleSingleRowsetPreservesOrdinaryAppendFailure) {
     EXPECT_EQ(status.msg(), "debug point: handle_single_rowset_write_inverted_index_data_error");
 }
 
+// A storage policy moved a rowset with data to remote storage. BUILD INDEX cannot write index
+// files there, so it must fail and name the rowset instead of skipping it and reporting success.
+TEST_F(IndexBuilderTest, BuildFailsOnCooledRowsetWithData) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16607));
+    auto source = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(source, nullptr);
+    ASSERT_GT(source->num_segments(), 0);
+    source->rowset_meta()->set_resource_id("remote_resource");
+    ASSERT_FALSE(source->is_local());
+
+    auto status = build_single_index();
+
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>()) << status;
+    EXPECT_THAT(status.msg(), HasSubstr(fmt::format("tablet_id={}", _tablet->tablet_id())));
+    EXPECT_THAT(status.msg(), HasSubstr(source->rowset_id().to_string()));
+    EXPECT_THAT(status.msg(), HasSubstr("[10-10]"));
+    auto current = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), source->rowset_id());
+    EXPECT_FALSE(current->tablet_schema()->has_inverted_index_with_index_id(101));
+}
+
+// A tablet that keeps receiving loads has its older rowsets cooled and its newer ones local.
+// The failed build must not index the local rowsets either, so it changes nothing on the tablet.
+TEST_F(IndexBuilderTest, BuildFailsOnCooledRowsetWithoutIndexingLocalRowsets) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16611));
+    auto cooled = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(cooled, nullptr);
+    cooled->rowset_meta()->set_resource_id("remote_resource");
+    RowsetSharedPtr local;
+    ASSERT_NO_FATAL_FAILURE(add_rowset_with_rows(Version(11, 11), false, &local));
+    ASSERT_TRUE(local->is_local());
+
+    auto status = build_single_index();
+
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>()) << status;
+    auto current = _tablet->get_rowset_by_version(Version(11, 11));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), local->rowset_id());
+    EXPECT_FALSE(current->tablet_schema()->has_inverted_index_with_index_id(101));
+}
+
+// Cooldown also moves rowsets without rows, such as [0-1]. They have no data to index, so the
+// build still covers the local rowsets and succeeds.
+TEST_F(IndexBuilderTest, BuildSkipsCooledEmptyRowset) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16608));
+    RowsetSharedPtr empty_rowset;
+    ASSERT_NO_FATAL_FAILURE(add_empty_rowset(Version(0, 1), &empty_rowset));
+    empty_rowset->rowset_meta()->set_resource_id("remote_resource");
+    auto source = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(source, nullptr);
+
+    auto status = build_single_index();
+
+    ASSERT_TRUE(status.ok()) << status;
+    auto built = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(built, nullptr);
+    EXPECT_NE(built->rowset_id(), source->rowset_id());
+    EXPECT_TRUE(built->tablet_schema()->has_inverted_index_with_index_id(101));
+    auto cooled = _tablet->get_rowset_by_version(Version(0, 1));
+    ASSERT_NE(cooled, nullptr);
+    EXPECT_EQ(cooled->rowset_id(), empty_rowset->rowset_id());
+}
+
+// A rowset cooled after its index was built has nothing left to build, so a resent task succeeds.
+TEST_F(IndexBuilderTest, BuildSkipsCooledRowsetThatHasTheIndex) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16609));
+    auto status = build_single_index();
+    ASSERT_TRUE(status.ok()) << status;
+    auto built = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(built, nullptr);
+    ASSERT_TRUE(built->tablet_schema()->has_inverted_index_with_index_id(101));
+    built->rowset_meta()->set_resource_id("remote_resource");
+
+    status = build_single_index();
+
+    EXPECT_TRUE(status.ok()) << status;
+    auto current = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), built->rowset_id());
+}
+
+// DROP INDEX skips a cooled rowset that has the index instead of failing, and leaves the remote
+// rowset as it is.
+TEST_F(IndexBuilderTest, DropSkipsCooledRowset) {
+    ASSERT_NO_FATAL_FAILURE(prepare_single_index_build(16610));
+    auto status = build_single_index();
+    ASSERT_TRUE(status.ok()) << status;
+    auto built = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(built, nullptr);
+    ASSERT_GT(built->num_segments(), 0);
+    built->rowset_meta()->set_resource_id("remote_resource");
+
+    IndexBuilder drop_builder(*_engine_ref, _tablet, _columns, _alter_indexes, true);
+    ASSERT_TRUE(drop_builder.init().ok());
+    status = drop_builder.do_build_inverted_index();
+
+    EXPECT_TRUE(status.ok()) << status;
+    auto current = _tablet->get_rowset_by_version(Version(10, 10));
+    ASSERT_NE(current, nullptr);
+    EXPECT_EQ(current->rowset_id(), built->rowset_id());
+}
+
 TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
     // 0. prepare tablet path
     auto tablet_path = _absolute_dir + "/" + std::to_string(15676);
@@ -960,7 +1073,7 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15676);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15676;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1046,24 +1159,25 @@ TEST_F(IndexBuilderTest, DropInvertedIndexTest) {
     bool dir_exists = false;
     EXPECT_TRUE(io::global_local_filesystem()->list(tablet_path, true, &files, &dir_exists).ok());
     EXPECT_TRUE(dir_exists);
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15676_0.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == source_rowset_id + "_0.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15676_0.dat") != std::string::npos) {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -1108,7 +1222,7 @@ TEST_F(IndexBuilderTest, DropAnnIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15676);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15676;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1211,24 +1325,25 @@ TEST_F(IndexBuilderTest, DropAnnIndexTest) {
     bool dir_exists = false;
     EXPECT_TRUE(io::global_local_filesystem()->list(tablet_path, true, &files, &dir_exists).ok());
     EXPECT_TRUE(dir_exists);
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15676_0.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == source_rowset_id + "_0.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15676_0.dat") != std::string::npos) {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -1252,7 +1367,7 @@ TEST_F(IndexBuilderTest, BuildInvertedIndexAfterWritingDataTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15673);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15673;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1395,7 +1510,7 @@ TEST_F(IndexBuilderTest, BuildInvertedIndexAfterWritingDataTest) {
 // nothing to carry over, and every requested index is built from the raw columns.
 TEST_F(IndexBuilderTest, BuildIndexOverEmptyIndexFileTest) {
     // Without tolerating the empty index file this fails the whole ALTER with
-    // [E-6004]inverted index file ... is empty.
+    // [E-6003]inverted index file ... is empty.
     EXPECT_EQ(build_k2_index_over_unwritten_k1(14695, 15695, true), (std::set<int64_t> {2}));
 }
 
@@ -1440,7 +1555,7 @@ TEST_F(IndexBuilderTest, BuildAnnIndexAfterWritingDataTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15686);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15686;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1603,7 +1718,7 @@ TEST_F(IndexBuilderTest, AddIndexWhenOneExistsTest) {
 
     // 3. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15675);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15675;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1773,7 +1888,7 @@ TEST_F(IndexBuilderTest, AddIndexWhenOneExistsTestV1) {
 
     // 6. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15674);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15674;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -1922,7 +2037,7 @@ TEST_F(IndexBuilderTest, MultiSegmentBuildIndexTest) {
 
     // 2. Create a rowset writer context with segment size set to trigger multiple segments
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15677);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15677;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2076,7 +2191,7 @@ TEST_F(IndexBuilderTest, NonExistentColumnIndexTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15678);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15678;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2252,7 +2367,7 @@ TEST_F(IndexBuilderTest, RenameColumnIndexTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15679);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15679;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2408,7 +2523,7 @@ TEST_F(IndexBuilderTest, AddNonExistentColumnIndexWhenOneExistsTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15679);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15679;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2582,7 +2697,7 @@ TEST_F(IndexBuilderTest, AddNonExistentColumnIndexWhenOneExistsTestV1) {
 
     // 7. Create rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15680);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15680;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2734,7 +2849,7 @@ TEST_F(IndexBuilderTest, NonNullIndexDataTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15681);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15681;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2860,7 +2975,7 @@ TEST_F(IndexBuilderTest, NonExistentColumnUniqueIdTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15682);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15682;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -2993,7 +3108,7 @@ TEST_F(IndexBuilderTest, DropIndexV1FormatTest) {
 
     // 7. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15683);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15683;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3078,24 +3193,25 @@ TEST_F(IndexBuilderTest, DropIndexV1FormatTest) {
     EXPECT_TRUE(dir_exists);
 
     // Verify no index files in the new directory
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    const std::string source_rowset_id = rowset->rowset_id().to_string();
+    const std::string new_rowset_id = builder._output_rowsets[0]->rowset_id().to_string();
     int new_idx_file_count = 0;
     int new_dat_file_count = 0;
     int old_idx_file_count = 0;
     int old_dat_file_count = 0;
     for (const auto& file : files) {
-        std::string filename = file.file_name;
-        if (filename.find("15683_0_1.idx") != std::string::npos) {
+        const std::string& filename = file.file_name;
+        if (filename == source_rowset_id + "_0_1.idx") {
             old_idx_file_count++;
         }
-        if (filename.find("15683_0.dat") != std::string::npos) {
+        if (filename == source_rowset_id + "_0.dat") {
             old_dat_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0_1.idx") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0_1.idx") {
             new_idx_file_count++;
         }
-        if (filename.find("020000000000000100000000000000000000000000000000_0.dat") !=
-            std::string::npos) {
+        if (filename == new_rowset_id + "_0.dat") {
             new_dat_file_count++;
         }
     }
@@ -3119,7 +3235,7 @@ TEST_F(IndexBuilderTest, ResourceCleanupTest) {
 
     // 2. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15684);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15684;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3217,8 +3333,9 @@ TEST_F(IndexBuilderTest, ResourceCleanupTest) {
     EXPECT_TRUE(io::global_local_filesystem()->exists(tablet_path, &exists).ok());
     EXPECT_TRUE(exists);
 
-    auto rowset_id = extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat");
-    EXPECT_TRUE(_engine_ref->check_rowset_id_in_unused_rowsets(rowset_id))
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
+    EXPECT_TRUE(
+            _engine_ref->check_rowset_id_in_unused_rowsets(builder._output_rowsets[0]->rowset_id()))
             << "Rowset id should be in unused rowsets";
 }
 
@@ -3276,7 +3393,7 @@ TEST_F(IndexBuilderTest, ArrayTypeIndexTest) {
 
     // 5. Create a rowset writer
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(14685);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 14685;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3346,10 +3463,9 @@ TEST_F(IndexBuilderTest, ArrayTypeIndexTest) {
     EXPECT_TRUE(status.ok()) << status.to_string();
 
     // 10. Verify that the index has been created
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
     std::string segment_path = local_segment_path(
-            tablet->tablet_path(),
-            extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat").to_string(),
-            0);
+            tablet->tablet_path(), builder._output_rowsets[0]->rowset_id().to_string(), 0);
 
     if (tablet_schema->get_inverted_index_storage_format() == InvertedIndexStorageFormatPB::V1) {
         // V1 format
@@ -3717,7 +3833,7 @@ TEST_F(IndexBuilderTest, UniqueKeysTableIndexTest) {
 
     // 2. Create a rowset writer context with segment size set to trigger multiple segments
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15677);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15677;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -3804,10 +3920,9 @@ TEST_F(IndexBuilderTest, UniqueKeysTableIndexTest) {
     EXPECT_TRUE(status.ok()) << status.to_string();
 
     // 9. Verify that the index was created successfully
+    ASSERT_EQ(builder._output_rowsets.size(), 1);
     std::string segment_path = local_segment_path(
-            _tablet->tablet_path(),
-            extract_rowset_id("020000000000000100000000000000000000000000000000_0.dat").to_string(),
-            0);
+            _tablet->tablet_path(), builder._output_rowsets[0]->rowset_id().to_string(), 0);
 
     if (_tablet_schema->get_inverted_index_storage_format() == InvertedIndexStorageFormatPB::V1) {
         auto index_path = InvertedIndexDescriptor::get_index_file_path_v1(
@@ -4116,7 +4231,7 @@ TEST_F(IndexBuilderTest, DropOneIndexNotAffectOtherIndexesOnSameColumnTest) {
 
     // 3. Create a rowset writer context
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15690);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = 15690;
     writer_context.tablet_schema_hash = 567997577;
     writer_context.partition_id = 10;
@@ -4272,6 +4387,19 @@ TEST_F(IndexBuilderTest, DropOneSniiIndexPreservesSurvivingPhysicalIndex) {
 // build; same key with a changed definition -> rebuild, never inherit; a container
 // key the target schema no longer holds is not inherited; two build indexes on one
 // column share one column group (the "scan the column once" pin).
+TEST_F(IndexBuilderTest, SniiBuildRejectsUnsupportedColumnWithoutCrashing) {
+    auto schema = create_snii_schema(
+            {SniiIndexSpec {.index_id = 1, .index_name = "values", .column_unique_id = 2}});
+    schema->mutable_column(schema->field_index(2)).set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    IndexBuilder::SniiIndexRewritePlan plan;
+    plan.build_columns.emplace_back(2, schema->inverted_indexs(2));
+    IndexBuilder builder(*_engine_ref, nullptr, {}, {}, false);
+    auto status = builder._build_snii_indexes_for_segment(schema, plan, nullptr, nullptr);
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>()) << status;
+    EXPECT_NE(status.to_string().find("Generic index builder does not support column"),
+              std::string::npos);
+}
+
 TEST_F(IndexBuilderTest, SniiBuildPlanClassifiesInheritBuildReplaceAndDrop) {
     const auto input_schema = create_snii_schema(
             {SniiIndexSpec {.index_id = 1, .index_name = "idx_a", .column_unique_id = 2}});
@@ -4568,15 +4696,13 @@ TEST_F(IndexBuilderTest, BuildArrayIndexAfterAllEmptyBlock) {
                                                                       {"b", {first + 1}}}));
 }
 
-// A NOT NULL array read batch whose rows are all [] reaches an ANN index too, and a 0-element
-// row is no vector of the index's dim, so the build fails rather than skipping the batch and
-// sliding the vectors after it onto its row ids.
+// With empty-array support disabled, an all-[] read batch must fail the ANN build rather than
+// being skipped and sliding the vectors from the next batch onto the empty rows' ids.
 TEST_F(IndexBuilderTest, BuildAnnIndexRejectsAllEmptyBlock) {
     // The [] rows must fill exactly the first read batch, which the adaptive predictor could cut
     // short of block_row_max.
-    const bool saved_adaptive = config::enable_adaptive_batch_size;
-    Defer restore_config {[&] { config::enable_adaptive_batch_size = saved_adaptive; }};
-    config::enable_adaptive_batch_size = false;
+    test::set_config(config::enable_adaptive_batch_size, false);
+    test::set_config(config::enable_ann_index_empty_array, false);
 
     const auto tablet_path = _absolute_dir + "/15703";
     auto tablet_schema = create_ann_tablet_schema();
@@ -4584,7 +4710,7 @@ TEST_F(IndexBuilderTest, BuildAnnIndexRejectsAllEmptyBlock) {
     ASSERT_TRUE(create_snii_drop_tablet(tablet_schema, tablet_path, &tablet).ok());
 
     RowsetWriterContext writer_context;
-    writer_context.rowset_id.init(15703);
+    writer_context.rowset_id = _engine_ref->next_rowset_id();
     writer_context.tablet_id = tablet->tablet_id();
     writer_context.tablet_schema_hash = tablet->schema_hash();
     writer_context.partition_id = 10;
@@ -4634,7 +4760,10 @@ TEST_F(IndexBuilderTest, BuildAnnIndexRejectsAllEmptyBlock) {
     std::vector<RowsetSharedPtr> output_rowsets;
     const Status status = build_snii_index(tablet, {ann_index}, &output_rowsets);
     EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
-    EXPECT_EQ(status.msg(), "Ann index expect array with 4 dim, got 0.");
+    EXPECT_EQ(status.msg(),
+              "Empty arrays in ANN-indexed columns require enable_ann_index_empty_array=true. "
+              "Writing them prevents downgrade to versions without sparse ANN support. "
+              "Index: arr1_ann_index, row: 0");
 }
 
 } // namespace doris

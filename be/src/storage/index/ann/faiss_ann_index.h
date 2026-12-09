@@ -24,6 +24,7 @@
 // clang-format on
 #include <gen_cpp/olap_file.pb.h>
 
+#include <mutex>
 #include <string>
 
 #include "common/status.h"
@@ -32,6 +33,7 @@
 
 namespace doris::segment_v2 {
 struct IndexSearchParameters;
+struct IVFSearchParameters;
 struct IndexSearchResult;
 /**
  * @brief Build parameters for constructing FAISS-based vector indexes.
@@ -207,6 +209,10 @@ public:
      */
     doris::Status add(Int64 n, const float* vec) override;
 
+    doris::Status add_with_ids(Int64 n, const float* vec, const Int64* rowids) override;
+
+    Int64 get_num_rows_in_index() const override;
+
     /**
      * @brief Returns the minimum number of rows required for training the index.
      *
@@ -226,6 +232,21 @@ public:
      * @param params Build parameters including index type, metric, and dimensions
      */
     void build(const FaissBuildParameter& params);
+
+    /**
+     * @brief nprobe to use for this segment: ceil(nprobe_ratio * real nlist) when nprobe is -1,
+     * otherwise the absolute nprobe; clamped to [1, nlist].
+     */
+    int effective_ivf_nprobe(const IVFSearchParameters& params) const;
+
+    /// Real nlist of the built or loaded IVF index (0 if not IVF).
+    int64_t ivf_nlist() const;
+
+    /**
+     * @brief Rebuild the (untrained, empty) IVF index with a different nlist, keeping every other
+     * build parameter. Used to size nlist from the segment's row count once it is known.
+     */
+    void rebuild_ivf_with_nlist(int nlist);
 
     /**
      * @brief Performs approximate k-nearest neighbor search.
@@ -298,6 +319,11 @@ public:
     }
 
 private:
+    Status _init_indexed_rows();
+
+    // Built lazily for range-search complements. Never serialized: FAISS owns the labels.
+    std::mutex _indexed_rows_mutex;
+    std::unique_ptr<roaring::Roaring> _indexed_rows;
     std::unique_ptr<faiss::Index> _index = nullptr; ///< Underlying FAISS index instance
     std::unique_ptr<faiss::Index> _quantizer = nullptr;
     FaissBuildParameter _params;           ///< Build parameters for the index

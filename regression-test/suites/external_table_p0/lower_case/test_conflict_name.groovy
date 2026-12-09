@@ -17,7 +17,7 @@
 
 suite("test_conflict_name", "p0,external") {
 
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_conflict_name_user"
     String jdbcPassword = "C123_567p"
     String s3_endpoint = getS3Endpoint()

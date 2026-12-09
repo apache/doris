@@ -38,7 +38,7 @@ public class MinBy extends NullableAggregateFunction
         implements BinaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.retArgType(0).args(AnyDataType.INSTANCE_WITHOUT_INDEX, AnyDataType.INSTANCE_WITHOUT_INDEX)
+            FunctionSignature.retArgType(0).args(AnyDataType.INSTANCE_WITHOUT_INDEX, AnyDataType.ORDERING_WITHOUT_INDEX)
     );
 
     /**
@@ -66,6 +66,10 @@ public class MinBy extends NullableAggregateFunction
 
     @Override
     public void checkLegalityBeforeTypeCoercion() {
+        if (getArgument(0).getDataType().isSpatialType()
+                || getArgument(1).getDataType().toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("min_by does not support spatial arguments");
+        }
         if (getArgumentType(1).isOnlyMetricType() && !getArgumentType(1).isArrayType()) {
             throw new AnalysisException(Type.OnlyMetricTypeErrorMsg);
         }

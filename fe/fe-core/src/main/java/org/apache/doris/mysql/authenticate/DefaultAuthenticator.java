@@ -18,14 +18,17 @@
 package org.apache.doris.mysql.authenticate;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.authentication.CredentialType;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.ErrorReport;
+import org.apache.doris.mysql.authenticate.password.ClearPassword;
 import org.apache.doris.mysql.authenticate.password.NativePassword;
 import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.authenticate.password.Password;
 import org.apache.doris.mysql.authenticate.password.PasswordResolver;
 import org.apache.doris.mysql.privilege.AuthenticationProtocol;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
@@ -48,11 +51,6 @@ public class DefaultAuthenticator implements Authenticator {
             LOG.debug("user:{} start to default authenticate.", request.getUserName());
         }
         Password password = request.getPassword();
-        if (!(password instanceof NativePassword)) {
-            return AuthenticateResponse.failedResponse;
-        }
-        NativePassword nativePassword = (NativePassword) password;
-
         List<UserIdentity> currentUserIdentity = Lists.newArrayList();
         AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
         if (Boolean.TRUE.equals(request.getProperties().get("proxyProtocol"))) {
@@ -60,22 +58,56 @@ public class DefaultAuthenticator implements Authenticator {
         }
         boolean passwordResetRequired;
         try {
-            if (request.getUserIdentity() != null) {
-                passwordResetRequired = Env.getCurrentEnv().getAuth().checkPasswordForUserIdentity(
-                        request.getUserIdentity(), request.getRemoteIp(), nativePassword.getRemotePasswd(),
-                        nativePassword.getRandomString(), currentUserIdentity, protocol);
+            if (CredentialType.CLEAR_TEXT_PASSWORD.equals(request.getCredentialType())
+                    && password instanceof ClearPassword) {
+                checkPlainPassword(request, (ClearPassword) password, currentUserIdentity);
+                passwordResetRequired = false;
+            } else if (password instanceof NativePassword) {
+                passwordResetRequired = checkNativePassword(
+                        request, (NativePassword) password, currentUserIdentity, protocol);
             } else {
-                passwordResetRequired = Env.getCurrentEnv().getAuth().checkPassword(request.getUserName(),
-                        request.getRemoteIp(), nativePassword.getRemotePasswd(), nativePassword.getRandomString(),
-                        currentUserIdentity, protocol);
+                return AuthenticateResponse.failedResponse;
             }
         } catch (AuthenticationException e) {
-            ErrorReport.report(e.errorCode, e.msgs);
+            if (ConnectContext.get() == null) {
+                // Single-step protocols have no MySQL QueryState. Only log the server's error code.
+                LOG.warn("Local password authentication refused from '{}': {}",
+                        request.getRemoteIp(), e.errorCode);
+            } else {
+                ErrorReport.report(e.errorCode, e.msgs);
+            }
             return AuthenticateResponse.failedResponse;
         }
         AuthenticateResponse response = new AuthenticateResponse(true, currentUserIdentity.get(0));
         response.setPasswordResetRequired(passwordResetRequired);
         return response;
+    }
+
+    private void checkPlainPassword(AuthenticateRequest request, ClearPassword clearPassword,
+            List<UserIdentity> currentUserIdentity) throws AuthenticationException {
+        if (request.getUserIdentity() != null) {
+            Env.getCurrentEnv().getAuth().checkPlainPasswordForUserIdentity(request.getUserIdentity(),
+                    clearPassword.getPassword(), currentUserIdentity);
+        } else {
+            Env.getCurrentEnv().getAuth().checkLocalPlainPassword(request.getUserName(), request.getRemoteIp(),
+                    clearPassword.getPassword(), currentUserIdentity);
+        }
+    }
+
+    private boolean checkNativePassword(AuthenticateRequest request, NativePassword nativePassword,
+            List<UserIdentity> currentUserIdentity, AuthenticationProtocol protocol) throws AuthenticationException {
+        if (request.getUserIdentity() != null) {
+            return Env.getCurrentEnv().getAuth().checkPasswordForUserIdentity(request.getUserIdentity(),
+                    request.getRemoteIp(), nativePassword.getRemotePasswd(), nativePassword.getRandomString(),
+                    currentUserIdentity, protocol);
+        }
+        return Env.getCurrentEnv().getAuth().checkPassword(request.getUserName(), request.getRemoteIp(),
+                nativePassword.getRemotePasswd(), nativePassword.getRandomString(), currentUserIdentity, protocol);
+    }
+
+    @Override
+    public boolean acceptsSingleStepRequest() {
+        return true;
     }
 
     @Override

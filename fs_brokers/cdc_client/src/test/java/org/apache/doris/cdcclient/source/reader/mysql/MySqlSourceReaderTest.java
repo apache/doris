@@ -17,6 +17,7 @@
 
 package org.apache.doris.cdcclient.source.reader.mysql;
 
+import static io.debezium.connector.mysql.MySqlStreamingChangeEventSource.VECTOR_METADATA_USES_TAG_12;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -37,11 +38,13 @@ import org.apache.flink.cdc.connectors.mysql.source.split.MySqlBinlogSplit;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSnapshotSplit;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.sql.Types;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
@@ -120,7 +123,8 @@ public class MySqlSourceReaderTest {
     void binlogSplitUsesGtidOnlyOffsetWithoutFallingBack() throws Exception {
         String gtid = SERVER_UUID + ":1-3:5-7";
         MySqlSourceReader reader = new MySqlSourceReader();
-        reader.setTableSchemas(new HashMap<>());
+        TableId tableId = TableId.parse("testdb.t_test");
+        reader.setTableSchemas(new HashMap<>(Map.of(tableId, tableChange(tableId, "id"))));
         JobBaseConfig config =
                 new JobBaseConfig(
                         "job-1",
@@ -193,6 +197,60 @@ public class MySqlSourceReaderTest {
         assertTrue(
                 config.getDbzConfiguration()
                         .getBoolean(EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT));
+    }
+
+    @Test
+    void readerConfigsDetectSourceOnceAndIncludeTheFirstResult() throws Exception {
+        for (boolean polarDb : new boolean[] {false, true}) {
+            AtomicInteger queries = new AtomicInteger();
+            MySqlSourceReader reader =
+                    new MySqlSourceReader() {
+                        @Override
+                        boolean isPolarDb(MySqlSourceConfig config, String jobId) {
+                            queries.incrementAndGet();
+                            return polarDb;
+                        }
+                    };
+            sourceConfig(reader, "initial", Map.of());
+            assertEquals(0, queries.get());
+
+            for (String offset :
+                    List.of("initial", "snapshot", "{\"file\":\"mysql-bin.000004\",\"pos\":\"1024\"}")) {
+                MySqlSourceConfig config = sourceConfig(reader, offset, Map.of(), true);
+                assertEquals(
+                        polarDb,
+                        config.getMySqlConnectorConfig()
+                                .getConfig()
+                                .getBoolean(VECTOR_METADATA_USES_TAG_12));
+            }
+            assertEquals(1, queries.get());
+        }
+    }
+
+    @Test
+    void failedSourceDetectionDoesNotCacheMySqlFallback() throws Exception {
+        AtomicInteger queries = new AtomicInteger();
+        MySqlSourceReader reader =
+                new MySqlSourceReader() {
+                    @Override
+                    boolean isPolarDb(MySqlSourceConfig config, String jobId) {
+                        if (queries.incrementAndGet() == 1) {
+                            throw new RuntimeException("probe failed");
+                        }
+                        return true;
+                    }
+                };
+        InvocationTargetException error =
+                assertThrows(
+                        InvocationTargetException.class,
+                        () -> sourceConfig(reader, "initial", Map.of(), true));
+        assertEquals("probe failed", error.getCause().getMessage());
+        assertTrue(
+                sourceConfig(reader, "initial", Map.of(), true)
+                        .getMySqlConnectorConfig()
+                        .getConfig()
+                        .getBoolean(VECTOR_METADATA_USES_TAG_12));
+        assertEquals(2, queries.get());
     }
 
     @Test
@@ -280,6 +338,15 @@ public class MySqlSourceReaderTest {
     private MySqlSourceConfig sourceConfig(
             MySqlSourceReader reader, String offset, Map<String, String> overrides)
             throws Exception {
+        return sourceConfig(reader, offset, overrides, false);
+    }
+
+    private MySqlSourceConfig sourceConfig(
+            MySqlSourceReader reader,
+            String offset,
+            Map<String, String> overrides,
+            boolean detectPolarDb)
+            throws Exception {
         Map<String, String> cfg = new HashMap<>();
         cfg.put(DataSourceConfigKeys.JDBC_URL, "jdbc:mysql://localhost:3306/testdb");
         cfg.put(DataSourceConfigKeys.USER, "u");
@@ -290,9 +357,9 @@ public class MySqlSourceReaderTest {
         cfg.putAll(overrides);
         Method m =
                 MySqlSourceReader.class.getDeclaredMethod(
-                        "generateMySqlConfig", Map.class, String.class, int.class);
+                        "generateMySqlConfig", Map.class, String.class, int.class, boolean.class);
         m.setAccessible(true);
-        return (MySqlSourceConfig) m.invoke(reader, cfg, "job-1", 0);
+        return (MySqlSourceConfig) m.invoke(reader, cfg, "job-1", 0, detectPolarDb);
     }
 
     private static Map<String, Object> snapshotOffset(String tableId, String splitKey) {

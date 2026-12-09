@@ -374,7 +374,7 @@ class BootstrapAuthenticationTest {
         FrontendServiceImpl frontend = new FrontendServiceImpl(Mockito.mock(ExecuteEnv.class));
         TStreamLoadPutRequest request = new TStreamLoadPutRequest();
         request.setUserIp("10.0.0.8");
-        StreamLoadHandler load = new StreamLoadHandler(request, null, new TStreamLoadPutResult(), "10.0.0.8");
+        StreamLoadHandler load = new StreamLoadHandler(request, null, new TStreamLoadPutResult());
         try (MockedStatic<StreamLoadCertificateAuthHelper> certificate =
                 Mockito.mockStatic(StreamLoadCertificateAuthHelper.class)) {
             for (UserIdentity identity : List.of(UserIdentity.ROOT, UserIdentity.ADMIN)) {

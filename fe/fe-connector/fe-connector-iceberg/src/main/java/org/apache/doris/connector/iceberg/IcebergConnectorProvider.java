@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -94,6 +95,11 @@ public class IcebergConnectorProvider implements ConnectorProvider {
         // Keep secret masking and JDBC restrictions when REST decryption adds a KMS endpoint check.
         return ConnectorSecuritySurface.ofJdbcDriverUrls("iceberg.catalog.type", "iceberg.jdbc.driver_url")
                 .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys())
-                .withSsrfEndpoints("kms.endpoint");
+                // Protect inline SDK credentials even when the additional name-pattern rule is disabled.
+                .withSensitiveKeys(List.of("gcp.auth.credentials-json", "gcs.oauth2.token",
+                        "gcs.encryption-key", "gcs.decryption-key"))
+                // Standalone DLF proxies open HMS clients too; Hive's surface only covers HMS catalogs.
+                .withSsrfEndpoints("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris")
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint");
     }
 }

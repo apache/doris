@@ -1,0 +1,76 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+---
+name: PR secret scan
+description: Scan the non-merge commits in the PR and retain a redacted report.
+runs:
+  using: composite
+  steps:
+    - name: Fetch PR history
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        # The source checkout already contains the merge tree. Fetch only the two
+        # histories and let Git fetch historical blobs on demand when scanning patches.
+        if [[ "$(git rev-parse --is-shallow-repository)" == "true" ]]; then
+          git fetch --no-tags --no-recurse-submodules --unshallow --filter=blob:none origin "$BASE_SHA" "$HEAD_SHA"
+        fi
+        git rev-parse --verify "${BASE_SHA}^{commit}" > /dev/null
+        git rev-parse --verify "${HEAD_SHA}^{commit}" > /dev/null
+
+    - name: Install Gitleaks
+      shell: bash
+      env:
+        GITLEAKS_VERSION: 8.30.0
+        GITLEAKS_SHA256: 79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 2 -o gitleaks.tar.gz \
+          "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+        echo "$GITLEAKS_SHA256  gitleaks.tar.gz" | sha256sum -c -
+        tar -xzf gitleaks.tar.gz gitleaks
+
+    - name: Run Gitleaks
+      id: scan
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      run: |
+        "$RUNNER_TEMP/gitleaks" git . --redact \
+          --log-opts="--no-merges ${BASE_SHA}..${HEAD_SHA}" \
+          --report-format json --report-path "$RUNNER_TEMP/gitleaks-report.json"
+
+    - name: Summarize Gitleaks findings
+      if: "!cancelled() && (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure')"
+      shell: bash
+      run: |
+        if [[ -f "$RUNNER_TEMP/gitleaks-report.json" ]]; then
+          jq -r '"gitleaks findings: \(length)", (.[:20][] | [.RuleID, .File, .StartLine, .Description] | @tsv)' \
+            "$RUNNER_TEMP/gitleaks-report.json"
+        fi
+
+    - name: Upload Gitleaks report
+      if: "!cancelled() && (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure')"
+      uses: actions/upload-artifact@v4
+      with:
+        name: gitleaks-report
+        path: ${{ runner.temp }}/gitleaks-report.json
+        if-no-files-found: error

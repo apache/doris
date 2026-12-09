@@ -114,6 +114,12 @@ under the License.
             <scope>provided</scope>
         </dependency>
 
+        <!-- Vector arguments keep the existing Gson parsing behavior inside the connector. -->
+        <dependency>
+            <groupId>com.google.code.gson</groupId>
+            <artifactId>gson</artifactId>
+        </dependency>
+
         <!-- Paimon SDK -->
         <dependency>
             <groupId>org.apache.paimon</groupId>

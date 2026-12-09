@@ -20,7 +20,7 @@ version: "3"
 services:
 
   spark-iceberg:
-    image: apache/spark:4.0.0
+    image: apache/spark:4.1.4@sha256:847f91f8bb2f28d632064dfe632d423020f8fd60b27c7704c0e5bf5b0c6432c7
     container_name: doris--spark-iceberg
     hostname: doris--spark-iceberg
     depends_on:
@@ -33,10 +33,12 @@ services:
       - ./data:/mnt/data
       - ./scripts:/mnt/scripts
       - ./spark-defaults.conf:/opt/spark/conf/spark-defaults.conf
-      - ./data/input/jars/iceberg-aws-bundle-1.10.1.jar:/opt/spark/jars/iceberg-aws-bundle-1.10.1.jar
-      - ./data/input/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar:/opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.1.jar
-      - ./data/input/jars/paimon-s3-1.4.2.jar:/opt/spark/jars/paimon-s3-1.4.2.jar
-      - ./data/input/jars/paimon-spark-4.0_2.13-1.4.2.jar:/opt/spark/jars/paimon-spark-4.0_2.13-1.4.2.jar
+      - ./cache/jars/iceberg-aws-bundle-1.11.0.jar:/opt/spark/jars/iceberg-aws-bundle-1.11.0.jar:ro
+      - ./cache/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar:/opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar:ro
+      - ./cache/jars/paimon-s3-2.1.1.jar:/opt/spark/jars/paimon-s3-2.1.1.jar:ro
+      - ./cache/jars/paimon-spark-4.1_2.13-2.1.1.jar:/opt/spark/jars/paimon-spark-4.1_2.13-2.1.1.jar:ro
+      - ./cache/paimon/paimon-vector-2.1.1.jar:/opt/spark/jars/paimon-vector-2.1.1.jar:ro
+      - ./cache/paimon/paimon-vector-index-java-0.5.0.jar:/opt/spark/jars/paimon-vector-index-java-0.5.0.jar:ro
     environment:
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
@@ -77,7 +79,7 @@ services:
       - ${REST_CATALOG_PORT}:8181
     volumes:
       - ./data:/mnt/data
-      - ./data/input/jars/postgresql-42.7.4.jar:/opt/jdbc/postgresql.jar
+      - ./cache/jars/postgresql-42.7.4.jar:/opt/jdbc/postgresql.jar:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -149,13 +151,30 @@ services:
       - ./scripts/lance_rest_server.py:/opt/lance-rest/server.py:ro
     environment:
       LANCE_REST_BEARER_TOKEN: doris-lance-rest-test-token
-      LANCE_REST_TABLES_JSON: '{"all_types":"s3://warehouse/lance/all_types.lance","all_types_unprefixed":"s3://warehouse/lance/all_types.lance"}'
+      LANCE_REST_TABLES_JSON: '{"all_types":"s3://warehouse/lance/all_types.lance","all_types_unprefixed":"s3://warehouse/lance/all_types.lance","time_travel":"s3://warehouse/lance/time_travel.lance","search_snapshot":"s3://warehouse/lance/search_snapshot.lance","search_snapshot_pruned":"s3://warehouse/lance/search_snapshot_pruned.lance"}'
       # all_types_unprefixed serves the same dataset but vends its credentials under the
       # unprefixed object-store spelling, which is what real namespace servers emit.
-      LANCE_REST_UNPREFIXED_TABLES_JSON: '["all_types_unprefixed"]'
-      # The same dataset again, described as one whose versions the namespace manages, which
-      # Doris refuses until it resolves versions through the namespace.
-      LANCE_REST_MANAGED_TABLES_JSON: '{"all_types_managed":{"uri":"s3://warehouse/lance/all_types.lance"}}'
+      LANCE_REST_UNPREFIXED_TABLES_JSON: '["all_types_unprefixed","time_travel_managed_unprefixed"]'
+      # All managed tables are the same three-version dataset; they differ in what the namespace
+      # records. A reader that resolves versions through the namespace cannot see a version
+      # missing there even though its manifest is still in storage, and its latest version is
+      # the namespace's latest, not storage's:
+      #   time_travel_managed             every version, with commit times, and branch dev
+      #                                   (versions 2 and 3 under tree/dev/)
+      #   time_travel_managed_partial     versions 1 and 3
+      #   time_travel_managed_lagging     versions 1 and 2, storage already has 3
+      #   time_travel_managed_untimed     every version, no commit times reported
+      #   time_travel_managed_unprefixed  every version, credentials vended unprefixed
+      #   time_travel_managed_pending     every version, and version 4 (main and dev) recorded at a
+      #                                   staged manifest whose commit never finalized
+      #   time_travel_managed_staged      every version, version 3 recorded at its staged manifest
+      #                                   although its canonical one exists
+      #   time_travel_managed_misrecorded every version, version 3 recorded at a manifest Doris
+      #                                   does not read
+      # Versions and commit times (epoch millis, UTC) match the committed time_travel.lance,
+      # see lance_build_time_travel.py. Doris resolves FOR TIME AS OF from the manifests' commit
+      # times, so the reported ones are not what the time-travel results depend on.
+      LANCE_REST_MANAGED_TABLES_JSON: '{"time_travel_managed":{"uri":"s3://warehouse/lance/time_travel.lance","versions":[{"version":1,"timestamp_millis":1789823167597},{"version":2,"timestamp_millis":1789823169113},{"version":3,"timestamp_millis":1789823170621}],"branches":{"dev":{"versions":[2,3]}}},"time_travel_managed_partial":{"uri":"s3://warehouse/lance/time_travel.lance","versions":[{"version":1,"timestamp_millis":1789823167597},{"version":3,"timestamp_millis":1789823170621}]},"time_travel_managed_lagging":{"uri":"s3://warehouse/lance/time_travel.lance","versions":[{"version":1,"timestamp_millis":1789823167597},{"version":2,"timestamp_millis":1789823169113}]},"time_travel_managed_untimed":{"uri":"s3://warehouse/lance/time_travel.lance","versions":[1,2,3]},"time_travel_managed_unprefixed":{"uri":"s3://warehouse/lance/time_travel.lance","versions":[{"version":1,"timestamp_millis":1789823167597},{"version":2,"timestamp_millis":1789823169113},{"version":3,"timestamp_millis":1789823170621}]},"time_travel_managed_pending":{"uri":"s3://warehouse/lance/time_travel.lance","versions":[{"version":1,"timestamp_millis":1789823167597},{"version":2,"timestamp_millis":1789823169113},{"version":3,"timestamp_millis":1789823170621},{"version":4,"staged":true}],"branches":{"dev":{"versions":[2,3,{"version":4,"staged":true}]}}},"time_travel_managed_staged":{"uri":"s3://warehouse/lance/time_travel.lance","versions":[{"version":1,"timestamp_millis":1789823167597},{"version":2,"timestamp_millis":1789823169113},{"version":3,"timestamp_millis":1789823170621,"staged":true}]},"time_travel_managed_misrecorded":{"uri":"s3://warehouse/lance/time_travel.lance","versions":[{"version":1,"timestamp_millis":1789823167597},{"version":2,"timestamp_millis":1789823169113},{"version":3,"timestamp_millis":1789823170621,"manifest_path":"lance/time_travel.lance/_versions/custom.manifest"}]},"search_snapshot_managed":{"uri":"s3://warehouse/lance/search_snapshot.lance","versions":[{"version":1,"timestamp_millis":1790693511410},{"version":2,"timestamp_millis":1790693512929},{"version":3,"timestamp_millis":1790693514457},{"version":4,"timestamp_millis":1790693515985},{"version":5,"timestamp_millis":1790693517507},{"version":6,"timestamp_millis":1790693519031},{"version":7,"timestamp_millis":1790693520565}],"branches":{"dev":{"versions":[4,5,6]}}},"search_snapshot_managed_partial":{"uri":"s3://warehouse/lance/search_snapshot.lance","versions":[{"version":1,"timestamp_millis":1790693511410},{"version":2,"timestamp_millis":1790693512929},{"version":3,"timestamp_millis":1790693514457},{"version":4,"timestamp_millis":1790693515985},{"version":5,"timestamp_millis":1790693517507},{"version":7,"timestamp_millis":1790693520565}]},"unicode_branch_managed":{"uri":"s3://warehouse/lance/unicode_branch.lance","versions":[1],"branches":{"devᲉ":{"versions":[1,2]}}}}'
       LANCE_S3_ACCESS_KEY: admin
       LANCE_S3_SECRET_KEY: password
       LANCE_S3_REGION: us-east-1
@@ -247,7 +266,8 @@ services:
         /usr/bin/mc policy set public minio/warehouse;
         /usr/bin/mc cp -r /mnt/data/input/minio/warehouse/* minio/warehouse/;
       fi;
-      /usr/bin/mc mirror --overwrite --remove /mnt/preinstalled_data/lance/ minio/warehouse/lance/;
+      /usr/bin/mc mirror --overwrite --remove /mnt/preinstalled_data/lance/ minio/warehouse/lance/ &&
+      /usr/bin/mc mv --recursive minio/warehouse/lance/unicode_branch.lance/tree/dev_u1c89/ minio/warehouse/lance/unicode_branch.lance/tree/devᲉ/ || exit 1;
       /usr/bin/mc cp -r /mnt/preinstalled_data/iceberg/ minio/warehouse/wh/multi_catalog/;
       /usr/bin/mc cp -r /mnt/preinstalled_data/paimon/ minio/warehouse/wh/;
       "
@@ -312,6 +332,7 @@ services:
         condition: service_healthy
     volumes:
       - ./encryption:/fixtures:ro
+      - ./cache/jars:/opt/iceberg-jars:ro
       - encryption-state:/state:ro
     entrypoint: ["bash", "/fixtures/start.sh"]
     ports:

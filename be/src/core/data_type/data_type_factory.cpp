@@ -46,6 +46,7 @@
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_date_time.h"
 #include "core/data_type/data_type_decimal.h"
+#include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_fixed_length_object.h"
 #include "core/data_type/data_type_hll.h"
 #include "core/data_type/data_type_ipv4.h"
@@ -56,6 +57,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_quantilestate.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_time.h"
@@ -79,9 +81,9 @@ DataTypePtr DataTypeFactory::create_data_type(const TabletColumn& col_desc, bool
         for (UInt32 i = 0; i < col_desc.get_subtype_count(); i++) {
             dataTypes.push_back(create_data_type(col_desc.get_sub_column(i)));
         }
-        nested = std::make_shared<DataTypeAggState>(dataTypes, col_desc.get_result_is_nullable(),
-                                                    col_desc.get_aggregation_name(),
-                                                    col_desc.get_be_exec_version());
+        nested = std::make_shared<DataTypeAggState>(
+                dataTypes, col_desc.get_result_is_nullable(), col_desc.get_aggregation_name(),
+                col_desc.get_be_exec_version(), col_desc.get_agg_state_result_type());
     } else if (col_desc.type() == FieldType::OLAP_FIELD_TYPE_ARRAY) {
         DCHECK(col_desc.get_subtype_count() == 1);
         nested = std::make_shared<DataTypeArray>(create_data_type(col_desc.get_sub_column(0)));
@@ -258,11 +260,21 @@ DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
     case PGenericType::STRING:
         nested = std::make_shared<DataTypeString>();
         break;
-    case PGenericType::VARIANT:
-        nested = std::make_shared<DataTypeVariantV2>(pcolumn.variant_max_subcolumns_count(),
-                                                     pcolumn.variant_enable_doc_mode(),
-                                                     pcolumn.variant_is_v2());
+    case PGenericType::VARIANT: {
+        using WireFormat = DataTypeVariantV2::WireFormat;
+        // Older V1 writers omit the doc-mode field and end at the sparse map.
+        // The later V1 layout includes a doc-value map even for doc_mode=false.
+        auto wire_format = WireFormat::V1;
+        if (pcolumn.variant_is_v2()) {
+            wire_format = WireFormat::V2;
+        } else if (pcolumn.has_variant_enable_doc_mode()) {
+            wire_format = WireFormat::V1_WITH_DOC_VALUE;
+        }
+        nested =
+                std::make_shared<DataTypeVariantV2>(pcolumn.variant_max_subcolumns_count(),
+                                                    pcolumn.variant_enable_doc_mode(), wire_format);
         break;
+    }
     case PGenericType::JSONB:
         nested = std::make_shared<DataTypeJsonb>();
         break;
@@ -311,6 +323,13 @@ DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
     case PGenericType::HLL:
         nested = std::make_shared<DataTypeHLL>();
         break;
+    case PGenericType::GEOMETRY:
+    case PGenericType::GEOGRAPHY:
+        nested = std::make_shared<DataTypeSpatial>(
+                pcolumn.type() == PGenericType::GEOMETRY ? TYPE_GEOMETRY : TYPE_GEOGRAPHY,
+                pcolumn.has_spatial_crs() ? pcolumn.spatial_crs() : "OGC:CRS84",
+                pcolumn.spatial_algorithm());
+        break;
     case PGenericType::VARBINARY:
         nested = std::make_shared<DataTypeVarbinary>(pcolumn.varbinary_length());
         break;
@@ -327,6 +346,16 @@ DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
         nested = std::make_shared<DataTypeMap>(create_data_type(pcolumn.children(0)),
                                                create_data_type(pcolumn.children(1)));
         break;
+    case PGenericType::FILE: {
+        DataTypes children;
+        Strings names;
+        for (const auto& child : pcolumn.children()) {
+            children.push_back(create_data_type(child));
+            names.push_back(child.name());
+        }
+        nested = std::make_shared<DataTypeFile>(children, names);
+        break;
+    }
     case PGenericType::STRUCT: {
         int col_size = pcolumn.children_size();
         DCHECK(col_size >= 1);
@@ -355,9 +384,12 @@ DataTypePtr DataTypeFactory::create_data_type(const PColumnMeta& pcolumn) {
         for (auto child : pcolumn.children()) {
             sub_types.push_back(create_data_type(child));
         }
-        nested = std::make_shared<DataTypeAggState>(sub_types, pcolumn.result_is_nullable(),
-                                                    pcolumn.function_name(),
-                                                    pcolumn.be_exec_version());
+        nested = std::make_shared<DataTypeAggState>(
+                sub_types, pcolumn.result_is_nullable(), pcolumn.function_name(),
+                pcolumn.be_exec_version(),
+                pcolumn.has_agg_state_result_type()
+                        ? create_data_type(pcolumn.agg_state_result_type(), false)
+                        : nullptr);
         break;
     }
     default: {
@@ -384,9 +416,12 @@ DataTypePtr DataTypeFactory::create_data_type(const segment_v2::ColumnMetaPB& pc
             }
             data_types.push_back(DataTypeFactory::instance().create_data_type(child));
         }
-        nested = std::make_shared<DataTypeAggState>(data_types, pcolumn.result_is_nullable(),
-                                                    pcolumn.function_name(),
-                                                    pcolumn.be_exec_version());
+        nested = std::make_shared<DataTypeAggState>(
+                data_types, pcolumn.result_is_nullable(), pcolumn.function_name(),
+                pcolumn.be_exec_version(),
+                pcolumn.has_agg_state_result_type()
+                        ? create_data_type(pcolumn.agg_state_result_type(), false)
+                        : nullptr);
     } else if (pcolumn.type() == static_cast<int>(FieldType::OLAP_FIELD_TYPE_ARRAY)) {
         // Item subcolumn and length subcolumn, for sparse columns only subcolumn
         DCHECK_GE(pcolumn.children_columns().size(), 1) << pcolumn.DebugString();
@@ -514,8 +549,17 @@ DataTypePtr DataTypeFactory::create_data_type(const PrimitiveType primitive_type
         nested = std::move(temp_nested);
         break;
     }
+    case TYPE_FILE:
+        nested = std::make_shared<DataTypeFile>();
+        break;
     case TYPE_VARBINARY:
         nested = std::make_shared<DataTypeVarbinary>(len, TYPE_VARBINARY);
+        break;
+    case TYPE_GEOMETRY:
+        nested = std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY);
+        break;
+    case TYPE_GEOGRAPHY:
+        nested = std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY, "OGC:CRS84", "spherical");
         break;
     case TYPE_AGG_STATE:
     case TYPE_ARRAY:
@@ -544,9 +588,40 @@ DataTypePtr DataTypeFactory::create_data_type(const std::vector<TTypeNode>& type
     DataTypePtr nested = nullptr;
     const TTypeNode& node = types[*idx];
     switch (node.type) {
+    case TTypeNodeType::AGG_STATE: {
+        DORIS_CHECK(node.agg_state != nullptr);
+        const auto& signature = *node.agg_state;
+        DataTypes args;
+        for (const auto& arg : signature.sub_types) {
+            args.push_back(create_data_type(arg, arg.is_nullable));
+        }
+        nested = std::make_shared<DataTypeAggState>(
+                args, signature.result_is_nullable, signature.function_name,
+                signature.be_exec_version,
+                signature.__isset.result_type ? create_data_type(signature.result_type, false)
+                                              : nullptr);
+        break;
+    }
     case TTypeNodeType::SCALAR: {
         DCHECK(node.__isset.scalar_type);
         const TScalarType& scalar_type = node.scalar_type;
+        if (scalar_type.type == TPrimitiveType::GEOMETRY ||
+            scalar_type.type == TPrimitiveType::GEOGRAPHY) {
+            if (!scalar_type.__isset.spatial_crs) {
+                throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                "Missing spatial CRS in type descriptor");
+            }
+            if (scalar_type.type == TPrimitiveType::GEOGRAPHY &&
+                !scalar_type.__isset.spatial_algorithm) {
+                throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                "Missing geography edge algorithm in type descriptor");
+            }
+            const auto primitive_type = thrift_to_type(scalar_type.type);
+            DataTypePtr spatial_type = std::make_shared<DataTypeSpatial>(
+                    primitive_type, scalar_type.spatial_crs,
+                    scalar_type.__isset.spatial_algorithm ? scalar_type.spatial_algorithm : "");
+            return is_nullable ? make_nullable(spatial_type) : spatial_type;
+        }
         if (scalar_type.type == TPrimitiveType::VARIANT) {
             DCHECK(scalar_type.variant_max_subcolumns_count >= 0)
                     << "count is: " << scalar_type.variant_max_subcolumns_count;
@@ -573,7 +648,22 @@ DataTypePtr DataTypeFactory::create_data_type(const std::vector<TTypeNode>& type
                 create_data_type(types, idx, node.contains_nulls[0]));
         break;
     }
+    case TTypeNodeType::FILE:
     case TTypeNodeType::STRUCT: {
+        if (node.type == TTypeNodeType::FILE &&
+            (node.struct_fields.size() != DataTypeFile::FIELD_COUNT ||
+             types.size() - static_cast<size_t>(*idx) <= DataTypeFile::FIELD_COUNT)) {
+            throw Exception(ErrorCode::INVALID_ARGUMENT, "Invalid FILE type descriptor");
+        }
+        if (node.type == TTypeNodeType::FILE) {
+            for (size_t i = 0; i < DataTypeFile::FIELD_COUNT; ++i) {
+                const auto& child = types[*idx + i + 1];
+                if (child.type != TTypeNodeType::SCALAR || !child.__isset.scalar_type) {
+                    throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                    "FILE requires its canonical scalar children");
+                }
+            }
+        }
         DCHECK(!node.__isset.scalar_type);
         DCHECK_LT(*idx, types.size() - 1);
         DCHECK(!node.__isset.contains_nulls);
@@ -588,7 +678,11 @@ DataTypePtr DataTypeFactory::create_data_type(const std::vector<TTypeNode>& type
             data_types.push_back(create_data_type(types, idx, node.struct_fields[i].contains_null));
             names.push_back(node.struct_fields[i].name);
         }
-        nested = std::make_shared<DataTypeStruct>(data_types, names);
+        if (node.type == TTypeNodeType::FILE) {
+            nested = std::make_shared<DataTypeFile>(data_types, names);
+        } else {
+            nested = std::make_shared<DataTypeStruct>(data_types, names);
+        }
         break;
     }
     case TTypeNodeType::MAP: {
@@ -655,8 +749,28 @@ DataTypePtr DataTypeFactory::create_data_type(
             }
             nested = std::make_shared<DataTypeStruct>(data_types, names);
         } else if (primitive_type == TYPE_AGG_STATE) {
-            // Do nothing
-            nested = std::make_shared<DataTypeAggState>();
+            if (node.has_agg_state()) {
+                const auto& state = node.agg_state();
+                DataTypes args;
+                for (int i = 0; i < state.sub_types_size(); ++i) {
+                    args.push_back(
+                            create_data_type(state.sub_types(i), state.sub_type_nullables(i)));
+                }
+                nested = std::make_shared<DataTypeAggState>(
+                        args, state.result_is_nullable(), state.function_name(),
+                        state.be_exec_version(),
+                        state.has_result_type() ? create_data_type(state.result_type(), false)
+                                                : nullptr);
+            } else {
+                nested = std::make_shared<DataTypeAggState>();
+            }
+        } else if (primitive_type == TYPE_GEOMETRY || primitive_type == TYPE_GEOGRAPHY) {
+            // PTypeDesc must retain parameter identity, e.g. EPSG:3857 must not become CRS84.
+            // Missing optional metadata represents the default type from an older sender.
+            nested = std::make_shared<DataTypeSpatial>(
+                    primitive_type,
+                    scalar_type.has_spatial_crs() ? scalar_type.spatial_crs() : "OGC:CRS84",
+                    primitive_type == TYPE_GEOGRAPHY ? scalar_type.spatial_algorithm() : "");
         } else if (primitive_type == TYPE_VARBINARY) {
             // Serialized execution types must retain VARBINARY(n)'s byte limit across RPCs.
             return create_data_type(primitive_type, is_nullable, 0, 0,
@@ -689,7 +803,22 @@ DataTypePtr DataTypeFactory::create_data_type(
         nested = std::make_shared<DataTypeMap>(data_types[0], data_types[1]);
         break;
     }
+    case TTypeNodeType::FILE:
     case TTypeNodeType::STRUCT: {
+        if (node.type() == TTypeNodeType::FILE &&
+            (node.struct_fields_size() != DataTypeFile::FIELD_COUNT ||
+             types.size() - *idx <= DataTypeFile::FIELD_COUNT)) {
+            throw Exception(ErrorCode::INVALID_ARGUMENT, "Invalid FILE protobuf type descriptor");
+        }
+        if (node.type() == TTypeNodeType::FILE) {
+            for (int i = 0; i < DataTypeFile::FIELD_COUNT; ++i) {
+                const auto& child = types.Get(*idx + i + 1);
+                if (child.type() != TTypeNodeType::SCALAR || !child.has_scalar_type()) {
+                    throw Exception(ErrorCode::INVALID_ARGUMENT,
+                                    "FILE requires its canonical scalar children");
+                }
+            }
+        }
         DataTypes data_types;
         Strings names;
         data_types.reserve(node.struct_fields_size());
@@ -697,10 +826,22 @@ DataTypePtr DataTypeFactory::create_data_type(
         for (size_t i = 0; i < node.struct_fields_size(); i++) {
             const auto& field = node.struct_fields(cast_set<int>(i));
             ++(*idx);
-            data_types.push_back(create_data_type(types, idx, field.contains_null()));
+            if (node.type() == TTypeNodeType::FILE) {
+                const auto& scalar_type = types.Get(*idx).scalar_type();
+                data_types.push_back(create_data_type(
+                        thrift_to_type(static_cast<TPrimitiveType::type>(scalar_type.type())),
+                        field.contains_null(), 0, 0,
+                        scalar_type.has_len() ? scalar_type.len() : -1));
+            } else {
+                data_types.push_back(create_data_type(types, idx, field.contains_null()));
+            }
             names.push_back(field.name());
         }
-        nested = std::make_shared<DataTypeStruct>(data_types, names);
+        if (node.type() == TTypeNodeType::FILE) {
+            nested = std::make_shared<DataTypeFile>(data_types, names);
+        } else {
+            nested = std::make_shared<DataTypeStruct>(data_types, names);
+        }
         break;
     }
     case TTypeNodeType::VARIANT: {
@@ -718,31 +859,7 @@ DataTypePtr DataTypeFactory::create_data_type(
 }
 
 DataTypePtr DataTypeFactory::create_data_type(const TTypeDesc& t) {
-    DataTypePtr nested = nullptr;
-
-    auto is_agg_state = false;
-    if (t.types[0].type == TTypeNodeType::SCALAR) {
-        DCHECK(t.types[0].__isset.scalar_type);
-        const TScalarType& scalar_type = t.types[0].scalar_type;
-        is_agg_state = thrift_to_type(scalar_type.type) == TYPE_AGG_STATE;
-    }
-    if (is_agg_state) {
-        DCHECK(t.__isset.sub_types);
-        DataTypes subTypes;
-        for (auto sub : t.sub_types) {
-            subTypes.push_back(create_data_type(sub, sub.is_nullable));
-        }
-        DCHECK(t.__isset.result_is_nullable);
-        DCHECK(t.__isset.function_name);
-        nested = std::make_shared<DataTypeAggState>(subTypes, t.result_is_nullable, t.function_name,
-                                                    t.be_exec_version);
-        return t.is_nullable ? make_nullable(nested) : nested;
-    } else {
-        int idx = 0;
-        nested = create_data_type(t.types, &idx, t.is_nullable);
-        DCHECK_EQ(idx, t.types.size() - 1);
-        return nested;
-    }
+    return create_data_type(t, t.is_nullable);
 }
 
 DataTypePtr DataTypeFactory::create_data_type(const TTypeDesc& t, bool is_nullable) {
@@ -763,7 +880,7 @@ DataTypePtr DataTypeFactory::create_data_type(const TTypeDesc& t, bool is_nullab
         DCHECK(t.__isset.result_is_nullable);
         DCHECK(t.__isset.function_name);
         nested = std::make_shared<DataTypeAggState>(subTypes, t.result_is_nullable, t.function_name,
-                                                    t.be_exec_version);
+                                                    t.be_exec_version, nullptr);
         return is_nullable ? make_nullable(nested) : nested;
     } else {
         int idx = 0;

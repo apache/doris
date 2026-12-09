@@ -37,6 +37,7 @@ public class AuthenticateRequest {
     private final byte[] credential;
     private final Map<String, Object> properties;
     private final UserIdentity userIdentity;
+    private final boolean secureTransport;
 
     public AuthenticateRequest(String userName, Password password, String remoteIp) {
         this(builder()
@@ -65,6 +66,7 @@ public class AuthenticateRequest {
                 ? Collections.emptyMap()
                 : Collections.unmodifiableMap(new HashMap<>(builder.properties));
         this.userIdentity = builder.userIdentity;
+        this.secureTransport = builder.secureTransport;
     }
 
     public String getUserName() {
@@ -107,7 +109,20 @@ public class AuthenticateRequest {
         return userIdentity;
     }
 
+    public boolean isSecureTransport() {
+        return secureTransport;
+    }
+
     public AuthenticateRequest withUserIdentity(UserIdentity userIdentity) {
+        return copy().userIdentity(userIdentity).build();
+    }
+
+    /** Attach server-verified transport state. An authentication adapter must derive it from the connection. */
+    public AuthenticateRequest withSecureTransport(boolean secureTransport) {
+        return this.secureTransport == secureTransport ? this : copy().secureTransport(secureTransport).build();
+    }
+
+    private Builder copy() {
         return builder()
                 .userName(userName)
                 .password(password)
@@ -118,7 +133,7 @@ public class AuthenticateRequest {
                 .credential(credential)
                 .properties(properties)
                 .userIdentity(userIdentity)
-                .build();
+                .secureTransport(secureTransport);
     }
 
     public static Builder builder() {
@@ -135,8 +150,14 @@ public class AuthenticateRequest {
         private byte[] credential;
         private Map<String, Object> properties;
         private UserIdentity userIdentity;
+        private boolean secureTransport;
 
         private Builder() {
+        }
+
+        private Builder secureTransport(boolean secureTransport) {
+            this.secureTransport = secureTransport;
+            return this;
         }
 
         public Builder userName(String userName) {

@@ -468,6 +468,21 @@ build_openssl() {
     remove_all_dylib
 }
 
+# Apache Avro C++ uses Doris' codec libraries and a controlled build description.
+build_avro() {
+    check_if_source_exist "${AVRO_SOURCE}"
+    cd "${TP_SOURCE_DIR}/${AVRO_SOURCE}/lang/c++"
+    cp "${TP_PATCH_DIR}/avro-cpp-CMakeLists.txt" CMakeLists.txt
+    # Avro only formats literal exception messages; retain compatibility with Doris' fmt headers.
+    sed -i.bak 's/fmt::format_string<Args\.\.\.> fmt/const char* fmt/' include/avro/Exception.hh
+    sed -i.bak 's/ctx) const {/ctx) {/' include/avro/Node.hh include/avro/Types.hh
+    ${CMAKE_CMD} -S . -B doris-build \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
+        -DCMAKE_CXX_COMPILER="${CXX}" -DCMAKE_CXX_FLAGS="${CXXFLAGS} -fPIC"
+    ${CMAKE_CMD} --build doris-build --parallel "${PARALLEL}"
+    ${CMAKE_CMD} --install doris-build
+}
+
 # thrift
 build_thrift() {
     check_if_source_exist "${THRIFT_SOURCE}"
@@ -1309,12 +1324,11 @@ build_arrow() {
 }
 
 # arrow-adbc
-# Produces three artifacts from one source tree:
+# Produces three artifacts from one source tree and installs a binary companion:
 #   libadbc_driver_manager.a  -- statically linked into doris_be
 #   libadbc_driver_jni.so     -- loaded by the FE adbc connector
 #   libadbc_driver_sqlite.so  -- BE unit tests only, not shipped
-# and installs a fourth that is not built here:
-#   libadbc_driver_flightsql.so -- prebuilt, adbc tests only, not shipped
+#   libadbc_driver_flightsql.so -- patched prebuilt driver, adbc tests only, not shipped
 build_arrow_adbc() {
     check_if_source_exist "${ARROW_ADBC_SOURCE}"
 
@@ -1380,14 +1394,22 @@ build_arrow_adbc() {
         -o "${TP_INSTALL_DIR}/lib64/libadbc_driver_jni.so" \
         "${TP_INSTALL_DIR}/lib64/libadbc_driver_manager.a"
 
-    # (3) Flight SQL driver. Not built: upstream implements it in Go, so it comes
-    #     prebuilt out of the release wheel that download-thirdparty.sh unpacked
-    #     (see vars.sh). Nothing links against it; the FE and BE dlopen it at run
-    #     time, and only the adbc tests ask for it.
-    if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE}" ]]; then
+    # (3) Installing the patched binary must not require a Go toolchain. Check the extracted
+    # library as well as its archive: a cached source directory may still hold an old release wheel.
+    if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE:-}" ]]; then
         check_if_source_exist "${ARROW_ADBC_FLIGHTSQL_SOURCE}"
-        cp -f "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}/libadbc_driver_flightsql.so" \
-            "${TP_INSTALL_DIR}/lib64/libadbc_driver_flightsql.so"
+        local flight_src="${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}"
+        if ! printf '%s  %s\n' "${ARROW_ADBC_FLIGHTSQL_SHA256}" \
+            "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_NAME}" | sha256sum -c -; then
+            echo "arrow-adbc: prebuilt Flight SQL archive checksum failed" >&2
+            exit 1
+        fi
+        if ! printf '%s  %s\n' "${ARROW_ADBC_FLIGHTSQL_LIBRARY_SHA256}" \
+            "${flight_src}/libadbc_driver_flightsql.so" | sha256sum -c -; then
+            echo "arrow-adbc: prebuilt Flight SQL library checksum failed" >&2
+            exit 1
+        fi
+        cp -f "${flight_src}/libadbc_driver_flightsql.so" "${TP_INSTALL_DIR}/lib64/libadbc_driver_flightsql.so"
     fi
 
     rm -rf "${sqlite_host}"
@@ -2794,6 +2816,7 @@ if [[ "${#packages[@]}" -eq 0 ]]; then
         mecab_ipadic
         pugixml
         paimon_rust
+        avro
     )
     if [[ "$(uname -s)" == 'Darwin' ]]; then
         read -r -a packages <<<"binutils gettext ${packages[*]}"
@@ -2821,6 +2844,7 @@ cleanup_package_source() {
         gtest)           src_var="GTEST_SOURCE" ;;
         rapidjson)       src_var="RAPIDJSON_SOURCE" ;;
         snappy)          src_var="SNAPPY_SOURCE" ;;
+        avro)            src_var="AVRO_SOURCE" ;;
         gperftools)      src_var="GPERFTOOLS_SOURCE" ;;
         zlib)            src_var="ZLIB_SOURCE" ;;
         crc32c)          src_var="CRC32C_SOURCE" ;;
@@ -2851,11 +2875,8 @@ cleanup_package_source() {
         flatbuffers)     src_var="FLATBUFFERS_SOURCE" ;;
         arrow)           src_var="ARROW_SOURCE" ;;
         arrow_adbc)
-            # arrow_adbc also unpacks the prebuilt flightsql driver, clean both
-            if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE}" && -d "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}" ]]; then
-                echo "Cleaning up source: ${ARROW_ADBC_FLIGHTSQL_SOURCE}"
-                rm -rf "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}" \
-                    "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}"-*.dist-info
+            if [[ -n "${ARROW_ADBC_FLIGHTSQL_SOURCE:-}" ]]; then
+                rm -rf "${TP_SOURCE_DIR}/${ARROW_ADBC_FLIGHTSQL_SOURCE}"
             fi
             src_var="ARROW_ADBC_SOURCE"
             ;;

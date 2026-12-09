@@ -34,7 +34,7 @@
 #include "exec/scan/split_source_connector.h"
 #include "exprs/vexpr_fwd.h"
 #include "format_v2/column_mapper.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/itable_reader.h"
 #include "gen_cpp/Descriptors_types.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "io/io_common.h"
@@ -77,7 +77,7 @@ public:
     static bool can_refine_source_split(const TFileRangeDesc& range);
 #ifdef BE_TEST
     FileScannerV2(RuntimeState* state, RuntimeProfile* profile,
-                  std::unique_ptr<format::TableReader> table_reader);
+                  std::unique_ptr<format::ITableReader> table_reader);
     static Status TEST_to_file_format(TFileFormatType::type format_type,
                                       format::FileFormat* file_format);
     static bool TEST_is_partition_slot(const TFileScanSlotInfo& slot_info,
@@ -183,7 +183,7 @@ private:
     Status _prepare_next_split(bool* eos);
     Status _init_table_reader(const TFileRangeDesc& range);
     Status _create_table_reader_for_format(const TFileRangeDesc& range,
-                                           std::unique_ptr<format::TableReader>* reader) const;
+                                           std::unique_ptr<format::ITableReader>* reader) const;
     Status _prepare_table_reader_split(const TFileRangeDesc& range,
                                        std::map<std::string, Field> partition_values);
     static bool _should_skip_not_found(const Status& status, bool ignore_not_found);
@@ -205,7 +205,7 @@ private:
                                       std::map<std::string, Field>* partition_values) const;
     Status _parse_partition_value(const SlotDescriptor* slot_desc, const std::string& value,
                                   bool is_null, Field* field) const;
-    Status _build_projected_columns(const format::TableReader& table_reader);
+    Status _build_projected_columns(const format::ITableReader& table_reader);
     Status _build_default_expr(const TFileScanSlotInfo& slot_info, VExprContextSPtr* ctx) const;
     static format::ColumnDefinition _build_table_column(const SlotDescriptor* slot_desc);
     Status _build_table_conjuncts(VExprContextSPtrs* conjuncts);
@@ -246,7 +246,7 @@ private:
     TFileRangeDesc _current_range;
     FileScanSplit _current_split;
 
-    std::unique_ptr<format::TableReader> _table_reader;
+    std::unique_ptr<format::ITableReader> _table_reader;
     std::vector<format::ColumnDefinition> _projected_columns;
     bool _has_variant_projection = false;
     // File formats without embedded schema, such as CSV, still need the FE slot descriptors in
@@ -263,7 +263,7 @@ private:
     std::unique_ptr<io::FileReaderStats> _file_reader_stats;
     std::shared_ptr<io::IOContext> _io_ctx;
     ShardedKVCache* _kv_cache = nullptr;
-    format::parquet::ParquetProfileCache* _parquet_profile_cache = nullptr;
+    std::shared_ptr<const format::FileReaderServices> _file_reader_services;
     int _constructed_scanners = 1;
 
     RuntimeProfile::Counter* _scanner_total_timer = nullptr;
