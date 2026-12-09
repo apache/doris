@@ -486,6 +486,14 @@ protected:
                                UniqueId(1, 2), TTabletType::TABLET_TYPE_DISK,
                                TCompressionType::LZ4F, 0, enable_unique_key_merge_on_write));
 
+        // Match the persisted tablet's key types, nullability and defaults to
+        // those of the rowset writers; the minimal Thrift columns omit them.
+        TabletMetaPB meta_pb;
+        tablet_meta->to_meta_pb(&meta_pb, false);
+        meta_pb.clear_schema();
+        tablet_schema.to_schema_pb(meta_pb.mutable_schema());
+        tablet_meta = std::make_shared<TabletMeta>();
+        tablet_meta->init_from_pb(meta_pb);
         TabletSharedPtr tablet(new Tablet(*engine_ref, tablet_meta, _data_dir.get()));
         static_cast<void>(tablet->init());
         if (has_delete_handler) {
@@ -536,6 +544,7 @@ private:
 };
 
 DORIS_TEST_SUITE_CONFIG(OrderedDataCompactionTest) {
+    config::enable_ordered_prefix_key_bounds = true;
     config::enable_ordered_data_compaction = true;
     config::ordered_data_compaction_min_segment_size = 10;
     config::segments_key_bounds_truncation_threshold = -1;
@@ -672,7 +681,7 @@ TEST_F(OrderedDataCompactionTest, test_01) {
     //auto end_version = input_rowsets.back()->end_version();
     CumulativeCompaction cu_compaction(*engine_ref, tablet);
     cu_compaction._input_rowsets = std::move(input_rowsets);
-    EXPECT_EQ(cu_compaction.handle_ordered_data_compaction(), true);
+    ASSERT_TRUE(cu_compaction.handle_ordered_data_compaction());
 
     auto& out_rowset = cu_compaction._output_rowset;
 
@@ -907,7 +916,7 @@ TEST_F(OrderedDataCompactionTest, test_index_disk_size) {
 
     CumulativeCompaction cu_compaction(*engine_ref, tablet);
     cu_compaction._input_rowsets = std::move(input_rowsets);
-    EXPECT_EQ(cu_compaction.handle_ordered_data_compaction(), true);
+    ASSERT_TRUE(cu_compaction.handle_ordered_data_compaction());
 
     auto& out_rowset = cu_compaction._output_rowset;
 

@@ -44,6 +44,7 @@
 #include "storage/changelog.h"
 #include "storage/iterator/changelog_block_reader_utils.h"
 #include "storage/iterator/vcollect_iterator.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/row_ttl.h"
@@ -428,12 +429,39 @@ Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
 }
 
 bool BlockReader::_rowsets_not_mono_asc_disjoint(const ReaderParams& read_params) {
+    const auto& target = *read_params.tablet_schema;
+    if (!read_params.tablet->enable_unique_key_merge_on_write()) {
+        const RowsetMeta* previous = nullptr;
+        for (const auto& split : read_params.rs_splits) {
+            const auto& meta = *split.rs_reader->rowset()->rowset_meta();
+            if (meta.num_rows() == 0) {
+                continue;
+            }
+            if (meta.ordered_key_bounds_prefix(target) == 0 || !meta.has_ordered_segments(target) ||
+                (previous != nullptr && !previous->strictly_precedes(meta, target))) {
+                return true;
+            }
+            previous = &meta;
+        }
+        return false;
+    }
+
+    // Appending a key after VARCHAR can reverse encoded order without changing row
+    // order. Union would then break MOR deduplication, including during compaction.
+    if (!RowKeyEncoder::full_key_is_order_preserving(*read_params.tablet_schema)) {
+        return true;
+    }
     std::string pre_rs_last_key;
     bool pre_rs_key_bounds_truncated {false};
     const std::vector<RowSetSplits>& rs_splits = read_params.rs_splits;
     for (const auto& rs_split : rs_splits) {
         if (rs_split.rs_reader->rowset()->num_rows() == 0) {
             continue;
+        }
+        // The read schema can differ from a historical rowset's physical key layout.
+        if (!RowKeyEncoder::full_key_is_order_preserving(
+                    *rs_split.rs_reader->rowset()->tablet_schema())) {
+            return true;
         }
         if (rs_split.rs_reader->rowset()->is_segments_overlapping()) {
             return true;

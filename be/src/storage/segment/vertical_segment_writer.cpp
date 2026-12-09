@@ -54,6 +54,7 @@
 #include "storage/index/index_writer.h"
 #include "storage/index/primary_key_index.h"
 #include "storage/index/short_key_index.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/key_coder.h"
 #include "storage/mow/key_probe.h"
 #include "storage/olap_common.h"
@@ -605,8 +606,17 @@ Status VerticalSegmentWriter::_generate_primary_key_index(
 Status VerticalSegmentWriter::_generate_short_key_index(std::vector<const IColumn*>& key_columns,
                                                         size_t row_pos, size_t num_rows,
                                                         const std::vector<size_t>& short_key_pos) {
-    _set_min_key(_key_encoder.full_encode(key_columns, row_pos));
-    _set_max_key(_key_encoder.full_encode(key_columns, row_pos + num_rows - 1));
+    if (_is_mow() || RowKeyEncoder::full_key_is_order_preserving(*_tablet_schema)) {
+        _set_min_key(_key_encoder.full_encode(key_columns, row_pos));
+        _set_max_key(_key_encoder.full_encode(key_columns, row_pos + num_rows - 1));
+    } else {
+        // Logical order is not necessarily encoded order: ("a", 0) precedes
+        // ("a\x01z", 0), but its full key is larger. Merge compaction still emits
+        // logically sorted rows, so accumulate byte extrema instead of using endpoints.
+        for (size_t pos = row_pos; pos < row_pos + num_rows; ++pos) {
+            _set_min_max_key(_key_encoder.full_encode(key_columns, pos));
+        }
+    }
     DCHECK(Slice(_max_key.data(), _max_key.size())
                    .compare(Slice(_min_key.data(), _min_key.size())) >= 0)
             << "key is not sorted! min key: " << _min_key << ", max key: " << _max_key;
@@ -943,7 +953,9 @@ Slice VerticalSegmentWriter::max_encoded_key() {
 }
 
 void VerticalSegmentWriter::_set_min_max_key(const Slice& key) {
-    if (UNLIKELY(_is_first_row)) {
+    // A later append can contain a smaller encoded key even when rows remain sorted.
+    if (UNLIKELY(_is_first_row) || key.compare(_min_key) < 0) {
+        _min_key.clear();
         _min_key.append(key.get_data(), key.get_size());
         _is_first_row = false;
     }

@@ -2150,6 +2150,9 @@ DEFINE_mBool(random_segments_key_bounds_truncation, "false");
 // If true, non-MOW rowsets store a single aggregated [rowset_min, rowset_max]
 // key-bounds entry instead of per-segment bounds, to reduce meta size on cloud FDB.
 DEFINE_mBool(enable_aggregate_non_mow_key_bounds, "true");
+
+// Enable on all nodes only after completing the upgrade. Readers always understand the field.
+DEFINE_Bool(enable_ordered_prefix_key_bounds, "false");
 // p0, daily, rqg, external
 DEFINE_String(fuzzy_test_type, "");
 

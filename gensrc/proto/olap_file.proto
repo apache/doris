@@ -172,6 +172,10 @@ message RowsetMetaPB {
     // Each value is the number of consecutive output segments in one non-overlapping group.
     repeated int32 segment_group_sizes = 59;
 
+    // Logical key prefix conservatively covered by these actual bounds, in this
+    // rowset's schema. Zero/missing supplies no logical comparison proof.
+    optional uint32 segments_key_bounds_ordered_prefix_columns = 62 [default = 0];
+
     // For cloud
     // for data recycling
     optional int64 txn_expiration = 1000;
@@ -302,6 +306,10 @@ message RowsetMetaCloudPB {
     // Valid only when segments_overlap_pb is NONOVERLAPPING_WITHIN_GROUP.
     // Each value is the number of consecutive output segments in one non-overlapping group.
     repeated int32 segment_group_sizes = 59;
+
+    // Logical key prefix conservatively covered by these actual bounds, in this
+    // rowset's schema. Zero/missing supplies no logical comparison proof.
+    optional uint32 segments_key_bounds_ordered_prefix_columns = 62 [default = 0];
 
     // cloud
     // The field is a vector; if segment_ids is set, the i-th entry belongs to segment_ids[i].

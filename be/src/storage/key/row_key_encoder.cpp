@@ -34,6 +34,7 @@
 #include "storage/key_coder.h"
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/types.h"
 
 namespace doris {
 
@@ -136,6 +137,111 @@ RowKeyEncoder::RowKeyEncoder(const TabletSchema& schema, bool mow)
     }
 }
 
+namespace {
+
+bool is_variable_key(const TabletColumn& column) {
+    return column.type() == FieldType::OLAP_FIELD_TYPE_VARCHAR ||
+           column.type() == FieldType::OLAP_FIELD_TYPE_STRING;
+}
+
+// Full key encodings use the storage width (not the short-key index width).
+size_t key_payload_size(const TabletColumn& column) {
+    switch (column.type()) {
+    case FieldType::OLAP_FIELD_TYPE_CHAR:
+        return cast_set<size_t>(column.length());
+#define CASE(FT)        \
+    case FieldType::FT: \
+        return sizeof(typename StorageTypeTraits<FieldType::FT>::UnsignedStorageType);
+        DORIS_APPLY_FOR_KEY_ENCODABLE_NON_STRING_TYPES(CASE)
+        CASE(OLAP_FIELD_TYPE_UNSIGNED_INT)
+        CASE(OLAP_FIELD_TYPE_UNSIGNED_BIGINT)
+#undef CASE
+    default:
+        return 0;
+    }
+}
+
+} // namespace
+
+uint32_t RowKeyEncoder::ordered_prefix_columns(const TabletSchema& schema) {
+    if (schema.sort_type() != SortType::LEXICAL || !schema.cluster_key_uids().empty()) {
+        return 0;
+    }
+    uint32_t cid = 0;
+    for (; cid < schema.num_key_columns(); ++cid) {
+        const auto& column = schema.column(cid);
+        // Raw strings are only order-preserving without a following column.
+        // Floating encodings distinguish signed zero. Do not certify their
+        // logical comparator (or any unsupported type) by byte comparison.
+        if (column.type() == FieldType::OLAP_FIELD_TYPE_FLOAT ||
+            column.type() == FieldType::OLAP_FIELD_TYPE_DOUBLE) {
+            break;
+        }
+        if (is_variable_key(column) ? cid + 1 != schema.num_key_columns()
+                                    : key_payload_size(column) == 0) {
+            break;
+        }
+    }
+    return cid;
+}
+
+bool RowKeyEncoder::full_key_is_order_preserving(const TabletSchema& schema) {
+    return schema.sort_type() == SortType::LEXICAL && schema.cluster_key_uids().empty() &&
+           ordered_prefix_columns(schema) == schema.num_key_columns();
+}
+
+bool RowKeyEncoder::same_key_column(const TabletColumn& lhs, const TabletColumn& rhs) {
+    return lhs.unique_id() == rhs.unique_id() && lhs.type() == rhs.type() &&
+           lhs.is_nullable() == rhs.is_nullable() && lhs.precision() == rhs.precision() &&
+           lhs.frac() == rhs.frac() && lhs.has_default_value() == rhs.has_default_value() &&
+           (!lhs.has_default_value() || lhs.default_value() == rhs.default_value()) &&
+           lhs.has_default_value_expr() == rhs.has_default_value_expr() &&
+           (!lhs.has_default_value_expr() ||
+            lhs.default_value_expr() == rhs.default_value_expr()) &&
+           (lhs.type() != FieldType::OLAP_FIELD_TYPE_CHAR || lhs.length() == rhs.length());
+}
+
+uint32_t RowKeyEncoder::matching_key_prefix(const TabletSchema& source, const TabletSchema& target,
+                                            uint32_t limit) {
+    uint32_t cid = 0;
+    while (cid < limit && cid < source.num_key_columns() && cid < target.num_key_columns() &&
+           same_key_column(source.column(cid), target.column(cid))) {
+        ++cid;
+    }
+    return cid;
+}
+
+std::optional<std::string_view> RowKeyEncoder::project_key_prefix(std::string_view key,
+                                                                  const TabletSchema& schema,
+                                                                  uint32_t columns,
+                                                                  bool truncated) {
+    size_t offset = 0;
+    for (uint32_t cid = 0; cid < columns; ++cid) {
+        if (offset == key.size()) {
+            return truncated ? std::optional(key) : std::nullopt;
+        }
+        const char marker = key[offset++];
+        if (marker == KeyConsts::KEY_NULL_FIRST_MARKER) {
+            continue;
+        }
+        if (marker != KeyConsts::KEY_NORMAL_MARKER) {
+            return std::nullopt;
+        }
+        const auto& column = schema.column(cid);
+        if (is_variable_key(column)) {
+            DCHECK_EQ(cid + 1, schema.num_key_columns());
+            return key;
+        }
+        const size_t size = key_payload_size(column);
+        DCHECK_GT(size, 0);
+        if (size > key.size() - offset) {
+            return truncated ? std::optional(key) : std::nullopt;
+        }
+        offset += size;
+    }
+    return key.substr(0, offset);
+}
+
 void RowKeyEncoder::_init_mow(const TabletSchema& schema) {
     // encode the sequence id into the primary key index
     if (schema.has_sequence_col()) {
@@ -183,11 +289,17 @@ std::string RowKeyEncoder::full_encode(const std::vector<const IColumn*>& key_co
                                        size_t pos) const {
     assert(_sort_key_index_size.size() == _sort_key_coders.size());
     assert(key_columns.size() == _sort_key_coders.size());
+    return full_encode_prefix(key_columns, pos);
+}
+
+std::string RowKeyEncoder::full_encode_prefix(const std::vector<const IColumn*>& key_columns,
+                                              size_t pos) const {
     return _full_encode(_sort_key_coders, key_columns, pos);
 }
 
 std::string RowKeyEncoder::full_encode_primary_keys(const std::vector<const IColumn*>& key_columns,
                                                     size_t pos) const {
+    assert(key_columns.size() == _primary_key_coders.size());
     return _full_encode(_primary_key_coders, key_columns, pos);
 }
 
@@ -219,7 +331,7 @@ std::string encode_key_columns(const std::vector<const IColumn*>& key_columns, s
 std::string RowKeyEncoder::_full_encode(const std::vector<KeyColumnCoder>& key_coders,
                                         const std::vector<const IColumn*>& key_columns,
                                         size_t pos) {
-    assert(key_columns.size() == key_coders.size());
+    assert(key_columns.size() <= key_coders.size());
     return encode_key_columns(
             key_columns, pos,
             [&](size_t cid, const IColumn& column, size_t row_pos, std::string* out) {

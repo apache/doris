@@ -43,6 +43,8 @@ struct SegmentStatistics {
     int64_t data_size;
     int64_t index_size;
     KeyBoundsPB key_bounds;
+    // In-process writer evidence; untrusted stream statistics cannot set it.
+    bool locally_generated_key_bounds = false;
 
     SegmentStatistics() = default;
 
@@ -94,7 +96,10 @@ public:
     virtual Status add_rowset(RowsetSharedPtr rowset) = 0;
 
     // Precondition: the input `rowset` should have the same type of the rowset we're building
-    virtual Status add_rowset_for_linked_schema_change(RowsetSharedPtr rowset) = 0;
+    // nullptr preserves the source representation; otherwise use rebuilt per-segment bounds.
+    virtual Status add_rowset_for_linked_schema_change(
+            RowsetSharedPtr rowset, const std::vector<KeyBoundsPB>* recomputed_key_bounds,
+            uint32_t linked_prefix = 0) = 0;
 
     virtual Status create_file_writer(uint32_t segment_id, io::FileWriterPtr& writer,
                                       FileType file_type = FileType::SEGMENT_FILE) {

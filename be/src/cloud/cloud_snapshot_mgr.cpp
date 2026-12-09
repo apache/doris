@@ -278,6 +278,13 @@ Status CloudSnapshotMgr::_create_rowset_meta(
         new_rowset_meta_pb->set_segments_key_bounds_aggregated(
                 source_meta_pb.segments_key_bounds_aggregated());
     }
+    if (source_meta_pb.has_tablet_schema() &&
+        source_meta_pb.has_segments_key_bounds_ordered_prefix_columns()) {
+        // The embedded schema is retained and bounds are copied in the same
+        // position order as the segment files. A fallback schema is not proof.
+        new_rowset_meta_pb->set_segments_key_bounds_ordered_prefix_columns(
+                source_meta_pb.segments_key_bounds_ordered_prefix_columns());
+    }
     if (source_meta_pb.has_delete_predicate()) {
         DeletePredicatePB* new_delete_condition = new_rowset_meta_pb->mutable_delete_predicate();
         *new_delete_condition = source_meta_pb.delete_predicate();

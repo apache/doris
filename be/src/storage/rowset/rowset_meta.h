@@ -429,6 +429,22 @@ public:
 
     auto& get_segments_key_bounds() const { return _rowset_meta_pb.segments_key_bounds(); }
 
+    // Preserve an existing representation without reapplying today's aggregation/truncation.
+    void copy_segments_key_bounds_from(const RowsetMeta& source);
+
+    // Bound to the schema stored with this rowset, not the tablet's latest schema.
+    uint32_t ordered_key_bounds_prefix(const TabletSchema& target) const;
+    uint32_t stored_ordered_key_bounds_prefix() const {
+        return _rowset_meta_pb.segments_key_bounds_ordered_prefix_columns();
+    }
+    void set_ordered_key_bounds_prefix(uint32_t columns);
+    bool has_ordered_segments(const TabletSchema& target) const;
+    bool strictly_precedes(const RowsetMeta& next, const TabletSchema& target,
+                           uint32_t prefix_limit = UINT32_MAX) const;
+
+    static bool project_key_bounds(KeyBoundsPB& bounds, const TabletSchema& schema, uint32_t prefix,
+                                   bool truncated);
+
     bool is_segments_key_bounds_truncated() const {
         return _rowset_meta_pb.has_segments_key_bounds_truncated() &&
                _rowset_meta_pb.segments_key_bounds_truncated();
@@ -472,6 +488,7 @@ public:
                                  bool aggregate_into_single = false);
 
     void add_segment_key_bounds(KeyBoundsPB segments_key_bounds) {
+        _rowset_meta_pb.clear_segments_key_bounds_ordered_prefix_columns();
         *_rowset_meta_pb.add_segments_key_bounds() = std::move(segments_key_bounds);
         set_segments_overlap(OVERLAPPING);
     }

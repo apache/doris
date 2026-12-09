@@ -79,6 +79,7 @@
 #include "storage/index/inverted/snii/compaction/snii_index_compaction.h"
 #include "storage/index/inverted/snii/writer/memory_reporter.h"
 #include "storage/index/inverted/snii/writer/snii_build_memory_tracker.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/row_ttl.h"
@@ -138,24 +139,25 @@ namespace {
 
 constexpr size_t kSniiCompactionReadAheadBudgetBytes = 64ULL << 20;
 
-bool is_rowset_tidy(std::string& pre_max_key, bool& pre_rs_key_bounds_truncated,
-                    const RowsetSharedPtr& rhs) {
-    size_t min_tidy_size = config::ordered_data_compaction_min_segment_size;
-    if (rhs->num_segments() == 0) {
-        return true;
-    }
-    if (rhs->is_segments_overlapping()) {
-        return false;
-    }
+bool has_tidy_segment_sizes(const RowsetSharedPtr& rowset) {
     // check segment size
-    auto* beta_rowset = reinterpret_cast<BetaRowset*>(rhs.get());
+    auto* beta_rowset = static_cast<BetaRowset*>(rowset.get());
     std::vector<size_t> segments_size;
     RETURN_FALSE_IF_ERROR(beta_rowset->get_segments_size(&segments_size));
     for (auto segment_size : segments_size) {
         // is segment is too small, need to do compaction
-        if (segment_size < min_tidy_size) {
+        if (segment_size < config::ordered_data_compaction_min_segment_size) {
             return false;
         }
+    }
+    return true;
+}
+
+bool check_mow_ordered_bounds(std::string& pre_max_key, bool& pre_rs_key_bounds_truncated,
+                              const RowsetSharedPtr& rhs) {
+    if (!RowKeyEncoder::full_key_is_order_preserving(*rhs->tablet_schema()) ||
+        rhs->is_segments_overlapping()) {
+        return false;
     }
     std::string min_key;
     auto ret = rhs->first_key(&min_key);
@@ -700,7 +702,30 @@ Status CompactionMixin::do_compact_ordered_rowsets() {
     bool any_input_aggregated {false};
     std::vector<KeyBoundsPB> segment_key_bounds;
     std::vector<uint32_t> num_segment_rows;
+    const auto& schema = *_output_rs_writer->context().tablet_schema;
+    uint32_t prefix = 0;
+    if (config::enable_ordered_prefix_key_bounds && !_tablet->enable_unique_key_merge_on_write()) {
+        prefix = RowKeyEncoder::ordered_prefix_columns(schema);
+        for (const auto& rowset : _input_rowsets) {
+            if (rowset->num_segments() > 0) {
+                prefix = std::min(prefix, rowset->rowset_meta()->ordered_key_bounds_prefix(schema));
+            }
+        }
+    }
+    bool ordered_in_output_prefix = prefix > 0;
+    const RowsetMeta* previous = nullptr;
     for (auto rowset : _input_rowsets) {
+        const auto& input = *rowset->rowset_meta();
+        if (ordered_in_output_prefix && input.num_segments() > 0) {
+            // Linking was decided pairwise. The output may have a narrower
+            // prefix than the one that proved some adjacent pairs disjoint.
+            ordered_in_output_prefix =
+                    (input.num_segments() == 1 ||
+                     (input.stored_ordered_key_bounds_prefix() == prefix &&
+                      input.has_ordered_segments(schema))) &&
+                    (previous == nullptr || previous->strictly_precedes(input, schema, prefix));
+            previous = &input;
+        }
         RETURN_IF_ERROR(
                 rowset->link_files_to(output_rowset_dir, _output_rs_writer->rowset_id(), seg_id));
         seg_id += rowset->num_segments();
@@ -708,6 +733,15 @@ Status CompactionMixin::do_compact_ordered_rowsets() {
         any_input_aggregated |= rowset->rowset_meta()->is_segments_key_bounds_aggregated();
         std::vector<KeyBoundsPB> key_bounds;
         RETURN_IF_ERROR(rowset->get_segments_key_bounds(&key_bounds));
+        if (prefix > 0) {
+            for (auto& bound : key_bounds) {
+                if (!RowsetMeta::project_key_bounds(bound, schema, prefix,
+                                                    rowset->is_segments_key_bounds_truncated())) {
+                    return Status::Corruption("invalid ordered bounds in rowset {}",
+                                              rowset->rowset_id().to_string());
+                }
+            }
+        }
         segment_key_bounds.insert(segment_key_bounds.end(), key_bounds.begin(), key_bounds.end());
         std::vector<uint32_t> input_segment_rows;
         rowset->get_num_segment_rows(&input_segment_rows);
@@ -722,10 +756,13 @@ Status CompactionMixin::do_compact_ordered_rowsets() {
     rowset_meta->set_index_disk_size(_input_rowsets_index_size);
     rowset_meta->set_empty(_input_row_num == 0);
     rowset_meta->set_num_segments(_input_num_segments);
-    rowset_meta->set_segments_overlap(_trigger_quick_merge_by_changelog ? OVERLAPPING
-                                                                        : NONOVERLAPPING);
+    rowset_meta->set_segments_overlap(_trigger_quick_merge_by_changelog ||
+                                                      (prefix > 0 && !ordered_in_output_prefix)
+                                              ? OVERLAPPING
+                                              : NONOVERLAPPING);
     rowset_meta->set_rowset_state(VISIBLE);
-    rowset_meta->set_segments_key_bounds_truncated(segments_key_bounds_truncated);
+    rowset_meta->set_segments_key_bounds_truncated(
+            segments_key_bounds_truncated || (prefix > 0 && prefix < schema.num_key_columns()));
     // If any input was already aggregated we have no way to recover per-segment
     // bounds, so force aggregation on the output to keep the layout consistent
     // with `num_segments` / the aggregated flag, even if the config is off now.
@@ -734,6 +771,8 @@ Status CompactionMixin::do_compact_ordered_rowsets() {
             (config::enable_aggregate_non_mow_key_bounds &&
              !_tablet->enable_unique_key_merge_on_write() && !tablet()->is_changelog_tablet());
     rowset_meta->set_segments_key_bounds(segment_key_bounds, aggregate_key_bounds);
+    rowset_meta->set_tablet_schema(_output_rs_writer->context().tablet_schema);
+    rowset_meta->set_ordered_key_bounds_prefix(segment_key_bounds.empty() ? 0 : prefix);
     rowset_meta->set_num_segment_rows(num_segment_rows);
     if (auto commit_tso = commit_tso_range(_input_rowsets); commit_tso.has_value()) {
         rowset_meta->set_commit_tso(*commit_tso);
@@ -932,11 +971,28 @@ bool CompactionMixin::handle_ordered_data_compaction() {
     } else {
         // Check if rowsets are tidy so we can just modify meta and do link files to handle
         // ordered data compaction.
+        const auto& schema = *_tablet->tablet_schema();
+        const bool mow = _tablet->enable_unique_key_merge_on_write();
+        if (mow && !RowKeyEncoder::full_key_is_order_preserving(schema)) {
+            return false;
+        }
         auto input_size = _input_rowsets.size();
         std::string pre_max_key;
         bool pre_rs_key_bounds_truncated {false};
+        const RowsetMeta* previous = nullptr;
         for (auto i = 0; i < input_size; ++i) {
-            if (!is_rowset_tidy(pre_max_key, pre_rs_key_bounds_truncated, _input_rowsets[i])) {
+            const auto& rowset = _input_rowsets[i];
+            const auto& meta = *rowset->rowset_meta();
+            if (meta.num_segments() == 0) {
+                continue;
+            }
+            const bool ordered =
+                    mow ? check_mow_ordered_bounds(pre_max_key, pre_rs_key_bounds_truncated, rowset)
+                        : meta.ordered_key_bounds_prefix(schema) > 0 &&
+                                    meta.has_ordered_segments(schema) &&
+                                    (previous == nullptr ||
+                                     previous->strictly_precedes(meta, schema));
+            if (!ordered || !has_tidy_segment_sizes(rowset)) {
                 if (i <= input_size / 2) {
                     return false;
                 } else {
@@ -944,6 +1000,7 @@ bool CompactionMixin::handle_ordered_data_compaction() {
                     break;
                 }
             }
+            previous = &meta;
         }
         if (links_unmaterialized_hidden_column()) {
             return false;

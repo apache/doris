@@ -231,7 +231,8 @@ Status SegmentFlusher::_flush_segment_writer(
     segstat.row_num = row_num;
     segstat.data_size = segment_file_size;
     segstat.index_size = inverted_index_file_size;
-    segstat.key_bounds = key_bounds;
+    segstat.key_bounds = std::move(key_bounds);
+    segstat.locally_generated_key_bounds = true;
 
     writer.reset();
     _record_segment_index_file_cache_preload(segment_id, index_file_cache_info);
