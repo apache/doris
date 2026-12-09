@@ -2188,6 +2188,10 @@ DEFINE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction, "true");
 DEFINE_mInt64(ann_index_build_min_segment_rows, "0");
 DEFINE_Validator(ann_index_build_min_segment_rows,
                  [](const int64_t config) -> bool { return config >= 0; });
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DEFINE_mInt32(ann_index_ivf_max_nlist, "65536");
+DEFINE_Validator(ann_index_ivf_max_nlist,
+                 [](const int32_t value) -> bool { return value > 0 && value <= 65536; });
 // Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
 // vector and retain their physical rowids. Once such data is written, keep this enabled for
 // subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
