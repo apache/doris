@@ -3669,6 +3669,7 @@ public class SchemaChangeHandler extends AlterHandler {
 
         //update base index schema
         Map<Long, List<Column>> oldIndexSchemaMap = olapTable.getCopiedIndexIdToSchema(true, true);
+        boolean hasColumnChange = hasColumnSchemaChange(oldIndexSchemaMap, indexSchemaMap);
         try {
             updateBaseIndexSchema(olapTable, indexSchemaMap, indexes);
         } catch (Exception e) {
@@ -3678,6 +3679,8 @@ public class SchemaChangeHandler extends AlterHandler {
         schemaChangeJob.stateWait("FE.LIGHT_SCHEMA_CHANGE");
 
         if (alterIndexes != null) {
+            Set<Env.DerivedCache> caches = hasColumnChange
+                    ? Env.SCHEMA_AND_AGG_CACHES : Env.QUERY_AND_MTMV_CACHES;
             if (!isReplay) {
                 TableAddOrDropInvertedIndicesInfo info = new TableAddOrDropInvertedIndicesInfo(rawSql, db.getId(),
                         olapTable.getId(), indexSchemaMap, indexes, alterIndexes, isDropIndex, jobId);
@@ -3690,20 +3693,20 @@ public class SchemaChangeHandler extends AlterHandler {
                     Env.getCurrentEnv().getAnalysisManager().removeTableStats(olapTable.getId());
                     Env.getCurrentEnv().getAnalysisManager().dropStats(olapTable, null);
                 }
-                Env.getCurrentEnv().onTableChanged(olapTable, Env.QUERY_AND_MTMV_CACHES);
-
-                if (isDropIndex) {
-                    // send drop rpc to be
-                    Map<Long, Set<String>> invertedIndexOnPartitions = new HashMap<>();
-                    for (Index index : alterIndexes) {
-                        invertedIndexOnPartitions.put(index.getIndexId(), olapTable.getPartitionNames());
-                    }
-                    try {
-                        buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap,
-                                alterIndexes, invertedIndexOnPartitions, true);
-                    } catch (Exception e) {
-                        throw new DdlException(e.getMessage());
-                    }
+            }
+            // A combined light column+index ALTER lands here; evict simple aggregates whenever column schema changed.
+            Env.getCurrentEnv().onTableChanged(olapTable, caches);
+            if (!isReplay && isDropIndex) {
+                // send drop rpc to be
+                Map<Long, Set<String>> invertedIndexOnPartitions = new HashMap<>();
+                for (Index index : alterIndexes) {
+                    invertedIndexOnPartitions.put(index.getIndexId(), olapTable.getPartitionNames());
+                }
+                try {
+                    buildOrDeleteTableInvertedIndices(db, olapTable, indexSchemaMap,
+                            alterIndexes, invertedIndexOnPartitions, true);
+                } catch (Exception e) {
+                    throw new DdlException(e.getMessage());
                 }
             }
 
@@ -3754,6 +3757,25 @@ public class SchemaChangeHandler extends AlterHandler {
         schemaChangeJob.setJobState(AlterJobV2.JobState.FINISHED);
         schemaChangeJob.setFinishedTimeMs(System.currentTimeMillis());
         this.addAlterJobV2(schemaChangeJob);
+    }
+
+    private static boolean hasColumnSchemaChange(Map<Long, List<Column>> oldIndexSchemaMap,
+            Map<Long, LinkedList<Column>> newIndexSchemaMap) {
+        for (Map.Entry<Long, LinkedList<Column>> entry : newIndexSchemaMap.entrySet()) {
+            List<Column> oldCols = oldIndexSchemaMap.get(entry.getKey());
+            List<Column> newCols = entry.getValue();
+            if (oldCols == null || oldCols.size() != newCols.size()) {
+                return true;
+            }
+            for (int i = 0; i < oldCols.size(); i++) {
+                Column oldCol = oldCols.get(i);
+                Column newCol = newCols.get(i);
+                if (!oldCol.equals(newCol) || oldCol.getUniqueId() != newCol.getUniqueId()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public void replayModifyTableLightSchemaChange(TableAddOrDropColumnsInfo info)

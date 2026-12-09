@@ -161,7 +161,9 @@ public class NereidsSortedPartitionsCacheManager {
             return null;
         }
         if (table instanceof OlapTable && !Objects.equals(version, table.getPartitionMetaVersion(scan))) {
-            return sortedPartitionRanges;
+            // Discard stale ranges so callers (such as DELETE without table read lock) fall back
+            // to pruning against the current partition map instead of seeing retired partition IDs.
+            return null;
         }
         PartitionCacheContext context = new PartitionCacheContext(
                 table.getId(), version, sortedPartitionRanges);

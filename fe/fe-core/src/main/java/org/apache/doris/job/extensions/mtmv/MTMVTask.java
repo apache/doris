@@ -2238,6 +2238,12 @@ public class MTMVTask extends AbstractTask {
         return ivmRefreshMethod;
     }
 
+    /** Set IVM refresh method for tests constructing synthetic IVM task results. */
+    @VisibleForTesting
+    public void setIvmRefreshMethod(IvmRefreshMethod ivmRefreshMethod) {
+        this.ivmRefreshMethod = ivmRefreshMethod;
+    }
+
     public String getIvmFailureReason() {
         return ivmFailureReason;
     }

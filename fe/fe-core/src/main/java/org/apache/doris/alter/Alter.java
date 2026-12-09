@@ -59,6 +59,7 @@ import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
+import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
@@ -1408,7 +1409,8 @@ public class Alter {
                     boolean stateChanged = previousState != mtmv.getStatus().getState();
                     boolean refreshed = task != null
                             && task.getStatus() == TaskStatus.SUCCESS
-                            && task.getRefreshMode() != MTMVTask.MTMVTaskRefreshMode.NOT_REFRESH;
+                            && task.getRefreshMode() != MTMVTask.MTMVTaskRefreshMode.NOT_REFRESH
+                            && task.getIvmRefreshMethod() != IvmRefreshMethod.NONE;
                     if (stateChanged || refreshed) {
                         Env.getCurrentEnv().onMtmvTaskResultAdded(mtmv);
                     }

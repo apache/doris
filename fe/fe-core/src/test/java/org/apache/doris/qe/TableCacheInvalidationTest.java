@@ -20,8 +20,10 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.ColocateTableIndex;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndex;
@@ -31,8 +33,10 @@ import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
+import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.View;
+import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
@@ -53,6 +57,7 @@ import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVRelationManager;
 import org.apache.doris.mtmv.MTMVService;
+import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.OlapTableSqlCacheVersion;
 import org.apache.doris.nereids.SqlCacheContext;
@@ -72,6 +77,7 @@ import org.apache.doris.persist.OperationType;
 import org.apache.doris.persist.PartitionPersistInfo;
 import org.apache.doris.persist.ReplaceTableOperationLog;
 import org.apache.doris.persist.SetPartitionVersionOperationLog;
+import org.apache.doris.persist.TableAddOrDropInvertedIndicesInfo;
 import org.apache.doris.persist.TableInfo;
 import org.apache.doris.persist.TablePropertyInfo;
 import org.apache.doris.persist.TableRenameColumnInfo;
@@ -105,6 +111,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -910,7 +917,8 @@ class TableCacheInvalidationTest extends TestWithFeService {
         sorted.invalidateAll();
         connectContext.setThreadLocalInfo();
         Optional<SortedPartitionRanges<?>> first = sorted.get(spyTable, null);
-        Assertions.assertTrue(first.isPresent());
+        Assertions.assertFalse(first.isPresent(),
+                "stale partition snapshot built across concurrent ADD PARTITION must be discarded");
         Assertions.assertEquals(0, sorted.getPartitionCaches().estimatedSize(),
                 "stale partition snapshot built across concurrent ADD PARTITION must not be cached");
 
@@ -1094,6 +1102,15 @@ class TableCacheInvalidationTest extends TestWithFeService {
         Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
                 "replay no-op NOT_REFRESH ADD_TASK must preserve SQL cache");
 
+        // 2b. No-op IVM refresh (refreshMode == null, ivmRefreshMethod == NONE) must preserve SQL cache.
+        AlterMTMV ivmNoOp = buildMtmvTaskAlter(mv, TaskStatus.SUCCESS, null, IvmRefreshMethod.NONE);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(ivmNoOp, false);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
+                "master no-op IVM ADD_TASK must preserve SQL cache");
+        replay(OperationType.OP_ALTER_MTMV, ivmNoOp);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
+                "replay no-op IVM ADD_TASK must preserve SQL cache");
+
         // 3. Failed refresh with unchanged state must preserve SQL cache on Master and Follower.
         AlterMTMV failed = buildMtmvTaskAlter(mv, TaskStatus.FAILED, MTMVTask.MTMVTaskRefreshMode.COMPLETE);
         Env.getCurrentEnv().getAlterInstance().processAlterMTMV(failed, false);
@@ -1112,13 +1129,98 @@ class TableCacheInvalidationTest extends TestWithFeService {
         replay(OperationType.OP_ALTER_MTMV, complete);
         Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
                 "replay COMPLETE ADD_TASK must invalidate SQL cache");
+
+        // 4b. Successful IVM incremental refresh (ivmRefreshMethod == INCREMENTAL) must invalidate SQL cache.
+        warmSql("mv", mv);
+        AlterMTMV ivmIncr = buildMtmvTaskAlter(mv, TaskStatus.SUCCESS, null, IvmRefreshMethod.INCREMENTAL);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(ivmIncr, false);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
+                "master IVM INCREMENTAL ADD_TASK must invalidate SQL cache");
+        warmSql("mv", mv);
+        replay(OperationType.OP_ALTER_MTMV, ivmIncr);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
+                "replay IVM INCREMENTAL ADD_TASK must invalidate SQL cache");
+    }
+
+    @Test
+    void combinedLightColumnAndIndexAlterInvalidatesSimpleAggOnMasterAndReplay() throws Exception {
+        executeNereidsSql("DROP TABLE IF EXISTS cache_replay.light_combo FORCE");
+        createTable("CREATE TABLE cache_replay.light_combo (id INT, v INT, s VARCHAR(32), u VARCHAR(32), w VARCHAR(32)) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true')");
+        OlapTable combo = (OlapTable) database.getTableOrMetaException("light_combo");
+        NereidsSqlCacheManager sql = Env.getCurrentEnv().getSqlCacheManager();
+
+        // 1. Index-only light ALTER preserves simple aggregate cache on Master.
+        warmSql("combo", combo);
+        aggregates.invalidated.clear();
+        executeNereidsSql("ALTER TABLE cache_replay.light_combo ADD INDEX idx_s (s) USING INVERTED");
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("combo"),
+                "index-only light ALTER must invalidate SQL cache");
+        Assertions.assertFalse(aggregates.invalidated.contains(combo.getId()),
+                "index-only light ALTER must preserve simple aggregate cache");
+
+        // 2. Combined light DROP COLUMN + ADD INDEX invalidates simple aggregate cache on Master.
+        warmSql("combo", combo);
+        aggregates.invalidated.clear();
+        executeNereidsSql("ALTER TABLE cache_replay.light_combo DROP COLUMN v, ADD INDEX idx_u (u) USING INVERTED");
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("combo"),
+                "combined light column+index ALTER must invalidate SQL cache");
+        Assertions.assertTrue(aggregates.invalidated.contains(combo.getId()),
+                "combined light column+index ALTER must invalidate simple aggregate cache");
+
+        // 3. Replay of index-only OP_MODIFY_TABLE_ADD_OR_DROP_INVERTED_INDICES preserves simple aggregate cache.
+        warmSql("combo", combo);
+        aggregates.invalidated.clear();
+        Map<Long, LinkedList<Column>> unchangedSchema = new HashMap<>();
+        unchangedSchema.put(combo.getBaseIndexId(), new LinkedList<>(combo.getFullSchema()));
+        Index idxW = new Index(Env.getCurrentEnv().getNextId(), "idx_w",
+                ImmutableList.of("w"), IndexType.INVERTED, Collections.emptyMap(), "");
+        List<Index> indexesAfterW = new ArrayList<>(combo.getIndexes());
+        indexesAfterW.add(idxW);
+        TableAddOrDropInvertedIndicesInfo indexOnlyReplay = new TableAddOrDropInvertedIndicesInfo(
+                "", database.getId(), combo.getId(), unchangedSchema, indexesAfterW,
+                ImmutableList.of(idxW), false, Env.getCurrentEnv().getNextId());
+        replay(OperationType.OP_MODIFY_TABLE_ADD_OR_DROP_INVERTED_INDICES, indexOnlyReplay);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("combo"),
+                "replay index-only light ALTER must invalidate SQL cache");
+        Assertions.assertFalse(aggregates.invalidated.contains(combo.getId()),
+                "replay index-only light ALTER must preserve simple aggregate cache");
+
+        // 4. Replay of combined column re-add + index change invalidates simple aggregate cache.
+        warmSql("combo", combo);
+        aggregates.invalidated.clear();
+        LinkedList<Column> schemaWithReaddedV = new LinkedList<>(combo.getFullSchema());
+        Column readdedV = new Column("v", PrimitiveType.INT);
+        readdedV.setUniqueId(combo.getIndexMetaByIndexId(combo.getBaseIndexId()).getMaxColUniqueId() + 1);
+        schemaWithReaddedV.add(readdedV);
+        Map<Long, LinkedList<Column>> changedSchema = new HashMap<>();
+        changedSchema.put(combo.getBaseIndexId(), schemaWithReaddedV);
+        Index idxV = new Index(Env.getCurrentEnv().getNextId(), "idx_v",
+                ImmutableList.of("v"), IndexType.INVERTED, Collections.emptyMap(), "");
+        List<Index> indexesAfterV = new ArrayList<>(combo.getIndexes());
+        indexesAfterV.add(idxV);
+        TableAddOrDropInvertedIndicesInfo combinedReplay = new TableAddOrDropInvertedIndicesInfo(
+                "", database.getId(), combo.getId(), changedSchema, indexesAfterV,
+                ImmutableList.of(idxV), false, Env.getCurrentEnv().getNextId());
+        replay(OperationType.OP_MODIFY_TABLE_ADD_OR_DROP_INVERTED_INDICES, combinedReplay);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("combo"),
+                "replay combined light column+index ALTER must invalidate SQL cache");
+        Assertions.assertTrue(aggregates.invalidated.contains(combo.getId()),
+                "replay combined light column+index ALTER must invalidate simple aggregate cache");
     }
 
     private AlterMTMV buildMtmvTaskAlter(MTMV mv, TaskStatus status, MTMVTask.MTMVTaskRefreshMode refreshMode) {
+        return buildMtmvTaskAlter(mv, status, refreshMode, null);
+    }
+
+    private AlterMTMV buildMtmvTaskAlter(MTMV mv, TaskStatus status,
+            MTMVTask.MTMVTaskRefreshMode refreshMode, IvmRefreshMethod ivmRefreshMethod) {
         MTMVRelation relation = mv.getRelation();
         MTMVTask task = new MTMVTask(mv, relation, null);
         task.setStatus(status);
         task.setRefreshMode(refreshMode);
+        task.setIvmRefreshMethod(ivmRefreshMethod);
         task.setStartTimeMs(1000L);
         task.setFinishTimeMs(2000L);
         AlterMTMV alter = new AlterMTMV(

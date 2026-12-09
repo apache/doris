@@ -1245,7 +1245,6 @@ public class EditLog {
                     final TableAddOrDropInvertedIndicesInfo info =
                             (TableAddOrDropInvertedIndicesInfo) journal.getData();
                     env.getSchemaChangeHandler().replayModifyTableAddOrDropInvertedIndices(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId(), Env.QUERY_AND_MTMV_CACHES);
                     env.getBinlogManager().addModifyTableAddOrDropInvertedIndices(info, logId);
                     break;
                 }
