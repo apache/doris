@@ -50,10 +50,13 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.PropertyAnalyzer.RewriteProperty;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.info.TableNameInfoUtils;
+import org.apache.doris.job.common.TaskStatus;
+import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVHookService;
 import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmUtil;
@@ -1392,6 +1395,7 @@ public class Alter {
                     processAlterMTMVProperty(alterMTMV, isReplay);
                     return;
                 case ADD_TASK:
+                    MTMVState previousState = mtmv.getStatus().getState();
                     if (!mtmv.addTaskResult(alterMTMV, isReplay)) {
                         return;
                     }
@@ -1399,7 +1403,13 @@ public class Alter {
                     // and does not require compatibility
                     if (isReplay) {
                         mtmv.compatible(Env.getCurrentEnv().getCatalogMgr());
-                    } else {
+                    }
+                    MTMVTask task = alterMTMV.getTask();
+                    boolean stateChanged = previousState != mtmv.getStatus().getState();
+                    boolean refreshed = task != null
+                            && task.getStatus() == TaskStatus.SUCCESS
+                            && task.getRefreshMode() != MTMVTask.MTMVTaskRefreshMode.NOT_REFRESH;
+                    if (stateChanged || refreshed) {
                         Env.getCurrentEnv().onMtmvTaskResultAdded(mtmv);
                     }
                     return;
@@ -1424,9 +1434,7 @@ public class Alter {
             if (editLogItem != null) {
                 editLogItem.await();
             }
-            if (!isReplay) {
-                Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
-            }
+            Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
         } catch (UserException e) {
             // if MTMV has been dropped, ignore this exception
             LOG.warn(e);
@@ -1456,15 +1464,11 @@ public class Alter {
                     alterMTMV.getMvProperties().get(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES));
             alterIvmExcludedTriggerTables(db, mtmv, oldExcludedTriggerTables,
                     newExcludedTriggerTables, alterMTMV, isReplay);
-            if (!isReplay) {
-                Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
-            }
+            Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
             return;
         }
         mtmv.alterMvProperties(alterMTMV, isReplay);
-        if (!isReplay) {
-            Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
-        }
+        Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
     }
 
     private void alterIvmExcludedTriggerTables(Database db, MTMV mtmv,

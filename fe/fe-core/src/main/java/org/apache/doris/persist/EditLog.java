@@ -1455,9 +1455,6 @@ public class EditLog {
                 case OperationType.OP_ALTER_MTMV: {
                     final AlterMTMV alterMtmv = (AlterMTMV) journal.getData();
                     env.getAlterInstance().processAlterMTMV(alterMtmv, true);
-                    env.onTableChanged(alterMtmv.getMvName().getCtl(),
-                            alterMtmv.getMvName().getDb(), alterMtmv.getMvName().getTbl(),
-                            Env.QUERY_AND_MTMV_CACHES);
                     break;
                 }
                 case OperationType.OP_INSERT_OVERWRITE: {

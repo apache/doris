@@ -26,7 +26,9 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.ThreadPoolManager;
+import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.planner.Planner;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
@@ -468,9 +470,16 @@ public class SimpleAggCacheMgr {
         return new AutoCloseConnectContext(connectContext);
     }
 
+    /**
+     * Verify that the executed internal query bound only the expected table ID, guarding against
+     * concurrent table rename/swap races between SQL generation and name binding.
+     */
     @VisibleForTesting
-    public static boolean boundExpectedTable(ConnectContext connectContext, long expectedTableId) {
-        StatementContext statementContext = connectContext.getStatementContext();
+    public static boolean boundExpectedTable(Planner planner, long expectedTableId) {
+        if (!(planner instanceof NereidsPlanner)) {
+            return false;
+        }
+        StatementContext statementContext = ((NereidsPlanner) planner).getStatementContext();
         if (statementContext == null) {
             return false;
         }
@@ -531,7 +540,7 @@ public class SimpleAggCacheMgr {
             try (AutoCloseConnectContext r = buildConnectContext()) {
                 StmtExecutor stmtExecutor = new StmtExecutor(r.connectContext, sql);
                 rows = stmtExecutor.executeInternalQuery();
-                if (!boundExpectedTable(r.connectContext, olapTable.getId())) {
+                if (!boundExpectedTable(stmtExecutor.planner(), olapTable.getId())) {
                     return Optional.empty();
                 }
             }
@@ -597,7 +606,7 @@ public class SimpleAggCacheMgr {
             try (AutoCloseConnectContext r = buildConnectContext()) {
                 StmtExecutor stmtExecutor = new StmtExecutor(r.connectContext, sql);
                 rows = stmtExecutor.executeInternalQuery();
-                if (!boundExpectedTable(r.connectContext, olapTable.getId())) {
+                if (!boundExpectedTable(stmtExecutor.planner(), olapTable.getId())) {
                     return Optional.empty();
                 }
             }

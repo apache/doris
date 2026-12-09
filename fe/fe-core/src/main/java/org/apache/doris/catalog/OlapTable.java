@@ -144,13 +144,14 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     }
 
     /**
-     * Atomically capture the formal partition topology version and a shallow snapshot of the partition map
+     * Atomically capture the formal partition meta version and a shallow snapshot of the partition map
      * under the table read lock so sorted partition caching cannot pair stale ranges with a newer version.
      */
-    public Pair<Object, Map<Long, PartitionItem>> getOriginPartitionsWithVersion(CatalogRelation scan) {
+    public Pair<Object, Map<Long, PartitionItem>> getOriginPartitionsWithVersion(CatalogRelation scan)
+            throws RpcException {
         readLock();
         try {
-            long version = getPartitionTopologyVersion();
+            Object version = getPartitionMetaVersion(scan);
             return Pair.of(version, new HashMap<>(getPartitionInfo().getIdToItem(false)));
         } finally {
             readUnlock();

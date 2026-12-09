@@ -2198,6 +2198,16 @@ public class MTMVTask extends AbstractTask {
         return taskContext;
     }
 
+    public MTMVTaskRefreshMode getRefreshMode() {
+        return refreshMode;
+    }
+
+    /** Set refresh mode for tests constructing synthetic MTMV task results. */
+    @VisibleForTesting
+    public void setRefreshMode(MTMVTaskRefreshMode refreshMode) {
+        this.refreshMode = refreshMode;
+    }
+
     public long getMtmvSchemaChangeVersion() {
         return mtmvSchemaChangeVersion;
     }
