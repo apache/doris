@@ -168,7 +168,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             Expression child = children.get(i);
             Statistics rightStats;
             double andStatsRowCount;
-            if (child.getDepth() > MAX_OR_OVERLAP_DEPTH && child.anyMatch(Or.class::isInstance)) {
+            if (child.getDepth() > MAX_OR_OVERLAP_DEPTH && hasReachableOr(child)) {
                 // Preserve the right branch's own column statistics, but avoid recursively estimating
                 // the entire subtree again just for the intersection. Assume independent selectivities
                 // for this overlap. Shallow branches and branches without nested ORs still use the
@@ -221,6 +221,22 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             leftInputSlots.addAll(child.getInputSlots());
         }
         return outputStats;
+    }
+
+    private static boolean hasReachableOr(Expression expression) {
+        if (expression instanceof Or) {
+            return true;
+        }
+        // Follow only the edges on which FilterEstimation may recursively visit a child. Scalar
+        // operands of comparisons and other predicates are handled by ExpressionEstimation instead.
+        if (expression instanceof And || expression instanceof Not || expression instanceof IsNull) {
+            for (Expression child : expression.children()) {
+                if (hasReachableOr(child)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     @Override

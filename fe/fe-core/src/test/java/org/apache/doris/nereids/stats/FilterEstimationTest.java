@@ -35,6 +35,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Left;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -103,6 +104,15 @@ class FilterEstimationTest {
         Assertions.assertEquals(1, first.visits);
         Assertions.assertTrue(later.visits <= 8, "Nested OR repeatedly estimated the same leaf: " + later.visits);
 
+        // NOT and IS NULL can also recursively estimate a filter, so wrapping a nested OR
+        // with either must not disable the overlap work bound.
+        Expression outerLeft = new GreaterThan(nullable, new IntegerLiteral(50));
+        for (Expression wrapped : new Expression[] {new Not(laterBranch), new IsNull(laterBranch)}) {
+            CountingFilterEstimation estimator = new CountingFilterEstimation(leaf);
+            estimator.estimate(new Or(outerLeft, wrapped), builder.build());
+            Assertions.assertTrue(estimator.visits > 0 && estimator.visits <= 8);
+        }
+
         StatisticsBuilder emptyInput = new StatisticsBuilder().setRowCount(0);
         for (Map.Entry<Expression, ColumnStatistic> entry : builder.getExpressionColumnStatsEntries()) {
             emptyInput.putColumnStatistics(entry.getKey(), ColumnStatistic.UNKNOWN);
@@ -123,6 +133,32 @@ class FilterEstimationTest {
         Expression predicate = new Or(aEquals, new And(aEquals, new EqualTo(b, new IntegerLiteral(1))));
         // The right branch is a subset of the left branch, not an independent predicate.
         Assertions.assertEquals(100, new FilterEstimation().estimate(predicate, input).getRowCount(), 0.01);
+    }
+
+    @Test
+    public void testDeepScalarConditionPreservesCorrelatedOverlap() {
+        double rowCount = 1000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference v1 = new SlotReference("v1", IntegerType.INSTANCE);
+        SlotReference v2 = new SlotReference("v2", IntegerType.INSTANCE);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        Statistics input = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats)
+                .putColumnStatistics(v1, columnStats)
+                .putColumnStatistics(v2, columnStats).build();
+
+        Expression condition = new Or(new EqualTo(v1, new IntegerLiteral(1)),
+                new EqualTo(v2, new IntegerLiteral(2)));
+        for (int i = 0; i < 4; i++) {
+            condition = new Not(condition);
+        }
+        Expression scalarPredicate = new GreaterThan(new If(condition, v1, v2), new IntegerLiteral(5));
+        Expression left = new LessThan(a, new IntegerLiteral(50));
+        Expression right = new And(new GreaterThan(a, new IntegerLiteral(50)), scalarPredicate);
+        // The OR is in a scalar IF condition, not a recursively estimated filter. The ranges on a
+        // are disjoint, so the union must not subtract any overlap.
+        Assertions.assertEquals(750, new FilterEstimation().estimate(new Or(left, right), input).getRowCount(), 0.01);
     }
 
     private static class CountingFilterEstimation extends FilterEstimation {
