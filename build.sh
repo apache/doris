@@ -43,7 +43,12 @@ if [[ "${DORIS_BUILD_PROFILE}" == "1" ]]; then
     _BP_STATE="${DORIS_HOME}/.build_profile_state.$$"
     bash "${DORIS_HOME}/build_profile.sh" collect "${_BP_STATE}" "$*"
     trap '"${DORIS_HOME}/build_profile.sh" record "${_BP_STATE}" 130; exit 130' INT TERM
-    trap '"${DORIS_HOME}/build_profile.sh" record "${_BP_STATE}" $?; exit $?' ERR
+    # Keep the build failure status even if recording succeeds or fails.
+    trap '
+        build_status=$?
+        "${DORIS_HOME}/build_profile.sh" record "${_BP_STATE}" "${build_status}" || :
+        exit "${build_status}"
+    ' ERR
 fi
 # ===== End Build Profile =====
 

@@ -71,6 +71,7 @@ jobs:
           python3 thirdparty/test/paimon-build-test.py
           bash build-support/tests/test-rust-zstd.sh
           bash build-support/tests/test-zstd-build-tools.sh
+          bash build-support/tests/test-build-profile.sh
 
       - name: Test thirdparty configuration
         run: |
