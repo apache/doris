@@ -298,6 +298,9 @@ class PluginDrivenScanNodeHiveStreamingTest {
             }
             node.setSelectedPartitions(new SelectedPartitions(9, selected, false));
             FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+            // The partial mock skips construction; planning and assignment must share the eligible backends.
+            Mockito.when(policy.getBackends()).thenReturn(Collections.singletonList(backend));
+            Deencapsulation.setField(node, "backendPolicy", policy);
             Mockito.when(policy.computeScanRangeAssignment(Mockito.any())).thenAnswer(call -> {
                 Multimap<Backend, Split> assigned = ArrayListMultimap.create();
                 assigned.putAll(backend, call.<List<Split>>getArgument(0));

@@ -116,7 +116,7 @@ protected:
 
 TEST_F(PaimonRustTableReaderTest, ValidatesRustSplit) {
     PaimonRustTableReader reader;
-    // This helper bypasses TableReader::init, which normally assigns _scan_params.
+    // This helper bypasses NativeTableReader::init, which normally assigns _scan_params.
     // Explicitly supply the missing-descriptor case instead of reading an uninitialized pointer.
     reader.TEST_set_scan_params(nullptr);
 
@@ -806,7 +806,7 @@ TEST_F(PaimonRustTableReaderTest, DirectPathTruncatesBoundedStringColumns) {
     // Utf8, so the direct Arrow path must enforce truncate_char_or_varchar_
     // columns itself: a value written under an old wider schema and read into
     // a column narrowed to VARCHAR(3) truncates to "abc" — the semantics
-    // TableReader::finalize_chunk applies on the normal path, which this
+    // NativeTableReader::finalize_chunk applies on the normal path, which this
     // direct path bypasses. Unbounded STRING columns and non-string columns
     // stay untouched, and with the option off nothing truncates.
     const auto fill_block = [] {
