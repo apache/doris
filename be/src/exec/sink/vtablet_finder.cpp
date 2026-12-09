@@ -38,14 +38,16 @@ Status OlapTabletFinder::find_tablets(RuntimeState* state, Block* block, int row
                                       std::vector<VOlapTablePartition*>& partitions,
                                       std::vector<uint32_t>& tablet_index, std::vector<bool>& skip,
                                       std::vector<uint32_t>* miss_rows) {
-    for (int index = 0; index < rows; index++) {
-        _vpartition->find_partition(block, index, partitions[index]);
-    }
-
     std::vector<uint32_t> qualified_rows;
     qualified_rows.reserve(rows);
 
     for (int row_index = 0; row_index < rows; row_index++) {
+        // Conversion failures and rows skipped by an earlier overwrite lookup must
+        // not enter partition lookup or increment another rejection counter.
+        if (skip[row_index]) {
+            continue;
+        }
+        _vpartition->find_partition(block, row_index, partitions[row_index]);
         if (partitions[row_index] == nullptr) [[unlikely]] {
             if (miss_rows != nullptr) {          // auto partition table
                 miss_rows->push_back(row_index); // already reserve memory outside

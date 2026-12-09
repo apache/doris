@@ -499,6 +499,145 @@ TEST(VRowDistributionTest, TimestampTzRejectedRowsDoNotReplacePartitions) {
     EXPECT_EQ(untouched->id, 2);
 }
 
+TEST(VRowDistributionTest, TimestampTzOverwritePreservesImmutablePartitions) {
+    for (bool auto_create : {false, true}) {
+        for (bool all_immutable : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "auto_create=" << auto_create << " all_immutable=" << all_immutable);
+            OperatorContext ctx;
+            ctx.state.set_timezone("Asia/Shanghai");
+            ctx.state._query_options.__set_enable_auto_create_when_overwrite(auto_create);
+            TOlapTableSchemaParam schema;
+            TTupleId tuple_id = 0;
+            int64_t index_id = 0;
+            _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+            auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                         schema.slot_descs[0].id);
+            partition.__set_enable_auto_detect_overwrite(true);
+            partition.__set_overwrite_group_id(123);
+            partition.partitions.resize(2);
+            partition.partitions[0].__set_start_keys(
+                    {_timestamp_tz_literal("2024-01-03 00:00:00+00:00")});
+            partition.partitions[0].__set_end_keys(
+                    {_timestamp_tz_literal("2024-01-04 00:00:00+00:00")});
+            partition.partitions[1].__set_start_keys(
+                    {_timestamp_tz_literal("2024-01-04 00:00:00+00:00")});
+            partition.partitions[1].__set_end_keys(
+                    {_timestamp_tz_literal("2024-01-05 00:00:00+00:00")});
+            partition.partitions[1].__set_is_mutable(false);
+            partition.__set_partition_function_exprs(
+                    {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+            auto h = _build_vrow_distribution_harness(
+                    ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1);
+            doris::test::set_config(doris::config::enable_debug_points, true);
+            DebugPoints::instance()->clear();
+            Defer cleanup([] { DebugPoints::instance()->clear(); });
+            int replace_calls = 0;
+            std::function<void(TReplacePartitionRequest*, TReplacePartitionResult*)> handler =
+                    [&](TReplacePartitionRequest* request, TReplacePartitionResult* result) {
+                        replace_calls++;
+                        EXPECT_FALSE(all_immutable);
+                        EXPECT_EQ(request->partition_ids, (std::vector<int64_t> {1}));
+                        TStatus status;
+                        status.__set_status_code(TStatusCode::OK);
+                        result->__set_status(status);
+                        for (auto id : request->partition_ids) {
+                            auto replacement = partition.partitions[id - 1];
+                            replacement.id += 10;
+                            replacement.indexes[0].tablets[0] += 1000;
+                            // ADD PARTITION LIKE defaults the temporary partition to mutable.
+                            replacement.__set_is_mutable(true);
+                            result->partitions.push_back(replacement);
+                        }
+                    };
+            DebugPoints::instance()->add_with_callback(
+                    "VRowDistribution.replace_overwriting_partition.inject_result", handler);
+            const auto immutable = make_timestamptz(2024, 1, 4, 10, 0, 0, 0);
+            auto input = all_immutable
+                                 ? _timestamp_tz_block({immutable})
+                                 : _timestamp_tz_block(
+                                           {make_timestamptz(2024, 1, 3, 20, 0, 0, 0), immutable});
+            std::shared_ptr<Block> converted;
+            std::vector<RowPartTabletIds> rows;
+            int64_t count = input.rows();
+            auto status =
+                    h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(replace_calls, all_immutable ? 0 : 1);
+            EXPECT_EQ(h->tablet_finder->num_immutable_partition_filtered_rows(), 1);
+            EXPECT_EQ(h->tablet_finder->num_filtered_rows(), 0);
+            ASSERT_EQ(rows.size(), 1);
+            EXPECT_EQ(rows[0].row_ids,
+                      all_immutable ? DorisVector<uint32_t> {} : DorisVector<uint32_t> {0});
+            if (!all_immutable) {
+                EXPECT_EQ(rows[0].partition_ids, (DorisVector<int64_t> {11}));
+            }
+            VOlapTablePartition* untouched = nullptr;
+            ASSERT_TRUE(h->vpartition->find_partition(&input, input.rows() - 1, untouched));
+            ASSERT_NE(untouched, nullptr);
+            EXPECT_EQ(untouched->id, 2);
+            EXPECT_FALSE(untouched->is_mutable);
+        }
+    }
+}
+
+TEST(VRowDistributionTest, TimestampTzRejectedRowsAreCountedOnce) {
+    for (bool auto_partition : {false, true}) {
+        for (bool missing_partition : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "auto_partition=" << auto_partition
+                                              << " missing_partition=" << missing_partition);
+            OperatorContext ctx;
+            ctx.state.set_timezone("Asia/Shanghai");
+            ctx.state._query_options.__set_enable_insert_strict(false);
+            TOlapTableSchemaParam schema;
+            TTupleId tuple_id = 0;
+            int64_t index_id = 0;
+            _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id, false, true);
+            auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                         schema.slot_descs[0].id);
+            partition.partitions.resize(missing_partition ? 1 : 2);
+            partition.partitions[0].__set_start_keys(
+                    {_timestamp_tz_literal("2024-01-03 00:00:00+00:00")});
+            partition.partitions[0].__set_end_keys(
+                    {_timestamp_tz_literal("2024-01-04 00:00:00+00:00")});
+            if (!missing_partition) {
+                partition.partitions[1].__set_start_keys(
+                        {_timestamp_tz_literal("2024-01-04 00:00:00+00:00")});
+                partition.partitions[1].__set_end_keys(
+                        {_timestamp_tz_literal("2024-01-05 00:00:00+00:00")});
+                partition.partitions[1].__set_is_mutable(false);
+            }
+            partition.__set_enable_automatic_partition(auto_partition);
+            partition.__set_partition_function_exprs(
+                    auto_partition ? std::vector<TExpr> {_timestamp_tz_partition_expr(
+                                             schema.slot_descs[0].id, tuple_id, true)}
+                                   : std::vector<TExpr> {});
+            auto h = _build_vrow_distribution_harness(
+                    ctx, schema, partition, sink_test_utils::build_location_param(), tuple_id, 1);
+            auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 3, 20, 0, 0, 0),
+                                              make_timestamptz(2024, 1, 4, 10, 0, 0, 0)});
+            auto nulls = ColumnUInt8::create(2, 0);
+            nulls->get_data()[1] = 1;
+            input.insert({ColumnNullable::create(ColumnInt32::create(2, 7), std::move(nulls)),
+                          make_nullable(std::make_shared<DataTypeInt32>()), "c2"});
+            std::shared_ptr<Block> converted;
+            std::vector<RowPartTabletIds> rows;
+            int64_t count = input.rows();
+            auto status =
+                    h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(h->block_convertor->num_filtered_rows(), 1);
+            EXPECT_EQ(h->tablet_finder->num_filtered_rows(), 0);
+            EXPECT_EQ(h->tablet_finder->num_immutable_partition_filtered_rows(), 0);
+            EXPECT_EQ(h->row_distribution._batching_block->rows(), 0);
+            EXPECT_EQ(count, 2);
+            ASSERT_EQ(rows.size(), 1);
+            EXPECT_EQ(rows[0].row_ids, (DorisVector<uint32_t> {0}));
+            EXPECT_EQ(rows[0].partition_ids, (DorisVector<int64_t> {1}));
+        }
+    }
+}
+
 TEST(VRowDistributionTest, TimestampTzMissingProjectionPreservesNullableRowSelection) {
     OperatorContext ctx;
     ctx.state.set_timezone("Asia/Shanghai");

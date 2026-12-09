@@ -23,6 +23,7 @@
 #include <gen_cpp/Status_types.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -206,6 +207,11 @@ Status VRowDistribution::_replace_overwriting_partition() {
         }
         const auto* part = _partitions[row];
         if (part != nullptr) {
+            // The finder retains immutable partition pointers. Replacing one would drop
+            // its existing data even though none of its input rows are writable.
+            if (!part->is_mutable) {
+                continue;
+            }
             if (_new_partition_ids.contains(part->id)) {
                 // this is a new partition. dont replace again.
                 VLOG_TRACE << "skip new partition: " << part->id;
@@ -388,16 +394,11 @@ Status VRowDistribution::_filter_block(Block* block,
 }
 
 Status VRowDistribution::_generate_rows_distribution_for_non_auto_partition(
-        Block* block, bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids) {
+        Block* block, std::vector<RowPartTabletIds>& row_part_tablet_ids) {
     int num_rows = cast_set<int>(block->rows());
 
     RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
                                                  _tablet_indexes, _skip));
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
-    }
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
     return Status::OK();
 }
@@ -405,13 +406,6 @@ Status VRowDistribution::_generate_rows_distribution_for_non_auto_partition(
 Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* block,
                                            const std::vector<uint16_t>& partition_cols_idx,
                                            int64_t& rows_stat_val) {
-    // Conversion can reject rows that find_tablets also classified as missing. They must
-    // neither request a partition nor enter the buffer that will be converted again.
-    std::erase_if(_missing_map,
-                  [this](uint32_t row) { return _block_convertor->filter_map()[row] != 0; });
-    if (_missing_map.empty()) {
-        return Status::OK();
-    }
     // for missing partition keys, calc the missing partition and save in _partitions_need_create
     auto [part_ctxs, part_exprs] = _get_partition_function();
     int part_col_num = cast_set<int>(part_exprs.size());
@@ -477,8 +471,7 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
 
 Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
         const Block& input_block, Block* block, const std::vector<uint16_t>& partition_cols_idx,
-        bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
-        int64_t& rows_stat_val) {
+        std::vector<RowPartTabletIds>& row_part_tablet_ids, int64_t& rows_stat_val) {
     int num_rows = cast_set<int>(block->rows());
     std::vector<uint16_t> partition_keys = _vpartition->get_partition_keys();
 
@@ -489,12 +482,6 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
     RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
                                                  _tablet_indexes, _skip, &_missing_map));
 
-    // the missing vals for auto partition are also skipped.
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
-    }
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
 
     if (!_missing_map.empty()) {
@@ -506,8 +493,7 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_partition(
 
 Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
         const Block& input_block, Block* block, const std::vector<uint16_t>& partition_cols_idx,
-        bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
-        int64_t& rows_stat_val) {
+        std::vector<RowPartTabletIds>& row_part_tablet_ids, int64_t& rows_stat_val) {
     int num_rows = cast_set<int>(block->rows());
 
     // for non-auto-partition situation, goes into two 'else' branch. just find the origin partitions, replace them by rpc,
@@ -537,8 +523,9 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
     }
     RETURN_IF_ERROR(_replace_overwriting_partition());
 
-    // regenerate locations for new partitions & tablets
-    _reset_find_tablets(num_rows);
+    // Only accepted rows need replacement locations. Preserve the first lookup's
+    // skips so an immutable row is not counted as unselected for a second time.
+    _partitions.assign(num_rows, nullptr);
     if (_vpartition->is_auto_partition() &&
         _state->query_options().enable_auto_create_when_overwrite) {
         // here _missing_map is just a placeholder
@@ -554,11 +541,6 @@ Status VRowDistribution::_generate_rows_distribution_for_auto_overwrite(
     } else {
         RETURN_IF_ERROR(_tablet_finder->find_tablets(_state, block, num_rows, _partitions,
                                                      _tablet_indexes, _skip));
-    }
-    if (has_filtered_rows) {
-        for (int i = 0; i < num_rows; i++) {
-            _skip[i] = _skip[i] || _block_convertor->filter_map()[i];
-        }
     }
     RETURN_IF_ERROR(_filter_block(block, row_part_tablet_ids));
     return Status::OK();
@@ -602,7 +584,7 @@ Status VRowDistribution::generate_rows_distribution(
     }
 
     auto num_rows = block->rows();
-    _reset_find_tablets(num_rows);
+    _reset_find_tablets(num_rows, has_filtered_rows);
 
     // if there's projection of partition calc, we need to calc it first.
     auto [part_ctxs, part_funcs] = _get_partition_function();
@@ -633,26 +615,28 @@ Status VRowDistribution::generate_rows_distribution(
     Status st = Status::OK();
     if (_vpartition->is_auto_detect_overwrite() && !_deal_batched) {
         // when overwrite, no auto create partition allowed.
-        st = _generate_rows_distribution_for_auto_overwrite(input_block, block.get(),
-                                                            partition_cols_idx, has_filtered_rows,
-                                                            row_part_tablet_ids, rows_stat_val);
+        st = _generate_rows_distribution_for_auto_overwrite(
+                input_block, block.get(), partition_cols_idx, row_part_tablet_ids, rows_stat_val);
     } else if (_vpartition->is_auto_partition() && !_deal_batched) {
-        st = _generate_rows_distribution_for_auto_partition(input_block, block.get(),
-                                                            partition_cols_idx, has_filtered_rows,
-                                                            row_part_tablet_ids, rows_stat_val);
+        st = _generate_rows_distribution_for_auto_partition(
+                input_block, block.get(), partition_cols_idx, row_part_tablet_ids, rows_stat_val);
     } else { // not auto partition
-        st = _generate_rows_distribution_for_non_auto_partition(block.get(), has_filtered_rows,
-                                                                row_part_tablet_ids);
+        st = _generate_rows_distribution_for_non_auto_partition(block.get(), row_part_tablet_ids);
     }
 
     return st;
 }
 
 // reuse vars for find_tablets
-void VRowDistribution::_reset_find_tablets(int64_t rows) {
+void VRowDistribution::_reset_find_tablets(int64_t rows, bool has_filtered_rows) {
     _tablet_finder->filter_bitmap().Reset(rows);
     _partitions.assign(rows, nullptr);
     _skip.assign(rows, false);
+    // A NULL payload in an immutable partition is one conversion rejection, not
+    // an additional unselected row. Apply conversion results before tablet lookup.
+    if (has_filtered_rows) {
+        std::copy_n(_block_convertor->filter_map(), rows, _skip.begin());
+    }
     _tablet_indexes.assign(rows, 0);
 }
 

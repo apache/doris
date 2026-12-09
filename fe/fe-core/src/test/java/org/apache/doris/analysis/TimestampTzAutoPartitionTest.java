@@ -184,12 +184,22 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         OlapTable table = create("range_partial_" + start.replace(":", "").replace(".", ""),
                 "RANGE (date_trunc(ts, 'day')) (PARTITION partial VALUES [('2024-01-04 " + start
                         + "+00:00'), ('2024-01-04 " + end + "+00:00')))");
-        TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
-                rangeRequest(table, "2024-01-04 00:00:00+00:00"));
-        Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
-        Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("is intersected"));
-        Assertions.assertEquals(0, result.getPartitionsSize());
-        Assertions.assertEquals(1, table.getPartitionNum());
+        table.setIsAutoBucket(true);
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS);
+                MockedStatic<AutoBucketCalculator> calculator = Mockito.mockStatic(AutoBucketCalculator.class,
+                        Mockito.CALLS_REAL_METHODS)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
+                    rangeRequest(table, "2024-01-04 00:00:00+00:00"));
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("is intersected"));
+            Assertions.assertEquals(0, result.getPartitionsSize());
+            Assertions.assertEquals(1, table.getPartitionNum());
+            calculator.verifyNoInteractions();
+            Mockito.verify(env, Mockito.never()).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
+                    Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
+        }
     }
 
     @ParameterizedTest
@@ -852,9 +862,10 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         }
     }
 
-    @Test
-    void rangeOverlapRetryStopsAtLimit() throws Exception {
-        OlapTable table = create("range_overlap_retry_limit", "RANGE (date_trunc(ts, 'day')) ()");
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rangeOverlapRetriesOnlyUntilSnapshotContainsConflict(boolean dropConcurrentPartition) throws Exception {
+        OlapTable table = create("range_overlap_retry_" + dropConcurrentPartition, "RANGE (date_trunc(ts, 'day')) ()");
         AtomicLong addCalls = new AtomicLong();
         Env env = Mockito.spy(Env.getCurrentEnv());
         Mockito.doAnswer(invocation -> {
@@ -862,7 +873,15 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
             alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD PARTITION raced_" + hour
                     + " VALUES [('2024-01-04 0" + (hour - 1) + ":00:00+00:00'), ('2024-01-04 0"
                     + hour + ":00:00+00:00'))");
-            return invocation.callRealMethod();
+            try {
+                return invocation.callRealMethod();
+            } finally {
+                // A concurrent DROP can remove the conflict before the next snapshot.
+                // Keep the retry bound covered even when every new plan has no overlap.
+                if (dropConcurrentPartition) {
+                    alterTableSync("ALTER TABLE tz_auto." + table.getName() + " DROP PARTITION raced_" + hour);
+                }
+            }
         }).when(env).addPartition(Mockito.any(), Mockito.eq(table.getName()), Mockito.any(),
                 Mockito.anyBoolean(), Mockito.anyLong(), Mockito.anyBoolean(), Mockito.isNull(), Mockito.eq(true));
         try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
@@ -870,8 +889,8 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
             TCreatePartitionResult result = new FrontendServiceImpl(ExecuteEnv.getInstance()).createPartition(
                     rangeRequest(table, "2024-01-04 00:00:00+00:00"));
             Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
-            Assertions.assertEquals(3, addCalls.get());
-            Assertions.assertEquals(3, table.getPartitionNum());
+            Assertions.assertEquals(dropConcurrentPartition ? 3 : 1, addCalls.get());
+            Assertions.assertEquals(dropConcurrentPartition ? 0 : 1, table.getPartitionNum());
             Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0).contains("is intersected"));
         }
     }

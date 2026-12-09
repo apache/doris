@@ -39,6 +39,8 @@ import org.apache.doris.thrift.TNullableStringLiteral;
 import com.google.common.base.Objects;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
+import com.google.common.collect.RangeMap;
+import com.google.common.collect.TreeRangeMap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -399,7 +401,7 @@ public class PartitionExprUtil {
     /** One request-local index; Catalog still checks uniqueness under its publication write lock. */
     private static class PartitionLookup {
         private final Map<PartitionKey, String> listNames = Maps.newHashMap();
-        private final Map<Range<PartitionKey>, String> rangeNames = Maps.newHashMap();
+        private final RangeMap<PartitionKey, String> rangeNames = TreeRangeMap.create();
         private final Set<String> occupiedNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         private final Map<String, Integer> nextSuffixByPrefix = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
 
@@ -459,10 +461,18 @@ public class PartitionExprUtil {
         Range<PartitionKey> requested = Range.closedOpen(
                 PartitionKey.createPartitionKey(requestedDesc.getLowerValues(), columns),
                 PartitionKey.createPartitionKey(requestedDesc.getUpperValues(), columns));
-        String name = lookup.rangeNames.get(requested);
-        if (name == null) {
-            // Reuse only a complete UTC bucket. A partial range that contains its floor
-            // can exclude other rows in the bucket; catalog ADD must reject that overlap.
+        Map.Entry<Range<PartitionKey>, String> existing = lookup.rangeNames.getEntry(requested.lowerEndpoint());
+        String name;
+        if (existing != null && existing.getKey().equals(requested)) {
+            name = existing.getValue();
+        } else {
+            // A partial UTC bucket in this snapshot cannot be fixed by retrying ADD.
+            // Reject it before AUTO bucket sizing; catalog still checks later concurrent ADDs.
+            Map<Range<PartitionKey>, String> overlaps = lookup.rangeNames.subRangeMap(requested).asMapOfRanges();
+            if (!overlaps.isEmpty()) {
+                throw new AnalysisException("Range " + requested + " is intersected with existing partition: "
+                        + overlaps.values().iterator().next());
+            }
             name = lookup.allocateName(canonicalName);
             lookup.rangeNames.put(requested, name);
             plan.descriptions.put(name, requestedDesc);
