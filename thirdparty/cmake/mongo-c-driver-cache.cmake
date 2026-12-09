@@ -31,6 +31,7 @@ function(doris_mongo_library cache_key archive)
     set(${cache_key} "${DORIS_MONGO_LIBRARY}" CACHE FILEPATH "Doris MongoDB dependency" FORCE)
 endfunction()
 
+set(OPENSSL_USE_STATIC_LIBS ON CACHE BOOL "Use static OpenSSL libraries" FORCE)
 doris_mongo_include(OPENSSL_INCLUDE_DIR openssl/ssl.h)
 doris_mongo_library(OPENSSL_SSL_LIBRARY libssl.a)
 doris_mongo_library(OPENSSL_CRYPTO_LIBRARY libcrypto.a)

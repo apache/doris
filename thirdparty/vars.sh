@@ -62,10 +62,10 @@ LIBEVENT_SOURCE=doris-thirdparty-libevent-2.1.12.1
 LIBEVENT_MD5SUM="af67af024d42e57e185eb0c5026f8ae6"
 
 # openssl
-OPENSSL_DOWNLOAD="https://github.com/openssl/openssl/archive/OpenSSL_1_1_1s.tar.gz"
-OPENSSL_NAME=openssl-OpenSSL_1_1_1s.tar.gz
-OPENSSL_SOURCE=openssl-OpenSSL_1_1_1s
-OPENSSL_MD5SUM="7e79a7560dee77c0758baa33c61af4b4"
+OPENSSL_DOWNLOAD="https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz"
+OPENSSL_NAME=openssl-3.5.10.tar.gz
+OPENSSL_SOURCE=openssl-3.5.10
+OPENSSL_MD5SUM="ebbfe2ff0ac92e8e87f6f493009c1e95"
 
 # thrift
 THRIFT_DOWNLOAD="http://archive.apache.org/dist/thrift/0.24.0/thrift-0.24.0.tar.gz"
