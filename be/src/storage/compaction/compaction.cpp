@@ -153,27 +153,6 @@ bool has_tidy_segment_sizes(const RowsetSharedPtr& rowset) {
     return true;
 }
 
-bool check_mow_ordered_bounds(std::string& pre_max_key, bool& pre_rs_key_bounds_truncated,
-                              const RowsetSharedPtr& rhs) {
-    if (!RowKeyEncoder::full_key_is_order_preserving(*rhs->tablet_schema()) ||
-        rhs->is_segments_overlapping()) {
-        return false;
-    }
-    std::string min_key;
-    auto ret = rhs->first_key(&min_key);
-    if (!ret) {
-        return false;
-    }
-    bool cur_rs_key_bounds_truncated {rhs->is_segments_key_bounds_truncated()};
-    if (!Slice::lhs_is_strictly_less_than_rhs(Slice {pre_max_key}, pre_rs_key_bounds_truncated,
-                                              Slice {min_key}, cur_rs_key_bounds_truncated)) {
-        return false;
-    }
-    CHECK(rhs->last_key(&pre_max_key));
-    pre_rs_key_bounds_truncated = cur_rs_key_bounds_truncated;
-    return true;
-}
-
 std::optional<TsoRange> commit_tso_range(const std::vector<RowsetSharedPtr>& rowsets) {
     std::optional<TsoRange> range;
     for (const auto& rowset : rowsets) {
@@ -972,13 +951,7 @@ bool CompactionMixin::handle_ordered_data_compaction() {
         // Check if rowsets are tidy so we can just modify meta and do link files to handle
         // ordered data compaction.
         const auto& schema = *_tablet->tablet_schema();
-        const bool mow = _tablet->enable_unique_key_merge_on_write();
-        if (mow && !RowKeyEncoder::full_key_is_order_preserving(schema)) {
-            return false;
-        }
         auto input_size = _input_rowsets.size();
-        std::string pre_max_key;
-        bool pre_rs_key_bounds_truncated {false};
         const RowsetMeta* previous = nullptr;
         for (auto i = 0; i < input_size; ++i) {
             const auto& rowset = _input_rowsets[i];
@@ -986,12 +959,9 @@ bool CompactionMixin::handle_ordered_data_compaction() {
             if (meta.num_segments() == 0) {
                 continue;
             }
-            const bool ordered =
-                    mow ? check_mow_ordered_bounds(pre_max_key, pre_rs_key_bounds_truncated, rowset)
-                        : meta.ordered_key_bounds_prefix(schema) > 0 &&
-                                    meta.has_ordered_segments(schema) &&
-                                    (previous == nullptr ||
-                                     previous->strictly_precedes(meta, schema));
+            const bool ordered = meta.ordered_key_bounds_prefix(schema) > 0 &&
+                                 meta.has_ordered_segments(schema) &&
+                                 (previous == nullptr || previous->strictly_precedes(meta, schema));
             if (!ordered || !has_tidy_segment_sizes(rowset)) {
                 if (i <= input_size / 2) {
                     return false;
