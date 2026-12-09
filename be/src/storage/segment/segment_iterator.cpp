@@ -598,12 +598,14 @@ Status SegmentIterator::_lazy_init(Block* block) {
         RETURN_IF_ERROR(_get_row_ranges_by_keys());
     }
     RETURN_IF_ERROR(_get_row_ranges_by_column_conditions());
-    const bool legacy_prefetch_initialized = _init_segment_prefetchers();
-    RETURN_IF_ERROR(_vec_init_lazy_materialization());
 
     _prepare_score_column_materialization();
-
     RETURN_IF_ERROR(_apply_ann_topn_predicate());
+
+    // Scoring can empty the bitmap. Only initialize legacy prefetch, which can load
+    // ordinal indexes, after scoring and before grouping first-read predicates.
+    const bool legacy_prefetch_initialized = _init_segment_prefetchers();
+    RETURN_IF_ERROR(_vec_init_lazy_materialization());
 
     _reset_range_iterator();
     _topn_read_position = _opts.read_orderby_key_reverse ? num_rows() : 0;
@@ -627,7 +629,7 @@ Status SegmentIterator::_lazy_init(Block* block) {
 
     _lazy_inited = true;
 
-    if (legacy_prefetch_initialized && !_row_bitmap.isEmpty()) {
+    if (legacy_prefetch_initialized) {
         _build_segment_prefetch_blocks();
     }
 
@@ -1125,8 +1127,10 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         RETURN_IF_ERROR(_ann_topn_runtime->validate_query_dimension(ann_reader->get_dimension()));
     }
     bool has_common_expr_push_down = !_common_expr_ctxs_push_down.empty();
-    bool has_predicate_column = std::ranges::any_of(
-            _column_states, [](const auto& state) { return state.has_predicate(); });
+    // Index evaluation may have consumed scan predicates. Use the residual list directly
+    // because materialization has not rebuilt the per-column scan flags yet.
+    bool has_predicate_column = !_col_predicates.empty() ||
+                                _opts.delete_condition_predicates->num_of_column_predicate() > 0;
     if (!has_ann_index || has_common_expr_push_down || has_predicate_column) {
         VLOG_DEBUG << fmt::format(
                 "Ann topn can not be evaluated by ann index, has_ann_index: {}, "

@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -27,6 +28,7 @@
 
 #include "cloud/config.h"
 #include "common/config.h"
+#include "common/consts.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
@@ -36,6 +38,7 @@
 #include "core/value/variant/variant_canonical.h"
 #include "exec/common/variant_util.h"
 #include "exec/pipeline/thrift_builder.h"
+#include "exprs/score_runtime.h"
 #include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/cached_remote_file_reader.h"
@@ -46,6 +49,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/runtime_predicate.h"
 #include "runtime/thread_context.h"
+#include "storage/index/ordinal_page_index.h"
 #include "storage/index/zone_map/zone_map_index.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/comparison_predicate.h"
@@ -444,10 +448,18 @@ protected:
         EXPECT_EQ(_stats.raw_rows_read, read_limit + filtered);
     }
 
-    void run_limit_scan(bool filtered);
+    void with_cached_segment(
+            const std::function<void(io::BlockFileCache&, const io::UInt128Wrapper&)>& run);
+
+    void run_limit_scan(bool filtered) {
+        with_cached_segment([&](auto& cache, const auto& cache_key) {
+            ASSERT_NO_FATAL_FAILURE(check_limit_scan(cache, cache_key, filtered));
+        });
+    }
 };
 
-void SegmentIteratorLegacyPrefetchTest::run_limit_scan(bool filtered) {
+void SegmentIteratorLegacyPrefetchTest::with_cached_segment(
+        const std::function<void(io::BlockFileCache&, const io::UInt128Wrapper&)>& run) {
     auto* env = ExecEnv::GetInstance();
     io::FileCacheFactory factory;
     std::unique_ptr<ThreadPool> pool;
@@ -492,7 +504,7 @@ void SegmentIteratorLegacyPrefetchTest::run_limit_scan(bool filtered) {
             std::make_shared<io::CachedRemoteFileReader>(_segment->file_reader(), reader_options);
     const auto cache_key =
             io::BlockFileCache::hash(_segment->file_reader()->path().filename().native());
-    ASSERT_NO_FATAL_FAILURE(check_limit_scan(*factory.get_by_path(cache_key), cache_key, filtered));
+    ASSERT_NO_FATAL_FAILURE(run(*factory.get_by_path(cache_key), cache_key));
 }
 
 TEST_F(SegmentIteratorLegacyPrefetchTest, LimitKeepsInitialPrefetchWindow) {
@@ -509,6 +521,44 @@ TEST_F(SegmentIteratorLegacyPrefetchTest, FilteredLimitKeepsInitialPrefetchWindo
     EXPECT_EQ(_stats.predicate_column_read_seek_num, 2);
     EXPECT_GT(_stats.predicate_column_read_seek_ns, 0);
     EXPECT_EQ(_stats.block_lazy_read_seek_num, 0);
+}
+
+TEST_F(SegmentIteratorLegacyPrefetchTest, ScoreFilterRejectingAllRowsSkipsOrdinalIndex) {
+    ASSERT_NO_FATAL_FAILURE(with_cached_segment([&](auto&, const auto&) {
+        StorageReadOptions options(_stats);
+        options.runtime_state = &_state;
+        options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        options.io_ctx.bypass_peer_read = true;
+        options.use_page_cache = false;
+        options.score_runtime = ScoreRuntime::create_shared(nullptr, false, 0);
+        options.score_runtime->_dest_column_idx = 1;
+        // With no MATCH scores, every row scores zero and is rejected by the threshold.
+        options.score_runtime->set_score_range_info(TExprOpcode::GT, 0);
+
+        auto score = std::make_shared<TabletColumn>();
+        score->set_name(std::string(BeConsts::VIRTUAL_COLUMN_PREFIX) + "score");
+        score->set_unique_id(2);
+        score->set_type(FieldType::OLAP_FIELD_TYPE_FLOAT);
+        score->set_is_nullable(true);
+        _schema = std::make_shared<ReadSchema>(
+                std::vector<TabletColumnPtr> {_tablet_schema->columns()[1], score});
+
+        ASSERT_TRUE(_segment->_create_column_meta_once(&_stats, &options.io_ctx).ok());
+        std::shared_ptr<ColumnReader> value_reader;
+        ASSERT_TRUE(_segment->get_column_reader_for_pruning(_tablet_schema->column(1), options,
+                                                           &value_reader)
+                            .ok());
+        const auto& ordinal_index = value_reader->_ordinal_index;
+        ASSERT_NE(ordinal_index, nullptr);
+        ASSERT_NE(ordinal_index->_meta_pb, nullptr);
+        ASSERT_FALSE(ordinal_index->_meta_pb->root_page().is_root_data_page());
+
+        ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+        auto block = _schema->create_read_block();
+        EXPECT_TRUE(_reader->next_batch(&block).is<ErrorCode::END_OF_FILE>());
+        EXPECT_EQ(block.rows(), 0);
+        EXPECT_EQ(ordinal_index->num_data_pages(), 0);
+    }));
 }
 
 class SegmentIteratorDenseSelectorIntegrationTest : public testing::Test {
