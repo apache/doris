@@ -1126,6 +1126,32 @@ under the License.
                 <artifactId>cel</artifactId>
                 <version>${cel.version}</version>
             </dependency>
+            <!-- gRPC xDS also resolves the split CEL libraries. Keep the entire CEL runtime on one version. -->
+            <dependency>
+                <groupId>dev.cel</groupId>
+                <artifactId>common</artifactId>
+                <version>${cel.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.cel</groupId>
+                <artifactId>compiler</artifactId>
+                <version>${cel.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.cel</groupId>
+                <artifactId>protobuf</artifactId>
+                <version>${cel.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.cel</groupId>
+                <artifactId>runtime</artifactId>
+                <version>${cel.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.cel</groupId>
+                <artifactId>v1alpha1</artifactId>
+                <version>${cel.version}</version>
+            </dependency>
             <dependency>
                 <groupId>io.github.resilience4j</groupId>
                 <artifactId>resilience4j-ratelimiter</artifactId>
