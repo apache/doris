@@ -2285,7 +2285,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, hdfs_full_hits_never_attempt_optional
     ASSERT_TRUE(handles.get_file_handle(nullptr, source->path().native(), 0, source->size(), false,
                                         &accessor, &cache_hit)
                         .ok());
-    auto hdfs = std::make_shared<HdfsFileReader>(source->path(), "", &handles, std::move(accessor));
+    auto hdfs = std::make_shared<HdfsFileReader>(source->path(), "", std::move(accessor));
     auto reader = external_reader(hdfs);
     seed_slow_disk();
     context.enable_file_cache_io_adaptor = true;
@@ -2297,7 +2297,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, hdfs_full_hits_never_attempt_optional
         EXPECT_EQ(count, actual.size());
         ASSERT_NE(hdfs->_handle, nullptr);
         EXPECT_EQ(hdfs->size(), source->size());
-        EXPECT_EQ(hdfs->_handle->get()->file(), nullptr);
+        EXPECT_EQ(hdfs->_handle->file(), nullptr);
     }
 }
 

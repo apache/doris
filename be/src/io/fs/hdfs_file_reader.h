@@ -21,7 +21,6 @@
 
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <string>
 
 #include "common/status.h"
@@ -45,10 +44,8 @@ public:
     static Result<FileReaderSPtr> create(Path path, const hdfsFS& fs, std::string fs_name,
                                          const FileReaderOptions& opts);
 
-    // `accessor` holds a handle from `handle_cache`. After a failed read the reader takes a new
-    // handle from the same cache, so the cache must outlive the reader.
-    HdfsFileReader(Path path, std::string fs_name, FileHandleCache* handle_cache,
-                   FileHandleCache::Accessor accessor, int64_t mtime = 0);
+    HdfsFileReader(Path path, std::string fs_name, FileHandleCache::Accessor accessor,
+                   int64_t mtime = 0);
 
     ~HdfsFileReader() override;
 
@@ -66,38 +63,18 @@ protected:
     Status read_at_impl(size_t offset, Slice result, size_t* bytes_read,
                         const IOContext* io_ctx) override;
 
-    Status do_read_at_impl(const HdfsFileHandle& handle, size_t offset, Slice result,
-                           size_t* bytes_read, const IOContext* io_ctx);
+    Status do_read_at_impl(size_t offset, Slice result, size_t* bytes_read,
+                           const IOContext* io_ctx);
 
 private:
-    // A handle shared by the reads that use it. Once marked broken, it is removed from the cache
-    // and closed when the last of those reads ends, instead of going back to the cache.
-    class SharedHandle {
-    public:
-        explicit SharedHandle(FileHandleCache::Accessor accessor)
-                : _accessor(std::move(accessor)) {}
-        ~SharedHandle();
-
-        CachedHdfsFileHandle* get() { return _accessor.get(); }
-        void mark_broken() { _broken = true; }
-
-    private:
-        FileHandleCache::Accessor _accessor;
-        std::atomic<bool> _broken = false;
-    };
-
-    Status _get_handle(std::shared_ptr<SharedHandle>* handle);
-    void _drop_failed_handle(const std::shared_ptr<SharedHandle>& handle);
-
     Path _path;
     std::string _fs_name;
-    FileHandleCache* _handle_cache = nullptr;
-    hdfsFS _fs = nullptr;
-    int64_t _mtime;
+    FileHandleCache::Accessor _accessor;
+    CachedHdfsFileHandle* _handle = nullptr; // owned by _accessor until the reader is destroyed
     size_t _file_size = 0;
-    std::mutex _handle_lock;
-    // Null after a failed read until the next read takes a new handle.
-    std::shared_ptr<SharedHandle> _handle;
     std::atomic<bool> _closed = false;
+    // Set by a failed read. Later reads fail, and the handle does not go back to the cache.
+    std::atomic<bool> _handle_broken = false;
+    int64_t _mtime;
 };
 } // namespace doris::io
