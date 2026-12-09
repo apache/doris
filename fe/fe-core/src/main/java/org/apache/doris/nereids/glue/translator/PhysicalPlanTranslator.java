@@ -1344,7 +1344,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (groupByExpressions.isEmpty() || !(aggregate.child(0) instanceof AbstractPhysicalPlan)) {
             return;
         }
-        Statistics childStats = ((AbstractPhysicalPlan) aggregate.child(0)).getStats();
+        AbstractPhysicalPlan child = (AbstractPhysicalPlan) aggregate.child(0);
+        Statistics childStats = child.getStats();
         if (childStats == null) {
             return;
         }
@@ -1357,7 +1358,62 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 return;
             }
         }
+        // Trace grouping keys through Project/Filter layers so derived expressions (e.g. k + 1)
+        // whose ExpressionEstimation dropped the unknown flag still preserve the HASH fallback
+        // when any underlying input slot has unknown statistics.
+        if (!allInputSlotsHaveKnownStats(groupByExpressions, child)) {
+            return;
+        }
         aggregationNode.setEstimatedKnownGroupCount(aggregate.getStats().getRowCount());
+    }
+
+    private boolean allInputSlotsHaveKnownStats(List<Expression> expressions, AbstractPhysicalPlan plan) {
+        Set<Slot> slots = new HashSet<>();
+        for (Expression expr : expressions) {
+            slots.addAll(expr.getInputSlots());
+        }
+        AbstractPhysicalPlan current = plan;
+        while (!slots.isEmpty()) {
+            if (current instanceof PhysicalProject) {
+                PhysicalProject<?> project = (PhysicalProject<?>) current;
+                Map<Slot, Expression> projectMap = new HashMap<>();
+                for (NamedExpression proj : project.getProjects()) {
+                    projectMap.put(proj.toSlot(), proj instanceof Alias ? ((Alias) proj).child() : proj);
+                }
+                Set<Slot> nextSlots = new HashSet<>();
+                for (Slot slot : slots) {
+                    Expression mapped = projectMap.get(slot);
+                    if (mapped != null) {
+                        nextSlots.addAll(mapped.getInputSlots());
+                    } else {
+                        nextSlots.add(slot);
+                    }
+                }
+                slots = nextSlots;
+                if (!(project.child(0) instanceof AbstractPhysicalPlan)) {
+                    return false;
+                }
+                current = (AbstractPhysicalPlan) project.child(0);
+            } else if (current instanceof PhysicalFilter) {
+                if (!(current.child(0) instanceof AbstractPhysicalPlan)) {
+                    return false;
+                }
+                current = (AbstractPhysicalPlan) current.child(0);
+            } else {
+                break;
+            }
+        }
+        Statistics baseStats = current.getStats();
+        if (baseStats == null) {
+            return false;
+        }
+        for (Slot slot : slots) {
+            ColumnStatistic colStats = baseStats.findColumnStatistics(slot);
+            if (colStats == null || colStats.isUnKnown()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /** Match only row-count aggregates over an unfiltered external file TVF. */
