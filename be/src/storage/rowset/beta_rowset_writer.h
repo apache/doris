@@ -128,8 +128,7 @@ public:
     // add rowset by create hard link
     Status add_rowset(RowsetSharedPtr rowset) override;
     Status add_rowset_for_linked_schema_change(
-            RowsetSharedPtr rowset, const std::vector<KeyBoundsPB>* recomputed_key_bounds,
-            uint32_t linked_prefix = 0) override;
+            RowsetSharedPtr rowset, std::vector<KeyBoundsPB> rebuilt_key_bounds) override;
 
     Status create_file_writer(uint32_t segment_id, io::FileWriterPtr& writer,
                               FileType file_type = FileType::SEGMENT_FILE) override;
@@ -214,15 +213,6 @@ public:
     }
 
 private:
-    Status _add_rowset(RowsetSharedPtr rowset,
-                       const std::vector<KeyBoundsPB>* recomputed_key_bounds);
-
-    // Linked schema change adds exactly one source, without flush-generated segment statistics.
-    RowsetMetaSharedPtr _linked_source_meta;
-    bool _linked_key_bounds_recomputed = false;
-    uint32_t _linked_bounds_prefix = 0;
-    bool _has_linked_input = false;
-
     // build a tmp rowset for load segment to calc delete_bitmap
     // for this segment
 protected:
@@ -269,7 +259,9 @@ protected:
 
     // for unique key table with merge-on-write
     std::vector<KeyBoundsPB> _segments_encoded_key_bounds;
-    uint32_t _vertical_encoded_key_bounds_prefix = 0;
+    std::vector<KeyBoundsPB> _linked_rebuilt_key_bounds;
+    bool _linked_copied_trusted_bounds = false;
+    int64_t _linked_bounds_segment_count = 0;
     std::optional<bool> _segments_key_bounds_truncated;
 
     // counters and statistics maintained during add_rowset

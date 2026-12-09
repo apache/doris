@@ -15,58 +15,83 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Keep the short-key prefix unchanged so historical local rowsets can remain linked.
-suite("test_linked_schema_change_key_bounds", "p0") {
-    sql "DROP TABLE IF EXISTS test_linked_schema_change_key_bounds"
-    sql """
-        CREATE TABLE test_linked_schema_change_key_bounds (
-            k1 INT NOT NULL,
-            k2 INT NOT NULL,
-            k3 INT NOT NULL,
-            k4 INT NOT NULL,
-            v INT NOT NULL
-        )
-        DUPLICATE KEY(k1, k2, k3, k4)
-        DISTRIBUTED BY HASH(k1) BUCKETS 1
-        PROPERTIES (
-            "replication_num" = "1",
-            "short_key" = "3",
-            "disable_auto_compaction" = "true",
-            "light_schema_change" = "false"
-        )
-    """
-    sql "INSERT INTO test_linked_schema_change_key_bounds VALUES (1,2,3,100,10),(1,2,3,200,20)"
-    sql "INSERT INTO test_linked_schema_change_key_bounds VALUES (2,2,3,300,30),(2,2,3,400,40)"
-    order_qt_initial "SELECT * FROM test_linked_schema_change_key_bounds"
+// Check the same results with or without the BE's restart-only writer opt-in.
+suite("test_linked_schema_change_key_bounds", "nonConcurrent,p0") {
+    if (isCloudMode()) {
+        return
+    }
+    sql "SET enable_memtable_on_sink_node = false"
+    setBeConfigTemporary([
+        enable_aggregate_non_mow_key_bounds: false,
+        segments_key_bounds_truncation_threshold: 64
+    ]) {
+        sql "DROP TABLE IF EXISTS trusted_segment_key_bounds_int"
+        sql """
+            CREATE TABLE trusted_segment_key_bounds_int (
+                tenant_id INT NOT NULL, k2 INT NOT NULL, k3 INT NOT NULL,
+                order_id INT NOT NULL, v INT NOT NULL
+            ) DUPLICATE KEY(tenant_id, k2, k3, order_id)
+            DISTRIBUTED BY HASH(tenant_id) BUCKETS 1
+            PROPERTIES (
+                "replication_num"="1", "short_key"="3", "disable_auto_compaction"="true",
+                "light_schema_change"="false"
+            )
+        """
+        sql "INSERT INTO trusted_segment_key_bounds_int VALUES (1,0,0,100,10)"
+        sql "INSERT INTO trusted_segment_key_bounds_int VALUES (2,0,0,200,20),(2,0,0,201,21)"
+        sql "INSERT INTO trusted_segment_key_bounds_int VALUES (3,0,0,300,30)"
+        order_qt_prefix "SELECT tenant_id,order_id,v FROM trusted_segment_key_bounds_int WHERE tenant_id=1"
+        order_qt_missing "SELECT tenant_id,order_id,v FROM trusted_segment_key_bounds_int WHERE tenant_id=4"
+        order_qt_union "SELECT tenant_id,order_id,v FROM trusted_segment_key_bounds_int WHERE tenant_id IN (1,3)"
 
-    sql 'ALTER TABLE test_linked_schema_change_key_bounds ADD COLUMN k5 INT KEY NOT NULL DEFAULT "0" AFTER k3'
-    waitForSchemaChangeDone {
-        sql "SHOW ALTER TABLE COLUMN WHERE TableName='test_linked_schema_change_key_bounds' ORDER BY createtime DESC LIMIT 1"
-        time 600
-    }
-    order_qt_added_key "SELECT k1,k2,k3,k5,k4,v FROM test_linked_schema_change_key_bounds"
-    sql "INSERT INTO test_linked_schema_change_key_bounds VALUES (1,2,3,9,500,50),(3,2,3,8,600,60)"
-    order_qt_mixed "SELECT k1,k2,k3,k5,k4,v FROM test_linked_schema_change_key_bounds"
-    order_qt_default_filter "SELECT k1,k2,k3,k5,k4,v FROM test_linked_schema_change_key_bounds WHERE k5=0 AND k4>=200"
+        // Leave the three short-key columns unchanged so ALTER uses the linked path.
+        sql 'ALTER TABLE trusted_segment_key_bounds_int ADD COLUMN region_id INT KEY NOT NULL DEFAULT "0" AFTER k3'
+        waitForSchemaChangeDone {
+            sql "SHOW ALTER TABLE COLUMN WHERE TableName='trusted_segment_key_bounds_int' ORDER BY createtime DESC LIMIT 1"
+            time 600
+        }
+        order_qt_inserted_default """
+            SELECT tenant_id,region_id,order_id,v FROM trusted_segment_key_bounds_int
+            WHERE (tenant_id=1 AND region_id=0 AND order_id=100) OR tenant_id=3
+        """
+        order_qt_missing_default """
+            SELECT tenant_id,region_id,order_id,v FROM trusted_segment_key_bounds_int
+            WHERE tenant_id=1 AND region_id=9 AND order_id=100
+        """
+        sql "ALTER TABLE trusted_segment_key_bounds_int DROP COLUMN order_id"
+        waitForSchemaChangeDone {
+            sql "SHOW ALTER TABLE COLUMN WHERE TableName='trusted_segment_key_bounds_int' ORDER BY createtime DESC LIMIT 1"
+            time 600
+        }
+        order_qt_after_drop "SELECT tenant_id,region_id,v FROM trusted_segment_key_bounds_int WHERE tenant_id=2"
 
-    sql "ALTER TABLE test_linked_schema_change_key_bounds DROP COLUMN k4"
-    waitForSchemaChangeDone {
-        sql "SHOW ALTER TABLE COLUMN WHERE TableName='test_linked_schema_change_key_bounds' ORDER BY createtime DESC LIMIT 1"
-        time 600
+        sql "DROP TABLE IF EXISTS trusted_segment_key_bounds_varchar"
+        sql """
+            CREATE TABLE trusted_segment_key_bounds_varchar (
+                tenant_id INT NOT NULL, k2 INT NOT NULL, k3 INT NOT NULL,
+                code VARCHAR(32) NOT NULL, v INT NOT NULL
+            ) DUPLICATE KEY(tenant_id, k2, k3, code)
+            DISTRIBUTED BY HASH(tenant_id) BUCKETS 1
+            PROPERTIES (
+                "replication_num"="1", "short_key"="3", "disable_auto_compaction"="true",
+                "light_schema_change"="false"
+            )
+        """
+        sql "INSERT INTO trusted_segment_key_bounds_varchar VALUES (1,0,0,'a',10)"
+        sql "INSERT INTO trusted_segment_key_bounds_varchar VALUES (1,0,0,'abc',20)"
+        setBeConfigTemporary([segments_key_bounds_truncation_threshold: 6]) {
+            sql "INSERT INTO trusted_segment_key_bounds_varchar VALUES (2,0,0,'abcd',30)"
+        }
+        order_qt_terminal_varchar "SELECT tenant_id,code,v FROM trusted_segment_key_bounds_varchar WHERE tenant_id=1 AND code='abc'"
+        order_qt_truncated_varchar "SELECT tenant_id,code,v FROM trusted_segment_key_bounds_varchar WHERE tenant_id=2 AND code='abcd'"
+        sql 'ALTER TABLE trusted_segment_key_bounds_varchar ADD COLUMN tail INT KEY NOT NULL DEFAULT "0" AFTER code'
+        waitForSchemaChangeDone {
+            sql "SHOW ALTER TABLE COLUMN WHERE TableName='trusted_segment_key_bounds_varchar' ORDER BY createtime DESC LIMIT 1"
+            time 600
+        }
+        order_qt_nonterminal_varchar """
+            SELECT tenant_id,code,tail,v FROM trusted_segment_key_bounds_varchar
+            WHERE tenant_id=1 AND code IN ('a','abc') AND tail=0
+        """
     }
-    order_qt_dropped_tail "SELECT k1,k2,k3,k5,v FROM test_linked_schema_change_key_bounds"
-    sql "ALTER TABLE test_linked_schema_change_key_bounds DROP COLUMN k5"
-    waitForSchemaChangeDone {
-        sql "SHOW ALTER TABLE COLUMN WHERE TableName='test_linked_schema_change_key_bounds' ORDER BY createtime DESC LIMIT 1"
-        time 600
-    }
-    order_qt_dropped_again "SELECT k1,k2,k3,v FROM test_linked_schema_change_key_bounds"
-    order_qt_totals "SELECT k1,COUNT(*),SUM(v) FROM test_linked_schema_change_key_bounds GROUP BY k1"
-
-    sql 'ALTER TABLE test_linked_schema_change_key_bounds ADD COLUMN v2 INT NOT NULL DEFAULT "7"'
-    waitForSchemaChangeDone {
-        sql "SHOW ALTER TABLE COLUMN WHERE TableName='test_linked_schema_change_key_bounds' ORDER BY createtime DESC LIMIT 1"
-        time 600
-    }
-    order_qt_value_only "SELECT k1,k2,k3,v,v2 FROM test_linked_schema_change_key_bounds"
 }

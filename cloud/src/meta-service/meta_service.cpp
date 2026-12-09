@@ -1533,6 +1533,8 @@ static void set_schema_in_existed_rowset(MetaServiceCode& code, std::string& msg
                                               : rowset_meta.schema_version());
     if (rowset_meta.has_tablet_schema() &&
         rowset_meta.tablet_schema().schema_version() == existed_rowset_meta.schema_version()) {
+        // The retry's incoming schema is not the schema stored with these bounds.
+        existed_rowset_meta.clear_segments_key_bounds_trusted();
         if (existed_rowset_meta.GetArena() &&
             rowset_meta.tablet_schema().GetArena() == existed_rowset_meta.GetArena()) {
             existed_rowset_meta.unsafe_arena_set_allocated_tablet_schema(
@@ -2746,6 +2748,7 @@ void MetaServiceImpl::prepare_rowset(::google::protobuf::RpcController* controll
     prepare_rowset.set_creation_time(now);
     prepare_rowset.set_expiration(request->rowset_meta().txn_expiration());
     // Schema is useless for PREPARE type recycle rowset, set it to null to reduce storage space
+    rowset_meta.clear_segments_key_bounds_trusted();
     rowset_meta.set_allocated_tablet_schema(nullptr);
     prepare_rowset.mutable_rowset_meta()->CopyFrom(rowset_meta);
     prepare_rowset.set_type(RecycleRowsetPB::PREPARE);

@@ -143,14 +143,6 @@ public:
                 TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F, 0,
                 enable_unique_key_merge_on_write)};
 
-        // Match the persisted tablet's key types, nullability and defaults to
-        // those of the rowset writers; the minimal Thrift columns omit them.
-        TabletMetaPB meta_pb;
-        tablet_meta->to_meta_pb(&meta_pb, false);
-        meta_pb.clear_schema();
-        tablet_schema.to_schema_pb(meta_pb.mutable_schema());
-        tablet_meta = std::make_shared<TabletMeta>();
-        tablet_meta->init_from_pb(meta_pb);
         TabletSharedPtr tablet {std::make_shared<Tablet>(*engine_ref, tablet_meta, data_dir.get())};
         EXPECT_TRUE(tablet->init().ok());
         return tablet;
@@ -343,8 +335,6 @@ public:
             rs_splits.emplace_back(rs_split);
         }
         reader_params.rs_splits = std::move(rs_splits);
-        reader_params.tablet_schema = tablet_schema;
-        reader_params.tablet = create_tablet(*tablet_schema, false);
         return reader_params;
     }
 };
@@ -460,7 +450,6 @@ TEST_F(SegmentsKeyBoundsTruncationTest, BasicTruncationTest) {
 }
 
 TEST_F(SegmentsKeyBoundsTruncationTest, BlockReaderJudgeFuncTest) {
-    test::set_config(config::enable_ordered_prefix_key_bounds, true);
     auto tablet_schema = create_schema(100);
 
     {
@@ -668,7 +657,6 @@ TEST_F(SegmentsKeyBoundsTruncationTest, BlockReaderJudgeFuncTest) {
 }
 
 TEST_F(SegmentsKeyBoundsTruncationTest, OrderedCompactionTest) {
-    test::set_config(config::enable_ordered_prefix_key_bounds, true);
     auto tablet_schema = create_schema(100);
     test::set_config(config::enable_ordered_data_compaction, true);
     test::set_config(config::ordered_data_compaction_min_segment_size, 1);

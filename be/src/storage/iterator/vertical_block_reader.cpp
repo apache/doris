@@ -160,13 +160,7 @@ Status VerticalBlockReader::_get_segment_iterators(const ReaderParams& read_para
         // Use this iterator_init_flag so we can load few segments in HeapMergeIterator to save
         // memory.
         size_t added_iterators = segment_iters->size() - iterators_start;
-        // Deferred iterators are only safe when the earlier segment is strictly
-        // before the next one in the actual merge order. Historical MOR range
-        // rowsets can claim non-overlap from incomparable byte bounds.
-        if (!_reader_context.enable_unique_key_merge_on_write &&
-            !rowset->rowset_meta()->has_ordered_segments(*_tablet_schema)) {
-            iterator_init_flag->insert(iterator_init_flag->end(), added_iterators, true);
-        } else if (rowset->is_segments_overlapping()) {
+        if (rowset->is_segments_overlapping()) {
             const auto& rowset_meta = *rowset->rowset_meta();
             if (rowset_meta.segments_overlap() == NONOVERLAPPING_WITHIN_GROUP) {
                 _append_grouped_iterator_init_flags(rowset_meta, rs_split.segment_offsets,

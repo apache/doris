@@ -22,6 +22,7 @@
 #include <thrift/protocol/TDebugProtocol.h>
 
 #include <algorithm>
+#include <array>
 #include <exception>
 #include <map>
 #include <memory>
@@ -29,6 +30,7 @@
 #include <roaring/roaring.hh>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "cloud/cloud_schema_change_job.h"
@@ -47,6 +49,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type.h"
+#include "cpp/sync_point.h"
 #include "exec/common/util.hpp"
 #include "exec/common/variant_util.h"
 #include "exprs/aggregate/aggregate_function.h"
@@ -588,115 +591,108 @@ Status BlockChanger::check_string_length_within_schema(const ColumnPtr& column,
 
 namespace {
 
-bool same_linked_key_column(const TabletColumn& lhs, const TabletColumn& rhs) {
-    return lhs.unique_id() == rhs.unique_id() && lhs.type() == rhs.type() &&
-           lhs.precision() == rhs.precision() && lhs.frac() == rhs.frac() &&
-           (lhs.type() != FieldType::OLAP_FIELD_TYPE_CHAR || lhs.length() == rhs.length());
-}
-
-bool same_linked_key_layout(const TabletSchema& lhs, const TabletSchema& rhs) {
-    if (lhs.num_key_columns() != rhs.num_key_columns()) {
-        return false;
+// Keep layout proof, physical endpoint validation, and all-or-nothing publication together.
+// NOLINTNEXTLINE(readability-function-size)
+Status rebuild_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSchema& base,
+                                 const TabletSchema& target, std::vector<KeyBoundsPB>& bounds) {
+    const auto& meta = *rowset->rowset_meta();
+    const auto& source = meta.tablet_schema();
+    // The existing hard-link writer only handles local contiguous segment IDs.
+    if (!meta.is_local() || meta.has_segment_ids() || !source ||
+        !RowKeyEncoder::same_key_layout(*source, base) || base.sort_type() != SortType::LEXICAL ||
+        !base.cluster_key_uids().empty() ||
+        (target.num_variant_columns() > 0 && !RowKeyEncoder::same_key_layout(*source, target))) {
+        // A linked VARIANT rowset can keep its old physical schema.
+        return Status::OK();
     }
-    for (size_t cid = 0; cid < lhs.num_key_columns(); ++cid) {
-        if (!same_linked_key_column(lhs.column(cid), rhs.column(cid))) {
-            return false;
+
+    uint32_t retained_keys = 0;
+    std::vector<bool> is_new_key;
+    is_new_key.reserve(target.num_key_columns());
+    for (size_t pos = 0; pos < target.num_key_columns(); ++pos) {
+        const auto& column = target.column(pos);
+        const auto base_pos = base.field_index(column.unique_id());
+        is_new_key.push_back(base_pos < 0);
+        if (base_pos >= 0) {
+            if (retained_keys >= base.num_key_columns() || base_pos != retained_keys ||
+                !RowKeyEncoder::same_key_column(base.column(retained_keys), column)) {
+                // Only inserting constants and dropping a trailing suffix are order-preserving.
+                return Status::OK();
+            }
+            ++retained_keys;
         }
     }
-    return true;
-}
 
-bool can_use_linked_key_endpoints(
-        const TabletSchema& source, const TabletSchema& base, const TabletSchema& target,
-        const std::vector<std::unique_ptr<segment_v2::ColumnIterator>>& iterators) {
-    // A historical linked VARIANT rowset can retain an older physical schema. Do
-    // not use the ALTER's base schema as a substitute for its physical order.
-    if (source.sort_type() != SortType::LEXICAL || base.sort_type() != SortType::LEXICAL ||
-        !source.cluster_key_uids().empty() || !base.cluster_key_uids().empty() ||
-        source.num_key_columns() != base.num_key_columns() ||
-        RowKeyEncoder::matching_key_prefix(source, base,
-                                           cast_set<uint32_t>(source.num_key_columns())) !=
-                source.num_key_columns()) {
-        return false;
+    // There is no durable row-order proof for general append: a short-key index
+    // and even correct bounds do not distinguish [1,10,2] from sorted data.
+    // At most two rows are fully covered by the two endpoints. Alternatively,
+    // a target made entirely of new constant keys is monotonic by construction.
+    if (retained_keys != 0 && rowset->num_rows() > 2 &&
+        (meta.get_num_segment_rows().size() != meta.num_segments() ||
+         std::ranges::any_of(meta.get_num_segment_rows(), [](auto rows) { return rows > 2; }))) {
+        return Status::OK();
     }
-    size_t old_cid = 0;
-    for (size_t cid = 0; cid < iterators.size(); ++cid) {
-        const auto& column = target.column(cid);
-        const bool constant = dynamic_cast<const segment_v2::ConstantColumnIterator*>(
-                                      iterators[cid].get()) != nullptr;
-        if (old_cid < base.num_key_columns() &&
-            RowKeyEncoder::same_key_column(base.column(old_cid), column)) {
-            ++old_cid;
-        } else if (!constant) {
-            // Only inserting actual constants and dropping an old key suffix preserves order.
-            return false;
-        }
-    }
-    return true;
-}
 
-Status rebuild_linked_segment_key_bounds(const RowsetSharedPtr& rowset, const TabletSchema& base,
-                                         const TabletSchema& target, uint32_t prefix,
-                                         std::vector<KeyBoundsPB>* bounds) {
     const auto beta = std::static_pointer_cast<BetaRowset>(rowset);
     const RowKeyEncoder encoder(target, false);
-    DCHECK_GT(prefix, 0);
-    DCHECK_LE(prefix, RowKeyEncoder::ordered_prefix_columns(target));
-    bounds->reserve(rowset->num_segments());
-    for (auto seg : rowset->rowset_meta()->segments()) {
+    std::vector<KeyBoundsPB> rebuilt;
+    rebuilt.reserve(meta.num_segments());
+    for (auto seg : meta.segments()) {
         OlapReaderStatistics stats;
-        StorageReadOptions read_options(stats);
-        read_options.version = rowset->version();
-        read_options.commit_tso = rowset->commit_tso();
-        read_options.rowset_id = rowset->rowset_id();
-        read_options.tablet_id = rowset->rowset_meta()->tablet_id();
-        read_options.io_ctx.reader_type = ReaderType::READER_ALTER_TABLE;
-        read_options.io_ctx.file_cache_stats = &stats.file_cache_stats;
+        StorageReadOptions opts(stats);
+        opts.version = rowset->version();
+        opts.commit_tso = rowset->commit_tso();
+        opts.rowset_id = rowset->rowset_id();
+        opts.tablet_id = meta.tablet_id();
+        opts.io_ctx.reader_type = ReaderType::READER_ALTER_TABLE;
+        opts.io_ctx.file_cache_stats = &stats.file_cache_stats;
         segment_v2::SegmentSharedPtr segment;
-        RETURN_IF_ERROR(beta->load_segment(seg.ref(), &stats, &segment, &read_options.io_ctx));
-        const auto num_rows = segment->num_rows();
-        // Normal writers never publish an empty segment. A zero-row footer has no extrema.
-        if (num_rows == 0) {
-            return Status::Corruption("cannot rebuild key bounds for empty segment {}, rowset {}",
+        TEST_SYNC_POINT("LinkedSchemaChange::load_segment_for_key_bounds");
+        RETURN_IF_ERROR(beta->load_segment(seg.ref(), &stats, &segment, &opts.io_ctx));
+        const auto rows = segment->num_rows();
+        if (rows == 0 || (seg.has_num_rows() && seg.num_rows() != rows)) {
+            return Status::Corruption("invalid row count in segment {} of linked rowset {}",
                                       seg.id(), rowset->rowset_id().to_string());
         }
-        segment_v2::ColumnIteratorOptions options {
+        if (retained_keys != 0 && rows > 2) {
+            return Status::OK();
+        }
+
+        const segment_v2::ColumnIteratorOptions column_opts {
                 .use_page_cache = !config::disable_storage_page_cache,
                 .file_reader = segment->file_reader().get(),
                 .stats = &stats,
-                .io_ctx = read_options.io_ctx,
+                .io_ctx = opts.io_ctx,
         };
-        std::vector<std::unique_ptr<segment_v2::ColumnIterator>> iterators(prefix);
+        const std::array<segment_v2::rowid_t, 2> rowids {0, rows - 1};
+        const size_t count = rows == 1 ? 1 : rowids.size();
         MutableColumns columns;
         std::vector<const IColumn*> key_columns;
-        for (size_t cid = 0; cid < prefix; ++cid) {
-            const auto& column = target.column(cid);
-            RETURN_IF_ERROR(segment->new_column_iterator(column, &iterators[cid], &read_options));
-            RETURN_IF_ERROR(iterators[cid]->init(options));
+        for (size_t pos = 0; pos < target.num_key_columns(); ++pos) {
+            const auto& column = target.column(pos);
+            std::unique_ptr<segment_v2::ColumnIterator> iter;
+            // The target column resolves by UID. A genuinely absent key uses
+            // the same typed default as normal reads of the linked segment.
+            RETURN_IF_ERROR(segment->new_column_iterator(column, &iter, &opts));
+            if (is_new_key[pos] &&
+                dynamic_cast<const segment_v2::ConstantColumnIterator*>(iter.get()) == nullptr) {
+                return Status::OK();
+            }
+            RETURN_IF_ERROR(iter->init(column_opts));
             columns.push_back(column.get_vec_type()->create_column());
+            RETURN_IF_ERROR(iter->read_by_rowids(rowids.data(), count, columns.back()));
+            DORIS_CHECK_EQ(columns.back()->size(), count);
             key_columns.push_back(columns.back().get());
         }
-        if (!can_use_linked_key_endpoints(*rowset->tablet_schema(), base, target, iterators)) {
-            // A linked ALTER must not scan all key rows merely to recover a shortcut.
-            bounds->clear();
+        auto& extrema = rebuilt.emplace_back();
+        extrema.set_min_key(encoder.full_encode(key_columns, 0));
+        extrema.set_max_key(count == 1 ? extrema.min_key() : encoder.full_encode(key_columns, 1));
+        if (extrema.min_key() > extrema.max_key()) {
+            // The two actual rows are not monotonic under the target layout.
             return Status::OK();
         }
-        std::vector<segment_v2::rowid_t> rowids {0};
-        // A single-row segment must not pass duplicate rowids to the column iterator.
-        if (num_rows > 1) {
-            rowids.push_back(num_rows - 1);
-        }
-        for (size_t cid = 0; cid < columns.size(); ++cid) {
-            RETURN_IF_ERROR(
-                    iterators[cid]->read_by_rowids(rowids.data(), rowids.size(), columns[cid]));
-            DORIS_CHECK_EQ(columns[cid]->size(), rowids.size());
-        }
-        KeyBoundsPB extrema;
-        extrema.set_min_key(encoder.full_encode_prefix(key_columns, 0));
-        extrema.set_max_key(encoder.full_encode_prefix(key_columns, rowids.size() - 1));
-        DORIS_CHECK_LE(extrema.min_key(), extrema.max_key());
-        bounds->push_back(std::move(extrema));
     }
+    bounds = std::move(rebuilt);
     return Status::OK();
 }
 
@@ -706,34 +702,20 @@ Status LinkedSchemaChange::process(RowsetReaderSharedPtr rowset_reader, RowsetWr
                                    BaseTabletSPtr new_tablet, BaseTabletSPtr base_tablet,
                                    TabletSchemaSPtr base_tablet_schema,
                                    TabletSchemaSPtr new_tablet_schema) {
-    std::vector<KeyBoundsPB> recomputed_key_bounds;
-    const std::vector<KeyBoundsPB>* override_bounds = nullptr;
-    uint32_t prefix = 0;
-    const auto& source = rowset_reader->rowset()->rowset_meta();
-    const auto& base = *base_tablet_schema;
-    const auto& target = *new_tablet_schema;
-    const bool same_keys = same_linked_key_layout(base, target);
-    const bool mow = new_tablet->enable_unique_key_merge_on_write();
-    // MoW primary-key layout changes already select direct/sorting schema change.
-    DORIS_CHECK(!mow || same_keys);
-    const bool emit_prefix = config::enable_ordered_prefix_key_bounds && !mow;
-    if (emit_prefix) {
-        prefix = std::min(source->ordered_key_bounds_prefix(base),
-                          source->ordered_key_bounds_prefix(target));
-    }
-    const auto limit = RowKeyEncoder::ordered_prefix_columns(target);
-    if (!same_keys && prefix < limit && (emit_prefix || limit == target.num_key_columns())) {
-        // With the switch off, only a provable full-width bound replaces legacy bytes.
-        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(rebuild_linked_segment_key_bounds(
-                rowset_reader->rowset(), base, target, limit, &recomputed_key_bounds));
-        if (!recomputed_key_bounds.empty()) {
-            override_bounds = &recomputed_key_bounds;
-            prefix = emit_prefix ? limit : 0;
+    std::vector<KeyBoundsPB> rebuilt;
+    if (config::enable_trusted_segment_key_bounds && !config::enable_aggregate_non_mow_key_bounds &&
+        !new_tablet->enable_unique_key_merge_on_write() &&
+        RowKeyEncoder::supports_key_bounds(*new_tablet_schema)) {
+        const auto& source = *rowset_reader->rowset()->rowset_meta();
+        if (!source.segments_key_bounds_trusted() ||
+            !RowKeyEncoder::same_key_layout(*source.tablet_schema(), *new_tablet_schema)) {
+            // Finish all optional reads before linking files or copying delete bitmaps.
+            RETURN_IF_ERROR_OR_CATCH_EXCEPTION(rebuild_linked_key_bounds(
+                    rowset_reader->rowset(), *base_tablet_schema, *new_tablet_schema, rebuilt));
         }
     }
-    // Finish all reads before creating links or copying the delete bitmap.
     Status status = rowset_writer->add_rowset_for_linked_schema_change(rowset_reader->rowset(),
-                                                                       override_bounds, prefix);
+                                                                       std::move(rebuilt));
     if (!status) {
         LOG(WARNING) << "fail to convert rowset."
                      << ", new_tablet=" << new_tablet->tablet_id()

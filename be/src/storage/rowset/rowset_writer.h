@@ -21,7 +21,6 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <gen_cpp/types.pb.h>
 
-#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -44,9 +43,8 @@ struct SegmentStatistics {
     int64_t data_size;
     int64_t index_size;
     KeyBoundsPB key_bounds;
-    // In-process only: nullopt is untrusted stream statistics, 0 is locally
-    // encoded full-key bounds, and N > 0 is locally encoded prefix-only bounds.
-    std::optional<uint32_t> local_key_bounds_prefix;
+    // Proof from the local sorted memtable path; not part of stream statistics.
+    bool ordered_memtable_bounds = false;
 
     SegmentStatistics() = default;
 
@@ -98,10 +96,8 @@ public:
     virtual Status add_rowset(RowsetSharedPtr rowset) = 0;
 
     // Precondition: the input `rowset` should have the same type of the rowset we're building
-    // nullptr preserves the source representation; otherwise use rebuilt per-segment bounds.
     virtual Status add_rowset_for_linked_schema_change(
-            RowsetSharedPtr rowset, const std::vector<KeyBoundsPB>* recomputed_key_bounds,
-            uint32_t linked_prefix = 0) = 0;
+            RowsetSharedPtr rowset, std::vector<KeyBoundsPB> rebuilt_key_bounds) = 0;
 
     virtual Status create_file_writer(uint32_t segment_id, io::FileWriterPtr& writer,
                                       FileType file_type = FileType::SEGMENT_FILE) {

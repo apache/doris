@@ -309,7 +309,12 @@ public:
         return _rowset_meta_pb.num_segments();
     }
 
-    void set_num_segments(int64_t num_segments) { _rowset_meta_pb.set_num_segments(num_segments); }
+    void set_num_segments(int64_t num_segments) {
+        if (num_segments != _rowset_meta_pb.num_segments()) {
+            _rowset_meta_pb.clear_segments_key_bounds_trusted();
+        }
+        _rowset_meta_pb.set_num_segments(num_segments);
+    }
 
     bool has_segment_ids() const { return _rowset_meta_pb.segment_ids_size() > 0; }
 
@@ -429,21 +434,11 @@ public:
 
     auto& get_segments_key_bounds() const { return _rowset_meta_pb.segments_key_bounds(); }
 
-    // Preserve an existing representation without reapplying today's aggregation/truncation.
-    void copy_segments_key_bounds_from(const RowsetMeta& source);
-
-    // Bound to the schema stored with this rowset, not the tablet's latest schema.
-    uint32_t ordered_key_bounds_prefix(const TabletSchema& target) const;
-    uint32_t stored_ordered_key_bounds_prefix() const {
-        return _rowset_meta_pb.segments_key_bounds_ordered_prefix_columns();
-    }
-    void set_ordered_key_bounds_prefix(uint32_t columns);
-    bool has_ordered_segments(const TabletSchema& target) const;
-    bool strictly_precedes(const RowsetMeta& next, const TabletSchema& target,
-                           uint32_t prefix_limit = UINT32_MAX) const;
-
-    static bool project_key_bounds(KeyBoundsPB& bounds, const TabletSchema& schema, uint32_t prefix,
-                                   bool truncated);
+    bool has_complete_segment_key_bounds() const;
+    bool segments_key_bounds_trusted() const;
+    // Call only with producer evidence about the actual bytes, after their final
+    // layout and truncation have been decided.
+    void set_segments_key_bounds_trusted(bool trusted);
 
     bool is_segments_key_bounds_truncated() const {
         return _rowset_meta_pb.has_segments_key_bounds_truncated() &&
@@ -452,6 +447,9 @@ public:
 
     void set_segments_key_bounds_truncated(bool truncated) {
         _rowset_meta_pb.set_segments_key_bounds_truncated(truncated);
+        if (truncated) {
+            _rowset_meta_pb.clear_segments_key_bounds_trusted();
+        }
     }
 
     // When true, `segments_key_bounds` holds a single aggregated
@@ -463,6 +461,9 @@ public:
 
     void set_segments_key_bounds_aggregated(bool aggregated) {
         _rowset_meta_pb.set_segments_key_bounds_aggregated(aggregated);
+        if (aggregated) {
+            _rowset_meta_pb.clear_segments_key_bounds_trusted();
+        }
     }
 
     bool get_first_segment_key_bound(KeyBoundsPB* key_bounds) {
@@ -488,7 +489,7 @@ public:
                                  bool aggregate_into_single = false);
 
     void add_segment_key_bounds(KeyBoundsPB segments_key_bounds) {
-        _rowset_meta_pb.clear_segments_key_bounds_ordered_prefix_columns();
+        _rowset_meta_pb.clear_segments_key_bounds_trusted();
         *_rowset_meta_pb.add_segments_key_bounds() = std::move(segments_key_bounds);
         set_segments_overlap(OVERLAPPING);
     }

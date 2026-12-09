@@ -21,12 +21,13 @@
 
 #include <algorithm>
 #include <memory>
-#include <optional>
 #include <ostream>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "common/logging.h"
 #include "common/status.h"
@@ -50,64 +51,71 @@
 #include "storage/segment/segment.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
-#include "util/slice.h"
 
 namespace doris {
 using namespace ErrorCode;
 
 namespace {
 
-struct EncodedBoundsEndpoint {
-    std::string bytes;
-    uint32_t columns;
-};
+struct EncodedRangeEndpoint {
+    std::string key;
+    bool is_prefix = false;
 
-struct EncodedBoundsRange {
-    std::optional<EncodedBoundsEndpoint> lower;
-    std::optional<EncodedBoundsEndpoint> upper;
-};
-
-std::vector<EncodedBoundsRange> encode_bounds_ranges(
-        const std::vector<StorageReadOptions::KeyRange>& ranges, uint32_t prefix) {
-    auto encode = [prefix](const RowCursor* key) -> std::optional<EncodedBoundsEndpoint> {
-        if (key == nullptr || key->field_count() == 0) {
-            return std::nullopt;
-        }
-        EncodedBoundsEndpoint endpoint {
-                "", cast_set<uint32_t>(std::min<size_t>(prefix, key->field_count()))};
-        key->encode_key<true>(&endpoint.bytes, endpoint.columns);
-        return endpoint;
-    };
-    std::vector<EncodedBoundsRange> result;
-    result.reserve(ranges.size());
-    for (const auto& range : ranges) {
-        result.push_back({encode(range.lower_key), encode(range.upper_key)});
+    int compare_with_bound(std::string_view bound) const {
+        // Every leading column of a supported layout has a self-delimiting
+        // encoding. A bound starting with the query bytes (e.g. (1,100) vs
+        // (1)) ties, rather than sorting after the shorter query key.
+        return (is_prefix ? bound.substr(0, key.size()) : bound).compare(key);
     }
-    return result;
-}
+};
 
-bool bounds_exclude_ranges(const KeyBoundsPB& bounds, const TabletSchema& schema, bool truncated,
-                           const std::vector<EncodedBoundsRange>& ranges) {
-    // The intervals form a union. Treat even exclusive endpoints as inclusive
-    // when projecting: (a,b) > (10,5) can still include rows with a == 10.
-    return std::all_of(ranges.begin(), ranges.end(), [&](const auto& range) {
-        if (range.lower) {
-            const auto max = RowKeyEncoder::project_key_prefix(bounds.max_key(), schema,
-                                                               range.lower->columns, truncated);
-            if (max &&
-                Slice::lhs_is_strictly_less_than_rhs(Slice(max->data(), max->size()), truncated,
-                                                     Slice(range.lower->bytes), false)) {
-                return true;
+struct EncodedKeyRange {
+    EncodedRangeEndpoint lower;
+    EncodedRangeEndpoint upper;
+};
+
+std::vector<EncodedKeyRange> encode_ranges(const std::vector<StorageReadOptions::KeyRange>& ranges,
+                                           const TabletSchema& schema) {
+    const auto encode_endpoint = [&](const RowCursor* cursor, EncodedRangeEndpoint& endpoint) {
+        if (cursor == nullptr || cursor->field_count() == 0) {
+            return true;
+        }
+        const auto columns = cursor->field_count();
+        if (columns > schema.num_key_columns()) {
+            return false;
+        }
+        for (uint32_t pos = 0; pos < columns; ++pos) {
+            if (!RowKeyEncoder::same_key_column(schema.column(pos), *cursor->column(pos))) {
+                return false;
             }
         }
-        if (range.upper) {
-            const auto min = RowKeyEncoder::project_key_prefix(bounds.min_key(), schema,
-                                                               range.upper->columns, truncated);
-            return min &&
-                   Slice::lhs_is_strictly_less_than_rhs(Slice(range.upper->bytes), false,
-                                                        Slice(min->data(), min->size()), truncated);
+        cursor->encode_key<true>(&endpoint.key, columns);
+        endpoint.is_prefix = columns < schema.num_key_columns();
+        return true;
+    };
+
+    std::vector<EncodedKeyRange> encoded;
+    encoded.reserve(ranges.size());
+    for (const auto& range : ranges) {
+        auto& result = encoded.emplace_back();
+        if (!encode_endpoint(range.lower_key, result.lower) ||
+            !encode_endpoint(range.upper_key, result.upper)) {
+            return {};
         }
+    }
+    return encoded;
+}
+
+bool excludes_all_ranges(const KeyBoundsPB& bounds, const std::vector<EncodedKeyRange>& ranges) {
+    if (bounds.min_key().empty() || bounds.max_key().empty() ||
+        bounds.min_key() > bounds.max_key()) {
         return false;
+    }
+    // The ranges form a union. Treat even exclusive endpoints as closed here;
+    // equality is not by itself a disjointness proof, particularly for prefixes.
+    return std::ranges::all_of(ranges, [&](const auto& range) {
+        return (!range.lower.key.empty() && range.lower.compare_with_bound(bounds.max_key()) < 0) ||
+               (!range.upper.key.empty() && range.upper.compare_with_bound(bounds.min_key()) > 0);
     });
 }
 
@@ -131,18 +139,6 @@ void BetaRowsetReader::reset_read_options() {
 
 RowsetReaderSharedPtr BetaRowsetReader::clone() {
     return RowsetReaderSharedPtr(new BetaRowsetReader(_rowset));
-}
-
-bool BetaRowsetReader::is_merge_iterator() const {
-    if (!_read_context->need_ordered_result || _get_segment_num() <= 1) {
-        return false;
-    }
-    const auto& meta = *_rowset->rowset_meta();
-    if (_read_context->enable_unique_key_merge_on_write) {
-        return meta.is_segments_overlapping();
-    }
-    const auto* schema = _read_context->key_bounds_schema;
-    return schema == nullptr || !meta.has_ordered_segments(*schema);
 }
 
 void BetaRowsetReader::update_profile(RuntimeProfile* profile) {
@@ -341,32 +337,20 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
                 rowset()->rowset_id(), segment_ids, segment_rows));
     }
 
+    std::vector<EncodedKeyRange> bounds_ranges;
     const auto& meta = *_rowset->rowset_meta();
-    const auto* bounds_schema = _read_context->key_bounds_schema;
-    uint32_t prefix = 0;
-    std::vector<EncodedBoundsRange> bounds_ranges;
-    if (_read_context->reader_type == ReaderType::READER_QUERY && bounds_schema != nullptr &&
-        !_read_context->enable_unique_key_merge_on_write && !_read_options.key_ranges.empty()) {
-        prefix = meta.ordered_key_bounds_prefix(*bounds_schema);
-        if (prefix > 0) {
-            bounds_ranges = encode_bounds_ranges(_read_options.key_ranges, prefix);
-        }
-    }
-    const bool truncated = meta.is_segments_key_bounds_truncated();
-    if (!bounds_ranges.empty() && meta.is_segments_key_bounds_aggregated()) {
-        if (bounds_exclude_ranges(meta.get_segments_key_bounds().Get(0), *bounds_schema, truncated,
-                                  bounds_ranges)) {
-            _stats->total_segment_number += seg_end - seg_start;
-            _stats->filtered_segment_number += seg_end - seg_start;
-            return Status::OK();
-        }
-        bounds_ranges.clear();
+    const auto* schema = read_context->key_bounds_schema;
+    if (read_context->reader_type == ReaderType::READER_QUERY &&
+        !read_context->enable_unique_key_merge_on_write && !read_context->read_changelog &&
+        !_read_options.key_ranges.empty() && schema != nullptr &&
+        meta.segments_key_bounds_trusted() && RowKeyEncoder::supports_key_bounds(*schema) &&
+        RowKeyEncoder::same_key_layout(*schema, *meta.tablet_schema())) {
+        bounds_ranges = encode_ranges(_read_options.key_ranges, *schema);
     }
     for (int64_t i = seg_start; i < seg_end; i++) {
         const auto pos = cast_set<size_t>(i);
         if (!bounds_ranges.empty() &&
-            bounds_exclude_ranges(meta.segment(pos).key_bounds(), *bounds_schema, truncated,
-                                  bounds_ranges)) {
+            excludes_all_ranges(meta.segment(pos).key_bounds(), bounds_ranges)) {
             ++_stats->total_segment_number;
             ++_stats->filtered_segment_number;
             continue;
@@ -465,8 +449,7 @@ bool BetaRowsetReader::_should_push_down_value_predicates() const {
     // must be compaction, not overlapping and don't have sequence column
     return _rowset->keys_type() == UNIQUE_KEYS &&
            (((_rowset->start_version() == 0 || _rowset->start_version() == 2) &&
-             _read_context->key_bounds_schema != nullptr &&
-             _rowset->rowset_meta()->has_ordered_segments(*_read_context->key_bounds_schema) &&
+             !_rowset->_rowset_meta->is_segments_overlapping() &&
              _read_context->read_schema->sequence_ordinal() == -1) ||
             _read_context->enable_unique_key_merge_on_write ||
             _read_context->enable_mor_value_predicate_pushdown);

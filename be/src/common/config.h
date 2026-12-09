@@ -2106,9 +2106,7 @@ DECLARE_mBool(random_segments_key_bounds_truncation);
 // If true, non-MOW rowsets store a single aggregated [rowset_min, rowset_max]
 // key-bounds entry instead of per-segment bounds, to reduce meta size on cloud FDB.
 DECLARE_mBool(enable_aggregate_non_mow_key_bounds);
-
-// Enable on all nodes only after completing the upgrade. Readers always understand the field.
-DECLARE_Bool(enable_ordered_prefix_key_bounds);
+DECLARE_Bool(enable_trusted_segment_key_bounds);
 
 DECLARE_mBool(enable_auto_clone_on_compaction_missing_version);
 

@@ -23,7 +23,6 @@
 
 #include <algorithm>
 #include <numeric>
-#include <span>
 
 // IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
 #include <crc32c/crc32c.h>
@@ -55,7 +54,6 @@
 #include "storage/index/index_writer.h"
 #include "storage/index/primary_key_index.h"
 #include "storage/index/short_key_index.h"
-#include "storage/key/row_key_encoder.h"
 #include "storage/key_coder.h"
 #include "storage/mow/key_probe.h"
 #include "storage/olap_common.h"
@@ -108,13 +106,6 @@ VerticalSegmentWriter::VerticalSegmentWriter(io::FileWriter* file_writer, uint32
           _key_encoder(*_tablet_schema, _is_mow()) {
     CHECK_NOTNULL(file_writer);
     _num_short_key_columns = _tablet_schema->num_short_key_columns();
-    if (_opts.allow_prefix_only_key_bounds && config::enable_ordered_prefix_key_bounds &&
-        !_is_mow()) {
-        const auto prefix = RowKeyEncoder::ordered_prefix_columns(*_tablet_schema);
-        if (prefix < _tablet_schema->num_key_columns()) {
-            _encoded_key_bounds_prefix = prefix;
-        }
-    }
 }
 
 VerticalSegmentWriter::~VerticalSegmentWriter() {
@@ -614,24 +605,8 @@ Status VerticalSegmentWriter::_generate_primary_key_index(
 Status VerticalSegmentWriter::_generate_short_key_index(std::vector<const IColumn*>& key_columns,
                                                         size_t row_pos, size_t num_rows,
                                                         const std::vector<size_t>& short_key_pos) {
-    if (_encoded_key_bounds_prefix > 0) {
-        // For (INT, VARCHAR, INT), the INT prefix is monotonic even when
-        // the full encoding isn't. Only encode the two prefix endpoints
-        // of each batch, then accumulate their extrema across batches.
-        const auto prefix = std::span(key_columns).first(_encoded_key_bounds_prefix);
-        _set_min_max_key(_key_encoder.full_encode_prefix(prefix, row_pos));
-        _set_min_max_key(_key_encoder.full_encode_prefix(prefix, row_pos + num_rows - 1));
-    } else if (_is_mow() || RowKeyEncoder::full_key_is_order_preserving(*_tablet_schema)) {
-        _set_min_key(_key_encoder.full_encode(key_columns, row_pos));
-        _set_max_key(_key_encoder.full_encode(key_columns, row_pos + num_rows - 1));
-    } else {
-        // Logical order is not necessarily encoded order: ("a", 0) precedes
-        // ("a\x01z", 0), but its full key is larger. Merge compaction still emits
-        // logically sorted rows, so accumulate byte extrema instead of using endpoints.
-        for (size_t pos = row_pos; pos < row_pos + num_rows; ++pos) {
-            _set_min_max_key(_key_encoder.full_encode(key_columns, pos));
-        }
-    }
+    _set_min_key(_key_encoder.full_encode(key_columns, row_pos));
+    _set_max_key(_key_encoder.full_encode(key_columns, row_pos + num_rows - 1));
     DCHECK(Slice(_max_key.data(), _max_key.size())
                    .compare(Slice(_min_key.data(), _min_key.size())) >= 0)
             << "key is not sorted! min key: " << _min_key << ", max key: " << _max_key;
@@ -968,9 +943,7 @@ Slice VerticalSegmentWriter::max_encoded_key() {
 }
 
 void VerticalSegmentWriter::_set_min_max_key(const Slice& key) {
-    // A later append can contain a smaller encoded key even when rows remain sorted.
-    if (UNLIKELY(_is_first_row) || key.compare(_min_key) < 0) {
-        _min_key.clear();
+    if (UNLIKELY(_is_first_row)) {
         _min_key.append(key.get_data(), key.get_size());
         _is_first_row = false;
     }

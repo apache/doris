@@ -87,11 +87,10 @@ void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, const RowsetMetaPB& in) 
     if (in.has_segments_key_bounds_aggregated()) {
         out->set_segments_key_bounds_aggregated(in.segments_key_bounds_aggregated());
     }
-    if (in.has_segments_key_bounds_ordered_prefix_columns()) {
-        out->set_segments_key_bounds_ordered_prefix_columns(
-                in.segments_key_bounds_ordered_prefix_columns());
+    if (in.has_tablet_schema() && in.segments_key_bounds_trusted()) {
+        out->set_segments_key_bounds_trusted(true);
     } else {
-        out->clear_segments_key_bounds_ordered_prefix_columns();
+        out->clear_segments_key_bounds_trusted();
     }
     out->mutable_num_segment_rows()->CopyFrom(in.num_segment_rows());
     out->mutable_segments_file_size()->CopyFrom(in.segments_file_size());
@@ -193,11 +192,10 @@ void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, RowsetMetaPB&& in) {
     if (in.has_segments_key_bounds_aggregated()) {
         out->set_segments_key_bounds_aggregated(in.segments_key_bounds_aggregated());
     }
-    if (in.has_segments_key_bounds_ordered_prefix_columns()) {
-        out->set_segments_key_bounds_ordered_prefix_columns(
-                in.segments_key_bounds_ordered_prefix_columns());
+    if (in.has_tablet_schema() && in.segments_key_bounds_trusted()) {
+        out->set_segments_key_bounds_trusted(true);
     } else {
-        out->clear_segments_key_bounds_ordered_prefix_columns();
+        out->clear_segments_key_bounds_trusted();
     }
     out->mutable_num_segment_rows()->Swap(in.mutable_num_segment_rows());
     out->mutable_segments_file_size()->Swap(in.mutable_segments_file_size());
@@ -311,11 +309,10 @@ void cloud_rowset_meta_to_doris(RowsetMetaPB* out, const RowsetMetaCloudPB& in) 
     if (in.has_segments_key_bounds_aggregated()) {
         out->set_segments_key_bounds_aggregated(in.segments_key_bounds_aggregated());
     }
-    if (in.has_segments_key_bounds_ordered_prefix_columns()) {
-        out->set_segments_key_bounds_ordered_prefix_columns(
-                in.segments_key_bounds_ordered_prefix_columns());
+    if (in.has_tablet_schema() && in.segments_key_bounds_trusted()) {
+        out->set_segments_key_bounds_trusted(true);
     } else {
-        out->clear_segments_key_bounds_ordered_prefix_columns();
+        out->clear_segments_key_bounds_trusted();
     }
     out->mutable_num_segment_rows()->CopyFrom(in.num_segment_rows());
     out->mutable_segments_file_size()->CopyFrom(in.segments_file_size());
@@ -417,11 +414,10 @@ void cloud_rowset_meta_to_doris(RowsetMetaPB* out, RowsetMetaCloudPB&& in) {
     if (in.has_segments_key_bounds_aggregated()) {
         out->set_segments_key_bounds_aggregated(in.segments_key_bounds_aggregated());
     }
-    if (in.has_segments_key_bounds_ordered_prefix_columns()) {
-        out->set_segments_key_bounds_ordered_prefix_columns(
-                in.segments_key_bounds_ordered_prefix_columns());
+    if (in.has_tablet_schema() && in.segments_key_bounds_trusted()) {
+        out->set_segments_key_bounds_trusted(true);
     } else {
-        out->clear_segments_key_bounds_ordered_prefix_columns();
+        out->clear_segments_key_bounds_trusted();
     }
     out->mutable_num_segment_rows()->Swap(in.mutable_num_segment_rows());
     out->mutable_segments_file_size()->Swap(in.mutable_segments_file_size());

@@ -19,10 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
-#include <span>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace doris {
@@ -39,23 +36,10 @@ class RowKeyEncoder {
 public:
     RowKeyEncoder(const TabletSchema& schema, bool mow);
 
-    // Whether unsuffixed full-key bounds can prove logical key order. Variable-length
-    // strings are not prefix-free, so they must be the last key column.
-    static bool full_key_is_order_preserving(const TabletSchema& schema);
-
-    // Layout limit, not proof that any particular bounds cover this many columns.
-    static uint32_t ordered_prefix_columns(const TabletSchema& schema);
+    // Whether complete, unsuffixed table-key bytes have the table's logical order.
+    static bool supports_key_bounds(const TabletSchema& schema);
     static bool same_key_column(const TabletColumn& lhs, const TabletColumn& rhs);
-    static uint32_t matching_key_prefix(const TabletSchema& source, const TabletSchema& target,
-                                        uint32_t limit);
-
-    // Project the stored bytes to a column prefix. A previously truncated key can
-    // end before the desired boundary; in that case keep its available bytes.
-    static std::optional<std::string_view> project_key_prefix(std::string_view key,
-                                                              const TabletSchema& schema,
-                                                              uint32_t columns, bool truncated);
-
-    std::string full_encode_prefix(std::span<const IColumn* const> key_columns, size_t pos) const;
+    static bool same_key_layout(const TabletSchema& lhs, const TabletSchema& rhs);
 
     // Encode the sort key columns at `pos` with full length.
     std::string full_encode(const std::vector<const IColumn*>& key_columns, size_t pos) const;
@@ -98,7 +82,7 @@ private:
     static KeyColumnCoder _key_column_coder(const TabletColumn& column);
 
     static std::string _full_encode(const std::vector<KeyColumnCoder>& key_coders,
-                                    std::span<const IColumn* const> key_columns, size_t pos);
+                                    const std::vector<const IColumn*>& key_columns, size_t pos);
 
     void _init_mow(const TabletSchema& schema);
     void _init_non_mow(const TabletSchema& schema);

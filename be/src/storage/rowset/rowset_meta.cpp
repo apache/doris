@@ -48,7 +48,6 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_cache.h"
 #include "util/lru_cache.h"
-#include "util/slice.h"
 
 namespace doris {
 
@@ -87,14 +86,17 @@ bool RowsetMeta::init_from_pb(const RowsetMetaPB& rowset_meta_pb) {
                     rowset_meta_pb.inverted_index_storage_format());
         }
         set_tablet_schema(schema_pb);
+        // Copy the metadata without duplicating the schema. Only release a
+        // present field: protobuf can retain an allocated message after clear.
+        auto& mut_rowset_meta_pb = const_cast<RowsetMetaPB&>(rowset_meta_pb);
+        auto* schema = mut_rowset_meta_pb.release_tablet_schema();
+        _rowset_meta_pb = mut_rowset_meta_pb;
+        mut_rowset_meta_pb.set_allocated_tablet_schema(schema);
+    } else {
+        _rowset_meta_pb = rowset_meta_pb;
+        // A substituted tablet schema is not the schema that certified the bytes.
+        _rowset_meta_pb.clear_segments_key_bounds_trusted();
     }
-    // Release ownership of TabletSchemaPB from `rowset_meta_pb` and then set it back to `rowset_meta_pb`,
-    // this won't break const semantics of `rowset_meta_pb`, because `rowset_meta_pb` is not changed
-    // before and after call this method.
-    auto& mut_rowset_meta_pb = const_cast<RowsetMetaPB&>(rowset_meta_pb);
-    auto* schema = mut_rowset_meta_pb.release_tablet_schema();
-    _rowset_meta_pb = mut_rowset_meta_pb;
-    mut_rowset_meta_pb.set_allocated_tablet_schema(schema);
     _init();
     return true;
 }
@@ -104,6 +106,8 @@ bool RowsetMeta::init_from_json(const std::string& json_rowset_meta) {
     if (!ret) {
         return false;
     }
+    // This path does not install a rowset schema.
+    _rowset_meta_pb.clear_segments_key_bounds_trusted();
     _init();
     return true;
 }
@@ -257,18 +261,16 @@ void RowsetMeta::set_tablet_schema(const TabletSchemaSPtr& tablet_schema) {
         set_tablet_schema(schema_pb);
         return;
     }
-    auto old_schema = _schema;
+    const auto old_schema = _schema;
     if (_handle) {
         TabletSchemaCache::instance()->release(_handle);
     }
     auto pair = TabletSchemaCache::instance()->insert(tablet_schema->to_key());
     _handle = pair.first;
     _schema = pair.second;
-    const auto prefix = _rowset_meta_pb.segments_key_bounds_ordered_prefix_columns();
-    if (prefix > 0 && old_schema != nullptr &&
-        (prefix > RowKeyEncoder::ordered_prefix_columns(*_schema) ||
-         RowKeyEncoder::matching_key_prefix(*old_schema, *_schema, prefix) != prefix)) {
-        set_ordered_key_bounds_prefix(0);
+    if (_rowset_meta_pb.segments_key_bounds_trusted() &&
+        (!old_schema || !RowKeyEncoder::same_key_layout(*old_schema, *_schema))) {
+        _rowset_meta_pb.clear_segments_key_bounds_trusted();
     }
 }
 
@@ -278,7 +280,7 @@ void RowsetMeta::set_tablet_schema(const TabletSchemaPB& tablet_schema) {
         resolved_schema.set_inverted_index_storage_format(
                 _rowset_meta_pb.inverted_index_storage_format());
     }
-    auto old_schema = _schema;
+    const auto old_schema = _schema;
     if (_handle) {
         TabletSchemaCache::instance()->release(_handle);
     }
@@ -286,11 +288,9 @@ void RowsetMeta::set_tablet_schema(const TabletSchemaPB& tablet_schema) {
             TabletSchema::deterministic_string_serialize(resolved_schema));
     _handle = pair.first;
     _schema = pair.second;
-    const auto prefix = _rowset_meta_pb.segments_key_bounds_ordered_prefix_columns();
-    if (prefix > 0 && old_schema != nullptr &&
-        (prefix > RowKeyEncoder::ordered_prefix_columns(*_schema) ||
-         RowKeyEncoder::matching_key_prefix(*old_schema, *_schema, prefix) != prefix)) {
-        set_ordered_key_bounds_prefix(0);
+    if (_rowset_meta_pb.segments_key_bounds_trusted() &&
+        (!old_schema || !RowKeyEncoder::same_key_layout(*old_schema, *_schema))) {
+        _rowset_meta_pb.clear_segments_key_bounds_trusted();
     }
 }
 
@@ -311,12 +311,16 @@ bool RowsetMeta::_deserialize_from_pb(std::string_view value) {
     }
     if (_rowset_meta_pb.has_tablet_schema()) {
         TabletSchemaPB schema_pb = _rowset_meta_pb.tablet_schema();
+        const bool trusted = _rowset_meta_pb.segments_key_bounds_trusted();
         if (_rowset_meta_pb.has_inverted_index_storage_format()) {
             schema_pb.set_inverted_index_storage_format(
                     _rowset_meta_pb.inverted_index_storage_format());
         }
         set_tablet_schema(schema_pb);
         _rowset_meta_pb.set_allocated_tablet_schema(nullptr);
+        set_segments_key_bounds_trusted(trusted);
+    } else {
+        _rowset_meta_pb.clear_segments_key_bounds_trusted();
     }
     return true;
 }
@@ -360,6 +364,8 @@ void RowsetMeta::_validate_segment_ids() const {
 }
 
 void RowsetMeta::set_segment_ids(const std::vector<int64_t>& segment_ids) {
+    // Position order changed, so do not apply old bounds to new files.
+    _rowset_meta_pb.clear_segments_key_bounds_trusted();
     _rowset_meta_pb.mutable_segment_ids()->Assign(segment_ids.begin(), segment_ids.end());
     set_num_segments(cast_set<int64_t>(segment_ids.size()));
     _validate_segment_ids();
@@ -403,89 +409,27 @@ int64_t RowsetMeta::segment_file_size_by_pos(size_t pos) const {
                    : -1;
 }
 
-uint32_t RowsetMeta::ordered_key_bounds_prefix(const TabletSchema& target) const {
-    const uint32_t prefix = _rowset_meta_pb.segments_key_bounds_ordered_prefix_columns();
-    if (prefix == 0 || _schema == nullptr || num_segments() == 0 ||
-        _rowset_meta_pb.segments_key_bounds_size() !=
-                (is_segments_key_bounds_aggregated() ? 1 : num_segments()) ||
-        prefix > RowKeyEncoder::ordered_prefix_columns(*_schema)) {
-        return 0;
-    }
-    return RowKeyEncoder::matching_key_prefix(
-            *_schema, target, std::min(prefix, RowKeyEncoder::ordered_prefix_columns(target)));
+bool RowsetMeta::has_complete_segment_key_bounds() const {
+    return num_segments() > 0 && _rowset_meta_pb.segments_key_bounds_size() == num_segments() &&
+           !is_segments_key_bounds_truncated() && !is_segments_key_bounds_aggregated();
 }
 
-void RowsetMeta::set_ordered_key_bounds_prefix(uint32_t columns) {
-    if (columns == 0) {
-        _rowset_meta_pb.clear_segments_key_bounds_ordered_prefix_columns();
+bool RowsetMeta::segments_key_bounds_trusted() const {
+    return _rowset_meta_pb.segments_key_bounds_trusted() && _schema != nullptr &&
+           has_complete_segment_key_bounds();
+}
+
+void RowsetMeta::set_segments_key_bounds_trusted(bool trusted) {
+    if (trusted && _schema != nullptr && has_complete_segment_key_bounds()) {
+        _rowset_meta_pb.set_segments_key_bounds_trusted(true);
     } else {
-        _rowset_meta_pb.set_segments_key_bounds_ordered_prefix_columns(columns);
-    }
-}
-
-bool RowsetMeta::project_key_bounds(KeyBoundsPB& bounds, const TabletSchema& schema,
-                                    uint32_t prefix, bool truncated) {
-    const auto min = RowKeyEncoder::project_key_prefix(bounds.min_key(), schema, prefix, truncated);
-    const auto max = RowKeyEncoder::project_key_prefix(bounds.max_key(), schema, prefix, truncated);
-    if (!min || !max) {
-        return false;
-    }
-    bounds.mutable_min_key()->resize(min->size());
-    bounds.mutable_max_key()->resize(max->size());
-    return true;
-}
-
-bool RowsetMeta::has_ordered_segments(const TabletSchema& target) const {
-    if (num_segments() <= 1) {
-        return true;
-    }
-    const auto prefix = ordered_key_bounds_prefix(target);
-    // A newly proven range by itself does not certify order. NONOVERLAPPING
-    // must have been established separately by the writer for this prefix.
-    return prefix > 0 && segments_overlap() == NONOVERLAPPING &&
-           prefix == _rowset_meta_pb.segments_key_bounds_ordered_prefix_columns();
-}
-
-bool RowsetMeta::strictly_precedes(const RowsetMeta& next, const TabletSchema& target,
-                                   uint32_t prefix_limit) const {
-    const auto prefix = std::min({ordered_key_bounds_prefix(target),
-                                  next.ordered_key_bounds_prefix(target), prefix_limit});
-    if (prefix == 0) {
-        return false;
-    }
-    const bool lhs_truncated = is_segments_key_bounds_truncated();
-    const bool rhs_truncated = next.is_segments_key_bounds_truncated();
-    const auto lhs = RowKeyEncoder::project_key_prefix(
-            get_segments_key_bounds().rbegin()->max_key(), target, prefix, lhs_truncated);
-    const auto rhs = RowKeyEncoder::project_key_prefix(
-            next.get_segments_key_bounds().begin()->min_key(), target, prefix, rhs_truncated);
-    return lhs && rhs &&
-           Slice::lhs_is_strictly_less_than_rhs(Slice(lhs->data(), lhs->size()), lhs_truncated,
-                                                Slice(rhs->data(), rhs->size()), rhs_truncated);
-}
-
-void RowsetMeta::copy_segments_key_bounds_from(const RowsetMeta& source) {
-    const auto& pb = source._rowset_meta_pb;
-    const auto prefix = _schema != nullptr ? source.ordered_key_bounds_prefix(*_schema) : 0;
-    set_ordered_key_bounds_prefix(prefix == pb.segments_key_bounds_ordered_prefix_columns() ? prefix
-                                                                                            : 0);
-    _rowset_meta_pb.mutable_segments_key_bounds()->CopyFrom(pb.segments_key_bounds());
-    // Older metadata may omit these flags; retain presence as well as their values.
-    if (pb.has_segments_key_bounds_aggregated()) {
-        _rowset_meta_pb.set_segments_key_bounds_aggregated(pb.segments_key_bounds_aggregated());
-    } else {
-        _rowset_meta_pb.clear_segments_key_bounds_aggregated();
-    }
-    if (pb.has_segments_key_bounds_truncated()) {
-        _rowset_meta_pb.set_segments_key_bounds_truncated(pb.segments_key_bounds_truncated());
-    } else {
-        _rowset_meta_pb.clear_segments_key_bounds_truncated();
+        _rowset_meta_pb.clear_segments_key_bounds_trusted();
     }
 }
 
 void RowsetMeta::set_segments_key_bounds(const std::vector<KeyBoundsPB>& segments_key_bounds,
                                          bool aggregate_into_single) {
-    _rowset_meta_pb.clear_segments_key_bounds_ordered_prefix_columns();
+    _rowset_meta_pb.clear_segments_key_bounds_trusted();
     _rowset_meta_pb.clear_segments_key_bounds();
     bool did_aggregate = aggregate_into_single && !segments_key_bounds.empty();
     if (did_aggregate) {
@@ -495,16 +439,8 @@ void RowsetMeta::set_segments_key_bounds(const std::vector<KeyBoundsPB>& segment
             if (key_bounds.min_key() < *overall_min) {
                 overall_min = &key_bounds.min_key();
             }
-            const auto& candidate = key_bounds.max_key();
-            bool larger = candidate > *overall_max;
-            if (is_segments_key_bounds_truncated()) {
-                // A shorter upper bound may cover all keys with that prefix.
-                const auto common_size = std::min(candidate.size(), overall_max->size());
-                const auto cmp = candidate.compare(0, common_size, *overall_max, 0, common_size);
-                larger = cmp > 0 || (cmp == 0 && candidate.size() < overall_max->size());
-            }
-            if (larger) {
-                overall_max = &candidate;
+            if (key_bounds.max_key() > *overall_max) {
+                overall_max = &key_bounds.max_key();
             }
         }
         KeyBoundsPB* aggregated = _rowset_meta_pb.add_segments_key_bounds();

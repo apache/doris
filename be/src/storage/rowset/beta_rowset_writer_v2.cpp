@@ -83,8 +83,6 @@ Status BetaRowsetWriterV2::create_file_writer(uint32_t segment_id, io::FileWrite
 }
 
 Status BetaRowsetWriterV2::add_segment(uint32_t segment_id, const SegmentStatistics& segstat) {
-    // The stream wire format cannot describe shortened keys.
-    DORIS_CHECK_EQ(segstat.local_key_bounds_prefix.value_or(0), 0);
     bool ok = false;
     for (const auto& stream : _streams) {
         auto st = stream->add_segment(_context.partition_id, _context.index_id, _context.tablet_id,

@@ -74,18 +74,14 @@ segment_v2::TransformExecContext make_transform_exec_context(RowsetWriterContext
 } // namespace
 
 SegmentFlusher::SegmentFlusher(RowsetWriterContext& context, SegmentFileCollection& seg_files,
-                               InvertedIndexFileCollection& idx_files,
-                               bool allow_prefix_only_key_bounds)
-        : _context(context),
-          _seg_files(seg_files),
-          _idx_files(idx_files),
-          _allow_prefix_only_key_bounds(allow_prefix_only_key_bounds) {}
+                               InvertedIndexFileCollection& idx_files)
+        : _context(context), _seg_files(seg_files), _idx_files(idx_files) {}
 
 SegmentFlusher::~SegmentFlusher() = default;
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 Status SegmentFlusher::flush_single_block(const Block* block, int32_t segment_id,
-                                          int64_t* flush_size) {
+                                          int64_t* flush_size, bool ordered_memtable) {
     if (block->rows() == 0) {
         return Status::OK();
     }
@@ -95,15 +91,13 @@ Status SegmentFlusher::flush_single_block(const Block* block, int32_t segment_id
     segment_v2::DerivedColumn derived_column;
     RETURN_IF_ERROR(transform_block(&flush_block, segment_id, &derived_column));
     std::unique_ptr<segment_v2::VerticalSegmentWriter> writer;
-    // Whole-block flush takes sorted memtables or an explicitly ordered block.
-    RETURN_IF_ERROR(
-            _create_segment_writer(writer, segment_id, /*has_ordered_input=*/true, no_compression));
+    RETURN_IF_ERROR(_create_segment_writer(writer, segment_id, no_compression));
     // write_block pumps the derived column from its generator in small batches
     writer->set_derived_column(std::move(derived_column));
     RETURN_IF_ERROR_OR_CATCH_EXCEPTION(writer->write_block(&flush_block, 0, flush_block.rows()));
     [[maybe_unused]] uint32_t flushed_segment_id = writer->segment_id();
     TEST_SYNC_POINT_CALLBACK("SegmentFlusher::write_block_path", &flushed_segment_id);
-    RETURN_IF_ERROR(_flush_segment_writer(writer, flush_size));
+    RETURN_IF_ERROR(_flush_segment_writer(writer, flush_size, ordered_memtable));
     // The caller's row accounting checks against what it fed in, so count the
     // input rows, not what survived the chain.
     _num_rows_written += input_rows;
@@ -149,7 +143,7 @@ Status SegmentFlusher::_preload_segment_indexes_to_file_cache() {
 
 Status SegmentFlusher::_create_segment_writer(
         std::unique_ptr<segment_v2::VerticalSegmentWriter>& writer, int32_t segment_id,
-        bool has_ordered_input, bool no_compression) {
+        bool no_compression) {
     io::FileWriterPtr segment_file_writer;
     RETURN_IF_ERROR(_context.file_writer_creator->create(segment_id, segment_file_writer));
 
@@ -163,8 +157,6 @@ Status SegmentFlusher::_create_segment_writer(
     writer_options.rowset_ctx = &_context;
     writer_options.write_type = _context.write_type;
     writer_options.max_rows_per_segment = _context.max_rows_per_segment;
-    writer_options.allow_prefix_only_key_bounds =
-            _allow_prefix_only_key_bounds && has_ordered_input;
     if (no_compression) {
         writer_options.compression_type = NO_COMPRESSION;
     }
@@ -186,7 +178,8 @@ Status SegmentFlusher::_create_segment_writer(
 }
 
 Status SegmentFlusher::_flush_segment_writer(
-        std::unique_ptr<segment_v2::VerticalSegmentWriter>& writer, int64_t* flush_size) {
+        std::unique_ptr<segment_v2::VerticalSegmentWriter>& writer, int64_t* flush_size,
+        bool ordered_memtable) {
     MonotonicStopWatch total_timer;
     total_timer.start();
 
@@ -239,8 +232,8 @@ Status SegmentFlusher::_flush_segment_writer(
     segstat.row_num = row_num;
     segstat.data_size = segment_file_size;
     segstat.index_size = inverted_index_file_size;
-    segstat.key_bounds = std::move(key_bounds);
-    segstat.local_key_bounds_prefix = writer->encoded_key_bounds_prefix();
+    segstat.key_bounds = key_bounds;
+    segstat.ordered_memtable_bounds = ordered_memtable;
 
     writer.reset();
     _record_segment_index_file_cache_preload(segment_id, index_file_cache_info);
@@ -271,10 +264,7 @@ Status SegmentFlusher::_flush_segment_writer(
 Status SegmentFlusher::create_writer(std::unique_ptr<SegmentFlusher::Writer>& writer,
                                      uint32_t segment_id) {
     std::unique_ptr<segment_v2::VerticalSegmentWriter> segment_writer;
-    // Merge compaction produces ordered blocks. Other append callers (for
-    // example direct schema change with a key expression) cannot prove that.
-    RETURN_IF_ERROR(_create_segment_writer(segment_writer, segment_id,
-                                           _context.write_type == DataWriteType::TYPE_COMPACTION));
+    RETURN_IF_ERROR(_create_segment_writer(segment_writer, segment_id));
     DCHECK(segment_writer != nullptr);
     RETURN_IF_ERROR(segment_writer->init());
     writer.reset(new SegmentFlusher::Writer(this, segment_writer));
@@ -303,9 +293,8 @@ int64_t SegmentFlusher::Writer::max_row_to_add(size_t row_avg_size_in_bytes) {
 }
 
 SegmentCreator::SegmentCreator(RowsetWriterContext& context, SegmentFileCollection& seg_files,
-                               InvertedIndexFileCollection& idx_files,
-                               bool allow_prefix_only_key_bounds)
-        : _segment_flusher(context, seg_files, idx_files, allow_prefix_only_key_bounds) {}
+                               InvertedIndexFileCollection& idx_files)
+        : _segment_flusher(context, seg_files, idx_files) {}
 
 Status SegmentCreator::add_block(const Block* block) {
     if (block->rows() == 0) {
@@ -362,11 +351,12 @@ Status SegmentCreator::flush() {
 }
 
 Status SegmentCreator::flush_single_block(const Block* block, int32_t segment_id,
-                                          int64_t* flush_size) {
+                                          int64_t* flush_size, bool ordered_memtable) {
     if (block->rows() == 0) {
         return Status::OK();
     }
-    RETURN_IF_ERROR(_segment_flusher.flush_single_block(block, segment_id, flush_size));
+    RETURN_IF_ERROR(
+            _segment_flusher.flush_single_block(block, segment_id, flush_size, ordered_memtable));
     return Status::OK();
 }
 
