@@ -60,6 +60,9 @@ void add_borrowed_broadcast_block(PTransmitDataParams& request, PBlock& source) 
     block->set_compressed(source.compressed());
     block->set_compression_type(source.compression_type());
     block->set_uncompressed_size(source.uncompressed_size());
+    if (source.has_applied_runtime_filters()) {
+        block->set_applied_runtime_filters(source.applied_runtime_filters());
+    }
     block->set_allocated_column_values(source.mutable_column_values());
 }
 

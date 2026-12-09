@@ -41,6 +41,20 @@
 #include "util/uid_util.h"
 
 namespace doris {
+Status VDataStreamRecvr::SenderQueue::BlockItem::get_block(BlockUPtr& block) {
+    if (!_block) {
+        DCHECK(_pblock);
+        SCOPED_RAW_TIMER(&_deserialize_time);
+        _block = Block::create_unique();
+        RETURN_IF_ERROR_OR_CATCH_EXCEPTION(
+                _block->deserialize(*_pblock, &_decompress_bytes, &_decompress_time));
+        _block->set_applied_runtime_filters({_pblock->applied_runtime_filters()});
+    }
+    block.swap(_block);
+    _block.reset();
+    return Status::OK();
+}
+
 VDataStreamRecvr::SenderQueue::BlockItem::BlockItem() = default;
 
 VDataStreamRecvr::SenderQueue::BlockItem::BlockItem(BlockUPtr&& block, size_t block_byte_size)
@@ -308,6 +322,7 @@ void VDataStreamRecvr::SenderQueue::add_block(Block* block, bool use_move) {
         }
     }
     BlockUPtr nblock = Block::create_unique(block->get_columns_with_type_and_name());
+    nblock->set_applied_runtime_filters(block->applied_runtime_filters());
 
     // local exchange should copy the block contented if use move == false
     if (use_move) {

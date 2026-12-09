@@ -27,6 +27,7 @@
 #include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "core/block/block.h"
 #include "core/block/column_numbers.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/block/columns_with_type_and_name.h"
@@ -343,22 +344,24 @@ Status VExprContext::execute_conjuncts(const VExprContextSPtrs& ctxs,
 }
 
 Status VExprContext::execute_filter(const Block* block, uint8_t* __restrict result_filter_data,
-                                    size_t rows, bool accept_null, bool* can_filter_all) {
-    return _root->execute_filter(this, block, result_filter_data, rows, accept_null,
-                                 can_filter_all);
+                                    size_t rows, bool accept_null, bool* can_filter_all,
+                                    RuntimeFilterEvaluation* applied) {
+    return _root->execute_filter(this, block, result_filter_data, rows, accept_null, can_filter_all,
+                                 applied);
 }
 
 Status VExprContext::execute_conjuncts(const VExprContextSPtrs& ctxs,
                                        const std::vector<IColumn::Filter*>* filters,
                                        bool accept_null, const Block* block,
-                                       IColumn::Filter* result_filter, bool* can_filter_all) {
+                                       IColumn::Filter* result_filter, bool* can_filter_all,
+                                       RuntimeFilterEvaluation* applied) {
     size_t rows = block->rows();
     DCHECK_EQ(result_filter->size(), rows);
     *can_filter_all = false;
     auto* __restrict result_filter_data = result_filter->data();
     for (const auto& ctx : ctxs) {
-        RETURN_IF_ERROR(
-                ctx->execute_filter(block, result_filter_data, rows, accept_null, can_filter_all));
+        RETURN_IF_ERROR(ctx->execute_filter(block, result_filter_data, rows, accept_null,
+                                            can_filter_all, applied));
         if (*can_filter_all) {
             return Status::OK();
         }
@@ -440,8 +443,9 @@ Status VExprContext::execute_conjuncts_and_filter_block(const VExprContextSPtrs&
 
     _reset_memory_usage(ctxs);
 
-    RETURN_IF_ERROR(
-            execute_conjuncts(ctxs, nullptr, false, block, &result_filter, &can_filter_all));
+    RuntimeFilterEvaluation applied;
+    RETURN_IF_ERROR(execute_conjuncts(ctxs, nullptr, false, block, &result_filter, &can_filter_all,
+                                      &applied));
 
     // Accumulate the usage of `result_filter` into the first context.
     if (!ctxs.empty()) {
@@ -474,6 +478,11 @@ Status VExprContext::execute_conjuncts_and_filter_block(const VExprContextSPtrs&
         }
     }
     Block::erase_useless_column(block, column_to_keep);
+    if (can_filter_all || block->empty()) {
+        block->set_applied_runtime_filters({});
+    } else {
+        block->add_applied_runtime_filters(applied.completed());
+    }
     return Status::OK();
 }
 
@@ -484,7 +493,9 @@ Status VExprContext::execute_conjuncts_and_filter_block(const VExprContextSPtrs&
     _reset_memory_usage(ctxs);
     filter.resize_fill(block->rows(), 1);
     bool can_filter_all;
-    RETURN_IF_ERROR(execute_conjuncts(ctxs, nullptr, false, block, &filter, &can_filter_all));
+    RuntimeFilterEvaluation applied;
+    RETURN_IF_ERROR(
+            execute_conjuncts(ctxs, nullptr, false, block, &filter, &can_filter_all, &applied));
 
     // Accumulate the usage of `result_filter` into the first context.
     if (!ctxs.empty()) {
@@ -504,6 +515,11 @@ Status VExprContext::execute_conjuncts_and_filter_block(const VExprContextSPtrs&
     }
 
     Block::erase_useless_column(block, column_to_keep);
+    if (can_filter_all || block->empty()) {
+        block->set_applied_runtime_filters({});
+    } else {
+        block->add_applied_runtime_filters(applied.completed());
+    }
     return Status::OK();
 }
 

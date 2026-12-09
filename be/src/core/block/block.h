@@ -64,6 +64,44 @@ enum CompressionTypePB : int;
   *  (either original names from a table, or generated names during temporary calculations).
   * Allows to insert, remove columns in arbitrary position, to change order of columns.
   */
+struct RuntimeFilterBitmap {
+    uint64_t bits = 0;
+
+    static bool supports(int id) { return static_cast<unsigned>(id) < 64; }
+
+    bool test(int id) const { return supports(id) && (bits & (uint64_t {1} << id)) != 0; }
+
+    void set(int id) {
+        if (supports(id)) {
+            bits |= uint64_t {1} << id;
+        }
+    }
+
+    RuntimeFilterBitmap& operator&=(const RuntimeFilterBitmap& rhs) {
+        bits &= rhs.bits;
+        return *this;
+    }
+
+    RuntimeFilterBitmap& operator|=(const RuntimeFilterBitmap& rhs) {
+        bits |= rhs.bits;
+        return *this;
+    }
+};
+
+// A MIN_MAX filter has two independent predicates. Neither alone certifies the RF.
+struct RuntimeFilterEvaluation {
+    RuntimeFilterBitmap single;
+    RuntimeFilterBitmap min;
+    RuntimeFilterBitmap max;
+
+    RuntimeFilterBitmap completed() const {
+        auto complete = min;
+        complete &= max;
+        complete |= single;
+        return complete;
+    }
+};
+
 class MutableBlock;
 
 class Block {
@@ -72,6 +110,7 @@ class Block {
 private:
     using Container = ColumnsWithTypeAndName;
     Container data;
+    RuntimeFilterBitmap _applied_runtime_filters;
 
 public:
     Block() = default;
@@ -83,8 +122,14 @@ public:
     MOCK_FUNCTION ~Block() = default;
     Block(const Block& block) = default;
     Block& operator=(const Block& p) = default;
-    Block(Block&& block) = default;
-    Block& operator=(Block&& other) = default;
+    Block(Block&& block) noexcept
+            : data(std::move(block.data)),
+              _applied_runtime_filters(std::exchange(block._applied_runtime_filters, {})) {}
+    Block& operator=(Block&& other) noexcept {
+        data = std::move(other.data);
+        _applied_runtime_filters = std::exchange(other._applied_runtime_filters, {});
+        return *this;
+    }
 
     void reserve(size_t count);
     // Make sure the nammes is useless when use block
@@ -286,6 +331,14 @@ public:
 
     /** Replace columns in a block */
     void set_columns(MutableColumns&& columns);
+
+    const RuntimeFilterBitmap& applied_runtime_filters() const { return _applied_runtime_filters; }
+    void set_applied_runtime_filters(RuntimeFilterBitmap filters) {
+        _applied_runtime_filters = filters;
+    }
+    void add_applied_runtime_filters(const RuntimeFilterBitmap& filters) {
+        _applied_runtime_filters |= filters;
+    }
     void clear();
     void swap(Block& other) noexcept;
     void swap(Block&& other) noexcept;
@@ -447,6 +500,15 @@ private:
     MutableColumns _columns;
     DataTypes _data_types;
     std::vector<std::string> _names;
+    RuntimeFilterBitmap _applied_runtime_filters;
+
+    void merge_applied_runtime_filters(RuntimeFilterBitmap filters, bool was_empty) {
+        if (was_empty) {
+            _applied_runtime_filters = filters;
+        } else {
+            _applied_runtime_filters &= filters;
+        }
+    }
 
     void materialize_const_column(size_t position) {
         if (is_column_const(*_columns[position])) {
@@ -474,19 +536,24 @@ public:
     MutableBlock(MutableBlock&& m_block) noexcept
             : _columns(std::move(m_block._columns)),
               _data_types(std::move(m_block._data_types)),
-              _names(std::move(m_block._names)) {}
+              _names(std::move(m_block._names)),
+              _applied_runtime_filters(std::exchange(m_block._applied_runtime_filters, {})) {}
 
     // Consumes block columns and converts them to mutable columns recursively.
     // This constructor is for temporary/owned Blocks only.
     MutableBlock(Block&& block)
-            : _columns(std::move(block).mutate_columns()),
-              _data_types(block.get_data_types()),
-              _names(block.get_names()) {}
+            : _data_types(block.get_data_types()),
+              _names(block.get_names()),
+              _applied_runtime_filters(block.applied_runtime_filters()) {
+        block.set_applied_runtime_filters({});
+        _columns = std::move(block).mutate_columns();
+    }
 
     MutableBlock& operator=(MutableBlock&& m_block) noexcept {
         _columns = std::move(m_block._columns);
         _data_types = std::move(m_block._data_types);
         _names = std::move(m_block._names);
+        _applied_runtime_filters = std::exchange(m_block._applied_runtime_filters, {});
         return *this;
     }
 
@@ -498,7 +565,15 @@ public:
     MutableColumns& mutable_columns() { return _columns; }
     const MutableColumns& mutable_columns() const { return _columns; }
 
-    void set_mutable_columns(MutableColumns&& columns) { _columns = std::move(columns); }
+    void set_mutable_columns(MutableColumns&& columns) {
+        _columns = std::move(columns);
+        _applied_runtime_filters = {};
+    }
+
+    const RuntimeFilterBitmap& applied_runtime_filters() const { return _applied_runtime_filters; }
+    void set_applied_runtime_filters(RuntimeFilterBitmap filters) {
+        _applied_runtime_filters = filters;
+    }
 
     DataTypes& data_types() { return _data_types; }
 
@@ -580,6 +655,8 @@ public:
     // only use for join. call ignore_overflow to prevent from throw exception in join
     template <typename T>
     [[nodiscard]] Status merge_impl_ignore_overflow(T&& block) {
+        const bool was_empty = empty();
+        const bool has_rows = !block.empty();
         if (_columns.size() != block.columns()) {
             return Status::Error<ErrorCode::INTERNAL_ERROR>(
                     "Merge block not match, self column count: {}, [columns: {}, types: {}], "
@@ -601,11 +678,16 @@ public:
                     *block.get_by_position(i).column->convert_to_full_column_if_const().get(), 0,
                     block.rows());
         }
+        if (has_rows) {
+            merge_applied_runtime_filters(block.applied_runtime_filters(), was_empty);
+        }
         return Status::OK();
     }
 
     template <typename T>
     [[nodiscard]] Status merge_impl(T&& block) {
+        const bool was_empty = empty();
+        const bool has_rows = !block.empty();
         // merge is not supported in dynamic block
         if (_columns.empty() && _data_types.empty()) {
             _data_types = block.get_data_types();
@@ -651,6 +733,9 @@ public:
                 }
             }
         }
+        if (has_rows) {
+            merge_applied_runtime_filters(block.applied_runtime_filters(), was_empty);
+        }
         return Status::OK();
     }
 
@@ -673,6 +758,7 @@ public:
         _columns.clear();
         _data_types.clear();
         _names.clear();
+        _applied_runtime_filters = {};
     }
 
     // Clear owned mutable columns in place. MutableBlock already owns its
@@ -730,6 +816,9 @@ public:
     void restore() {
         if (_block != nullptr) {
             _block->set_columns(std::move(_mutable_block.mutable_columns()));
+            if (!_block->empty()) {
+                _block->set_applied_runtime_filters(_mutable_block.applied_runtime_filters());
+            }
             _block = nullptr;
         }
     }

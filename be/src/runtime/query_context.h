@@ -365,7 +365,7 @@ private:
     ScannerScheduler* _scan_task_scheduler = nullptr;
     ScannerScheduler* _remote_scan_task_scheduler = nullptr;
     // This dependency indicates if the 2nd phase RPC received from FE.
-    std::unique_ptr<Dependency> _execution_dependency;
+    std::shared_ptr<Dependency> _execution_dependency;
     // This dependency indicates if memory is sufficient to execute.
     std::unique_ptr<Dependency> _memory_sufficient_dependency;
 
