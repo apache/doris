@@ -33,6 +33,7 @@
 #include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exec/common/variant_util.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
+#include "runtime/runtime_state.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/json/path_in_data.h"
 #include "util/jsonb_writer.h"
@@ -176,7 +177,8 @@ struct VariantShredder::Impl {
             path_state.builder.emplace(path_state.path, rows);
             if (options.physical_layout == VariantShredderPhysicalLayout::ORDINARY) {
                 if (auto type = find_declared_type(path_state.path)) {
-                    RETURN_IF_ERROR(path_state.builder->bind_declared_type(type));
+                    RETURN_IF_ERROR(
+                            path_state.builder->bind_declared_type(type, &declared_cast_state));
                 }
             }
         }
@@ -676,6 +678,7 @@ struct VariantShredder::Impl {
     Status failure;
     size_t rows = 0;
     std::unordered_map<PathInData, PathIndex, PathInData::Hash> path_indices = {{PathInData(), 0}};
+    std::unique_ptr<RuntimeState> declared_cast_state;
     DorisVector<PathState> paths;
     DorisVector<PathIndex> pending_paths;
     ColumnString::MutablePtr root_values = ColumnString::create();
