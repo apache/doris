@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Force real index-only execution: falling back to reading vec must fail at the debug point.
+// Verify ANN below the candidate count and scalar fallback when LIMIT covers every candidate.
 suite("ann_topn_large_limit", "nonConcurrent") {
     sql "SET enable_segment_limit_pushdown = true"
     sql "SET enable_no_need_read_data_opt = true"
@@ -49,9 +49,10 @@ suite("ann_topn_large_limit", "nonConcurrent") {
                            [CAST(number + ${batch * 64} AS FLOAT), CAST(0 AS FLOAT)]
                     FROM numbers("number"="64")"""
                 sql "sync"
-                // Exercise the silent k=1 case first; all limits also reach the reader UT
-                // which checks k before allocating buffers, including on an unfixed build.
-                for (def pushedLimit : [4294967297L, 2147483647L, 2147483648L, 4294967296L]) {
+                // Every segment has 64 candidates. Cover both sides of that boundary as well
+                // as limits that would wrap at the index's signed-int interface.
+                for (def pushedLimit : [63L, 64L, 65L, 4294967297L,
+                                       2147483647L, 2147483648L, 4294967296L]) {
                     for (def offset : [0L, 1L]) {
                         def statement = """SELECT id, l2_distance_approximate(vec, [0.0, 0.0]) AS d
                             FROM ann_topn_large_limit ORDER BY d
@@ -70,11 +71,21 @@ suite("ann_topn_large_limit", "nonConcurrent") {
                         try {
                             GetDebugPoint().enableDebugPointForAllBEs(
                                     "segment_iterator._read_columns_by_index", [column_name: "vec"])
-                            quickTest("${label}_ann", summarize(statement))
+                            if (pushedLimit < 64) {
+                                // Small k must keep using the index without reading vec.
+                                sql summarize(statement)
+                            } else {
+                                // At or above the candidate count, scalar evaluation reads vec.
+                                test {
+                                    sql summarize(statement)
+                                    exception "does not need to read data"
+                                }
+                            }
                         } finally {
                             GetDebugPoint().disableDebugPointForAllBEs(
                                     "segment_iterator._read_columns_by_index")
                         }
+                        quickTest("${label}_approximate", summarize(statement))
                     }
                 }
             }

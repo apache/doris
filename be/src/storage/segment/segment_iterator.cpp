@@ -28,7 +28,6 @@
 #include <cassert>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -1155,9 +1154,9 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
 
     size_t pre_size = _row_bitmap.cardinality();
     size_t rows_of_segment = _segment->num_rows();
-    // AnnIndexReader bounds k by candidate rows before converting to the index's int API.
-    // If both exceed INT_MAX, truncating either would lose rows; evaluate distances normally.
-    if (std::min(_ann_topn_runtime->get_limit(), pre_size) > std::numeric_limits<int>::max()) {
+    // TopN cannot prune any candidates when k covers them all. Evaluate distances normally
+    // instead of passing a potentially huge k to the index (e.g. LIMIT 4294967297 over 3 rows).
+    if (_ann_topn_runtime->get_limit() >= pre_size) {
         _column_states[src_cid].need_read_data = true;
         _opts.stats->ann_fall_back_brute_force_cnt += 1;
         return Status::OK();
@@ -1210,9 +1209,8 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
                 static_cast<int64_t>(load_costs_ms));
     }
 
-    // ANN TopN ranks indexed vectors only. For [vector, [], vector], it may return
-    // rows 0 and 2, but never pads LIMIT with row 1 for NULLS FIRST/LAST. This also
-    // keeps ANN enabled when empty placeholder rows are already masked by deletes.
+    // The remaining ANN path ranks indexed nonempty vectors only. The fallback above
+    // evaluates all candidates, including empty vectors whose distances are NULL.
     bool enable_ann_index_result_cache =
             !_opts.runtime_state ||
             !_opts.runtime_state->query_options().__isset.enable_ann_index_result_cache ||

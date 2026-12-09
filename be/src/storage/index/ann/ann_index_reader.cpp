@@ -134,7 +134,8 @@ Status AnnIndexReader::query(io::IOContext* io_ctx, AnnTopNParam* param, AnnInde
         const float* query_vec = param->query_value;
         // A segment cannot return more than its candidate rows. Clamp before narrowing:
         // LIMIT 4294967297 over three candidates must search for three, not wrap to one.
-        // SegmentIterator falls back to scalar evaluation if this bounded limit exceeds int.
+        // SegmentIterator normally falls back when k covers all candidates; keep this
+        // boundary safe for callers that query the reader directly as well.
         const int limit =
                 cast_set<int>(std::min<uint64_t>(param->limit, param->roaring->cardinality()));
         IndexSearchResult index_search_result;

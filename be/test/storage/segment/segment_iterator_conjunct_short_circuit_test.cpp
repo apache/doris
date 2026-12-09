@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "common/status.h"
@@ -350,25 +351,36 @@ TEST_F(SegmentIteratorConjunctShortCircuitTest,
 }
 
 TEST_F(SegmentIteratorConjunctShortCircuitTest,
-       oversized_ann_k_preserves_candidates_for_scalar_topn) {
+       ann_k_covering_candidates_preserves_bitmap_for_scalar_topn) {
     class UnloadedAnnIterator : public AnnIndexIterator {
     public:
         explicit UnloadedAnnIterator(const IndexReaderPtr& reader) : AnnIndexIterator(reader) {}
         Status load_index() override {
-            ADD_FAILURE() << "Oversized k must fall back before loading the index";
-            return Status::InternalError("Unexpected ANN index load");
+            ++load_calls;
+            return Status::InternalError("ANN index load reached");
         }
+        int load_calls = 0;
     };
     TabletIndex meta;
     meta._properties = {{"index_type", "hnsw"}, {"metric_type", "l2_distance"}, {"dim", "1"}};
     auto reader = std::make_shared<AnnIndexReader>(&meta, nullptr);
+    auto iterator = std::make_unique<UnloadedAnnIterator>(reader);
+    auto* unloaded_iterator = iterator.get();
     _iter->_index_iterators.resize(1);
-    _iter->_index_iterators[0] = std::make_unique<UnloadedAnnIterator>(reader);
-    const size_t candidate_rows = size_t {std::numeric_limits<int>::max()} + 1;
-    _segment->_num_rows = candidate_rows;
-    // A run-compressed bitmap models a large segment without billions of vectors.
-    _iter->_row_bitmap.addRange(0, candidate_rows);
-    for (size_t limit : {candidate_rows, size_t {1} << 32, (size_t {1} << 32) + 1}) {
+    _iter->_index_iterators[0] = std::move(iterator);
+    // The segment has 100 rows, but earlier filtering left only these 42 candidates.
+    _iter->_row_bitmap.addRange(10, 52);
+    const auto candidates = _iter->_row_bitmap;
+    const size_t int_max = std::numeric_limits<int>::max();
+    const std::vector<std::pair<size_t, bool>> cases = {{41, false},
+                                                        {42, true},
+                                                        {43, true},
+                                                        {int_max, true},
+                                                        {int_max + 1, true},
+                                                        {size_t {1} << 32, true},
+                                                        {(size_t {1} << 32) + 1, true}};
+    for (const auto& [limit, should_fallback] : cases) {
+        SCOPED_TRACE(limit);
         auto order_expr = std::make_shared<BitmapEvalExpr>(std::vector<uint32_t> {});
         auto runtime = std::make_shared<AnnTopNRuntime>(true, limit, make_bitmap_ctx(order_expr));
         runtime->_src_column_idx = 0;
@@ -378,11 +390,23 @@ TEST_F(SegmentIteratorConjunctShortCircuitTest,
         _iter->_ann_topn_runtime = std::move(runtime);
         _iter->_column_states[0].need_read_data = false;
         const auto fallbacks = _stats.ann_fall_back_brute_force_cnt;
+        unloaded_iterator->load_calls = 0;
 
-        ASSERT_TRUE(_iter->_apply_ann_topn_predicate().ok());
-        EXPECT_TRUE(_iter->_column_states[0].need_read_data);
-        EXPECT_EQ(_iter->_row_bitmap.cardinality(), candidate_rows);
-        EXPECT_EQ(_stats.ann_fall_back_brute_force_cnt, fallbacks + 1);
+        auto status = _iter->_apply_ann_topn_predicate();
+        if (should_fallback) {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(unloaded_iterator->load_calls, 0);
+            EXPECT_TRUE(_iter->_column_states[0].need_read_data);
+            EXPECT_EQ(_stats.ann_fall_back_brute_force_cnt, fallbacks + 1);
+        } else {
+            // k below the candidate count must still take the index path.
+            EXPECT_FALSE(status.ok());
+            EXPECT_EQ(unloaded_iterator->load_calls, 1);
+            EXPECT_FALSE(_iter->_column_states[0].need_read_data);
+            EXPECT_EQ(_stats.ann_fall_back_brute_force_cnt, fallbacks);
+        }
+        EXPECT_TRUE(_iter->_row_bitmap == candidates);
+        EXPECT_EQ(_stats.ann_topn_fallback_by_small_candidate_cnt, 0);
     }
 }
 
