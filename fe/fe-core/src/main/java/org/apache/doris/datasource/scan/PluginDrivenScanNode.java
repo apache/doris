@@ -3092,7 +3092,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * Builds the remaining filter expression from unconsumed conjuncts.
      * If no conjuncts remain, returns {@link Optional#empty()}.
      * Filters out CAST-containing predicates when the connector does not support CAST pushdown, and
-     * TIMESTAMPTZ and complex-kind casts ({@link #containsComplexKindCast}) for every connector.
+     * TIMESTAMPTZ, UUID value casts and complex-kind casts ({@link #containsComplexKindCast}) for every connector.
      */
     private Optional<ConnectorExpression> buildRemainingFilter() {
         if (conjuncts == null || conjuncts.isEmpty()) {
@@ -3108,7 +3108,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             // timezone, and a cast into or out of a complex type changes the shape of the value, so in
             // both cases the predicate and its LIMIT must stay local before type information is lost.
             if ((!supportsCast && containsCastExpr(conjunct)) || containsTimestampTzCast(conjunct)
-                    || containsComplexKindCast(conjunct)) {
+                    || containsComplexKindCast(conjunct) || containsUuidValueCast(conjunct)) {
                 continue;
             }
             pushableConjuncts.add(conjunct);
@@ -3121,6 +3121,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             return Optional.empty();
         }
         return Optional.of(ExprToConnectorExpressionConverter.convertConjuncts(pushableConjuncts));
+    }
+
+    static boolean containsUuidValueCast(Expr expr) {
+        List<Expr> casts = new ArrayList<>();
+        // Erasing UUID-to-text casts lets a remote UUID comparator coerce compact text, losing rows.
+        // Keep nonidentity conversions and their LIMIT local before the neutral converter strips them.
+        expr.collect(node -> node instanceof CastExpr
+                && (node.getType().isUuid() || node.getChild(0).getType().isUuid())
+                && !node.getType().equals(node.getChild(0).getType()), casts);
+        return !casts.isEmpty();
     }
 
     static boolean containsTimestampTzCast(Expr expr) {

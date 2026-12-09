@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -42,6 +43,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type_serde/bson_value_view.h"
 #include "core/data_type_serde/data_type_number_serde.h"
@@ -99,6 +101,71 @@ protected:
     void check_decimal_rejection(const DataTypePtr& type, const std::string& json);
 };
 } // namespace
+
+TEST_F(BsonSerdeTest, UuidRequiresStandardSubtypeAndNetworkByteOrder) {
+    auto type = make_nullable(std::make_shared<DataTypeUUID>());
+    auto column = type->create_column();
+    std::array<uint8_t, 16> bytes {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                   0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+    bson_value_t bson {};
+    bson.value_type = BSON_TYPE_BINARY;
+    bson.value.v_binary.subtype = BSON_SUBTYPE_UUID;
+    bson.value.v_binary.data_len = 16;
+    bson.value.v_binary.data = bytes.data();
+    auto field = binding("v", {BSON_TYPE_BINARY});
+    auto decode = [&]() {
+        return type->get_serde()->read_one_cell_from_bson(*column, BsonValueView::of(bson),
+                                                          {.binding = &field});
+    };
+    ASSERT_TRUE(decode().ok());
+    EXPECT_EQ("00112233-4455-6677-8899-aabbccddeeff", type->to_string(*column, 0));
+    bson.value.v_binary.data_len = 15;
+    EXPECT_FALSE(decode().ok());
+    bson.value.v_binary.data_len = 16;
+    bson.value.v_binary.subtype = BSON_SUBTYPE_UUID_DEPRECATED;
+    EXPECT_FALSE(decode().ok());
+    bson.value.v_binary.subtype = BSON_SUBTYPE_BINARY;
+    EXPECT_FALSE(decode().ok());
+    EXPECT_EQ(1, column->size());
+}
+
+TEST_F(BsonSerdeTest, UuidNullablePreservesNullMissingAndRejectsStrings) {
+    auto type = make_nullable(std::make_shared<DataTypeUUID>());
+    auto column = type->create_column();
+    EXPECT_FALSE(read(type, *column, R"({"v":"00112233-4455-6677-8899-aabbccddeeff"})").ok());
+    EXPECT_EQ(0, column->size());
+    ASSERT_TRUE(read(type, *column, R"({"v":null})").ok());
+    ASSERT_TRUE(read(type, *column, "{}").ok());
+    ASSERT_TRUE(read(type, *column, R"({"v":"invalid"})", true).ok());
+    EXPECT_EQ(3, column->size());
+    for (size_t row = 0; row < column->size(); ++row) {
+        EXPECT_TRUE(assert_cast<const ColumnNullable&>(*column).is_null_at(row));
+    }
+}
+
+TEST_F(BsonSerdeTest, UuidArrayFailureRollsBackAnAlreadyDecodedElement) {
+    auto type = make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeUUID>())));
+    auto column = type->create_column();
+    auto field = binding("v", {BSON_TYPE_ARRAY});
+    field.children = {binding("element", {BSON_TYPE_BINARY})};
+    field.children[0].subtype = 4;
+    const std::string valid = R"({"$binary":{"base64":"ABEiM0RVZneImaq7zN3u/w==","subType":"04"}})";
+    const std::string legacy =
+            R"({"$binary":{"base64":"ABEiM0RVZneImaq7zN3u/w==","subType":"03"}})";
+    ASSERT_TRUE(read(type, *column, "{\"v\":[" + valid + ",null]}", field).ok());
+    const auto& array = assert_cast<const ColumnArray&>(
+            assert_cast<const ColumnNullable&>(*column).get_nested_column());
+    ASSERT_EQ(2, array.get_data().size());
+    EXPECT_EQ("00112233-4455-6677-8899-aabbccddeeff",
+              make_nullable(std::make_shared<DataTypeUUID>())->to_string(array.get_data(), 0));
+    EXPECT_FALSE(read(type, *column, "{\"v\":[" + valid + "," + legacy + "]}", field).ok());
+    EXPECT_EQ(1, column->size());
+    EXPECT_EQ(2, array.get_data().size());
+    ASSERT_TRUE(read(type, *column, "{\"v\":[" + valid + "," + legacy + "]}", field, true).ok());
+    EXPECT_TRUE(assert_cast<const ColumnNullable&>(*column).is_null_at(1));
+    EXPECT_EQ(2, array.get_data().size());
+}
 
 TEST_F(BsonSerdeTest, IntegerWidthsAreExactAndOverflowDoesNotAppend) {
     auto type = std::make_shared<DataTypeInt64>();

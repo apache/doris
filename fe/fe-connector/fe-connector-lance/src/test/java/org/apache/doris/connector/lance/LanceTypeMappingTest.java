@@ -42,6 +42,24 @@ class LanceTypeMappingTest {
     private static final ConnectorType NULL_TYPE = ConnectorType.of("NULL_TYPE");
 
     @Test
+    void canonicalUuidPreservesStorageAndRequiresTheCurrentReader() {
+        ConnectorType uuid = ConnectorType.of("UUID");
+        for (Field field : Arrays.asList(extensionField("u", new ArrowType.FixedSizeBinary(16), "arrow.uuid"),
+                Field.nullable("u", org.apache.arrow.vector.extension.UuidType.INSTANCE))) {
+            Assertions.assertEquals(uuid, map(field));
+            Assertions.assertTrue(LanceTypeMapping.requiresCurrentBeReader(field));
+            Field array = new Field("a", FieldType.nullable(ArrowType.List.INSTANCE), List.of(field));
+            Assertions.assertEquals(ConnectorType.arrayOf(uuid), map(array));
+            Assertions.assertTrue(LanceTypeMapping.requiresCurrentBeReader(array));
+        }
+        Assertions.assertEquals(UNSUPPORTED,
+                map(extensionField("u", new ArrowType.FixedSizeBinary(15), "arrow.uuid")));
+        Assertions.assertEquals(UNSUPPORTED, map(extensionField("u", ArrowType.Binary.INSTANCE, "arrow.uuid")));
+        Assertions.assertEquals(UNSUPPORTED,
+                map(extensionField("u", org.apache.arrow.vector.extension.UuidType.INSTANCE, "arrow.json")));
+    }
+
+    @Test
     void date32AndDate64MapToDate() {
         Assertions.assertEquals(ConnectorType.of("DATEV2"), map(
                 Field.nullable("date32_col", new ArrowType.Date(DateUnit.DAY))));

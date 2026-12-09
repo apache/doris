@@ -19,6 +19,7 @@
 
 #include <arrow-adbc/adbc.h>
 #include <arrow/api.h>
+#include <arrow/extension/uuid.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
@@ -46,11 +47,13 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "format/arrow/arrow_block_convertor.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/file_reader.h"
+#include "gen_cpp/Descriptors_types.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "io/file_factory.h"
 #include "io/io_common.h"
@@ -626,6 +629,257 @@ TEST(AdbcReaderTest, CreatesMaterializedColumnMapper) {
     auto mapper = reader->create_column_mapper({.mode = TableColumnMappingMode::BY_NAME});
 
     ASSERT_NE(dynamic_cast<MaterializedColumnMapper*>(mapper.get()), nullptr);
+}
+
+TEST(AdbcReaderTest, RejectsNonCanonicalStorageForCachedUuid) {
+    std::vector<std::shared_ptr<arrow::Array>> inputs;
+    for (int width : {15, 16, 17}) {
+        arrow::FixedSizeBinaryBuilder builder(arrow::fixed_size_binary(width));
+        ASSERT_TRUE(builder.Append(std::string(width, '\x11')).ok());
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(builder.Finish(&array).ok());
+        inputs.push_back(std::move(array));
+    }
+    arrow::BinaryBuilder builder;
+    ASSERT_TRUE(builder.Append(std::string(16, '\x11')).ok());
+    std::shared_ptr<arrow::Array> binary;
+    ASSERT_TRUE(builder.Finish(&binary).ok());
+    inputs.push_back(std::move(binary));
+    for (const auto& input : inputs) {
+        auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("u", input->type())}), 1,
+                                              {input});
+        ObjectPool pool;
+        DescriptorTblBuilder descriptors(&pool);
+        descriptors.declare_tuple() << std::make_tuple(
+                make_nullable(std::make_shared<DataTypeUUID>()), std::string("u"));
+        auto* descriptor = descriptors.build();
+        RuntimeState state;
+        RuntimeProfile profile("invalid_uuid_storage");
+        auto close_count = std::make_shared<int>(0);
+        auto reader = create_reader(
+                &profile, fake_adbc_range(), descriptor->get_tuple_descriptor(0)->slots(),
+                [batch, close_count](const TFileRangeDesc&, std::unique_ptr<AdbcStream>* out) {
+                    *out = std::make_unique<BatchAdbcStream>(
+                            std::vector<std::shared_ptr<arrow::RecordBatch>> {batch}, close_count);
+                    return Status::OK();
+                });
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<FileScanRequest>();
+        FileScanRequestBuilder request_builder(request.get());
+        ASSERT_TRUE(request_builder.add_non_predicate_column(LocalColumnId(0)).ok());
+        ASSERT_TRUE(reader->open(request).ok());
+        auto block = make_request_block(schema, {0});
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = reader->get_block(&block, &rows, &eof);
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(std::string::npos, status.to_string().find("UUID"));
+        EXPECT_EQ(0, block.rows());
+        ASSERT_TRUE(reader->close().ok());
+        EXPECT_EQ(1, *close_count);
+    }
+}
+
+TEST(AdbcReaderTest, RejectsUuidAnnotationDriftInNestedAndNullBatches) {
+    for (bool cached_uuid : {false, true}) {
+        for (int shape : {0, 1, 2}) {
+            for (bool all_null : {false, true}) {
+                SCOPED_TRACE(cached_uuid);
+                SCOPED_TRACE(shape);
+                SCOPED_TRACE(all_null);
+                arrow::FixedSizeBinaryBuilder values_builder(arrow::fixed_size_binary(16));
+                ASSERT_TRUE(values_builder.Append(std::string(16, '\x11')).ok());
+                std::shared_ptr<arrow::Array> input;
+                ASSERT_TRUE(values_builder.Finish(&input).ok());
+                DataTypePtr target = cached_uuid ? DataTypePtr(std::make_shared<DataTypeUUID>())
+                                                 : DataTypePtr(std::make_shared<DataTypeString>());
+                target = make_nullable(target);
+                auto field = arrow::field("value", input->type());
+                if (!cached_uuid) {
+                    field = field->WithMetadata(
+                            arrow::key_value_metadata({"ARROW:extension:name"}, {"arrow.uuid"}));
+                }
+                if (shape == 1) {
+                    arrow::Int32Builder offsets_builder;
+                    ASSERT_TRUE(offsets_builder.AppendValues({0, 1}).ok());
+                    std::shared_ptr<arrow::Array> offsets;
+                    ASSERT_TRUE(offsets_builder.Finish(&offsets).ok());
+                    auto list = arrow::ListArray::FromArrays(arrow::list(field), *offsets, *input);
+                    ASSERT_TRUE(list.ok());
+                    input = list.ValueUnsafe();
+                    target = make_nullable(std::make_shared<DataTypeArray>(target));
+                    field = arrow::field("value", input->type());
+                } else if (shape == 2) {
+                    auto structure = arrow::StructArray::Make({input}, {field->WithName("u")});
+                    ASSERT_TRUE(structure.ok());
+                    input = structure.ValueUnsafe();
+                    target = make_nullable(
+                            std::make_shared<DataTypeStruct>(DataTypes {target}, Strings {"u"}));
+                    field = arrow::field("value", input->type());
+                }
+                if (all_null) {
+                    auto nulls = arrow::MakeArrayOfNull(input->type(), 1);
+                    ASSERT_TRUE(nulls.ok());
+                    input = nulls.ValueUnsafe();
+                }
+                auto batch = arrow::RecordBatch::Make(arrow::schema({field}), 1, {input});
+                // DescriptorTblBuilder inlines a single STRUCT; this path needs one real complex slot.
+                TSlotDescriptor definition;
+                definition.__set_id(0);
+                definition.__set_parent(0);
+                definition.__set_slotType(target->to_thrift());
+                definition.__set_byteOffset(0);
+                definition.__set_nullIndicatorByte(0);
+                definition.__set_nullIndicatorBit(0);
+                definition.__set_slotIdx(0);
+                definition.__set_isMaterialized(true);
+                definition.__set_colName("value");
+                SlotDescriptor slot(definition);
+                const std::vector<SlotDescriptor*> slots = {&slot};
+                RuntimeState state;
+                RuntimeProfile profile("uuid_annotation_drift");
+                auto close_count = std::make_shared<int>(0);
+                auto reader = create_reader(
+                        &profile, fake_adbc_range(), slots,
+                        [batch, close_count](const TFileRangeDesc&,
+                                             std::unique_ptr<AdbcStream>* out) {
+                            *out = std::make_unique<BatchAdbcStream>(
+                                    std::vector<std::shared_ptr<arrow::RecordBatch>> {batch},
+                                    close_count);
+                            return Status::OK();
+                        });
+                ASSERT_TRUE(reader->init(&state).ok());
+                std::vector<ColumnDefinition> schema;
+                ASSERT_TRUE(reader->get_schema(&schema).ok());
+                ASSERT_EQ(1, schema.size());
+                ASSERT_EQ(target->get_name(), schema[0].type->get_name());
+                auto request = std::make_shared<FileScanRequest>();
+                FileScanRequestBuilder request_builder(request.get());
+                ASSERT_TRUE(request_builder.add_non_predicate_column(LocalColumnId(0)).ok());
+                ASSERT_TRUE(reader->open(request).ok());
+                auto block = make_request_block(schema, {0});
+                size_t rows = 0;
+                bool eof = false;
+                const auto status = reader->get_block(&block, &rows, &eof);
+                EXPECT_FALSE(status.ok()) << status;
+                const auto expected_path = shape == 0   ? "value"
+                                           : shape == 1 ? "value.element"
+                                                        : "value.u";
+                EXPECT_NE(std::string::npos,
+                          status.to_string().find(std::string("ADBC Arrow type mismatch at '") +
+                                                  expected_path + "'"))
+                        << status;
+                EXPECT_EQ(0, block.rows());
+                ASSERT_TRUE(reader->close().ok());
+                EXPECT_EQ(1, *close_count);
+            }
+        }
+    }
+}
+
+TEST(AdbcReaderTest, MaterializesCanonicalUuidAndNestedNulls) {
+    const std::string bytes("\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff", 16);
+    for (int encoding : {0, 1, 2, 3}) {
+        for (bool registered : {false, true}) {
+            if (encoding == 3 && !registered) {
+                continue;
+            }
+            arrow::FixedSizeBinaryBuilder builder(arrow::fixed_size_binary(16));
+            ASSERT_TRUE(builder.Append(bytes).ok());
+            ASSERT_TRUE(builder.AppendNull().ok());
+            ASSERT_TRUE(builder.Append(bytes).ok());
+            std::shared_ptr<arrow::Array> values;
+            ASSERT_TRUE(builder.Finish(&values).ok());
+            if (registered) {
+                values = arrow::ExtensionType::WrapArray(arrow::extension::uuid(), values);
+            }
+            auto item =
+                    arrow::field("item", values->type())
+                            ->WithMetadata(arrow::key_value_metadata(
+                                    {"ARROW:extension:name"}, {encoding == 3 ? "" : "arrow.uuid"}));
+            arrow::Int32Builder offsets_builder;
+            ASSERT_TRUE(offsets_builder.AppendValues({0, 1, 2, 3}).ok());
+            std::shared_ptr<arrow::Array> offsets;
+            ASSERT_TRUE(offsets_builder.Finish(&offsets).ok());
+            std::shared_ptr<arrow::Array> lists;
+            if (encoding == 1 || encoding == 2) {
+                arrow::Int32Builder sizes_builder;
+                ASSERT_TRUE(sizes_builder.AppendValues({1, 1, 1}).ok());
+                std::shared_ptr<arrow::Array> sizes;
+                ASSERT_TRUE(sizes_builder.Finish(&sizes).ok());
+                if (encoding == 1) {
+                    auto result = arrow::ListViewArray::FromArrays(
+                            arrow::list_view(item), *offsets->Slice(0, 3), *sizes, *values);
+                    ASSERT_TRUE(result.ok());
+                    lists = result.ValueUnsafe();
+                } else {
+                    arrow::Int64Builder offsets64_builder;
+                    arrow::Int64Builder sizes64_builder;
+                    ASSERT_TRUE(offsets64_builder.AppendValues({0, 1, 2}).ok());
+                    ASSERT_TRUE(sizes64_builder.AppendValues({1, 1, 1}).ok());
+                    std::shared_ptr<arrow::Array> offsets64;
+                    std::shared_ptr<arrow::Array> sizes64;
+                    ASSERT_TRUE(offsets64_builder.Finish(&offsets64).ok());
+                    ASSERT_TRUE(sizes64_builder.Finish(&sizes64).ok());
+                    auto result = arrow::LargeListViewArray::FromArrays(
+                            arrow::large_list_view(item), *offsets64, *sizes64, *values);
+                    ASSERT_TRUE(result.ok());
+                    lists = result.ValueUnsafe();
+                }
+            } else {
+                auto result = arrow::ListArray::FromArrays(arrow::list(item), *offsets, *values);
+                ASSERT_TRUE(result.ok());
+                lists = result.ValueUnsafe();
+            }
+            auto field = item->WithName("u");
+            auto batch = arrow::RecordBatch::Make(
+                    arrow::schema({field, arrow::field("a", lists->type())}), 3, {values, lists});
+            auto uuid = make_nullable(std::make_shared<DataTypeUUID>());
+            auto array = make_nullable(std::make_shared<DataTypeArray>(uuid));
+            ObjectPool pool;
+            DescriptorTblBuilder descriptors(&pool);
+            descriptors.declare_tuple() << std::make_tuple(uuid, std::string("u"))
+                                        << std::make_tuple(array, std::string("a"));
+            auto* descriptor = descriptors.build();
+            RuntimeState state;
+            RuntimeProfile profile("uuid_reader");
+            auto close_count = std::make_shared<int>(0);
+            auto reader = create_reader(
+                    &profile, fake_adbc_range(), descriptor->get_tuple_descriptor(0)->slots(),
+                    [batch, close_count](const TFileRangeDesc&, std::unique_ptr<AdbcStream>* out) {
+                        *out = std::make_unique<BatchAdbcStream>(
+                                std::vector<std::shared_ptr<arrow::RecordBatch>> {batch},
+                                close_count);
+                        return Status::OK();
+                    });
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<FileScanRequest>();
+            FileScanRequestBuilder request_builder(request.get());
+            ASSERT_TRUE(request_builder.add_non_predicate_column(LocalColumnId(0)).ok());
+            ASSERT_TRUE(request_builder.add_non_predicate_column(LocalColumnId(1)).ok());
+            ASSERT_TRUE(reader->open(request).ok());
+            auto block = make_request_block(schema, {0, 1});
+            size_t rows = 0;
+            bool eof = false;
+            ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+            ASSERT_EQ(3, rows);
+            const auto& result = *block.get_by_position(0).column;
+            EXPECT_EQ("00112233-4455-6677-8899-aabbccddeeff", uuid->to_string(result, 0));
+            EXPECT_TRUE(assert_cast<const ColumnNullable&>(result).is_null_at(1));
+            const auto& nested = assert_cast<const ColumnArray&>(
+                    assert_cast<const ColumnNullable&>(*block.get_by_position(1).column)
+                            .get_nested_column());
+            EXPECT_TRUE(assert_cast<const ColumnNullable&>(nested.get_data()).is_null_at(1));
+            EXPECT_EQ("00112233-4455-6677-8899-aabbccddeeff",
+                      uuid->to_string(nested.get_data(), 2));
+            ASSERT_TRUE(reader->close().ok());
+            EXPECT_EQ(1, *close_count);
+        }
+    }
 }
 
 TEST(AdbcReaderTest, MaterializesNativeVariantAndSqlNull) {

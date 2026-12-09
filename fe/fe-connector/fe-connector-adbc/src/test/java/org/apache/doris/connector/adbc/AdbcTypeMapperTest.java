@@ -54,6 +54,35 @@ class AdbcTypeMapperTest {
     }
 
     @Test
+    void canonicalUuidRetainsItsLogicalTypeAndValidatesStorage() {
+        ConnectorType uuid = ConnectorType.of("UUID");
+        for (ArrowType storage : List.of(new ArrowType.FixedSizeBinary(16),
+                org.apache.arrow.vector.extension.UuidType.INSTANCE)) {
+            Field field = new Field("u", new FieldType(true, storage, null,
+                    Map.of("ARROW:extension:name", "arrow.uuid")), List.of());
+            Assertions.assertEquals(uuid, AdbcTypeMapper.toDorisType("u", field));
+            Assertions.assertEquals(ConnectorType.arrayOf(uuid), AdbcTypeMapper.toDorisType("a",
+                    nested("a", ArrowType.List.INSTANCE, List.of(field))));
+            Assertions.assertEquals(ConnectorType.structOf(Arrays.asList("u"), List.of(uuid)),
+                    AdbcTypeMapper.toDorisType("s", nested("s", ArrowType.Struct.INSTANCE, List.of(field))));
+            Field entries = nested("entries", ArrowType.Struct.INSTANCE,
+                    List.of(leaf("key", ArrowType.Utf8.INSTANCE), field));
+            Assertions.assertEquals(ConnectorType.mapOf(ConnectorType.of("STRING"), uuid),
+                    AdbcTypeMapper.toDorisType("m", nested("m", new ArrowType.Map(false), List.of(entries))));
+        }
+        Assertions.assertEquals(uuid, map(org.apache.arrow.vector.extension.UuidType.INSTANCE));
+        Field conflicting = new Field("u", new FieldType(true, org.apache.arrow.vector.extension.UuidType.INSTANCE,
+                null, Map.of("ARROW:extension:name", "arrow.json")), List.of());
+        Assertions.assertTrue(rejectionOf("u", conflicting).contains("u"));
+        for (ArrowType storage : List.of(new ArrowType.FixedSizeBinary(15), ArrowType.Binary.INSTANCE)) {
+            Field invalid = new Field("u", new FieldType(true, storage, null,
+                    Map.of("ARROW:extension:name", "arrow.uuid")), List.of());
+            Assertions.assertTrue(rejectionOf("u", invalid).contains("u"));
+        }
+        Assertions.assertEquals(ConnectorType.of("STRING"), map(new ArrowType.FixedSizeBinary(16)));
+    }
+
+    @Test
     void nativeVariantKeepsItsLogicalTypeInsideContainers() {
         Field variant = new Field("v", new FieldType(true, ArrowType.Struct.INSTANCE, null,
                 Map.of("ARROW:extension:name", "arrow.parquet.variant")),
