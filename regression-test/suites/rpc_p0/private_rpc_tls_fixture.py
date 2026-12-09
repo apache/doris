@@ -85,18 +85,56 @@ def engine_environment():
     return {key: value for key, value in os.environ.items() if key in keep}
 
 
+def link_immutable_jar(source, target):
+    if Path(source).suffix == ".jar":
+        Path(target).symlink_to(Path(source).resolve())
+        return target
+    return shutil.copy2(source, target)
+
+
+def make_owned_tree_writable(root):
+    # Packages may be read-only. Change only copied runtime trees; linked jars keep source permissions.
+    for path in [root, *root.rglob("*")]:
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode | 0o200)
+
+
+def install_pme_column_key_provider(plugin, logs):
+    source = (Path(__file__).parent.parent / "external_table_p0/iceberg/fixtures/FixtureColumnKeyProvider.java")
+    java_home = os.environ.get("JAVA_HOME") or os.environ.get("JDK_17")
+    javac = str(Path(java_home) / "bin/javac") if java_home else shutil.which("javac")
+    jar = str(Path(java_home) / "bin/jar") if java_home else shutil.which("jar")
+    if not javac or not jar:
+        raise RuntimeError("PME regression requires a JDK to build the fixture column-key provider")
+    # Compile against the packaged API and install only in this owned child, never the parent package.
+    classpath = os.pathsep.join(str(path) for path in sorted(plugin.rglob("*.jar")))
+    target = plugin / "lib/pme-fixture-provider.jar"
+    # A previous packaged fixture jar may have been linked while copying plugins. Never write through it.
+    target.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory(prefix="pme-column-provider-") as temporary:
+        with (logs / "column-key-provider.log").open("w") as output:
+            subprocess.run([javac, "-cp", classpath, "-d", temporary, str(source)],
+                           check=True, timeout=60, env=engine_environment(),
+                           stdout=output, stderr=subprocess.STDOUT)
+            subprocess.run([jar, "--create", "--file", str(target),
+                            "-C", temporary, "."], check=True, timeout=30,
+                           env=engine_environment(), stdout=output, stderr=subprocess.STDOUT)
+
+
 def disable_core_dumps():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
 class Fixture:
-    def __init__(self, home, logs):
+    def __init__(self, home, logs, profile="rpc"):
+        self.profile = profile
         self.package = package_root(home)
         self.logs = Path(logs).resolve()
         self.logs.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix="doris-private-rpc-tls-"))
         self.nodes = []
         self.clusters = {}
+        self._pids = {}
 
     def prepare(self):
         certificates = self.root / "certificates"
@@ -109,7 +147,8 @@ class Fixture:
         for authority in ("ca", "untrusted-ca"):
             (certificates / (authority + ".key")).unlink()
         used = set()
-        for name, tls in (("local", True), ("remote", False)):
+        clusters = (("local", True),) if self.profile == "pme" else (("local", True), ("remote", False))
+        for name, tls in clusters:
             ports = reserve_ports(used)
             backends = [ports["be"]]
             if name == "local":
@@ -125,9 +164,15 @@ class Fixture:
                 node.mkdir(parents=True)
                 shutil.copytree(source / "bin", node / "bin",
                                 ignore=shutil.ignore_patterns("*.pid", "*.pid.lock", "palo_env.sh"))
+                make_owned_tree_writable(node / "bin")
                 for entry in ("lib", "plugins", "custom_lib", "webroot", "www", "dict"):
                     if (source / entry).exists():
-                        (node / entry).symlink_to(source / entry, target_is_directory=True)
+                        if self.profile == "pme" and role == "fe" and entry == "plugins":
+                            # A borrowed plugins symlink would also enable reads in the default-off parent.
+                            shutil.copytree(source / entry, node / entry, copy_function=link_immutable_jar)
+                            make_owned_tree_writable(node / entry)
+                        else:
+                            (node / entry).symlink_to(source / entry, target_is_directory=True)
                 for entry in ("conf", "log", "storage", "doris-meta"):
                     (node / entry).mkdir()
                 logging = source / "conf/log4j2-spring.xml"
@@ -137,17 +182,33 @@ class Fixture:
                     # start_be.sh points sanitizers here; ASAN aborts before main if they are missing.
                     for suppression in ("asan_suppr.conf", "ubsan_suppr.conf", "lsan_suppr.conf"):
                         shutil.copyfile(source / "conf" / suppression, node / "conf" / suppression)
+                if self.profile == "pme" and role == "fe":
+                    plugin = node / "plugins/connector/iceberg/iceberg.conf"
+                    content = plugin.read_text()
+                    content = "\n".join(line for line in content.splitlines()
+                                        if line.partition("=")[0].strip() not in
+                                        {"enable_encryption_read", "parquet_column_key_provider_class"})
+                    install_pme_column_key_provider(plugin.parent, self.logs)
+                    plugin.write_text(content + "\nenable_encryption_read=true\n"
+                                      "parquet_column_key_provider_class="
+                                      "org.apache.doris.connector.iceberg.fixtures.FixtureColumnKeyProvider\n")
                 config = dict(node_ports, priority_networks="127.0.0.1/32",
                               enable_tls=str(tls).lower())
                 if role == "fe":
                     config.update(JAVA_OPTS_FOR_JDK_17='"-Xms256m -Xmx1024m '
                                   '-XX:ActiveProcessorCount=2 -XX:-HeapDumpOnOutOfMemoryError"',
-                                  meta_dir=node / "doris-meta", thrift_server_type="THREAD_POOL")
+                                  meta_dir=node / "doris-meta", thrift_server_type="THREAD_POOL",
+                                  enable_all_http_auth="true")
                 else:
-                    # Leave room for ASAN's startup accounting before reserving query memory.
+                    # ASAN plus the JNI runtime can exceed 8 GiB before even a small PME query runs.
                     config.update(storage_root_path=node / "storage", sys_log_dir=node / "log",
-                                  mem_limit="8G", num_cores=2, enable_java_support="false",
+                                  mem_limit="32G" if self.profile == "pme" else "8G", num_cores=2,
+                                  enable_java_support=str(self.profile == "pme").lower(),
                                   max_sys_mem_available_low_water_mark_bytes=0)
+                    if self.profile == "pme":
+                        config["JAVA_OPTS_FOR_JDK_17"] = ('"-Xms256m -Xmx1024m '
+                                                          '-XX:ActiveProcessorCount=2 '
+                                                          '-XX:-HeapDumpOnOutOfMemoryError"')
                 if tls:
                     config.update(tls_verify_mode="verify_fail_if_no_peer_cert",
                                   tls_certificate_path=certificates / (role + ".pem"),
@@ -161,14 +222,25 @@ class Fixture:
                 # Register before launching so partial startup failures also clean up daemon PIDs.
                 self.nodes.append((name, role, node))
 
-    @staticmethod
-    def owned_pid(role, node):
+    def owned_pid(self, role, node):
+        candidates = []
         try:
-            pid = int((node / "bin" / (role + ".pid")).read_text().strip())
-            environment = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
-            return pid if ("DORIS_HOME=" + str(node)).encode() in environment else None
+            candidates.append(int((node / "bin" / (role + ".pid")).read_text().strip()))
         except (OSError, ValueError):
-            return None
+            pass
+        # FE truncates the launcher's PID file before rewriting it. Revalidate the last owned
+        # process through /proc so this window cannot look like an exit or hide a reused PID.
+        if node in self._pids and self._pids[node] not in candidates:
+            candidates.append(self._pids[node])
+        for pid in candidates:
+            try:
+                environment = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+                if ("DORIS_HOME=" + str(node)).encode() in environment:
+                    self._pids[node] = pid
+                    return pid
+            except OSError:
+                pass
+        return None
 
     def start(self):
         self.prepare()
@@ -200,10 +272,15 @@ class Fixture:
                 log_name = name + "-register-backend-" + str(index + 1) + ".log"
                 with (self.logs / log_name).open("w") as output:
                     while True:
-                        result = subprocess.run(command, env=engine_environment(), timeout=10,
-                                                stdout=output, stderr=subprocess.STDOUT)
-                        if result.returncode == 0:
-                            break
+                        try:
+                            result = subprocess.run(command, env=engine_environment(), timeout=10,
+                                                    stdout=output, stderr=subprocess.STDOUT)
+                            if result.returncode == 0:
+                                break
+                        except subprocess.TimeoutExpired:
+                            # A starting FE can accept TCP before it can execute ALTER SYSTEM.
+                            # Retry a timed-out probe within the same bounded startup deadline.
+                            pass
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Private RPC fixture could not register its backend")
                         time.sleep(0.5)
@@ -244,6 +321,38 @@ class Fixture:
                 except (ssl.SSLError, ConnectionResetError):
                     pass
 
+    def restart_frontend(self):
+        if self.profile != "pme":
+            raise RuntimeError("Frontend restart is supported only by the PME regression profile")
+        _, role, node = next(entry for entry in self.nodes if entry[1] == "fe")
+        previous = self.owned_pid(role, node)
+        if previous is None:
+            raise RuntimeError("PME frontend is not running")
+        os.kill(previous, signal.SIGTERM)
+        deadline = time.monotonic() + 30
+        while self.owned_pid(role, node) is not None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if self.owned_pid(role, node) is not None:
+            os.kill(previous, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while self.owned_pid(role, node) is not None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if self.owned_pid(role, node) is not None:
+            raise RuntimeError("PME frontend did not stop")
+        # Retain only the owned metadata directory: a new process must rebuild every in-memory key/cache owner.
+        with (self.logs / "frontend-restart.log").open("w") as output:
+            subprocess.run(["bash", str(node / "bin/start_fe.sh"), "--daemon"], cwd=node,
+                           env=engine_environment(), check=True, timeout=30,
+                           stdout=output, stderr=subprocess.STDOUT, preexec_fn=disable_core_dumps)
+        deadline = time.monotonic() + 30
+        while self.owned_pid(role, node) is None and time.monotonic() < deadline:
+            time.sleep(0.1)
+        current = self.owned_pid(role, node)
+        if current is None or current == previous:
+            raise RuntimeError("PME frontend did not publish a new process identity")
+        self.verify_tls()
+        return {"restarted": True}
+
     def close(self):
         for _, role, node in reversed(self.nodes):
             pid = self.owned_pid(role, node)
@@ -282,17 +391,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package-home", required=True)
     parser.add_argument("--log-dir", required=True)
+    parser.add_argument("--profile", choices=("rpc", "pme"), default="rpc")
     args = parser.parse_args()
 
     def interrupt(*_):
         raise KeyboardInterrupt()
 
     signal.signal(signal.SIGTERM, interrupt)
-    fixture = Fixture(args.package_home, args.log_dir)
+    fixture = Fixture(args.package_home, args.log_dir, profile=args.profile)
     try:
         print(json.dumps(fixture.start()), flush=True)
         # Closing the runner's pipe also tears down daemons after an unexpected JVM exit.
-        sys.stdin.readline()
+        for command in sys.stdin:
+            if command.strip() == "restart-fe":
+                print(json.dumps(fixture.restart_frontend()), flush=True)
+            elif command.strip() in ("", "stop"):
+                break
+            else:
+                raise RuntimeError("Unknown private RPC fixture command")
     except KeyboardInterrupt:
         pass
     finally:

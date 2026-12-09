@@ -26,7 +26,7 @@
 
 #include "common/status.h"
 #include "core/data_type/data_type.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "roaring/roaring64map.hh"
 
@@ -36,8 +36,9 @@ class SlotDescriptor;
 
 namespace doris::format::iceberg {
 
-class IcebergPositionDeleteSysTableV2Reader final : public format::TableReader {
+class IcebergPositionDeleteSysTableV2Reader final : public format::TableReaderRuntime {
 public:
+    IcebergPositionDeleteSysTableV2Reader();
     ~IcebergPositionDeleteSysTableV2Reader() override;
 
     Status prepare_split(const format::SplitReadOptions& options) override;
@@ -71,11 +72,12 @@ private:
     Status _build_delete_file_projected_columns(std::vector<ColumnDefinition>* columns) const;
     const std::string& _delete_file_output_path() const;
 
+    ShardedKVCache* _deletion_vector_cache = nullptr;
     TFileRangeDesc _current_range;
     const TIcebergFileDesc* _iceberg_file_desc = nullptr;
     const TIcebergDeleteFileDesc* _delete_file_desc = nullptr;
     DeleteFileKind _delete_file_kind = DeleteFileKind::POSITION_DELETE;
-    std::unique_ptr<format::TableReader> _position_reader;
+    std::unique_ptr<format::ITableReader> _position_reader;
     RuntimeProfile* _position_reader_profile = nullptr;
     std::unique_ptr<parquet::ParquetProfileCache> _standalone_position_profile_cache;
     parquet::ParquetProfileCache* _position_profile_cache = nullptr;

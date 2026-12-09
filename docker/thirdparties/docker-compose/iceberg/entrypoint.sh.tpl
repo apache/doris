@@ -41,43 +41,32 @@ done
 
 
 start-master.sh -p 7077
-start-worker.sh spark://doris--spark-iceberg:7077
+start-worker.sh "spark://${SPARK_MASTER_HOST}:7077"
 start-history-server.sh
 
-# The creation of a Spark SQL client is time-consuming,
-# and reopening a new client for each SQL file execution leads to significant overhead.
-# To reduce the time spent on creating clients,
-# we group these files together and execute them using a single client.
-# This approach can reduce the time from 150s to 40s.
+# Run a batch per dataset to share one Spark SQL client within the batch.
+load_fixture_sql() {
+    dataset="$1"
+    extension="$2"
+    start_time=$(date +%s)
+    find "/mnt/scripts/create_preinstalled_scripts/${dataset}" -name '*.sql' \
+        | sort | sed 's|^|source |; s|$|;|' > "${dataset}_total.sql"
+    spark-sql --master "spark://${SPARK_MASTER_HOST}:7077" \
+        --conf "spark.sql.extensions=${extension}" -f "${dataset}_total.sql"
+    echo "Loaded ${dataset} fixture SQL in $(( $(date +%s) - start_time )) seconds"
+}
 
-START_TIME1=$(date +%s)
-find /mnt/scripts/create_preinstalled_scripts/iceberg -name '*.sql' | sort | sed 's|^|source |' | sed 's|$|;|'> iceberg_total.sql
-spark-sql --master spark://doris--spark-iceberg:7077 --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions -f iceberg_total.sql 
-END_TIME1=$(date +%s)
-EXECUTION_TIME1=$((END_TIME1 - START_TIME1))
-echo "Script iceberg total: {} executed in $EXECUTION_TIME1 seconds"
-
-START_TIME2=$(date +%s)
-find /mnt/scripts/create_preinstalled_scripts/paimon -name '*.sql' | sort | sed 's|^|source |' | sed 's|$|;|'> paimon_total.sql
-spark-sql  --master  spark://doris--spark-iceberg:7077 --conf spark.sql.extensions=org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions -f paimon_total.sql
-END_TIME2=$(date +%s)
-EXECUTION_TIME2=$((END_TIME2 - START_TIME2))
-echo "Script paimon total: {} executed in $EXECUTION_TIME2 seconds"
-
-START_TIME3=$(date +%s)
-find /mnt/scripts/create_preinstalled_scripts/iceberg_load -name '*.sql' | sort | sed 's|^|source |' | sed 's|$|;|'> iceberg_load_total.sql
-spark-sql --master spark://doris--spark-iceberg:7077 --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions -f iceberg_load_total.sql 
-END_TIME3=$(date +%s)
-EXECUTION_TIME3=$((END_TIME3 - START_TIME3))
-echo "Script iceberg load total: {} executed in $EXECUTION_TIME3 seconds"
+load_fixture_sql iceberg org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+load_fixture_sql paimon org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions
+load_fixture_sql iceberg_load org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
 
 spark-sql \
-  --master spark://doris--spark-iceberg:7077 \
+  --master "spark://${SPARK_MASTER_HOST}:7077" \
   --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions \
   -e "CREATE DATABASE IF NOT EXISTS demo.default"
 
 start-thriftserver.sh \
-  --master spark://doris--spark-iceberg:7077 \
+  --master "spark://${SPARK_MASTER_HOST}:7077" \
   --conf "spark.sql.extensions=${SPARK_THRIFT_EXTENSIONS}" \
   --conf spark.dynamicAllocation.enabled=false \
   --conf spark.cores.max=8 \

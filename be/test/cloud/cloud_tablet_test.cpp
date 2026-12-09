@@ -37,8 +37,8 @@
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
-#include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -453,26 +453,26 @@ class CloudTabletDeleteBitmapPrefillTest
           public testing::WithParamInterface<std::tuple<bool, bool>> {
 public:
     void SetUp() override {
-        CloudTabletWarmUpStateTest::SetUp();
-        // The aggregate cache is global, so rowset IDs must be unique across test instances.
-        _engine._rowset_id_generator =
-                std::make_unique<UniqueRowsetIdGenerator>(UniqueId::gen_uid());
+        // A merge-on-write tablet. Its schema object comes from the process-wide schema cache,
+        // shared by every tablet whose schema has the same content, so the keys type goes into the
+        // TTabletSchema: writing UNIQUE_KEYS into the tablet's schema afterwards turned the
+        // DUP_KEYS tablets that QueryCacheIncrementalTest later built from an identical schema
+        // into unique-key tablets.
+        TTabletSchema schema;
+        schema.__set_keys_type(TKeysType::UNIQUE_KEYS);
+        _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, schema, 6, {{7, 8}},
+                                          UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
+                                          TCompressionType::LZ4F, 0, true));
+        _tablet =
+                std::make_shared<CloudTablet>(_engine, std::make_shared<TabletMeta>(*_tablet_meta));
     }
 };
 
 TEST_P(CloudTabletDeleteBitmapPrefillTest, WaitForSchemaChangeDeleteBitmap) {
-    const auto old_prefill_output = config::enable_prefill_output_dbm_agg_cache_after_compaction;
-    const auto old_prefill_all = config::enable_prefill_all_dbm_agg_cache_after_compaction;
-    Defer restore_config {[&] {
-        config::enable_prefill_output_dbm_agg_cache_after_compaction = old_prefill_output;
-        config::enable_prefill_all_dbm_agg_cache_after_compaction = old_prefill_all;
-    }};
     const auto [prefill_output, prefill_all] = GetParam();
-    config::enable_prefill_output_dbm_agg_cache_after_compaction = prefill_output;
-    config::enable_prefill_all_dbm_agg_cache_after_compaction = prefill_all;
+    test::set_config(config::enable_prefill_output_dbm_agg_cache_after_compaction, prefill_output);
+    test::set_config(config::enable_prefill_all_dbm_agg_cache_after_compaction, prefill_all);
 
-    _tablet->tablet_meta()->set_enable_unique_key_merge_on_write(true);
-    _tablet->tablet_meta()->mutable_tablet_schema()->_keys_type = UNIQUE_KEYS;
     auto output_rowset = create_rowset(Version(2, 3), 2);
     auto other_rowset = create_rowset(Version(4, 4), 2);
     ASSERT_NE(output_rowset, nullptr);
@@ -1130,8 +1130,6 @@ public:
     CloudTabletSyncMetaTest() : _engine(CloudStorageEngine(EngineOptions {})) {}
 
     void SetUp() override {
-        config::enable_file_cache = true;
-
         // Use incrementing tablet_id to create unique schema cache keys for each test
         // This avoids cache pollution between tests
         int64_t unique_tablet_id = 15673 + _test_counter++;
@@ -1160,8 +1158,6 @@ public:
 
         _current_tablet_id = unique_tablet_id;
     }
-
-    void TearDown() override { config::enable_file_cache = false; }
 
 protected:
     // Helper to create a unique TabletMeta for mock responses
@@ -1195,6 +1191,10 @@ protected:
     int64_t _current_tablet_id;
     static inline int _test_counter = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(CloudTabletSyncMetaTest) {
+    config::enable_file_cache = true;
+}
 
 // Test sync_meta syncs disable_auto_compaction from false to true
 TEST_F(CloudTabletSyncMetaTest, TestSyncMetaDisableAutoCompactionFalseToTrue) {
@@ -1335,7 +1335,7 @@ TEST_F(CloudTabletSyncMetaTest, TestSyncMetaDisableAutoCompactionUnchanged) {
 // sync_meta should keep refreshing tablet meta even when file cache is disabled.
 TEST_F(CloudTabletSyncMetaTest, TestSyncMetaWhenFileCacheDisabled) {
     // Disable file cache
-    config::enable_file_cache = false;
+    test::set_config(config::enable_file_cache, false);
 
     // Set initial state: disable_auto_compaction = false
     EXPECT_FALSE(_tablet->tablet_meta()->disable_auto_compaction());
@@ -2224,7 +2224,7 @@ TEST_F(CloudTabletDeleteRowsetsForSchemaChangeTest, TestNoStalePathConflictWithC
     // Step 3: delete_expired_stale_rowsets — this is where CI crashed
     // With old code: stale path from SC and compaction both reference [2-6] key,
     // causing DCHECK(false). With fix: only compaction stale path exists, no conflict.
-    config::tablet_rowset_stale_sweep_time_sec = 0; // expire immediately
+    test::set_config(config::tablet_rowset_stale_sweep_time_sec, 0); // expire immediately
     ASSERT_NO_FATAL_FAILURE(_tablet->delete_expired_stale_rowsets());
 
     // Verify final state: [0-1] and [2-6] active, no stale left

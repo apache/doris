@@ -62,6 +62,7 @@
 #include "storage/index/inverted/snii/snii_index_writer.h"
 #include "storage/index/inverted/snii/writer/logical_index_writer.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
@@ -70,15 +71,20 @@ uint32_t snii_effective_stop_gram_df_threshold(const snii::writer::SniiIndexInpu
 } // namespace doris::segment_v2
 
 namespace {
+
+using doris::Status;
+
 // The write path holds a segment's first rows back to solve its density from them (see
 // gram_density.h). These tests inspect the term buffer directly, without a flush, so they pin
 // the density instead: what they are about is how a row is cut at a given rate.
 class ScopedConfiguredDensity {
 public:
     ScopedConfiguredDensity() : _saved(doris::config::enable_gram_index_adaptive_density) {
-        doris::config::enable_gram_index_adaptive_density = false;
+        doris::test::set_config(doris::config::enable_gram_index_adaptive_density, false);
     }
-    ~ScopedConfiguredDensity() { doris::config::enable_gram_index_adaptive_density = _saved; }
+    ~ScopedConfiguredDensity() {
+        doris::test::set_config(doris::config::enable_gram_index_adaptive_density, _saved);
+    }
 
 private:
     bool _saved;
@@ -644,6 +650,57 @@ TEST(SniiWriterNullDocids, FailedHandoffReleasesNullAllocationBeforeReporter) {
     EXPECT_EQ(writer.null_docids_for_test().capacity(), 0);
 }
 
+TEST(SniiWriterTextDocument, KeepsDocIdsAcrossSpill) {
+    doris::TabletIndexPB pb;
+    pb.set_index_type(doris::IndexType::INVERTED);
+    doris::TabletIndex meta;
+    meta.init_from_pb(pb);
+    doris::segment_v2::SniiIndexColumnWriter writer(nullptr, &meta,
+                                                    doris::FieldType::OLAP_FIELD_TYPE_VARCHAR);
+    ASSERT_OK(writer.init());
+    auto* buffer = writer.term_buffer_for_test();
+    buffer->set_forced_spill_min_arena_bytes(0);
+
+    ASSERT_OK(writer.add_text_document([](const auto&) { return Status::OK(); }));
+    ASSERT_OK(writer.add_nulls(1));
+    ASSERT_OK(writer.add_text_document([&](const auto& consume) {
+        RETURN_IF_ERROR(consume("shared"));
+        buffer->request_global_spill_for_test();
+        RETURN_IF_ERROR(consume("after"));
+        return consume("shared");
+    }));
+    EXPECT_GT(buffer->run_count_for_test(), 0U);
+    ASSERT_OK(writer.add_text_document([](const auto& consume) { return consume("shared"); }));
+
+    EXPECT_EQ(writer.null_docids_for_test(), (std::vector<uint32_t> {1}));
+    const auto terms = buffer->finalize_sorted();
+    ASSERT_OK(buffer->status());
+    ASSERT_EQ(terms.size(), 2U);
+    EXPECT_EQ(terms[0].term, "after");
+    EXPECT_EQ(terms[0].docids, (std::vector<uint32_t> {2}));
+    EXPECT_EQ(terms[1].term, "shared");
+    EXPECT_EQ(terms[1].docids, (std::vector<uint32_t> {2, 3}));
+}
+
+TEST(SniiWriterTextDocument, FailedTraversalDiscardsPartialDocument) {
+    doris::TabletIndexPB pb;
+    pb.set_index_type(doris::IndexType::INVERTED);
+    doris::TabletIndex meta;
+    meta.init_from_pb(pb);
+    doris::segment_v2::SniiIndexColumnWriter writer(nullptr, &meta,
+                                                    doris::FieldType::OLAP_FIELD_TYPE_VARCHAR);
+    ASSERT_OK(writer.init());
+    const auto status = writer.add_text_document([](const auto& consume) {
+        RETURN_IF_ERROR(consume("partial"));
+        return Status::InvalidArgument("invalid leaf");
+    });
+    ASSERT_EQ(status.code(), doris::ErrorCode::INVALID_ARGUMENT);
+    EXPECT_EQ(writer.term_buffer_for_test(), nullptr);
+    EXPECT_EQ(writer.memory_reporter_for_test(), nullptr);
+    EXPECT_EQ(writer.add_nulls(1).code(), status.code());
+    EXPECT_EQ(writer.finish().code(), status.code());
+}
+
 TEST(SniiWriterFailureLatch, AnalyzerFailureDiscardsStateAndBlocksFinish) {
     doris::TabletIndex index_meta;
     init_failure_index_meta(&index_meta, 91);
@@ -758,22 +815,20 @@ TEST(SniiWriterAnalysis, StreamGoesWithFinishAndCloseOnError) {
 // it as INVERTED_INDEX_ANALYZER_ERROR.
 TEST(SniiWriterAnalysis, MissingChineseDictionaryFailsInit) {
     const std::string saved = doris::config::inverted_index_dict_path;
-    doris::config::inverted_index_dict_path = "./ut_dir/no_such_dictionary";
+    doris::test::set_config(doris::config::inverted_index_dict_path, "./ut_dir/no_such_dictionary");
     doris::TabletIndex index_meta;
     init_gram_index_meta(&index_meta, 9024, {{"parser", "chinese"}});
     doris::segment_v2::SniiIndexColumnWriter writer(nullptr, &index_meta,
                                                     doris::FieldType::OLAP_FIELD_TYPE_VARCHAR);
     const doris::Status status = writer.init();
-    doris::config::inverted_index_dict_path = saved;
+    doris::test::set_config(doris::config::inverted_index_dict_path, saved);
     EXPECT_EQ(status.code(), doris::ErrorCode::INVERTED_INDEX_ANALYZER_ERROR) << status;
 }
 
 // The writer follows the norms policy it shares with the CLucene writer and SNII compaction: the
-// "norms" property, and on a variant path inverted_index_skip_norms_for_variant, which wins over
-// the property.
+// explicit "norms" property takes precedence over the default for variant paths supplied by
+// inverted_index_skip_norms_for_variant.
 TEST(SniiWriterNorms, WritesNormsFollowSharedNormsPolicy) {
-    const bool original_skip_norms_for_variant =
-            doris::config::inverted_index_skip_norms_for_variant;
     auto writes_norms = [](const std::map<std::string, std::string>& extra_properties,
                            const std::string& index_suffix) {
         doris::TabletIndexPB index_pb;
@@ -796,20 +851,22 @@ TEST(SniiWriterNorms, WritesNormsFollowSharedNormsPolicy) {
         return writer.writes_norms_for_test();
     };
 
-    doris::config::inverted_index_skip_norms_for_variant = false;
+    doris::test::set_config(doris::config::inverted_index_skip_norms_for_variant, false);
     EXPECT_TRUE(writes_norms({}, ""));
     EXPECT_FALSE(writes_norms({{"norms", "false"}}, ""));
     EXPECT_TRUE(writes_norms({}, "v.s_host"));
     EXPECT_FALSE(writes_norms({{"norms", "false"}}, "v.s_host"));
     EXPECT_TRUE(writes_norms({{"field_pattern", "s_*"}}, ""));
 
-    doris::config::inverted_index_skip_norms_for_variant = true;
+    doris::test::set_config(doris::config::inverted_index_skip_norms_for_variant, true);
     EXPECT_TRUE(writes_norms({}, ""));
     EXPECT_FALSE(writes_norms({}, "v.s_host"));
-    EXPECT_FALSE(writes_norms({{"norms", "true"}}, "v.s_host"));
+    EXPECT_TRUE(writes_norms({{"norms", "true"}}, "v.s_host"));
+    EXPECT_FALSE(writes_norms({{"norms", "false"}}, "v.s_host"));
+    EXPECT_FALSE(writes_norms({{"norms", "false"}}, ""));
     EXPECT_FALSE(writes_norms({{"field_pattern", "s_*"}}, ""));
-
-    doris::config::inverted_index_skip_norms_for_variant = original_skip_norms_for_variant;
+    EXPECT_TRUE(writes_norms({{"field_pattern", "s_*"}, {"norms", "true"}}, ""));
+    EXPECT_FALSE(writes_norms({{"field_pattern", "s_*"}, {"norms", "false"}}, ""));
 }
 
 TEST(SniiWriterTest, SplitNormalizerRetainsPhrasePositions) {

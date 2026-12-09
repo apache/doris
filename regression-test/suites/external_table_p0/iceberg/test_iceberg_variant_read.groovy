@@ -477,13 +477,18 @@ public class AppendVariantEqualityDelete {
                 's3a://warehouse/wh/${dbName}/variant_page_pruning/metadata/${shreddedMetadataName}')
     """
     String shreddedOnlySnapshot = latestSnapshotId("variant_page_pruning")
+    // Disable shredding for the append so the scan covers both physical layouts.
     spark_iceberg_multi """
         ALTER TABLE demo.${dbName}.variant_page_pruning SET TBLPROPERTIES (
             'read.parquet.vectorization.enabled'='false',
-            'write.delete.mode'='merge-on-read'
+            'write.delete.mode'='merge-on-read',
+            'write.parquet.shred-variants'='false'
         );
         INSERT INTO demo.${dbName}.variant_page_pruning VALUES
             (5000, parse_json('{"n":5000,"padding":"mixed-unshredded"}'));
+        ALTER TABLE demo.${dbName}.variant_page_pruning SET TBLPROPERTIES (
+            'write.parquet.shred-variants'='true'
+        );
     """
     String mixedBeforeDeleteSnapshot = latestSnapshotId("variant_page_pruning")
     // One deletion vector targets the shredded fixture and another targets the appended

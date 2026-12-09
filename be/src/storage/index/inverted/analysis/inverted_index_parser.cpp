@@ -125,18 +125,19 @@ std::string get_parser_phrase_support_string_from_properties(
 }
 
 bool should_write_index_norms(const TabletIndex& index_meta) {
-    // A variant path index (a field_pattern index, or the copy inherited by one extracted
-    // subcolumn, which carries the path as its index suffix) is one of possibly thousands in a
-    // segment, so its norms can dwarf the data. The config drops them whatever the property says,
-    // so that a cluster can reclaim that space without rewriting its index definitions.
+    // An explicit index policy takes precedence: a cluster can skip norms by default while
+    // retaining BM25 on variant paths that set "norms" = "true".
+    const auto& properties = index_meta.properties();
+    if (auto it = properties.find(INVERTED_INDEX_NORMS_KEY); it != properties.end()) {
+        return it->second == INVERTED_INDEX_PARSER_TRUE;
+    }
+    // A field_pattern index, or a subcolumn copy carrying its path as the index suffix, is one
+    // of possibly thousands in a segment. Without an explicit policy, let the config save the
+    // rows * paths bytes that norms would otherwise occupy.
     const bool variant_path_index =
             !index_meta.get_index_suffix().empty() || !index_meta.field_pattern().empty();
     if (variant_path_index && config::inverted_index_skip_norms_for_variant) {
         return false;
-    }
-    const auto& properties = index_meta.properties();
-    if (auto it = properties.find(INVERTED_INDEX_NORMS_KEY); it != properties.end()) {
-        return it->second == INVERTED_INDEX_PARSER_TRUE;
     }
     return true;
 }

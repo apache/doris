@@ -78,7 +78,6 @@ suite("test_backup_restore_inverted_idx", "backup_restore") {
     }
 
     try {
-        sql """ ADMIN SET FRONTEND CONFIG ("restore_reset_index_id" = "false") """
         sql """
             BACKUP SNAPSHOT ${dbName}.${snapshotName}
             TO `${repoName}`
@@ -164,7 +163,6 @@ suite("test_backup_restore_inverted_idx", "backup_restore") {
 
     } finally {
         sql """ set enable_match_without_inverted_index = true """
-        sql """ ADMIN SET FRONTEND CONFIG ("restore_reset_index_id" = "true") """
     }
 
     sql "DROP TABLE ${dbName}.${tableName} FORCE"

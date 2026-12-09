@@ -28,6 +28,7 @@
 
 #include "storage/index/inverted/analysis/common/rune.h"
 #include "storage/index/inverted/analysis/text_stream_contract.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2::inverted_index {
 
@@ -39,17 +40,13 @@ struct ExpectedToken {
 class ICUTokenizerFactoryTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        original_dict_path_ = config::inverted_index_dict_path;
-
         constexpr static uint32_t MAX_PATH_LEN = 1024;
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
         std::string current_dir = std::string(buffer);
 
-        config::inverted_index_dict_path = current_dir + "/be/dict";
+        test::set_config(config::inverted_index_dict_path, current_dir + "/be/dict");
     }
-
-    void TearDown() override { config::inverted_index_dict_path = original_dict_path_; }
 
     void assert_tokenizer_output(const std::string& text,
                                  const std::vector<ExpectedToken>& expected) {
@@ -68,7 +65,6 @@ protected:
     }
 
 private:
-    std::string original_dict_path_;
 };
 
 TEST_F(ICUTokenizerFactoryTest, BasicEnglishTokenization) {

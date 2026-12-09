@@ -63,9 +63,11 @@ std::string StreamLoadContext::to_json() const {
         writer.String(id.to_string().c_str());
     }
 
+    // Use one snapshot so the response code and message describe the same failure.
+    const auto load_status = status.status();
     // status
     writer.Key("Status");
-    switch (status.code()) {
+    switch (load_status.code()) {
     case OK:
         writer.String("Success");
         break;
@@ -83,10 +85,10 @@ std::string StreamLoadContext::to_json() const {
     }
     // msg
     writer.Key("Message");
-    if (status.ok()) {
+    if (load_status.ok()) {
         writer.String("OK");
     } else {
-        writer.String(status.to_string_no_stack().c_str());
+        writer.String(load_status.to_string_no_stack().c_str());
     }
     // number_load_rows
     writer.Key("NumberTotalRows");
@@ -322,10 +324,12 @@ std::string StreamLoadContext::to_json_for_mini_load() const {
     rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(s);
     writer.StartObject();
 
+    // Use one snapshot so the response code and message describe the same failure.
+    const auto load_status = status.status();
     // status
     bool show_ok = true;
     writer.Key("status");
-    switch (status.code()) {
+    switch (load_status.code()) {
     case OK:
         writer.String("Success");
         break;
@@ -340,10 +344,10 @@ std::string StreamLoadContext::to_json_for_mini_load() const {
     }
     // msg
     writer.Key("msg");
-    if (status.ok() || show_ok) {
+    if (load_status.ok() || show_ok) {
         writer.String("OK");
     } else {
-        writer.String(status.to_string_no_stack().c_str());
+        writer.String(load_status.to_string_no_stack().c_str());
     }
     writer.EndObject();
     return s.GetString();

@@ -20,6 +20,8 @@
 #include <butil/iobuf.h>
 #include <butil/strings/string_piece.h>
 
+#include "testutil/test_config.h"
+
 // brpc's header uses the butil types above without including their definitions.
 #include <brpc/builtin/prometheus_metrics_service.h>
 
@@ -39,7 +41,7 @@ TEST(DebugUtilTest, BeVersionMetricIsExportedWithBuildLabels) {
     EXPECT_LT(encode_version_metric_value(4, 99, 0, 0), encode_version_metric_value(5, 0, 0, 0));
     EXPECT_FALSE(is_valid_version_metric_component(100));
 
-    config::bvar_max_dump_multi_dimension_metric_num = "5000";
+    test::set_config(config::bvar_max_dump_multi_dimension_metric_num, "5000");
     init_be_version_metrics();
 
     butil::IOBuf output;

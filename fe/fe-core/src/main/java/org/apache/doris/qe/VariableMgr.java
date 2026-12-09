@@ -31,6 +31,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.PatternMatcher;
 import org.apache.doris.common.VariableAnnotation;
+import org.apache.doris.common.util.NumericRange;
 import org.apache.doris.foundation.util.SerializationUtils;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.persist.GlobalVarPersistInfo;
@@ -45,6 +46,7 @@ import com.google.common.collect.ImmutableSortedMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.apache.commons.lang3.StringUtils;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.commons.text.similarity.JaroWinklerDistance;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -61,6 +63,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.StringJoiner;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
@@ -224,30 +227,40 @@ public class VariableMgr {
             throws DdlException {
 
         Field field = sessionVariableField.getField();
-        field.setAccessible(true);
         VarAttrDef.VarAttr attr = field.getAnnotation(VarAttrDef.VarAttr.class);
 
         if (VariableVarConverters.hasConverter(attr.name())) {
             value = VariableVarConverters.encode(attr.name(), value).toString();
         }
-        if (!attr.checker().equals("")) {
+        return setValueInternal(obj, sessionVariableField, value);
+    }
+
+    // The caller has already converted string aliases to their encoded values.
+    private static boolean setValueInternal(Object obj, SessionVariableField sessionVariableField, String value)
+            throws DdlException {
+        Field field = sessionVariableField.getField();
+        field.setAccessible(true);
+        VarAttrDef.VarAttr attr = field.getAnnotation(VarAttrDef.VarAttr.class);
+
+        if (!attr.checker().isEmpty() && !attr.checkerOnSetOnly()) {
             Preconditions.checkArgument(obj instanceof SessionVariable);
             try {
                 SessionVariable.class.getDeclaredMethod(attr.checker(), String.class).invoke(obj, value);
             } catch (InvocationTargetException e) {
                 // Exception thrown from reflect method will always be InvocationTargetException
-                ErrorReport.reportDdlException(((InvocationTargetException) e).getTargetException().getMessage());
+                ErrorReport.reportDdlException("%s", e.getTargetException().getMessage());
             } catch (Exception e) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_INVALID_VALUE, value, attr.name(), e.getMessage());
             }
         }
+        value = VarAttrDef.normalizeString(attr.stringCase(), value);
         // If the session variable has specified the setter, then not use reflect
         if (!attr.setter().equals("")) {
             Preconditions.checkArgument(obj instanceof SessionVariable);
             try {
                 SessionVariable.class.getDeclaredMethod(attr.setter(), String.class).invoke(obj, value);
             } catch (InvocationTargetException e) {
-                ErrorReport.reportDdlException(((InvocationTargetException) e).getTargetException().getMessage());
+                ErrorReport.reportDdlException("%s", e.getTargetException().getMessage());
             } catch (Exception e) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_INVALID_VALUE, value, attr.name(), e.getMessage());
             }
@@ -270,45 +283,96 @@ public class VariableMgr {
 
     public static void setValue(Object obj, String value, Field field, String name)
             throws IllegalAccessException, DdlException {
+        field.set(obj, parseValue(value, field, name));
+    }
+
+    // Parse without publishing the value. Historical callers retain their existing normalization.
+    private static Object parseValue(String value, Field field, String name)
+            throws IllegalAccessException, DdlException {
         switch (field.getType().getSimpleName()) {
             case "boolean":
-                if (value.equalsIgnoreCase("ON")
-                        || value.equalsIgnoreCase("TRUE")
-                        || value.equalsIgnoreCase("1")) {
-                    field.setBoolean(obj, true);
-                } else if (value.equalsIgnoreCase("OFF")
-                        || value.equalsIgnoreCase("FALSE")
-                        || value.equalsIgnoreCase("0")) {
-                    field.setBoolean(obj, false);
-                } else {
-                    throw new IllegalAccessException();
+                if (value.equalsIgnoreCase("ON") || value.equalsIgnoreCase("TRUE") || value.equals("1")) {
+                    return true;
+                } else if (value.equalsIgnoreCase("OFF") || value.equalsIgnoreCase("FALSE") || value.equals("0")) {
+                    return false;
                 }
-                break;
+                throw new IllegalAccessException();
             case "byte":
-                field.setByte(obj, Byte.parseByte(value));
-                break;
+                return Byte.parseByte(value);
             case "short":
-                field.setShort(obj, Short.parseShort(value));
-                break;
+                return Short.parseShort(value);
             case "int":
-                field.setInt(obj, SessionVariable.normalizeIntValue(name, value));
-                break;
+                return SessionVariable.normalizeIntValue(name, value);
             case "long":
-                field.setLong(obj, SessionVariable.normalizeLongValue(name, Long.parseLong(value)));
-                break;
+                return SessionVariable.normalizeLongValue(name, Long.parseLong(value));
             case "float":
-                field.setFloat(obj, Float.parseFloat(value));
-                break;
+                return Float.parseFloat(value);
             case "double":
-                field.setDouble(obj, Double.parseDouble(value));
-                break;
+                return Double.parseDouble(value);
             case "String":
-                field.set(obj, value);
-                break;
+                VarAttrDef.VarAttr attr = field.getAnnotation(VarAttrDef.VarAttr.class);
+                return attr == null ? value : VarAttrDef.normalizeString(attr.stringCase(), value);
             default:
-                // Unsupported type variable.
-                ErrorReport.reportDdlException(ErrorCode.ERR_WRONG_TYPE_FOR_VAR, name);
+                throw new DdlException(ErrorCode.ERR_WRONG_TYPE_FOR_VAR.formatErrorMsg(name),
+                        ErrorCode.ERR_WRONG_TYPE_FOR_VAR);
         }
+    }
+
+    /** Parse encoded input and check its declared bounds without changing a session or global value. */
+    public static Object parseAndCheckValue(Field field, String value) throws DdlException {
+        VarAttrDef.VarAttr attr = field.getAnnotation(VarAttrDef.VarAttr.class);
+        try {
+            Object parsed = parseValue(value, field, attr.name());
+            if (!attr.minValue().isEmpty() || !attr.maxValue().isEmpty()) {
+                // BigDecimal accepts 1e309, but DOUBLE would store infinity even with only a lower bound.
+                if ((parsed instanceof Double && !Double.isFinite((Double) parsed))
+                        || (parsed instanceof Float && !Float.isFinite((Float) parsed))) {
+                    throw new IllegalArgumentException(attr.name() + " must be a finite number, but was " + value);
+                }
+                // Check the original encoded input, before any spill-size clamping takes effect.
+                NumericRange.check(attr.name(), value, attr.minValue(), attr.maxValue());
+            }
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw new DdlException(ErrorCode.ERR_WRONG_TYPE_FOR_VAR.formatErrorMsg(attr.name()),
+                    ErrorCode.ERR_WRONG_TYPE_FOR_VAR);
+        } catch (IllegalAccessException e) {
+            throw new DdlException(ErrorCode.ERR_WRONG_VALUE_FOR_VAR.formatErrorMsg(attr.name(), value),
+                    ErrorCode.ERR_WRONG_VALUE_FOR_VAR);
+        } catch (IllegalArgumentException e) {
+            throw new DdlException(e.getMessage(), ErrorCode.ERR_WRONG_VALUE_FOR_VAR);
+        }
+    }
+
+    private static String checkStatementValue(SessionVariable sessionVariable, Field field, String value,
+            boolean validatedByMaster) throws DdlException {
+        VarAttrDef.VarAttr attr = field.getAnnotation(VarAttrDef.VarAttr.class);
+        if (VariableVarConverters.hasConverter(attr.name())) {
+            value = VariableVarConverters.encode(attr.name(), value).toString();
+        }
+        // The successful master result is authoritative; the follower's load timeout bounds can differ.
+        if (validatedByMaster) {
+            return value;
+        }
+        if (!attr.minValue().isEmpty() || !attr.maxValue().isEmpty() || attr.checkerOnSetOnly()) {
+            try {
+                parseAndCheckValue(field, value);
+            } catch (DdlException e) {
+                ErrorReport.reportDdlException("%s", e.getMysqlErrorCode(), e.getMessage());
+            }
+        }
+        if (attr.checkerOnSetOnly()) {
+            try {
+                field.getDeclaringClass().getDeclaredMethod(attr.checker(), String.class)
+                        .invoke(sessionVariable, value);
+            } catch (InvocationTargetException e) {
+                ErrorReport.reportDdlException("%s", ErrorCode.ERR_WRONG_VALUE_FOR_VAR,
+                        e.getTargetException().getMessage());
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException("Invalid checker for variable " + attr.name(), e);
+            }
+        }
+        return value;
     }
 
     // revert the operator[set_var] on select/*+ SET_VAR()*/  sql;
@@ -376,7 +440,44 @@ public class VariableMgr {
                     findSimilarSessionVarNames(setVar.getVariable()));
         }
         checkUpdate(setVar, varCtx.getFlag());
+        checkAuditVariableValue(varCtx, getValueToSet(setVar, varCtx));
         setVarInternal(sessionVariable, setVar, varCtx);
+    }
+
+    // Rejects a value that would break query auditing (QueryAuditPolicy). The check sits on the entries users set
+    // variables through, not in setValue: replaying the edit log and loading the image also go through setValue,
+    // which would skip a rejected value on one FE only.
+    private static void checkAuditVariableValue(VarContext ctx, String value) throws DdlException {
+        Optional<String> error = QueryAuditPolicy.checkVariableValue(getName(ctx), value);
+        if (error.isPresent()) {
+            throw new AuditPolicyException(error.get());
+        }
+    }
+
+    /** A SET rejected by query audit policy, including one evaluated while building a statement. */
+    static class AuditPolicyException extends DdlException {
+        AuditPolicyException(String message) {
+            super(message);
+        }
+    }
+
+    public static boolean isAuditPolicyRejection(Throwable error) {
+        return ExceptionUtils.indexOfType(error, AuditPolicyException.class) >= 0;
+    }
+
+    public static void restoreTemporaryAuditHintValues(SessionVariable session) {
+        try {
+            revertSessionValue(session);
+        } catch (DdlException e) {
+            LOG.warn("Failed to restore session values after audit policy rejected parsing", e);
+        } finally {
+            session.setIsSingleSetVar(false);
+            session.clearSessionOriginValue();
+        }
+    }
+
+    private static String getName(VarContext ctx) {
+        return ctx.getField().getAnnotation(VarAttrDef.VarAttr.class).name();
     }
 
     /**
@@ -409,6 +510,11 @@ public class VariableMgr {
 
     public static void setVarForNonMasterFE(SessionVariable sessionVariable, SetVar setVar)
             throws DdlException {
+        setVarForNonMasterFE(sessionVariable, setVar, false);
+    }
+
+    public static void setVarForNonMasterFE(SessionVariable sessionVariable, SetVar setVar,
+            boolean validatedByMaster) throws DdlException {
         VarContext varCtx = getVarContext(setVar.getVariable());
         if (varCtx == null) {
             if (isRemovedSessionVar(setVar.getVariable())) {
@@ -423,7 +529,37 @@ public class VariableMgr {
             }
             ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_SYSTEM_VARIABLE, setVar.getVariable());
         }
-        setVarInternal(sessionVariable, setVar, varCtx);
+        // The master validated these settings. Keep the callback's legacy assignment order.
+        if (!validatedByMaster) {
+            checkAuditVariableValue(varCtx, getValueToSet(setVar, varCtx));
+            // Static globals have no session copy. Do not apply an unvalidated value locally.
+            if (varCtx.getObj() == null) {
+                return;
+            }
+        }
+        setVarInternal(sessionVariable, setVar, varCtx, validatedByMaster);
+    }
+
+    /** Apply the master's already-replayed audit GLOBAL assignment to the issuing session if it has a field. */
+    public static boolean applyReplayedAuditGlobal(SessionVariable session, String name) throws DdlException {
+        VarContext context = getVarContext(name);
+        if (context == null) {
+            return false;
+        }
+        String canonicalName = getName(context);
+        if (!QueryAuditPolicy.isAlwaysOn() || !QueryAuditPolicy.protectedVariableNames().contains(canonicalName)) {
+            return false;
+        }
+        if ((context.getFlag() & VarAttrDef.GLOBAL) == 0) {
+            rlock.lock();
+            try {
+                Field field = context.getField();
+                setValue(session, new SessionVariableField(field), getValue(context.getObj(), field));
+            } finally {
+                rlock.unlock();
+            }
+        }
+        return true;
     }
 
     @Nullable
@@ -468,20 +604,32 @@ public class VariableMgr {
         return ctx.isShown();
     }
 
-    private static void setVarInternal(SessionVariable sessionVariable, SetVar setVar, VarContext ctx)
-            throws DdlException {
-        // To modify to default value.
-        VarAttrDef.VarAttr attr = ctx.getField().getAnnotation(VarAttrDef.VarAttr.class);
-        String value;
+    // The value a SetVar assigns: its literal, or the variable's default for `set variable = DEFAULT`.
+    private static String getValueToSet(SetVar setVar, VarContext ctx) throws DdlException {
         // If value is null, this is `set variable = DEFAULT`
         if (setVar.getResult() != null) {
-            value = setVar.getResult().getStringValue();
-        } else {
-            value = ctx.getDefaultValue();
-            if (value == null) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_NO_DEFAULT, attr.name());
-            }
+            return setVar.getResult().getStringValue();
         }
+        String value = ctx.getDefaultValue();
+        if (value == null) {
+            ErrorReport.reportDdlException(ErrorCode.ERR_NO_DEFAULT,
+                    ctx.getField().getAnnotation(VarAttrDef.VarAttr.class).name());
+        }
+        return value;
+    }
+
+    private static void setVarInternal(SessionVariable sessionVariable, SetVar setVar, VarContext ctx)
+            throws DdlException {
+        setVarInternal(sessionVariable, setVar, ctx, false);
+    }
+
+    private static void setVarInternal(SessionVariable sessionVariable, SetVar setVar, VarContext ctx,
+            boolean validatedByMaster) throws DdlException {
+        VarAttrDef.VarAttr attr = ctx.getField().getAnnotation(VarAttrDef.VarAttr.class);
+        String value = getValueToSet(setVar, ctx);
+
+        // Convert and parse before checking bounds, but reject before changing values or writing the edit log.
+        value = checkStatementValue(sessionVariable, ctx.getField(), value, validatedByMaster);
 
         if (setVar.getType() == SetType.GLOBAL) {
             setGlobalVarAndWriteEditLog(ctx, attr.name(), value);
@@ -498,7 +646,7 @@ public class VariableMgr {
                 LOG.warn("failed to collect origin session value ", e);
             }
         }
-        setValue(sessionVariable, sessionVariableField, value);
+        setValueInternal(sessionVariable, sessionVariableField, value);
     }
 
     private static void setGlobalVarAndWriteEditLog(VarContext ctx, String name, String value) throws DdlException {
@@ -506,7 +654,7 @@ public class VariableMgr {
         wlock.lock();
         try {
 
-            setValue(ctx.getObj(), new SessionVariableField(ctx.getField()), value);
+            setValueInternal(ctx.getObj(), new SessionVariableField(ctx.getField()), value);
             // write edit log
             GlobalVarPersistInfo info = new GlobalVarPersistInfo(defaultSessionVariable, Lists.newArrayList(name));
             Env.getCurrentEnv().getEditLog().logGlobalVariableV2(info);
@@ -534,6 +682,34 @@ public class VariableMgr {
             wlock.unlock();
         }
         LOG.info("upgrade FE from {}, set {} to new default value: {}", versionMsg, sessionVar, value);
+    }
+
+    /**
+     * Rewrites the global values that query_audit_always_on does not allow, such as an enable_audit_plugin=false
+     * from the image, to the values they take effect with, so that SHOW VARIABLES shows what the FE enforces. The
+     * master runs it when it takes over and writes each rewrite to the edit log as SET GLOBAL does, so the followers
+     * show the same values.
+     */
+    public static void applyQueryAuditPolicyToGlobalValues() throws DdlException {
+        if (!QueryAuditPolicy.isAlwaysOn()) {
+            return;
+        }
+        wlock.lock();
+        try {
+            for (String name : QueryAuditPolicy.protectedVariableNames()) {
+                VarContext ctx = ctxByVarName.get(name);
+                String value = getValue(ctx.getObj(), ctx.getField());
+                String effectiveValue = QueryAuditPolicy.effectiveVariableValue(name, value);
+                if (effectiveValue.equals(value)) {
+                    continue;
+                }
+                setGlobalVarAndWriteEditLog(ctx, name, effectiveValue);
+                LOG.info("{} is enabled, set global variable {} from {} to {}",
+                        QueryAuditPolicy.QUERY_AUDIT_ALWAYS_ON, name, value, effectiveValue);
+            }
+        } finally {
+            wlock.unlock();
+        }
     }
 
     public static void setLowerCaseTableNames(int mode) throws DdlException {
@@ -851,6 +1027,13 @@ public class VariableMgr {
                 LOG.debug("no need to set var for non master fe: {}", setVar.getVariable(), e);
                 continue;
             }
+            // A default that query_audit_always_on does not allow, such as enable_prepared_stmt_audit_log=false,
+            // leaves its variable as it is instead of failing the whole UNSET ALL.
+            Optional<String> auditError = QueryAuditPolicy.checkVariableValue(getName(varCtx), defaultValue);
+            if (auditError.isPresent()) {
+                LOG.debug("skip resetting variable {}: {}", setVar.getVariable(), auditError.get());
+                continue;
+            }
             setVarInternal(sessionVariable, setVar, varCtx);
         }
     }
@@ -1164,6 +1347,15 @@ public class VariableMgr {
             VariableMgr.refreshDefaultSessionVariables(updateInfo,
                     SessionVariable.ENABLE_NEREIDS_DISTRIBUTE_PLANNER,
                     String.valueOf(true));
+        }
+        if (currentVariableVersion < GlobalVariable.VARIABLE_VERSION_401) {
+            // Persisted session defaults retain the old absolute probe count and zero ratio on upgrade.
+            VariableMgr.refreshDefaultSessionVariables(updateInfo,
+                    SessionVariable.IVF_NPROBE, String.valueOf(-1));
+            if (defaultSessionVariable.ivfNprobeRatio == 0.0) {
+                VariableMgr.refreshDefaultSessionVariables(updateInfo,
+                        SessionVariable.IVF_NPROBE_RATIO, String.valueOf(0.05));
+            }
         }
         if (currentVariableVersion < GlobalVariable.CURRENT_VARIABLE_VERSION) {
             VariableMgr.refreshDefaultSessionVariables(updateInfo,

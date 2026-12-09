@@ -36,6 +36,7 @@
 #include "exec/sink/vtablet_finder.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -311,7 +312,7 @@ TEST(VRowDistributionTest, AutoPartitionMissingValuesBatchingDedupAndCreateParti
     h->row_distribution._deal_batched = true;
     EXPECT_TRUE(h->row_distribution.need_deal_batching());
 
-    doris::config::enable_debug_points = true;
+    doris::test::set_config(doris::config::enable_debug_points, true);
     doris::DebugPoints::instance()->clear();
 
     bool injected = false;
@@ -365,7 +366,6 @@ TEST(VRowDistributionTest, AutoPartitionMissingValuesBatchingDedupAndCreateParti
     EXPECT_FALSE(h->row_distribution.need_deal_batching());
 
     doris::DebugPoints::instance()->clear();
-    doris::config::enable_debug_points = false;
 }
 
 TEST(VRowDistributionTest, ReplaceOverwritingPartitionInjectedRequestDedupAndReplace) {
@@ -414,7 +414,7 @@ TEST(VRowDistributionTest, ReplaceOverwritingPartitionInjectedRequestDedupAndRep
             &_delegated_create_partition_callback, &create_callback);
     harness = h.get();
 
-    doris::config::enable_debug_points = true;
+    doris::test::set_config(doris::config::enable_debug_points, true);
     doris::DebugPoints::instance()->clear();
 
     int injected_times = 0;
@@ -500,7 +500,6 @@ TEST(VRowDistributionTest, ReplaceOverwritingPartitionInjectedRequestDedupAndRep
     }
 
     doris::DebugPoints::instance()->clear();
-    doris::config::enable_debug_points = false;
 }
 
 } // namespace

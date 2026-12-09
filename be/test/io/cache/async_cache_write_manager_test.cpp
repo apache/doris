@@ -41,6 +41,7 @@
 #include "io/cache/async_cache_write_manager_metrics.h"
 #include "io/cache/block_file_cache_test_common.h"
 #include "io/cache/inflight_write_buffer_index.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/mem_info.h"
 #include "util/time.h"
@@ -108,7 +109,8 @@ protected:
         _paths.emplace_back(path);
         auto cache = std::make_unique<BlockFileCache>(path.string(), async_write_cache_settings());
         EXPECT_TRUE(cache->initialize().ok());
-        wait_until_cache_ready(*cache);
+        const auto ready = wait_until_cache_ready(*cache);
+        CHECK(ready) << ready.message();
         EXPECT_TRUE(cache->async_write_manager()->start().ok());
         return cache;
     }
@@ -124,19 +126,21 @@ private:
     std::vector<fs::path> _paths;
 };
 
+DORIS_TEST_SUITE_CONFIG(AsyncCacheWriteManagerTest) {
+    declare_block_file_cache_test_config();
+}
+
 TEST_F(AsyncCacheWriteManagerTest, TrackedBufferAllocationCatchesAllocatorFailure) {
     auto cache = create_cache("async_write_manager_buffer_allocation_failure");
     auto* manager = cache->async_write_manager();
     ASSERT_NE(manager, nullptr);
 
     const uint64_t baseline_failures = manager->_metrics->snapshot().buffer_alloc_fail;
-    const double old_fault_probability = config::mem_alloc_fault_probability;
-    Defer restore_fault_probability {
-            [&]() { config::mem_alloc_fault_probability = old_fault_probability; }};
-    config::mem_alloc_fault_probability = 1.0;
+    test::set_config(config::mem_alloc_fault_probability, 1.0);
     AsyncCacheWriteBufferPtr buffer;
     const Status status = manager->allocate_tracked_buffer(4096, &buffer);
-    config::mem_alloc_fault_probability = old_fault_probability;
+    // Only this allocation fails: the rest of the test and the teardown allocate as usual.
+    test::set_config(config::mem_alloc_fault_probability, 0.0);
 
     EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>());
     EXPECT_EQ(buffer, nullptr);
@@ -2380,22 +2384,16 @@ TEST_F(AsyncCacheWriteManagerTest, MutableConfigUpdatesManagersExplicitly) {
     factory->_path_to_cache.clear();
     factory->_capacity = 0;
 
-    const bool old_enable = config::enable_async_file_cache_write;
+    // The test is of config::set_config(): its validators and the update callbacks that reach
+    // every cache's manager.
+    test::expect_config_change(config::enable_async_file_cache_write);
+    test::expect_config_change(config::async_file_cache_write_workers_per_disk);
+    test::expect_config_change(config::async_file_cache_write_max_pending_bytes);
     const int32_t old_workers = config::async_file_cache_write_workers_per_disk;
-    const int64_t old_max_pending_bytes = config::async_file_cache_write_max_pending_bytes;
     const auto path1 = caches_dir / "async_write_manager_config_update_1";
     const auto path2 = caches_dir / "async_write_manager_config_update_2";
     std::error_code error;
     Defer restore {[&]() {
-        EXPECT_TRUE(config::set_config("async_file_cache_write_workers_per_disk",
-                                       std::to_string(old_workers))
-                            .ok());
-        EXPECT_TRUE(config::set_config("async_file_cache_write_max_pending_bytes",
-                                       std::to_string(old_max_pending_bytes))
-                            .ok());
-        EXPECT_TRUE(
-                config::set_config("enable_async_file_cache_write", old_enable ? "true" : "false")
-                        .ok());
         factory->_caches.clear();
         factory->_path_to_cache.clear();
         factory->_capacity = 0;
@@ -2417,7 +2415,7 @@ TEST_F(AsyncCacheWriteManagerTest, MutableConfigUpdatesManagersExplicitly) {
     ASSERT_TRUE(factory->create_file_cache(path1.string(), async_write_cache_settings()).ok());
     auto* cache1 = factory->get_by_path(path1.string());
     ASSERT_NE(cache1, nullptr);
-    wait_until_cache_ready(*cache1);
+    ASSERT_TRUE(wait_until_cache_ready(*cache1));
     size_t auto_total_max_pending_bytes = 0;
     ASSERT_TRUE(resolve_async_file_cache_write_max_pending_bytes(-1, MemInfo::mem_limit(),
                                                                  &auto_total_max_pending_bytes)
@@ -2428,7 +2426,7 @@ TEST_F(AsyncCacheWriteManagerTest, MutableConfigUpdatesManagersExplicitly) {
     ASSERT_TRUE(factory->create_file_cache(path2.string(), async_write_cache_settings()).ok());
     auto* cache2 = factory->get_by_path(path2.string());
     ASSERT_NE(cache2, nullptr);
-    wait_until_cache_ready(*cache2);
+    ASSERT_TRUE(wait_until_cache_ready(*cache2));
     const size_t auto_max_pending_bytes_per_instance = auto_total_max_pending_bytes / 2;
     for (auto* cache : {cache1, cache2}) {
         ASSERT_FALSE(cache->async_write_manager()->_started.load(std::memory_order_acquire));

@@ -130,7 +130,7 @@ class ReviewCheckoutWorkflowTest(unittest.TestCase):
         self.assertEqual(".github/scripts/review_github_api.py", self.inputs["sparse-checkout"])
 
     def test_closed_pr_still_reaches_aggregate_and_releases_shared_head_context(self):
-        sync = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        sync = (WORKFLOWS / "lfs-warning.yml").read_text()
         relay = (WORKFLOWS / "pull-request-events.yml").read_text()
         triggers = relay.split("  pull_request:\n", 1)[1].split("\npermissions:", 1)[0]
         self.assertIn("closed", triggers)

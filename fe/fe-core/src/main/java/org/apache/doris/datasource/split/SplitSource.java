@@ -19,7 +19,9 @@ package org.apache.doris.datasource.split;
 
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.scan.FileScanEncryptionGuard;
+import org.apache.doris.rpc.NativeFileEncryptionSupport;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRangeLocations;
 
 import com.google.common.base.Preconditions;
@@ -54,6 +56,7 @@ public class SplitSource {
 
     private final long uniqueId;
     private final Backend backend;
+    private final TNetworkAddress backendAddress;
     private final SplitAssignment splitAssignment;
     private final AtomicBoolean isLastBatch;
     private final AtomicBoolean firstBatchRequested = new AtomicBoolean();
@@ -70,6 +73,7 @@ public class SplitSource {
         Preconditions.checkArgument(maxWaitTime > 0, "Split fetch wait time must be positive");
         Preconditions.checkArgument(initialBatchSize > 0, "Initial split batch size must be positive");
         this.initialBatchSize = initialBatchSize;
+        this.backendAddress = backend.getBrpcAddress();
         this.uniqueId = UNIQUE_ID_GENERATOR.getAndIncrement();
         this.backend = backend;
         this.splitAssignment = splitAssignment;
@@ -101,6 +105,7 @@ public class SplitSource {
         }
         List<TScanRangeLocations> scanRanges = new ArrayList<>(
                 Math.min(maxBatchSize, splitAssignment.getSplitBatchSize()));
+        long wireBytes = 0;
         long startTime = System.nanoTime();
         long waitNanos = TimeUnit.MILLISECONDS.toNanos(maxWaitTime);
         while (scanRanges.size() < maxBatchSize) {
@@ -116,7 +121,11 @@ public class SplitSource {
                 break;
             }
             // Drain only the requested amount; the queue stores individual splits, but takes the lock once.
-            int drained = splits.drainTo(scanRanges, Math.min(64, maxBatchSize - scanRanges.size()));
+            int previousSize = scanRanges.size();
+            // Byte limits include serialized metadata and key maps; leave the first non-fitting split queued.
+            wireBytes += splits.drainTo(scanRanges, Math.min(64, maxBatchSize - scanRanges.size()),
+                    FileScanRangeSize.MAX_BATCH_BYTES - wireBytes);
+            int drained = scanRanges.size() - previousSize;
             if (drained > 0) {
                 splitAssignment.notifyQueueSpace(backend);
                 // Resuming a producer may publish an error or cancellation before we return.
@@ -147,7 +156,7 @@ public class SplitSource {
                 throw new SplitPendingException(maxWaitTime);
             }
             try {
-                TScanRangeLocations split = splitAssignment.awaitSplit(backend, remainingNanos);
+                SplitAssignment.QueuedSplit split = splitAssignment.awaitSplit(backend, remainingNanos);
                 if (split != null) {
                     splitAssignment.notifyQueueSpace(backend);
                     // The awakened producer may fail or stop before this one-split fetch returns.
@@ -157,7 +166,8 @@ public class SplitSource {
                         isLastBatch.set(true);
                         break;
                     }
-                    scanRanges.add(split);
+                    scanRanges.add(split.range);
+                    wireBytes += split.bytes;
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -166,7 +176,14 @@ public class SplitSource {
         }
         // Lazy splits leave FE after initial dispatch; apply the same checks before each RPC response.
         try {
-            FileScanEncryptionGuard.checkBatch(scanRanges);
+            // Keys leave FE only while the target reader and both private transports remain available.
+            FileScanEncryptionGuard.checkBatch(scanRanges, () -> {
+                if (!NativeFileEncryptionSupport.supported(backend)) {
+                    return false;
+                }
+                NativeFileEncryptionSupport.require(backend, backendAddress);
+                return true;
+            });
         } catch (IllegalArgumentException | IllegalStateException e) {
             // The rejected ranges were already drained. Stop every producer and preserve the error,
             // including when this source had marked its last batch before checking the descriptors.

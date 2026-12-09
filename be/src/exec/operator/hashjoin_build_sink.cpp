@@ -913,6 +913,11 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
         // For ASOF JOIN, build pre-sorted index for O(log K) lookup
         RETURN_IF_ERROR(local_state.build_asof_index(*local_state._shared_state->build_block));
         local_state.init_short_circuit_for_probe();
+        // An empty build can end the local probe as soon as its read dependency becomes ready.
+        // Keep RF size synchronization and publication alive for remote scans after build EOS.
+        if (!_runtime_filter_descs.empty()) {
+            local_state._finish_dependency->require_finish_after_downstream_closes();
+        }
     } else if (!local_state._should_build_hash_table) {
         // The non-builder instance waits for the builder (task 0) to finish building the hash table.
         // If _signaled is false, either the builder hasn't finished yet, or the builder was

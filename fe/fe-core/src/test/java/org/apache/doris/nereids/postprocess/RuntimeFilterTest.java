@@ -29,7 +29,9 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.processor.post.RuntimeFilterContext;
 import org.apache.doris.nereids.processor.post.RuntimeFilterGenerator;
+import org.apache.doris.nereids.processor.post.RuntimeFilterPushDownVisitor;
 import org.apache.doris.nereids.processor.post.RuntimeFilterPushDownVisitor.PushDownContext;
+import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -47,7 +49,9 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
+import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.WindowFuncType;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalPlan;
@@ -55,13 +59,21 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalPartitionTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRepeat;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.RuntimeFilter;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.GeographyType;
+import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -272,6 +284,168 @@ public class RuntimeFilterTest extends SSBTestBase {
     }
 
     @Test
+    public void testExpandRuntimeFilterThroughLeftOuterJoin() {
+        try {
+            for (String condition : ImmutableList.of("lo_orderdate = d_datekey", "d_datekey = lo_orderdate")) {
+                String sql = "select * from lineorder left join dates on " + condition
+                        + " inner join customer on lo_orderdate = c_custkey";
+                Assertions.assertEquals(1, getRuntimeFilters(sql).get().size());
+
+                connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = true;
+                RuntimeFilterContext context = getRuntimeFilterContext(sql);
+                checkRuntimeFilterExprs(context.getNereidsRuntimeFilter(), ImmutableList.of(
+                        Pair.of("c_custkey", "lo_orderdate"), Pair.of("c_custkey", "d_datekey")));
+                Assertions.assertEquals(1, context.getLegacyFilters().size());
+                Assertions.assertEquals(2, context.getLegacyFilters().get(0).toThrift().getPlanIdToTargetExprSize());
+                connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
+            }
+        } finally {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
+        }
+    }
+
+    @Test
+    public void testExpandRuntimeFilterThroughRightOuterJoin() {
+        try {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = true;
+            for (String condition : ImmutableList.of("lo_orderdate = d_datekey", "d_datekey = lo_orderdate")) {
+                List<RuntimeFilter> filters = getRuntimeFilters(
+                        "select * from lineorder right join dates on " + condition
+                                + " inner join customer on d_datekey = c_custkey").get().stream()
+                        .filter(rf -> rf.getSrcExpr().toSql().equals("c_custkey"))
+                        .collect(Collectors.toList());
+                checkRuntimeFilterExprs(filters, ImmutableList.of(
+                        Pair.of("c_custkey", "d_datekey"), Pair.of("c_custkey", "lo_orderdate")));
+            }
+        } finally {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
+        }
+    }
+
+    @Test
+    public void testExpandRuntimeFilterThroughNestedOuterJoins() {
+        try {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = true;
+            List<RuntimeFilter> filters = getRuntimeFilters(
+                    "select * from lineorder left join dates on lo_orderdate = d_datekey"
+                            + " left join supplier on lo_orderdate = s_suppkey"
+                            + " inner join customer on lo_orderdate = c_custkey").get();
+            checkRuntimeFilterExprs(filters, ImmutableList.of(
+                    Pair.of("c_custkey", "lo_orderdate"), Pair.of("c_custkey", "d_datekey"),
+                    Pair.of("c_custkey", "s_suppkey")));
+        } finally {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
+        }
+    }
+
+    @Test
+    public void testDoNotExpandOuterJoinRuntimeFilterThroughExpressions() {
+        try {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = true;
+            for (String condition : ImmutableList.of("lo_orderdate = d_datekey + 1",
+                    "lo_orderdate + 1 = d_datekey")) {
+                List<RuntimeFilter> filters = getRuntimeFilters(
+                        "select * from lineorder left join dates on " + condition
+                                + " inner join customer on lo_orderdate = c_custkey").get();
+                Assertions.assertEquals(1, filters.size(), condition);
+                checkRuntimeFilterExprs(filters, ImmutableList.of(Pair.of("c_custkey", "lo_orderdate")));
+            }
+        } finally {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
+        }
+    }
+
+    @Test
+    public void testDoNotExpandOuterJoinRuntimeFilterThroughNullSafeEquality() {
+        try {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = true;
+            for (boolean nullSafeBuilder : ImmutableList.of(false, true)) {
+                PhysicalHashJoin<?, ?> baseJoin = findFirstHashJoin(planAfterPostProcess(
+                        "select * from lineorder left join dates on lo_orderdate = d_datekey"));
+                EqualTo condition = (EqualTo) baseJoin.getHashJoinConjuncts().get(0);
+                // Use physical predicates: SQL rewrites may simplify <=> on NOT NULL keys to =.
+                Expression lowerCondition = nullSafeBuilder ? condition
+                        : new NullSafeEqual(condition.left(), condition.right());
+                PhysicalHashJoin<?, ?> join = new PhysicalHashJoin<>(JoinType.LEFT_OUTER_JOIN,
+                        ImmutableList.of(lowerCondition), ImmutableList.of(),
+                        new DistributeHint(DistributeType.NONE), Optional.empty(), null,
+                        baseJoin.left(), baseJoin.right());
+                RuntimeFilterContext context = new RuntimeFilterContext(connectContext.getSessionVariable(),
+                        RuntimeFilterId.createGenerator());
+                SlotReference source = new SlotReference("source_key", condition.left().getDataType());
+                PushDownContext pushDown = PushDownContext.createPushDownContext(context,
+                        newHashJoinBuilder(nullSafeBuilder), source, condition.left(),
+                        TRuntimeFilterType.IN_OR_BLOOM, false, 1, 0);
+                new RuntimeFilterPushDownVisitor().pushDown(join, pushDown);
+                Assertions.assertEquals(nullSafeBuilder ? 0 : 1, context.getNereidsRuntimeFilter().size());
+            }
+        } finally {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
+        }
+    }
+
+    @Test
+    public void testDoNotExpandOuterJoinRuntimeFilterFromNonPreservedSide() {
+        try {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = true;
+            for (JoinType joinType : ImmutableList.of(JoinType.LEFT_OUTER_JOIN, JoinType.RIGHT_OUTER_JOIN,
+                    JoinType.FULL_OUTER_JOIN)) {
+                PhysicalHashJoin<?, ?> baseJoin = findFirstHashJoin(planAfterPostProcess(
+                        "select * from lineorder left join dates on lo_orderdate = d_datekey"));
+                EqualTo condition = (EqualTo) baseJoin.getHashJoinConjuncts().get(0);
+                PhysicalHashJoin<?, ?> join = new PhysicalHashJoin<>(joinType, ImmutableList.of(condition),
+                        ImmutableList.of(), new DistributeHint(DistributeType.NONE), Optional.empty(), null,
+                        baseJoin.left(), baseJoin.right());
+                Expression probe = joinType.isRightOuterJoin() ? condition.left() : condition.right();
+                RuntimeFilterContext context = new RuntimeFilterContext(connectContext.getSessionVariable(),
+                        RuntimeFilterId.createGenerator());
+                SlotReference source = new SlotReference("source_key", probe.getDataType());
+                PushDownContext pushDown = PushDownContext.createPushDownContext(context,
+                        newHashJoinBuilder(false), source, probe, TRuntimeFilterType.IN_OR_BLOOM,
+                        false, 1, 0);
+                new RuntimeFilterPushDownVisitor().pushDown(join, pushDown);
+                List<RuntimeFilter> filters = context.getNereidsRuntimeFilter();
+                Assertions.assertEquals(1, filters.size());
+                Assertions.assertEquals(probe, filters.get(0).getTargetExpression());
+            }
+        } finally {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
+        }
+    }
+
+    @Test
+    public void testOuterJoinExpansionKeepsNonBlockingRequirement() {
+        try {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = true;
+            for (JoinType joinType : ImmutableList.of(JoinType.LEFT_OUTER_JOIN, JoinType.RIGHT_OUTER_JOIN)) {
+                PhysicalHashJoin<?, ?> baseJoin = findFirstHashJoin(planAfterPostProcess(
+                        "select * from lineorder left join dates on lo_orderdate = d_datekey"));
+                EqualTo condition = (EqualTo) baseJoin.getHashJoinConjuncts().get(0);
+                PhysicalHashJoin<?, ?> join = new PhysicalHashJoin<>(joinType, ImmutableList.of(condition),
+                        ImmutableList.of(), new DistributeHint(DistributeType.NONE), Optional.empty(), null,
+                        baseJoin.left(), baseJoin.right());
+                Expression probe = joinType.isLeftOuterJoin() ? condition.left() : condition.right();
+                RuntimeFilterContext context = new RuntimeFilterContext(connectContext.getSessionVariable(),
+                        RuntimeFilterId.createGenerator());
+                SlotReference source = new SlotReference("source_key", probe.getDataType());
+                AbstractPhysicalPlan builder = newHashJoinBuilder(false);
+                PushDownContext pushDown = PushDownContext.createPushDownContext(context, builder,
+                        source, probe, TRuntimeFilterType.IN_OR_BLOOM, false, 1, 0).withNonBlocking(true);
+                new RuntimeFilterPushDownVisitor().pushDown(join, pushDown);
+                List<RuntimeFilter> filters = context.getNereidsRuntimeFilter();
+                Assertions.assertEquals(2, filters.size());
+                for (RuntimeFilter filter : filters) {
+                    Assertions.assertSame(builder, filter.getBuilderNode());
+                    Assertions.assertEquals(source, filter.getSrcExpr());
+                    Assertions.assertTrue(filter.isNonBlocking());
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
+        }
+    }
+
+    @Test
     public void testDoNotPushDownNonNullPropagatingRuntimeFilterThroughOuterJoin() {
         String sql = "select * from lineorder left outer join customer on lo_custkey = c_custkey"
                 + " inner join supplier on coalesce(c_custkey, 0) = s_suppkey";
@@ -392,7 +566,7 @@ public class RuntimeFilterTest extends SSBTestBase {
     }
 
     @Test
-    public void testPushDownThroughUnsupportedJoinType() {
+    public void testPushDownThroughOuterJoinWithExpansion() {
         String sql = "select c_custkey from (select c_custkey from (select lo_custkey from lineorder inner join dates"
                 + " on lo_orderdate = d_datekey) a"
                 + " inner join (select c_custkey from customer left outer join supplier on c_custkey = s_suppkey) b"
@@ -403,8 +577,9 @@ public class RuntimeFilterTest extends SSBTestBase {
 
         connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = true;
         filters = getRuntimeFilters(sql).get();
-        // Expansion through inner joins creates additional RFs
-        Assertions.assertEquals(5, filters.size());
+        // Expand to lineorder through the inner join and to supplier through the left outer join.
+        Assertions.assertEquals(6, filters.size());
+        Assertions.assertTrue(filters.stream().anyMatch(rf -> rf.getTargetSlot().getName().equals("s_suppkey")));
         connectContext.getSessionVariable().expandRuntimeFilterByInnerJoin = false;
 
     }
@@ -548,6 +723,31 @@ public class RuntimeFilterTest extends SSBTestBase {
         String sql = "SELECT * FROM (select lo_custkey from lineorder order by lo_custkey limit 10) t JOIN customer on lo_custkey = c_custkey";
         List<RuntimeFilter> filters = getRuntimeFilters(sql).get();
         Assertions.assertEquals(0, filters.size());
+    }
+
+    @Test
+    public void testRuntimeFilterThroughPartitionTopN() {
+        PhysicalOlapScan scan = (PhysicalOlapScan) planAfterPostProcess(
+                "SELECT lo_partkey, lo_custkey FROM lineorder")
+                .collect(PhysicalOlapScan.class::isInstance).iterator().next();
+        Slot partitionKey = scan.getOutput().get(0);
+        Slot orderKey = scan.getOutput().get(1);
+        for (boolean globalLimit : ImmutableList.of(false, true)) {
+            PhysicalPartitionTopN<PhysicalOlapScan> partitionTopN = new PhysicalPartitionTopN<>(
+                    WindowFuncType.ROW_NUMBER, ImmutableList.of(partitionKey),
+                    ImmutableList.of(new OrderKey(orderKey, true, true)), globalLimit, 1,
+                    PartitionTopnPhase.TWO_PHASE_GLOBAL_PTOPN, scan.getLogicalProperties(), scan);
+            for (Slot probe : ImmutableList.of(partitionKey, orderKey)) {
+                RuntimeFilterContext context = new RuntimeFilterContext(connectContext.getSessionVariable(),
+                        RuntimeFilterId.createGenerator());
+                PushDownContext pushDown = PushDownContext.createPushDownContext(context,
+                        newHashJoinBuilder(false), new SlotReference("source_key", probe.getDataType()),
+                        probe, TRuntimeFilterType.IN_OR_BLOOM, false, 1, 0);
+                boolean expected = !globalLimit && probe.equals(partitionKey);
+                Assertions.assertEquals(expected, new RuntimeFilterPushDownVisitor().pushDown(partitionTopN, pushDown));
+                Assertions.assertEquals(expected ? 1 : 0, context.getNereidsRuntimeFilter().size());
+            }
+        }
     }
 
     @Test
@@ -1227,6 +1427,48 @@ public class RuntimeFilterTest extends SSBTestBase {
                 "SELECT * FROM (SELECT CAST(k AS VARIANT) vv FROM variant_rf_a) x "
                         + "JOIN variant_rf_b b ON x.vv = b.v")) {
             Assertions.assertTrue(getRuntimeFilters(sql).get().isEmpty(), sql);
+        }
+    }
+
+    @Test
+    public void testSpatialRuntimeFiltersAreSuppressedAtCreationAndScan() {
+        RuntimeFilterContext context = new RuntimeFilterContext(
+                connectContext.getSessionVariable(), RuntimeFilterId.createGenerator());
+        AbstractPhysicalPlan builder = Mockito.mock(AbstractPhysicalPlan.class);
+        SlotReference scalar = new SlotReference("scalar", IntegerType.INSTANCE);
+        RuntimeFilterPushDownVisitor visitor = new RuntimeFilterPushDownVisitor();
+        PhysicalRelation scalarScan = Mockito.mock(PhysicalRelation.class);
+        Mockito.when(scalarScan.canPushDownRuntimeFilter()).thenReturn(true);
+        Mockito.when(scalarScan.getOutputSet()).thenReturn(ImmutableSet.of(scalar));
+        Assertions.assertTrue(visitor.visitPhysicalRelation(scalarScan,
+                PushDownContext.createPushDownContext(context, builder, scalar, scalar, TRuntimeFilterType.IN)));
+        List<DataType> spatialTypes = new ArrayList<>();
+        for (DataType leaf : List.of(new GeometryType("OGC:CRS84"),
+                new GeographyType("OGC:CRS84", "spherical"))) {
+            DataType struct = new StructType(List.of(
+                    new StructField("id", IntegerType.INSTANCE, false, ""),
+                    new StructField("shape", leaf, true, "")));
+            spatialTypes.addAll(List.of(leaf, ArrayType.of(leaf),
+                    MapType.of(IntegerType.INSTANCE, leaf), struct,
+                    ArrayType.of(MapType.of(IntegerType.INSTANCE, struct))));
+        }
+        for (DataType spatial : spatialTypes) {
+            SlotReference shape = new SlotReference("shape", spatial);
+            PhysicalRelation scan = Mockito.mock(PhysicalRelation.class);
+            Mockito.when(scan.canPushDownRuntimeFilter()).thenReturn(true);
+            Mockito.when(scan.getOutputSet()).thenReturn(ImmutableSet.of(shape));
+            for (TRuntimeFilterType type : List.of(TRuntimeFilterType.IN, TRuntimeFilterType.BLOOM,
+                    TRuntimeFilterType.MIN_MAX, TRuntimeFilterType.IN_OR_BLOOM)) {
+                Assertions.assertFalse(PushDownContext.createPushDownContext(
+                        context, builder, shape, scalar, type).isValid());
+                Assertions.assertFalse(PushDownContext.createPushDownContext(
+                        context, builder, scalar, shape, type).isValid());
+                Assertions.assertFalse(visitor.visitPhysicalRelation(scan,
+                        PushDownContext.createPushDownContext(context, builder, shape, shape, type)));
+                PushDownContext rewritten = PushDownContext.createPushDownContext(
+                        context, builder, scalar, scalar, type).withNewProbeExpression(shape);
+                Assertions.assertFalse(visitor.visitPhysicalRelation(scan, rewritten));
+            }
         }
     }
 

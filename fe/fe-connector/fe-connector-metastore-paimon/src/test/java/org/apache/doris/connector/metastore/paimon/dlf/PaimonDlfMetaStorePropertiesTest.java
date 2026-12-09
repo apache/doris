@@ -51,6 +51,15 @@ public class PaimonDlfMetaStorePropertiesTest {
     }
 
     @Test
+    public void rejectsRegionsThatChangeTheDerivedAuthority() {
+        PaimonDlfMetaStoreProperties props = PaimonDlfMetaStoreProperties.of(raw(
+                "dlf.access_key", "ak", "dlf.secret_key", "sk", "dlf.region", "cn@127.0.0.1:9083/",
+                "warehouse", "oss://bucket/wh"), Collections.emptyMap());
+        Assertions.assertThrows(IllegalArgumentException.class, props::validate);
+        Assertions.assertThrows(IllegalArgumentException.class, props::toDlfCatalogConf);
+    }
+
+    @Test
     public void defersOssRequirementUntilResolvedStorageIsAvailable() {
         PaimonDlfMetaStoreProperties props = PaimonDlfMetaStoreProperties.of(raw(
                 "dlf.access_key", "ak",

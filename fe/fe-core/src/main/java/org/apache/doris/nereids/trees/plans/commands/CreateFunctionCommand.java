@@ -326,22 +326,6 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             throw new AnalysisException("do not support 'NATIVE' udf type after doris version 1.2.0,"
                     + "please use JAVA_UDF or RPC instead");
         }
-        userFile = properties.getOrDefault(FILE_KEY, properties.get(OBJECT_FILE_KEY));
-        originalUserFile = userFile; // Keep original jar name for BE
-        // Inline Python code is authoritative. Keep FILE in metadata for replay, but do not load or validate it here.
-        if (Strings.isNullOrEmpty(functionCode) && !Strings.isNullOrEmpty(userFile)
-                && binaryType != Function.BinaryType.RPC) {
-            userFile = getRealUrl(userFile);
-            try {
-                computeObjectChecksum();
-            } catch (IOException | NoSuchAlgorithmException e) {
-                throw new AnalysisException("cannot to compute object's checksum. err: " + e.getMessage());
-            }
-            String md5sum = properties.get(MD5_CHECKSUM);
-            if (md5sum != null && !md5sum.equalsIgnoreCase(checksum)) {
-                throw new AnalysisException("library's checksum is not equal with input, checksum=" + checksum);
-            }
-        }
         if (binaryType == Function.BinaryType.JAVA_UDF) {
             FunctionUtil.checkEnableJavaUdf();
             checkUdfSupportedTypes();
@@ -380,6 +364,22 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             runtimeVersion = runtimeVersionString;
         } else if (properties.containsKey(VOLATILITY)) {
             throw new AnalysisException("volatility property only supports JAVA_UDF and PYTHON_UDF");
+        }
+        userFile = properties.getOrDefault(FILE_KEY, properties.get(OBJECT_FILE_KEY));
+        originalUserFile = userFile; // Keep original jar name for BE
+        // Inline Python code is authoritative. Keep FILE in metadata for replay, but do not load or validate it here.
+        if (Strings.isNullOrEmpty(functionCode) && !Strings.isNullOrEmpty(userFile)
+                && (binaryType == Function.BinaryType.JAVA_UDF || binaryType == Function.BinaryType.PYTHON_UDF)) {
+            userFile = getRealUrl(userFile);
+            try {
+                computeObjectChecksum();
+            } catch (IOException | NoSuchAlgorithmException e) {
+                throw new AnalysisException("cannot to compute object's checksum. err: " + e.getMessage());
+            }
+            String md5sum = properties.get(MD5_CHECKSUM);
+            if (md5sum != null && !md5sum.equalsIgnoreCase(checksum)) {
+                throw new AnalysisException("library's checksum is not equal with input, checksum=" + checksum);
+            }
         }
     }
 
@@ -444,12 +444,6 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     }
 
     private void checkUdfSupportedType(Type type, String typePosition) throws AnalysisException {
-        // Reject bitmap/hll/quantile_state type
-        if (type.isObjectStored()) {
-            throw new AnalysisException(String.format(
-                    "%s does not support %s type %s", binaryType, typePosition, type.toSql()));
-        }
-
         if (type.isArrayType()) {
             checkUdfSupportedType(((ArrayType) type).getItemType(), typePosition + " element");
         } else if (type.isMapType()) {
@@ -459,6 +453,9 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             for (StructField field : ((StructType) type).getFields()) {
                 checkUdfSupportedType(field.getType(), typePosition + " field " + field.getName());
             }
+        } else if (type.isObjectStored() || type.isFileType()) {
+            throw new AnalysisException(String.format(
+                    "%s does not support %s type %s", binaryType, typePosition, type.toSql()));
         }
     }
 

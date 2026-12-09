@@ -17,6 +17,9 @@
 # under the License.
 
 import copy
+import io
+from contextlib import redirect_stdout
+from unittest.mock import patch
 import json
 import os
 from pathlib import Path
@@ -51,7 +54,7 @@ class RelayTest(unittest.TestCase):
         self.relay = {"number": 42, "action": "synchronize", "head_sha": HEAD, "before": BEFORE}
         self.pr = {"number": 42, "state": "open", "merged": False,
                    "head": {"sha": HEAD, "repo": {"id": 2}, "ref": "contributor-branch"},
-                   "base": {"repo": {"full_name": "apache/doris"}, "sha": BASE}}
+                   "base": {"repo": {"full_name": "apache/doris"}, "ref": "branch-4.1", "sha": BASE}}
         self.associated = [{"number": 42}]
         self.calls = []
 
@@ -72,6 +75,12 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(json.loads(result["head_shas"]), [HEAD, BEFORE])
         self.assertEqual(result["check_large_files"], "true")
         self.assertEqual(len(self.calls), 2)
+
+    def test_master_keeps_review_sync_but_size_warnings_belong_to_code_style(self):
+        self.pr["base"]["ref"] = "master"
+        result = self.resolve()
+        self.assertEqual(result["check_large_files"], "false")
+        self.assertEqual(json.loads(result["head_shas"]), [HEAD, BEFORE])
 
     def test_stale_run_recomputes_live_head_too(self):
         self.pr["head"]["sha"] = CURRENT
@@ -198,12 +207,127 @@ else:
         resolver = (WORKFLOWS / "resolve-pr-event.yml").read_text()
         self.assertIn("run-id: ${{ github.event.workflow_run.id }}", resolver)
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", resolver)
-        for name in ("lfs-warning.yml", "code-review-sync-result.yml"):
-            source = (WORKFLOWS / name).read_text()
-            self.assertNotIn("pull_request_target:", source)
-            self.assertIn("uses: ./.github/workflows/resolve-pr-event.yml", source)
-        source = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        source = (WORKFLOWS / "lfs-warning.yml").read_text()
+        self.assertNotIn("pull_request_target:", source)
+        self.assertIn("uses: ./.github/workflows/resolve-pr-event.yml", source)
+        self.assertIn("if: needs.resolve-event.outputs.check_large_files == 'true'", source)
+        review = (WORKFLOWS / "code-review-sync-result.yml").read_text()
+        self.assertNotIn("workflows: [Pull Request Events", review)
         self.assertIn("fromJSON(needs.resolve-event.outputs.head_shas)", source)
+
+
+class ApprovalLabelRelayTest(unittest.TestCase):
+    script = step_script("approve-label.yml", '"Resolve the pull request of the triggering review run"')
+
+    def resolve(self, *, title="Review PRR_node on PR 42", linked=(), review=None,
+                branch_pages=(), commit_pulls=(), api_status=0):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "event").write_text(json.dumps({"workflow_run": {
+                "display_title": title, "head_branch": "topic", "head_sha": HEAD,
+                "pull_requests": [{"number": n, "base": {"repo": {"id": 123}}} for n in linked]}}))
+            (root / "review").write_text(json.dumps({"data": {"node": review}}))
+            (root / "branches").write_text("\n".join(json.dumps({"data": {"repository": {
+                "pullRequests": {"nodes": page}}}}) for page in branch_pages))
+            (root / "commits").write_text(json.dumps(commit_pulls))
+            (root / "output").touch()
+            gh = root / "gh"
+            gh.write_text("""#!/bin/sh
+case "$*" in
+  "api graphql -f id=PRR_node "*) cat "$RUNNER_TEMP/review" ;;
+  "api graphql --paginate "*) cat "$RUNNER_TEMP/branches" ;;
+  "api --paginate repos/apache/doris/commits/"*) cat "$RUNNER_TEMP/commits" ;;
+  *) exit 99 ;;
+esac
+exit "$API_STATUS"
+""")
+            gh.chmod(0o700)
+            env = {**os.environ, "PATH": directory + os.pathsep + os.environ["PATH"],
+                   "RUNNER_TEMP": directory, "GITHUB_REPOSITORY": "apache/doris",
+                   "GITHUB_REPOSITORY_ID": "123", "GITHUB_EVENT_PATH": str(root / "event"),
+                   "GITHUB_OUTPUT": str(root / "output"), "API_STATUS": str(api_status)}
+            result = subprocess.run(["bash", "-e", "-c", self.script], env=env,
+                                    capture_output=True, text=True)
+            return result.returncode, (root / "output").read_text().strip()
+
+    def test_trigger_publishes_review_identity(self):
+        source = (WORKFLOWS / "approve-label-trigger.yml").read_text()
+        self.assertIn("run-name: Review ${{ github.event.review.node_id }} on PR ${{ github.event.pull_request.number }}", source)
+
+    def test_fork_review_and_stale_head(self):
+        pr = {"number": 42, "repository": {"nameWithOwner": "apache/doris"},
+              "headRefName": "topic", "headRefOid": HEAD}
+        # A comment may refer to a revision older than the run's head.
+        review = {"pullRequest": pr, "commit": {"oid": BEFORE}}
+        self.assertEqual(self.resolve(review=review), (0, "pr=42"))
+        pr["headRefOid"] = CURRENT
+        self.assertEqual(self.resolve(review=review, linked=[42]), (0, "pr=42"))
+        review["commit"]["oid"] = HEAD
+        self.assertEqual(self.resolve(review=review), (0, "pr=42"))
+
+    def test_unverified_review_cannot_select_a_pr(self):
+        pr = {"number": 42, "repository": {"nameWithOwner": "apache/doris"},
+              "headRefName": "topic", "headRefOid": HEAD}
+        for override in ({"number": 43}, {"repository": {"nameWithOwner": "fork/doris"}},
+                         {"headRefName": "other"}, {"headRefOid": CURRENT}):
+            with self.subTest(override=override):
+                code, output = self.resolve(review={"pullRequest": {**pr, **override}, "commit": {"oid": BEFORE}})
+                self.assertNotEqual(code, 0)
+                self.assertEqual(output, "")
+        for kwargs in ({"linked": [43]}, {"api_status": 1}):
+            code, output = self.resolve(review={"pullRequest": pr, "commit": {"oid": HEAD}}, **kwargs)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(output, "")
+
+    def test_legacy_branch_lookup_and_commit_association(self):
+        candidate = {"number": 42, "headRefOid": HEAD}
+        self.assertEqual(self.resolve(title="Old title", linked=[42]), (0, "pr=42"))
+        self.assertEqual(self.resolve(title="Old title", branch_pages=[[], [candidate]]), (0, "pr=42"))
+        old_pr = {"number": 42, "head": {"ref": "topic"}, "base": {"repo": {"id": 123}}}
+        self.assertEqual(self.resolve(title="Old title", branch_pages=[[]], commit_pulls=[old_pr]), (0, "pr=42"))
+        for kwargs in ({"branch_pages": [[candidate], [{**candidate, "number": 43}]]},
+                       {"linked": [42, 43]}, {"branch_pages": [[]]}):
+            code, output = self.resolve(title="Old title", **kwargs)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(output, "")
+
+
+class CodeStyleLargeFileTest(unittest.TestCase):
+    def run_check(self, files, objects):
+        script = step_script("code-style.yml", "Warn about large added files")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "event").write_text(json.dumps({"pull_request": {}}))
+            (root / "code-style-files.json").write_text(json.dumps({"files": files}))
+            summary = root / "summary"
+            summary.touch()
+            env = {"GITHUB_EVENT_PATH": str(root / "event"), "GITHUB_REPOSITORY": "apache/doris",
+                   "RUNNER_TEMP": directory, "GITHUB_STEP_SUMMARY": str(summary)}
+            response = json.dumps({"data": {"repository": objects}}).encode()
+            with patch.dict(os.environ, env), patch("subprocess.check_output", return_value=response) as gh:
+                with redirect_stdout(io.StringIO()) as log:
+                    exec(compile(script, "Code Style large-file step", "exec"), {})
+                return summary.read_text(), log.getvalue(), gh.call_args_list
+
+    def test_docs_only_additions_warn_strictly_above_one_mib(self):
+        files = [{"status": status, "filename": path, "sha": char * 40}
+                 for status, path, char in [("added", "docs/limit", "a"),
+                                            ("added", "docs/<large>\nfile", "b"),
+                                            ("modified", "existing", "c"), ("renamed", "moved", "d")]]
+        summary, log, calls = self.run_check(files, {
+            "f0": {"__typename": "Blob", "byteSize": 1048576},
+            "f1": {"__typename": "Blob", "byteSize": 1048577}})
+        self.assertEqual(len(calls), 1)
+        query = " ".join(calls[0].args[0])
+        self.assertNotIn("c" * 40, query)
+        self.assertNotIn("d" * 40, query)
+        self.assertNotIn("docs/limit", summary)
+        self.assertIn(r"docs/&lt;large&gt;\nfile", summary)
+        self.assertIn("1,048,577 bytes", summary)
+        self.assertIn("::warning::", log)
+
+    def test_no_additions_need_no_size_request(self):
+        self.assertEqual(self.run_check([], {}), ("", "", []))
 
 
 class LargeFileCommentTest(unittest.TestCase):

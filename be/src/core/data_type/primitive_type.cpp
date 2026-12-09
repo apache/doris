@@ -131,6 +131,8 @@ PrimitiveType thrift_to_type(TPrimitiveType::type ttype) {
 
     case TPrimitiveType::STRUCT:
         return TYPE_STRUCT;
+    case TPrimitiveType::FILE:
+        return TYPE_FILE;
 
     case TPrimitiveType::LAMBDA_FUNCTION:
         // TYPE_LAMBDA_FUNCTION is deprecated. Lambda execution is driven by
@@ -147,6 +149,10 @@ PrimitiveType thrift_to_type(TPrimitiveType::type ttype) {
         return TYPE_VARBINARY;
     case TPrimitiveType::TIMESTAMPTZ:
         return TYPE_TIMESTAMPTZ;
+    case TPrimitiveType::GEOMETRY:
+        return TYPE_GEOMETRY;
+    case TPrimitiveType::GEOGRAPHY:
+        return TYPE_GEOGRAPHY;
     default:
         CHECK(false) << ", meet unknown type " << ttype;
         return INVALID_TYPE;
@@ -262,12 +268,18 @@ TPrimitiveType::type to_thrift(PrimitiveType ptype) {
 
     case TYPE_STRUCT:
         return TPrimitiveType::STRUCT;
+    case TYPE_FILE:
+        return TPrimitiveType::FILE;
     case TYPE_AGG_STATE:
         return TPrimitiveType::AGG_STATE;
     case TYPE_VARBINARY:
         return TPrimitiveType::VARBINARY;
     case TYPE_TIMESTAMPTZ:
         return TPrimitiveType::TIMESTAMPTZ;
+    case TYPE_GEOMETRY:
+        return TPrimitiveType::GEOMETRY;
+    case TYPE_GEOGRAPHY:
+        return TPrimitiveType::GEOGRAPHY;
     default:
         return TPrimitiveType::INVALID_TYPE;
     }
@@ -382,6 +394,8 @@ std::string type_to_string(PrimitiveType t) {
 
     case TYPE_STRUCT:
         return "STRUCT";
+    case TYPE_FILE:
+        return "FILE";
 
     case TYPE_VARIANT:
         return "VARIANT";
@@ -391,6 +405,10 @@ std::string type_to_string(PrimitiveType t) {
 
     case TYPE_TIMESTAMPTZ:
         return "TIMESTAMPTZ";
+    case TYPE_GEOMETRY:
+        return "GEOMETRY";
+    case TYPE_GEOGRAPHY:
+        return "GEOGRAPHY";
 
     case TYPE_UINT32:
         return "UINT32";

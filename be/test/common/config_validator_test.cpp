@@ -24,6 +24,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "io/fs/local_file_system.h"
+#include "testutil/test_config.h"
 #include "util/cpu_info.h"
 
 namespace doris {
@@ -64,6 +65,8 @@ protected:
 };
 
 TEST_F(ConfigValidatorTest, Validator) {
+    test::expect_config_change(cfg_validator_1);
+    test::expect_config_change(cfg_validator_2);
     int16_t old_value = cfg_validator_1;
     EXPECT_FALSE(init_from_conf("cfg_validator_1 = 15\n"));
     EXPECT_EQ(cfg_validator_1, old_value);
@@ -83,9 +86,25 @@ TEST_F(ConfigValidatorTest, Validator) {
     EXPECT_EQ(cfg_validator_2, 8);
 }
 
-TEST_F(ConfigValidatorTest, LookupConnectionCacheBlockPoolSize) {
-    const auto old_value = config::get_lookup_connection_cache_block_pool_size();
+TEST_F(ConfigValidatorTest, GroupCommitPlanMode) {
+    const auto old_value = config::group_commit_stream_load_plan_mode;
+    const char* key = "group_commit_stream_load_plan_mode";
+    EXPECT_TRUE(init_from_conf("group_commit_stream_load_plan_mode = master\n"));
+    EXPECT_EQ(config::get_group_commit_stream_load_plan_mode(), GroupCommitPlanMode::MASTER);
 
+    EXPECT_TRUE(config::set_config(key, "non_master_round_robin").ok());
+    EXPECT_EQ(config::get_group_commit_stream_load_plan_mode(),
+              GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN);
+    EXPECT_FALSE(config::set_config(key, "invalid").ok());
+    EXPECT_EQ(config::get_group_commit_stream_load_plan_mode(),
+              GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN);
+    EXPECT_TRUE(config::set_config(key, "round_robin").ok());
+    EXPECT_EQ(config::get_group_commit_stream_load_plan_mode(), GroupCommitPlanMode::ROUND_ROBIN);
+    EXPECT_TRUE(config::set_config(key, old_value).ok());
+}
+
+TEST_F(ConfigValidatorTest, LookupConnectionCacheBlockPoolSize) {
+    test::expect_config_change(config::lookup_connection_cache_block_pool_size);
     EXPECT_TRUE(config::set_config("lookup_connection_cache_block_pool_size", "1").ok());
     EXPECT_EQ(config::get_lookup_connection_cache_block_pool_size(), 1);
     EXPECT_FALSE(config::set_config("lookup_connection_cache_block_pool_size", "0").ok());
@@ -96,10 +115,6 @@ TEST_F(ConfigValidatorTest, LookupConnectionCacheBlockPoolSize) {
     EXPECT_EQ(config::get_lookup_connection_cache_block_pool_size(), 32);
     EXPECT_FALSE(config::set_config("lookup_connection_cache_block_pool_size", "33").ok());
     EXPECT_EQ(config::get_lookup_connection_cache_block_pool_size(), 32);
-
-    EXPECT_TRUE(
-            config::set_config("lookup_connection_cache_block_pool_size", std::to_string(old_value))
-                    .ok());
 }
 
 } // namespace doris

@@ -18,7 +18,9 @@
 #include <limits>
 #include <string_view>
 
+#include "core/block/column_with_type_and_name.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
 #include "util/timezone_utils.h"
 
 namespace doris {

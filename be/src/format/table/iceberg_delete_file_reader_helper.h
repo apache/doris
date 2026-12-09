@@ -33,6 +33,7 @@
 namespace doris {
 
 class FileMetaCache;
+class ShardedKVCache;
 class RuntimeProfile;
 class RuntimeState;
 
@@ -50,6 +51,7 @@ struct IcebergDeleteFileReaderOptions {
     const TFileScanRangeParams* scan_params = nullptr;
     io::IOContext* io_ctx = nullptr;
     FileMetaCache* meta_cache = nullptr;
+    ShardedKVCache* cache = nullptr;
     const std::string* fs_name = nullptr;
     // Optional per-DV attribution. The reader still merges these values into io_ctx so the
     // scanner-wide File Cache profile remains complete.
@@ -67,7 +69,10 @@ TFileScanRangeParams build_iceberg_delete_scan_range_params(
         const std::map<std::string, std::string>& hadoop_conf, TFileType::type file_type,
         const std::vector<TNetworkAddress>& broker_addresses);
 
-TFileRangeDesc build_iceberg_delete_file_range(const std::string& path, int64_t file_size);
+TFileRangeDesc build_iceberg_delete_file_range(
+        const std::string& path, int64_t file_size,
+        TFileType::type fallback_type = TFileType::FILE_LOCAL,
+        const std::string& fallback_fs_name = {});
 
 bool is_iceberg_deletion_vector(const TIcebergDeleteFileDesc& delete_file);
 

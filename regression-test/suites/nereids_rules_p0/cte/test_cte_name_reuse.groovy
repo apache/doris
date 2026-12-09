@@ -56,4 +56,18 @@ suite("test_cte_name_reuse") {
     qt_reuse_name_with_self_outer_cte """
         with a as (with a as (select * from test_cte_name_reuse) select * from a) select * from a;
     """
+
+    qt_case_colliding_producers """
+        with c as (select 1 as x), C as (select x + 1 as y from c) select y from C
+    """
+
+    qt_case_colliding_chain """
+        with c as (select 1 as x), C as (select x + 1 as y from c),
+             next_cte as (select y + 1 as z from C) select z from next_cte
+    """
+
+    order_qt_case_colliding_shared_producer """
+        with c as (select 1 as x), C as (select x + 1 as y from c)
+        select y from C union all select y from C
+    """
 }

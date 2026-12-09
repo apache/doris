@@ -33,8 +33,6 @@ import java.nio.charset.CharsetEncoder;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.MalformedInputException;
 import java.nio.charset.StandardCharsets;
-import java.text.CharacterIterator;
-import java.text.StringCharacterIterator;
 
 /**
  * This class stores text using standard UTF8 encoding. It provides methods to
@@ -630,40 +628,4 @@ public class Text implements Writable {
 
     static final int[] offsetsFromUTF8 = {0x00000000, 0x00003080, 0x000E2080,
             0x03C82080, 0xFA082080, 0x82082080};
-
-    /**
-     * For the given string, returns the number of UTF-8 bytes required to
-     * encode the string.
-     *
-     * @param string text to encode
-     * @return number of UTF-8 bytes required to encode
-     */
-    public static int utf8Length(String string) {
-        CharacterIterator iter = new StringCharacterIterator(string);
-        char ch = iter.first();
-        int size = 0;
-        while (ch != CharacterIterator.DONE) {
-            if ((ch >= 0xD800) && (ch < 0xDC00)) {
-                // surrogate pair?
-                char trail = iter.next();
-                if ((trail > 0xDBFF) && (trail < 0xE000)) {
-                    // valid pair
-                    size += 4;
-                } else {
-                    // invalid pair
-                    size += 3;
-                    iter.previous(); // rewind one
-                }
-            } else if (ch < 0x80) {
-                size++;
-            } else if (ch < 0x800) {
-                size += 2;
-            } else {
-                // ch < 0x10000, that is, the largest char value
-                size += 3;
-            }
-            ch = iter.next();
-        }
-        return size;
-    }
 }
